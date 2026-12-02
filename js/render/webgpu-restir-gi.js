@@ -47,6 +47,7 @@ export function shouldEnableRestirGi({
   shutter = 0,
   pixelCount = 0,
   maxStorageBindingSize = 128 * 1024 * 1024,
+  gpuTier = '',
 } = {}) {
   if (integrator !== 'wavefront' || restirGiOpt === false) return false;
   const mb = Math.round(Number(maxBounces) || 0);
@@ -55,6 +56,7 @@ export function shouldEnableRestirGi({
   const limit = Math.max(1, Number(maxStorageBindingSize) || (128 * 1024 * 1024));
   if (nPix > 0 && nPix * RESTIR_GI_PREV_BYTES_PER_PIXEL > limit) return false;
   if (restirGiOpt === true) return true;
+  if (gpuTier === 'integrated' && nPix > 2_500_000) return false;
   if (Math.abs(Number(aperture) || 0) > 1e-5) return false;
   if (Math.abs(Number(shutter) || 0) > 1e-4) return false;
   return true;

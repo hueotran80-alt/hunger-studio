@@ -20,11 +20,11 @@ export class PathTraceRenderManager {
     this._webgpuTracer = null;
   }
 
-  async render({ samples = 64, scale = 0.5, denoise = false, onProgress = null, onPreview = null, engine: engineKind = 'gpu', threads = 0, tonemap = 'auto', adaptiveThreshold = 0, camera = null } = {}) {
+  async render({ samples = 64, scale = 0.5, denoise = false, onProgress = null, onPreview = null, engine: engineKind = 'gpu', threads = 0, tonemap = 'auto', adaptiveThreshold = 0, camera = null, upscale = 'off', renderScale = null, upscaleSharpness = 0.35 } = {}) {
     if (engineKind === 'auto') {
       if (typeof navigator !== 'undefined' && navigator.gpu) {
         try {
-          const wgpuRes = await this.render({ samples, scale, denoise, onProgress, onPreview, engine: 'webgpu', threads, tonemap, adaptiveThreshold, camera });
+          const wgpuRes = await this.render({ samples, scale, denoise, onProgress, onPreview, engine: 'webgpu', threads, tonemap, adaptiveThreshold, camera, upscale, renderScale, upscaleSharpness });
           if (wgpuRes) return wgpuRes;
         } catch (wgpuErr) {
           if (this._cancelled) throw wgpuErr;
@@ -44,7 +44,7 @@ export class PathTraceRenderManager {
       }
     }
     return runWithRenderSubdiv(this.engine?.scene, async () => {
-      if (engineKind === 'webgpu') return this.renderWebGPU({ samples, scale, denoise, onProgress, onPreview, tonemap, adaptiveThreshold, camera });
+      if (engineKind === 'webgpu') return this.renderWebGPU({ samples, scale, denoise, onProgress, onPreview, tonemap, adaptiveThreshold, camera, upscale, renderScale, upscaleSharpness });
       if (engineKind === 'rust') return this.renderRust({ samples, scale, denoise, onProgress, onPreview, threads, tonemap, adaptiveThreshold, camera });
     if (this.busy) throw new Error('A render job is already running.');
     if (!Number.isInteger(samples) || samples < 1 || samples > 256) throw new Error('Samples must be an integer between 1 and 256.');
@@ -197,7 +197,7 @@ export class PathTraceRenderManager {
   }
 
   /** GPU compute path tracer (Cycles X algorithms in WGSL + Rust BVH). */
-  async renderWebGPU({ samples = 64, scale = 0.5, denoise = true, onProgress = null, onPreview = null, tonemap = 'auto', adaptiveThreshold = 0, camera = null } = {}) {
+  async renderWebGPU({ samples = 64, scale = 0.5, denoise = true, onProgress = null, onPreview = null, tonemap = 'auto', adaptiveThreshold = 0, camera = null, upscale = 'off', renderScale = null, upscaleSharpness = 0.35 } = {}) {
     if (this.busy) throw new Error('A render job is already running.');
     if (!Number.isInteger(samples) || samples < 1 || samples > 4096) throw new Error('Samples must be an integer between 1 and 4096.');
     const engine = this.engine;
@@ -263,6 +263,9 @@ export class PathTraceRenderManager {
           adaptiveThreshold,
           exposure: engine.renderer.toneMappingExposure || 1,
           tonemap: resolvedTonemap,
+          upscale,
+          renderScale,
+          upscaleSharpness,
           signal: ac.signal,
           onChunkProgress: ({ samplesDone, samplesTarget }) => {
             onProgress?.(samplesTarget > 0 ? samplesDone / samplesTarget : 0, samplesDone, null);

@@ -70,8 +70,24 @@ import {
   createRestirGiPipelines,
   encodeRestirGiSample,
 } from './webgpu-restir-gi.js';
+import {
+  UPSCALE_PRESETS,
+  resolveUpscaleConfig,
+  halton1D,
+  halton2D,
+  applyCameraSubpixelJitter,
+  createUpscalerPipelines,
+} from './webgpu-upscaler.js';
 
-export { computeWaveTileCap, MAX_WAVE_PATHS };
+export {
+  computeWaveTileCap,
+  MAX_WAVE_PATHS,
+  UPSCALE_PRESETS,
+  resolveUpscaleConfig,
+  halton1D,
+  halton2D,
+  applyCameraSubpixelJitter,
+};
 
 const MAX_ATLAS_TEXTURES = 256;
 const MAX_ATLAS_DIM = 4096;
@@ -795,8 +811,10 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     actualSpp = s + 1u;
     var q = makeQmc(gid.x, gid.y, s, U.counts.x);
     let j = qmc2D(&q);
-    let ndcX = ((f32(gid.x) + j.x) / f32(w)) * 2.0 - 1.0;
-    let ndcY = 1.0 - ((f32(gid.y) + j.y) / f32(h)) * 2.0;
+    let pxFlt = clamp(U.miscF2.w, 0.25, 1.0);
+    let jPx = vec2<f32>(0.5) + (j - vec2<f32>(0.5)) * pxFlt;
+    let ndcX = ((f32(gid.x) + jPx.x) / f32(w)) * 2.0 - 1.0;
+    let ndcY = 1.0 - ((f32(gid.y) + jPx.y) / f32(h)) * 2.0;
 
     // Camera & Deformation Shutter Motion Blur (shared shutter time tShut for camera + triangles)
     var cOrigin = U.camOrigin.xyz;
@@ -1446,6 +1464,7 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (wt <= 1e-6) { continue; }
           let pIdx = u32(py) * w + u32(px);
           let pGb = pIdx * 4u;
+          let pg0 = prevGbuf[pGb];
           let pg1 = prevGbuf[pGb + 1u];
           let pg2 = prevGbuf[pGb + 2u];
           let qRough = prevGbuf[pGb + 3u].w;
@@ -1455,7 +1474,7 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
           let planeDist = abs(dot(pDiff, g1.xyz));
           let worldDist = length(pDiff);
           let matOk = abs(g2.w - pg2.w) < 0.5;
-          if (pg1.w > 0.5 && nDot > 0.90 && planeDist < zCur * 0.025 + 0.012 && worldDist < zCur * 0.12 + 0.05 && matOk && abs(curRough - qRough) < 0.22) {
+          if (pg1.w > 0.5 && nDot > 0.90 && planeDist < zCur * 0.025 + 0.012 && worldDist < zCur * 0.12 + 0.05 && matOk && abs(curRough - qRough) < 0.22 && length(g0.rgb - pg0.rgb) < 0.35) {
             let pm = prevMom[pIdx];
             prevCol = prevCol + prevRad[pIdx].rgb * wt;
             prevM1 += pm.x * wt;
@@ -1898,8 +1917,16 @@ fn oetf(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
-  let x = min(u32(fragPos.x), B.width - 1u);
-  let y = min(u32(fragPos.y), B.height - 1u);
+  let x = select(
+    min(u32(fragPos.x), B.width - 1u),
+    min(u32(fragPos.x * f32(B.width) / B.pad1), B.width - 1u),
+    B.pad1 > 0.5
+  );
+  let y = select(
+    min(u32(fragPos.y), B.height - 1u),
+    min(u32(fragPos.y * f32(B.height) / B.pad2), B.height - 1u),
+    B.pad2 > 0.5
+  );
   let pxIdx = y * B.width + x;
   var s = pixels[pxIdx];
   if (B.pad != 0u) {
@@ -2416,8 +2443,14 @@ export class WebGPUPathTracer {
     this.kernel = null;
     this.width = 0;
     this.height = 0;
+    this._renderWidth = 0;
+    this._renderHeight = 0;
+    this._upscaleActive = false;
     this._tracePipeline = null;
     this._tracePipelinePromise = null;
+    this._upscalePipeline = null;
+    this._upscaleBlitPipeline = null;
+    this._upscalePipelinesPromise = null;
     this._wfPipelines = null;
     this._wfLayouts = null;
     this._restirPipelines = null;
@@ -2433,7 +2466,11 @@ export class WebGPUPathTracer {
     this._textures = {};
     this._sampler = null;
     this._prevCam = null;
+    this._prevUnjitteredCam = null;
+    this._prevJitter = [0, 0];
     this._hasPrevHistory = false;
+    this._hasUpscaleHistory = false;
+    this._upscaleFrameIdx = 0;
     this._hasPrevRestir = false;
     this._hasPrevGi = false;
     this._restirLightSig = null;
@@ -2713,24 +2750,68 @@ export class WebGPUPathTracer {
       }
     }
     const existing = this._buffers[key];
-    if (existing && existing.size >= minSize) return existing;
+    if (existing && existing.size >= minSize && existing.size <= Math.max(minSize * 2, 1024 * 1024)) {
+      return existing;
+    }
     existing?.destroy();
     const buf = this.device.createBuffer({ size: minSize, usage });
     this._buffers[key] = buf;
     return buf;
   }
 
-  _ensureOutput(width, height) {
-    if (this.width === width && this.height === height && this.canvas) return;
-    this.width = width;
-    this.height = height;
+  async _ensureUpscalerPipelines() {
+    if (this._upscalePipeline && this._upscaleBlitPipeline) {
+      return { upscalePipeline: this._upscalePipeline, upscaleBlitPipeline: this._upscaleBlitPipeline };
+    }
+    if (!this.device) throw new Error('WebGPUPathTracer: device not initialized');
+    if (!this._upscalePipelinesPromise) {
+      this._upscalePipelinesPromise = (async () => {
+        const compileAndCheck = async (label, code) => {
+          const mod = this.device.createShaderModule({ label, code });
+          const info = await mod.getCompilationInfo();
+          const errs = info.messages.filter((m) => m.type === 'error');
+          if (errs.length) {
+            const msg = errs.map((e) => `${label}:${e.lineNum}:${e.linePos} ${e.message}`).join('\n');
+            throw new Error(`WGSL compile error:\n${msg}`);
+          }
+          return mod;
+        };
+        const built = await createUpscalerPipelines(this.device, compileAndCheck, this.format);
+        this._upscalePipeline = built.upscalePipeline;
+        this._upscaleBlitPipeline = built.upscaleBlitPipeline;
+        this._ensureBuffer('upscaleUniform', 176, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+        return built;
+      })().catch((err) => {
+        this._upscalePipelinesPromise = null;
+        throw err;
+      });
+    }
+    return this._upscalePipelinesPromise;
+  }
+
+  _ensureOutput(renderW, renderH, displayW = renderW, displayH = renderH, upscaleActive = false) {
+    if (
+      this.width === displayW &&
+      this.height === displayH &&
+      this._renderWidth === renderW &&
+      this._renderHeight === renderH &&
+      this._upscaleActive === upscaleActive &&
+      this.canvas
+    ) {
+      return;
+    }
+    this.width = displayW;
+    this.height = displayH;
+    this._renderWidth = renderW;
+    this._renderHeight = renderH;
+    this._upscaleActive = upscaleActive;
     if (!this.canvas) {
       this.canvas = typeof document !== 'undefined'
         ? document.createElement('canvas')
-        : new OffscreenCanvas(width, height);
+        : new OffscreenCanvas(displayW, displayH);
     }
-    this.canvas.width = width;
-    this.canvas.height = height;
+    this.canvas.width = displayW;
+    this.canvas.height = displayH;
     this.ctx = this.canvas.getContext('webgpu');
     this.ctx.configure({
       device: this.device,
@@ -2738,7 +2819,7 @@ export class WebGPUPathTracer {
       alphaMode: 'premultiplied',
     });
 
-    const n = width * height;
+    const n = renderW * renderH;
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
     this._ensureBuffer('accum', n * 16, rw);
     this._ensureBuffer('gbuf', n * 64, rw);
@@ -2749,15 +2830,50 @@ export class WebGPUPathTracer {
     this._ensureBuffer('curMom', n * 16, rw);
     this._ensureBuffer('denoiseA', n * 16, rw);
     this._ensureBuffer('denoiseB', n * 16, rw);
+
+    if (upscaleActive) {
+      this._textures.upscaleCur?.destroy?.();
+      this._textures.upscalePrev?.destroy?.();
+      const texUsage = (
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST
+      );
+      this._textures.upscaleCur = this.device.createTexture({
+        size: { width: displayW, height: displayH, depthOrArrayLayers: 1 },
+        format: 'rgba16float',
+        usage: texUsage,
+      });
+      this._textures.upscalePrev = this.device.createTexture({
+        size: { width: displayW, height: displayH, depthOrArrayLayers: 1 },
+        format: 'rgba16float',
+        usage: texUsage,
+      });
+    } else {
+      this._textures.upscaleCur?.destroy?.();
+      this._textures.upscalePrev?.destroy?.();
+      delete this._textures.upscaleCur;
+      delete this._textures.upscalePrev;
+    }
+
     this._prevCam = null;
+    this._prevUnjitteredCam = null;
+    this._prevJitter = [0, 0];
     this._hasPrevHistory = false;
+    this._hasUpscaleHistory = false;
+    this._upscaleFrameIdx = 0;
     this._hasPrevRestir = false;
     this._hasPrevGi = false;
   }
 
   resetHistory() {
     this._prevCam = null;
+    this._prevUnjitteredCam = null;
+    this._prevJitter = [0, 0];
     this._hasPrevHistory = false;
+    this._hasUpscaleHistory = false;
+    this._upscaleFrameIdx = 0;
     this._hasPrevRestir = false;
     this._hasPrevGi = false;
     this._restirLightSig = null;
@@ -3570,6 +3686,9 @@ export class WebGPUPathTracer {
       restirGiSpatialRadius = 24,
       restirGiMaxTemporalM = 20,
       restirGiMaxJacobian = 10.0,
+      upscale = 'off',
+      renderScale = null,
+      upscaleSharpness = 0.35,
       _waveCapOverride = 0,
       signal = null,
       onChunkProgress = null,
@@ -3578,8 +3697,19 @@ export class WebGPUPathTracer {
     const maxBounces = Math.max(1, Number.isFinite(Number(maxBouncesOpt)) ? Math.round(Number(maxBouncesOpt)) : 1);
 
     if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
-    this._ensureOutput(width, height);
+    const upCfg = resolveUpscaleConfig({ width, height, renderScale, upscale, upscaleSharpness });
+    const rw = upCfg.renderWidth;
+    const rh = upCfg.renderHeight;
+    const dw = upCfg.displayWidth;
+    const dh = upCfg.displayHeight;
+    this._ensureOutput(rw, rh, dw, dh, upCfg.active);
+    if (upCfg.active) {
+      await this._ensureUpscalerPipelines();
+    }
     const cam = packed.camera;
+    const useJitter = Boolean(upCfg.active && temporal);
+    const [jx, jy] = useJitter ? halton2D(this._upscaleFrameIdx) : [0, 0];
+    const traceCam = useJitter ? applyCameraSubpixelJitter(cam, rw, rh, jx, jy) : cam;
     const shutterVal = Math.max(0, Math.min(1, Number(cam?.[15]) || 0));
     const { refitted } = this.uploadScene(packed, shutterVal);
     if (this._lastUploadRecord && this._lastUploadRecord.packed === packed) {
@@ -3596,15 +3726,15 @@ export class WebGPUPathTracer {
     const f32 = new Float32Array(uBuf);
     const u32 = new Uint32Array(uBuf);
     const usePrevCam = Boolean(temporal && this._prevCam);
-    const prev = usePrevCam ? this._prevCam : cam;
+    const prev = usePrevCam ? this._prevCam : traceCam;
     const ep = packed.env.params;
     const toneMode = encodeTonemapMode(tonemap, tonemapLook);
 
     // 0..3: camOrigin+aperture, camFwd+focus, camRight+ortho, camUp+shutter
-    f32.set([cam[0], cam[1], cam[2], cam[12]], 0);
-    f32.set([cam[3], cam[4], cam[5], cam[13]], 4);
-    f32.set([cam[6], cam[7], cam[8], cam[14]], 8);
-    f32.set([cam[9], cam[10], cam[11], cam[15]], 12);
+    f32.set([traceCam[0], traceCam[1], traceCam[2], traceCam[12]], 0);
+    f32.set([traceCam[3], traceCam[4], traceCam[5], traceCam[13]], 4);
+    f32.set([traceCam[6], traceCam[7], traceCam[8], traceCam[14]], 8);
+    f32.set([traceCam[9], traceCam[10], traceCam[11], traceCam[15]], 12);
     // 4..7: prevCam + adaptiveThreshold + bgMode
     f32.set([prev[0], prev[1], prev[2], usePrevCam ? 1 : 0], 16);
     f32.set([prev[3], prev[4], prev[5], exposure], 20);
@@ -3614,15 +3744,16 @@ export class WebGPUPathTracer {
     f32.set([ep[12], ep[13], ep[14], ep[0]], 32);
     f32.set([ep[1], clamp, this._hasEnvCdf ? 1 : 0, this._frameCounter], 36);
     // 10..11: dims & counts (u32), 13: extra, 14: miscF2 (sceneEps)
-    u32.set([width, height, samples, maxBounces], 40);
+    u32.set([rw, rh, samples, maxBounces], 40);
     u32.set([seed >>> 0, Math.floor((packed.lights?.length || 0) / 16), packed.env?.w || 0, packed.env?.h || 0], 44);
     u32.set([this._emissiveCount, this._emissiveTexW, this._hasPrevTris ? 1 : 0, this._prevTriTexW], 52);
     const tlasMode = this._sceneEmpty ? -1 : (this._hasTlas ? 1 : 0);
-    f32.set([this._sceneEps || 1e-5, tlasMode, this._instPerRow || 1, 1], 56);
+    const pxFilterScale = useJitter ? Math.max(0.25, Math.min(1.0, rw / dw)) : 1.0;
+    f32.set([this._sceneEps || 1e-5, tlasMode, this._instPerRow || 1, pxFilterScale], 56);
 
-    const wx = Math.ceil(width / 8);
-    const wy = Math.ceil(height / 8);
-    const nPix = width * height;
+    const wx = Math.ceil(rw / 8);
+    const wy = Math.ceil(rh / 8);
+    const nPix = rw * rh;
     const schedule = computeChunkSchedule(samples, samplesPerChunk);
 
     let traceBG = null;
@@ -3638,6 +3769,7 @@ export class WebGPUPathTracer {
     const hasEmissiveLights = this._emissiveCount > 0;
     const hasHdriLights = Boolean(this._hasEnvCdf && (ep?.[0] || 0) > 0);
     const maxSbb = this.device?.limits?.maxStorageBufferBindingSize || (128 * 1024 * 1024);
+    const gpuTier = this.gpuInfo?.tier || '';
     const restirDiActive = Boolean(
       this._restirPipelines &&
       shouldEnableRestirDi({
@@ -3649,6 +3781,7 @@ export class WebGPUPathTracer {
         shutter: shutterVal,
         pixelCount: nPix,
         maxStorageBindingSize: maxSbb,
+        gpuTier,
       })
     );
     const restirGiActive = Boolean(
@@ -3661,6 +3794,7 @@ export class WebGPUPathTracer {
         shutter: shutterVal,
         pixelCount: nPix,
         maxStorageBindingSize: maxSbb,
+        gpuTier,
       })
     );
     const enableTemporalRestir = Boolean(restirDiActive && temporal && this._hasPrevRestir && usePrevCam);
@@ -3756,8 +3890,8 @@ export class WebGPUPathTracer {
               bindGroups: restirBindGroups,
               paramUniformBuf: this._buffers.restirParam,
               paramAlign: restirParamAlign,
-              width,
-              height,
+              width: rw,
+              height: rh,
               sampleIdx: s,
               isFirstSample: Boolean(ch.isFirst && s === ch.sampleStart),
               enableTemporal: enableTemporalSample,
@@ -3821,8 +3955,8 @@ export class WebGPUPathTracer {
               bindGroups: giBindGroups,
               paramUniformBuf: this._buffers.giParam,
               paramAlign: giParamAlign,
-              width,
-              height,
+              width: rw,
+              height: rh,
               sampleIdx: s,
               isFirstSample: Boolean(ch.isFirst && s === ch.sampleStart),
               isFinalSample: Boolean(ch.isLast && s === ch.sampleEnd - 1),
@@ -3890,8 +4024,8 @@ export class WebGPUPathTracer {
       }
       if (typeof onPreview === 'function' && !ch.isLast) {
         const previewU = new ArrayBuffer(32);
-        new Uint32Array(previewU, 0, 4).set([width, height, toneMode, 1]);
-        new Float32Array(previewU, 16, 4).set([exposure, 0, 0, 0]);
+        new Uint32Array(previewU, 0, 4).set([rw, rh, toneMode, 1]);
+        new Float32Array(previewU, 16, 4).set([exposure, upCfg.active ? dw : 0, upCfg.active ? dh : 0, 0]);
         this.device.queue.writeBuffer(this._buffers.blitUniform, 0, previewU);
         const pBlitBG = this.device.createBindGroup({
           layout: this._blitPipeline.getBindGroupLayout(0),
@@ -3939,7 +4073,7 @@ export class WebGPUPathTracer {
     tf.set([prev[6], prev[7], prev[8], uLen2], 8);
     tf.set([prev[9], prev[10], prev[11], fLen2], 12);
     const doDenoise = Boolean(denoise && denoisePasses > 0);
-    tu.set([width, height, this._hasPrevHistory ? 1 : 0, temporal ? 1 : 0], 16);
+    tu.set([rw, rh, this._hasPrevHistory ? 1 : 0, temporal ? 1 : 0], 16);
     tf.set([0.1, 16.0, 0.0, 0.0], 20);
     this.device.queue.writeBuffer(this._buffers.temporalUniform, 0, tBuf);
 
@@ -3967,7 +4101,9 @@ export class WebGPUPathTracer {
 
     // Save temporally-accumulated UN-FILTERED modulated radiance BEFORE spatial À-trous overwrites denoiseA
     enc.copyBufferToBuffer(this._buffers.denoiseA, 0, this._buffers.prevRad, 0, nPix * 16);
-    enc.copyBufferToBuffer(this._buffers.gbuf, 0, this._buffers.prevGbuf, 0, nPix * 64);
+    if (!upCfg.active) {
+      enc.copyBufferToBuffer(this._buffers.gbuf, 0, this._buffers.prevGbuf, 0, nPix * 64);
+    }
     enc.copyBufferToBuffer(this._buffers.curMom, 0, this._buffers.prevMom, 0, nPix * 16);
 
     // 3. SVGF 2.0 2D 3x3 Edge-Avoiding À-Trous Passes (demodulate on pass 0; remodulate on final pass)
@@ -3979,8 +4115,8 @@ export class WebGPUPathTracer {
           enc,
           this._buffers[p.src],
           this._buffers[p.dst],
-          width,
-          height,
+          rw,
+          rh,
           p.step,
           p.passIdx,
           p.phiColor,
@@ -3994,52 +4130,151 @@ export class WebGPUPathTracer {
       finalBuf = this._buffers[sched.finalBuf];
     }
 
-    // 4. Exact Blender 4.5 AgX / ACES / Khronos Neutral / Linear Fragment Blit -> WebGPU Canvas
-    const blitU = new ArrayBuffer(32);
-    new Uint32Array(blitU, 0, 4).set([width, height, toneMode, 0]);
-    new Float32Array(blitU, 16, 4).set([exposure, 0, 0, 0]);
-    this.device.queue.writeBuffer(this._buffers.blitUniform, 0, blitU);
-
-    const blitBG = this.device.createBindGroup({
-      layout: this._blitPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this._buffers.blitUniform } },
-        { binding: 1, resource: { buffer: finalBuf } },
-        { binding: 2, resource: { buffer: this._buffers.stateBuf } },
-      ],
-    });
-
+    // 4. Phase 3B Upscaler (EASU + Temporal Reprojection + YCoCg Clip) -> RCAS + OCIO Blit, or direct Native Blit
     const texView = this.ctx.getCurrentTexture().createView();
-    const renderPass = enc.beginRenderPass({
-      colorAttachments: [{
-        view: texView,
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-        loadOp: 'clear',
-        storeOp: 'store',
-      }],
-    });
-    renderPass.setPipeline(this._blitPipeline);
-    renderPass.setBindGroup(0, blitBG);
-    renderPass.draw(3);
-    renderPass.end();
+    if (upCfg.active) {
+      const hasUpHist = Boolean(temporal && this._hasUpscaleHistory && this._prevUnjitteredCam);
+      const prevUnj = hasUpHist ? this._prevUnjitteredCam : cam;
+      const prLen2 = prevUnj[6] * prevUnj[6] + prevUnj[7] * prevUnj[7] + prevUnj[8] * prevUnj[8];
+      const puLen2 = prevUnj[9] * prevUnj[9] + prevUnj[10] * prevUnj[10] + prevUnj[11] * prevUnj[11];
+      const pfLen2 = prevUnj[3] * prevUnj[3] + prevUnj[4] * prevUnj[4] + prevUnj[5] * prevUnj[5];
+      const prevJx = this._prevJitter?.[0] || 0;
+      const prevJy = this._prevJitter?.[1] || 0;
+
+      const upU = new ArrayBuffer(176);
+      const upU32 = new Uint32Array(upU);
+      const upF32 = new Float32Array(upU);
+      upU32.set([rw, rh, dw, dh], 0);
+      upU32.set([hasUpHist ? 1 : 0, temporal ? 1 : 0, cam[14] > 0.5 ? 1 : 0, this._upscaleFrameIdx >>> 0], 4);
+      upF32.set([jx, jy, prevJx, prevJy], 8);
+      upF32.set([cam[0], cam[1], cam[2], 0], 12);
+      upF32.set([cam[3], cam[4], cam[5], 0], 16);
+      upF32.set([cam[6], cam[7], cam[8], 0], 20);
+      upF32.set([cam[9], cam[10], cam[11], 0], 24);
+      upF32.set([prevUnj[0], prevUnj[1], prevUnj[2], prevUnj[14]], 28);
+      upF32.set([prevUnj[3], prevUnj[4], prevUnj[5], prLen2], 32);
+      upF32.set([prevUnj[6], prevUnj[7], prevUnj[8], puLen2], 36);
+      upF32.set([prevUnj[9], prevUnj[10], prevUnj[11], pfLen2], 40);
+      this.device.queue.writeBuffer(this._buffers.upscaleUniform, 0, upU);
+
+      const upBG = this.device.createBindGroup({
+        layout: this._upscalePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this._buffers.upscaleUniform } },
+          { binding: 1, resource: { buffer: finalBuf } },
+          { binding: 2, resource: { buffer: this._buffers.gbuf } },
+          { binding: 3, resource: { buffer: this._buffers.prevGbuf } },
+          { binding: 4, resource: this._textures.upscalePrev.createView() },
+          { binding: 5, resource: this._clampSampler },
+          { binding: 6, resource: this._textures.upscaleCur.createView() },
+        ],
+      });
+      const upPass = enc.beginComputePass();
+      upPass.setPipeline(this._upscalePipeline);
+      upPass.setBindGroup(0, upBG);
+      upPass.dispatchWorkgroups(Math.ceil(dw / 8), Math.ceil(dh / 8));
+      upPass.end();
+
+      // Copy gbuf -> prevGbuf AFTER upscaler finishes reading true prevGbuf
+      enc.copyBufferToBuffer(this._buffers.gbuf, 0, this._buffers.prevGbuf, 0, nPix * 64);
+      if (temporal) {
+        enc.copyTextureToTexture(
+          { texture: this._textures.upscaleCur },
+          { texture: this._textures.upscalePrev },
+          { width: dw, height: dh, depthOrArrayLayers: 1 }
+        );
+      }
+
+      const upBlitU = new ArrayBuffer(32);
+      new Uint32Array(upBlitU, 0, 4).set([dw, dh, toneMode, 0]);
+      new Float32Array(upBlitU, 16, 4).set([exposure, upCfg.sharpness, 0, 0]);
+      this.device.queue.writeBuffer(this._buffers.blitUniform, 0, upBlitU);
+
+      const upBlitBG = this.device.createBindGroup({
+        layout: this._upscaleBlitPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this._buffers.blitUniform } },
+          { binding: 1, resource: this._textures.upscaleCur.createView() },
+        ],
+      });
+      const renderPass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: texView,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      });
+      renderPass.setPipeline(this._upscaleBlitPipeline);
+      renderPass.setBindGroup(0, upBlitBG);
+      renderPass.draw(3);
+      renderPass.end();
+    } else {
+      const blitU = new ArrayBuffer(32);
+      new Uint32Array(blitU, 0, 4).set([dw, dh, toneMode, 0]);
+      new Float32Array(blitU, 16, 4).set([exposure, 0, 0, 0]);
+      this.device.queue.writeBuffer(this._buffers.blitUniform, 0, blitU);
+
+      const blitBG = this.device.createBindGroup({
+        layout: this._blitPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this._buffers.blitUniform } },
+          { binding: 1, resource: { buffer: finalBuf } },
+          { binding: 2, resource: { buffer: this._buffers.stateBuf } },
+        ],
+      });
+
+      const renderPass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: texView,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      });
+      renderPass.setPipeline(this._blitPipeline);
+      renderPass.setBindGroup(0, blitBG);
+      renderPass.draw(3);
+      renderPass.end();
+    }
 
     this.device.queue.submit([enc.finish()]);
     await this.device.queue.onSubmittedWorkDone();
 
     if (temporal) {
-      this._prevCam = new Float32Array(cam);
+      this._prevCam = new Float32Array(traceCam);
+      this._prevUnjitteredCam = new Float32Array(cam);
+      this._prevJitter = [jx, jy];
       this._hasPrevHistory = true;
+      this._hasUpscaleHistory = upCfg.active;
+      this._upscaleFrameIdx = upCfg.active ? ((this._upscaleFrameIdx + 1) >>> 0) : 0;
       this._hasPrevRestir = restirDiActive;
       this._hasPrevGi = restirGiActive;
     } else {
       this._prevCam = null;
+      this._prevUnjitteredCam = null;
+      this._prevJitter = [0, 0];
       this._hasPrevHistory = false;
+      this._hasUpscaleHistory = false;
+      this._upscaleFrameIdx = 0;
       this._hasPrevRestir = false;
       this._hasPrevGi = false;
     }
     this._frameCounter += 1;
 
-    return { canvas: this.canvas, width, height, refitted, integrator, restirDi: restirDiActive, restirGi: restirGiActive };
+    return {
+      canvas: this.canvas,
+      width: dw,
+      height: dh,
+      renderWidth: rw,
+      renderHeight: rh,
+      upscaled: upCfg.active,
+      renderScale: rw / dw,
+      refitted,
+      integrator,
+      restirDi: restirDiActive,
+      restirGi: restirGiActive,
+    };
   }
 
   _dispatchDenoise(enc, srcBuf, dstBuf, width, height, step, passIdx, phiColor, demodAlbedo, remodAlbedo, varDecay, wx, wy) {
@@ -4086,7 +4321,14 @@ export class WebGPUPathTracer {
     this.canvas = null;
     this.kernel = null;
     this._prevCam = null;
+    this._prevUnjitteredCam = null;
+    this._prevJitter = [0, 0];
     this._hasPrevHistory = false;
+    this._hasUpscaleHistory = false;
+    this._upscaleFrameIdx = 0;
+    this._renderWidth = 0;
+    this._renderHeight = 0;
+    this._upscaleActive = false;
     this._hasTlas = false;
     this._sceneEmpty = false;
     this._instPerRow = 1;
@@ -4099,6 +4341,9 @@ export class WebGPUPathTracer {
     this._hasAnyVm = false;
     this._tracePipeline = null;
     this._tracePipelinePromise = null;
+    this._upscalePipeline = null;
+    this._upscaleBlitPipeline = null;
+    this._upscalePipelinesPromise = null;
     this._wfPipelines = null;
     this._wfLayouts = null;
     this._restirPipelines = null;

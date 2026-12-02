@@ -42,6 +42,7 @@ export function shouldEnableRestirDi({
   shutter = 0,
   pixelCount = 0,
   maxStorageBindingSize = 128 * 1024 * 1024,
+  gpuTier = '',
 } = {}) {
   if (integrator !== 'wavefront' || restirDiOpt === false) return false;
   const totalLights = (Number(numAnalytic) || 0) + (Number(numEmissive) || 0);
@@ -51,6 +52,7 @@ export function shouldEnableRestirDi({
   if (nPix > 0 && nPix * RESTIR_PREV_BYTES_PER_PIXEL > maxSbb) return false;
   if (restirDiOpt === true) return true;
   if (restirDiOpt === 'auto') {
+    if (gpuTier === 'integrated' && nPix > 2_500_000) return false;
     return totalLights >= 4 && Math.abs(Number(aperture) || 0) <= 1e-5 && Math.abs(Number(shutter) || 0) <= 1e-4;
   }
   return false;
@@ -807,8 +809,10 @@ fn restirInitMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var q = makeQmc(gid.x, gid.y, sampleIdx, U.counts.x);
   let j = qmc2D(&q);
-  let ndcX = ((f32(gid.x) + j.x) / f32(w)) * 2.0 - 1.0;
-  let ndcY = 1.0 - ((f32(gid.y) + j.y) / f32(h)) * 2.0;
+  let pxFlt = clamp(U.miscF2.w, 0.25, 1.0);
+  let jPx = vec2<f32>(0.5) + (j - vec2<f32>(0.5)) * pxFlt;
+  let ndcX = ((f32(gid.x) + jPx.x) / f32(w)) * 2.0 - 1.0;
+  let ndcY = 1.0 - ((f32(gid.y) + jPx.y) / f32(h)) * 2.0;
 
   var cOrigin = U.camOrigin.xyz;
   var cFwd = U.camFwd.xyz;

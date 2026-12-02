@@ -216,8 +216,10 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hasPrev = U.prevOrigin.w > 0.5;
   var q = makeQmc(gx, gy, sampleIdx, U.counts.x);
   let j = qmc2D(&q);
-  let ndcX = ((f32(gx) + j.x) / f32(w)) * 2.0 - 1.0;
-  let ndcY = 1.0 - ((f32(gy) + j.y) / f32(h)) * 2.0;
+  let pxFlt = clamp(U.miscF2.w, 0.25, 1.0);
+  let jPx = vec2<f32>(0.5) + (j - vec2<f32>(0.5)) * pxFlt;
+  let ndcX = ((f32(gx) + jPx.x) / f32(w)) * 2.0 - 1.0;
+  let ndcY = 1.0 - ((f32(gy) + jPx.y) / f32(h)) * 2.0;
 
   var cOrigin = U.camOrigin.xyz;
   var cFwd = U.camFwd.xyz;

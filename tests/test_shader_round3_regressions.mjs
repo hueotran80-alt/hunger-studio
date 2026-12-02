@@ -31,7 +31,8 @@ import { SceneManager } from '../js/core/scene-manager.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { textureLeaseRegistry } from '../js/render/texture-lease-registry.js';
 import { packSceneForRust, packSceneGeometryForRefit, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
-import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule } from '../js/render/webgpu-pathtracer.js';
+import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule, UPSCALE_PRESETS, resolveUpscaleConfig, halton1D, halton2D, applyCameraSubpixelJitter } from '../js/render/webgpu-pathtracer.js';
+import { UPSCALE_WGSL, UPSCALE_BLIT_WGSL } from '../js/render/webgpu-upscaler.js';
 import {
   WAVEFRONT_WGSL_SHADERS,
   MAX_WAVE_PATHS,
@@ -4239,6 +4240,82 @@ await test('Phase 3A SVGF 2.0: roughness-aware demod, 2D ping-pong schedule & WG
     'SVGF_TEMPORAL_WGSL missing YCoCg variance clipping, planeDist, or 5x5 disocclusion pre-filter');
   assert.ok(denMatch[1].includes('svgfDemodAlbedo') && denMatch[1].includes('D.varDecay') && denMatch[1].includes('D.step'),
     'DENOISE_WGSL missing svgfDemodAlbedo, varDecay, or 2D À-Trous step');
+});
+
+// 80. Phase 3B: WebGPU Native Temporal Super-Resolution / Edge-Aware Upscaler Unit & WGSL Invariants
+await test('Phase 3B Upscaler: resolveUpscaleConfig presets, Halton2D jitter, camera frustum shift & WGSL caps', () => {
+  // 1. Presets & explicit renderScale resolution + even rounding
+  assert.strictEqual(UPSCALE_PRESETS.performance, 0.5);
+  assert.strictEqual(UPSCALE_PRESETS.quality, 0.67);
+  const cOff = resolveUpscaleConfig({ width: 3840, height: 2160, upscale: 'off' });
+  assert.strictEqual(cOff.active, false);
+  assert.strictEqual(cOff.renderWidth, 3840);
+  assert.strictEqual(cOff.renderHeight, 2160);
+  assert.strictEqual(cOff.sharpness, 0);
+
+  const cAuto4k = resolveUpscaleConfig({ width: 3840, height: 2160, upscale: 'auto' });
+  assert.strictEqual(cAuto4k.active, true);
+  assert.strictEqual(cAuto4k.renderWidth, 1920);
+  assert.strictEqual(cAuto4k.renderHeight, 1080);
+  assert.ok(cAuto4k.sharpness > 0.3 && cAuto4k.sharpness < 0.4);
+
+  const cAuto1440 = resolveUpscaleConfig({ width: 2560, height: 1440, upscale: 'auto' });
+  assert.strictEqual(cAuto1440.active, true);
+  assert.strictEqual(cAuto1440.renderWidth % 2, 0);
+  assert.strictEqual(cAuto1440.renderHeight % 2, 0);
+
+  const cAuto720 = resolveUpscaleConfig({ width: 1280, height: 720, upscale: 'auto' });
+  assert.strictEqual(cAuto720.active, false);
+
+  const cClampLo = resolveUpscaleConfig({ width: 1000, height: 500, renderScale: 0.1, upscaleSharpness: 2.5 });
+  assert.strictEqual(cClampLo.renderWidth, 500);
+  assert.strictEqual(cClampLo.renderHeight, 250);
+  assert.strictEqual(cClampLo.sharpness, 1.0);
+
+  // 2. Halton(2, 3) subpixel jitter invariants
+  const j0 = halton2D(0, 16);
+  const j16 = halton2D(16, 16);
+  assert.strictEqual(j0[0], j16[0]);
+  assert.strictEqual(j0[1], j16[1]);
+  const quads = new Set();
+  for (let k = 0; k < 16; k++) {
+    const [jx, jy] = halton2D(k, 16);
+    assert.ok(jx >= -0.5 && jx < 0.5 && jy >= -0.5 && jy < 0.5, `Halton out of range: ${jx}, ${jy}`);
+    quads.add(`${jx >= 0 ? 1 : 0}_${jy >= 0 ? 1 : 0}`);
+  }
+  assert.strictEqual(quads.size, 4, 'Halton(2, 3) sequence must cover all 4 subpixel quadrants');
+
+  // 3. Subpixel jitter shifts camFwd for perspective & camOrigin for ortho without mutating input
+  const pCam = new Float32Array([0, 0, 5,  0, 0, -1,  1, 0, 0,  0, 0.5, 0,  0, 1, 0, 0]);
+  const pSnap = new Float32Array(pCam);
+  const jPersp = applyCameraSubpixelJitter(pCam, 100, 100, 0.25, -0.25);
+  assert.deepStrictEqual(pCam, pSnap, 'applyCameraSubpixelJitter must not mutate input camera');
+  assert.ok(Math.abs(jPersp[3] - 0.005) < 1e-6, `Expected +dx in camFwd.x, got ${jPersp[3]}`);
+  assert.ok(Math.abs(jPersp[4] - 0.0025) < 1e-6, `Expected -dy*camUp.y in camFwd.y, got ${jPersp[4]}`);
+
+  const oCam = new Float32Array([0, 0, 5,  0, 0, -1,  1, 0, 0,  0, 0.5, 0,  0, 1, 1, 0]);
+  const jOrtho = applyCameraSubpixelJitter(oCam, 100, 100, 0.25, 0.25);
+  assert.ok(Math.abs(jOrtho[0] - 0.005) < 1e-6 && Math.abs(jOrtho[1] - (-0.0025)) < 1e-6,
+    `Ortho jitter must shift camOrigin, got [${jOrtho[0]}, ${jOrtho[1]}]`);
+  assert.strictEqual(jOrtho[3], 0);
+
+  // 4. WGSL static audit: <= 8 storage buffers, WebGPU 1.0 Core only (zero f16/subgroups), rgba16float storage
+  const storageCount = (UPSCALE_WGSL.match(/var<storage,/g) || []).length;
+  assert.ok(storageCount <= 8 && storageCount === 3, `UPSCALE_WGSL must use <= 8 storage buffers (found ${storageCount})`);
+  assert.strictEqual(/\bf16\b|enable\s+f16|enable\s+subgroups/.test(UPSCALE_WGSL + UPSCALE_BLIT_WGSL), false,
+    'Upscaler WGSL must stay strict WebGPU 1.0 Core without optional extensions');
+  assert.ok(UPSCALE_WGSL.includes('rgba16float') && UPSCALE_WGSL.includes('rgbToYCoCg'),
+    'UPSCALE_WGSL missing rgba16float storage texture or YCoCg variance clipping');
+  assert.ok(UPSCALE_BLIT_WGSL.includes('rcasSharpness') && UPSCALE_BLIT_WGSL.includes('tonemapAgx'),
+    'UPSCALE_BLIT_WGSL missing RCAS or OCIO AgX tonemap');
+
+  // 5. Phase 3B integrated-GPU 4K VRAM safety gate: block auto ReSTIR DI/GI at Native 4K, allow at 1080p->4K
+  const sbbBig = 1024 * 1024 * 1024;
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 8, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), false);
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 8, pixelCount: 1920 * 1080, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
+  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), false);
+  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 1920 * 1080, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
+  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'discrete' }), true);
 });
 
 console.log(`\nRound 3 Regression Summary: ${passed} passed, ${failed} failed`);

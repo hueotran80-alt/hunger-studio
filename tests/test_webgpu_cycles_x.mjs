@@ -144,12 +144,12 @@ const chrome = spawn(chromeBin, [
 
 let cdp = null;
 const watchdog = setTimeout(() => {
-  console.error('FAIL WebGPU Cycles X suite timed out after 240s');
+  console.error('FAIL WebGPU Cycles X suite timed out after 360s');
   try { cdp?.close(); } catch (_) {}
   try { chrome.kill('SIGKILL'); } catch (_) {}
   try { server.close(); } catch (_) {}
   process.exit(1);
-}, 240_000);
+}, 360_000);
 watchdog.unref?.();
 try {
   const targets = await (await waitUrl(`http://127.0.0.1:${cdpPort}/json/list`)).json();
@@ -2428,6 +2428,341 @@ try {
     };
     }
 
+    // =========================================================================
+    // Test 31: Phase 3B Native WebGPU Temporal Super-Resolution & Edge-Aware Upscaler
+    // (Bypass Parity, Spatial EASU + RCAS Crispness/Anti-Ringing, Temporal Halton Jitter
+    // Recovery, Fast-Orbit Zero Ghosting, and 4K 1080p->4K + ReSTIR DI+GI Headroom)
+    // =========================================================================
+    let upscale3bData;
+    {
+      const pt3b = new WebGPUPathTracer();
+      await pt3b.init();
+      pt3b._lastUncapturedError = '';
+
+      const countNaNs3b = (data) => {
+        let n = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (!Number.isFinite(data[i]) || !Number.isFinite(data[i + 1]) || !Number.isFinite(data[i + 2])) n++;
+        }
+        return n;
+      };
+      const rmseRoi = (a, b, imgW, x0, x1, y0, y1) => {
+        let s2 = 0, cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * imgW + x) * 4;
+            for (let c = 0; c < 3; c++) {
+              const d = a[p + c] - b[p + c];
+              s2 += d * d;
+              cnt++;
+            }
+          }
+        }
+        return Math.sqrt(s2 / Math.max(1, cnt));
+      };
+      const gradEnergyRoi = (d, imgW, x0, x1, y0, y1) => {
+        let sum = 0, cnt = 0;
+        for (let y = y0; y < y1 - 1; y++) {
+          for (let x = x0; x < x1 - 1; x++) {
+            const p = (y * imgW + x) * 4;
+            const pr = (y * imgW + (x + 1)) * 4;
+            const pd = ((y + 1) * imgW + x) * 4;
+            const l0 = 0.2126 * d[p] + 0.7152 * d[p + 1] + 0.0722 * d[p + 2];
+            const lr = 0.2126 * d[pr] + 0.7152 * d[pr + 1] + 0.0722 * d[pr + 2];
+            const ld = 0.2126 * d[pd] + 0.7152 * d[pd + 1] + 0.0722 * d[pd + 2];
+            sum += Math.abs(l0 - lr) + Math.abs(l0 - ld);
+            cnt++;
+          }
+        }
+        return sum / Math.max(1, cnt);
+      };
+      const roiLinMean = (d, imgW, x0, x1, y0, y1) => {
+        const s2l = (v) => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+        let sum = 0, cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * imgW + x) * 4;
+            const lr = s2l(d[p] / 255);
+            const lg = s2l(d[p + 1] / 255);
+            const lb = s2l(d[p + 2] / 255);
+            sum += 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+            cnt++;
+          }
+        }
+        return sum / Math.max(1, cnt);
+      };
+
+      // Build crisp diagonal checkerboard + dark/bright border + HDR emissive bar scene
+      const texData3b = new Uint8Array(16 * 16 * 4);
+      for (let ty = 0; ty < 16; ty++) {
+        for (let tx = 0; tx < 16; tx++) {
+          const on = ((tx + ty) & 1) === 0;
+          const v = on ? 228 : 28;
+          const idx = (ty * 16 + tx) * 4;
+          texData3b[idx] = v; texData3b[idx + 1] = on ? 222 : 34; texData3b[idx + 2] = on ? 210 : 48; texData3b[idx + 3] = 255;
+        }
+      }
+      const chkTex3b = new THREE.DataTexture(texData3b, 16, 16, THREE.RGBAFormat);
+      chkTex3b.magFilter = THREE.NearestFilter;
+      chkTex3b.minFilter = THREE.NearestFilter;
+      chkTex3b.wrapS = THREE.RepeatWrapping;
+      chkTex3b.wrapT = THREE.RepeatWrapping;
+      chkTex3b.repeat.set(3, 3);
+      chkTex3b.needsUpdate = true;
+
+      const sc3b = new THREE.Scene();
+      sc3b.background = new THREE.Color(0x101318);
+      const board3b = new THREE.Mesh(
+        new THREE.PlaneGeometry(3.4, 2.2),
+        new THREE.MeshStandardMaterial({ map: chkTex3b, roughness: 0.75 })
+      );
+      board3b.rotation.z = 0.35;
+      board3b.position.set(0.25, 0, 0);
+      const emBar3b = new THREE.Mesh(
+        new THREE.BoxGeometry(0.45, 1.8, 0.2),
+        new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xfff0d0, emissiveIntensity: 8.0 })
+      );
+      emBar3b.position.set(-1.15, 0, 0.05);
+      const darkGuard3b = new THREE.Mesh(
+        new THREE.BoxGeometry(0.55, 2.0, 0.2),
+        new THREE.MeshStandardMaterial({ color: 0x101216, roughness: 0.9 })
+      );
+      darkGuard3b.position.set(-0.62, 0, 0.02);
+      const l3b = new THREE.DirectionalLight(0xfff8ef, 3.2);
+      l3b.position.set(2.0, 2.5, 4.0);
+      sc3b.add(board3b, emBar3b, darkGuard3b, l3b);
+
+      const cam3b = new THREE.PerspectiveCamera(40, 320 / 180, 0.1, 30);
+      cam3b.position.set(0, 0, 4.0);
+      cam3b.lookAt(0, 0, 0);
+      cam3b.updateMatrixWorld(true);
+
+      // 31a: Bypass parity (renderScale: 1.0 vs omitted upscale)
+      const p3bA = packSceneForRust({ scene: sc3b, camera: cam3b, width: 160, height: 90 });
+      const cA = document.createElement('canvas'); cA.width = 160; cA.height = 90;
+      const ctxA = cA.getContext('2d', { willReadFrequently: true });
+      pt3b.resetHistory();
+      const rDefault = await pt3b.renderFrame(p3bA, {
+        width: 160, height: 90, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'agx', seed: 121,
+      });
+      ctxA.drawImage(rDefault.canvas, 0, 0);
+      const dDefault = new Uint8ClampedArray(ctxA.getImageData(0, 0, 160, 90).data);
+      pt3b.resetHistory();
+      const rOff = await pt3b.renderFrame(p3bA, {
+        width: 160, height: 90, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'agx', seed: 121,
+        upscale: 'off', renderScale: 1.0,
+      });
+      ctxA.drawImage(rOff.canvas, 0, 0);
+      const dOff = new Uint8ClampedArray(ctxA.getImageData(0, 0, 160, 90).data);
+      let bypassMaxDiff = 0;
+      let bypassSumDiff = 0;
+      for (let i = 0; i < dDefault.length; i++) {
+        const df = Math.abs(dDefault[i] - dOff[i]);
+        bypassMaxDiff = Math.max(bypassMaxDiff, df);
+        bypassSumDiff += df;
+      }
+      const bypassMeanDiff = bypassSumDiff / Math.max(1, dDefault.length);
+
+      // 31b: Spatial EASU + RCAS edge crispness & anti-ringing around bright emissive bar (320x180 -> 640x360)
+      const p3bB = packSceneForRust({ scene: sc3b, camera: cam3b, width: 640, height: 360 });
+      const cB = document.createElement('canvas'); cB.width = 640; cB.height = 360;
+      const ctxB = cB.getContext('2d', { willReadFrequently: true });
+
+      pt3b.resetHistory();
+      const rB_native = await pt3b.renderFrame(p3bB, {
+        width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 0.45, seed: 125, upscale: 'off',
+      });
+      ctxB.drawImage(rB_native.canvas, 0, 0);
+      const bNatData = new Uint8ClampedArray(ctxB.getImageData(0, 0, 640, 360).data);
+      const bNatMean = roiStats(bNatData, 640, 260, 500, 80, 280).mean;
+      const bNatLin = roiLinMean(bNatData, 640, 260, 500, 80, 280);
+
+      pt3b.resetHistory();
+      const rB_up0 = await pt3b.renderFrame(p3bB, {
+        width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 0.45, seed: 125,
+        renderScale: 0.5, upscaleSharpness: 0.0,
+      });
+      ctxB.drawImage(rB_up0.canvas, 0, 0);
+      const bUp0Data = new Uint8ClampedArray(ctxB.getImageData(0, 0, 640, 360).data);
+      const bUp0Mean = roiStats(bUp0Data, 640, 260, 500, 80, 280).mean;
+      const bUp0Lin = roiLinMean(bUp0Data, 640, 260, 500, 80, 280);
+      const edgeGradZero = gradEnergyRoi(bUp0Data, 640, 260, 500, 80, 280);
+
+      pt3b.resetHistory();
+      const rB_upSharp = await pt3b.renderFrame(p3bB, {
+        width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 0.45, seed: 125,
+        renderScale: 0.5, upscaleSharpness: 0.55,
+      });
+      ctxB.drawImage(rB_upSharp.canvas, 0, 0);
+      const bSharpData = new Uint8ClampedArray(ctxB.getImageData(0, 0, 640, 360).data);
+      const bSharpNans = countNaNs3b(bSharpData);
+      const edgeGradSharp = gradEnergyRoi(bSharpData, 640, 260, 500, 80, 280);
+      const bSharpMean = roiStats(bSharpData, 640, 260, 500, 80, 280).mean;
+      const bSharpLin = roiLinMean(bSharpData, 640, 260, 500, 80, 280);
+      const emBarStats = roiStats(bSharpData, 640, 155, 192, 100, 260);
+      const darkGuardStats = roiStats(bSharpData, 640, 218, 264, 100, 260);
+
+      // 31c: Temporal Halton(2,3) Subpixel Detail Recovery (160x90 -> 320x180, 6 temporal frames vs 1 spatial frame vs native 320x180 GT)
+      const p3bC = packSceneForRust({ scene: sc3b, camera: cam3b, width: 320, height: 180 });
+      const cC = document.createElement('canvas'); cC.width = 320; cC.height = 180;
+      const ctxC = cC.getContext('2d', { willReadFrequently: true });
+
+      pt3b.resetHistory();
+      const rC_gt = await pt3b.renderFrame(p3bC, {
+        width: 320, height: 180, samples: 16, samplesPerChunk: 8, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, adaptiveThreshold: 0, tonemap: 'agx', seed: 131, upscale: 'off',
+      });
+      ctxC.drawImage(rC_gt.canvas, 0, 0);
+      const cGtData = new Uint8ClampedArray(ctxC.getImageData(0, 0, 320, 180).data);
+
+      pt3b.resetHistory();
+      const rC_sp1 = await pt3b.renderFrame(p3bC, {
+        width: 320, height: 180, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, adaptiveThreshold: 0, tonemap: 'agx', seed: 133,
+        renderScale: 0.5, upscaleSharpness: 0.35,
+      });
+      ctxC.drawImage(rC_sp1.canvas, 0, 0);
+      const cSp1Data = new Uint8ClampedArray(ctxC.getImageData(0, 0, 320, 180).data);
+      const sp1Rmse = rmseRoi(cSp1Data, cGtData, 320, 130, 250, 40, 140);
+
+      pt3b.resetHistory();
+      let rC_last = null;
+      for (let f = 0; f < 6; f++) {
+        rC_last = await pt3b.renderFrame(p3bC, {
+          width: 320, height: 180, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+          denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'agx', seed: 140 + f * 17,
+          renderScale: 0.5, upscaleSharpness: 0.35,
+        });
+      }
+      ctxC.drawImage(rC_last.canvas, 0, 0);
+      const cT6Data = new Uint8ClampedArray(ctxC.getImageData(0, 0, 320, 180).data);
+      const t6Rmse = rmseRoi(cT6Data, cGtData, 320, 130, 250, 40, 140);
+
+      // 31d: Fast-Orbit Zero Ghosting at renderScale=0.5 (160x120 -> 320x240, 7.5 deg/frame)
+      const scOrb3b = new THREE.Scene();
+      scOrb3b.background = new THREE.Color(0x16181e);
+      const wallOrb3b = new THREE.Mesh(new THREE.PlaneGeometry(10, 6), new THREE.MeshStandardMaterial({ color: 0xbda892, roughness: 0.85 }));
+      wallOrb3b.position.set(0, 1.2, -1.8);
+      const sphOrb3b = new THREE.Mesh(
+        new THREE.SphereGeometry(0.45, 24, 18),
+        new THREE.MeshStandardMaterial({ color: 0xd92b2b, emissive: 0x330808, emissiveIntensity: 0.6, roughness: 0.25 })
+      );
+      sphOrb3b.position.set(0, 0.7, 0.6);
+      const lOrb3b = new THREE.PointLight(0xffffff, 8.0, 0, 2);
+      lOrb3b.position.set(-1.5, 2.2, 2.6);
+      scOrb3b.add(wallOrb3b, sphOrb3b, lOrb3b);
+      const camOrb3b = new THREE.PerspectiveCamera(40, 320 / 240, 0.1, 30);
+      const cOrb = document.createElement('canvas'); cOrb.width = 320; cOrb.height = 240;
+      const ctxOrb = cOrb.getContext('2d', { willReadFrequently: true });
+
+      pt3b.resetHistory();
+      let rOrbLast = null;
+      for (let f = 0; f < 6; f++) {
+        const ang = (f - 2) * (7.5 * Math.PI / 180);
+        camOrb3b.position.set(Math.sin(ang) * 3.1, 1.0, Math.cos(ang) * 3.1);
+        camOrb3b.lookAt(0, 0.85, -0.3);
+        camOrb3b.updateMatrixWorld(true);
+        const pOrb = packSceneForRust({ scene: scOrb3b, camera: camOrb3b, width: 320, height: 240 });
+        rOrbLast = await pt3b.renderFrame(pOrb, {
+          width: 320, height: 240, samples: 2, samplesPerChunk: 2, maxBounces: 1,
+          denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 200 + f * 31,
+          renderScale: 0.5, upscaleSharpness: 0.35,
+        });
+      }
+      ctxOrb.drawImage(rOrbLast.canvas, 0, 0);
+      const orbTempData = new Uint8ClampedArray(ctxOrb.getImageData(0, 0, 320, 240).data);
+      const orbDisoccStats = roiStats(orbTempData, 320, 175, 235, 115, 175);
+
+      const pOrbRef = packSceneForRust({ scene: scOrb3b, camera: camOrb3b, width: 320, height: 240 });
+      pt3b.resetHistory();
+      const rOrbRef = await pt3b.renderFrame(pOrbRef, {
+        width: 320, height: 240, samples: 16, samplesPerChunk: 8, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 299,
+        renderScale: 0.5, upscaleSharpness: 0.35,
+      });
+      ctxOrb.drawImage(rOrbRef.canvas, 0, 0);
+      const orbRefData = new Uint8ClampedArray(ctxOrb.getImageData(0, 0, 320, 240).data);
+      const orbCtrlStats = roiStats(orbRefData, 320, 175, 235, 115, 175);
+      const orbRmse = rmseRoi(orbTempData, orbRefData, 320, 175, 235, 115, 175);
+
+      // 31e: 4K (3840x2160) Performance Mode (1920x1080 internal) WITH ReSTIR DI + GI active on iGPU
+      const sc4k = new THREE.Scene();
+      sc4k.background = new THREE.Color(0x161920);
+      const floor4k = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.MeshStandardMaterial({ color: 0xccb89e, roughness: 0.8 }));
+      floor4k.rotation.x = -Math.PI / 2;
+      const box4k = new THREE.Mesh(new THREE.BoxGeometry(1.0, 1.0, 1.0), new THREE.MeshStandardMaterial({ color: 0xb04030, roughness: 0.45 }));
+      box4k.position.set(0, 0.5, 0);
+      box4k.rotation.y = 0.5;
+      sc4k.add(floor4k, box4k);
+      for (let li = 0; li < 5; li++) {
+        const pl = new THREE.PointLight(0xfff1dd, 10.0, 0, 2);
+        pl.position.set((li - 2) * 1.4, 2.2, 1.5);
+        sc4k.add(pl);
+      }
+      const cam4k = new THREE.PerspectiveCamera(42, 3840 / 2160, 0.1, 30);
+      cam4k.position.set(0, 1.8, 4.2);
+      cam4k.lookAt(0, 0.4, 0);
+      cam4k.updateMatrixWorld(true);
+      const p4k = packSceneForRust({ scene: sc4k, camera: cam4k, width: 3840, height: 2160 });
+      pt3b.resetHistory();
+      const t4k0 = performance.now();
+      const r4k = await pt3b.renderFrame(p4k, {
+        width: 3840, height: 2160, samples: 2, samplesPerChunk: 2, maxBounces: 3,
+        denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'agx', seed: 301,
+        upscale: 'performance', restirDi: 'auto', restirGi: 'auto',
+      });
+      const ms4k = performance.now() - t4k0;
+
+      const err3b = pt3b._lastUncapturedError;
+      const devLost3b = pt3b._deviceLost;
+      pt3b.dispose();
+
+      upscale3bData = {
+        err: err3b || '',
+        devLost: devLost3b,
+        defaultUpscaled: Boolean(rDefault.upscaled),
+        offUpscaled: Boolean(rOff.upscaled),
+        offRenderW: rOff.renderWidth,
+        offRenderH: rOff.renderHeight,
+        bypassMaxDiff,
+        bypassMeanDiff: +bypassMeanDiff.toFixed(5),
+        bResW: rB_upSharp.renderWidth,
+        bResH: rB_upSharp.renderHeight,
+        bOutW: rB_upSharp.width,
+        bOutH: rB_upSharp.height,
+        bUpscaled: Boolean(rB_upSharp.upscaled),
+        bSharpNans,
+        bNatMean: +bNatMean.toFixed(2),
+        bUp0Mean: +bUp0Mean.toFixed(2),
+        bSharpMean: +bSharpMean.toFixed(2),
+        bNatLin: +bNatLin.toFixed(4),
+        bUp0Lin: +bUp0Lin.toFixed(4),
+        bSharpLin: +bSharpLin.toFixed(4),
+        edgeGradZero: +edgeGradZero.toFixed(3),
+        edgeGradSharp: +edgeGradSharp.toFixed(3),
+        emBarMean: +emBarStats.mean.toFixed(2),
+        darkGuardMean: +darkGuardStats.mean.toFixed(2),
+        sp1Rmse: +sp1Rmse.toFixed(2),
+        t6Rmse: +t6Rmse.toFixed(2),
+        orbDisoccMean: +orbDisoccStats.mean.toFixed(2),
+        orbCtrlMean: +orbCtrlStats.mean.toFixed(2),
+        orbRmse: +orbRmse.toFixed(2),
+        out4kW: r4k.width,
+        out4kH: r4k.height,
+        in4kW: r4k.renderWidth,
+        in4kH: r4k.renderHeight,
+        up4k: Boolean(r4k.upscaled),
+        di4k: Boolean(r4k.restirDi),
+        gi4k: Boolean(r4k.restirGi),
+        ms4k: +ms4k.toFixed(0),
+      };
+    }
+
     return {
       skip: false,
       adapterInfo,
@@ -2582,6 +2917,7 @@ try {
         modMean: +modMean.toFixed(2),
       },
       svgf3a: svgf3aData,
+      upscale3b: upscale3bData,
     };
   })()`);
 
@@ -2901,7 +3237,45 @@ try {
     `SVGF 2.0 firefly clamp dimmed extended emissive light: raw=${d3a.emRawMean} vs dn=${d3a.emDnMean}`);
   console.log(`ok   Phase 3A SVGF 2.0 Denoiser verified (wall4spp rmse=${d3a.wallRawRmse}->${d3a.wallDnRmse} vs gt128=${d3a.wallGtMean}, cc=${d3a.ccRawMean}/${d3a.ccDnMean}, passes=${d3a.passMeans.join('/')}, disocc=${d3a.orbDisoccMean}/${d3a.orbCtrlMean} rmse=${d3a.orbRmse}, em=${d3a.emRawMean}/${d3a.emDnMean})`);
 
-  console.log('\nALL 30 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
+  // Test 31: Phase 3B Native WebGPU Temporal Super-Resolution & Edge-Aware Upscaler
+  const u3b = res.upscale3b;
+  assert.strictEqual(u3b.err, '', `Unexpected WebGPU error in Phase 3B Upscaler: ${u3b.err}`);
+  assert.strictEqual(u3b.devLost, false, 'WebGPU device lost during Phase 3B Upscaler');
+  assert.strictEqual(u3b.defaultUpscaled, false);
+  assert.strictEqual(u3b.offUpscaled, false);
+  assert.strictEqual(u3b.offRenderW, 160);
+  assert.strictEqual(u3b.offRenderH, 90);
+  assert.ok(u3b.bypassMaxDiff <= 1 && u3b.bypassMeanDiff < 0.01,
+    `Upscale off bypass parity mismatch: maxDiff=${u3b.bypassMaxDiff}, meanDiff=${u3b.bypassMeanDiff}`);
+  assert.strictEqual(u3b.bUpscaled, true);
+  assert.strictEqual(u3b.bResW, 320);
+  assert.strictEqual(u3b.bResH, 180);
+  assert.strictEqual(u3b.bOutW, 640);
+  assert.strictEqual(u3b.bOutH, 360);
+  assert.strictEqual(u3b.bSharpNans, 0);
+  const bLinDrift = Math.abs(u3b.bSharpLin - u3b.bNatLin) / Math.max(u3b.bNatLin, 1e-4);
+  assert.ok(bLinDrift < 0.06, `Spatial EASU+RCAS linear energy drift vs native too high: natLin=${u3b.bNatLin}, upLin=${u3b.bSharpLin} (nat=${u3b.bNatMean}, up0=${u3b.bUp0Mean}, up=${u3b.bSharpMean})`);
+  const rcasShift = Math.abs(u3b.bSharpMean - u3b.bUp0Mean) / Math.max(u3b.bUp0Mean, 1);
+  assert.ok(rcasShift < 0.04, `RCAS brightness shift too high: up0=${u3b.bUp0Mean}, sharp=${u3b.bSharpMean}`);
+  assert.ok(u3b.edgeGradSharp >= u3b.edgeGradZero * 1.05,
+    `RCAS edge sharpness gain insufficient: zero=${u3b.edgeGradZero}, sharp=${u3b.edgeGradSharp}`);
+  assert.ok(u3b.emBarMean >= 240, `RCAS clipped HDR emissive bar: em=${u3b.emBarMean}`);
+  assert.ok(u3b.darkGuardMean <= 35, `Emissive bled or ringed into dark adjacent bar: guard=${u3b.darkGuardMean}`);
+  assert.ok(u3b.t6Rmse < u3b.sp1Rmse,
+    `Temporal Halton(2,3) subpixel super-resolution did not improve RMSE vs native GT: sp1=${u3b.sp1Rmse} vs t6=${u3b.t6Rmse}`);
+  const uOrbDiff = Math.abs(u3b.orbDisoccMean - u3b.orbCtrlMean) / Math.max(u3b.orbCtrlMean, 1);
+  assert.ok(u3b.orbCtrlMean > 40 && uOrbDiff < 0.08 && u3b.orbRmse < 8.5,
+    `Phase 3B fast-orbit disocclusion ghosting detected: disocc=${u3b.orbDisoccMean} (rmse=${u3b.orbRmse}) vs ref=${u3b.orbCtrlMean}`);
+  assert.strictEqual(u3b.out4kW, 3840);
+  assert.strictEqual(u3b.out4kH, 2160);
+  assert.strictEqual(u3b.in4kW, 1920);
+  assert.strictEqual(u3b.in4kH, 1080);
+  assert.strictEqual(u3b.up4k, true);
+  assert.strictEqual(u3b.di4k, true, '4K 1080p->4K Performance Mode must fit ReSTIR DI in iGPU VRAM');
+  assert.strictEqual(u3b.gi4k, true, '4K 1080p->4K Performance Mode must fit ReSTIR GI in iGPU VRAM');
+  console.log(`ok   Phase 3B Upscaler verified (bypassDiff=${u3b.bypassMaxDiff}/mean=${u3b.bypassMeanDiff}, grad=${u3b.edgeGradZero}->${u3b.edgeGradSharp}, temp6Rmse=${u3b.sp1Rmse}->${u3b.t6Rmse}, orbRmse=${u3b.orbRmse}, 4K=${u3b.in4kW}x${u3b.in4kH}->${u3b.out4kW}x${u3b.out4kH} DI=${u3b.di4k} GI=${u3b.gi4k} in ${u3b.ms4k}ms)`);
+
+  console.log('\nALL 31 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
   process.exitCode = 0;
 } catch (err) {
   console.error(err);

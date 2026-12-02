@@ -211,6 +211,9 @@ export class VideoExportManager {
           tonemap: options.rustTonemap || 'agx',
           tonemapLook: options.rustTonemapLook || options.tonemapLook || 'base',
           threads: options.rustThreads || 0,
+          upscale: options.upscale || 'off',
+          renderScale: options.renderScale ?? null,
+          upscaleSharpness: options.upscaleSharpness ?? 0.35,
         }
       : null;
     const colorGrade = options.colorGrade || null;
@@ -819,6 +822,9 @@ export class VideoExportManager {
     exposure = 1,
     tonemap = 'agx',
     tonemapLook = 'base',
+    upscale = 'off',
+    renderScale = null,
+    upscaleSharpness = 0.35,
     colorGrade = null,
     metadataText = null,
     metadataPosition = 'bottom',
@@ -867,6 +873,9 @@ export class VideoExportManager {
       exposure: Number.isFinite(exposure) ? exposure : (this.renderer?.toneMappingExposure || 1),
       tonemap,
       tonemapLook,
+      upscale,
+      renderScale,
+      upscaleSharpness,
       seed: useTemporal ? ((frameIdx + 1) * 131) : (fixedSeed ? 1 : (frameIdx + 1) * 97),
       signal,
       onChunkProgress,
