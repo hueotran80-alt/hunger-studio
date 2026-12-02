@@ -20,6 +20,7 @@ import {
   modifyGeometrySync,
 } from '../core/geometry/parametric-cad.js';
 import { inspectSceneBudget } from '../core/scene-budget.js';
+import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
 
 const send = self.postMessage.bind(self);
 const deny = () => {
@@ -937,6 +938,26 @@ class WorkerStudio {
   createPBRMaterial(presetId, overrides = {}) {
     return buildPBRPresetMaterial(THREE, presetId, overrides);
   }
+  calibratePBR(spec, options = {}) {
+    return calibratePBR(spec, options);
+  }
+  validatePBRMaterial(target, options = {}) {
+    const obj = typeof target === 'string' ? this.getObject(target) : target;
+    const entries = [];
+    const inspect = (material, geometry) => entries.push({ material: material.name || material.type, ...validatePBRMaterial(material, geometry, options) });
+    if (obj?.isMaterial) inspect(obj, options.geometry || null);
+    else obj?.traverse?.((object) => {
+      if (!object.isMesh && !object.isInstancedMesh) return;
+      for (const material of (Array.isArray(object.material) ? object.material : [object.material])) if (material) inspect(material, object.geometry);
+    });
+    return {
+      ok: entries.length > 0 && entries.every(entry => entry.ok),
+      errors: entries.flatMap(entry => entry.errors),
+      warnings: entries.flatMap(entry => entry.warnings),
+      checks: entries.reduce((sum, entry) => sum + entry.checks, 0),
+      materials: entries,
+    };
+  }
 
   getCreatedObjects() { return [...createdObjects]; }
   getObject(nameOrUuid) {
@@ -995,6 +1016,9 @@ class WorkerStudio {
   async createRiggedMannequin(options = {}) { return adoptAsset('studio.createRiggedMannequin', [options]); }
 
   addCamera(options = {}) { queueLive('studio.addCamera', [options]); return new THREE.PerspectiveCamera(options.fov ?? 50, 1, 0.1, 1000); }
+  applyLookDevContract(contract, options = {}) { return queueLive('studio.applyLookDevContract', [contract, options]); }
+  setLightInfluence(target, enabled = true) { queueLive('studio.setLightInfluence', [target, Boolean(enabled)]); return Boolean(enabled); }
+  isolateLight(target, enabled = true) { queueLive('studio.isolateLight', [target, Boolean(enabled)]); return Boolean(enabled); }
   takeScreenshot() { queueLive('studio.takeScreenshot', []); return null; }
   renderVideo(options = {}) { return queueLiveAsync('studio.renderVideo', [options]); }
   recordDirectorWebM(options = {}) { return queueLiveAsync('studio.recordDirectorWebM', [options]); }

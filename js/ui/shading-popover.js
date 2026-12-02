@@ -371,6 +371,9 @@ export class ShadingPopoverUI {
       solidPill.classList.add('active');
     }
 
+    // Clear Flat proxy material before applying MatCap so original PBR materials are preserved cleanly
+    this.app?._setMeshFlatLighting?.(false);
+
     // Apply matcap
     this.matcapStudio.toggleMatCapMode(true, styleId);
     this._updateActiveMatCapUI(styleId);

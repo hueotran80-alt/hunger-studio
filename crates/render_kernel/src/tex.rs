@@ -1,7 +1,7 @@
-//! Texture atlas storage and bilinear sampler (sRGB LUT + repeat wrap).
+//! Texture atlas storage and bilinear sampler (sRGB LUT + per-texture UV transform + channel + repeat wrap).
 use crate::math::*;
 
-pub const TEX_META_STRIDE: usize = 4;
+pub const TEX_META_STRIDE: usize = 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TexMeta {
@@ -9,6 +9,15 @@ pub struct TexMeta {
     pub w: usize,
     pub h: usize,
     pub srgb: bool,
+    pub channel: u8,
+    /// Wrap mode per axis: 0 = Repeat, 1 = ClampToEdge, 2 = MirroredRepeat.
+    pub wrap_s: u8,
+    pub wrap_t: u8,
+    /// True when texture uses NearestFilter (point sampling instead of bilinear).
+    pub nearest: bool,
+    /// Affine 2D UV transform [e0, e1, e3, e4, e6, e7]:
+    /// u' = e0*u + e3*v + e6, v' = e1*u + e4*v + e7 (matches THREE.Texture.matrix).
+    pub uv_mat: [f32; 6],
 }
 
 pub struct TexStore {
@@ -44,14 +53,37 @@ impl TexStore {
         self.data = data.to_vec();
         self.metas.clear();
         self.metas.reserve(ntex);
+        let stride = if ntex > 0 && meta_words.len() >= ntex * TEX_META_STRIDE {
+            TEX_META_STRIDE
+        } else {
+            4
+        };
         for i in 0..ntex {
-            let b = i * TEX_META_STRIDE;
+            let b = i * stride;
             if b + 3 >= meta_words.len() { break; }
+            let flags = meta_words[b + 3];
+            let uv_mat = if stride == TEX_META_STRIDE {
+                [
+                    f32::from_bits(meta_words[b + 4]),
+                    f32::from_bits(meta_words[b + 5]),
+                    f32::from_bits(meta_words[b + 6]),
+                    f32::from_bits(meta_words[b + 7]),
+                    f32::from_bits(meta_words[b + 8]),
+                    f32::from_bits(meta_words[b + 9]),
+                ]
+            } else {
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            };
             self.metas.push(TexMeta {
                 offset: meta_words[b] as usize,
                 w: meta_words[b + 1] as usize,
                 h: meta_words[b + 2] as usize,
-                srgb: (meta_words[b + 3] & 1) != 0,
+                srgb: (flags & 1) != 0,
+                channel: ((flags >> 1) & 7) as u8,
+                wrap_s: ((flags >> 4) & 3) as u8,
+                wrap_t: ((flags >> 6) & 3) as u8,
+                nearest: (flags & 256) != 0,
+                uv_mat,
             });
         }
     }
@@ -70,15 +102,47 @@ impl TexStore {
         ]
     }
 
-    /// Bilinear sample with repeat wrap; row 0 corresponds to v = 0.
-    #[inline]
-    pub fn sample(&self, tex_id: i32, u: f32, v: f32) -> Option<[f32; 4]> {
-        if tex_id < 0 { return None; }
-        let meta = self.metas.get(tex_id as usize)?;
+    #[inline(always)]
+    fn wrap_uv(t: f32, mode: u8) -> f32 {
+        match mode {
+            1 => t.clamp(0.0, 1.0), // ClampToEdgeWrapping
+            2 => {
+                // MirroredRepeatWrapping
+                let m = (t * 0.5).rem_euclid(1.0) * 2.0;
+                if m <= 1.0 { m } else { 2.0 - m }
+            }
+            _ => t - t.floor(), // RepeatWrapping
+        }
+    }
+
+    #[inline(always)]
+    fn wrap_texel(idx: isize, dim: isize, mode: u8) -> usize {
+        match mode {
+            1 => idx.clamp(0, dim - 1) as usize,
+            2 => {
+                let p = dim * 2;
+                let m = idx.rem_euclid(p);
+                (if m < dim { m } else { p - 1 - m }) as usize
+            }
+            _ => idx.rem_euclid(dim) as usize,
+        }
+    }
+
+    #[inline(always)]
+    fn sample_meta(&self, meta: &TexMeta, u: f32, v: f32) -> Option<[f32; 4]> {
         if meta.w == 0 || meta.h == 0 { return None; }
         let lut = if meta.srgb { &self.srgb_lut } else { &self.lin_lut };
-        let uu = u - u.floor();
-        let vv = v - v.floor();
+        let tu = meta.uv_mat[0] * u + meta.uv_mat[2] * v + meta.uv_mat[4];
+        let tv = meta.uv_mat[1] * u + meta.uv_mat[3] * v + meta.uv_mat[5];
+        let uu = Self::wrap_uv(tu, meta.wrap_s);
+        let vv = Self::wrap_uv(tv, meta.wrap_t);
+        let w = meta.w as isize;
+        let h = meta.h as isize;
+        if meta.nearest {
+            let nx = Self::wrap_texel((uu * meta.w as f32).floor() as isize, w, meta.wrap_s);
+            let ny = Self::wrap_texel((vv * meta.h as f32).floor() as isize, h, meta.wrap_t);
+            return Some(self.fetch(meta, nx, ny, lut));
+        }
         let fx = uu * meta.w as f32 - 0.5;
         let fy = vv * meta.h as f32 - 0.5;
         let x0i = fx.floor() as isize;
@@ -86,12 +150,10 @@ impl TexStore {
         let tx = fx - x0i as f32;
         let ty = fy - y0i as f32;
 
-        let w = meta.w as isize;
-        let h = meta.h as isize;
-        let x0 = x0i.rem_euclid(w) as usize;
-        let x1 = (x0i + 1).rem_euclid(w) as usize;
-        let y0 = y0i.rem_euclid(h) as usize;
-        let y1 = (y0i + 1).rem_euclid(h) as usize;
+        let x0 = Self::wrap_texel(x0i, w, meta.wrap_s);
+        let x1 = Self::wrap_texel(x0i + 1, w, meta.wrap_s);
+        let y0 = Self::wrap_texel(y0i, h, meta.wrap_t);
+        let y1 = Self::wrap_texel(y0i + 1, h, meta.wrap_t);
 
         let c00 = self.fetch(meta, x0, y0, lut);
         let c10 = self.fetch(meta, x1, y0, lut);
@@ -110,9 +172,32 @@ impl TexStore {
         ])
     }
 
+    /// Bilinear sample with per-texture UV transform & repeat wrap; row 0 corresponds to v = 0.
+    #[inline]
+    pub fn sample(&self, tex_id: i32, u: f32, v: f32) -> Option<[f32; 4]> {
+        if tex_id < 0 { return None; }
+        let meta = self.metas.get(tex_id as usize)?;
+        self.sample_meta(meta, u, v)
+    }
+
+    /// Sample selecting `uv1` when the texture's channel == 1, otherwise `uv0`.
+    #[inline]
+    pub fn sample_pair(&self, tex_id: i32, uv0: (f32, f32), uv1: (f32, f32)) -> Option<[f32; 4]> {
+        if tex_id < 0 { return None; }
+        let meta = self.metas.get(tex_id as usize)?;
+        let (u, v) = if meta.channel == 1 { uv1 } else { uv0 };
+        self.sample_meta(meta, u, v)
+    }
+
     #[inline]
     pub fn sample_rgb(&self, tex_id: i32, u: f32, v: f32) -> Option<V3> {
         let c = self.sample(tex_id, u, v)?;
+        Some(v3(c[0], c[1], c[2]))
+    }
+
+    #[inline]
+    pub fn sample_rgb_pair(&self, tex_id: i32, uv0: (f32, f32), uv1: (f32, f32)) -> Option<V3> {
+        let c = self.sample_pair(tex_id, uv0, uv1)?;
         Some(v3(c[0], c[1], c[2]))
     }
 }

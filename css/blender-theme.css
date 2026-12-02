@@ -1930,7 +1930,22 @@ body.sculpt-mode-active #btn-vp-snap {
   -webkit-appearance: none;
   background: var(--b-bg-input);
   border-radius: 2px;
-  outline: none;
+}
+
+.prop-slider:focus-visible,
+.dock-tab:focus-visible,
+.material-card:focus-visible,
+.prop-tab-btn:focus-visible,
+.prop-color-input:focus-visible,
+.prop-checkbox:focus-visible,
+.prop-select:focus-visible,
+.sg-node:focus-visible,
+.sg-socket:focus-visible,
+.blender-properties-panel input[type="file"]:focus-visible,
+.blender-properties-panel select:focus-visible,
+.blender-properties-panel button:focus-visible {
+  outline: 2px solid var(--b-accent-blue, #4772b3);
+  outline-offset: 2px;
 }
 
 .prop-slider::-webkit-slider-thumb {

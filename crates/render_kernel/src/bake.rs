@@ -169,6 +169,7 @@ pub fn bake_rows(
 
                         // Optional high-to-low raycast along -low_n when cage_offset > 0
                         let (mut eval_p, mut eval_n) = (low_p, low_n);
+                        let mut hit_tri_bary: Option<(usize, f32, f32)> = None;
                         if cage_offset > 0.0 {
                             let max_ray = (cage_offset * 3.0).max(max_dist);
                             let cast_origin = low_p + low_n * cage_offset;
@@ -177,6 +178,7 @@ pub fn bake_rows(
                                 hit_opt = scene.bvh.intersect(low_p - low_n * (cage_offset * 0.5), low_n, max_ray);
                             }
                             if let Some(hit) = hit_opt {
+                                hit_tri_bary = Some((hit.tri as usize, hit.u, hit.v));
                                 let hg = &scene.bvh.tris[hit.tri as usize];
                                 let ha = &scene.bvh.attrs[hit.tri as usize];
                                 let hw0 = 1.0 - hit.u - hit.v;
@@ -259,15 +261,29 @@ pub fn bake_rows(
                                 [v, v, v, 255]
                             }
                             _ => {
-                                // BAKE_COMBINED: evaluate surface material direct lights + 1-bounce GI + ambient env
-                                let mut mat = scene.mats.first().copied().unwrap_or_default();
+                                // BAKE_COMBINED: resolve exact triangle & material (multi-material, textures, vcols, ShaderGraph)
+                                let resolved_hit = hit_tri_bary.or_else(|| {
+                                    let probe = (scene.eps * 8.0).max(1e-4);
+                                    scene
+                                        .bvh
+                                        .intersect(eval_p + eval_n * probe, -eval_n, probe * 4.0)
+                                        .or_else(|| scene.bvh.intersect(eval_p - eval_n * probe, eval_n, probe * 4.0))
+                                        .map(|h| (h.tri as usize, h.u, h.v))
+                                });
+                                let (mut mat, shade_n, shade_n_cc, st1, st2) = if let Some((ti, hu, hv)) = resolved_hit {
+                                    let ha = &scene.bvh.attrs[ti];
+                                    scene.eval_material_hit(ti, ha, hu, hv, eval_n, eval_n, eval_n)
+                                } else {
+                                    (scene.mats.first().copied().unwrap_or_default(), eval_n, eval_n, t1, t2)
+                                };
                                 mat.metal = mat.metal.min(0.95);
-                                let sh = Shade::new(&mat, eval_n, t1, t2, eval_n);
+                                let sh = Shade::new(&mat, shade_n, st1, st2, shade_n_cc, shade_n);
                                 let origin = eval_p + eval_n * scene.eps;
-                                let (eb1, eb2) = basis(eval_n);
+                                let (eb1, eb2) = basis(shade_n);
                                 let p_params = RenderParams {
                                     spp,
                                     seed: 0xBA4E_0001,
+                                    sample_offset: 0,
                                     max_bounces: 2,
                                     clamp: 10.0,
                                     adaptive_threshold: 0.0,
@@ -275,13 +291,13 @@ pub fn bake_rows(
                                 let mut sum_rad = V3::ZERO;
                                 for s in 0..spp {
                                     let mut rng = Sampler::new(gx as u32, gy as u32, s, 0x517C_C1B7);
-                                    // Direct illumination + emissive
-                                    let mut li = mat.emit + scene.direct(eval_p, &sh, eval_n, &mut rng);
+                                    // Direct illumination + emissive (includes lightMap indirect irradiance)
+                                    let mut li = mat.emit + scene.direct(eval_p, eval_n, &sh, shade_n, &mut rng);
                                     // 1-bounce indirect sky / scene radiance
                                     let (u1, u2) = rng.f2();
-                                    let indir = cosine_hemisphere(eb1, eb2, eval_n, u1, u2);
+                                    let indir = cosine_hemisphere(eb1, eb2, shade_n, u1, u2);
                                     let smp = scene.trace(origin, indir, &mut rng, &p_params);
-                                    li = li + mat.base.mulv(smp.rad);
+                                    li = li + mat.base.mulv(smp.rad) * mat.ao_factor;
                                     sum_rad = sum_rad + li;
                                 }
                                 let avg = sum_rad / spp as f32;

@@ -19,6 +19,23 @@
 import * as THREE from 'three';
 import { createProceduralHdriTexture } from '../render/procedural-hdri.js';
 
+const FOG_VISIBILITY_CONSTANT = 3.912;
+
+function fogDensityFromFar(far) {
+  const distance = Math.max(1, Number(far) || 1);
+  return Math.max(0.002, Math.min(0.15, FOG_VISIBILITY_CONSTANT / distance));
+}
+
+function normalizeFogDensity(params) {
+  const density = Number(params.density);
+  if (!Number.isFinite(density) || density <= 0) return;
+  const clamped = Math.max(0.002, Math.min(0.15, density));
+  const far = Math.max(10, Math.min(2000, FOG_VISIBILITY_CONSTANT / clamped));
+  params.density = clamped;
+  params.far = far;
+  params.near = Math.max(1, Math.min(far - 1, far * 0.15));
+}
+
 export class EnvironmentStudio {
   /**
    * @param {Object} options
@@ -32,6 +49,7 @@ export class EnvironmentStudio {
     this.camera = options.camera;
     this.renderer = options.renderer || null;
     this.lights = options.lights || null;
+    this.engine = options.engine || null;
 
     // Default background color (Blender dark gray)
     this.defaultBgColor = new THREE.Color(0x282828);
@@ -149,7 +167,8 @@ export class EnvironmentStudio {
     this.fogParams = {
       color: '#282828',
       near: 35,
-      far: 190
+      far: 190,
+      density: fogDensityFromFar(190)
     };
 
     // =========================================================================
@@ -509,14 +528,24 @@ export class EnvironmentStudio {
         this.scene.backgroundIntensity = this.environmentIntensity;
       }
 
-      // envMapIntensity is a WebGL uniform — update cleanly without setting m.needsUpdate = true
+      // envMapIntensity is a WebGL uniform — scale relative to each material's base multiplier
+      // so artist-authored per-material envMapIntensity overrides (e.g. glass vs matte cloth) survive.
       this.scene.traverse((child) => {
         if (child.isMesh && child.material) {
           const mats = Array.isArray(child.material) ? child.material : [child.material];
           for (let i = 0; i < mats.length; i++) {
             const m = mats[i];
             if (m && (m.isMeshStandardMaterial || m.isMeshPhysicalMaterial)) {
-              m.envMapIntensity = this.environmentIntensity;
+              m.userData = m.userData || {};
+              if (!Number.isFinite(m.userData._baseEnvMapIntensity)) {
+                const prevGlobal = Number.isFinite(m.userData._lastGlobalEnvIntensity) && m.userData._lastGlobalEnvIntensity > 1e-6
+                  ? m.userData._lastGlobalEnvIntensity
+                  : 1.0;
+                const current = Number.isFinite(m.envMapIntensity) ? m.envMapIntensity : 1.0;
+                m.userData._baseEnvMapIntensity = current / prevGlobal;
+              }
+              m.envMapIntensity = m.userData._baseEnvMapIntensity * this.environmentIntensity;
+              m.userData._lastGlobalEnvIntensity = this.environmentIntensity;
             }
           }
         }
@@ -562,6 +591,15 @@ export class EnvironmentStudio {
     this._emit('environmentChanged', { type: 'rotation', rotation: this.environmentRotation });
   }
 
+  _requestEngineRender(dirtyShadow = false) {
+    const eng = this.engine || (typeof window !== 'undefined' && window.engine?.environmentStudio === this ? window.engine : null);
+    if (dirtyShadow) {
+      if (typeof eng?.markShadowDirty === 'function') eng.markShadowDirty();
+      else if (this.renderer?.shadowMap) this.renderer.shadowMap.needsUpdate = true;
+    }
+    eng?.requestRender?.();
+  }
+
   /**
    * Renders a UV-shifted equirectangular HDR texture + PMREM on WebGL so HDRI Y-rotation
    * visibly updates both IBL reflections and background in Three.js r160.
@@ -590,6 +628,9 @@ export class EnvironmentStudio {
         });
         this._rotatedEquirectTarget.texture.mapping = THREE.EquirectangularReflectionMapping;
       }
+      if (this.scene?.userData) {
+        this.scene.userData._rotatedEquirectTarget = this._rotatedEquirectTarget;
+      }
 
       if (!this._rotScene) {
         this._rotCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -597,18 +638,15 @@ export class EnvironmentStudio {
           uniforms: {
             tSource: { value: null },
             uShift: { value: 0 },
-            uFlipY: { value: 0 },
           },
           vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
           fragmentShader: `
             uniform sampler2D tSource;
             uniform float uShift;
-            uniform float uFlipY;
             varying vec2 vUv;
             void main() {
               float u = fract(vUv.x - uShift);
-              float v = mix(vUv.y, 1.0 - vUv.y, uFlipY);
-              gl_FragColor = texture2D(tSource, vec2(u, v));
+              gl_FragColor = texture2D(tSource, vec2(u, vUv.y));
             }
           `,
           depthTest: false,
@@ -623,16 +661,24 @@ export class EnvironmentStudio {
 
       this._rotMat.uniforms.tSource.value = rawTex;
       this._rotMat.uniforms.uShift.value = rad / (Math.PI * 2.0);
-      this._rotMat.uniforms.uFlipY.value = rawTex.flipY ? 1.0 : 0.0;
 
       const prevTarget = renderer.getRenderTarget();
       const prevAutoClear = renderer.autoClear;
-      renderer.setRenderTarget(this._rotatedEquirectTarget);
-      renderer.autoClear = false;
-      renderer.clear();
-      renderer.render(this._rotScene, this._rotCam);
-      renderer.autoClear = prevAutoClear;
-      renderer.setRenderTarget(prevTarget);
+      const prevScissorTest = typeof renderer.getScissorTest === 'function' ? renderer.getScissorTest() : false;
+      const prevViewport = typeof renderer.getViewport === 'function' ? renderer.getViewport(new THREE.Vector4()) : null;
+      try {
+        renderer.setScissorTest?.(false);
+        renderer.setViewport?.(0, 0, w, h);
+        renderer.setRenderTarget(this._rotatedEquirectTarget);
+        renderer.autoClear = false;
+        renderer.clear();
+        renderer.render(this._rotScene, this._rotCam);
+      } finally {
+        renderer.autoClear = prevAutoClear;
+        renderer.setRenderTarget(prevTarget);
+        if (prevViewport) renderer.setViewport?.(prevViewport);
+        renderer.setScissorTest?.(prevScissorTest);
+      }
 
       if (this._rotatedPmremTarget) {
         try { this._rotatedPmremTarget.dispose(); } catch (_) {}
@@ -1143,7 +1189,7 @@ export class EnvironmentStudio {
       }
       // Restore background
       if (this.showHdriBackground && this.hdriEnabled) {
-        const envMap = this._envMapCache.get(this.currentHdriPreset);
+        const envMap = this._activeEnvMap || this.customHdrTexture || this._envMapCache.get(this.currentHdriPreset);
         if (envMap) this.scene.background = envMap;
       } else if (!this.fogEnabled) {
         this.scene.background = this.defaultBgColor.clone();
@@ -1197,25 +1243,30 @@ export class EnvironmentStudio {
       if (u.mieDirectionalG) u.mieDirectionalG.value = this.skyParams.mieDirectionalG;
     }
 
-    // Synchronize KeyLight / Sun Light in Scene
+    // Synchronize KeyLight / Sun Light in Scene preserving target radius
     if (this.lights && this.lights.keyLight) {
-      const dist = 30;
-      this.lights.keyLight.position.copy(sunDirection).multiplyScalar(dist);
+      const kl = this.lights.keyLight;
+      const targetPos = kl.target ? kl.target.position : new THREE.Vector3(0, 0, 0);
+      const curDist = kl.position.distanceTo(targetPos);
+      const dist = Number.isFinite(curDist) && curDist > 0.1 ? curDist : 30;
+      kl.position.copy(targetPos).addScaledVector(sunDirection, dist);
+      kl.updateMatrixWorld?.(true);
+      kl.target?.updateMatrixWorld?.(true);
 
       if (elevation <= 2) {
-        this.lights.keyLight.color.setHex(0xff5522);
-        this.lights.keyLight.intensity = 0.8;
+        kl.color.setHex(0xff5522);
+        kl.intensity = 0.8;
       } else if (elevation < 15) {
         const t = (elevation - 2) / 13;
-        this.lights.keyLight.color.lerpColors(new THREE.Color(0xff6622), new THREE.Color(0xffaa44), t);
-        this.lights.keyLight.intensity = 1.3;
+        kl.color.lerpColors(new THREE.Color(0xff6622), new THREE.Color(0xffaa44), t);
+        kl.intensity = 1.3;
       } else if (elevation < 45) {
         const t = (elevation - 15) / 30;
-        this.lights.keyLight.color.lerpColors(new THREE.Color(0xffbb66), new THREE.Color(0xfff5ea), t);
-        this.lights.keyLight.intensity = 1.8;
+        kl.color.lerpColors(new THREE.Color(0xffbb66), new THREE.Color(0xfff5ea), t);
+        kl.intensity = 1.8;
       } else {
-        this.lights.keyLight.color.setHex(0xffffff);
-        this.lights.keyLight.intensity = 2.0;
+        kl.color.setHex(0xffffff);
+        kl.intensity = 2.0;
       }
     }
 
@@ -1228,6 +1279,7 @@ export class EnvironmentStudio {
         this.lights.ambient.intensity = 0.45;
       }
     }
+    this._requestEngineRender(true);
   }
 
   /**
@@ -1345,7 +1397,10 @@ export class EnvironmentStudio {
    */
   enableFog(enabled, params = {}) {
     this.fogEnabled = !!enabled;
-    Object.assign(this.fogParams, params);
+    const normalized = { ...params };
+    normalizeFogDensity(normalized);
+    Object.assign(this.fogParams, normalized);
+    if (!Number.isFinite(this.fogParams.density)) this.fogParams.density = fogDensityFromFar(this.fogParams.far);
 
     if (this.fogEnabled) {
       const fogColor = new THREE.Color(this.fogParams.color);
@@ -1361,6 +1416,7 @@ export class EnvironmentStudio {
       }
     }
 
+    this._requestEngineRender();
     this._emit('environmentChanged', { type: 'fog', enabled: this.fogEnabled });
   }
 
@@ -1377,6 +1433,7 @@ export class EnvironmentStudio {
     this.fogParams.color = preset.color;
     this.fogParams.near = preset.near;
     this.fogParams.far = preset.far;
+    this.fogParams.density = fogDensityFromFar(preset.far);
 
     this.enableFog(true, this.fogParams);
 
@@ -1392,17 +1449,20 @@ export class EnvironmentStudio {
    * @param {Object} params { color, near, far }
    */
   updateFog(params = {}) {
-    Object.assign(this.fogParams, params);
+    const normalized = { ...params };
+    normalizeFogDensity(normalized);
+    Object.assign(this.fogParams, normalized);
     if (this.fogEnabled && this.scene.fog) {
-      if (params.color !== undefined) {
-        const col = new THREE.Color(params.color);
+      if (normalized.color !== undefined) {
+        const col = new THREE.Color(normalized.color);
         this.scene.fog.color.copy(col);
         if (!this.skyEnabled && !this.showHdriBackground) {
           this.scene.background = col.clone();
         }
       }
-      if (params.near !== undefined) this.scene.fog.near = Number(params.near);
-      if (params.far !== undefined) this.scene.fog.far = Number(params.far);
+      if (normalized.near !== undefined) this.scene.fog.near = Number(normalized.near);
+      if (normalized.far !== undefined) this.scene.fog.far = Number(normalized.far);
+      this._requestEngineRender();
     }
   }
 
@@ -1579,6 +1639,7 @@ export class EnvironmentStudio {
       }
     }
 
+    this._requestEngineRender();
     this._emit('environmentChanged', { type: 'backdrop', enabled: this.backdropEnabled });
   }
 
@@ -1595,7 +1656,9 @@ export class EnvironmentStudio {
       if (mesh.visible) mesh.visible = false;
       return;
     }
-    const p = camera.position;
+    const p = typeof camera.getWorldPosition === 'function'
+      ? camera.getWorldPosition(this._backdropCamWorldPos || (this._backdropCamWorldPos = new THREE.Vector3()))
+      : camera.position;
     const behindWall = p.z < -4;                // wall front face points +Z, curve starts near z=-18
     const outsideSide = Math.abs(p.x) > 55;      // beyond the 120-wide wall
     const tooHigh = p.y > 90;
@@ -1613,6 +1676,7 @@ export class EnvironmentStudio {
     if (this.backdropMesh && this.backdropMesh.material) {
       this.backdropMesh.material.color.set(colorHex);
       this.backdropMesh.material.roughness = roughness;
+      this._requestEngineRender();
     }
   }
 
@@ -1732,6 +1796,9 @@ export class EnvironmentStudio {
     if (this._rotatedEquirectTarget) {
       try { this._rotatedEquirectTarget.dispose(); } catch (_) {}
       this._rotatedEquirectTarget = null;
+    }
+    if (this.scene?.userData?._rotatedEquirectTarget) {
+      delete this.scene.userData._rotatedEquirectTarget;
     }
     if (this._rotScene) {
       this._rotScene.traverse((obj) => {

@@ -10,8 +10,8 @@ import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { WebMMuxer } from './webm-muxer.js';
 
 const H264_CANDIDATES = [
-  'avc1.640028', // High Profile, Level 4.0 (1080p)
   'avc1.64002a', // High Profile, Level 4.2 (1080p60)
+  'avc1.640028', // High Profile, Level 4.0 (1080p)
   'avc1.4d0028', // Main Profile, Level 4.0
   'avc1.42e01f', // Baseline Profile, Level 3.1
 ];
@@ -186,6 +186,11 @@ export class VideoEncoderClient {
     });
     const selectedCodec = mp4Match?.codec || null;
     const selectedHwMode = mp4Match?.hardwareAcceleration || 'no-preference';
+    if (!selectedCodec) {
+      console.warn('[VideoEncoderClient] No supported H.264 WebCodecs configuration found.');
+      this.dispose();
+      return;
+    }
 
     // 1. Initialize MP4 Muxer
     const muxerOptions = {
@@ -264,7 +269,7 @@ export class VideoEncoderClient {
     });
 
     try {
-      const codecToUse = selectedCodec || 'avc1.42e01f';
+      const codecToUse = selectedCodec;
       this.encoder.configure({
         codec: codecToUse,
         width: this.width,
@@ -425,8 +430,11 @@ export class VideoEncoderClient {
       }
 
       if (videoFrame) {
-        this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
-        videoFrame.close();
+        try {
+          this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
+        } finally {
+          videoFrame.close();
+        }
       }
     }
   }
@@ -500,8 +508,11 @@ export class VideoEncoderClient {
         timestamp,
         data: planar,
       });
-      this.audioEncoder.encode(audioData);
-      audioData.close();
+      try {
+        this.audioEncoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
     }
 
     return totalFrames;

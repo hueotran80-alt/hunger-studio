@@ -6,6 +6,7 @@
  */
 
 import * as THREE from 'three';
+import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
 import {
   flipYInPlace,
   computeFrameHash,
@@ -107,6 +108,8 @@ export class FrameSource {
     };
     if (usesPost && this.preset && this.preset !== raster.preset && typeof raster.setPreset === 'function') {
       raster.setPreset(this.preset);
+    } else if (!usesPost && raster && raster.preset !== 'fast' && typeof raster.setPreset === 'function') {
+      raster.setPreset('fast');
     }
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(this.width, this.height, false);
@@ -135,7 +138,7 @@ export class FrameSource {
     if (raster && raster.postProcessing && typeof raster.postProcessing.updateCameraAndScene === 'function' && state.camera) {
       raster.postProcessing.updateCameraAndScene(state.camera, state.scene || this.scene);
     }
-    if (this.preset && raster && state.preset !== raster.preset && typeof raster.setPreset === 'function') {
+    if (raster && state.preset && state.preset !== raster.preset && typeof raster.setPreset === 'function') {
       raster.setPreset(state.preset);
     }
   }
@@ -184,13 +187,14 @@ export class FrameSource {
       const camera = this.camera;
       const targetAspect = w / h;
       const previousAspect = camera && camera.isPerspectiveCamera ? camera.aspect : null;
+      const previousFov = camera && camera.isPerspectiveCamera ? camera.fov : null;
+      const previousView = camera?.view ? { ...camera.view } : null;
       const previousOrtho = camera && camera.isOrthographicCamera
         ? { left: camera.left, right: camera.right }
         : null;
 
       if (previousAspect !== null && previousAspect !== targetAspect) {
-        camera.aspect = targetAspect;
-        camera.updateProjectionMatrix();
+        applyCameraProjectionForAspect(camera, targetAspect);
       } else if (previousOrtho) {
         const halfH = (camera.top - camera.bottom) / 2;
         camera.left = -halfH * targetAspect;
@@ -204,10 +208,16 @@ export class FrameSource {
       if (typeof camera?.updateMatrixWorld === 'function') {
         camera.updateMatrixWorld(true);
       }
+      if (this.renderer?.shadowMap) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
 
       const prevBg = this.transparent ? this.scene?.background : undefined;
       const prevClearAlpha = this.transparent && typeof this.renderer.getClearAlpha === 'function'
         ? this.renderer.getClearAlpha()
+        : null;
+      const prevClearColor = this.transparent && typeof this.renderer.getClearColor === 'function'
+        ? this.renderer.getClearColor(new THREE.Color())
         : null;
 
       const fromComposer = this._usesPostProcessing() && !!this._postState;
@@ -215,7 +225,10 @@ export class FrameSource {
       try {
         if (this.transparent) {
           if (this.scene) this.scene.background = null;
-          if (typeof this.renderer.setClearAlpha === 'function') {
+          this.rasterRenderer?.postProcessing?.setDofSuppressed?.(true);
+          if (typeof this.renderer.setClearColor === 'function') {
+            this.renderer.setClearColor(0x000000, 0);
+          } else if (typeof this.renderer.setClearAlpha === 'function') {
             this.renderer.setClearAlpha(0);
           }
         }
@@ -308,12 +321,18 @@ export class FrameSource {
       } finally {
         if (this.transparent) {
           if (this.scene) this.scene.background = prevBg;
-          if (prevClearAlpha !== null && typeof this.renderer.setClearAlpha === 'function') {
+          this.rasterRenderer?.postProcessing?.setDofSuppressed?.(false);
+          this.rasterRenderer?.postProcessing?._syncDofWithCamera?.(camera);
+          if (prevClearColor !== null && typeof this.renderer.setClearColor === 'function') {
+            this.renderer.setClearColor(prevClearColor, prevClearAlpha ?? 1);
+          } else if (prevClearAlpha !== null && typeof this.renderer.setClearAlpha === 'function') {
             this.renderer.setClearAlpha(prevClearAlpha);
           }
         }
         if (previousAspect !== null && previousAspect !== targetAspect) {
           camera.aspect = previousAspect;
+          if (previousFov !== null) camera.fov = previousFov;
+          camera.view = previousView;
           camera.updateProjectionMatrix();
         } else if (previousOrtho) {
           camera.left = previousOrtho.left;

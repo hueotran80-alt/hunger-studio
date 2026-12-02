@@ -6,10 +6,14 @@ import { createAssetTools } from './agent-assets.js';
 import { createGeometryTools } from './agent-geometry.js';
 import { createAnimationTools } from './agent-animation.js';
 import { createTutorialTools } from './agent-tutorial.js';
+import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
+import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
+import { rehydrateShaderGraphIfPresent } from '../core/shader-compiler-three.js';
+import { getShaderGraphForMaterial } from '../core/shader-graph.js';
 
-const PBR = { baseColor: 'color', metalness: 'metalness', roughness: 'roughness', emissive: 'emissive', emissiveIntensity: 'emissiveIntensity', clearcoat: 'clearcoat', clearcoatRoughness: 'clearcoatRoughness', transmission: 'transmission', ior: 'ior', sheen: 'sheen', sheenRoughness: 'sheenRoughness', opacity: 'opacity' };
-const SLOTS = { baseColor: 'map', normal: 'normalMap', roughness: 'roughnessMap', metalness: 'metalnessMap', ao: 'aoMap', emissive: 'emissiveMap' };
-const MAT_SCALARS = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
+const PBR = { baseColor: 'color', metalness: 'metalness', roughness: 'roughness', emissive: 'emissive', emissiveIntensity: 'emissiveIntensity', specularIntensity: 'specularIntensity', clearcoat: 'clearcoat', clearcoatRoughness: 'clearcoatRoughness', transmission: 'transmission', ior: 'ior', sheen: 'sheen', sheenRoughness: 'sheenRoughness', sheenColor: 'sheenColor', opacity: 'opacity' };
+const SLOTS = { baseColor: 'map', normal: 'normalMap', roughness: 'roughnessMap', metalness: 'metalnessMap', ao: 'aoMap', emissive: 'emissiveMap', height: 'bumpMap' };
+const MAT_SCALARS = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'specularIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
 const MAT_COLORS = ['color', 'emissive', 'sheenColor'];
 
 export async function createAgent(app) {
@@ -112,26 +116,398 @@ export async function createAgent(app) {
     delete: async (id, opts = {}) => { const o = ctx.node(id); await ctx.requireConfirm('Delete object', o.name, opts); return ctx.mutate('Delete object', () => { ctx.detach(o); return { agentId: id, deleted: true }; }); },
     clear: async (opts = {}) => { await ctx.requireConfirm('Clear scene', 'Delete all user objects in the scene?', opts); return ctx.mutate('Clear scene', () => { const nodes = ctx.scan(); nodes.filter(o => !nodes.includes(o.parent)).forEach(ctx.detach); return { cleared: true }; }); }
   }, Object.fromEntries(['tree', 'find', 'info', 'select', 'focus', 'rename', 'delete', 'clear'].map(k => [k, { bucket: 'scene', write: k === 'rename' }])));
+  const getCameraManager = () => {
+    const cm = app.cameraManager || app.engine?.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null);
+    if (!cm) throw new AgentError('E_UNSUPPORTED', 'CameraManager is not available.');
+    return cm;
+  };
+  const getStudio = () => app.studio || (typeof window !== 'undefined' ? window.studio : null);
+  const toVec3Object = (value, field) => {
+    if (value === undefined || value === null) return undefined;
+    if (Array.isArray(value)) {
+      assertArg(value.length === 3 && value.every(Number.isFinite), `${field} must be [x,y,z] or {x,y,z}.`);
+      return { x: value[0], y: value[1], z: value[2] };
+    }
+    assertArg(typeof value === 'object' && Number.isFinite(value.x) && Number.isFinite(value.y) && Number.isFinite(value.z), `${field} must be [x,y,z] or {x,y,z}.`);
+    return { x: value.x, y: value.y, z: value.z };
+  };
+  const resolveCameraEntry = (cm, id) => {
+    const o = ctx.node(id);
+    const entry = cm.getCameraEntry?.(o);
+    if (!entry?.group || !entry?.camera) {
+      throw new AgentError('E_INVALID_ARG', `Object '${id}' is not a scene camera.`, 'Use agent.camera.list() to inspect scene cameras.');
+    }
+    return entry;
+  };
+  const camera = namespace('camera', {
+    list: () => {
+      const cm = getCameraManager();
+      const activeObj = cm.getActiveCameraObject?.() || null;
+      return (cm.cameras || []).filter((entry) => entry?.group && entry?.camera).map((entry) => ({
+        agentId: ctx.ids.assign(entry.group),
+        name: entry.group.name,
+        active: entry.group === activeObj,
+        lookingThrough: cm.lookingThrough === entry.group,
+        position: vec(entry.group.getWorldPosition(new THREE.Vector3())),
+        optics: cm.getOptics?.(entry) || null,
+        near: entry.camera.near,
+        far: entry.camera.far
+      }));
+    },
+    create: (opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const cm = getCameraManager();
+      const createOpts = {};
+      if (opts.name !== undefined) {
+        assertArg(typeof opts.name === 'string' && opts.name.trim().length > 0 && opts.name.length <= 200, 'name must be 1–200 characters.');
+        createOpts.name = opts.name.trim();
+      }
+      const pos = toVec3Object(opts.position, 'position');
+      if (pos) createOpts.position = pos;
+      const target = toVec3Object(opts.target, 'target');
+      if (target) createOpts.target = target;
+      if (opts.focalLength !== undefined || opts.focalLengthMm !== undefined) createOpts.focalLength = opts.focalLength ?? opts.focalLengthMm;
+      if (opts.fov !== undefined) createOpts.fov = opts.fov;
+      if (opts.sensorWidth !== undefined || opts.sensorWidthMm !== undefined) createOpts.sensorWidth = opts.sensorWidth ?? opts.sensorWidthMm;
+      if (opts.sensorHeight !== undefined || opts.sensorHeightMm !== undefined) createOpts.sensorHeight = opts.sensorHeight ?? opts.sensorHeightMm;
+      if (opts.sensorFit !== undefined) createOpts.sensorFit = opts.sensorFit;
+      if (opts.shiftX !== undefined) createOpts.shiftX = opts.shiftX;
+      if (opts.shiftY !== undefined) createOpts.shiftY = opts.shiftY;
+      if (opts.focusDistance !== undefined) createOpts.focusDistance = opts.focusDistance;
+      if (opts.apertureFstop !== undefined) createOpts.apertureFstop = opts.apertureFstop;
+      if (opts.dof !== undefined || opts.dofEnabled !== undefined) createOpts.dof = Boolean(opts.dof ?? opts.dofEnabled);
+      if (opts.frameFillRatio !== undefined) createOpts.frameFillRatio = opts.frameFillRatio;
+      if (opts.near !== undefined) {
+        assertArg(Number.isFinite(opts.near) && opts.near > 0, 'near must be a positive finite number.');
+        createOpts.near = opts.near;
+      }
+      if (opts.far !== undefined) {
+        assertArg(Number.isFinite(opts.far) && opts.far > 0, 'far must be a positive finite number.');
+        createOpts.far = opts.far;
+      }
+      if ((createOpts.near ?? 0.1) >= (createOpts.far ?? 2000)) {
+        throw new AgentError('E_INVALID_ARG', 'far clipping plane must be greater than near.');
+      }
+      if (opts.makeActive !== undefined) createOpts.makeActive = Boolean(opts.makeActive);
+      const group = cm.createCamera(createOpts);
+      if (!group) throw new AgentError('E_UNSUPPORTED', 'Failed to create camera.');
+      const entry = cm.getCameraEntry?.(group);
+      ctx.changed();
+      return {
+        agentId: ctx.ids.assign(group),
+        name: group.name,
+        active: cm.getActiveCameraObject?.() === group,
+        optics: entry ? (cm.getOptics?.(entry) || null) : null
+      };
+    },
+    configure: (id, opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const cm = getCameraManager();
+      const entry = resolveCameraEntry(cm, id);
+      const studio = getStudio();
+      if (studio && typeof studio.configureCamera === 'function' && (typeof window === 'undefined' || window.cameraManager === cm)) {
+        const configured = studio.configureCamera(entry.group, opts);
+        if (!configured) throw new AgentError('E_INVALID_ARG', 'Invalid camera configuration.', 'Check near/far clipping planes and optical ranges.');
+        ctx.changed();
+        const cfg = studio.getCameraConfiguration?.(entry.group) || { ...(cm.getOptics?.(entry) || {}), near: entry.camera.near, far: entry.camera.far };
+        return { agentId: ctx.ids.assign(entry.group), name: entry.group.name, ...cfg };
+      }
+      let near = entry.camera.near;
+      let far = entry.camera.far;
+      if (opts.near !== undefined) {
+        assertArg(Number.isFinite(opts.near) && opts.near > 0, 'near must be a positive finite number.');
+        near = Math.max(0.001, opts.near);
+      }
+      if (opts.far !== undefined) {
+        assertArg(Number.isFinite(opts.far) && opts.far > 0, 'far must be a positive finite number.');
+        far = opts.far;
+      }
+      assertArg(far > near, 'far clipping plane must be greater than near.');
+      const before = { ...(cm.getOptics?.(entry) || {}), near: entry.camera.near, far: entry.camera.far };
+      const applySnapshot = (snap) => {
+        cm.applyOptics?.(entry, snap, true);
+        entry.camera.near = snap.near;
+        entry.camera.far = snap.far;
+        entry.camera.updateProjectionMatrix();
+        entry.helper?.update?.();
+        ctx.changed();
+      };
+      cm.applyOptics?.(entry, opts, true);
+      entry.camera.near = near;
+      entry.camera.far = far;
+      entry.camera.updateProjectionMatrix();
+      entry.helper?.update?.();
+      const after = { ...(cm.getOptics?.(entry) || {}), near: entry.camera.near, far: entry.camera.far };
+      if (opts.recordHistory !== false && sm?.recordExecutedCommand && JSON.stringify(before) !== JSON.stringify(after)) {
+        sm.recordExecutedCommand({
+          description: opts.description || `Configure Camera: ${entry.group.name}`,
+          bytes: 0,
+          execute: () => applySnapshot(after),
+          undo: () => applySnapshot(before)
+        });
+      }
+      ctx.changed();
+      return { agentId: ctx.ids.assign(entry.group), name: entry.group.name, ...after };
+    },
+    setActive: (id) => {
+      const cm = getCameraManager();
+      const entry = resolveCameraEntry(cm, id);
+      if (!cm.setActiveCamera(entry.group)) throw new AgentError('E_INVALID_ARG', `Failed to set active camera '${id}'.`);
+      app.engine?.requestRender?.();
+      return { agentId: ctx.ids.assign(entry.group), name: entry.group.name, active: true };
+    },
+    frame: (id, targetId = null, opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const cm = getCameraManager();
+      const entry = resolveCameraEntry(cm, id);
+      const targetObj = targetId ? ctx.node(targetId) : null;
+      const framed = cm.frameSelection(entry, targetObj, { ...opts, recordHistory: false });
+      if (!framed) throw new AgentError('E_NOT_FOUND', 'No frameable target object or selection found.', 'Pass a targetId or select a mesh/group first.');
+      ctx.changed();
+      return {
+        agentId: ctx.ids.assign(entry.group),
+        name: entry.group.name,
+        targetId: targetObj ? ctx.ids.assign(targetObj) : null,
+        position: vec(entry.group.getWorldPosition(new THREE.Vector3())),
+        framed: true
+      };
+    },
+    lookThrough: (id = null) => {
+      const cm = getCameraManager();
+      if (id === null || id === undefined) {
+        const exited = Boolean(cm.exitCameraView?.());
+        app.engine?.requestRender?.();
+        return { lookingThrough: null, active: false, exited };
+      }
+      const entry = resolveCameraEntry(cm, id);
+      const entered = Boolean(cm.enterCameraView?.(entry.group));
+      if (!entered) throw new AgentError('E_UNSUPPORTED', `Failed to enter camera view for '${id}'.`);
+      app.engine?.requestRender?.();
+      return {
+        agentId: ctx.ids.assign(entry.group),
+        name: entry.group.name,
+        lookingThrough: ctx.ids.assign(entry.group),
+        active: true
+      };
+    }
+  }, {
+    list: { bucket: 'scene' },
+    create: { bucket: 'scene' },
+    configure: { bucket: 'scene' },
+    setActive: { bucket: 'scene' },
+    frame: { bucket: 'scene', write: true },
+    lookThrough: { bucket: 'scene' }
+  });
   const applyPbr = (m, patch) => {
     assertArg(patch && typeof patch === 'object' && !Array.isArray(patch), 'PBR patch must be an object.');
     for (const [key, value] of Object.entries(patch)) {
       const prop = PBR[key]; assertArg(prop, `Unsupported PBR property '${key}'.`, `Supported: ${Object.keys(PBR).join(', ')}`);
-      if (['color', 'emissive'].includes(prop)) { assertArg(typeof value === 'string' && /^#[\da-f]{6}$/i.test(value), `${key} must be #rrggbb.`); m[prop].set(value); }
-      else { assertArg(Number.isFinite(value), `${key} must be finite.`); assertArg(value >= 0 && (['ior', 'emissiveIntensity'].includes(key) || value <= 1), `${key} is outside its valid range.`); if (key === 'ior') assertArg(value >= 1 && value <= 2.333, 'ior must be 1–2.333.'); m[prop] = value; }
+      if (['color', 'emissive', 'sheenColor'].includes(prop)) { assertArg(typeof value === 'string' && /^#[\da-f]{6}$/i.test(value), `${key} must be #rrggbb.`); m[prop].set(value); }
+      else { assertArg(Number.isFinite(value), `${key} must be finite.`); assertArg(value >= 0 && (['ior', 'emissiveIntensity'].includes(key) || value <= 1), `${key} is outside its valid range.`); if (key === 'ior') assertArg(value >= 1 && value <= 2.5, 'ior must be 1–2.5.'); m[prop] = value; }
     }
-    m.transparent = m.opacity < 1; m.needsUpdate = true;
+    const sg = getShaderGraphForMaterial(m);
+    const graphUsesAlpha = Boolean(sg && (() => {
+      const bsdf = Array.from(sg.nodes.values()).find((n) => n.type === 'PrincipledBSDF');
+      return bsdf && (sg.getInputLink(bsdf.id, 'alpha') || (bsdf.props?.alpha !== undefined && Number(bsdf.props.alpha) < 0.999));
+    })());
+    const hasTransmission = (m.transmission ?? 0) > 0;
+    if ('opacity' in patch || 'transmission' in patch) {
+      m.transparent = (m.opacity < 1) || hasTransmission || graphUsesAlpha;
+    } else if (m.opacity < 1 || hasTransmission || graphUsesAlpha) {
+      m.transparent = true;
+    }
+    m.needsUpdate = true;
     return m;
+  };
+  const clonePhysicalMaterial = (source) => {
+    if (source?.isMeshPhysicalMaterial) {
+      const next = source.clone();
+      next.userData = { ...(source.userData || {}) };
+      rehydrateShaderGraphIfPresent(next, source);
+      return next;
+    }
+    if (source?.isMeshStandardMaterial) {
+      const leasedClone = source.clone();
+      const next = new THREE.MeshPhysicalMaterial();
+      THREE.MeshStandardMaterial.prototype.copy.call(next, leasedClone);
+      next.userData = { ...(source.userData || {}) };
+      textureLeaseRegistry.transfer(leasedClone, next);
+      leasedClone.dispose();
+      rehydrateShaderGraphIfPresent(next, source);
+      return next;
+    }
+    const next = new THREE.MeshPhysicalMaterial();
+    if (source) {
+      if (source.isMaterial && THREE.Material?.prototype?.copy) {
+        try {
+          THREE.Material.prototype.copy.call(next, source);
+        } catch (_) {}
+      }
+      for (const key of ['side', 'transparent', 'opacity', 'depthWrite', 'depthTest', 'alphaTest', 'alphaHash', 'polygonOffset', 'polygonOffsetFactor', 'polygonOffsetUnits', 'blending', 'dithering', 'fog', 'toneMapped', 'colorWrite', 'premultipliedAlpha', 'visible', 'name', 'map', 'normalMap', 'normalMapType', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap']) {
+        if (source[key] !== undefined) next[key] = source[key];
+      }
+      if (source.color) next.color.copy(source.color);
+      if (source.emissive) next.emissive.copy(source.emissive);
+      if (source.normalScale) next.normalScale.copy(source.normalScale);
+    }
+    next.userData = { ...(source?.userData || {}) };
+    rehydrateShaderGraphIfPresent(next, source);
+    return next;
+  };
+  const applyCalibratedSpec = (source, calibration, options) => {
+    const next = clonePhysicalMaterial(source);
+    const { colorLinear, transparent, ...patch } = calibration.spec;
+    applyPbr(next, patch);
+    if (colorLinear) next.color.setRGB(colorLinear[0], colorLinear[1], colorLinear[2]);
+    if (transparent !== undefined) next.transparent = transparent;
+    if (options.materialName !== undefined) {
+      assertArg(typeof options.materialName === 'string' && options.materialName.length > 0 && options.materialName.length <= 200, 'materialName must be 1–200 characters.');
+      next.name = options.materialName;
+    }
+    next.needsUpdate = true;
+    ctx.materials.assign(next);
+    return next;
+  };
+  const transformIngestTexture = async (source, slot, opts) => {
+    const invertGreen = slot === 'normal' && opts.normalConvention === 'directx';
+    const invertGloss = slot === 'roughness' && opts.roughnessMode === 'glossiness';
+    let texture = source.clone();
+    try {
+      if (invertGreen || invertGloss) {
+        assertArg(typeof document !== 'undefined' && typeof document.createElement === 'function', 'Pixel conversion requires the browser document.', 'Use an already-converted OpenGL/roughness texture.');
+        const image = source.image;
+        assertArg(image && image.width > 0 && image.height > 0, 'Source texture has no decodable image.');
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width; canvas.height = image.height;
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        assertArg(context, 'Could not create a 2D texture conversion context.');
+        context.drawImage(image, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+        for (let i = 0; i < pixels.data.length; i += 4) {
+          if (invertGreen) pixels.data[i + 1] = 255 - pixels.data[i + 1];
+          if (invertGloss) {
+            const roughness = 255 - pixels.data[i];
+            pixels.data[i] = roughness; pixels.data[i + 1] = roughness; pixels.data[i + 2] = roughness;
+          }
+        }
+        context.putImageData(pixels, 0, 0);
+        texture.dispose();
+        texture = new THREE.CanvasTexture(canvas);
+        texture.name = `${source.name || slot}_${invertGreen ? 'dx_to_gl' : 'gloss_to_rough'}`;
+        texture.wrapS = source.wrapS; texture.wrapT = source.wrapT;
+        texture.repeat.copy(source.repeat); texture.offset.copy(source.offset); texture.center.copy(source.center);
+        texture.rotation = source.rotation; texture.flipY = source.flipY;
+        texture.magFilter = source.magFilter; texture.minFilter = source.minFilter;
+        texture.generateMipmaps = source.generateMipmaps; texture.anisotropy = source.anisotropy;
+      }
+    } catch (error) {
+      texture.dispose();
+      throw error;
+    }
+    texture.channel = opts.uvChannel ?? source.channel ?? 0;
+    assertArg(Number.isInteger(texture.channel) && texture.channel >= 0 && texture.channel <= 3, 'uvChannel must be 0–3.');
+    const wraps = { repeat: THREE.RepeatWrapping, clamp: THREE.ClampToEdgeWrapping, mirror: THREE.MirroredRepeatWrapping };
+    if (opts.wrap) { assertArg(opts.wrap in wraps, 'wrap must be repeat/clamp/mirror.'); texture.wrapS = texture.wrapT = wraps[opts.wrap]; }
+    for (const prop of ['repeat', 'offset']) if (opts[prop]) {
+      assertArg(Array.isArray(opts[prop]) && opts[prop].length === 2 && opts[prop].every(Number.isFinite), `${prop} must be [u,v].`);
+      texture[prop].fromArray(opts[prop]);
+    }
+    if (opts.rotation !== undefined) {
+      assertArg(Number.isFinite(opts.rotation), 'rotation must be radians.');
+      assertArg(slot !== 'normal' || opts.rotation === 0, 'Tangent-space normal UV rotation must remain zero.');
+      texture.rotation = opts.rotation;
+    }
+    texture.flipY = opts.flipY ?? source.flipY;
+    texture.colorSpace = ['baseColor', 'emissive'].includes(slot) ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    texture.needsUpdate = true;
+    ctx.textures.assign(texture);
+    return texture;
   };
   const material = namespace('material', {
     create: (name, pbr = {}) => { const m = applyPbr(new THREE.MeshPhysicalMaterial(), pbr); m.name = String(name || 'Material'); return ctx.materials.assign(m); },
+    calibrate: (spec, options = {}) => calibratePBR(spec, options),
+    validate: (id, options = {}) => {
+      const object = ctx.mesh(id);
+      const results = ctx.materialsOf(object).map(material => validatePBRMaterial(material, object.geometry, options));
+      return {
+        ok: results.length > 0 && results.every(result => result.ok),
+        errors: results.flatMap(result => result.errors),
+        warnings: results.flatMap(result => result.warnings),
+        checks: results.reduce((sum, result) => sum + result.checks, 0),
+        materials: ctx.materialsOf(object).map((material, index) => ({ matId: ctx.materials.assign(material), name: material.name, ...results[index] })),
+      };
+    },
+    applySpec: (id, spec, options = {}) => {
+      const object = ctx.mesh(id);
+      assertArg(options && typeof options === 'object' && !Array.isArray(options), 'options must be an object.');
+      const calibration = calibratePBR(spec, options);
+      if (!calibration.ok) throw new AgentError('E_INVALID_ARG', `PBR calibration failed: ${calibration.issues.filter(issue => issue.severity === 'error').map(issue => issue.code).join(', ')}`, 'Correct the reported fields before applying.');
+      const source = object.userData?.__originalMaterial || object.material;
+      const sourceList = source ? (Array.isArray(source) ? source : [source]) : [];
+      const slotIndex = options.slotIndex ?? null;
+      if (slotIndex !== null) assertArg(Number.isInteger(slotIndex) && slotIndex >= 0 && slotIndex < Math.max(1, sourceList.length), 'slotIndex is outside the material slots.');
+      const nextList = sourceList.length ? sourceList.map((material, index) => slotIndex === null || slotIndex === index ? applyCalibratedSpec(material, calibration, options) : material) : [applyCalibratedSpec(null, calibration, options)];
+      ctx.setMaterials(object, nextList);
+      ctx.changed();
+      return { agentId: id, calibration, materials: info(id).materials };
+    },
+    ingest: async (id, maps, options = {}) => {
+      const object = ctx.mesh(id);
+      assertArg(maps && typeof maps === 'object' && !Array.isArray(maps) && Object.keys(maps).length > 0, 'maps must be a non-empty object of textureIds.');
+      assertArg(options && typeof options === 'object' && !Array.isArray(options), 'options must be an object.');
+      assertArg(!options.normalConvention || ['opengl', 'directx'].includes(options.normalConvention), 'normalConvention must be opengl or directx.');
+      assertArg(!options.roughnessMode || ['roughness', 'glossiness'].includes(options.roughnessMode), 'roughnessMode must be roughness or glossiness.');
+      if (options.materialName !== undefined) assertArg(typeof options.materialName === 'string' && options.materialName.length > 0 && options.materialName.length <= 200, 'materialName must be 1–200 characters.');
+      if (Object.values(maps).some(textureId => textureId !== null)) {
+        const uvChannel = options.uvChannel ?? 0;
+        assertArg(Number.isInteger(uvChannel) && uvChannel >= 0 && uvChannel <= 3, 'uvChannel must be 0–3.');
+        assertArg(object.geometry.getAttribute(uvChannel ? `uv${uvChannel}` : 'uv'), 'Requested UV channel does not exist.');
+      }
+      const created = [];
+      try {
+        const prepared = {};
+        for (const [slot, textureId] of Object.entries(maps)) {
+          const prop = SLOTS[slot]; assertArg(prop, `Unsupported map slot '${slot}'.`);
+          if (textureId === null) { prepared[prop] = null; continue; }
+          const source = ctx.textures.get(textureId);
+          assertArg(source, `Texture ${textureId} not found.`);
+          const texture = await transformIngestTexture(source, slot, options);
+          created.push(texture);
+          prepared[prop] = texture;
+        }
+        const source = object.userData?.__originalMaterial || object.material;
+        const sourceList = source ? (Array.isArray(source) ? source : [source]) : [];
+        const slotIndex = options.slotIndex ?? null;
+        if (slotIndex !== null) assertArg(Number.isInteger(slotIndex) && slotIndex >= 0 && slotIndex < Math.max(1, sourceList.length), 'slotIndex is outside the material slots.');
+        const bumpScale = options.bumpScale;
+        if (bumpScale !== undefined) assertArg(Number.isFinite(bumpScale) && bumpScale >= 0 && bumpScale <= 10, 'bumpScale must be in [0,10].');
+        const nextList = sourceList.length ? sourceList.map((material, index) => {
+          if (slotIndex !== null && slotIndex !== index) return material;
+          const next = clonePhysicalMaterial(material);
+          Object.assign(next, prepared);
+          if (bumpScale !== undefined) next.bumpScale = bumpScale;
+          if (options.materialName !== undefined) next.name = String(options.materialName);
+          next.needsUpdate = true;
+          ctx.materials.assign(next);
+          return next;
+        }) : [applyCalibratedSpec(null, calibratePBR({ baseColor: '#ffffff', metalness: 0, roughness: 0.5 }), options)];
+        if (!sourceList.length) Object.assign(nextList[0], prepared);
+        ctx.setMaterials(object, nextList);
+        ctx.changed();
+        return { agentId: id, maps: Object.fromEntries(Object.keys(maps).map(slot => [slot, prepared[SLOTS[slot]] ? ctx.textures.assign(prepared[SLOTS[slot]]) : null])), materials: info(id).materials };
+      } catch (error) {
+        for (const texture of created) texture.dispose();
+        throw error;
+      }
+    },
     assign: (id, matId) => { const o = ctx.mesh(id), m = ctx.materials.get(matId); if (!m) throw new AgentError('E_NOT_FOUND', `Material ${matId} not found.`); ctx.setMaterials(o, [m]); return { agentId: id, matId }; },
     set: (id, patch) => {
       const o = ctx.mesh(id);
       const mats = ctx.materialsOf(o).map(m => {
-        let clone;
-        if (m.isMeshPhysicalMaterial) clone = m.clone();
-        else { clone = new THREE.MeshPhysicalMaterial(); if (m.isMeshStandardMaterial) THREE.MeshStandardMaterial.prototype.copy.call(clone, m); else { if (m.color) clone.color.copy(m.color); clone.map = m.map || null; } }
-        applyPbr(clone, patch); ctx.materials.assign(clone); return clone;
+        const clone = clonePhysicalMaterial(m);
+        applyPbr(clone, patch);
+        ctx.materials.assign(clone);
+        return clone;
       });
       ctx.setMaterials(o, mats); return info(id).materials;
     },
@@ -147,13 +523,19 @@ export async function createAgent(app) {
         const wraps = { repeat: THREE.RepeatWrapping, clamp: THREE.ClampToEdgeWrapping, mirror: THREE.MirroredRepeatWrapping };
         if (opts.wrap) { assertArg(opts.wrap in wraps, 'wrap must be repeat/clamp/mirror.'); texture.wrapS = texture.wrapT = wraps[opts.wrap]; }
         for (const prop of ['repeat', 'offset']) if (opts[prop]) { assertArg(opts[prop].length === 2 && opts[prop].every(Number.isFinite), `${prop} must be [u,v].`); texture[prop].fromArray(opts[prop]); }
-        if (opts.rotation !== undefined) { assertArg(Number.isFinite(opts.rotation), 'rotation must be radians.'); texture.rotation = opts.rotation; }
-        texture.flipY = opts.flipY ?? false; texture.colorSpace = ['baseColor', 'emissive'].includes(slot) ? THREE.SRGBColorSpace : THREE.NoColorSpace; texture.needsUpdate = true; ctx.textures.assign(texture);
+        if (opts.rotation !== undefined) {
+          assertArg(Number.isFinite(opts.rotation), 'rotation must be radians.');
+          if (slot === 'normal') {
+            assertArg(Math.abs(opts.rotation) <= 1e-6, 'Normal map rotation is unsupported without tangent-space transform.');
+          }
+          texture.rotation = opts.rotation;
+        }
+        texture.flipY = opts.flipY ?? source.flipY ?? true; texture.colorSpace = ['baseColor', 'emissive'].includes(slot) ? THREE.SRGBColorSpace : THREE.NoColorSpace; texture.needsUpdate = true; ctx.textures.assign(texture);
       }
-      const o = ctx.mesh(id); ctx.setMaterials(o, ctx.materialsOf(o).map(m => { const clone = m.clone(); clone[key] = texture || null; clone.needsUpdate = true; ctx.materials.assign(clone); return clone; }));
+      const o = ctx.mesh(id); ctx.setMaterials(o, ctx.materialsOf(o).map(m => { const clone = m.clone(); clone[key] = texture || null; clone.needsUpdate = true; rehydrateShaderGraphIfPresent(clone, m); ctx.materials.assign(clone); return clone; }));
       return { agentId: id, slot, textureId: texture ? ctx.textures.assign(texture) : null };
     }
-  }, Object.fromEntries(['create', 'assign', 'set', 'setMap'].map(k => [k, { write: true, bucket: 'scene' }])));
+  }, Object.fromEntries(['create', 'assign', 'set', 'setMap', 'applySpec', 'ingest'].map(k => [k, { write: true, bucket: 'scene' }])));
   ctx.screenshot = async ({ width, height, format = 'png', viewportOnly = true } = {}) => {
     if (!viewportOnly) throw new AgentError('E_UNSUPPORTED', 'Full DOM screenshots require the browser tool.', 'Use viewportOnly:true or a browser screenshot.');
     assertArg(['png', 'jpeg', 'webp'].includes(format), 'format must be png, jpeg or webp.');
@@ -210,7 +592,7 @@ export async function createAgent(app) {
       .catch(() => {});
   }
   const session = Object.freeze({ id: `session_${crypto.randomUUID()}`, token: crypto.randomUUID(), user: 'local', startedAt: new Date().toISOString(), confirm: wrap('session.confirm', ctx.confirm) });
-  const agent = { version: '1.0.0', session, scene, assets, material, uv, decal, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
+  const agent = { version: '1.0.0', session, scene, camera, assets, material, uv, decal, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
     undo: wrap('undo', () => { if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.undo(); }), redo: wrap('redo', () => { if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.redo(); }),
     caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube'], decal: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'clearScene', 'setColor', 'getObject'] }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities.maxTextureSize, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
   };

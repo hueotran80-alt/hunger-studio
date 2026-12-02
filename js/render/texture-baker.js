@@ -128,6 +128,7 @@ export async function bakeMeshTexture({
   margin = 4,
   applyToMaterial = true,
   targetSlot = null,
+  slotIndex = null,
   layerName = null,
   threads = 0,
   wasmSource = null,
@@ -217,12 +218,15 @@ export async function bakeMeshTexture({
       if (!mesh.material || (Array.isArray(mesh.material) && !mesh.material[0])) {
         mesh.material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
       }
-      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      const mIdx = Array.isArray(mesh.material)
+        ? Math.max(0, Math.min(mesh.material.length - 1, Number.isInteger(slotIndex) ? slotIndex : (Number(mesh.userData?._activeMatSlotIndex) || 0)))
+        : 0;
+      const mat = Array.isArray(mesh.material) ? mesh.material[mIdx] : mesh.material;
       const stack = ensurePaintLayerStack(mat);
       stack.applyRawRgbaToSlot(slotKey, rgba, w, h, layerName || `Baked ${mode}`);
       appliedSlot = slotKey;
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('blender:textureUpdated', { detail: { mesh, slot: slotKey } }));
+        window.dispatchEvent(new CustomEvent('blender:textureUpdated', { detail: { mesh, slot: slotKey, slotIndex: mIdx } }));
       }
     }
 

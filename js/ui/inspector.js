@@ -19,7 +19,7 @@ import { getPaintLayerStack, ensurePaintLayerStack } from '../core/paint-layers.
 import { ShaderGraph, getShaderGraphForMaterial } from '../core/shader-graph.js';
 import { applyShaderGraphToMaterial } from '../core/shader-compiler-three.js';
 import { rebuildCurveMesh, convertCurveToMesh } from '../core/curve-objects.js';
-import { enforceShadowBudget, refreshLightHelper, syncLightDirection } from '../core/light-helper.js';
+import { enforceShadowBudget } from '../core/light-helper.js';
 import {
   ensureVertexGroups,
   addVertexGroup,
@@ -76,26 +76,26 @@ export class Inspector {
     this.container.innerHTML = `
       <div class="blender-properties-panel">
         <!-- Vertical category navigation bar -->
-        <div class="properties-category-tabs">
-          <button class="prop-tab-btn" data-tab="tool" title="Active Tool & Workspace">
+        <div class="properties-category-tabs" role="tablist" aria-label="Inspector Categories">
+          <button type="button" role="tab" aria-selected="false" aria-label="Active Tool & Workspace" class="prop-tab-btn" data-tab="tool" title="Active Tool & Workspace">
             <svg viewBox="0 0 16 16"><path d="M14.7 1.3a1 1 0 0 0-1.4 0L10.5 4.1l1.4 1.4 2.8-2.8a1 1 0 0 0 0-1.4zM9.8 4.8L2.4 12.2l-1.4 2.8 2.8-1.4 7.4-7.4-1.4-1.4z"/></svg>
           </button>
-          <button class="prop-tab-btn" data-tab="world" title="World Settings">
+          <button type="button" role="tab" aria-selected="false" aria-label="World Settings" class="prop-tab-btn" data-tab="world" title="World Settings">
             <svg viewBox="0 0 16 16"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0zm0 14.5a6.5 6.5 0 1 1 0-13 6.5 6.5 0 0 1 0 13zM2.5 8c0-.6.1-1.2.3-1.8l3 3.6v.7c0 .6.4 1 1 1v1.5A6.5 6.5 0 0 1 2.5 8z"/></svg>
           </button>
-          <button class="prop-tab-btn active" data-tab="object" title="Object Properties">
+          <button type="button" role="tab" aria-selected="true" aria-label="Object Properties" class="prop-tab-btn active" data-tab="object" title="Object Properties">
             <svg viewBox="0 0 16 16"><path d="M7.5.5a1 1 0 0 1 1 0l6 3.5a1 1 0 0 1 .5.87v6.26a1 1 0 0 1-.5.87l-6 3.5a1 1 0 0 1-1 0l-6-3.5A1 1 0 0 1 1 11.13V4.87a1 1 0 0 1 .5-.87l6-3.5zM8 2.24L3.25 5 8 7.76 12.75 5 8 2.24zM2.5 6.44v4.54L7.25 13.7v-4.54L2.5 6.44zm11 0l-4.75 2.72v4.54l4.75-2.72V6.44z"/></svg>
           </button>
-          <button class="prop-tab-btn" data-tab="modifier" title="Modifiers">
+          <button type="button" role="tab" aria-selected="false" aria-label="Modifiers" class="prop-tab-btn" data-tab="modifier" title="Modifiers">
             <svg viewBox="0 0 16 16"><path d="M14.7 10.3l-2.4-2.4c.2-.6.2-1.2 0-1.8l2.4-2.4a1 1 0 0 0 0-1.4l-1.4-1.4a1 1 0 0 0-1.4 0L9.5 3.3c-.6-.2-1.2-.2-1.8 0L5.3.9a1 1 0 0 0-1.4 0L2.5 2.3a1 1 0 0 0 0 1.4l2.4 2.4c-.2.6-.2 1.2 0 1.8L2.5 10.3a1 1 0 0 0 0 1.4l1.4 1.4a1 1 0 0 0 1.4 0l2.4-2.4c.6.2 1.2.2 1.8 0l2.4 2.4a1 1 0 0 0 1.4 0l1.4-1.4a1 1 0 0 0 0-1.4zM8 9.5A1.5 1.5 0 1 1 8 6.5a1.5 1.5 0 0 1 0 3z"/></svg>
           </button>
-          <button class="prop-tab-btn" data-tab="material" title="Material Properties">
+          <button type="button" role="tab" aria-selected="false" aria-label="Material Properties" class="prop-tab-btn" data-tab="material" title="Material Properties">
             <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M8 1.5a6.5 6.5 0 0 1 6.5 6.5H8V1.5z"/></svg>
           </button>
-          <button class="prop-tab-btn" data-tab="armature" title="Armature &amp; Bone Posing">
+          <button type="button" role="tab" aria-selected="false" aria-label="Armature & Bone Posing" class="prop-tab-btn" data-tab="armature" title="Armature &amp; Bone Posing">
             <svg viewBox="0 0 16 16"><path fill="currentColor" d="M12 2a2 2 0 1 0 2 2 2 2 0 0 0-2-2zm-1 6h2v6h-2zM5 8h2v6H5zm3-3h2v11H8z"/></svg>
           </button>
-          <button class="prop-tab-btn" data-tab="data" title="Mesh Data">
+          <button type="button" role="tab" aria-selected="false" aria-label="Mesh Data" class="prop-tab-btn" data-tab="data" title="Mesh Data">
             <svg viewBox="0 0 16 16"><path d="M1 3a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V3zm2-1a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V3a1 1 0 0 0-1-1H3zm2 3h6v1H5V5zm0 3h6v1H5V8zm0 3h4v1H5v-1z"/></svg>
           </button>
         </div>
@@ -114,8 +114,12 @@ export class Inspector {
     const tabs = this.container.querySelectorAll('.prop-tab-btn');
     tabs.forEach((tab) => {
       tab.addEventListener('click', () => {
-        tabs.forEach((t) => t.classList.remove('active'));
+        tabs.forEach((t) => {
+          t.classList.remove('active');
+          t.setAttribute('aria-selected', 'false');
+        });
         tab.classList.add('active');
+        tab.setAttribute('aria-selected', 'true');
         this.activeTab = tab.dataset.tab;
         this.render();
       });
@@ -125,7 +129,8 @@ export class Inspector {
   bindSceneEvents() {
     if (!this.sceneManager) return;
 
-    if (typeof this.sceneManager.on === 'function') {
+    if (typeof this.sceneManager.on === 'function' && this._boundSm !== this.sceneManager) {
+      this._boundSm = this.sceneManager;
       this.sceneManager.on('selectionChanged', (payload) => {
         this.setTargetObject(payload?.active || null);
       });
@@ -142,7 +147,34 @@ export class Inspector {
           this.updateTransformFields();
         }
       });
+      this.sceneManager.on('historyChanged', (payload) => {
+        if (payload?.action === 'undo' || payload?.action === 'redo') {
+          this.isEditingInput = false;
+          this.render();
+        } else if (!this.isEditingInput && payload?.command?.description && !String(payload.command.description).startsWith('Inspector:')) {
+          this.queueRender();
+        }
+      });
+      this.sceneManager.on('sceneChanged', (payload) => {
+        if (!this.isEditingInput && payload?.source && !String(payload.source).startsWith('inspector:')) {
+          this.queueRender();
+        }
+      });
     }
+
+    if (this._boundWindowEvents) return;
+    this._boundWindowEvents = true;
+
+    window.addEventListener('blender:material-changed', () => {
+      if (this.activeTab === 'material' && !this.isEditingInput) {
+        this.queueRender();
+      }
+    });
+    window.addEventListener('blender:textureUpdated', () => {
+      if (this.activeTab === 'material' && !this.isEditingInput) {
+        this.queueRender();
+      }
+    });
 
     // Window events fallback
     window.addEventListener('blender:objectSelected', (e) => {
@@ -164,7 +196,7 @@ export class Inspector {
     });
 
     window.addEventListener('blender:cameraChanged', () => {
-      if (this.targetObject && window.cameraManager?.getCameraEntry(this.targetObject)) {
+      if (this.targetObject && window.cameraManager?.getCameraEntry(this.targetObject) && !this.isEditingInput) {
         this.render();
       }
     });
@@ -1528,40 +1560,155 @@ export class Inspector {
   // =========================================================================
   // Material Section (PBR Properties)
   // =========================================================================
+  _bindInspectorTransaction(element, label, capture, apply, restore, options = {}) {
+    if (!element) return;
+    const eventName = options.event || 'input';
+    const finalizeEvents = options.finalizeEvents || ['change', 'pointerup', 'blur'];
+    let active = null;
+    const finish = () => {
+      if (!active) return;
+      active.after = capture();
+      active = null;
+      this.isEditingInput = false;
+    };
+    const run = (event) => {
+      if (!active) {
+        const before = capture();
+        this.isEditingInput = true;
+        apply(event);
+        const after = capture();
+        if ((options.isEqual ? options.isEqual(before, after) : JSON.stringify(before) === JSON.stringify(after))) {
+          this.isEditingInput = false;
+          return;
+        }
+        const transaction = { before, after, command: null };
+        transaction.command = {
+          description: `Inspector: ${label}`,
+          bytes: 0,
+          execute: () => restore(transaction.after),
+          undo: () => restore(transaction.before),
+        };
+        active = transaction;
+        this.sceneManager?.recordExecutedCommand?.(transaction.command);
+      } else {
+        apply(event);
+        active.after = capture();
+      }
+    };
+    element.addEventListener(eventName, run);
+    if (eventName === 'change') {
+      element.addEventListener('change', finish);
+    } else {
+      for (const finalizeEvent of finalizeEvents) element.addEventListener(finalizeEvent, finish);
+    }
+  }
+
   renderCameraSection(entry) {
     const cam = entry?.camera;
     if (!cam) return;
     const cm = window.cameraManager;
-    const card = this.createCard('Camera', true);
-    const sensor = 24;
-    const focal = sensor / (2 * Math.tan((cam.fov * Math.PI) / 360));
+    const studio = window.studio;
+    const optics = studio?.getCameraConfiguration?.(entry.group) || cm?.getOptics?.(entry) || {
+      sensorWidthMm: 36,
+      sensorHeightMm: 24,
+      sensorFit: 'vertical',
+      focalLengthMm: 25.5,
+      shiftX: 0,
+      shiftY: 0,
+      focusDistance: 5,
+      apertureFstop: 0,
+      dofEnabled: false,
+      frameFillRatio: 0.8,
+      near: cam.near,
+      far: cam.far,
+    };
+    const focal = optics.focalLengthMm;
     const isActive = cm?.getActiveCameraObject() === entry.group;
     const looking = cm?.lookingThrough === entry.group;
+    const fieldStyle = 'flex:1; min-width:0; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark); padding:2px 5px; font-size:11px; border-radius:3px;';
+    const halfStyle = 'width:50%; min-width:0; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark); padding:2px 5px; font-size:11px; border-radius:3px;';
+    const section = (title, html) => {
+      const card = this.createCard(title, true);
+      card.body.innerHTML = html;
+      this.contentBody.appendChild(card.card);
+      return card;
+    };
 
-    card.body.innerHTML = `
+    const lensCard = section('Camera — Lens / Sensor', `
       <div class="prop-row">
         <span class="prop-label">Lens (mm)</span>
         <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="cam-lens" min="12" max="200" step="1" value="${focal.toFixed(0)}" />
+          <input type="range" class="prop-slider" id="cam-lens" min="8" max="300" step="1" value="${focal.toFixed(0)}" />
           <span class="prop-slider-val" id="cam-lens-val">${focal.toFixed(0)} mm</span>
         </div>
       </div>
+      <div class="prop-row"><span class="prop-label">Field of View</span><span class="prop-value" id="cam-fov-val">${cam.fov.toFixed(1)}°</span></div>
       <div class="prop-row">
-        <span class="prop-label">FOV</span>
-        <span class="prop-value" id="cam-fov-val">${cam.fov.toFixed(1)}°</span>
+        <span class="prop-label">Sensor W × H (mm)</span>
+        <div style="display:flex; gap:6px; flex:1; min-width:0;">
+          <input type="number" id="cam-sensor-w" min="1" max="100" step="0.1" value="${optics.sensorWidthMm}" style="${halfStyle}" />
+          <input type="number" id="cam-sensor-h" min="1" max="100" step="0.1" value="${optics.sensorHeightMm}" style="${halfStyle}" />
+        </div>
       </div>
       <div class="prop-row">
+        <span class="prop-label">Sensor Fit</span>
+        <select id="cam-sensor-fit" style="${fieldStyle}">
+          <option value="vertical" ${optics.sensorFit === 'vertical' ? 'selected' : ''}>Vertical</option>
+          <option value="horizontal" ${optics.sensorFit === 'horizontal' ? 'selected' : ''}>Horizontal</option>
+          <option value="auto" ${optics.sensorFit === 'auto' ? 'selected' : ''}>Auto</option>
+        </select>
+      </div>
+    `);
+
+    section('Camera — Shift / Composition', `
+      <div class="prop-row">
+        <span class="prop-label">Shift X × Y</span>
+        <div style="display:flex; gap:6px; flex:1; min-width:0;">
+          <input type="number" id="cam-shift-x" min="-1" max="1" step="0.01" value="${optics.shiftX}" style="${halfStyle}" />
+          <input type="number" id="cam-shift-y" min="-1" max="1" step="0.01" value="${optics.shiftY}" style="${halfStyle}" />
+        </div>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Frame Fill</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="cam-frame-fill" min="0.3" max="0.95" step="0.01" value="${optics.frameFillRatio}" />
+          <span class="prop-slider-val" id="cam-frame-fill-val">${Math.round(optics.frameFillRatio * 100)}%</span>
+        </div>
+      </div>
+      <div class="prop-value" style="font-size:10px; opacity:0.75;">Thirds/golden-ratio guides are not implemented; use captured-frame review.</div>
+    `);
+
+    section('Camera — Focus / DOF', `
+      <div class="prop-row">
+        <span class="prop-label">Focus Distance (m)</span>
+        <input type="number" id="cam-focus" min="0.01" max="10000" step="0.1" value="${optics.focusDistance}" style="${fieldStyle}" />
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Aperture f-stop</span>
+        <input type="number" id="cam-fstop" min="0" max="64" step="0.1" value="${optics.apertureFstop}" style="${fieldStyle}" />
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Depth of Field</span>
+        <label class="prop-checkbox-wrap" style="font-size:11px; flex:1;">
+          <input type="checkbox" class="prop-checkbox" id="cam-dof" ${optics.dofEnabled ? 'checked' : ''} />
+          Enable Bokeh DOF
+        </label>
+      </div>
+      <div class="prop-value" style="font-size:10px; opacity:0.75;">Raster Bokeh and path-tracer aperture/focus are not physically identical across engines.</div>
+    `);
+
+    section('Camera — Clip', `
+      <div class="prop-row">
         <span class="prop-label">Clip Start</span>
-        <input type="number" id="cam-clip-near" step="0.01" min="0.001" value="${cam.near}" style="flex:1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 5px; font-size: 11px; border-radius: 3px;" />
+        <input type="number" id="cam-clip-near" step="0.01" min="0.001" value="${cam.near}" style="${fieldStyle}" />
       </div>
       <div class="prop-row">
         <span class="prop-label">Clip End</span>
-        <input type="number" id="cam-clip-far" step="1" min="1" value="${cam.far}" style="flex:1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 5px; font-size: 11px; border-radius: 3px;" />
+        <input type="number" id="cam-clip-far" step="1" min="1" value="${cam.far}" style="${fieldStyle}" />
       </div>
-      <div class="prop-row">
-        <span class="prop-label">Sensor</span>
-        <span class="prop-value">24 mm (Vertical)</span>
-      </div>
+    `);
+
+    const viewCard = section('Camera — View', `
       <div class="prop-row">
         <span class="prop-label">Lock to View</span>
         <label class="prop-checkbox-wrap" style="font-size:11px; flex:1;">
@@ -1577,292 +1724,417 @@ export class Inspector {
         <button id="btn-cam-frame" style="flex:1; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-secondary); border:1px solid var(--b-border-dark);">Frame Selected</button>
         <button id="btn-cam-align-view" style="flex:1; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-secondary); border:1px solid var(--b-border-dark);" title="Snap camera to active 3D viewport view (Ctrl+Alt+0)">Align to View</button>
       </div>
-    `;
-    this.contentBody.appendChild(card.card);
+    `);
 
     const refresh = () => this.render();
+    const updateFovLabels = () => {
+      const next = studio?.getCameraConfiguration?.(entry.group) || cm?.getOptics?.(entry);
+      const lensVal = lensCard.body.querySelector('#cam-lens-val');
+      const fovVal = lensCard.body.querySelector('#cam-fov-val');
+      if (lensVal && next) lensVal.textContent = `${next.focalLengthMm.toFixed(0)} mm`;
+      if (fovVal) fovVal.textContent = `${cam.fov.toFixed(1)}°`;
+    };
+    const applyOptics = (patch) => {
+      if (studio?.configureCamera) studio.configureCamera(entry.group, { ...patch, recordHistory: false });
+      else cm?.applyOptics?.(entry, patch);
+      updateFovLabels();
+    };
+    const captureCamera = () => studio?.getCameraConfiguration?.(entry.group) || { ...optics, near: cam.near, far: cam.far };
+    const restoreCamera = (state) => {
+      if (studio?.configureCamera) studio.configureCamera(entry.group, { ...state, recordHistory: false });
+      else {
+        cm?.applyOptics?.(entry, state, false);
+        cam.near = state.near;
+        cam.far = state.far;
+        cam.updateProjectionMatrix();
+      }
+      updateFovLabels();
+    };
+    const bind = (id, label, patchFn) => this._bindInspectorTransaction(
+      lensCard.body.querySelector(id) || this.contentBody.querySelector(id),
+      label,
+      captureCamera,
+      (event) => applyOptics(patchFn(event)),
+      restoreCamera,
+    );
 
-    card.body.querySelector('#cam-lock-view')?.addEventListener('change', (e) => {
-      cm?.setLockToView?.(e.target.checked);
+    viewCard.body.querySelector('#cam-lock-view')?.addEventListener('change', (event) => {
+      cm?.setLockToView?.(event.target.checked);
     });
-
-    card.body.querySelector('#btn-cam-align-view')?.addEventListener('click', () => {
+    viewCard.body.querySelector('#btn-cam-align-view')?.addEventListener('click', () => {
       cm?.alignActiveCameraToView?.(entry.group);
       this.updateTransformFields?.();
       refresh();
     });
-
-    card.body.querySelector('#cam-lens')?.addEventListener('input', (e) => {
-      const mm = parseFloat(e.target.value);
-      cm?.applyLens(entry, mm);
-      const fov = cam.fov;
-      const lensVal = card.body.querySelector('#cam-lens-val');
-      const fovVal = card.body.querySelector('#cam-fov-val');
-      if (lensVal) lensVal.textContent = `${mm.toFixed(0)} mm`;
-      if (fovVal) fovVal.textContent = `${fov.toFixed(1)}°`;
-    });
-
-    card.body.querySelector('#cam-clip-near')?.addEventListener('change', (e) => {
-      const value = parseFloat(e.target.value);
-      if (Number.isFinite(value) && value > 0 && value < cam.far) {
-        cam.near = value;
-        cam.updateProjectionMatrix();
-      }
-    });
-
-    card.body.querySelector('#cam-clip-far')?.addEventListener('change', (e) => {
-      const value = parseFloat(e.target.value);
-      if (Number.isFinite(value) && value > cam.near) {
-        cam.far = value;
-        cam.updateProjectionMatrix();
-      }
-    });
-
-    card.body.querySelector('#btn-cam-active')?.addEventListener('click', () => {
+    viewCard.body.querySelector('#btn-cam-active')?.addEventListener('click', () => {
       cm?.setActiveCamera(entry.group);
       refresh();
     });
-
-    card.body.querySelector('#btn-cam-look')?.addEventListener('click', () => {
+    viewCard.body.querySelector('#btn-cam-look')?.addEventListener('click', () => {
       cm?.toggleViewCamera(entry.group);
       refresh();
     });
-
-    card.body.querySelector('#btn-cam-frame')?.addEventListener('click', () => {
-      cm?.frameSelection(entry);
+    viewCard.body.querySelector('#btn-cam-frame')?.addEventListener('click', () => {
+      const state = captureCamera();
+      cm?.frameSelection(entry, null, { fillRatio: state.frameFillRatio });
       refresh();
     });
+
+    bind('#cam-lens', 'Camera Lens', (event) => ({ focalLengthMm: parseFloat(event.target.value) }));
+    bind('#cam-sensor-w', 'Camera Sensor Width', (event) => ({ sensorWidthMm: parseFloat(event.target.value) }));
+    bind('#cam-sensor-h', 'Camera Sensor Height', (event) => ({ sensorHeightMm: parseFloat(event.target.value) }));
+    bind('#cam-sensor-fit', 'Camera Sensor Fit', (event) => ({ sensorFit: event.target.value }));
+    bind('#cam-shift-x', 'Camera Shift X', (event) => ({ shiftX: parseFloat(event.target.value) }));
+    bind('#cam-shift-y', 'Camera Shift Y', (event) => ({ shiftY: parseFloat(event.target.value) }));
+    bind('#cam-focus', 'Camera Focus Distance', (event) => ({ focusDistance: parseFloat(event.target.value) }));
+    bind('#cam-fstop', 'Camera Aperture', (event) => ({ apertureFstop: parseFloat(event.target.value) }));
+    bind('#cam-dof', 'Camera Depth of Field', (event) => ({ dof: event.target.checked }));
+    bind('#cam-frame-fill', 'Camera Frame Fill', (event) => {
+      const value = parseFloat(event.target.value);
+      const label = this.contentBody.querySelector('#cam-frame-fill-val');
+      if (label) label.textContent = `${Math.round(value * 100)}%`;
+      return { frameFillRatio: value };
+    });
+    bind('#cam-clip-near', 'Camera Clip Start', (event) => ({ near: parseFloat(event.target.value) }));
+    bind('#cam-clip-far', 'Camera Clip End', (event) => ({ far: parseFloat(event.target.value) }));
   }
 
   renderLightSection(light) {
     if (!light || !light.isLight) return;
     const engine = this.engine || (typeof window !== 'undefined' ? window.engine : null) || this.sceneManager?.engine || null;
+    const studio = window.studio;
     const typeLabel = light.isDirectionalLight ? 'Sun (Directional)'
       : light.isSpotLight ? 'Spot Light'
       : light.isPointLight ? 'Point Light'
       : light.isRectAreaLight ? 'Area (Rect) Light'
+      : light.isHemisphereLight ? 'Hemisphere Light'
       : 'Ambient Light';
-    const card = this.createCard(`Light (${typeLabel})`, true);
-    const hexColor = light.color?.getHexString ? `#${light.color.getHexString()}` : '#ffffff';
+    const state = studio?.getLightConfiguration?.(light) || {
+      type: light.type,
+      intensity: Number(light.intensity) || 0,
+      effectiveIntensity: Number(light.intensity) || 0,
+      exposureEV: Number(light.userData?.exposureEV) || 0,
+      color: light.color?.getHexString ? `#${light.color.getHexString()}` : '#ffffff',
+      temperatureK: light.userData?.temperatureK ?? null,
+      distance: Number(light.distance) || 0,
+      decay: Number(light.decay ?? 2),
+      width: Number(light.width) || 2.5,
+      height: Number(light.height) || 2.5,
+      spotAngleDeg: THREE.MathUtils.radToDeg(light.angle || Math.PI / 6),
+      penumbra: Number(light.penumbra ?? 0.2),
+      target: [0, 0, 0],
+      castShadow: Boolean(light.castShadow),
+      shadowDesired: Boolean(light.userData?._shadowDesired ?? light.castShadow),
+      shadowMapSize: Number(light.shadow?.mapSize?.width) || 1024,
+      shadowRadius: Number(light.shadow?.radius ?? 1),
+      shadowBias: Number(light.shadow?.bias ?? -0.0005),
+    };
     const canShadow = Boolean(light.isDirectionalLight || light.isSpotLight || light.isPointLight);
-    const mapSize = light.shadow?.mapSize?.width || 1024;
-    const bias = Number(light.shadow?.bias ?? -0.0005);
-    const radius = Number(light.shadow?.radius ?? 1);
+    const canTarget = Boolean(light.isDirectionalLight || light.isSpotLight || light.isRectAreaLight);
+    const canOverlay = Boolean(light.isDirectionalLight || light.isSpotLight || light.isPointLight || light.isRectAreaLight);
+    const mapSize = state.shadowMapSize;
     const budget = enforceShadowBudget(this.sceneManager || engine?.scene, light);
+    const influence = studio?.getLightInfluenceInfo?.(light);
+    const target = state.target || [0, 0, 0];
+    const fieldStyle = 'flex:1; min-width:0; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark); padding:2px 6px; font-size:11px; border-radius:3px;';
+    const halfStyle = 'width:50%; min-width:0; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark); padding:2px 6px; font-size:11px; border-radius:3px;';
+    const section = (title, html) => {
+      const card = this.createCard(title, true);
+      card.body.innerHTML = html;
+      this.contentBody.appendChild(card.card);
+      return card;
+    };
 
-    let extraRows = '';
-    if (light.isPointLight || light.isSpotLight) {
-      extraRows += `
+    const brightnessCard = section(`Light (${typeLabel}) — Brightness`, `
+      <div class="prop-row">
+        <span class="prop-label">Intensity</span>
+        <input type="number" id="light-intensity" min="0" max="1000" step="0.1" value="${Number(state.intensity).toFixed(2)}" style="${fieldStyle}" />
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Exposure EV</span>
+        <input type="number" id="light-exposure" min="-10" max="10" step="0.1" value="${Number(state.exposureEV).toFixed(2)}" style="${fieldStyle}" />
+      </div>
+      <div class="prop-row"><span class="prop-label">Effective</span><span class="prop-value" id="light-effective-intensity">${Number(state.effectiveIntensity).toFixed(2)} · intensity × 2^EV</span></div>
+    `);
+
+    const colorCard = section('Light — Color Temperature', `
+      <div class="prop-row">
+        <span class="prop-label">Color</span>
+        <input type="color" id="light-color" value="${state.color}" style="width:42px; height:24px; border:1px solid var(--b-border-dark); background:transparent; padding:0; border-radius:3px; cursor:pointer;" />
+        <span class="prop-value" id="light-color-hex" style="margin-left:6px; font-family:monospace; font-size:11px;">${state.color.toUpperCase()}</span>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Temperature (K, approx.)</span>
+        <input type="number" id="light-temperature" min="1000" max="40000" step="50" value="${state.temperatureK ?? ''}" placeholder="Manual color" style="${fieldStyle}" />
+      </div>
+      <div class="prop-value" style="font-size:10px; opacity:0.75;">Approximate blackbody → sRGB conversion; not a spectral or Blender-node equivalent. Clear the field for manual color.</div>
+    `);
+
+    let shapeRows = '';
+    if (light.isSpotLight) {
+      shapeRows += `
         <div class="prop-row">
-          <span class="prop-label">Range (m)</span>
-          <input type="number" id="light-distance" min="0" step="0.5" value="${Number(light.distance || 0).toFixed(2)}" style="flex:1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
+          <span class="prop-label">Spot Angle</span>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="light-angle" min="1" max="89" step="1" value="${state.spotAngleDeg.toFixed(0)}" />
+            <span class="prop-slider-val" id="light-angle-val">${state.spotAngleDeg.toFixed(0)}°</span>
+          </div>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Decay</span>
-          <input type="number" id="light-decay" min="0" max="4" step="0.1" value="${Number(light.decay ?? 2).toFixed(2)}" style="flex:1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
+          <span class="prop-label">Spot Blend</span>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="light-penumbra" min="0" max="1" step="0.02" value="${state.penumbra.toFixed(2)}" />
+            <span class="prop-slider-val" id="light-penumbra-val">${state.penumbra.toFixed(2)}</span>
+          </div>
         </div>`;
     }
-    if (light.isSpotLight) {
-      const deg = THREE.MathUtils.radToDeg(light.angle || Math.PI / 6);
-      extraRows += `
+    if (light.isPointLight || light.isSpotLight) {
+      shapeRows += `
         <div class="prop-row">
-          <span class="prop-label">Spot Cone</span>
-          <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="light-angle" min="5" max="85" step="1" value="${deg.toFixed(0)}" />
-            <span class="prop-slider-val" id="light-angle-val">${deg.toFixed(0)}°</span>
-          </div>
-        </div>
+          <label class="prop-label" for="light-radius">Radius (m, PT)</label>
+          <input type="number" id="light-radius" aria-label="Light Radius in meters" min="0" max="10" step="0.02" value="${Number(state.radius ?? 0.02).toFixed(2)}" style="${fieldStyle}" />
+        </div>`;
+    }
+    if (light.isDirectionalLight) {
+      shapeRows += `
         <div class="prop-row">
-          <span class="prop-label">Penumbra</span>
-          <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="light-penumbra" min="0" max="1" step="0.02" value="${Number(light.penumbra ?? 0).toFixed(2)}" />
-            <span class="prop-slider-val" id="light-penumbra-val">${Number(light.penumbra ?? 0).toFixed(2)}</span>
-          </div>
+          <label class="prop-label" for="light-sun-angle">Sun Angle (°)</label>
+          <input type="number" id="light-sun-angle" aria-label="Sun Angular Diameter in degrees" min="0" max="30" step="0.1" value="${Number(state.sunAngleDeg ?? 0.53).toFixed(2)}" style="${fieldStyle}" />
         </div>`;
     }
     if (light.isRectAreaLight) {
-      extraRows += `
+      shapeRows += `
         <div class="prop-row">
-          <span class="prop-label">Size W × H</span>
-          <div style="display:flex; gap:6px; flex:1;">
-            <input type="number" id="light-area-w" min="0.1" step="0.1" value="${Number(light.width || 2).toFixed(2)}" style="width:50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
-            <input type="number" id="light-area-h" min="0.1" step="0.1" value="${Number(light.height || 2).toFixed(2)}" style="width:50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
+          <span class="prop-label">Area W × H (m)</span>
+          <div style="display:flex; gap:6px; flex:1; min-width:0;">
+            <input type="number" id="light-area-w" min="0.05" max="100" step="0.1" value="${Number(state.width).toFixed(2)}" style="${halfStyle}" />
+            <input type="number" id="light-area-h" min="0.05" max="100" step="0.1" value="${Number(state.height).toFixed(2)}" style="${halfStyle}" />
           </div>
         </div>`;
     }
-    if (canShadow) {
-      extraRows += `
+    if (canTarget) {
+      shapeRows += `
         <div class="prop-row">
-          <span class="prop-label">Shadows</span>
-          <label class="prop-checkbox-wrap" style="font-size:11px; flex:1;">
-            <input type="checkbox" class="prop-checkbox" id="light-cast-shadow" ${light.castShadow ? 'checked' : ''} />
-            Cast Shadow (${budget.enabledCount}/${budget.limit})
-          </label>
-        </div>
-        <div class="prop-row">
-          <span class="prop-label">Shadow Map</span>
-          <select id="light-shadow-res" style="flex:1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;">
-            <option value="512" ${mapSize === 512 ? 'selected' : ''}>512 × 512</option>
-            <option value="1024" ${mapSize === 1024 ? 'selected' : ''}>1024 × 1024</option>
-            <option value="2048" ${mapSize === 2048 ? 'selected' : ''}>2048 × 2048</option>
-          </select>
-        </div>
-        <div class="prop-row">
-          <span class="prop-label">Soft / Bias</span>
-          <div style="display:flex; gap:6px; flex:1;">
-            <input type="number" id="light-shadow-radius" min="0" max="16" step="0.2" value="${radius.toFixed(1)}" title="Shadow Soft Radius" style="width:50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
-            <input type="number" id="light-shadow-bias" step="0.0001" value="${bias.toFixed(4)}" title="Shadow Bias" style="width:50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
+          <span class="prop-label">Target X × Y × Z</span>
+          <div style="display:flex; gap:4px; flex:1; min-width:0;">
+            <input type="number" id="light-target-x" step="0.1" value="${Number(target[0]).toFixed(2)}" style="${halfStyle}" aria-label="Light target X" />
+            <input type="number" id="light-target-y" step="0.1" value="${Number(target[1]).toFixed(2)}" style="${halfStyle}" aria-label="Light target Y" />
+            <input type="number" id="light-target-z" step="0.1" value="${Number(target[2]).toFixed(2)}" style="${halfStyle}" aria-label="Light target Z" />
           </div>
-        </div>`;
+        </div>
+        <button type="button" id="btn-light-aim-origin" style="width:100%; margin-top:6px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-secondary); border:1px solid var(--b-border-dark);">Aim Light at Origin (0, 0, 0)</button>`;
     }
-    if (light.isDirectionalLight || light.isSpotLight) {
-      extraRows += `
-        <button id="btn-light-aim-origin" style="width:100%; margin-top:6px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-secondary); border:1px solid var(--b-border-dark);">Aim Light at Origin (0,0,0)</button>`;
+    if (shapeRows) section('Light — Shape / Size', shapeRows);
+
+    if (light.isPointLight || light.isSpotLight) {
+      section('Light — Falloff', `
+        <div class="prop-row">
+          <span class="prop-label">Range (m, 0 = no cutoff)</span>
+          <input type="number" id="light-distance" min="0" max="1000" step="0.5" value="${Number(state.distance).toFixed(2)}" style="${fieldStyle}" />
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">Decay</span>
+          <input type="number" id="light-decay" min="0" max="4" step="0.1" value="${Number(state.decay).toFixed(2)}" style="${fieldStyle}" />
+        </div>
+      `);
     }
 
-    card.body.innerHTML = `
+    const shadowsHtml = canShadow ? `
       <div class="prop-row">
-        <span class="prop-label">Color</span>
-        <input type="color" id="light-color" value="${hexColor}" style="width:42px; height:24px; border:1px solid var(--b-border-dark); background:transparent; padding:0; border-radius:3px; cursor:pointer;" />
-        <span class="prop-value" id="light-color-hex" style="margin-left:6px; font-family:monospace; font-size:11px;">${hexColor.toUpperCase()}</span>
+        <span class="prop-label">Shadows</span>
+        <label class="prop-checkbox-wrap" style="font-size:11px; flex:1;">
+          <input type="checkbox" class="prop-checkbox" id="light-cast-shadow" ${state.shadowDesired ? 'checked' : ''} />
+          Cast Shadow (${budget.enabledCount}/${budget.limit})
+        </label>
       </div>
       <div class="prop-row">
-        <span class="prop-label">Intensity</span>
-        <input type="number" id="light-intensity" min="0" max="500" step="0.1" value="${Number(light.intensity ?? 1).toFixed(2)}" style="flex:1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 6px; font-size: 11px; border-radius: 3px;" />
+        <span class="prop-label">Shadow Map</span>
+        <select id="light-shadow-res" style="${fieldStyle}">
+          <option value="512" ${mapSize === 512 ? 'selected' : ''}>512 × 512</option>
+          <option value="1024" ${mapSize === 1024 ? 'selected' : ''}>1024 × 1024</option>
+          <option value="2048" ${mapSize === 2048 ? 'selected' : ''}>2048 × 2048</option>
+        </select>
       </div>
-      ${extraRows}
-    `;
-    this.contentBody.appendChild(card.card);
+      <div class="prop-row">
+        <span class="prop-label">Soft / Bias</span>
+        <div style="display:flex; gap:6px; flex:1; min-width:0;">
+          <input type="number" id="light-shadow-radius" aria-label="Shadow Soft Radius" min="0" max="16" step="0.2" value="${Number(state.shadowRadius).toFixed(1)}" title="Shadow Soft Radius" style="${halfStyle}" />
+          <input type="number" id="light-shadow-bias" aria-label="Shadow Bias" step="0.0001" value="${Number(state.shadowBias).toFixed(4)}" title="Shadow Bias" style="${halfStyle}" />
+        </div>
+      </div>
+      <div class="prop-row">
+        <label class="prop-label" for="light-shadow-normal-bias">Normal Bias</label>
+        <input type="number" id="light-shadow-normal-bias" aria-label="Shadow Normal Bias" min="0" max="1" step="0.005" value="${Number(state.shadowNormalBias ?? 0.02).toFixed(3)}" style="${fieldStyle}" />
+      </div>${light.isDirectionalLight ? `
+      <div class="prop-row">
+        <label class="prop-label" for="light-shadow-frustum">Frustum Size (m)</label>
+        <input type="number" id="light-shadow-frustum" aria-label="Directional Shadow Frustum Size" min="2" max="500" step="1" value="${Number(state.shadowFrustumSize ?? 24).toFixed(0)}" style="${fieldStyle}" />
+      </div>` : ''}` : `<div class="prop-value" style="font-size:10px; opacity:0.75;">${light.isRectAreaLight ? 'Area-light shadows are not supported by Three.js WebGL (supported in Rust/WebGPU Path Tracing).' : 'This light type does not cast shadows.'}</div>`;
+    section('Light — Shadows', shadowsHtml);
 
-    const notifyLightUpdate = (rebuildHelper = false) => {
-      if (rebuildHelper) refreshLightHelper(light);
-      engine?.markShadowDirty?.();
-      engine?.requestRender?.();
-      this.sceneManager?.emit?.('sceneUpdated', { source: 'inspector', object: light });
+    const influenceText = light.isDirectionalLight
+      ? `Parallel rays · intensity ${Number(state.effectiveIntensity).toFixed(2)}`
+      : light.isRectAreaLight
+        ? `${Number(state.width).toFixed(1)} × ${Number(state.height).toFixed(1)} m · decay references 1/2/4 m`
+        : light.isPointLight || light.isSpotLight
+          ? `R=${influence?.hasCutoff ? influence.range.toFixed(1) + ' m' : 'no cutoff'} · decay ${Number(state.decay).toFixed(1)}`
+          : 'Global light · no range/cone overlay';
+    const influenceCard = section('Light — Influence Analysis', `
+      <div class="prop-row">
+        <span class="prop-label">Influence</span>
+        <label class="prop-checkbox-wrap" style="font-size:11px; flex:1;">
+          <input type="checkbox" class="prop-checkbox" id="light-show-influence" ${light.userData?.showInfluence ? 'checked' : ''} ${canOverlay ? '' : 'disabled'} />
+          Show influence overlay (default off)
+        </label>
+      </div>
+      <div class="prop-row"><span class="prop-label">Overlay estimate</span><span class="prop-value" id="light-influence-info">${influenceText}</span></div>
+      <div style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap;">
+        <button type="button" id="btn-light-isolate" style="flex:1; min-width:100px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark);">${light.userData?.lightIsolated ? 'Show All Lights' : 'Isolate Light'}</button>
+        <button type="button" id="btn-light-study" style="flex:1; min-width:100px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-accent-blue); color:#fff; border:1px solid var(--b-border-light);">Render Light Study</button>
+      </div>
+      <div id="light-study-status" role="status" style="margin:6px 0; font-size:11px; color:var(--b-text-secondary);">Render baseline, without-target and isolated. Environment stays active; contribution = baseline − without-target.</div>
+      <div id="light-study-preview" style="display:none; gap:6px; margin-top:6px;">
+        <div style="flex:1;"><div style="font-size:10px; margin-bottom:3px;">Baseline</div><img id="light-study-baseline" alt="Baseline light render" style="width:100%; border:1px solid var(--b-border-dark); border-radius:3px;" /></div>
+        <div style="flex:1;"><div style="font-size:10px; margin-bottom:3px;">Isolated</div><img id="light-study-isolated" alt="Isolated light render" style="width:100%; border:1px solid var(--b-border-dark); border-radius:3px;" /></div>
+      </div>
+      <div class="prop-value" style="font-size:10px; opacity:0.75; margin-top:6px;">Overlay values are geometric references, not photometric measurements. Not implemented: Normalize, Diffuse/Specular/Volume factors, IES or light linking.</div>
+    `);
+
+    const updateInfluenceInfo = () => {
+      const next = studio?.getLightConfiguration?.(light) || state;
+      const info = studio?.getLightInfluenceInfo?.(light);
+      const element = influenceCard.body.querySelector('#light-influence-info');
+      if (!element) return;
+      element.textContent = light.isDirectionalLight
+        ? `Parallel rays · intensity ${Number(next.effectiveIntensity).toFixed(2)}`
+        : light.isRectAreaLight
+          ? `${Number(next.width).toFixed(1)} × ${Number(next.height).toFixed(1)} m · decay references 1/2/4 m`
+          : light.isPointLight || light.isSpotLight
+            ? `R=${info?.hasCutoff ? info.range.toFixed(1) + ' m' : 'no cutoff'} · decay ${Number(next.decay).toFixed(1)}`
+            : 'Global light · no range/cone overlay';
     };
+    const updateBrightness = () => {
+      const next = studio?.getLightConfiguration?.(light) || state;
+      const element = brightnessCard.body.querySelector('#light-effective-intensity');
+      if (element) element.textContent = `${Number(next.effectiveIntensity).toFixed(2)} · intensity × 2^EV`;
+    };
+    const updateColorFields = () => {
+      const next = studio?.getLightConfiguration?.(light) || state;
+      const colorInput = colorCard.body.querySelector('#light-color');
+      const hex = colorCard.body.querySelector('#light-color-hex');
+      if (colorInput) colorInput.value = next.color;
+      if (hex) hex.textContent = next.color.toUpperCase();
+    };
+    const notifyLightUpdate = () => {
+      engine?.requestRender?.();
+      updateInfluenceInfo();
+      updateBrightness();
+    };
+    const applyLight = (patch) => {
+      studio?.configureLight?.(light, { ...patch, recordHistory: false });
+      notifyLightUpdate();
+      updateColorFields();
+    };
+    const captureLight = () => studio?.captureLightEditState?.(light) || { light: studio?.getLightConfiguration?.(light) || state, shadows: [] };
+    const restoreLight = (snapshot) => {
+      studio?.restoreLightEditState?.(light, snapshot);
+      notifyLightUpdate();
+      updateColorFields();
+    };
+    const bind = (id, label, patchFn) => this._bindInspectorTransaction(
+      this.contentBody.querySelector(id),
+      label,
+      captureLight,
+      (event) => applyLight(patchFn(event)),
+      restoreLight,
+      { isEqual: (before, after) => JSON.stringify(before.light) === JSON.stringify(after.light) },
+    );
 
-    card.body.querySelector('#light-color')?.addEventListener('input', (e) => {
-      light.color?.set?.(e.target.value);
-      const hex = card.body.querySelector('#light-color-hex');
-      if (hex) hex.textContent = e.target.value.toUpperCase();
-      notifyLightUpdate(true);
+    bind('#light-intensity', 'Light Intensity', (event) => ({ intensity: parseFloat(event.target.value) }));
+    bind('#light-exposure', 'Light Exposure EV', (event) => ({ exposureEV: parseFloat(event.target.value) }));
+    bind('#light-color', 'Light Color', (event) => {
+      colorCard.body.querySelector('#light-temperature').value = '';
+      return { color: event.target.value };
     });
+    bind('#light-temperature', 'Light Temperature', (event) => ({
+      temperatureK: event.target.value === '' ? null : parseFloat(event.target.value),
+    }));
+    bind('#light-distance', 'Light Range', (event) => ({ distance: parseFloat(event.target.value) }));
+    bind('#light-decay', 'Light Decay', (event) => ({ decay: parseFloat(event.target.value) }));
+    bind('#light-angle', 'Light Spot Angle', (event) => {
+      const value = parseFloat(event.target.value);
+      const label = this.contentBody.querySelector('#light-angle-val');
+      if (label) label.textContent = `${value.toFixed(0)}°`;
+      return { spotAngleDeg: value };
+    });
+    bind('#light-penumbra', 'Light Spot Blend', (event) => {
+      const value = parseFloat(event.target.value);
+      const label = this.contentBody.querySelector('#light-penumbra-val');
+      if (label) label.textContent = value.toFixed(2);
+      return { spotBlend: value };
+    });
+    bind('#light-radius', 'Light Radius', (event) => ({ radius: parseFloat(event.target.value) }));
+    bind('#light-sun-angle', 'Sun Angle', (event) => ({ sunAngleDeg: parseFloat(event.target.value) }));
+    bind('#light-area-w', 'Light Area Width', (event) => ({ width: parseFloat(event.target.value) }));
+    bind('#light-area-h', 'Light Area Height', (event) => ({ height: parseFloat(event.target.value) }));
+    bind('#light-target-x', 'Light Target X', (event) => ({ targetX: parseFloat(event.target.value) }));
+    bind('#light-target-y', 'Light Target Y', (event) => ({ targetY: parseFloat(event.target.value) }));
+    bind('#light-target-z', 'Light Target Z', (event) => ({ targetZ: parseFloat(event.target.value) }));
+    bind('#light-cast-shadow', 'Light Cast Shadow', (event) => ({ castShadow: event.target.checked }));
+    bind('#light-shadow-res', 'Light Shadow Map', (event) => ({ shadowMapSize: parseInt(event.target.value, 10) }));
+    bind('#light-shadow-radius', 'Light Shadow Radius', (event) => ({ shadowRadius: parseFloat(event.target.value) }));
+    bind('#light-shadow-bias', 'Light Shadow Bias', (event) => ({ shadowBias: parseFloat(event.target.value) }));
+    bind('#light-shadow-normal-bias', 'Light Shadow Normal Bias', (event) => ({ shadowNormalBias: parseFloat(event.target.value) }));
+    bind('#light-shadow-frustum', 'Light Shadow Frustum', (event) => ({ shadowFrustumSize: parseFloat(event.target.value) }));
 
-    card.body.querySelector('#light-intensity')?.addEventListener('input', (e) => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0) {
-        light.intensity = v;
-        notifyLightUpdate(false);
+    influenceCard.body.querySelector('#light-show-influence')?.addEventListener('change', (event) => {
+      studio?.setLightInfluence?.(light, event.target.checked);
+      notifyLightUpdate();
+    });
+    influenceCard.body.querySelector('#btn-light-isolate')?.addEventListener('click', () => {
+      const enabled = !light.userData?.lightIsolated;
+      studio?.isolateLight?.(light, enabled);
+      const button = influenceCard.body.querySelector('#btn-light-isolate');
+      if (button) button.textContent = enabled ? 'Show All Lights' : 'Isolate Light';
+      engine?.requestRender?.();
+    });
+    influenceCard.body.querySelector('#btn-light-study')?.addEventListener('click', async () => {
+      const button = influenceCard.body.querySelector('#btn-light-study');
+      const status = influenceCard.body.querySelector('#light-study-status');
+      button.disabled = true;
+      if (status) status.textContent = 'Rendering baseline and isolated light…';
+      try {
+        const result = await studio.renderLightStudy(light);
+        if (!result.ok) {
+          if (status) status.textContent = `Light study failed: ${result.code || result.message || 'E_UNKNOWN'}`;
+          return;
+        }
+        const preview = influenceCard.body.querySelector('#light-study-preview');
+        const baseline = influenceCard.body.querySelector('#light-study-baseline');
+        const isolated = influenceCard.body.querySelector('#light-study-isolated');
+        if (preview) preview.style.display = 'flex';
+        if (baseline) baseline.src = result.baseline.image;
+        if (isolated) isolated.src = result.isolated.image;
+        if (status) {
+          const pct = (value) => `${(value * 100).toFixed(2)}%`;
+          status.textContent = `Baseline ${pct(result.baseline.exposure.meanLuma)} · Without ${pct(result.withoutTarget.exposure.meanLuma)} · Isolated ${pct(result.isolated.exposure.meanLuma)} · Contribution ${pct(result.deltaMeanLuma)}`;
+        }
+      } catch (error) {
+        if (status) status.textContent = `Light study failed: ${error?.message || error}`;
+      } finally {
+        button.disabled = false;
       }
     });
 
-    card.body.querySelector('#light-distance')?.addEventListener('input', (e) => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0) {
-        light.distance = v;
-        notifyLightUpdate(false);
-      }
-    });
-
-    card.body.querySelector('#light-decay')?.addEventListener('input', (e) => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0) {
-        light.decay = v;
-        notifyLightUpdate(false);
-      }
-    });
-
-    card.body.querySelector('#light-angle')?.addEventListener('input', (e) => {
-      const deg = parseFloat(e.target.value);
-      if (Number.isFinite(deg)) {
-        light.angle = THREE.MathUtils.degToRad(Math.max(1, Math.min(89, deg)));
-        const val = card.body.querySelector('#light-angle-val');
-        if (val) val.textContent = `${deg.toFixed(0)}°`;
-        notifyLightUpdate(true);
-      }
-    });
-
-    card.body.querySelector('#light-penumbra')?.addEventListener('input', (e) => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v)) {
-        light.penumbra = Math.max(0, Math.min(1, v));
-        const val = card.body.querySelector('#light-penumbra-val');
-        if (val) val.textContent = light.penumbra.toFixed(2);
-        notifyLightUpdate(false);
-      }
-    });
-
-    card.body.querySelector('#light-area-w')?.addEventListener('change', (e) => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0.05) {
-        light.width = v;
-        notifyLightUpdate(true);
-      }
-    });
-
-    card.body.querySelector('#light-area-h')?.addEventListener('change', (e) => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0.05) {
-        light.height = v;
-        notifyLightUpdate(true);
-      }
-    });
-
-    card.body.querySelector('#light-cast-shadow')?.addEventListener('change', (e) => {
-      light.userData._shadowDesired = Boolean(e.target.checked);
-      light.castShadow = Boolean(e.target.checked);
-      enforceShadowBudget(this.sceneManager || engine?.scene, light);
-      notifyLightUpdate(false);
+    this.contentBody.querySelector('#btn-light-aim-origin')?.addEventListener('click', () => {
+      studio?.configureLight?.(light, {
+        targetX: 0,
+        targetY: 0,
+        targetZ: 0,
+        description: 'Inspector: Aim Light at Origin',
+      });
+      notifyLightUpdate();
       this.render();
-    });
-
-    card.body.querySelector('#light-shadow-res')?.addEventListener('change', (e) => {
-      const res = parseInt(e.target.value, 10) || 1024;
-      if (light.shadow) {
-        light.shadow.mapSize.set(res, res);
-        light.shadow.map?.dispose?.();
-        light.shadow.map = null;
-        light.shadow.needsUpdate = true;
-      }
-      notifyLightUpdate(false);
-    });
-
-    card.body.querySelector('#light-shadow-radius')?.addEventListener('change', (e) => {
-      const v = parseFloat(e.target.value);
-      if (light.shadow && Number.isFinite(v) && v >= 0) {
-        light.shadow.radius = v;
-        notifyLightUpdate(false);
-      }
-    });
-
-    card.body.querySelector('#light-shadow-bias')?.addEventListener('change', (e) => {
-      const v = parseFloat(e.target.value);
-      if (light.shadow && Number.isFinite(v)) {
-        light.shadow.bias = v;
-        notifyLightUpdate(false);
-      }
-    });
-
-    card.body.querySelector('#btn-light-aim-origin')?.addEventListener('click', () => {
-      light.userData.useExplicitTarget = false;
-      light.userData.rotationDriven = true;
-      const worldPos = light.getWorldPosition(new THREE.Vector3());
-      const aimDummy = new THREE.Object3D();
-      aimDummy.position.copy(worldPos);
-      aimDummy.lookAt(0, 0, 0);
-      aimDummy.rotateY(Math.PI);
-      if (light.parent) {
-        light.parent.updateWorldMatrix(true, false);
-        const invParentQ = light.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
-        light.quaternion.copy(invParentQ).multiply(aimDummy.quaternion);
-      } else {
-        light.quaternion.copy(aimDummy.quaternion);
-      }
-      light.updateMatrixWorld(true);
-      this.updateTransformFields?.();
-      syncLightDirection(light);
-      refreshLightHelper(light);
-      notifyLightUpdate(false);
     });
   }
 
@@ -2103,15 +2375,15 @@ export class Inspector {
       <div style="margin-bottom: 8px; padding: 6px 8px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(96, 165, 250, 0.25); border-radius: 4px;">
         ${editableMeshes.length > 1 ? `
         <div class="prop-row" style="margin-bottom: ${matArray && matArray.length > 1 ? '6px' : '0'};">
-          <span class="prop-label" style="font-size: 10.5px; color: #93c5fd;">Part (${editableMeshes.length})</span>
-          <select id="mat-group-part-select" style="flex: 1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 3px 5px; border-radius: 3px; font-size: 11px;">
+          <label class="prop-label" for="mat-group-part-select" style="font-size: 10.5px; color: #93c5fd;">Part (${editableMeshes.length})</label>
+          <select id="mat-group-part-select" aria-label="Object Part" style="flex: 1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 3px 5px; border-radius: 3px; font-size: 11px;">
             ${editableMeshes.map((m, idx) => `<option value="${escapeHtml(m.uuid)}" ${m === targetMesh ? 'selected' : ''}>${idx + 1}. ${escapeHtml(m.name || 'Part')}</option>`).join('')}
           </select>
         </div>` : ''}
         ${matArray && matArray.length > 1 ? `
         <div class="prop-row" style="margin-bottom: 0;">
-          <span class="prop-label" style="font-size: 10.5px; color: #93c5fd;">Slot (${matArray.length})</span>
-          <select id="mat-slot-index-select" style="flex: 1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 3px 5px; border-radius: 3px; font-size: 11px;">
+          <label class="prop-label" for="mat-slot-index-select" style="font-size: 10.5px; color: #93c5fd;">Slot (${matArray.length})</label>
+          <select id="mat-slot-index-select" aria-label="Material Slot" style="flex: 1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 3px 5px; border-radius: 3px; font-size: 11px;">
             ${matArray.map((mt, idx) => `<option value="${idx}" ${idx === matSlotIdx ? 'selected' : ''}>Slot ${idx + 1}: ${escapeHtml(mt?.name || 'Material')}</option>`).join('')}
           </select>
         </div>` : ''}
@@ -2181,6 +2453,7 @@ export class Inspector {
       const btnNew = card.body.querySelector('#btn-create-mat');
       if (btnNew) {
         btnNew.addEventListener('click', () => {
+          const prevSlotMat = mat;
           const fresh = new THREE.MeshStandardMaterial({
             name: `${targetMesh.name || 'Object'}_Material`,
             color: 0xd2d5da,
@@ -2189,38 +2462,72 @@ export class Inspector {
             flatShading: false,
           });
           fresh.userData = { isDefaultClay: false };
-          if (matArray) {
-            targetMesh.material[matSlotIdx] = fresh;
-          } else {
-            targetMesh.material = fresh;
+          const setSlotMat = (m) => {
+            if (Array.isArray(targetMesh.material)) {
+              targetMesh.material[matSlotIdx] = m;
+            } else {
+              targetMesh.material = m;
+            }
+          };
+          setSlotMat(fresh);
+          if (this.sceneManager?.recordExecutedCommand) {
+            const sm = this.sceneManager;
+            sm.recordExecutedCommand({
+              description: 'Create PBR Material',
+              oldMaterial: prevSlotMat,
+              newMaterial: fresh,
+              execute() { setSlotMat(fresh); sm.requestRender?.(); sm.emit?.('sceneChanged', { source: 'inspector:createMat' }); },
+              undo() { setSlotMat(prevSlotMat); sm.requestRender?.(); sm.emit?.('sceneChanged', { source: 'inspector:createMat:undo' }); },
+              dispose(activeCtx = null) {
+                for (const m of [prevSlotMat, fresh]) {
+                  if (!m || activeCtx?.disposedMats?.has(m)) continue;
+                  if (!sm._isMaterialLive?.(m)) sm.disposeMaterial?.(m, null, activeCtx);
+                }
+              },
+            });
           }
           if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
           this.render();
         });
       }
-      card.body.querySelector('#btn-clay-flat')?.addEventListener('click', () => {
-        if (mat) {
-          mat.flatShading = true;
-          mat.needsUpdate = true;
+      const toggleClayFlat = (nextFlat) => {
+        if (!mat || mat.flatShading === nextFlat) return;
+        const prevFlat = Boolean(mat.flatShading);
+        const targetMat = mat;
+        const sm = this.sceneManager;
+        const applyFlat = (val) => {
+          targetMat.flatShading = val;
+          targetMat.needsUpdate = true;
           targetMesh.geometry?.computeVertexNormals();
-          this.sceneManager?.requestRender?.();
-          this.render();
-        }
-      });
-      card.body.querySelector('#btn-clay-smooth')?.addEventListener('click', () => {
-        if (mat) {
-          mat.flatShading = false;
-          mat.needsUpdate = true;
-          targetMesh.geometry?.computeVertexNormals();
-          this.sceneManager?.requestRender?.();
-          this.render();
-        }
-      });
+          sm?.requestRender?.();
+        };
+        applyFlat(nextFlat);
+        sm?.recordExecutedCommand?.({
+          description: nextFlat ? 'Shade Flat' : 'Shade Smooth',
+          oldMaterial: targetMat,
+          newMaterial: targetMat,
+          execute() { applyFlat(nextFlat); sm?.emit?.('sceneChanged', { source: 'inspector:flatShading' }); },
+          undo() { applyFlat(prevFlat); sm?.emit?.('sceneChanged', { source: 'inspector:flatShading:undo' }); },
+        });
+        this.render();
+      };
+      card.body.querySelector('#btn-clay-flat')?.addEventListener('click', () => toggleClayFlat(true));
+      card.body.querySelector('#btn-clay-smooth')?.addEventListener('click', () => toggleClayFlat(false));
       card.body.querySelector('#clay-wireframe')?.addEventListener('change', (e) => {
-        if (mat) {
-          mat.wireframe = e.target.checked;
-          this.sceneManager?.requestRender?.();
-        }
+        if (!mat) return;
+        const nextWire = Boolean(e.target.checked);
+        const prevWire = Boolean(mat.wireframe);
+        const targetMat = mat;
+        const sm = this.sceneManager;
+        targetMat.wireframe = nextWire;
+        sm?.requestRender?.();
+        sm?.recordExecutedCommand?.({
+          description: 'Clay Wireframe',
+          oldMaterial: targetMat,
+          newMaterial: targetMat,
+          execute() { targetMat.wireframe = nextWire; sm?.requestRender?.(); },
+          undo() { targetMat.wireframe = prevWire; sm?.requestRender?.(); },
+        });
       });
       card.body.querySelector('#btn-restore-imported-mat-clay')?.addEventListener('click', () => {
         this._restoreImportedMaterials(this.targetObject);
@@ -2235,6 +2542,14 @@ export class Inspector {
     const opacity = mat.opacity !== undefined ? mat.opacity : 1.0;
     const isWireframe = !!mat.wireframe;
     const emissionHex = mat.emissive ? `#${mat.emissive.getHexString()}` : '#000000';
+
+    const anyTex = mat.map || mat.alphaMap || mat.roughnessMap || mat.normalMap;
+    const nonNormalTex = mat.map || mat.alphaMap || mat.roughnessMap;
+    const initTileU = anyTex?.repeat?.x ?? 1;
+    const initTileV = anyTex?.repeat?.y ?? 1;
+    const initOffU = anyTex?.offset?.x ?? 0;
+    const initOffV = anyTex?.offset?.y ?? 0;
+    const initRotDeg = nonNormalTex ? Math.round(((nonNormalTex.rotation || 0) * 180) / Math.PI) : 0;
 
     card.body.innerHTML = `
       ${partSelectorHtml}
@@ -2251,52 +2566,52 @@ export class Inspector {
 
       <!-- Base Color -->
       <div class="prop-row">
-        <span class="prop-label">Base Color</span>
+        <label class="prop-label" for="mat-color-input">Base Color</label>
         <div class="prop-color-wrap">
-          <input type="color" class="prop-color-input" id="mat-color-input" value="${hexColor}" />
+          <input type="color" class="prop-color-input" id="mat-color-input" aria-label="Base Color" value="${hexColor}" />
           <span class="prop-color-hex" id="mat-color-hex">${hexColor.toUpperCase()}</span>
         </div>
       </div>
 
       <!-- Roughness -->
       <div class="prop-row">
-        <span class="prop-label">Roughness</span>
+        <label class="prop-label" for="mat-roughness">Roughness</label>
         <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="mat-roughness" min="0" max="1" step="0.01" value="${roughness}" />
+          <input type="range" class="prop-slider" id="mat-roughness" aria-label="Roughness" min="0" max="1" step="0.01" value="${roughness}" />
           <span class="prop-slider-val" id="mat-roughness-val">${roughness.toFixed(2)}</span>
         </div>
       </div>
 
       <!-- Metalness -->
       <div class="prop-row">
-        <span class="prop-label">Metallic</span>
+        <label class="prop-label" for="mat-metalness">Metallic</label>
         <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="mat-metalness" min="0" max="1" step="0.01" value="${metalness}" />
+          <input type="range" class="prop-slider" id="mat-metalness" aria-label="Metallic" min="0" max="1" step="0.01" value="${metalness}" />
           <span class="prop-slider-val" id="mat-metalness-val">${metalness.toFixed(2)}</span>
         </div>
       </div>
 
       <!-- Opacity -->
       <div class="prop-row">
-        <span class="prop-label">Opacity</span>
+        <label class="prop-label" for="mat-opacity">Opacity</label>
         <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="mat-opacity" min="0" max="1" step="0.01" value="${opacity}" />
+          <input type="range" class="prop-slider" id="mat-opacity" aria-label="Opacity" min="0" max="1" step="0.01" value="${opacity}" />
           <span class="prop-slider-val" id="mat-opacity-val">${opacity.toFixed(2)}</span>
         </div>
       </div>
 
       <!-- Emission Color -->
       <div class="prop-row">
-        <span class="prop-label">Emission</span>
+        <label class="prop-label" for="mat-emission-input">Emission</label>
         <div class="prop-color-wrap">
-          <input type="color" class="prop-color-input" id="mat-emission-input" value="${emissionHex}" />
+          <input type="color" class="prop-color-input" id="mat-emission-input" aria-label="Emission Color" value="${emissionHex}" />
           <span class="prop-color-hex" id="mat-emission-hex">${emissionHex.toUpperCase()}</span>
         </div>
       </div>
 
       <!-- Wireframe -->
       <div class="prop-row">
-        <span class="prop-label">Wireframe</span>
+        <label class="prop-label" for="mat-wireframe">Wireframe</label>
         <label class="prop-checkbox-wrap">
           <input type="checkbox" class="prop-checkbox" id="mat-wireframe" ${isWireframe ? 'checked' : ''} />
           <span style="font-size: 11px; color: var(--b-text-secondary);">Render as wireframe</span>
@@ -2305,7 +2620,7 @@ export class Inspector {
 
       <!-- Flat Shading -->
       <div class="prop-row">
-        <span class="prop-label">Flat Shading</span>
+        <label class="prop-label" for="mat-flat-shading">Flat Shading</label>
         <label class="prop-checkbox-wrap">
           <input type="checkbox" class="prop-checkbox" id="mat-flat-shading" ${mat.flatShading ? 'checked' : ''} />
           <span style="font-size: 11px; color: var(--b-text-secondary);">Per-face normals (low poly)</span>
@@ -2314,7 +2629,7 @@ export class Inspector {
 
       <!-- Double Sided -->
       <div class="prop-row">
-        <span class="prop-label">Double Sided</span>
+        <label class="prop-label" for="mat-double-sided">Double Sided</label>
         <label class="prop-checkbox-wrap">
           <input type="checkbox" class="prop-checkbox" id="mat-double-sided" ${mat.side === THREE.DoubleSide ? 'checked' : ''} />
           <span style="font-size: 11px; color: var(--b-text-secondary);">Render back faces</span>
@@ -2323,18 +2638,18 @@ export class Inspector {
 
       <!-- Emissive Intensity -->
       <div class="prop-row">
-        <span class="prop-label">Glow</span>
+        <label class="prop-label" for="mat-emissive-intensity">Glow</label>
         <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="mat-emissive-intensity" min="0" max="5" step="0.05" value="${mat.emissiveIntensity !== undefined ? mat.emissiveIntensity : 1}" />
+          <input type="range" class="prop-slider" id="mat-emissive-intensity" aria-label="Emission Glow Intensity" min="0" max="5" step="0.05" value="${mat.emissiveIntensity !== undefined ? mat.emissiveIntensity : 1}" />
           <span class="prop-slider-val" id="mat-emissive-intensity-val">${(mat.emissiveIntensity !== undefined ? mat.emissiveIntensity : 1).toFixed(2)}</span>
         </div>
       </div>
 
       <!-- Environment Reflection Intensity -->
       <div class="prop-row">
-        <span class="prop-label">Env Reflection</span>
+        <label class="prop-label" for="mat-env-intensity">Env Reflection</label>
         <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="mat-env-intensity" min="0" max="3" step="0.05" value="${mat.envMapIntensity !== undefined ? mat.envMapIntensity : 1.0}" />
+          <input type="range" class="prop-slider" id="mat-env-intensity" aria-label="Environment Reflection Intensity" min="0" max="3" step="0.05" value="${mat.envMapIntensity !== undefined ? mat.envMapIntensity : 1.0}" />
           <span class="prop-slider-val" id="mat-env-intensity-val">${(mat.envMapIntensity !== undefined ? mat.envMapIntensity : 1.0).toFixed(2)}</span>
         </div>
       </div>
@@ -2347,62 +2662,62 @@ export class Inspector {
 
         <!-- 1. Transmission & IOR (Glass / Liquids) -->
         <div class="prop-row">
-          <span class="prop-label">Transmission</span>
+          <label class="prop-label" for="mat-transmission">Transmission</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-transmission" min="0" max="1" step="0.01" value="${mat.transmission || 0}" />
+            <input type="range" class="prop-slider" id="mat-transmission" aria-label="Transmission" min="0" max="1" step="0.01" value="${mat.transmission || 0}" />
             <span class="prop-slider-val" id="mat-transmission-val">${(mat.transmission || 0).toFixed(2)}</span>
           </div>
         </div>
         <div class="prop-row">
-          <span class="prop-label">IOR</span>
+          <label class="prop-label" for="mat-ior">IOR</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-ior" min="1.0" max="2.5" step="0.01" value="${mat.ior !== undefined ? mat.ior : 1.5}" />
+            <input type="range" class="prop-slider" id="mat-ior" aria-label="Index of Refraction (IOR)" min="1.0" max="2.5" step="0.01" value="${mat.ior !== undefined ? mat.ior : 1.5}" />
             <span class="prop-slider-val" id="mat-ior-val">${(mat.ior !== undefined ? mat.ior : 1.5).toFixed(2)}</span>
           </div>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Thickness</span>
+          <label class="prop-label" for="mat-thickness">Thickness</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-thickness" min="0" max="5" step="0.1" value="${mat.thickness || 0}" />
+            <input type="range" class="prop-slider" id="mat-thickness" aria-label="Volume Thickness" min="0" max="5" step="0.1" value="${mat.thickness || 0}" />
             <span class="prop-slider-val" id="mat-thickness-val">${(mat.thickness || 0).toFixed(1)}</span>
           </div>
         </div>
 
         <!-- 2. Clearcoat (Car Paint Lacquer) -->
         <div class="prop-row" style="margin-top: 6px;">
-          <span class="prop-label">Clearcoat</span>
+          <label class="prop-label" for="mat-clearcoat">Clearcoat</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-clearcoat" min="0" max="1" step="0.01" value="${mat.clearcoat || 0}" />
+            <input type="range" class="prop-slider" id="mat-clearcoat" aria-label="Clearcoat" min="0" max="1" step="0.01" value="${mat.clearcoat || 0}" />
             <span class="prop-slider-val" id="mat-clearcoat-val">${(mat.clearcoat || 0).toFixed(2)}</span>
           </div>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Clearcoat Rough</span>
+          <label class="prop-label" for="mat-clearcoat-rough">Clearcoat Rough</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-clearcoat-rough" min="0" max="1" step="0.01" value="${mat.clearcoatRoughness || 0}" />
+            <input type="range" class="prop-slider" id="mat-clearcoat-rough" aria-label="Clearcoat Roughness" min="0" max="1" step="0.01" value="${mat.clearcoatRoughness || 0}" />
             <span class="prop-slider-val" id="mat-clearcoat-rough-val">${(mat.clearcoatRoughness || 0).toFixed(2)}</span>
           </div>
         </div>
 
         <!-- 3. Sheen (Fabric / Velvet) -->
         <div class="prop-row" style="margin-top: 6px;">
-          <span class="prop-label">Sheen</span>
+          <label class="prop-label" for="mat-sheen">Sheen</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-sheen" min="0" max="1" step="0.01" value="${mat.sheen || 0}" />
+            <input type="range" class="prop-slider" id="mat-sheen" aria-label="Sheen" min="0" max="1" step="0.01" value="${mat.sheen || 0}" />
             <span class="prop-slider-val" id="mat-sheen-val">${(mat.sheen || 0).toFixed(2)}</span>
           </div>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Sheen Rough</span>
+          <label class="prop-label" for="mat-sheen-rough">Sheen Rough</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-sheen-rough" min="0" max="1" step="0.01" value="${mat.sheenRoughness || 0}" />
+            <input type="range" class="prop-slider" id="mat-sheen-rough" aria-label="Sheen Roughness" min="0" max="1" step="0.01" value="${mat.sheenRoughness || 0}" />
             <span class="prop-slider-val" id="mat-sheen-rough-val">${(mat.sheenRoughness || 0).toFixed(2)}</span>
           </div>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Sheen Color</span>
+          <label class="prop-label" for="mat-sheen-color-input">Sheen Color</label>
           <div class="prop-color-wrap">
-            <input type="color" class="prop-color-input" id="mat-sheen-color-input" value="${mat.sheenColor ? '#' + mat.sheenColor.getHexString() : '#ffffff'}" />
+            <input type="color" class="prop-color-input" id="mat-sheen-color-input" aria-label="Sheen Color" value="${mat.sheenColor ? '#' + mat.sheenColor.getHexString() : '#ffffff'}" />
             <span class="prop-color-hex" id="mat-sheen-color-hex">${mat.sheenColor ? '#' + mat.sheenColor.getHexString().toUpperCase() : '#FFFFFF'}</span>
           </div>
         </div>
@@ -2420,37 +2735,37 @@ export class Inspector {
         <!-- 1. Base Color (Albedo/Diffuse Map) -->
         <div style="margin-bottom: 8px; padding: 6px; background: rgba(0,0,0,0.22); border-radius: 4px; border: 1px solid var(--b-border-dark);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-            <span style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Base Color (Diffuse)</span>
+            <label for="mat-file-diffuse" style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Base Color (Diffuse)</label>
             <div style="display: flex; gap: 4px; align-items: center;">
               <button id="btn-mat-project-face" type="button" style="padding: 1px 6px; font-size: 10px; background: #1e3a8a; color: #93c5fd; border: 1px solid #2563eb; border-radius: 3px; cursor: pointer;" title="Project active view straight onto 3D model UVs (Project from View)">👤 Project View</button>
-              <button id="btn-mat-remove-diffuse" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.map && (!mat.userData || !mat.userData.proceduralMap) ? 'inline-block' : 'none'};">Remove</button>
+              <button id="btn-mat-remove-diffuse" type="button" aria-label="Remove Base Color texture" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.map && (!mat.userData || !mat.userData.proceduralMap) ? 'inline-block' : 'none'};">Remove</button>
             </div>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <div id="mat-diffuse-thumb" style="width: 34px; height: 34px; border: 1px solid var(--b-border-dark); border-radius: 3px; background: #111; overflow: hidden; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-              ${mat.map?.image && mat.map.image.src ? `<img src="${mat.map.image.src}" style="width: 100%; height: 100%; object-fit: cover;" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
+              ${mat.map?.image && mat.map.image.src ? `<img src="${mat.map.image.src}" style="width: 100%; height: 100%; object-fit: cover;" alt="Base Color preview" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
             </div>
-            <input type="file" id="mat-file-diffuse" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
+            <input type="file" id="mat-file-diffuse" aria-label="Upload Base Color (Diffuse) Texture" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
           </div>
         </div>
 
         <!-- 2. Alpha Map -->
         <div style="margin-bottom: 8px; padding: 6px; background: rgba(0,0,0,0.22); border-radius: 4px; border: 1px solid var(--b-border-dark);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-            <span style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Alpha Mask (Cutout)</span>
-            <button id="btn-mat-remove-alpha" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.alphaMap ? 'inline-block' : 'none'};">Remove</button>
+            <label for="mat-file-alpha" style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Alpha Mask (Cutout)</label>
+            <button id="btn-mat-remove-alpha" type="button" aria-label="Remove Alpha Mask texture" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.alphaMap ? 'inline-block' : 'none'};">Remove</button>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <div id="mat-alpha-thumb" style="width: 34px; height: 34px; border: 1px solid var(--b-border-dark); border-radius: 3px; background: #111; overflow: hidden; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-              ${mat.alphaMap?.image && mat.alphaMap.image.src ? `<img src="${mat.alphaMap.image.src}" style="width: 100%; height: 100%; object-fit: cover;" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
+              ${mat.alphaMap?.image && mat.alphaMap.image.src ? `<img src="${mat.alphaMap.image.src}" style="width: 100%; height: 100%; object-fit: cover;" alt="Alpha Mask preview" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
             </div>
-            <input type="file" id="mat-file-alpha" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
+            <input type="file" id="mat-file-alpha" aria-label="Upload Alpha Mask Texture" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
           </div>
           <div class="prop-row" style="margin-top: 4px; margin-bottom: 0;">
-            <span class="prop-label" style="font-size: 10px;">Alpha Cutoff</span>
+            <label class="prop-label" for="mat-alpha-test" style="font-size: 10px;">Alpha Cutoff</label>
             <div class="prop-slider-wrap">
-              <input type="range" class="prop-slider" id="mat-alpha-test" min="0" max="0.99" step="0.01" value="${mat.alphaTest || 0.1}" />
-              <span class="prop-slider-val" id="mat-alpha-test-val">${(mat.alphaTest || 0.1).toFixed(2)}</span>
+              <input type="range" class="prop-slider" id="mat-alpha-test" aria-label="Alpha Cutoff" min="0" max="0.99" step="0.01" value="${mat.alphaTest || 0}" />
+              <span class="prop-slider-val" id="mat-alpha-test-val">${(mat.alphaTest || 0).toFixed(2)}</span>
             </div>
           </div>
         </div>
@@ -2458,19 +2773,19 @@ export class Inspector {
         <!-- 3. Normal Map -->
         <div style="margin-bottom: 8px; padding: 6px; background: rgba(0,0,0,0.22); border-radius: 4px; border: 1px solid var(--b-border-dark);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-            <span style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Normal Map</span>
-            <button id="btn-mat-remove-normal" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.normalMap && (!mat.userData || !mat.userData.proceduralMap) ? 'inline-block' : 'none'};">Remove</button>
+            <label for="mat-file-normal" style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Normal Map</label>
+            <button id="btn-mat-remove-normal" type="button" aria-label="Remove Normal Map texture" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.normalMap && (!mat.userData || !mat.userData.proceduralMap) ? 'inline-block' : 'none'};">Remove</button>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <div id="mat-normal-thumb" style="width: 34px; height: 34px; border: 1px solid var(--b-border-dark); border-radius: 3px; background: #111; overflow: hidden; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-              ${mat.normalMap?.image && mat.normalMap.image.src && (!mat.userData || !mat.userData.proceduralMap) ? `<img src="${mat.normalMap.image.src}" style="width: 100%; height: 100%; object-fit: cover;" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
+              ${mat.normalMap?.image && mat.normalMap.image.src && (!mat.userData || !mat.userData.proceduralMap) ? `<img src="${mat.normalMap.image.src}" style="width: 100%; height: 100%; object-fit: cover;" alt="Normal Map preview" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
             </div>
-            <input type="file" id="mat-file-normal" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
+            <input type="file" id="mat-file-normal" aria-label="Upload Normal Map Texture" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
           </div>
           <div class="prop-row" style="margin-top: 4px; margin-bottom: 0;">
-            <span class="prop-label" style="font-size: 10px;">Strength</span>
+            <label class="prop-label" for="mat-user-normal-scale" style="font-size: 10px;">Strength</label>
             <div class="prop-slider-wrap">
-              <input type="range" class="prop-slider" id="mat-user-normal-scale" min="0" max="3" step="0.05" value="${(mat.normalScale?.x !== undefined ? mat.normalScale.x : 1.0)}" />
+              <input type="range" class="prop-slider" id="mat-user-normal-scale" aria-label="Normal Map Strength" min="0" max="3" step="0.05" value="${(mat.normalScale?.x !== undefined ? mat.normalScale.x : 1.0)}" />
               <span class="prop-slider-val" id="mat-user-normal-val">${(mat.normalScale?.x !== undefined ? mat.normalScale.x : 1.0).toFixed(2)}</span>
             </div>
           </div>
@@ -2479,43 +2794,44 @@ export class Inspector {
         <!-- 4. Roughness Map -->
         <div style="margin-bottom: 8px; padding: 6px; background: rgba(0,0,0,0.22); border-radius: 4px; border: 1px solid var(--b-border-dark);">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;">
-            <span style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Roughness Map</span>
-            <button id="btn-mat-remove-rough" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.roughnessMap && (!mat.userData || !mat.userData.proceduralMap) ? 'inline-block' : 'none'};">Remove</button>
+            <label for="mat-file-rough" style="font-size: 11px; font-weight: 500; color: var(--b-text-primary);">Roughness Map</label>
+            <button id="btn-mat-remove-rough" type="button" aria-label="Remove Roughness Map texture" style="padding: 1px 6px; font-size: 10px; background: #3a2222; color: #f87171; border: 1px solid #5a3333; border-radius: 3px; cursor: pointer; display: ${mat.roughnessMap && (!mat.userData || !mat.userData.proceduralMap) ? 'inline-block' : 'none'};">Remove</button>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <div id="mat-rough-thumb" style="width: 34px; height: 34px; border: 1px solid var(--b-border-dark); border-radius: 3px; background: #111; overflow: hidden; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-              ${mat.roughnessMap?.image && mat.roughnessMap.image.src && (!mat.userData || !mat.userData.proceduralMap) ? `<img src="${mat.roughnessMap.image.src}" style="width: 100%; height: 100%; object-fit: cover;" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
+              ${mat.roughnessMap?.image && mat.roughnessMap.image.src && (!mat.userData || !mat.userData.proceduralMap) ? `<img src="${mat.roughnessMap.image.src}" style="width: 100%; height: 100%; object-fit: cover;" alt="Roughness Map preview" />` : `<span style="font-size: 8px; color: #666;">Empty</span>`}
             </div>
-            <input type="file" id="mat-file-rough" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
+            <input type="file" id="mat-file-rough" aria-label="Upload Roughness Map Texture" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
           </div>
         </div>
 
         <!-- Texture Repeat (Tiling) -->
         <div class="prop-row" style="margin-top: 6px;">
-          <span class="prop-label">Tiling (Repeat U/V)</span>
+          <label class="prop-label" for="mat-tile-u">Tiling (Repeat U/V)</label>
           <div style="flex: 1; display: flex; gap: 6px;">
-            <input type="number" id="mat-tile-u" min="0.1" max="50" step="0.5" value="${mat.map?.repeat?.x || 1}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Repeat U" />
-            <input type="number" id="mat-tile-v" min="0.1" max="50" step="0.5" value="${mat.map?.repeat?.y || 1}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Repeat V" />
+            <input type="number" id="mat-tile-u" aria-label="Texture Repeat U" min="0.1" max="50" step="0.5" value="${initTileU}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Repeat U" />
+            <input type="number" id="mat-tile-v" aria-label="Texture Repeat V" min="0.1" max="50" step="0.5" value="${initTileV}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Repeat V" />
           </div>
         </div>
 
         <!-- Texture Offset U/V -->
         <div class="prop-row" style="margin-top: 6px;">
-          <span class="prop-label">Offset U/V</span>
+          <label class="prop-label" for="mat-offset-u">Offset U/V</label>
           <div style="flex: 1; display: flex; gap: 6px;">
-            <input type="number" id="mat-offset-u" step="0.05" value="${mat.map?.offset?.x || 0}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Offset U" />
-            <input type="number" id="mat-offset-v" step="0.05" value="${mat.map?.offset?.y || 0}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Offset V" />
+            <input type="number" id="mat-offset-u" aria-label="Texture Offset U" step="0.05" value="${initOffU}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Offset U" />
+            <input type="number" id="mat-offset-v" aria-label="Texture Offset V" step="0.05" value="${initOffV}" style="width: 50%; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 2px 4px; font-size: 11px; border-radius: 3px;" title="Offset V" />
           </div>
         </div>
 
         <!-- Texture Rotation -->
         <div class="prop-row" style="margin-top: 6px;">
-          <span class="prop-label">Rotation</span>
+          <label class="prop-label" for="mat-tex-rot">Rotation</label>
           <div class="prop-slider-wrap">
-            <input type="range" class="prop-slider" id="mat-tex-rot" min="-180" max="180" step="1" value="${mat.map ? Math.round(((mat.map.rotation || 0) * 180) / Math.PI) : 0}" />
-            <span class="prop-slider-val" id="mat-tex-rot-val">${mat.map ? Math.round(((mat.map.rotation || 0) * 180) / Math.PI) : 0}°</span>
+            <input type="range" class="prop-slider" id="mat-tex-rot" aria-label="Texture UV Rotation" min="-180" max="180" step="1" value="${initRotDeg}" />
+            <span class="prop-slider-val" id="mat-tex-rot-val">${initRotDeg}°</span>
           </div>
         </div>
+        <div id="mat-tex-rot-warning" role="status" style="display:${mat.normalMap ? 'block' : 'none'};font-size:10px;color:#fbbf24;margin:2px 0 4px 2px;">⚠️ Normal map rotation stays locked at 0° to preserve tangent-space lighting.</div>
       </div>
 
       <!-- Procedural Textures & Normal Map Section -->
@@ -2525,13 +2841,13 @@ export class Inspector {
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1 2.5A1.5 1.5 0 0 1 2.5 1h11A1.5 1.5 0 0 1 15 2.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 13.5v-11zM2.5 2a.5.5 0 0 0-.5.5v11a.5.5 0 0 0 .5.5h11a.5.5 0 0 0 .5-.5v-11a.5.5 0 0 0-.5-.5h-11zM8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/></svg>
             Procedural Textures & Normal Map
           </span>
-          <button id="btn-mat-reroll" style="padding: 2px 7px; font-size: 10px; background: var(--b-bg-input); color: var(--b-text-secondary); border: 1px solid var(--b-border-dark); border-radius: 3px; cursor: pointer;" title="Randomize texture seed">🔄 Re-roll</button>
+          <button type="button" id="btn-mat-reroll" style="padding: 2px 7px; font-size: 10px; background: var(--b-bg-input); color: var(--b-text-secondary); border: 1px solid var(--b-border-dark); border-radius: 3px; cursor: pointer;" title="Randomize texture seed">🔄 Re-roll</button>
         </div>
 
         <!-- Pattern Dropdown -->
         <div class="prop-row">
-          <span class="prop-label">Pattern</span>
-          <select id="mat-proc-preset" style="flex: 1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 4px; border-radius: 3px; font-size: 11px;">
+          <label class="prop-label" for="mat-proc-preset">Pattern</label>
+          <select id="mat-proc-preset" aria-label="Procedural Pattern" style="flex: 1; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); padding: 4px; border-radius: 3px; font-size: 11px;">
             <option value="none">None (Smooth PBR)</option>
             <optgroup label="Surface & Mechanical">
               <option value="brushed">⚙️ Brushed Metal (Titanium / Scratches)</option>
@@ -2564,32 +2880,32 @@ export class Inspector {
           <div class="prop-row">
             <span class="prop-label">Apply Slots</span>
             <div style="flex: 1; display: flex; gap: 8px; font-size: 11px; color: var(--b-text-secondary);">
-              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;" title="Apply as 3D Tangent Normal Map">
-                <input type="checkbox" id="mat-slot-normal" checked> Normal
+              <label for="mat-slot-normal" style="display: flex; align-items: center; gap: 4px; cursor: pointer;" title="Apply as 3D Tangent Normal Map">
+                <input type="checkbox" id="mat-slot-normal" aria-label="Apply Procedural Normal Map" checked> Normal
               </label>
-              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;" title="Apply as Base Albedo Color Texture">
-                <input type="checkbox" id="mat-slot-diffuse"> Diffuse
+              <label for="mat-slot-diffuse" style="display: flex; align-items: center; gap: 4px; cursor: pointer;" title="Apply as Base Albedo Color Texture">
+                <input type="checkbox" id="mat-slot-diffuse" aria-label="Apply Procedural Diffuse Map"> Diffuse
               </label>
-              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;" title="Apply as Roughness Variation Map">
-                <input type="checkbox" id="mat-slot-roughness"> Rough
+              <label for="mat-slot-roughness" style="display: flex; align-items: center; gap: 4px; cursor: pointer;" title="Apply as Roughness Variation Map">
+                <input type="checkbox" id="mat-slot-roughness" aria-label="Apply Procedural Roughness Map"> Rough
               </label>
             </div>
           </div>
 
           <!-- Normal / Bump Scale Slider -->
           <div class="prop-row" id="row-bump-scale">
-            <span class="prop-label">Normal Scale</span>
+            <label class="prop-label" for="mat-bump-intensity">Normal Scale</label>
             <div class="prop-slider-wrap">
-              <input type="range" class="prop-slider" id="mat-bump-intensity" min="0.1" max="4.0" step="0.1" value="1.0" />
+              <input type="range" class="prop-slider" id="mat-bump-intensity" aria-label="Procedural Normal Scale" min="0.1" max="4.0" step="0.1" value="1.0" />
               <span class="prop-slider-val" id="mat-bump-val">1.00</span>
             </div>
           </div>
 
           <!-- UV Repeat (Tiling) Slider -->
           <div class="prop-row">
-            <span class="prop-label">UV Repeat</span>
+            <label class="prop-label" for="mat-uv-repeat">UV Repeat</label>
             <div class="prop-slider-wrap">
-              <input type="range" class="prop-slider" id="mat-uv-repeat" min="1" max="24" step="1" value="4" />
+              <input type="range" class="prop-slider" id="mat-uv-repeat" aria-label="Procedural UV Repeat" min="1" max="24" step="1" value="4" />
               <span class="prop-slider-val" id="mat-uv-repeat-val">4x</span>
             </div>
           </div>
@@ -2613,8 +2929,60 @@ export class Inspector {
       this._restoreImportedMaterials(this.targetObject);
     });
 
+    const smRef = this.sceneManager;
+    const texSlots = ['map', 'alphaMap', 'normalMap', 'roughnessMap'];
+    const isTexInLiveScene = (tex) => {
+      if (!tex || !smRef?.rootContainer?.traverse) return false;
+      let found = false;
+      smRef.rootContainer.traverse((node) => {
+        if (found || !node?.material) return;
+        const list = Array.isArray(node.material) ? node.material : [node.material];
+        for (const m of list) {
+          if (!m) continue;
+          for (const slot of texSlots) {
+            if (m[slot] === tex) {
+              found = true;
+              return;
+            }
+          }
+        }
+      });
+      return found;
+    };
+    const safeDisposeTextures = (textures, activeCtx = null) => {
+      if (!Array.isArray(textures) || textures.length === 0) return;
+      const disposedTexSet = activeCtx?.disposedTexs || (activeCtx ? (activeCtx.disposedTexs = new Set()) : null);
+      for (const tex of textures) {
+        if (!tex || typeof tex.dispose !== 'function') continue;
+        if (disposedTexSet?.has(tex)) continue;
+        if (textureLeaseRegistry.isTextureOwned(tex)) continue;
+        const orig = targetMesh.userData?.__importedMaterial;
+        const origList = Array.isArray(orig) ? orig : (orig ? [orig] : []);
+        const inOrig = origList.some((m) => m && texSlots.some((s) => m[s] === tex));
+        if (inOrig) continue;
+        const slotMap = this._preProceduralBackups?.get(targetMesh);
+        let inBackup = false;
+        if (slotMap) {
+          for (const prev of slotMap.values()) {
+            if (prev && texSlots.some((s) => prev[s] === tex)) {
+              inBackup = true;
+              break;
+            }
+          }
+        }
+        if (inBackup) continue;
+        if (!activeCtx?.clearingScene) {
+          if (isTexInLiveScene(tex)) continue;
+          if (smRef?._isTextureLiveInHistory?.(tex)) continue;
+        }
+        disposedTexSet?.add(tex);
+        tex.dispose();
+      }
+    };
+
     card.body.querySelector('#btn-mat-reset-clay')?.addEventListener('click', () => {
       this._backupOriginalMaterialsIfNeeded([targetMesh]);
+      const prevMat = matArray ? targetMesh.material[matSlotIdx] : targetMesh.material;
       const clayMat = new THREE.MeshStandardMaterial({
         name: 'Default Clay (Unassigned)',
         color: 0xd2d5da,
@@ -2623,19 +2991,226 @@ export class Inspector {
         flatShading: true,
       });
       clayMat.userData = { isDefaultClay: true };
-      if (matArray) {
-        targetMesh.material[matSlotIdx] = clayMat;
-      } else {
-        targetMesh.material = clayMat;
+      const applyClay = (nextMat) => {
+        if (matArray) {
+          targetMesh.material[matSlotIdx] = nextMat;
+        } else {
+          targetMesh.material = nextMat;
+        }
+        mat = nextMat;
+        targetMesh.geometry?.computeVertexNormals?.();
+        smRef?.requestRender?.();
+        smRef?.emit?.('sceneChanged', { source: 'inspector:material' });
+      };
+      applyClay(clayMat);
+      if (smRef?.recordExecutedCommand) {
+        const oldTexs = texSlots.map((s) => prevMat?.[s]).filter(Boolean);
+        smRef.recordExecutedCommand({
+          description: 'Inspector: Reset to Clay',
+          object: targetMesh,
+          oldMaterial: prevMat,
+          newMaterial: clayMat,
+          oldTextures: oldTexs,
+          execute() { applyClay(clayMat); },
+          undo() { applyClay(prevMat); },
+          dispose(activeCtx = null) {
+            for (const m of [prevMat, clayMat]) {
+              if (!m || activeCtx?.disposedMats?.has(m)) continue;
+              if (!smRef._isMaterialLive?.(m)) smRef.disposeMaterial?.(m, null, activeCtx);
+            }
+          },
+        });
       }
-      targetMesh.geometry?.computeVertexNormals?.();
-      this.sceneManager?.requestRender?.();
       this.render();
     });
 
+    // Coalesced undo/redo helper for Inspector scalar, color, toggle, and physical material edits.
+    // Records one undo entry on the first input of a drag/edit and updates its target state live
+    // until change/blur/pointerup finalizes the transaction.
+    const captureTexSlots = (m) => {
+      const slots = {};
+      for (const s of texSlots) {
+        const t = m[s] || null;
+        slots[s] = t ? {
+          tex: t,
+          repeat: t.repeat ? [t.repeat.x, t.repeat.y] : null,
+          offset: t.offset ? [t.offset.x, t.offset.y] : null,
+          center: t.center ? [t.center.x, t.center.y] : null,
+          rotation: t.rotation ?? 0,
+          flipY: t.flipY,
+          colorSpace: t.colorSpace,
+        } : null;
+      }
+      return slots;
+    };
+    const collectSnapshotTextures = (snap) => {
+      const out = [];
+      if (!snap?.slots) return out;
+      for (const s of texSlots) {
+        const t = snap.slots[s]?.tex;
+        if (t && !out.includes(t)) out.push(t);
+      }
+      return out;
+    };
+    const captureMatState = () => {
+      const m = mat;
+      return {
+        matRef: m,
+        colorHex: m.color ? m.color.getHex() : null,
+        isDefaultClay: Boolean(m.userData?.isDefaultClay),
+        roughness: m.roughness,
+        metalness: m.metalness,
+        opacity: m.opacity,
+        transparent: Boolean(m.transparent),
+        alphaTest: m.alphaTest ?? 0,
+        alphaHash: Boolean(m.alphaHash),
+        depthWrite: m.depthWrite !== undefined ? Boolean(m.depthWrite) : true,
+        normalScale: m.normalScale ? [m.normalScale.x, m.normalScale.y] : null,
+        emissiveHex: m.emissive ? m.emissive.getHex() : null,
+        emissiveIntensity: m.emissiveIntensity,
+        envMapIntensity: m.envMapIntensity,
+        wireframe: Boolean(m.wireframe),
+        flatShading: Boolean(m.flatShading),
+        side: m.side,
+        transmission: m.transmission,
+        ior: m.ior,
+        thickness: m.thickness,
+        clearcoat: m.clearcoat,
+        clearcoatRoughness: m.clearcoatRoughness,
+        sheen: m.sheen,
+        sheenRoughness: m.sheenRoughness,
+        sheenColorHex: m.sheenColor ? m.sheenColor.getHex() : null,
+        proceduralMap: m.userData?.proceduralMap ? { ...m.userData.proceduralMap } : null,
+        slots: captureTexSlots(m),
+      };
+    };
+    const restoreMatState = (snap) => {
+      if (!snap?.matRef) return;
+      const m = snap.matRef;
+      if (targetMesh) {
+        if (Array.isArray(targetMesh.material)) {
+          if (targetMesh.material[matSlotIdx] !== m) targetMesh.material[matSlotIdx] = m;
+        } else if (targetMesh.material !== m) {
+          targetMesh.material = m;
+        }
+      }
+      mat = m;
+      if (snap.colorHex !== null && m.color) m.color.setHex(snap.colorHex);
+      if (m.userData) {
+        m.userData.isDefaultClay = snap.isDefaultClay;
+        m.userData.proceduralMap = snap.proceduralMap ? { ...snap.proceduralMap } : null;
+      }
+      if (snap.roughness !== undefined) m.roughness = snap.roughness;
+      if (snap.metalness !== undefined) m.metalness = snap.metalness;
+      if (snap.opacity !== undefined) m.opacity = snap.opacity;
+      m.transparent = snap.transparent;
+      if (snap.alphaTest !== undefined) m.alphaTest = snap.alphaTest;
+      if (snap.alphaHash !== undefined) m.alphaHash = snap.alphaHash;
+      if (snap.depthWrite !== undefined) m.depthWrite = snap.depthWrite;
+      if (snap.normalScale && m.normalScale) m.normalScale.set(snap.normalScale[0], snap.normalScale[1]);
+      if (snap.emissiveHex !== null && m.emissive) m.emissive.setHex(snap.emissiveHex);
+      if (snap.emissiveIntensity !== undefined) m.emissiveIntensity = snap.emissiveIntensity;
+      if (snap.envMapIntensity !== undefined) m.envMapIntensity = snap.envMapIntensity;
+      m.wireframe = snap.wireframe;
+      m.flatShading = snap.flatShading;
+      if (snap.side !== undefined) m.side = snap.side;
+      if (snap.slots) {
+        for (const s of texSlots) {
+          const entry = snap.slots[s];
+          if (entry?.tex) {
+            const t = entry.tex;
+            if (entry.repeat && t.repeat) t.repeat.set(entry.repeat[0], entry.repeat[1]);
+            if (entry.offset && t.offset) t.offset.set(entry.offset[0], entry.offset[1]);
+            if (entry.center && t.center) t.center.set(entry.center[0], entry.center[1]);
+            if (entry.rotation !== undefined) t.rotation = entry.rotation;
+            if (entry.flipY !== undefined) t.flipY = entry.flipY;
+            if (entry.colorSpace !== undefined) t.colorSpace = entry.colorSpace;
+            t.needsUpdate = true;
+            m[s] = t;
+          } else {
+            m[s] = null;
+          }
+        }
+      }
+      if (m.isMeshPhysicalMaterial) {
+        if (snap.transmission !== undefined) m.transmission = snap.transmission;
+        if (snap.ior !== undefined) m.ior = snap.ior;
+        if (snap.thickness !== undefined) m.thickness = snap.thickness;
+        if (snap.clearcoat !== undefined) m.clearcoat = snap.clearcoat;
+        if (snap.clearcoatRoughness !== undefined) m.clearcoatRoughness = snap.clearcoatRoughness;
+        if (snap.sheen !== undefined) m.sheen = snap.sheen;
+        if (snap.sheenRoughness !== undefined) m.sheenRoughness = snap.sheenRoughness;
+        if (snap.sheenColorHex !== null && m.sheenColor) m.sheenColor.setHex(snap.sheenColorHex);
+      }
+      m.needsUpdate = true;
+      smRef?.requestRender?.();
+      smRef?.emit?.('sceneChanged', { source: 'inspector:material' });
+    };
+    const bindUndoableControl = (el, label, applyFn, { event = 'input', finalizeEvents = ['change', 'pointerup', 'blur'] } = {}) => {
+      if (!el) return;
+      let activeTx = null;
+      const runApply = (e) => {
+        if (!activeTx) {
+          const before = captureMatState();
+          applyFn(e);
+          const after = captureMatState();
+          if (smRef?.recordExecutedCommand) {
+            const tx = { before, after };
+            const cmd = {
+              description: `Inspector: ${label}`,
+              oldMaterial: before.matRef,
+              newMaterial: after.matRef,
+              oldTextures: collectSnapshotTextures(before),
+              newTextures: collectSnapshotTextures(after),
+              execute() { restoreMatState(tx.after); },
+              undo() { restoreMatState(tx.before); },
+              dispose(activeCtx = null) {
+                const mats = [tx.before?.matRef, tx.after?.matRef];
+                for (const m of mats) {
+                  if (!m || activeCtx?.disposedMats?.has(m)) continue;
+                  if (smRef && !smRef._isMaterialLive?.(m)) {
+                    smRef.disposeMaterial?.(m, null, activeCtx);
+                  }
+                }
+                safeDisposeTextures([...(cmd.oldTextures || []), ...(cmd.newTextures || [])], activeCtx);
+              },
+            };
+            tx.cmd = cmd;
+            activeTx = tx;
+            smRef.recordExecutedCommand(cmd);
+          }
+        } else {
+          applyFn(e);
+          activeTx.after = captureMatState();
+          if (activeTx.cmd) {
+            activeTx.cmd.newMaterial = activeTx.after.matRef;
+            activeTx.cmd.newTextures = collectSnapshotTextures(activeTx.after);
+          }
+        }
+      };
+      el.addEventListener(event, runApply);
+      if (event === 'change') {
+        // Discrete toggle/select commits immediately on change
+        el.addEventListener('change', () => { activeTx = null; });
+      } else {
+        for (const fe of finalizeEvents) {
+          el.addEventListener(fe, () => {
+            if (activeTx) {
+              activeTx.after = captureMatState();
+              if (activeTx.cmd) {
+                activeTx.cmd.newMaterial = activeTx.after.matRef;
+                activeTx.cmd.newTextures = collectSnapshotTextures(activeTx.after);
+              }
+              activeTx = null;
+            }
+          });
+        }
+      }
+    };
+
     const colorInput = card.body.querySelector('#mat-color-input');
     const colorHex = card.body.querySelector('#mat-color-hex');
-    colorInput.addEventListener('input', (e) => {
+    bindUndoableControl(colorInput, 'Base Color', (e) => {
       const hex = e.target.value;
       colorHex.textContent = hex.toUpperCase();
       if (mat.color) mat.color.set(hex);
@@ -2645,7 +3220,7 @@ export class Inspector {
 
     const roughSlider = card.body.querySelector('#mat-roughness');
     const roughVal = card.body.querySelector('#mat-roughness-val');
-    roughSlider.addEventListener('input', (e) => {
+    bindUndoableControl(roughSlider, 'Roughness', (e) => {
       const v = parseFloat(e.target.value);
       roughVal.textContent = v.toFixed(2);
       mat.roughness = v;
@@ -2654,7 +3229,7 @@ export class Inspector {
 
     const metalSlider = card.body.querySelector('#mat-metalness');
     const metalVal = card.body.querySelector('#mat-metalness-val');
-    metalSlider.addEventListener('input', (e) => {
+    bindUndoableControl(metalSlider, 'Metalness', (e) => {
       const v = parseFloat(e.target.value);
       metalVal.textContent = v.toFixed(2);
       mat.metalness = v;
@@ -2663,7 +3238,7 @@ export class Inspector {
 
     const opacSlider = card.body.querySelector('#mat-opacity');
     const opacVal = card.body.querySelector('#mat-opacity-val');
-    opacSlider.addEventListener('input', (e) => {
+    bindUndoableControl(opacSlider, 'Opacity', (e) => {
       const v = parseFloat(e.target.value);
       opacVal.textContent = v.toFixed(2);
       mat.opacity = v;
@@ -2673,7 +3248,7 @@ export class Inspector {
 
     const emInput = card.body.querySelector('#mat-emission-input');
     const emHex = card.body.querySelector('#mat-emission-hex');
-    emInput.addEventListener('input', (e) => {
+    bindUndoableControl(emInput, 'Emission Color', (e) => {
       const hex = e.target.value;
       emHex.textContent = hex.toUpperCase();
       if (mat.emissive) mat.emissive.set(hex);
@@ -2681,28 +3256,28 @@ export class Inspector {
     });
 
     const wireCheckbox = card.body.querySelector('#mat-wireframe');
-    wireCheckbox.addEventListener('change', (e) => {
+    bindUndoableControl(wireCheckbox, 'Wireframe', (e) => {
       mat.wireframe = e.target.checked;
       if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
-    });
+    }, { event: 'change' });
 
     const flatCheckbox = card.body.querySelector('#mat-flat-shading');
-    flatCheckbox?.addEventListener('change', (e) => {
+    bindUndoableControl(flatCheckbox, 'Flat Shading', (e) => {
       mat.flatShading = e.target.checked;
       mat.needsUpdate = true;
       if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
-    });
+    }, { event: 'change' });
 
     const doubleSidedCheckbox = card.body.querySelector('#mat-double-sided');
-    doubleSidedCheckbox?.addEventListener('change', (e) => {
+    bindUndoableControl(doubleSidedCheckbox, 'Double Sided', (e) => {
       mat.side = e.target.checked ? THREE.DoubleSide : THREE.FrontSide;
       mat.needsUpdate = true;
       if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
-    });
+    }, { event: 'change' });
 
     const glowSlider = card.body.querySelector('#mat-emissive-intensity');
     const glowVal = card.body.querySelector('#mat-emissive-intensity-val');
-    glowSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(glowSlider, 'Emissive Intensity', (e) => {
       const v = parseFloat(e.target.value);
       glowVal.textContent = v.toFixed(2);
       mat.emissiveIntensity = v;
@@ -2711,7 +3286,7 @@ export class Inspector {
 
     const envSlider = card.body.querySelector('#mat-env-intensity');
     const envVal = card.body.querySelector('#mat-env-intensity-val');
-    envSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(envSlider, 'Env Map Intensity', (e) => {
       const v = parseFloat(e.target.value);
       if (envVal) envVal.textContent = v.toFixed(2);
       mat.envMapIntensity = v;
@@ -2730,14 +3305,19 @@ export class Inspector {
           }
           mat = physical;
         } else {
-          const physical = new THREE.MeshPhysicalMaterial({
-            color: mat.color ? mat.color.clone() : new THREE.Color(0xcccccc),
-            roughness: mat.roughness !== undefined ? mat.roughness : 0.5,
-            metalness: mat.metalness !== undefined ? mat.metalness : 0.0,
-            map: mat.map,
-            normalMap: mat.normalMap,
-            ...props,
-          });
+          const physical = new THREE.MeshPhysicalMaterial();
+          if (mat.isMeshStandardMaterial && THREE.MeshStandardMaterial?.prototype?.copy) {
+            THREE.MeshStandardMaterial.prototype.copy.call(physical, mat);
+          } else {
+            if (mat.color && physical.color) physical.color.copy(mat.color);
+            if (mat.roughness !== undefined) physical.roughness = mat.roughness;
+            if (mat.metalness !== undefined) physical.metalness = mat.metalness;
+            if (mat.map) physical.map = mat.map;
+            if (mat.normalMap) physical.normalMap = mat.normalMap;
+          }
+          physical.userData = mat.userData ? { ...mat.userData } : {};
+          Object.assign(physical, props);
+          textureLeaseRegistry.transfer(mat, physical);
           if (Array.isArray(targetMesh.material)) {
             targetMesh.material[matSlotIdx] = physical;
           } else {
@@ -2754,7 +3334,7 @@ export class Inspector {
 
     const transSlider = card.body.querySelector('#mat-transmission');
     const transVal = card.body.querySelector('#mat-transmission-val');
-    transSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(transSlider, 'Transmission', (e) => {
       const v = parseFloat(e.target.value);
       if (transVal) transVal.textContent = v.toFixed(2);
       ensurePhysical({ transmission: v });
@@ -2762,7 +3342,7 @@ export class Inspector {
 
     const iorSlider = card.body.querySelector('#mat-ior');
     const iorVal = card.body.querySelector('#mat-ior-val');
-    iorSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(iorSlider, 'IOR', (e) => {
       const v = parseFloat(e.target.value);
       if (iorVal) iorVal.textContent = v.toFixed(2);
       ensurePhysical({ ior: v });
@@ -2770,7 +3350,7 @@ export class Inspector {
 
     const thickSlider = card.body.querySelector('#mat-thickness');
     const thickVal = card.body.querySelector('#mat-thickness-val');
-    thickSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(thickSlider, 'Thickness', (e) => {
       const v = parseFloat(e.target.value);
       if (thickVal) thickVal.textContent = v.toFixed(1);
       ensurePhysical({ thickness: v });
@@ -2778,7 +3358,7 @@ export class Inspector {
 
     const clearSlider = card.body.querySelector('#mat-clearcoat');
     const clearVal = card.body.querySelector('#mat-clearcoat-val');
-    clearSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(clearSlider, 'Clearcoat', (e) => {
       const v = parseFloat(e.target.value);
       if (clearVal) clearVal.textContent = v.toFixed(2);
       ensurePhysical({ clearcoat: v });
@@ -2786,7 +3366,7 @@ export class Inspector {
 
     const clearRoughSlider = card.body.querySelector('#mat-clearcoat-rough');
     const clearRoughVal = card.body.querySelector('#mat-clearcoat-rough-val');
-    clearRoughSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(clearRoughSlider, 'Clearcoat Roughness', (e) => {
       const v = parseFloat(e.target.value);
       if (clearRoughVal) clearRoughVal.textContent = v.toFixed(2);
       ensurePhysical({ clearcoatRoughness: v });
@@ -2794,7 +3374,7 @@ export class Inspector {
 
     const sheenSlider = card.body.querySelector('#mat-sheen');
     const sheenVal = card.body.querySelector('#mat-sheen-val');
-    sheenSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(sheenSlider, 'Sheen', (e) => {
       const v = parseFloat(e.target.value);
       if (sheenVal) sheenVal.textContent = v.toFixed(2);
       ensurePhysical({ sheen: v });
@@ -2802,7 +3382,7 @@ export class Inspector {
 
     const sheenRoughSlider = card.body.querySelector('#mat-sheen-rough');
     const sheenRoughVal = card.body.querySelector('#mat-sheen-rough-val');
-    sheenRoughSlider?.addEventListener('input', (e) => {
+    bindUndoableControl(sheenRoughSlider, 'Sheen Roughness', (e) => {
       const v = parseFloat(e.target.value);
       if (sheenRoughVal) sheenRoughVal.textContent = v.toFixed(2);
       ensurePhysical({ sheenRoughness: v });
@@ -2810,7 +3390,7 @@ export class Inspector {
 
     const sheenColorInput = card.body.querySelector('#mat-sheen-color-input');
     const sheenColorHex = card.body.querySelector('#mat-sheen-color-hex');
-    sheenColorInput?.addEventListener('input', (e) => {
+    bindUndoableControl(sheenColorInput, 'Sheen Color', (e) => {
       const hex = e.target.value;
       if (sheenColorHex) sheenColorHex.textContent = hex.toUpperCase();
       ensurePhysical({ sheenColor: new THREE.Color(hex) });
@@ -2826,6 +3406,7 @@ export class Inspector {
         const dataUrl = evt.target.result;
         const loader = new THREE.TextureLoader();
         loader.load(dataUrl, (texture) => {
+          const before = captureMatState();
           texture.wrapS = THREE.RepeatWrapping;
           texture.wrapT = THREE.RepeatWrapping;
           const tileU = parseFloat(card.body.querySelector('#mat-tile-u')?.value || 1);
@@ -2849,12 +3430,14 @@ export class Inspector {
             }
           } else if (slot === 'alpha') {
             mat.alphaMap = texture;
-            mat.transparent = true;
+            // Alpha cutout uses alphaTest MASK without forcing transparent=true unless opacity < 1
+            mat.transparent = (mat.opacity !== undefined && mat.opacity < 0.999);
             mat.depthWrite = true;
             if (mat.alphaTest === undefined || mat.alphaTest === 0) {
-              mat.alphaTest = 0.1;
+              mat.alphaTest = 0.5;
             }
           } else if (slot === 'normal') {
+            texture.rotation = 0;
             mat.normalMap = texture;
             const normScale = parseFloat(card.body.querySelector('#mat-user-normal-scale')?.value || 1.0);
             if (!mat.normalScale) {
@@ -2867,8 +3450,26 @@ export class Inspector {
           }
 
           mat.needsUpdate = true;
-          if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
-
+          const after = captureMatState();
+          if (smRef?.recordExecutedCommand) {
+            const oldTexs = collectSnapshotTextures(before);
+            const newTexs = collectSnapshotTextures(after);
+            smRef.recordExecutedCommand({
+              description: `Inspector: Upload ${slot} Texture`,
+              object: targetMesh,
+              oldMaterial: before.matRef,
+              newMaterial: after.matRef,
+              oldTextures: oldTexs,
+              newTextures: newTexs,
+              execute() { restoreMatState(after); },
+              undo() { restoreMatState(before); },
+              dispose(activeCtx = null) {
+                safeDisposeTextures([...oldTexs, ...newTexs], activeCtx);
+              },
+            });
+          }
+          smRef?.requestRender?.();
+          smRef?.emit?.('sceneChanged', { source: 'inspector:texture-upload' });
           this.render();
 
           window.dispatchEvent(new CustomEvent('blender:textureUpdated', {
@@ -2901,35 +3502,33 @@ export class Inspector {
     });
 
     // Remove buttons (never GPU-dispose a texture owned by TextureLeaseRegistry or backups)
-    const isTexBackedUp = (tex) => {
-      if (!tex) return false;
-      if (textureLeaseRegistry.isTextureOwned(tex)) return true;
-      const orig = targetMesh.userData?.__importedMaterial;
-      const list = Array.isArray(orig) ? orig : (orig ? [orig] : []);
-      for (const m of list) {
-        if (m && (m.map === tex || m.alphaMap === tex || m.normalMap === tex || m.roughnessMap === tex)) {
-          return true;
-        }
-      }
-      const slotMap = this._preProceduralBackups?.get(targetMesh);
-      if (slotMap) {
-        for (const prev of slotMap.values()) {
-          if (prev && (prev.map === tex || prev.normalMap === tex || prev.roughnessMap === tex)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
     const detachMapSlot = (prop) => {
       const tex = mat[prop];
       if (!tex) return;
-      if (!isTexBackedUp(tex)) {
-        tex.dispose?.();
-      }
+      const before = captureMatState();
       mat[prop] = null;
       mat.needsUpdate = true;
-      this.sceneManager?.requestRender?.();
+      const after = captureMatState();
+      if (smRef?.recordExecutedCommand) {
+        const oldTexs = [tex];
+        smRef.recordExecutedCommand({
+          description: `Inspector: Remove ${prop}`,
+          object: targetMesh,
+          oldMaterial: before.matRef,
+          newMaterial: after.matRef,
+          oldTextures: oldTexs,
+          newTextures: [],
+          execute() { restoreMatState(after); },
+          undo() { restoreMatState(before); },
+          dispose(activeCtx = null) {
+            safeDisposeTextures(oldTexs, activeCtx);
+          },
+        });
+      } else {
+        safeDisposeTextures([tex]);
+      }
+      smRef?.requestRender?.();
+      smRef?.emit?.('sceneChanged', { source: 'inspector:texture-remove' });
       this.render();
       window.dispatchEvent(new CustomEvent('blender:textureUpdated', { detail: { mesh: targetMesh } }));
     };
@@ -2938,19 +3537,22 @@ export class Inspector {
     card.body.querySelector('#btn-mat-remove-normal')?.addEventListener('click', () => detachMapSlot('normalMap'));
     card.body.querySelector('#btn-mat-remove-rough')?.addEventListener('click', () => detachMapSlot('roughnessMap'));
 
-    // Sliders
+    // Sliders (all wired through bindUndoableControl for coalesced undo/redo)
     const sliderAlphaCutoff = card.body.querySelector('#mat-alpha-test');
-    sliderAlphaCutoff?.addEventListener('input', (e) => {
+    bindUndoableControl(sliderAlphaCutoff, 'Alpha Cutoff', (e) => {
       const v = parseFloat(e.target.value);
       const valEl = card.body.querySelector('#mat-alpha-test-val');
       if (valEl) valEl.textContent = v.toFixed(2);
       mat.alphaTest = v;
+      if (v > 0 && (mat.opacity === undefined || mat.opacity >= 0.999)) {
+        mat.transparent = false;
+      }
       mat.needsUpdate = true;
-      if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
+      smRef?.requestRender?.();
     });
 
     const sliderUserNorm = card.body.querySelector('#mat-user-normal-scale');
-    sliderUserNorm?.addEventListener('input', (e) => {
+    bindUndoableControl(sliderUserNorm, 'Normal Map Strength', (e) => {
       const v = parseFloat(e.target.value);
       const valEl = card.body.querySelector('#mat-user-normal-val');
       if (valEl) valEl.textContent = v.toFixed(2);
@@ -2959,42 +3561,51 @@ export class Inspector {
       } else {
         mat.normalScale.set(v, v);
       }
-      if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
+      smRef?.requestRender?.();
     });
 
     const updateTileRepeat = () => {
       const u = parseFloat(card.body.querySelector('#mat-tile-u')?.value || 1);
       const v = parseFloat(card.body.querySelector('#mat-tile-v')?.value || 1);
-      ['map', 'alphaMap', 'normalMap', 'roughnessMap'].forEach(s => {
+      texSlots.forEach(s => {
         if (mat[s] && mat[s].repeat) {
           mat[s].repeat.set(u, v);
           mat[s].needsUpdate = true;
         }
       });
-      if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
+      smRef?.requestRender?.();
     };
-    card.body.querySelector('#mat-tile-u')?.addEventListener('input', updateTileRepeat);
-    card.body.querySelector('#mat-tile-v')?.addEventListener('input', updateTileRepeat);
+    bindUndoableControl(card.body.querySelector('#mat-tile-u'), 'Texture Repeat U', updateTileRepeat);
+    bindUndoableControl(card.body.querySelector('#mat-tile-v'), 'Texture Repeat V', updateTileRepeat);
 
+    const rotWarnEl = card.body.querySelector('#mat-tex-rot-warning');
     const applyTextureTransform = () => {
       const ou = parseFloat(card.body.querySelector('#mat-offset-u')?.value || 0);
       const ov = parseFloat(card.body.querySelector('#mat-offset-v')?.value || 0);
       const rotDeg = parseFloat(card.body.querySelector('#mat-tex-rot')?.value || 0);
       const rotRad = (rotDeg * Math.PI) / 180;
-      ['map', 'alphaMap', 'normalMap', 'roughnessMap'].forEach((slot) => {
+      texSlots.forEach((slot) => {
         const tex = mat[slot];
         if (!tex) return;
         if (tex.offset) tex.offset.set(ou, ov);
-        tex.rotation = rotRad;
+        // Never rotate tangent-space normalMap with UV rotation; rotating normals breaks lighting vectors
+        if (slot !== 'normalMap') {
+          tex.rotation = rotRad;
+        } else {
+          tex.rotation = 0;
+        }
         tex.needsUpdate = true;
       });
+      if (rotWarnEl) {
+        rotWarnEl.style.display = mat.normalMap ? 'block' : 'none';
+      }
       const valEl = card.body.querySelector('#mat-tex-rot-val');
       if (valEl) valEl.textContent = `${Math.round(rotDeg)}°`;
-      if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
+      smRef?.requestRender?.();
     };
-    card.body.querySelector('#mat-offset-u')?.addEventListener('input', applyTextureTransform);
-    card.body.querySelector('#mat-offset-v')?.addEventListener('input', applyTextureTransform);
-    card.body.querySelector('#mat-tex-rot')?.addEventListener('input', applyTextureTransform);
+    bindUndoableControl(card.body.querySelector('#mat-offset-u'), 'Texture Offset U', applyTextureTransform);
+    bindUndoableControl(card.body.querySelector('#mat-offset-v'), 'Texture Offset V', applyTextureTransform);
+    bindUndoableControl(card.body.querySelector('#mat-tex-rot'), 'Texture UV Rotation', applyTextureTransform);
 
     // =========================================================================
     // Procedural Textures & Normal Map Logic (ONLY active when explicitly set)
@@ -3186,14 +3797,30 @@ export class Inspector {
 
       const THREE_REF = mStudio.THREE || window.THREE;
       const wrapMode = THREE_REF ? THREE_REF.RepeatWrapping : 1000;
+      const beforeSnapshot = {
+        map: mat.map || null,
+        normalMap: mat.normalMap || null,
+        roughnessMap: mat.roughnessMap || null,
+        normalScaleX: mat.normalScale?.x ?? 1,
+        normalScaleY: mat.normalScale?.y ?? 1,
+        proceduralMap: mat.userData?.proceduralMap ? { ...mat.userData.proceduralMap } : null,
+      };
+      const cloneTex = (tex) => {
+        if (!tex) return null;
+        const c = typeof tex.clone === 'function' ? tex.clone() : tex;
+        if (c !== tex && tex.image) c.image = tex.image;
+        return c;
+      };
 
-      // 1. Normal Map
+      // 1. Normal Map (cloned so cached repeat never leaks across materials)
       if (applyNorm && proc.normalMap) {
-        proc.normalMap.wrapS = wrapMode;
-        proc.normalMap.wrapT = wrapMode;
-        proc.normalMap.repeat.set(repeat, repeat);
-        proc.normalMap.needsUpdate = true;
-        mat.normalMap = proc.normalMap;
+        const nTex = cloneTex(proc.normalMap);
+        nTex.wrapS = wrapMode;
+        nTex.wrapT = wrapMode;
+        nTex.repeat.set(repeat, repeat);
+        if (THREE_REF?.NoColorSpace !== undefined) nTex.colorSpace = THREE_REF.NoColorSpace;
+        nTex.needsUpdate = true;
+        mat.normalMap = nTex;
         if (!mat.normalScale) {
           mat.normalScale = (THREE_REF && THREE_REF.Vector2) ? new THREE_REF.Vector2(bump, bump) : { x: bump, y: bump, set: function(x, y) { this.x = x; this.y = y; } };
         } else {
@@ -3203,24 +3830,52 @@ export class Inspector {
         mat.normalMap = prevMaps?.normalMap || null;
       }
 
-      // 2. Diffuse / Albedo Map
+      // 2. Diffuse / Albedo Map (cloned so cached repeat never leaks across materials)
       if (applyDiff && proc.texture) {
-        proc.texture.wrapS = wrapMode;
-        proc.texture.wrapT = wrapMode;
-        proc.texture.repeat.set(repeat, repeat);
-        proc.texture.needsUpdate = true;
-        mat.map = proc.texture;
+        const dTex = cloneTex(proc.texture);
+        dTex.wrapS = wrapMode;
+        dTex.wrapT = wrapMode;
+        dTex.repeat.set(repeat, repeat);
+        if (THREE_REF?.SRGBColorSpace !== undefined) dTex.colorSpace = THREE_REF.SRGBColorSpace;
+        dTex.needsUpdate = true;
+        mat.map = dTex;
       } else {
         mat.map = prevMaps?.map || null;
       }
 
       // 3. Roughness Map
       if (applyRgh) {
-        const rTex = proc.heightCanvas && THREE_REF ? new THREE_REF.CanvasTexture(proc.heightCanvas) : proc.texture;
+        let rTex = proc.roughnessMap || null;
+        if (!rTex && proc.heightCanvas && THREE_REF) {
+          const rw = proc.heightCanvas.width;
+          const rh = proc.heightCanvas.height;
+          const roughCanvas = document.createElement('canvas');
+          roughCanvas.width = rw;
+          roughCanvas.height = rh;
+          const hCtx = proc.heightCanvas.getContext('2d');
+          const rCtx = roughCanvas.getContext('2d');
+          if (hCtx && rCtx) {
+            const imgData = hCtx.getImageData(0, 0, rw, rh);
+            const px = imgData.data;
+            for (let i = 0; i < px.length; i += 4) {
+              const hNorm = px[i] / 255;
+              const roughByte = Math.round((0.85 - hNorm * 0.60) * 255);
+              px[i] = roughByte;
+              px[i + 1] = roughByte;
+              px[i + 2] = roughByte;
+              px[i + 3] = 255;
+            }
+            rCtx.putImageData(imgData, 0, 0);
+            rTex = new THREE_REF.CanvasTexture(roughCanvas);
+          } else {
+            rTex = new THREE_REF.CanvasTexture(proc.heightCanvas);
+          }
+        }
         if (rTex) {
           rTex.wrapS = wrapMode;
           rTex.wrapT = wrapMode;
           rTex.repeat.set(repeat, repeat);
+          if (THREE_REF?.NoColorSpace !== undefined) rTex.colorSpace = THREE_REF.NoColorSpace;
           rTex.needsUpdate = true;
           mat.roughnessMap = rTex;
         }
@@ -3238,6 +3893,33 @@ export class Inspector {
       };
 
       mat.needsUpdate = true;
+      const afterSnapshot = {
+        map: mat.map || null,
+        normalMap: mat.normalMap || null,
+        roughnessMap: mat.roughnessMap || null,
+        normalScaleX: mat.normalScale?.x ?? 1,
+        normalScaleY: mat.normalScale?.y ?? 1,
+        proceduralMap: { ...mat.userData.proceduralMap },
+      };
+      if (this.sceneManager?.recordExecutedCommand) {
+        const targetMat = mat;
+        const sm = this.sceneManager;
+        const applySnap = (snap) => {
+          targetMat.map = snap.map;
+          targetMat.normalMap = snap.normalMap;
+          targetMat.roughnessMap = snap.roughnessMap;
+          if (targetMat.normalScale?.set) targetMat.normalScale.set(snap.normalScaleX, snap.normalScaleY);
+          targetMat.userData = targetMat.userData || {};
+          targetMat.userData.proceduralMap = snap.proceduralMap ? { ...snap.proceduralMap } : null;
+          targetMat.needsUpdate = true;
+          sm.requestRender?.();
+        };
+        this.sceneManager.recordExecutedCommand({
+          name: `Procedural Texture (${type})`,
+          execute() { applySnap(afterSnapshot); },
+          undo() { applySnap(beforeSnapshot); },
+        });
+      }
 
       // Swatch preview rendering
       if (swatchCanvas) {
@@ -3275,13 +3957,16 @@ export class Inspector {
     chkDiffuse?.addEventListener('change', updateProceduralState);
     chkRough?.addEventListener('change', updateProceduralState);
 
-    sliderBump?.addEventListener('input', (e) => {
+    bindUndoableControl(sliderBump, 'Procedural Normal Scale', (e) => {
       const v = parseFloat(e.target.value);
       if (valBump) valBump.textContent = v.toFixed(2);
       if (mat.normalScale) {
         mat.normalScale.set(v, v);
       }
-      if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
+      if (mat.userData?.proceduralMap) {
+        mat.userData.proceduralMap.bumpIntensity = v;
+      }
+      smRef?.requestRender?.();
     });
 
     sliderRepeat?.addEventListener('input', (e) => {
@@ -3305,7 +3990,13 @@ export class Inspector {
     const mesh = this.targetObject;
     if (!mesh?.isMesh) return;
     const card = this.createCard('Paint, Bake & Shader Nodes', false);
-    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const matArray = Array.isArray(mesh.material) ? mesh.material : null;
+    let matSlotIdx = 0;
+    if (matArray && matArray.length > 0) {
+      const rawIdx = this._activeMatSlotIndex?.get(mesh) ?? mesh.userData?._activeMatSlotIndex ?? 0;
+      matSlotIdx = Math.max(0, Math.min(matArray.length - 1, Number(rawIdx) || 0));
+    }
+    const mat = matArray ? matArray[matSlotIdx] : mesh.material;
     const stack = mat ? getPaintLayerStack(mat) : null;
     const hasSg = mat ? Boolean(getShaderGraphForMaterial(mat)) : false;
 
@@ -3324,10 +4015,10 @@ export class Inspector {
         <button type="button" id="btn-insp-open-sg" class="prop-mini-btn" style="flex:1;padding:4px 6px;font-size:10px;background:#22382c;color:#86efac;border:1px solid #356649;border-radius:3px;cursor:pointer;">🧩 ${hasSg ? 'Edit Nodes' : 'Init Nodes'}</button>
       </div>
       <div style="padding-top:6px;border-top:1px solid var(--b-border-dark);">
-        <div style="font-size:11px;font-weight:600;color:#fbbf24;margin-bottom:6px;">Rust BVH Texture Baker</div>
+        <div style="font-size:11px;font-weight:600;color:#fbbf24;margin-bottom:6px;">Rust BVH Texture Baker${matArray && matArray.length > 1 ? ` (Slot #${matSlotIdx + 1})` : ''}</div>
         <div class="prop-row">
-          <span class="prop-label">Map Type</span>
-          <select id="bake-mode-select" style="flex:1;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
+          <label class="prop-label" for="bake-mode-select">Map Type</label>
+          <select id="bake-mode-select" aria-label="Bake Map Type" style="flex:1;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
             <option value="ao">Ambient Occlusion (AO)</option>
             <option value="normal">Tangent Normal Map</option>
             <option value="worldNormal">World Normal Map</option>
@@ -3337,25 +4028,25 @@ export class Inspector {
           </select>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Resolution</span>
-          <select id="bake-res-select" style="flex:1;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
+          <label class="prop-label" for="bake-res-select">Resolution</label>
+          <select id="bake-res-select" aria-label="Bake Resolution" style="flex:1;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
             <option value="256">256 × 256</option>
             <option value="512" selected>512 × 512</option>
             <option value="1024">1024 × 1024</option>
           </select>
         </div>
         <div class="prop-row">
-          <span class="prop-label">High-Poly</span>
-          <select id="bake-highpoly-select" style="flex:1;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
+          <label class="prop-label" for="bake-highpoly-select">High-Poly</label>
+          <select id="bake-highpoly-select" aria-label="High-Poly Source Mesh" style="flex:1;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
             <option value="">Self-Bake (Current Mesh)</option>
             ${highOpts}
           </select>
         </div>
         <div class="prop-row">
-          <span class="prop-label">Samples</span>
-          <input type="number" id="bake-samples-input" min="1" max="128" value="16" style="width:65px;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
-          <span class="prop-label" style="min-width:46px;margin-left:6px;">Margin</span>
-          <input type="number" id="bake-margin-input" min="0" max="16" value="4" style="width:48px;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
+          <label class="prop-label" for="bake-samples-input">Samples</label>
+          <input type="number" id="bake-samples-input" aria-label="Bake Samples" min="1" max="128" value="16" style="width:65px;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
+          <label class="prop-label" for="bake-margin-input" style="min-width:46px;margin-left:6px;">Margin</label>
+          <input type="number" id="bake-margin-input" aria-label="Bake Padding Margin" min="0" max="16" value="4" style="width:48px;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;padding:2px 4px;font-size:11px;">
         </div>
         <div style="display:flex;align-items:center;gap:6px;margin-top:6px;">
           <button type="button" id="btn-run-rust-bake" style="flex:1;padding:5px 8px;font-size:11px;font-weight:600;background:#b45309;color:#fff;border:1px solid #d97706;border-radius:4px;cursor:pointer;">🔥 Bake Texture</button>
@@ -3371,6 +4062,7 @@ export class Inspector {
       window.paintMode?.enter(mesh, 'vertex-paint');
     });
     card.body.querySelector('#btn-insp-open-sg')?.addEventListener('click', () => {
+      if (mesh.userData) mesh.userData._activeMatSlotIndex = matSlotIdx;
       if (mat && !getShaderGraphForMaterial(mat)) {
         const g = ShaderGraph.createDefault();
         applyShaderGraphToMaterial(mat, g);
@@ -3400,6 +4092,7 @@ export class Inspector {
           samples,
           margin,
           applyToMaterial: true,
+          slotIndex: matSlotIdx,
         });
         if (status) status.textContent = `✓ ${res.mode} (${res.ms}ms)`;
         this.sceneManager?.requestRender?.();
@@ -3689,15 +4382,15 @@ export class Inspector {
     });
 
     card.body.querySelector('#btn-recalc-outside').addEventListener('click', () => {
-      recalculateMeshNormals(mesh, false);
+      recalculateMeshNormals(mesh, false, { sceneManager: this.sceneManager });
       if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
     });
     card.body.querySelector('#btn-recalc-inside').addEventListener('click', () => {
-      recalculateMeshNormals(mesh, true);
+      recalculateMeshNormals(mesh, true, { sceneManager: this.sceneManager });
       if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
     });
     card.body.querySelector('#btn-flip-normals').addEventListener('click', () => {
-      flipMeshNormals(mesh);
+      flipMeshNormals(mesh, { sceneManager: this.sceneManager });
       if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
     });
 
@@ -5586,7 +6279,8 @@ export class Inspector {
     const envIntensity = Number(env?.envIntensity ?? scene?.environmentIntensity ?? 1.0);
     const envRotDeg = Math.round(THREE.MathUtils.radToDeg(env?.envRotationRad ?? 0));
     const fogEnabled = Boolean(env?.fogEnabled);
-    const fogDensity = Number(env?.fogDensity ?? 0.025);
+    const fogFar = Number(scene?.fog?.far || env?.fogParams?.far || 140);
+    const fogDensity = Math.max(0.002, Math.min(0.15, Number(env?.fogParams?.density ?? ((3.912 / fogFar) || 0.028))));
     const skyEnabled = Boolean(env?.skyEnabled);
     const exposure = Number(engine?.renderer?.toneMappingExposure ?? 1.0);
 
@@ -5643,7 +6337,7 @@ export class Inspector {
         <span class="prop-label">Atmos Fog</span>
         <div style="display:flex; align-items:center; gap:6px; flex:1;">
           <input type="checkbox" class="prop-checkbox" id="world-fog-enable" ${fogEnabled ? 'checked' : ''} />
-          <input type="range" class="prop-slider" id="world-fog-density" min="0.002" max="0.15" step="0.002" value="${fogDensity.toFixed(3)}" style="flex:1;" />
+          <input type="range" class="prop-slider" id="world-fog-density" min="0.002" max="0.15" step="0.001" value="${fogDensity.toFixed(3)}" style="flex:1;" />
         </div>
       </div>
       <div class="prop-row">
@@ -5655,6 +6349,129 @@ export class Inspector {
       </div>
     `;
     this.contentBody.appendChild(card.card);
+
+    const auditCard = this.createCard('Exposure QA', true);
+    auditCard.body.innerHTML = `
+      <div class="prop-row">
+        <span class="prop-label">Rendered Frame</span>
+        <button type="button" id="btn-exposure-audit" style="flex:1; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-accent-blue); color:#fff; border:1px solid var(--b-border-light);">Audit Exposure</button>
+      </div>
+      <canvas id="exposure-histogram" width="256" height="96" aria-label="Exposure luminance histogram" style="width:100%; height:96px; background:#15171a; border:1px solid var(--b-border-dark); border-radius:3px;"></canvas>
+      <div id="exposure-status" role="status" style="margin:6px 0; font-size:11px; color:var(--b-text-secondary);">Not audited</div>
+      <div class="prop-row"><span class="prop-label">Mean Luma</span><span class="prop-value" id="exposure-mean">—</span></div>
+      <div class="prop-row"><span class="prop-label">P05 / P50 / P95</span><span class="prop-value" id="exposure-percentiles">—</span></div>
+      <div class="prop-row"><span class="prop-label">Clipped Black</span><span class="prop-value" id="exposure-black">—</span></div>
+      <div class="prop-row"><span class="prop-label">Clipped White</span><span class="prop-value" id="exposure-white">—</span></div>
+      <div style="font-size:10px; color:var(--b-text-secondary); margin-top:6px;">sRGB clipping proxy from a real render; not AgX False Color.</div>
+    `;
+    this.contentBody.appendChild(auditCard.card);
+
+    const drawHistogram = (histogram) => {
+      const canvas = auditCard.body.querySelector('#exposure-histogram');
+      const ctx = canvas?.getContext('2d');
+      if (!ctx || !Array.isArray(histogram)) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#15171a';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const max = Math.max(...histogram, 1e-6);
+      const barW = canvas.width / histogram.length;
+      for (let i = 0; i < histogram.length; i++) {
+        const h = Math.max(1, (histogram[i] / max) * (canvas.height - 8));
+        const l = i / Math.max(1, histogram.length - 1);
+        ctx.fillStyle = `rgb(${Math.round(80 + 175 * l)},${Math.round(90 + 150 * l)},${Math.round(110 - 30 * l)})`;
+        ctx.fillRect(i * barW, canvas.height - h, Math.max(1, barW - 1), h);
+      }
+    };
+
+    auditCard.body.querySelector('#btn-exposure-audit')?.addEventListener('click', async () => {
+      const button = auditCard.body.querySelector('#btn-exposure-audit');
+      const status = auditCard.body.querySelector('#exposure-status');
+      if (button) button.disabled = true;
+      if (status) status.textContent = 'Auditing rendered frame…';
+      try {
+        const report = await window.studio.auditExposure({ width: 384 });
+        if (!report.ok) {
+          if (status) status.textContent = `Exposure audit failed: ${report.error || report.code || 'E_UNKNOWN'}`;
+          return;
+        }
+        drawHistogram(report.histogram);
+        const pct = (v) => `${(v * 100).toFixed(2)}%`;
+        const mean = auditCard.body.querySelector('#exposure-mean');
+        const percentiles = auditCard.body.querySelector('#exposure-percentiles');
+        const black = auditCard.body.querySelector('#exposure-black');
+        const white = auditCard.body.querySelector('#exposure-white');
+        if (mean) mean.textContent = pct(report.meanLuma);
+        if (percentiles) percentiles.textContent = `${pct(report.p05)} / ${pct(report.p50)} / ${pct(report.p95)}`;
+        if (black) black.textContent = pct(report.clippedBlackRatio);
+        if (white) white.textContent = pct(report.clippedWhiteRatio);
+        if (status) {
+          const state = report.assessment?.status || 'warn';
+          status.textContent = `${state.toUpperCase()} · ${report.sampledPixels.toLocaleString()} pixels · dynamic range ${pct(report.dynamicRange)}`;
+          status.style.color = state === 'ok' ? '#86efac' : (state === 'warn' ? '#fbbf24' : '#f87171');
+        }
+      } finally {
+        if (button) button.disabled = false;
+      }
+    });
+
+    const lookdevCard = this.createCard('Look-Dev Contract', true);
+    const presetIds = window.studio?.listLookDevPresets?.() || [];
+    const presetLabels = {
+      archviz_day: 'Archviz Day',
+      golden_hour: 'Golden Hour',
+      studio_product: 'Studio Product',
+      interior_warm: 'Warm Interior',
+    };
+    lookdevCard.body.innerHTML = `
+      <div class="prop-row">
+        <span class="prop-label">Preset</span>
+        <select id="lookdev-preset" style="flex:1; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark); padding:2px 5px; font-size:11px;">
+          ${presetIds.map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(presetLabels[id] || id)}</option>`).join('')}
+        </select>
+      </div>
+      <div style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap;">
+        <button type="button" id="lookdev-read-current" style="flex:1; min-width:90px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark);">Read Current</button>
+        <button type="button" id="lookdev-apply" style="flex:1; min-width:90px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-accent-blue); color:#fff; border:1px solid var(--b-border-light);">Apply Preset</button>
+        <button type="button" id="lookdev-audit" style="flex:1; min-width:90px; padding:4px 8px; font-size:11px; border-radius:3px; cursor:pointer; background:var(--b-bg-input); color:var(--b-text-primary); border:1px solid var(--b-border-dark);">Audit</button>
+      </div>
+      <div id="lookdev-status" role="status" style="margin:6px 0; font-size:11px; color:var(--b-text-secondary);">Shared contract ready</div>
+      <div id="lookdev-summary" style="font-size:10px; color:var(--b-text-secondary); white-space:pre-wrap;">UI and AI use the same camera, lighting, environment and exposure contract.</div>
+    `;
+    this.contentBody.appendChild(lookdevCard.card);
+
+    const showContract = (contract) => {
+      const summary = lookdevCard.body.querySelector('#lookdev-summary');
+      if (summary && contract) {
+        summary.textContent = `${contract.id} · ${contract.shot.role}\n${contract.camera.focalLengthMm} mm · ${contract.camera.sensorFit} · shift ${contract.camera.shiftX}/${contract.camera.shiftY}\n${contract.lighting.primary} · ${contract.lighting.lights.length} lights · exposure ${contract.render.exposure}`;
+      }
+    };
+    lookdevCard.body.querySelector('#lookdev-read-current')?.addEventListener('click', () => {
+      const contract = window.studio.readLookDevContract();
+      const select = lookdevCard.body.querySelector('#lookdev-preset');
+      if (select && presetIds.includes(contract.id)) select.value = contract.id;
+      showContract(contract);
+      const status = lookdevCard.body.querySelector('#lookdev-status');
+      if (status) status.textContent = 'Current scene read into shared contract';
+    });
+    lookdevCard.body.querySelector('#lookdev-apply')?.addEventListener('click', () => {
+      const id = lookdevCard.body.querySelector('#lookdev-preset')?.value || 'archviz_day';
+      const result = window.studio.applyLookDevContract(id, { label: `Apply Look-Dev: ${id}` });
+      const status = lookdevCard.body.querySelector('#lookdev-status');
+      if (status) {
+        status.textContent = result.ok ? `Applied ${id}` : `Apply failed: ${result.code || result.message || 'E_UNKNOWN'}`;
+        status.style.color = result.ok ? '#86efac' : '#f87171';
+      }
+      if (result.ok) showContract(result.contract);
+    });
+    lookdevCard.body.querySelector('#lookdev-audit')?.addEventListener('click', () => {
+      const result = window.studio.auditLookDev();
+      const status = lookdevCard.body.querySelector('#lookdev-status');
+      if (status) {
+        status.textContent = result.ok ? 'Look-Dev audit passed' : `Audit ${result.code || result.exposure?.assessment?.status || 'warn'}`;
+        status.style.color = result.ok ? '#86efac' : '#fbbf24';
+      }
+      if (result.contract) showContract(result.contract);
+    });
 
     card.body.querySelector('#world-bg-color')?.addEventListener('input', (e) => {
       const hex = e.target.value;

@@ -1573,13 +1573,16 @@ export class TimelineEngine extends EventEmitter {
    * @param {THREE.Object3D} [targetObject]
    */
   startTurntable(targetObject = null) {
-    const active = targetObject || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
+    const selectedObj = this.sceneManager ? this.sceneManager.getActiveObject() : null;
+    const active = targetObject || (selectedObj && !selectedObj.userData?.isCameraObject ? selectedObj : null);
     this.turntable.targetObject = active;
 
     const camera = this.engine ? this.engine.camera : null;
     const controls = this.engine ? this.engine.controls : null;
 
     if (!camera) return;
+    const isCameraData = Boolean(camera.userData?.isCameraData && camera.parent?.userData?.isCameraObject);
+    const camRoot = isCameraData ? camera.parent : camera;
 
     // Calculate center of target object
     if (active) {
@@ -1597,8 +1600,10 @@ export class TimelineEngine extends EventEmitter {
     }
 
     if (!this.turntable.originalCameraPos) {
-      this.turntable.originalCameraPos = camera.position.clone();
-      if (controls) {
+      this.turntable.originalCameraTarget = camRoot;
+      this.turntable.originalCameraPos = camRoot.position.clone();
+      this.turntable.originalCameraQuat = camRoot.quaternion.clone();
+      if (controls && !isCameraData) {
         this.turntable.originalControlsTarget = controls.target.clone();
       }
     }
@@ -1613,13 +1618,20 @@ export class TimelineEngine extends EventEmitter {
    */
   stopTurntable() {
     this.turntable.active = false;
-    if (this.engine && this.engine.camera && this.turntable.originalCameraPos) {
-      this.engine.camera.position.copy(this.turntable.originalCameraPos);
-      if (this.engine.controls && this.turntable.originalControlsTarget) {
+    const targetCam = this.turntable.originalCameraTarget || this.engine?.camera;
+    if (targetCam && this.turntable.originalCameraPos) {
+      targetCam.position.copy(this.turntable.originalCameraPos);
+      if (this.turntable.originalCameraQuat) {
+        targetCam.quaternion.copy(this.turntable.originalCameraQuat);
+      }
+      targetCam.updateMatrixWorld?.(true);
+      if (this.engine?.controls && this.turntable.originalControlsTarget && !targetCam.userData?.isCameraObject) {
         this.engine.controls.target.copy(this.turntable.originalControlsTarget);
         this.engine.controls.update();
       }
+      this.turntable.originalCameraTarget = null;
       this.turntable.originalCameraPos = null;
+      this.turntable.originalCameraQuat = null;
       this.turntable.originalControlsTarget = null;
     }
     this.emit('turntableToggled', { active: false });
@@ -1639,6 +1651,19 @@ export class TimelineEngine extends EventEmitter {
     const camZ = target.z + this.turntable.radius * Math.cos(theta);
     const camY = target.y + this.turntable.height;
 
+    if (camera.userData?.isCameraData && camera.parent?.userData?.isCameraObject) {
+      const camRoot = camera.parent;
+      camRoot.position.set(camX, camY, camZ);
+      if (camRoot.parent) {
+        camRoot.parent.updateWorldMatrix(true, false);
+        camRoot.parent.worldToLocal(camRoot.position);
+      }
+      camRoot.lookAt(target);
+      camRoot.rotateY(Math.PI);
+      camRoot.updateMatrixWorld(true);
+      return;
+    }
+
     camera.position.set(camX, camY, camZ);
     camera.lookAt(target);
 
@@ -1652,10 +1677,26 @@ export class TimelineEngine extends EventEmitter {
    * Bakes 360 Turntable rotation directly into camera keyframes
    * so it can be exported or tweaked in timeline.
    */
-  bakeTurntableKeyframes(targetObject = null, steps = 8) {
-    if (!this.engine || !this.engine.camera) return;
-    const camera = this.engine.camera;
-    const active = targetObject || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
+  bakeTurntableKeyframes(targetObject = null, steps = 8, options = {}) {
+    if (!this.engine || !this.engine.camera) return null;
+    const viewportOnly = Boolean(options?.viewportOnly);
+    const cm = this.engine.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null);
+    let camRoot = null;
+    let isCameraGroup = false;
+
+    if (this.engine.camera.userData?.isCameraData && this.engine.camera.parent?.userData?.isCameraObject) {
+      camRoot = this.engine.camera.parent;
+      isCameraGroup = true;
+    } else if (!viewportOnly && cm?.getActiveCameraObject?.()) {
+      camRoot = cm.getActiveCameraObject();
+      isCameraGroup = true;
+    } else {
+      camRoot = this.engine.camera;
+      isCameraGroup = Boolean(camRoot.userData?.isCameraObject);
+    }
+
+    const selectedObj = this.sceneManager ? this.sceneManager.getActiveObject() : null;
+    const active = targetObject || (selectedObj && !selectedObj.userData?.isCameraObject ? selectedObj : null);
 
     const center = new THREE.Vector3(0, 1, 0);
     let radius = 8;
@@ -1681,13 +1722,28 @@ export class TimelineEngine extends EventEmitter {
       const pz = center.z + radius * Math.cos(theta);
       const py = center.y + height;
 
-      camera.position.set(px, py, pz);
-      camera.lookAt(center);
+      if (isCameraGroup) {
+        camRoot.position.set(px, py, pz);
+        if (camRoot.parent) {
+          camRoot.parent.updateWorldMatrix(true, false);
+          camRoot.parent.worldToLocal(camRoot.position);
+        }
+        camRoot.lookAt(center);
+        camRoot.rotateY(Math.PI);
+        camRoot.updateMatrixWorld(true);
+      } else {
+        camRoot.position.set(px, py, pz);
+        camRoot.lookAt(center);
+      }
 
-      this.insertKeyframe(camera, f, ['position', 'rotation'], 'smooth');
+      this.insertKeyframe(camRoot, f, ['position', 'rotation'], 'smooth');
     }
 
+    if (isCameraGroup) {
+      cm?.getCameraEntry?.(camRoot)?.helper?.update?.();
+    }
     this.seekToFrame(this.startFrame);
+    return camRoot;
   }
 
   // =========================================================================
@@ -2133,6 +2189,7 @@ export class TimelineEngine extends EventEmitter {
 
     if (evaluateNow) {
       this.evaluate(this.currentFrame);
+      this.engine?.markShadowDirty?.();
       this.engine?.requestRender?.();
     }
 

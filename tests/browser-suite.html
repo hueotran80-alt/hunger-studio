@@ -196,6 +196,359 @@
         },
       },
       {
+        name: 'PBR agent: calibrate/apply/validate + texture ingest và undo/redo',
+        async run(win) {
+          await reset(win);
+          await waitUntil(() => win.agent?.material?.applySpec && win.studio?.calibratePBR, 20000, 'PBR agent facade');
+          const cube = win.studio.addCube({ x: 0, y: 1, z: 0, name: 'PBRBridge' });
+          const original = cube.material;
+          const found = await win.agent.scene.find({ name: 'PBRBridge' });
+          const agentId = found.data[0].agentId;
+          const calibrated = await win.agent.material.calibrate({ baseColor: '#f7cfbf', metalness: 0.85, roughness: 0.25, ior: 1.5 }, {});
+          if (!calibrated.ok || !calibrated.data.ok || calibrated.data.spec.metalness !== 1) throw new Error('calibrate metalness thất bại');
+          const applied = await win.agent.material.applySpec(agentId, { baseColor: '#f7cfbf', metalness: 0.85, roughness: 0.25, ior: 1.5 }, { materialName: 'MAT-copper_satin' });
+          if (!applied.ok || cube.material.metalness !== 1 || !cube.material.isMeshPhysicalMaterial) throw new Error('applySpec thất bại');
+          const validated = await win.agent.material.validate(agentId, {});
+          if (!validated.ok || !validated.data.ok) throw new Error(JSON.stringify(validated.data?.errors || validated.error));
+          await win.agent.undo();
+          if (cube.material !== original) throw new Error('undo không khôi phục material gốc');
+          await win.agent.redo();
+          if (cube.material.metalness !== 1 || cube.material.name !== 'MAT-copper_satin') throw new Error('redo không tái áp vật liệu');
+          await win.agent.undo();
+
+          const makeTexture = (pixels) => {
+            const canvas = win.document.createElement('canvas');
+            canvas.width = 2; canvas.height = 2;
+            const context = canvas.getContext('2d');
+            const image = context.createImageData(2, 2);
+            image.data.set(pixels);
+            context.putImageData(image, 0, 0);
+            return canvas.toDataURL('image/png');
+          };
+          const normal = await win.agent.assets.loadTexture(makeTexture([128,64,255,255, 128,64,255,255, 128,64,255,255, 128,64,255,255]), { type: 'texture', colorSpace: 'linear' });
+          const gloss = await win.agent.assets.loadTexture(makeTexture([64,64,64,255, 192,192,192,255, 64,64,64,255, 192,192,192,255]), { type: 'texture', colorSpace: 'linear' });
+          const ingested = await win.agent.material.ingest(agentId, { normal: normal.data.textureId, roughness: gloss.data.textureId }, { normalConvention: 'directx', roughnessMode: 'glossiness', repeat: [2, 2] });
+          if (!ingested.ok) throw new Error(JSON.stringify(ingested.error));
+          const normalPixel = cube.material.normalMap.image.getContext('2d').getImageData(0, 0, 1, 1).data;
+          const roughPixel = cube.material.roughnessMap.image.getContext('2d').getImageData(0, 0, 1, 1).data;
+          if (normalPixel[1] !== 191 || roughPixel[0] !== 191) throw new Error('DirectX/Glossiness conversion sai');
+          if (cube.material.normalMap.colorSpace !== win.THREE.NoColorSpace || cube.material.roughnessMap.colorSpace !== win.THREE.NoColorSpace) throw new Error('data map không phải Non-Color');
+          const ingestQa = await win.agent.material.validate(agentId, {});
+          if (!ingestQa.ok || !ingestQa.data.ok) throw new Error(JSON.stringify(ingestQa.data?.errors || ingestQa.error));
+          await win.agent.undo();
+          if (cube.material !== original) throw new Error('undo ingest không khôi phục material gốc');
+          return `calibrate + apply + ingest + ${validated.data.checks}/${ingestQa.data.checks} checks · undo/redo sạch`;
+        },
+      },
+      {
+        name: 'Exposure QA: histogram/luminance từ render thật và Inspector',
+        async run(win) {
+          await reset(win);
+          await waitUntil(() => typeof win.studio?.auditExposure === 'function', 20000, 'Exposure QA API');
+          win.studio.addCube({ x: 0, y: 1, z: 0, width: 2, height: 2, depth: 2, color: 0xb8b0a2, roughness: 0.8, name: 'ExposureAudit' });
+          const originalExposure = win.engine.renderer.toneMappingExposure;
+          win.studio.setRenderQuality('studio', { exposure: 0.2, ao: true, bloom: true });
+          const low = await win.studio.auditExposure({ width: 192 });
+          win.studio.setRenderQuality('studio', { exposure: 3, ao: true, bloom: true });
+          const high = await win.studio.auditExposure({ width: 192 });
+          win.studio.setRenderQuality('studio', { exposure: originalExposure, ao: true, bloom: true });
+          const normal = await win.studio.auditExposure({ width: 192 });
+          if (!low.ok || !high.ok || !normal.ok) throw new Error('Exposure audit trả về frame không hợp lệ');
+          if (!(high.meanLuma > normal.meanLuma && normal.meanLuma > low.meanLuma)) throw new Error('Mean luminance không đổi theo exposure');
+          if (!Array.isArray(normal.histogram) || normal.histogram.length < 8) throw new Error('Histogram không hợp lệ');
+          win.inspector.activeTab = 'world';
+          win.inspector.render();
+          const button = win.document.querySelector('#btn-exposure-audit');
+          const histogram = win.document.querySelector('#exposure-histogram');
+          if (!button || !histogram) throw new Error('Thiếu control Exposure QA trong Inspector');
+          win.inspector.activeTab = 'object';
+          win.inspector.setTargetObject(null);
+          win.inspector.render();
+          return `mean ${low.meanLuma.toFixed(3)} → ${normal.meanLuma.toFixed(3)} → ${high.meanLuma.toFixed(3)} · ${normal.histogram.length} bins`;
+        },
+      },
+      {
+        name: 'Look-Dev Contract: UI và AI dùng chung runtime, parity và undo',
+        async run(win) {
+          await reset(win);
+          await waitUntil(() => typeof win.studio?.applyLookDevContract === 'function', 20000, 'Look-Dev Contract API');
+          win.studio.addCube({ x: 0, y: 1, z: 0, width: 2, height: 2, depth: 2, color: 0xb8b0a2, roughness: 0.7, name: 'LookDevHero' });
+          const signature = () => {
+            const cam = win.cameraManager.getActiveCameraData();
+            const lights = [];
+            win.sceneManager.rootContainer.traverse((o) => {
+              if (o.isLight && o.userData?.lookdevOwned) lights.push(`${o.name}:${o.type}:${o.intensity}`);
+            });
+            return {
+              fov: Number(cam.fov.toFixed(6)),
+              position: win.cameraManager.getActiveCameraObject().position.toArray().map(v => Number(v.toFixed(6))),
+              exposure: Number(win.engine.renderer.toneMappingExposure.toFixed(6)),
+              lights: lights.sort(),
+              fog: win.engine.scene.fog ? [win.engine.scene.fog.near, win.engine.scene.fog.far] : null,
+            };
+          };
+          win.engine.renderer.toneMappingExposure = 0.8;
+          const beforeUndo = { exposure: win.engine.renderer.toneMappingExposure, fog: win.engine.scene.fog ? [win.engine.scene.fog.near, win.engine.scene.fog.far] : null };
+          const apiResult = win.studio.applyLookDevContract('studio_product', { selectCamera: true, audit: false });
+          if (!apiResult.ok) throw new Error(JSON.stringify(apiResult));
+          const apiSignature = signature();
+          win.sceneManager.undo();
+          let owned = 0;
+          win.sceneManager.rootContainer.traverse((o) => { if (o.userData?.lookdevOwned) owned++; });
+          if (owned !== 0) throw new Error(`Undo còn ${owned} object Look-Dev-owned`);
+          if (Math.abs(win.engine.renderer.toneMappingExposure - beforeUndo.exposure) > 1e-6) throw new Error('Undo không khôi phục exposure');
+
+          await reset(win);
+          win.engine.renderer.toneMappingExposure = 1;
+          win.studio.addCube({ x: 0, y: 1, z: 0, width: 2, height: 2, depth: 2, color: 0xb8b0a2, roughness: 0.7, name: 'LookDevHero' });
+          win.inspector.activeTab = 'world';
+          win.inspector.render();
+          const select = win.document.querySelector('#lookdev-preset');
+          const apply = win.document.querySelector('#lookdev-apply');
+          if (!select || !apply) throw new Error('Thiếu control Look-Dev Contract');
+          select.value = 'studio_product';
+          apply.click();
+          const uiSignature = signature();
+          if (JSON.stringify(apiSignature) !== JSON.stringify(uiSignature)) {
+            throw new Error(`UI/AI parity lệch: ${JSON.stringify({ apiSignature, uiSignature })}`);
+          }
+          win.inspector.activeTab = 'object';
+          win.inspector.setTargetObject(null);
+          win.inspector.render();
+          return `${apiSignature.lights.length} lights · fov ${apiSignature.fov} · exposure ${apiSignature.exposure} · parity đạt`;
+        },
+      },
+      {
+        name: 'Light influence overlay, isolation và render study thật',
+        async run(win) {
+          await reset(win);
+          await waitUntil(() => typeof win.studio?.renderLightStudy === 'function', 20000, 'Light Study API');
+          win.studio.addCube({ x: 0, y: 1, z: 0, width: 2, height: 2, depth: 2, color: 0xb8b0a2, roughness: 0.75, name: 'LightStudyHero' });
+          const key = win.studio.addLight({ type: 'point', name: 'lgt_study_key', x: 3, y: 4, z: 3, color: 0xffd6a5, intensity: 45, distance: 8 });
+          const fill = win.studio.addLight({ type: 'point', name: 'lgt_study_fill', x: -3, y: 2, z: 1, color: 0xdce8ff, intensity: 12, distance: 8 });
+          key.castShadow = false;
+          fill.castShadow = false;
+          win.sceneManager.setSelection([key]);
+          win.studio.setLightInfluence(key, true);
+          if (!key.userData.influenceOverlay?.visible) throw new Error('Influence overlay không hiển thị');
+          if (win.studio.getLightInfluenceInfo(key).range !== 8) throw new Error('Sai influence range');
+
+          win.studio.isolateLight(key, true);
+          if (fill.visible || !key.visible) throw new Error('Isolate Light không đúng');
+          win.studio.isolateLight(key, false);
+          if (!fill.visible) throw new Error('Không khôi phục được fill light');
+
+          const beforeVisibility = [key.visible, fill.visible];
+          const result = await win.studio.renderLightStudy(key);
+          if (!result.ok) throw new Error(JSON.stringify(result));
+          if (!result.baseline.image.startsWith('data:image/') || !result.isolated.image.startsWith('data:image/')) throw new Error('Light study thiếu ảnh render');
+          if (!result.withoutTarget?.exposure?.ok) throw new Error('Light study thiếu render without-target');
+          if (!Number.isFinite(result.deltaMeanLuma)) throw new Error('Light study thiếu delta luminance');
+          if (key.visible !== beforeVisibility[0] || fill.visible !== beforeVisibility[1]) throw new Error('Render study không khôi phục visibility');
+
+          win.sceneManager.setSelection([key]);
+          win.inspector.activeTab = 'object';
+          win.inspector.render();
+          for (const id of ['light-show-influence', 'btn-light-isolate', 'btn-light-study']) {
+            if (!win.document.querySelector('#' + id)) throw new Error(`Thiếu control ${id}`);
+          }
+          win.studio.setLightInfluence(key, false);
+          win.inspector.activeTab = 'object';
+          win.inspector.setTargetObject(null);
+          win.inspector.render();
+          return `range 8m · Δmean ${(result.deltaMeanLuma * 100).toFixed(2)}% · visibility restored`;
+        },
+      },
+      {
+        name: 'Camera Inspector: nhóm Lens/Sensor, Shift, DOF, Clip và undo/redo API',
+        async run(win) {
+          await reset(win);
+          const sm = win.sceneManager;
+          const group = win.studio.addCamera({
+            name: 'InspectorCamera', x: 6, y: 4, z: 8,
+            sensorWidth: 36, sensorHeight: 24, sensorFit: 'vertical',
+            near: 0.1, far: 2000,
+          });
+          const camera = win.cameraManager.getActiveCameraData();
+          const historyBefore = sm.undoStack.length;
+          const configured = win.studio.configureCamera(group, {
+            sensorWidth: 40, sensorHeight: 30, sensorFit: 'horizontal',
+            shiftX: 0.1, shiftY: -0.05, focusDistance: 7.5,
+            apertureFstop: 4, dof: true, near: 0.2, far: 900,
+          });
+          if (configured !== camera || sm.undoStack.length !== historyBefore + 1) throw new Error('configureCamera không ghi một transaction');
+          const optics = win.studio.getCameraConfiguration(group);
+          if (optics.sensorWidthMm !== 40 || optics.sensorHeightMm !== 30 || optics.sensorFit !== 'horizontal'
+              || optics.shiftX !== 0.1 || optics.shiftY !== -0.05 || optics.focusDistance !== 7.5
+              || optics.apertureFstop !== 4 || !optics.dofEnabled || optics.near !== 0.2 || optics.far !== 900) {
+            throw new Error(`Optics/clip không áp dụng: ${JSON.stringify(optics)}`);
+          }
+          sm.undo();
+          const restored = win.studio.getCameraConfiguration(group);
+          if (restored.sensorWidthMm !== 36 || restored.shiftX !== 0 || restored.near !== 0.1 || restored.far !== 2000 || restored.dofEnabled) {
+            throw new Error('Undo camera không khôi phục optics/clip');
+          }
+          sm.redo();
+          const beforeInvalid = win.studio.getCameraConfiguration(group);
+          if (win.studio.configureCamera(group, { near: 100, far: 50 }) !== null) throw new Error('Camera nhận clip range không hợp lệ');
+          const afterInvalid = win.studio.getCameraConfiguration(group);
+          if (afterInvalid.near !== beforeInvalid.near || afterInvalid.far !== beforeInvalid.far) throw new Error('Clip invalid làm thay đổi camera');
+
+          sm.setSelection([group]);
+          win.inspector.activeTab = 'object';
+          win.inspector.render();
+          const titles = Array.from(win.document.querySelectorAll('.prop-card-title')).map((node) => node.textContent);
+          for (const title of ['Camera — Lens / Sensor', 'Camera — Shift / Composition', 'Camera — Focus / DOF', 'Camera — Clip']) {
+            if (!titles.some((value) => value.includes(title))) throw new Error(`Thiếu nhóm ${title}`);
+          }
+          for (const id of ['cam-lens', 'cam-sensor-w', 'cam-sensor-h', 'cam-sensor-fit', 'cam-shift-x', 'cam-shift-y',
+            'cam-focus', 'cam-fstop', 'cam-dof', 'cam-clip-near', 'cam-clip-far', 'btn-cam-active', 'btn-cam-look', 'btn-cam-frame', 'btn-cam-align-view']) {
+            if (!win.document.querySelector('#' + id)) throw new Error(`Thiếu control camera ${id}`);
+          }
+          const historyBeforeUi = sm.undoStack.length;
+          const sensor = win.document.querySelector('#cam-sensor-w');
+          sensor.value = '42';
+          sensor.dispatchEvent(new win.Event('input', { bubbles: true }));
+          sensor.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (camera.userData.sensorWidthMm !== 42 || sm.undoStack.length !== historyBeforeUi + 1) {
+            throw new Error(`Inspector camera không ghi coalesced undo: sensor=${camera.userData.sensorWidthMm}, history=${sm.undoStack.length - historyBeforeUi}`);
+          }
+          sm.undo();
+          if (camera.userData.sensorWidthMm !== 40) throw new Error('Undo Inspector camera không khôi phục sensor');
+          sm.redo();
+          if (camera.userData.sensorWidthMm !== 42) throw new Error('Redo Inspector camera không tái áp sensor');
+          win.inspector.setTargetObject(null);
+          return `40×30 mm · shift 0.10/−0.05 · clip 0.2–900 · UI coalesced undo`;
+        },
+      },
+      {
+        name: 'Light Inspector: Exposure EV, temperature approx., target, shape và contract',
+        async run(win) {
+          await reset(win);
+          const approximateBlackbodyHex = await win.eval(`import('/js/scripting/rapid-api.js').then((module) => module.approximateBlackbodyHex)`);
+          const sm = win.sceneManager;
+          const spot = win.studio.addLight({
+            type: 'spot', name: 'lgt_inspector_spot', x: 3, y: 5, z: 3,
+            intensity: 2, exposure: 1, temperatureK: 3200,
+            targetX: 1, targetY: 2, targetZ: 3,
+            distance: 8, decay: 2, castShadow: false,
+          });
+          if (spot.intensity !== 4 || spot.userData.temperatureK !== 3200 || !spot.userData.temperatureApproximate) throw new Error('addLight bỏ qua exposure/temperature');
+          if (`#${spot.color.getHexString()}` !== approximateBlackbodyHex(3200)) throw new Error('Chuyển đổi temperature không khớp hàm approximate');
+          if (spot.userData.showInfluence || spot.userData.influenceOverlay?.visible) throw new Error('Influence overlay phải mặc định off');
+          const targetBefore = spot.target.getWorldPosition(new win.THREE.Vector3()).toArray();
+          if (targetBefore.some((value, index) => Math.abs(value - [1, 2, 3][index]) > 1e-6)) throw new Error('addLight không áp dụng target');
+
+          const historyBefore = sm.undoStack.length;
+          win.studio.configureLight(spot, {
+            exposureEV: -1, temperatureK: 5600, targetX: 2, targetY: 3, targetZ: 4,
+            distance: 12, decay: 1.5, spotAngleDeg: 45, spotBlend: 0.6,
+          });
+          if (sm.undoStack.length !== historyBefore + 1) throw new Error('configureLight không ghi một transaction');
+          const changed = win.studio.getLightConfiguration(spot);
+          if (changed.intensity !== 2 || changed.effectiveIntensity !== 1 || changed.exposureEV !== -1
+              || changed.temperatureK !== 5600 || changed.distance !== 12 || changed.decay !== 1.5
+              || Math.abs(changed.spotAngleDeg - 45) > 1e-6 || changed.penumbra !== 0.6
+              || changed.target.some((value, index) => Math.abs(value - [2, 3, 4][index]) > 1e-6)) {
+            throw new Error(`configureLight thiếu field: ${JSON.stringify(changed)}`);
+          }
+          sm.undo();
+          const restored = win.studio.getLightConfiguration(spot);
+          if (restored.exposureEV !== 1 || restored.effectiveIntensity !== 4 || restored.temperatureK !== 3200
+              || restored.target.some((value, index) => Math.abs(value - [1, 2, 3][index]) > 1e-6)) throw new Error('Undo light không khôi phục state');
+          sm.redo();
+
+          sm.setSelection([spot]);
+          win.inspector.activeTab = 'object';
+          win.inspector.render();
+          const titles = Array.from(win.document.querySelectorAll('.prop-card-title')).map((node) => node.textContent);
+          for (const title of ['Brightness', 'Color Temperature', 'Shape / Size', 'Falloff', 'Shadows', 'Influence Analysis']) {
+            if (!titles.some((value) => value.includes(title))) throw new Error(`Thiếu nhóm light ${title}`);
+          }
+          for (const id of ['light-intensity', 'light-exposure', 'light-color', 'light-temperature', 'light-angle', 'light-penumbra',
+            'light-distance', 'light-decay', 'light-target-x', 'light-target-y', 'light-target-z', 'light-cast-shadow', 'light-show-influence']) {
+            if (!win.document.querySelector('#' + id)) throw new Error(`Thiếu control light ${id}`);
+          }
+          if (!win.inspector.container.textContent.includes('approx.')) throw new Error('Temperature không được nhãn approximate');
+
+          const historyBeforeUi = sm.undoStack.length;
+          const exposure = win.document.querySelector('#light-exposure');
+          exposure.value = '0';
+          exposure.dispatchEvent(new win.Event('input', { bubbles: true }));
+          exposure.value = '2';
+          exposure.dispatchEvent(new win.Event('input', { bubbles: true }));
+          exposure.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (spot.intensity !== 8 || sm.undoStack.length !== historyBeforeUi + 1) {
+            throw new Error(`Inspector exposure không coalesce/không nhân 2^EV: intensity=${spot.intensity}, history=${sm.undoStack.length - historyBeforeUi}`);
+          }
+          sm.undo();
+          if (spot.intensity !== 1) throw new Error('Undo Inspector exposure sai');
+          sm.redo();
+
+          win.inspector.render();
+          const temperature = win.document.querySelector('#light-temperature');
+          temperature.value = '4300';
+          temperature.dispatchEvent(new win.Event('input', { bubbles: true }));
+          temperature.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (spot.userData.temperatureK !== 4300 || `#${spot.color.getHexString()}` !== approximateBlackbodyHex(4300)) throw new Error('Inspector temperature không hoạt động');
+          const targetX = win.document.querySelector('#light-target-x');
+          targetX.value = '4';
+          targetX.dispatchEvent(new win.Event('input', { bubbles: true }));
+          targetX.dispatchEvent(new win.Event('change', { bubbles: true }));
+          const targetAfter = spot.target.getWorldPosition(new win.THREE.Vector3()).toArray();
+          if (Math.abs(targetAfter[0] - 4) > 1e-6) throw new Error('Inspector target không hoạt động');
+
+          const overlay = win.document.querySelector('#light-show-influence');
+          overlay.checked = true;
+          overlay.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (!spot.userData.influenceOverlay?.visible) throw new Error('Inspector không bật influence qua studio.setLightInfluence');
+          overlay.checked = false;
+          overlay.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (spot.userData.influenceOverlay?.visible) throw new Error('Inspector không tắt influence overlay');
+
+          const current = win.studio.readLookDevContract();
+          const spec = current.lighting.lights.find((light) => light.name === spot.name);
+          if (!spec || spec.intensity !== 2 || spec.exposureEV !== 2 || spec.temperatureK !== 4300
+              || !spec.temperatureApproximate || Math.abs(spec.target[0] - 4) > 1e-6) throw new Error('Look-Dev read/contract mất exposure/temperature/target');
+          const normalized = win.studio.normalizeLookDevContract({ lighting: { lights: [{ type: 'spot', exposureEV: 1.5, temperatureK: 3000, spotAngleDeg: 40, spotBlend: 0.4 }] } });
+          if (normalized.lighting.lights[0].exposureEV !== 1.5 || normalized.lighting.lights[0].temperatureApproximate !== true
+              || normalized.lighting.lights[0].spotAngleDeg !== 40 || normalized.lighting.lights[0].spotBlend !== 0.4) throw new Error('Look-Dev normalizer thiếu field mới');
+
+          const area = win.studio.addLight({ type: 'area', name: 'lgt_inspector_area', width: 4, height: 2, targetX: 0, targetY: 1, targetZ: 0, castShadow: true });
+          if (area.width !== 4 || area.height !== 2 || area.castShadow) throw new Error('Area size/target/shadow capability sai');
+          sm.setSelection([area]);
+          win.inspector.render();
+          if (win.document.querySelector('#light-cast-shadow')) throw new Error('Area light hiển thị fake shadow control');
+          if (!win.inspector.container.textContent.includes('Area-light shadows are not supported')) throw new Error('Thiếu nhãn area shadow unsupported');
+          if (!win.document.querySelector('#light-area-w') || !win.document.querySelector('#light-area-h') || !win.document.querySelector('#light-target-x')) throw new Error('Area light thiếu size/target control');
+
+          const applied = win.studio.applyLookDevContract({
+            id: 'inspector_light_contract',
+            camera: { enabled: false },
+            lighting: {
+              primary: 'none',
+              lights: [{
+                name: 'lgt_contract_spot', role: 'key', type: 'spot',
+                position: [2, 4, 2], target: [0, 1, 0], color: '#ffffff',
+                intensity: 3, exposureEV: 1, temperatureK: 3000,
+                distance: 9, decay: 2, spotAngleDeg: 35, spotBlend: 0.3, castShadow: false,
+              }],
+            },
+            render: { quality: 'fast', exposure: 1, toneMapping: 'agx' },
+          }, { selectCamera: false, audit: false });
+          if (!applied.ok) throw new Error(`Look-Dev apply field mới thất bại: ${JSON.stringify(applied)}`);
+          const contractLight = applied.lights[0];
+          const contractState = win.studio.getLightConfiguration(contractLight);
+          if (contractState.intensity !== 3 || contractState.effectiveIntensity !== 6 || contractState.temperatureK !== 3000
+              || Math.abs(contractState.spotAngleDeg - 35) > 1e-6 || contractState.penumbra !== 0.3
+              || contractState.target.some((value, index) => Math.abs(value - [0, 1, 0][index]) > 1e-6)) {
+            throw new Error(`Look-Dev apply không giữ field mới: ${JSON.stringify(contractState)}`);
+          }
+          win.inspector.setTargetObject(null);
+          return `2 × 2^2 = 8 · 4300 K approx. · target (4,3,4) · contract + UI undo`;
+        },
+      },
+      {
         name: 'Nhân bản nhân vật rig có skeleton độc lập',
         async run(win) {
           await reset(win);
@@ -1645,6 +1998,85 @@
           } finally {
             delete win.__curveXss;
           }
+        },
+      },
+      {
+        name: 'Round 8 UI: Inspector historyChanged sync, multi-slot preset safety, normal rotation lock & keyboard a11y',
+        async run(win) {
+          await reset(win);
+          const { THREE, sceneManager, studio, inspector, materialShelf, shaderEditor } = win;
+          const doc = win.document;
+
+          // 1. Multi-material mesh: preset replacement in MaterialShelf must preserve 2 slots
+          const m0 = new THREE.MeshStandardMaterial({ name: 'Slot0', color: 0xff3333, roughness: 0.45 });
+          const m1 = new THREE.MeshStandardMaterial({ name: 'Slot1', color: 0x3333ff, roughness: 0.25 });
+          const mesh = studio.addCube({ name: 'Round8MultiSlot' });
+          mesh.geometry.clearGroups();
+          mesh.geometry.addGroup(0, 18, 0);
+          mesh.geometry.addGroup(18, 18, 1);
+          mesh.material = [m0, m1];
+          sceneManager.select(mesh);
+          doc.querySelector('.prop-tab-btn[data-tab="material"]')?.click();
+          inspector.render();
+          await sleep(80);
+
+          // Apply preset on slot 1 via MaterialShelf
+          const slotSelect = doc.getElementById('shelf-slot-select');
+          if (!slotSelect) throw new Error('Thiếu selector #shelf-slot-select trên MaterialShelf');
+          slotSelect.value = '1';
+          slotSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+          win.materialStudio?.applyPreset?.(mesh, 'chrome_mirror', { slotIndex: 1, recordHistory: true });
+          if (!Array.isArray(mesh.material) || mesh.material.length !== 2) {
+            throw new Error(`Multi-material bị gộp còn ${Array.isArray(mesh.material) ? mesh.material.length : 1} slot`);
+          }
+          if (mesh.material[0] !== m0) throw new Error('Slot 0 bị thay khi apply lên slot 1');
+
+          // 2. Inspector roughness slider edit + Ctrl+Z undo syncs DOM slider immediately
+          mesh.userData._activeMatSlotIndex = 0;
+          inspector._activeMatSlotIndex?.set(mesh, 0);
+          inspector.render();
+          await sleep(60);
+          const roughSlider = doc.getElementById('mat-roughness');
+          const roughVal = doc.getElementById('mat-roughness-val');
+          if (!roughSlider) throw new Error('Không tìm thấy #mat-roughness');
+          const beforeRough = m0.roughness;
+          roughSlider.value = '0.80';
+          roughSlider.dispatchEvent(new win.Event('input', { bubbles: true }));
+          roughSlider.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (Math.abs(m0.roughness - 0.80) > 1e-3) throw new Error(`Roughness không đổi theo slider: ${m0.roughness}`);
+          sceneManager.undo();
+          const syncedSlider = doc.getElementById('mat-roughness');
+          if (Math.abs(m0.roughness - beforeRough) > 1e-3) throw new Error(`Undo không khôi phục material: ${m0.roughness}`);
+          if (Math.abs(parseFloat(syncedSlider?.value || '0') - beforeRough) > 1e-2) {
+            throw new Error(`Slider DOM chưa đồng bộ sau undo: slider=${syncedSlider?.value}, expected=${beforeRough}`);
+          }
+
+          // 3. Normal map rotation lock & warning banner
+          const normTex = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+          const diffTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+          m0.map = diffTex;
+          m0.normalMap = normTex;
+          inspector.render();
+          await sleep(60);
+          const rotSlider = doc.getElementById('mat-tex-rot');
+          rotSlider.value = '45';
+          rotSlider.dispatchEvent(new win.Event('input', { bubbles: true }));
+          rotSlider.dispatchEvent(new win.Event('change', { bubbles: true }));
+          if (Math.abs(normTex.rotation) > 1e-5) throw new Error(`Normal map bị xoay ngoài ý muốn: ${normTex.rotation}`);
+          if (Math.abs(diffTex.rotation - Math.PI / 4) > 1e-3) throw new Error('Diffuse map không xoay theo rotation');
+          const warnEl = doc.getElementById('mat-tex-rot-warning');
+          if (!warnEl || warnEl.style.display === 'none') throw new Error('Thiếu cảnh báo khóa xoay normal map');
+
+          // 4. Accessibility attributes & keyboard focus
+          const dockTabs = Array.from(doc.querySelectorAll('.dock-tab'));
+          if (dockTabs.some((t) => t.getAttribute('role') !== 'tab' || t.tabIndex !== 0)) {
+            throw new Error('Dock tab thiếu role="tab" hoặc tabindex="0"');
+          }
+          const sliderOutline = win.getComputedStyle(doc.getElementById('mat-roughness')).outlineStyle;
+          if (!doc.querySelector('label[for="mat-roughness"]')) throw new Error('Slider roughness thiếu <label for>');
+          if (shaderEditor && !doc.getElementById('sg-slot-select')) throw new Error('ShaderEditor thiếu #sg-slot-select');
+
+          return `2 slots preserved · undo synced ${roughVal ? 'UI' : 'slider'} (${beforeRough}) · normal rot locked 0 · a11y ok`;
         },
       },
     ];

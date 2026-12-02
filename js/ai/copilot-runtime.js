@@ -20,7 +20,7 @@ const MAX_ASSET_BYTES = 50 * 1024 * 1024;
 const WORKER_CSP_MARKERS = ["default-src 'none'", "connect-src 'none'", "worker-src 'none'"];
 
 const LIVE_COMMANDS = new Set([
-  'studio.addCamera', 'studio.takeScreenshot', 'studio.renderVideo', 'studio.recordDirectorWebM',
+  'studio.addCamera', 'studio.applyLookDevContract', 'studio.setLightInfluence', 'studio.isolateLight', 'studio.takeScreenshot', 'studio.renderVideo', 'studio.recordDirectorWebM',
   'studio.setupProStudio', 'studio.setShadingMode', 'studio.setMatCap', 'studio.restoreMaterials',
   'studio.setStudioBackdrop', 'studio.setAtmosphericFog', 'studio.setSkyDome', 'studio.setTurntable',
   'studio.applyProceduralPBR', 'studio.exportModel', 'studio.setColor', 'studio.setEmissive', 'studio.setupSunLight', 'studio.setRenderQuality', 'studio.enterEditMode',
@@ -602,6 +602,9 @@ function resolveLiveCommand(method, context) {
 
 const LIVE_COMMAND_META = Object.freeze({
   'studio.addCamera': { mutatesCamera: true, mutatesScene: true, mutatesSelection: true },
+  'studio.applyLookDevContract': { mutatesCamera: true, mutatesScene: true, mutatesSelection: true },
+  'studio.setLightInfluence': { mutatesScene: true },
+  'studio.isolateLight': { mutatesScene: true },
   'studio.setupProStudio': { mutatesCamera: true, mutatesScene: true },
   'studio.setupSunLight': { mutatesScene: true },
   'studio.setTurntable': { mutatesCamera: true },

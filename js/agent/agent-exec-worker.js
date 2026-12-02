@@ -14,6 +14,7 @@ import {
   modifyGeometrySync,
 } from '../core/geometry/parametric-cad.js';
 import { inspectSceneBudget } from '../core/scene-budget.js';
+import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
 
 const send = self.postMessage.bind(self);
 const deny = () => { throw Object.assign(new Error('Network, storage and browser globals are unavailable in agent.exec; use agent.assets outside exec.'), { code: 'E_PERMISSION' }); };
@@ -25,7 +26,7 @@ for (const key of [
 ]) {
   Object.defineProperty(self, key, { get: deny, configurable: false });
 }
-const scalarProps = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
+const scalarProps = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'specularIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
 const colors = ['color', 'emissive', 'sheenColor'];
 const encodeMat = m => ({ type: m.type, name: m.name, ...Object.fromEntries(scalarProps.filter(k => k in m).map(k => [k, m[k]])), ...Object.fromEntries(colors.filter(k => m[k]?.isColor).map(k => [k, `#${m[k].getHexString()}`])) });
 const geometryJSON = g => {
@@ -242,6 +243,24 @@ self.onmessage = async event => {
       },
       exportModel: (opts = {}) => queueLiveCommand('exportModel', [opts]),
       inspectSceneBudget: (tierOrOpts = 'architecture') => inspectSceneBudget(scene, typeof tierOrOpts === 'string' ? { tier: tierOrOpts } : (tierOrOpts || {})),
+      calibratePBR: (spec, options = {}) => calibratePBR(spec, options),
+      validatePBRMaterial: (target, options = {}) => {
+        const obj = typeof target === 'string' ? find(target) : target;
+        const entries = [];
+        const inspect = (material, geometry) => entries.push({ material: material.name || material.type, ...validatePBRMaterial(material, geometry, options) });
+        if (obj?.isMaterial) inspect(obj, options.geometry || null);
+        else obj?.traverse?.((object) => {
+          if (!object.isMesh && !object.isInstancedMesh) return;
+          for (const material of (Array.isArray(object.material) ? object.material : [object.material])) if (material) inspect(material, object.geometry);
+        });
+        return {
+          ok: entries.length > 0 && entries.every(entry => entry.ok),
+          errors: entries.flatMap(entry => entry.errors),
+          warnings: entries.flatMap(entry => entry.warnings),
+          checks: entries.reduce((sum, entry) => sum + entry.checks, 0),
+          materials: entries,
+        };
+      },
       indexGeometry: (geom, opts = {}) => indexGeometry(geom, opts, THREE),
       mergeMeshes: (parts, opts = {}) => {
         const geom = mergePartGeometries(parts, opts, THREE);

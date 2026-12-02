@@ -911,8 +911,15 @@ test('WebGPU Discrete GPU: classifyGpuAdapterInfo & selectRequiredGpuLimits hoáº
     maxBufferSize: 2 * 1024 * 1024 * 1024,
     maxStorageBufferBindingSize: 1024 * 1024 * 1024,
   });
-  assert.strictEqual(limitsHigh.maxBufferSize, 512 * 1024 * 1024);
-  assert.strictEqual(limitsHigh.maxStorageBufferBindingSize, 512 * 1024 * 1024);
+  assert.strictEqual(limitsHigh.maxBufferSize, 1024 * 1024 * 1024);
+  assert.strictEqual(limitsHigh.maxStorageBufferBindingSize, 1024 * 1024 * 1024);
+
+  const limitsMid = selectRequiredGpuLimits({
+    maxBufferSize: 512 * 1024 * 1024,
+    maxStorageBufferBindingSize: 512 * 1024 * 1024,
+  });
+  assert.strictEqual(limitsMid.maxBufferSize, 512 * 1024 * 1024);
+  assert.strictEqual(limitsMid.maxStorageBufferBindingSize, 512 * 1024 * 1024);
 
   const limitsSmall = selectRequiredGpuLimits({
     maxBufferSize: 256 * 1024 * 1024,

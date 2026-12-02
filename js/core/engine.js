@@ -10,7 +10,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { ViewHelper } from 'three/addons/helpers/ViewHelper.js';
+import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { TransformCommand, MultiTransformCommand, RemoveObjectsCommand } from './scene-manager.js';
+import { applyCameraProjectionForAspect } from './camera-manager.js';
 import { dataBlockRegistry } from './data-blocks.js';
 import { PoseChangeCommand, EditArmatureCommand } from '../animation/rig-system.js';
 import { isInteractiveTarget, shouldBlockViewportShortcut } from './interaction-guard.js';
@@ -191,15 +193,19 @@ export class Engine {
 
   toggleProjection(options = {}) {
     const force = Boolean(options && options.force);
-    if (this.transformControls.dragging || this.isTransforming) return this.camera;
+    if (this.transformControls?.dragging || this.isTransforming) return this.camera;
     if (typeof window !== 'undefined' && window.modalTransformManager?.isActive) return this.camera;
     const isSingle = !this.areaManager || this.areaManager.isSingleFullViewport();
+    const isSecondaryPane = !isSingle && Boolean(this.activeViewportPane && !this.activeViewportPane.isPrimary);
+    const pane = isSecondaryPane ? this.activeViewportPane : null;
     this._exitActivePaneCameraView();
-    if (!force && isSingle && this.controls && !this.controls.enabled) return this.camera;
-    const source = this.camera;
-    const target = this.controls.target;
-    const perspective = this.perspectiveCamera;
-    const orthographic = this.orthographicCamera;
+
+    const controls = pane?.controls || this.controls;
+    const source = pane?.camera || this.camera;
+    if (!force && isSingle && controls && !controls.enabled) return source;
+    const target = controls ? controls.target : new THREE.Vector3();
+    const perspective = pane?.perspectiveCamera || this.perspectiveCamera;
+    const orthographic = pane?.orthographicCamera || this.orthographicCamera;
     const paneAspect = isSingle
       ? (this.container?.clientWidth && this.container?.clientHeight
           ? this.container.clientWidth / this.container.clientHeight
@@ -210,54 +216,87 @@ export class Engine {
         })();
     perspective.aspect = paneAspect;
     const tangent = Math.tan(THREE.MathUtils.degToRad(perspective.getEffectiveFOV()) / 2);
-    const distance = source.position.distanceTo(target);
+    const rawDistSq = source.position.distanceToSquared(target);
+    const distance = Math.max(0.05, Math.sqrt(rawDistSq));
     const next = source.isPerspectiveCamera ? orthographic : perspective;
     next.position.copy(source.position);
     next.quaternion.copy(source.quaternion);
     next.up.copy(source.up);
     if (next.isOrthographicCamera) {
-      next.near = -Math.max(200, (this.options.far || 2000) * 0.5);
-      next.far = Math.max(source.far || 2000, this.options.far || 2000);
+      next.near = -Math.max(200, (this.options?.far || 2000) * 0.5);
+      next.far = Math.max(source.far || 2000, this.options?.far || 2000);
     } else {
-      next.near = Math.max(0.01, this.options.near || 0.1);
-      next.far = Math.max(source.far || 2000, this.options.far || 2000);
+      next.near = Math.max(0.01, this.options?.near || 0.1);
+      next.far = Math.max(source.far || 2000, this.options?.far || 2000);
     }
     next.layers.mask = source.layers.mask;
 
     if (next.isOrthographicCamera) {
-      const halfHeight = distance * tangent;
+      const halfHeight = Math.max(1e-3, distance * tangent);
       next.top = halfHeight;
       next.bottom = -halfHeight;
       next.left = -halfHeight * paneAspect;
       next.right = halfHeight * paneAspect;
       next.zoom = 1;
     } else {
-      const nextDistance = (orthographic.top - orthographic.bottom) / (2 * orthographic.zoom * tangent);
-      const direction = source.position.clone().sub(target).normalize();
+      const orthoSpan = Math.abs(orthographic.top - orthographic.bottom);
+      const nextDistance = Math.max(0.05, orthoSpan / Math.max(1e-6, 2 * (orthographic.zoom || 1) * tangent));
+      let direction;
+      if (rawDistSq < 1e-8) {
+        direction = new THREE.Vector3(0, 0, 1).applyQuaternion(source.quaternion);
+        if (direction.lengthSq() < 1e-8) direction.set(0, 0, 1);
+        else direction.normalize();
+      } else {
+        direction = source.position.clone().sub(target).normalize();
+      }
       next.position.copy(target).addScaledVector(direction, nextDistance);
     }
     next.updateProjectionMatrix();
     next.updateMatrixWorld(true);
-    this.camera = next;
-    window.camera = next;
-    if (this.controls) {
-      this.controls.object = next;
-      this.controls.update();
+
+    if (isSecondaryPane) {
+      pane.camera = next;
+      if (controls) {
+        controls.object = next;
+        controls.update();
+      }
+      if (this.transformControls) {
+        this.transformControls.camera = next;
+      }
+      pane.viewHelper?.dispose?.();
+      pane.viewHelper = this.createViewHelper(next, controls);
+      if (this.camera === source) {
+        this.camera = next;
+        if (typeof window !== 'undefined') window.camera = next;
+        this.viewHelper = pane.viewHelper;
+      }
+      if (pane.id && this.areaManager?._refreshPaneInfoLabel) {
+        this.areaManager._refreshPaneInfoLabel(pane.id);
+      }
+    } else {
+      this.camera = next;
+      if (typeof window !== 'undefined') window.camera = next;
+      if (controls) {
+        controls.object = next;
+        controls.update();
+      }
+      if (this.transformControls) {
+        this.transformControls.camera = next;
+      }
+      this.viewHelper?.dispose();
+      this._initViewHelper();
+      if (this.activeViewportPane) {
+        this.activeViewportPane.camera = next;
+        this.activeViewportPane.viewHelper = this.viewHelper;
+      }
     }
-    if (this.transformControls) {
-      this.transformControls.camera = next;
-    }
-    this.viewHelper?.dispose();
-    this._initViewHelper();
-    if (this.activeViewportPane) {
-      this.activeViewportPane.camera = next;
-      this.activeViewportPane.viewHelper = this.viewHelper;
-    }
-    this.updateViewportCameraLabel();
-    if (this.rasterRenderer) {
+    this.updateViewportCameraLabel?.();
+    if (this.rasterRenderer && this.camera === next) {
       this.rasterRenderer.updateCameraAndScene(this.camera, this.scene);
     }
-    window.dispatchEvent(new CustomEvent('blender:viewportCameraChanged'));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('blender:viewportCameraChanged'));
+    }
     return next;
   }
 
@@ -312,7 +351,7 @@ export class Engine {
     const areaBusy = Boolean(this.areaManager?._dragState || this.areaManager?._splitterDrag);
     const tcDragging = Boolean(this.transformControls?.dragging || this.isTransforming);
     const globalBlock = tcDragging || modalActive || sculptActive || areaBusy;
-    const lookingThroughGlobal = typeof window !== 'undefined' && Boolean(window.cameraManager?.lookingThrough);
+    const lookingThroughGlobal = typeof window !== 'undefined' && Boolean(window.cameraManager?.lookingThrough && !window.cameraManager?.lockToView);
 
     const isSingle = !this.areaManager || this.areaManager.isSingleFullViewport();
     const activePane = targetPane || this.activeViewportPane || this.areaManager?.getActivePane?.() || null;
@@ -535,12 +574,14 @@ export class Engine {
       : 'studio';
     if (this.rasterRenderer) {
       this.rasterRenderer.setPreset(resolved);
-      if (this.rasterRenderer.postProcessing && (options.ao || options.bloom || options.dof)) {
-        this.rasterRenderer.postProcessing.configurePasses({
-          ao: options.ao,
-          bloom: options.bloom,
-          dof: options.dof,
-        });
+      const passOptions = {};
+      for (const key of ['ao', 'bloom', 'dof']) {
+        const value = options[key];
+        if (typeof value === 'boolean') passOptions[key] = { enabled: value };
+        else if (value && typeof value === 'object') passOptions[key] = value;
+      }
+      if (this.rasterRenderer.postProcessing && Object.keys(passOptions).length > 0) {
+        this.rasterRenderer.postProcessing.configurePasses(passOptions);
       }
     }
     if (this.renderer && Number.isFinite(options.exposure)) {
@@ -570,6 +611,11 @@ export class Engine {
 
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(pixelRatio);
+
+    // Initialize RectAreaLight LTC lookup textures so Area lights actually illuminate WebGL raster materials
+    if (!THREE.UniformsLib?.LTC_FLOAT_1) {
+      RectAreaLightUniformsLib.init();
+    }
 
     // Shadow setup (on-demand shadow map updates — skips expensive shadow pass while orbiting)
     this.renderer.shadowMap.enabled = true;
@@ -1544,12 +1590,54 @@ export class Engine {
       return;
     }
 
-    // Camera View: Numpad 0 (or 0 / Alt+0 for keyboards without a numpad)
-    if (event.code === 'Numpad0' || (key === '0' && !isCtrl)) {
+    // Ctrl+Numpad0 / Cmd+Numpad0: Set Active Object as Active Camera (Blender Ctrl+Numpad0)
+    if (event.code === 'Numpad0' && isCtrl && !event.altKey && !event.shiftKey) {
       event.preventDefault();
+      const activeObj = this.sceneManager?.getActiveObject?.();
+      const entry = window.cameraManager?.getCameraEntry?.(activeObj);
+      if (entry?.group) {
+        window.cameraManager.setActiveCamera(entry.group);
+      }
+      return;
+    }
+
+    // Camera View: Numpad 0 (or 0 / Alt+0 for keyboards without a numpad)
+    if ((event.code === 'Numpad0' && !isCtrl) || (key === '0' && !isCtrl)) {
+      event.preventDefault();
+      const isSingle = !this.areaManager || this.areaManager.isSingleFullViewport();
+      if (!isSingle && this.activeViewportPane && !this.activeViewportPane.isPrimary) {
+        const pane = this.activeViewportPane;
+        if (pane.sceneCameraObj) {
+          pane.sceneCameraObj = null;
+          pane.cameraPreset = 'persp';
+        } else {
+          const camMgr = typeof window !== 'undefined' ? window.cameraManager : null;
+          let activeCamObj = camMgr?.getActiveCameraObject?.() || camMgr?.cameras?.[0]?.group || null;
+          if (!activeCamObj && camMgr?.createCamera) {
+            activeCamObj = camMgr.createCamera();
+          }
+          if (activeCamObj) {
+            pane.sceneCameraObj = activeCamObj;
+            pane.cameraPreset = 'camera';
+          }
+        }
+        this.syncViewportPaneControls(pane);
+        if (pane.id && this.areaManager?._refreshPaneInfoLabel) {
+          this.areaManager._refreshPaneInfoLabel(pane.id);
+        }
+        this.requestRender();
+        return;
+      }
       if (typeof window !== 'undefined' && window.cameraManager) {
         window.cameraManager.toggleViewCamera(this.sceneManager?.getActiveObject?.());
       }
+      return;
+    }
+
+    // Numpad 9: Opposite View (flip viewport camera 180° around orbit target)
+    if (event.code === 'Numpad9' && !isCtrl && !event.altKey && !event.shiftKey) {
+      event.preventDefault();
+      this.flipOppositeView();
       return;
     }
 
@@ -1602,6 +1690,34 @@ export class Engine {
     this.camera.position.copy(target).add(offset);
     this.camera.lookAt(target);
     this.controls.update();
+    this.requestRender();
+  }
+
+  flipOppositeView() {
+    this._stopCameraTransitions();
+    this._exitActivePaneCameraView();
+    const isSingle = !this.areaManager || this.areaManager.isSingleFullViewport();
+    const pane = (!isSingle && this.activeViewportPane && !this.activeViewportPane.isPrimary)
+      ? this.activeViewportPane
+      : null;
+    const cam = pane?.camera || this.camera;
+    const controls = pane?.controls || this.controls;
+    if (!cam || !controls) return;
+    const target = controls.target;
+    const offset = cam.position.clone().sub(target);
+    if (offset.lengthSq() < 1e-8) {
+      offset.set(0, 0, 1).applyQuaternion(cam.quaternion);
+      if (offset.lengthSq() < 1e-8) offset.set(0, 0, 1);
+      else offset.normalize();
+    }
+    offset.negate();
+    if (Math.abs(offset.x) < 1e-6 && Math.abs(offset.z) < 1e-6 && Math.abs(offset.y) > 1e-6) {
+      offset.z = 1e-4;
+    }
+    cam.position.copy(target).add(offset);
+    cam.lookAt(target);
+    cam.updateMatrixWorld(true);
+    controls.update();
     this.requestRender();
   }
 
@@ -2269,9 +2385,7 @@ export class Engine {
     const activeLodBias = this.viewportGovernor ? this.viewportGovernor.getEffectiveLodBias() : 1.0;
 
     if (!this._renderOverrideSize && this.areaManager && !this.areaManager.isSingleFullViewport()) {
-      this.lodManager?.update?.(this.camera, activeLodBias);
-      this.instancingSystem?.update?.(this.camera, activeLodBias, delta);
-      this._renderMultiAreas(delta);
+      this._renderMultiAreas(delta, activeLodBias);
     } else {
       this.lodManager?.update?.(this.camera, activeLodBias);
       this.instancingSystem?.update?.(this.camera, activeLodBias, delta);
@@ -2379,7 +2493,7 @@ export class Engine {
     this.renderer.render(vhObj, this._viewHelperOrthoCam);
   }
 
-  _renderMultiAreas(delta) {
+  _renderMultiAreas(delta, activeLodBias = 1.0) {
     if (!this.renderer || !this.domElement) return;
     const canvasRect = this.domElement.getBoundingClientRect();
     if (!canvasRect.width || !canvasRect.height) return;
@@ -2426,6 +2540,7 @@ export class Engine {
         try {
           this._syncCameraAspect(renderCam, vw / vh);
           renderCam.updateMatrixWorld(true);
+          this.environmentStudio?.updateBackdropVisibility?.(renderCam);
 
           if (this.grid) {
             this.grid.visible = Boolean(prevGridVis) && pane.showGrid !== false;
@@ -2451,10 +2566,34 @@ export class Engine {
             });
           }
 
+          this.lodManager?.update?.(renderCam, activeLodBias);
+          this.instancingSystem?.update?.(renderCam, activeLodBias, delta);
+
+          const usePost = Boolean(
+            this.rasterRenderer?.postProcessing?.enabled
+            && this.rasterRenderer?.preset !== 'fast'
+            && pane.shadingMode !== 'wireframe'
+            && vw > 4 && vh > 4
+          );
+          if (usePost) {
+            const pp = this.rasterRenderer.postProcessing;
+            const prevCam = pp.camera;
+            const prevScene = pp.scene;
+            pp.updateCameraAndScene(renderCam, this.scene);
+            try {
+              pp.renderToViewport(vx, vy, vw, vh, delta);
+            } finally {
+              pp.updateCameraAndScene(prevCam, prevScene);
+            }
+          } else {
+            this.renderer.setViewport(vx, vy, vw, vh);
+            this.renderer.setScissor(vx, vy, vw, vh);
+            this.renderer.clear(true, true, true);
+            this.renderer.render(this.scene, renderCam);
+          }
           this.renderer.setViewport(vx, vy, vw, vh);
           this.renderer.setScissor(vx, vy, vw, vh);
-          this.renderer.clear(true, true, true);
-          this.renderer.render(this.scene, renderCam);
+          this.renderer.setScissorTest(true);
           this._renderPaneViewHelper(pane, renderCam, vx, vy, vw, vh);
         } finally {
           for (let i = 0; i < wireSnapshots.length; i++) {
@@ -2467,6 +2606,9 @@ export class Engine {
         }
       }
     } finally {
+      this.lodManager?.update?.(this.camera, activeLodBias);
+      this.instancingSystem?.update?.(this.camera, activeLodBias, 0);
+      this.environmentStudio?.updateBackdropVisibility?.(this.camera);
       this.renderer.setScissorTest(false);
       if (this.grid && prevGridVis !== undefined) this.grid.visible = prevGridVis;
       if (this.transformControls) {
@@ -2570,10 +2712,13 @@ export class Engine {
         const halfHeight = (camera.top - camera.bottom) / 2;
         camera.left = -halfHeight * aspect;
         camera.right = halfHeight * aspect;
+        camera.updateProjectionMatrix();
       } else {
-        camera.aspect = aspect;
+        applyCameraProjectionForAspect(camera, aspect);
       }
-      camera.updateProjectionMatrix();
+    }
+    if (typeof window !== 'undefined' && window.cameraManager?.onViewportResize) {
+      window.cameraManager.onViewportResize();
     }
     if (this.areaManager && !this.areaManager.isSingleFullViewport()) {
       for (const pane of this.areaManager.getViewportPanes()) {

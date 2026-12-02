@@ -1106,7 +1106,7 @@ export class VideoRenderManager {
     const exposure = parseFloat(this._q('#vr-exposure').value) || 1.0;
     const contrast = parseFloat(this._q('#vr-contrast').value) || 1.0;
     const vignette = parseFloat(this._q('#vr-vignette').value) || 0.0;
-    const hasGrade = Math.abs(exposure - 1) > 1e-3 || Math.abs(contrast - 1) > 1e-3 || vignette > 1e-3;
+    const hasGrade = Math.abs(contrast - 1) > 1e-3 || vignette > 1e-3;
 
     return {
       engine,
@@ -1140,7 +1140,7 @@ export class VideoRenderManager {
         ? { position: this._q('#vr-metadata-pos').value || 'bottom' }
         : false,
       colorGrade: hasGrade
-        ? { exposure: (engine === 'rust' || engine === 'webgpu') ? 1.0 : exposure, contrast, saturation: 1.0, vignette }
+        ? { exposure: 1.0, contrast, saturation: 1.0, vignette }
         : null,
       filename: this._q('#vr-filename').value?.trim() || 'animation_render',
     };
@@ -1252,6 +1252,7 @@ export class VideoRenderManager {
         endFrame: curFrame,
         frameStep: 1,
         format: 'png-sequence',
+        previewOnly: true,
         includeAudio: false,
         audioSource: null,
         signal: this._abortController.signal,

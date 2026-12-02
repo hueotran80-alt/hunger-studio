@@ -204,9 +204,18 @@ impl Bvh {
         self.nodes4 = collapse_to_bvh4(&self.nodes);
     }
 
+#[inline(always)]
+fn safe_inv(v: f32) -> f32 {
+    if v.abs() < 1e-20 {
+        if v.is_sign_negative() { -1e20 } else { 1e20 }
+    } else {
+        1.0 / v
+    }
+}
+
     pub fn intersect(&self, o: V3, d: V3, tmax: f32) -> Option<Hit> {
         if self.nodes4.is_empty() { return None; }
-        let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let inv = v3(Self::safe_inv(d.x), Self::safe_inv(d.y), Self::safe_inv(d.z));
         let mut best: Option<Hit> = None;
         let mut tm = tmax;
         let mut stack = [(0u32, 0.0f32); 128];
@@ -263,7 +272,7 @@ impl Bvh {
 
     pub fn occluded(&self, o: V3, d: V3, tmax: f32) -> bool {
         if self.nodes4.is_empty() { return false; }
-        let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let inv = v3(Self::safe_inv(d.x), Self::safe_inv(d.y), Self::safe_inv(d.z));
         let mut stack = [0u32; 128];
         let mut sp = 1usize;
         while sp > 0 {
@@ -463,49 +472,61 @@ fn build_rec(nodes: &mut Vec<Node>, idx: &mut [u32], lo: usize, hi: usize, bound
     let count = hi - lo;
     if count <= MAX_LEAF { return me; }
     let ext = cb.max - cb.min;
-    let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
-    let lo_c = cb.min.get(axis);
-    let span = ext.get(axis);
-    if span < 1e-12 { return me; }
+    let mut best_axis = usize::MAX;
+    let mut best_cost = f32::INFINITY;
+    let mut best_bin = 0usize;
+    let mut best_lo_c = 0.0f32;
+    let mut best_span = 0.0f32;
 
-    let mut cnt = [0usize; BINS];
-    let mut bin_b = [Aabb::empty(); BINS];
-    let to_bin = |c: V3| (((c.get(axis) - lo_c) / span * BINS as f32) as usize).min(BINS - 1);
-    for &i in &idx[lo..hi] {
-        let b = to_bin(cents[i as usize]);
-        cnt[b] += 1;
-        bin_b[b].merge(&bounds[i as usize]);
+    for axis in 0..3 {
+        let span = ext.get(axis);
+        if span < 1e-12 { continue; }
+        let lo_c = cb.min.get(axis);
+        let mut cnt = [0usize; BINS];
+        let mut bin_b = [Aabb::empty(); BINS];
+        for &i in &idx[lo..hi] {
+            let b = (((cents[i as usize].get(axis) - lo_c) / span * BINS as f32) as usize).min(BINS - 1);
+            cnt[b] += 1;
+            bin_b[b].merge(&bounds[i as usize]);
+        }
+        let mut right_area = [0.0f32; BINS];
+        let mut acc = Aabb::empty();
+        for i in (1..BINS).rev() {
+            acc.merge(&bin_b[i]);
+            right_area[i] = acc.area();
+        }
+        let mut acc = Aabb::empty();
+        let mut left_n = 0usize;
+        for i in 0..BINS - 1 {
+            acc.merge(&bin_b[i]);
+            left_n += cnt[i];
+            let right_n = count - left_n;
+            if left_n == 0 || right_n == 0 { continue; }
+            let cost = acc.area() * left_n as f32 + right_area[i + 1] * right_n as f32;
+            if cost < best_cost {
+                best_cost = cost;
+                best_bin = i;
+                best_axis = axis;
+                best_lo_c = lo_c;
+                best_span = span;
+            }
+        }
     }
-    let mut right_area = [0.0f32; BINS];
-    let mut acc = Aabb::empty();
-    for i in (1..BINS).rev() {
-        acc.merge(&bin_b[i]);
-        right_area[i] = acc.area();
-    }
-    let mut acc = Aabb::empty();
-    let mut left_n = 0usize;
-    let mut best = (f32::INFINITY, 0usize);
-    for i in 0..BINS - 1 {
-        acc.merge(&bin_b[i]);
-        left_n += cnt[i];
-        let right_n = count - left_n;
-        if left_n == 0 || right_n == 0 { continue; }
-        let cost = acc.area() * left_n as f32 + right_area[i + 1] * right_n as f32;
-        if cost < best.0 { best = (cost, i); }
-    }
+    if best_axis == usize::MAX { return me; }
     let leaf_cost = bb.area() * count as f32;
-    let split_cost = 0.125 * bb.area() * count as f32 + best.0;
-    if best.0.is_infinite() || (count <= 8 && split_cost >= leaf_cost * 1.0) { return me; }
+    let split_cost = 0.125 * bb.area() * count as f32 + best_cost;
+    if best_cost.is_infinite() || (count <= 8 && split_cost >= leaf_cost * 1.0) { return me; }
 
+    let to_bin = |c: V3| (((c.get(best_axis) - best_lo_c) / best_span * BINS as f32) as usize).min(BINS - 1);
     let mut i = lo;
     let mut j = hi;
     while i < j {
-        if to_bin(cents[idx[i] as usize]) <= best.1 { i += 1; } else { j -= 1; idx.swap(i, j); }
+        if to_bin(cents[idx[i] as usize]) <= best_bin { i += 1; } else { j -= 1; idx.swap(i, j); }
     }
     let mid = if i == lo || i == hi { (lo + hi) / 2 } else { i };
     build_rec(nodes, idx, lo, mid, bounds, cents);
     let right = build_rec(nodes, idx, mid, hi, bounds, cents);
     nodes[me].a = right as u32;
-    nodes[me].meta = (axis as u32) << 30;
+    nodes[me].meta = (best_axis as u32) << 30;
     me
 }

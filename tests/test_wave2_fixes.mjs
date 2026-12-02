@@ -572,6 +572,136 @@ await test('ModalTransform supports Multi-Select, parented child math, S X -1 ne
   }
 });
 
+await test('CameraManager frameSelection dùng hero-root/last selection và loại ground/helper', async () => {
+  const cleanupDom = makeFakeDOM();
+  try {
+    const sm = new SceneManager(new THREE.Scene());
+    const viewCam = new THREE.PerspectiveCamera(50, 1.5, 0.1, 1000);
+    viewCam.position.set(1, 1, 1);
+    viewCam.lookAt(0, 1, 0);
+    viewCam.updateMatrixWorld(true);
+    const fakeControls = {
+      object: viewCam,
+      target: new THREE.Vector3(0, 1, 0),
+      enabled: true,
+      listeners: new Map(),
+      addEventListener(t, f) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(f); },
+      removeEventListener(t, f) { const a = this.listeners.get(t); if (a) this.listeners.set(t, a.filter(x => x !== f)); },
+      update() {},
+    };
+    const dofCalls = [];
+    const fakeEngine = {
+      scene: sm.scene,
+      camera: viewCam,
+      perspectiveCamera: viewCam,
+      controls: fakeControls,
+      rasterRenderer: {
+        postProcessing: {
+          enabled: true,
+          bokehPass: {},
+          configurePasses(options) { dofCalls.push(options); },
+        },
+      },
+      syncViewportPaneControls() {},
+      updateViewportCameraLabel() {},
+      requestRender() {},
+    };
+    const cm = new CameraManager(fakeEngine, { sceneManager: sm });
+    const camGroup = cm.createCamera({ name: 'FrameCam', position: { x: 1, y: 1, z: 1 } });
+    const camEntry = cm.getCameraEntry(camGroup);
+
+    const hero = new THREE.Group();
+    hero.name = 'HeroRoot';
+    const heroMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshStandardMaterial());
+    heroMesh.position.set(0, 1, 0);
+    hero.add(heroMesh);
+    const helper = new THREE.Mesh(new THREE.BoxGeometry(100, 100, 100), new THREE.MeshStandardMaterial());
+    helper.userData.isHelper = true;
+    hero.add(helper);
+    sm.addObject(hero, null, false, false);
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial());
+    ground.name = 'Floor_Grid';
+    ground.rotation.x = -Math.PI / 2;
+    sm.addObject(ground, null, false, false);
+
+    sm.setSelection([hero]);
+    assert.equal(cm.frameSelection(camEntry, hero), true);
+    assert.ok(camGroup.position.distanceTo(new THREE.Vector3(0, 1, 0)) < 5, 'FrameSelection phải bao đúng hero, không bao ground/helper');
+
+    sm.setSelection([camGroup]);
+    assert.equal(cm.frameSelection(camEntry), true, 'Camera vẫn dùng last hero target sau khi selection chuyển sang camera');
+    assert.ok(camGroup.position.distanceTo(new THREE.Vector3(0, 1, 0)) < 5);
+
+    sm.clearSelection();
+    cm._lastFrameTarget = null;
+    const before = camGroup.position.clone();
+    assert.equal(cm.frameSelection(camEntry), false, 'Không có target hợp lệ thì không fallback bao toàn scene');
+    assert.ok(camGroup.position.distanceTo(before) < 1e-6);
+
+    const wideHero = new THREE.Mesh(new THREE.BoxGeometry(10, 2, 2), new THREE.MeshStandardMaterial());
+    wideHero.position.set(0, 1, 0);
+    sm.addObject(wideHero, null, false, false);
+    camGroup.position.set(0, 1, 10);
+    cm._orientGroupTowards(camGroup, new THREE.Vector3(0, 1, 0));
+    assert.equal(cm.frameSelection(camEntry, wideHero, { fillRatio: 0.8 }), true);
+    const tanH = Math.tan(THREE.MathUtils.degToRad(50) / 2) * 1.5;
+    const expectedDistance = 5 / (0.8 * tanH) + 1;
+    assert.ok(Math.abs(camGroup.position.distanceTo(new THREE.Vector3(0, 1, 0)) - expectedDistance) < 1e-3, 'Auto-frame phải bao trọn 8 góc hộp');
+
+    cm.applyOptics(camEntry, {
+      sensorWidthMm: 50,
+      sensorHeightMm: 30,
+      sensorFit: 'vertical',
+      focalLengthMm: 50,
+      shiftX: 0.1,
+      shiftY: -0.05,
+      focusDistance: 12,
+      apertureFstop: 2.8,
+      dofEnabled: true,
+    });
+    assert.ok(Math.abs(camEntry.camera.fov - THREE.MathUtils.radToDeg(2 * Math.atan(30 / 100))) < 1e-6);
+    assert.ok(Math.abs(camEntry.camera.projectionMatrix.elements[8] - 0.2) < 1e-6, 'shiftX phải dịch projection ngang');
+    assert.ok(Math.abs(camEntry.camera.projectionMatrix.elements[9] + 0.1) < 1e-6, 'shiftY phải dịch projection dọc');
+    assert.ok(Math.abs(camEntry.camera.userData.aperture - (0.05 / (2 * 2.8))) < 1e-8);
+    assert.equal(cm.getOptics(camEntry).focusDistance, 12);
+    assert.equal(cm.frameSelection(camEntry, hero, { fillRatio: 0.8 }), true);
+    camEntry.camera.updateMatrixWorld(true);
+    let maxNdc = 0;
+    for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) {
+      const p = new THREE.Vector3(x, y + 1, z).project(camEntry.camera);
+      maxNdc = Math.max(maxNdc, Math.abs(p.x), Math.abs(p.y));
+    }
+    assert.ok(maxNdc <= 0.800001, `Auto-frame với shift phải giữ hero trong fill ratio, max=${maxNdc}`);
+    cm.applyOptics(camEntry, { sensorFit: 'horizontal' });
+    assert.ok(Math.abs(camEntry.camera.fov - THREE.MathUtils.radToDeg(2 * Math.atan((50 / 1.5) / 100))) < 1e-6, 'Horizontal sensor-fit phải dùng sensor height thực');
+
+    const lensBeforeAlign = cm.getOptics(camEntry).focalLengthMm;
+    viewCam.fov = 40;
+    cm.alignActiveCameraToView(camGroup);
+    assert.ok(Math.abs(cm.getOptics(camEntry).focalLengthMm - lensBeforeAlign) < 1e-6, 'Rule C3: Align-to-view phải giữ nguyên focalLengthMm của scene camera');
+
+    const importedGroup = new THREE.Group();
+    importedGroup.userData.isCameraObject = true;
+    const importedCamera = new THREE.PerspectiveCamera(50, 1.5, 0.1, 1000);
+    importedCamera.setViewOffset(1500, 1000, 150, -50, 1500, 1000);
+    importedGroup.add(importedCamera);
+    const adopted = cm._adoptCameraObject(importedGroup);
+    assert.ok(Math.abs(adopted.camera.userData.shiftX - 0.1) < 1e-6, 'Adoption phải migrate serialized view offset');
+    assert.ok(Math.abs(adopted.camera.userData.shiftY - 0.05) < 1e-6);
+    assert.equal(adopted.camera.view.enabled, true);
+
+    camEntry.camera.userData.dofEnabled = true;
+    cm.setActiveCamera(camGroup);
+    assert.equal(dofCalls.at(-1).dof.enabled, false, 'Rule C1: Chưa look-through thì không được bật DOF cho viewport');
+    cm.enterCameraView(camGroup);
+    assert.equal(dofCalls.at(-1).dof.enabled, true, 'Rule C1: Đang look-through camera bật DOF thì phải bật DOF');
+    cm._onObjectRemoved(camGroup);
+    assert.equal(dofCalls.at(-1).dof.enabled, false, 'Đổi/không có active camera phải tắt DOF cũ');
+  } finally {
+    cleanupDom();
+  }
+});
+
 await test('CameraManager alignActiveCameraToView + Lock-to-View & Light Proxy clone + Shadow Budget <= 4', async () => {
   const cleanupDom = makeFakeDOM();
   try {

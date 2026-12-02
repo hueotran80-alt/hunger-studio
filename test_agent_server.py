@@ -418,6 +418,30 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
             self.assertEqual(result['error']['code'], 'E_DISABLED')
             self.assertNotIn('secret', json.dumps(result))
 
+        catalog = json.loads(mcp.studio_material_catalog())
+        self.assertTrue(catalog['ok'])
+        self.assertEqual(catalog['data']['materials']['copper']['metalness'], 1)
+        self.assertIn('provenance', catalog['data']['materials']['copper'])
+        with patch.object(mcp, '_request', return_value={'ok': True, 'data': {'ok': True}}) as request:
+            calibrated = json.loads(mcp.studio_material_calibrate({'baseColor': '#f7cfbf', 'metalness': 0.85}, {}))
+            self.assertTrue(calibrated['ok'])
+            request.assert_called_once_with('/api/agent/call', {'method': 'material.calibrate', 'args': [{'baseColor': '#f7cfbf', 'metalness': 0.85}, {}]})
+        with patch.object(mcp, '_request', return_value={'ok': True, 'data': {}}) as request:
+            applied = json.loads(mcp.studio_material_apply('obj_1', 'copper', 'satin'))
+            self.assertTrue(applied['ok'])
+            payload = request.call_args.args[1]
+            self.assertEqual(payload['method'], 'material.applySpec')
+            self.assertEqual(payload['args'][0], 'obj_1')
+            self.assertEqual(payload['args'][1]['colorLinear'], [0.932, 0.623, 0.522])
+            self.assertEqual(payload['args'][1]['roughness'], 0.25)
+            self.assertEqual(payload['args'][2]['materialName'], 'MAT-copper_satin')
+        with patch.object(mcp, '_request', return_value={'ok': True, 'data': {}}) as request:
+            json.loads(mcp.studio_material_ingest('obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}))
+            request.assert_called_once_with('/api/agent/call', {'method': 'material.ingest', 'args': ['obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}]})
+        self.assertEqual(json.loads(mcp.studio_material_calibrate([], {}))['error']['code'], 'E_INVALID_ARG')
+        self.assertEqual(json.loads(mcp.studio_material_apply('obj_1', 'car_paint'))['error']['code'], 'E_INVALID_ARG')
+        self.assertEqual(json.loads(mcp.studio_material_ingest('obj_1', {}))['error']['code'], 'E_INVALID_ARG')
+
 
 if __name__ == '__main__':
     unittest.main()

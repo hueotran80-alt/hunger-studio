@@ -55,6 +55,10 @@ self.onmessage = async (event) => {
       const { width, height, y0, y1, spp } = msg.params;
       kernel.denoisePrepBand(sab.accum, sab.aov, sab.col, sab.alb, sab.nrm, width, height, y0, y1, spp);
       self.postMessage({ ok: true });
+    } else if (msg.type === 'denoise-variance-boost-sab') {
+      const { width, height, y0, y1 } = msg.params;
+      kernel.denoiseVarianceBoostBand(sab.col, sab.nrm, sab.tmp, width, height, y0, y1);
+      self.postMessage({ ok: true });
     } else if (msg.type === 'denoise-step-sab') {
       const { width, height, y0, y1, step, passScaleInv2, vertical } = msg.params;
       const src = vertical ? sab.tmp : sab.col;

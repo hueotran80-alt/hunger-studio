@@ -145,7 +145,7 @@ export class PathTraceSession {
       onProgress?.({ progress: 0, currentSample: 0, totalSamples: samples, stage: 'Loading Path Tracing engine…', elapsedMs: 0 });
 
       // Lazy import libraries
-      const [{ PathTracingRenderer, PathTracingSceneGenerator, GradientEquirectTexture }, { FullScreenQuad }] = await Promise.all([
+      const [{ PathTracingRenderer, PathTracingSceneGenerator, GradientEquirectTexture, PhysicalCamera }, { FullScreenQuad }] = await Promise.all([
         import('three-gpu-pathtracer'),
         import('three/addons/postprocessing/Pass.js'),
       ]);
@@ -164,7 +164,7 @@ export class PathTraceSession {
         throw new Error('Scene has no visible PBR meshes to render with Path Tracing.');
       }
 
-      const camera = cloneTracingCamera(this.camera, width / height);
+      const camera = cloneTracingCamera(this.camera, width / height, { PhysicalCameraClass: PhysicalCamera });
       await yieldToUI();
       if (effectiveSignal.aborted) return null;
 
@@ -206,6 +206,9 @@ export class PathTraceSession {
 
       tracer = new PathTracingRenderer(dedicatedRenderer);
       const material = tracer.material;
+      if (tracer._compileFunction) {
+        material.removeEventListener('recompilation', tracer._compileFunction);
+      }
       material.bounces = 5;
       material.transmissiveBounces = 5;
       material.filterGlossyFactor = 0.5;
@@ -247,13 +250,23 @@ export class PathTraceSession {
         background.bottomColor.copy(snapshot.scene.background);
         background.update();
         material.backgroundMap = background;
+        material.backgroundAlpha = 1;
+      } else if (snapshot.scene.environment && snapshot.scene.userData?.showHdriBackground) {
+        material.backgroundMap = null;
+        material.backgroundAlpha = 1;
+      } else {
+        material.backgroundAlpha = 0;
       }
-      material.backgroundAlpha = snapshot.scene.background ? 1 : 0;
       tracer.alpha = material.backgroundAlpha !== 1 || !dedicatedRenderer.extensions.has('EXT_float_blend');
 
       tracer.setCamera(camera);
       tracer.setSize(width, height);
       tracer.tiles.set(2, 2);
+      material.onBeforeRender();
+      if (tracer._compileFunction) {
+        material.addEventListener('recompilation', tracer._compileFunction);
+        tracer._compileFunction();
+      }
 
       // 3. Progressive Sampling Loop
       while (tracer.samples < samples) {
@@ -322,7 +335,16 @@ export class PathTraceSession {
       }
 
       // 5. Tone Mapping & Final Composite
-      dedicatedRenderer.toneMapping = baseRenderer.toneMapping ?? THREE.ACESFilmicToneMapping;
+      const tonemap = options.tonemap;
+      const tonemapMap = {
+        agx: THREE.AgXToneMapping ?? THREE.ACESFilmicToneMapping,
+        aces: THREE.ACESFilmicToneMapping,
+        neutral: THREE['NeutralToneMapping'] ?? THREE.ACESFilmicToneMapping,
+        linear: THREE.LinearToneMapping ?? THREE.NoToneMapping,
+      };
+      dedicatedRenderer.toneMapping = (tonemap && tonemap !== 'auto' && tonemapMap[tonemap] !== undefined)
+        ? tonemapMap[tonemap]
+        : (baseRenderer.toneMapping ?? THREE.ACESFilmicToneMapping);
       dedicatedRenderer.setRenderTarget(null);
       dedicatedRenderer.setScissorTest(false);
       dedicatedRenderer.setClearColor(0, 0);
@@ -406,15 +428,23 @@ export class PathTraceSession {
       `Warning: Video animation sequences may exhibit temporal flicker between frames without synchronized denoising.`
     );
 
+    const prevFrame = this.timeline ? this.timeline.currentFrame : undefined;
     if (this.timeline) {
       this.timeline.seekToFrame(frameIndex, true);
     }
 
-    const result = await this.render({
-      ...options,
-      samples: boundedSamples,
-      denoise: options.denoise !== undefined ? options.denoise : true,
-    });
+    let result = null;
+    try {
+      result = await this.render({
+        ...options,
+        samples: boundedSamples,
+        denoise: options.denoise !== undefined ? options.denoise : true,
+      });
+    } finally {
+      if (this.timeline && prevFrame !== undefined && prevFrame !== frameIndex) {
+        this.timeline.seekToFrame(prevFrame, true);
+      }
+    }
 
     if (!result) return null;
 

@@ -5,43 +5,69 @@
  */
 
 import * as THREE from 'three';
-import { getShaderGraphForMaterial, setShaderGraphForMaterial } from './shader-graph.js';
+import { ShaderGraph, getShaderGraphForMaterial, setShaderGraphForMaterial } from './shader-graph.js';
 
 const ACTIVE_SHADERS = new WeakMap(); // material -> { graph, uniforms, topologyRevision }
+const ORIG_HOOKS = new WeakMap(); // material -> { onBeforeCompile, customProgramCacheKey }
+const CLONE_WRAPPED = new WeakSet();
 
 const GLSL_NOISE_HELPERS = `
 varying vec2 vSgUv;
 varying vec3 vSgPos;
+varying vec3 vSgWorldPos;
+varying vec3 vSgNormal;
 
 float sgFade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
-float sgHash21(vec2 p, float seed) {
-  vec3 p3 = fract(vec3(p.xyx + seed * 0.017) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
+uint sgHash2i(int ix, int iy, uint seed) {
+  uint h = uint(ix) * 374761393u ^ uint(iy) * 668265263u ^ seed * 2246822519u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return h ^ (h >> 16u);
 }
-vec2 sgHash22(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.xx + p3.yz) * p3.zy);
+uint sgHash3i(int ix, int iy, int iz, uint seed) {
+  uint h = uint(ix) * 374761393u ^ uint(iy) * 668265263u ^ uint(iz) * 1442695041u ^ seed * 2246822519u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return h ^ (h >> 16u);
 }
-float sgValNoise(vec2 p, float seed) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = vec2(sgFade(f.x), sgFade(f.y));
-  float a = sgHash21(i, seed);
-  float b = sgHash21(i + vec2(1.0, 0.0), seed);
-  float c = sgHash21(i + vec2(0.0, 1.0), seed);
-  float d = sgHash21(i + vec2(1.0, 1.0), seed);
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+float sgGrad3(uint h, float x, float y, float z) {
+  uint g = h & 15u;
+  float u = g < 8u ? x : y;
+  float v = g < 4u ? y : (g == 12u || g == 14u ? x : z);
+  return ((g & 1u) == 0u ? u : -u) + ((g & 2u) == 0u ? v : -v);
+}
+float sgGrad2(uint h, float dx, float dy) {
+  uint g = h & 7u;
+  if (g == 0u) return dx + dy;
+  if (g == 1u) return -dx + dy;
+  if (g == 2u) return dx - dy;
+  if (g == 3u) return -dx - dy;
+  if (g == 4u) return dx;
+  if (g == 5u) return -dx;
+  if (g == 6u) return dy;
+  return -dy;
+}
+float sgPerlin2(vec2 p, uint seed) {
+  vec2 fl = floor(p);
+  int ix = int(fl.x);
+  int iy = int(fl.y);
+  vec2 d = p - fl;
+  vec2 u = vec2(sgFade(d.x), sgFade(d.y));
+  float g00 = sgGrad2(sgHash2i(ix, iy, seed), d.x, d.y);
+  float g10 = sgGrad2(sgHash2i(ix + 1, iy, seed), d.x - 1.0, d.y);
+  float g01 = sgGrad2(sgHash2i(ix, iy + 1, seed), d.x, d.y - 1.0);
+  float g11 = sgGrad2(sgHash2i(ix + 1, iy + 1, seed), d.x - 1.0, d.y - 1.0);
+  float nx0 = mix(g00, g10, u.x);
+  float nx1 = mix(g01, g11, u.x);
+  return mix(nx0, nx1, u.y) * 0.5 + 0.5;
 }
 float sgFbmNoise(vec2 uv, float scale, float detail, float roughness, float seed) {
   float freq = scale;
   float amp = 1.0;
   float sum = 0.0;
   float norm = 0.0;
+  uint baseSeed = uint(max(0.0, floor(seed)));
   for (int i = 0; i < 8; i++) {
     if (float(i) >= detail) break;
-    sum += sgValNoise(uv * freq, seed + float(i) * 19.0) * amp;
+    sum += sgPerlin2(uv * freq, baseSeed + uint(i) * 97u) * amp;
     norm += amp;
     freq *= 2.0;
     amp *= clamp(roughness, 0.0, 1.0);
@@ -50,20 +76,93 @@ float sgFbmNoise(vec2 uv, float scale, float detail, float roughness, float seed
 }
 vec4 sgVoronoi(vec2 uv, float scale, float rnd) {
   vec2 p = uv * scale;
-  vec2 n = floor(p);
-  vec2 f = fract(p);
+  vec2 fl = floor(p);
+  int ix = int(fl.x);
+  int iy = int(fl.y);
+  vec2 f = p - fl;
+  float rAmt = clamp(rnd, 0.0, 1.0);
   float md = 8.0;
   vec3 mcol = vec3(0.5);
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
-      vec2 g = vec2(float(i), float(j));
-      vec2 o = sgHash22(n + g) * clamp(rnd, 0.0, 1.0);
-      vec2 r = g + o - f;
+  for (int oy = -1; oy <= 1; oy++) {
+    for (int ox = -1; ox <= 1; ox++) {
+      int cx = ix + ox;
+      int cy = iy + oy;
+      uint h1 = sgHash2i(cx, cy, 101u);
+      uint h2 = sgHash2i(cx, cy, 202u);
+      vec2 o = vec2(float(h1) / 4294967295.0, float(h2) / 4294967295.0) * rAmt;
+      vec2 r = vec2(float(ox), float(oy)) + o - f;
       float d = dot(r, r);
       if (d < md) {
         md = d;
-        vec2 c2 = sgHash22(n + g + vec2(13.7, 29.1));
-        mcol = vec3(c2.x, c2.y, fract(c2.x * 3.17 + c2.y));
+        uint h3 = sgHash2i(cx, cy, 303u);
+        mcol = vec3(float(h1 & 65535u) / 65535.0, float(h2 & 65535u) / 65535.0, float(h3 & 65535u) / 65535.0);
+      }
+    }
+  }
+  return vec4(clamp(sqrt(md), 0.0, 1.0), mcol);
+}
+float sgPerlin3(vec3 p, uint seed) {
+  vec3 fl = floor(p);
+  int ix = int(fl.x);
+  int iy = int(fl.y);
+  int iz = int(fl.z);
+  vec3 d = p - fl;
+  vec3 u = vec3(sgFade(d.x), sgFade(d.y), sgFade(d.z));
+  float n000 = sgGrad3(sgHash3i(ix, iy, iz, seed), d.x, d.y, d.z);
+  float n100 = sgGrad3(sgHash3i(ix + 1, iy, iz, seed), d.x - 1.0, d.y, d.z);
+  float n010 = sgGrad3(sgHash3i(ix, iy + 1, iz, seed), d.x, d.y - 1.0, d.z);
+  float n110 = sgGrad3(sgHash3i(ix + 1, iy + 1, iz, seed), d.x - 1.0, d.y - 1.0, d.z);
+  float n001 = sgGrad3(sgHash3i(ix, iy, iz + 1, seed), d.x, d.y, d.z - 1.0);
+  float n101 = sgGrad3(sgHash3i(ix + 1, iy, iz + 1, seed), d.x - 1.0, d.y, d.z - 1.0);
+  float n011 = sgGrad3(sgHash3i(ix, iy + 1, iz + 1, seed), d.x, d.y - 1.0, d.z - 1.0);
+  float n111 = sgGrad3(sgHash3i(ix + 1, iy + 1, iz + 1, seed), d.x - 1.0, d.y - 1.0, d.z - 1.0);
+  float nx00 = mix(n000, n100, u.x);
+  float nx10 = mix(n010, n110, u.x);
+  float nx01 = mix(n001, n101, u.x);
+  float nx11 = mix(n011, n111, u.x);
+  return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z) * 0.5 + 0.5;
+}
+float sgFbmNoise3D(vec3 pos, float scale, float detail, float roughness, float seed) {
+  float freq = scale;
+  float amp = 1.0;
+  float sum = 0.0;
+  float norm = 0.0;
+  uint baseSeed = uint(max(0.0, floor(seed)));
+  for (int i = 0; i < 8; i++) {
+    if (float(i) >= detail) break;
+    sum += sgPerlin3(pos * freq, baseSeed + uint(i) * 97u) * amp;
+    norm += amp;
+    freq *= 2.0;
+    amp *= clamp(roughness, 0.0, 1.0);
+  }
+  return norm > 0.0 ? clamp(sum / norm, 0.0, 1.0) : 0.5;
+}
+vec4 sgVoronoi3D(vec3 pos, float scale, float rnd) {
+  vec3 p = pos * scale;
+  vec3 fl = floor(p);
+  int ix = int(fl.x);
+  int iy = int(fl.y);
+  int iz = int(fl.z);
+  vec3 f = p - fl;
+  float rAmt = clamp(rnd, 0.0, 1.0);
+  float md = 16.0;
+  vec3 mcol = vec3(0.5);
+  for (int oz = -1; oz <= 1; oz++) {
+    for (int oy = -1; oy <= 1; oy++) {
+      for (int ox = -1; ox <= 1; ox++) {
+        int cx = ix + ox;
+        int cy = iy + oy;
+        int cz = iz + oz;
+        uint h1 = sgHash3i(cx, cy, cz, 101u);
+        uint h2 = sgHash3i(cx, cy, cz, 202u);
+        uint h3 = sgHash3i(cx, cy, cz, 303u);
+        vec3 o = vec3(float(h1) / 4294967295.0, float(h2) / 4294967295.0, float(h3) / 4294967295.0) * rAmt;
+        vec3 r = vec3(float(ox), float(oy), float(oz)) + o - f;
+        float d = dot(r, r);
+        if (d < md) {
+          md = d;
+          mcol = vec3(float(h1 & 65535u) / 65535.0, float(h2 & 65535u) / 65535.0, float(h3 & 65535u) / 65535.0);
+        }
       }
     }
   }
@@ -154,8 +253,29 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
         uniforms[uRep] = { value: new THREE.Vector4(p.repeatX ?? 1, p.repeatY ?? 1, p.offsetX ?? 0, p.offsetY ?? 0) };
         decls.push(`uniform vec4 ${uRep};`);
         const vName = `v_${uid}_uv`;
-        evalLines.push(`vec2 ${vName} = vSgUv * ${uRep}.xy + ${uRep}.zw;`);
+        const uvSrc = Number(p.channel) === 1 ? 'vSgUv1' : 'vSgUv';
+        evalLines.push(`vec2 ${vName} = ${uvSrc} * ${uRep}.xy + ${uRep}.zw;`);
         socketExpr.set(`${node.id}:uv`, { expr: vName, type: 'vec2' });
+        break;
+      }
+      case 'TextureCoord': {
+        const uScale = `u_${uid}_scl`;
+        const uOff = `u_${uid}_off`;
+        uniforms[uScale] = { value: new THREE.Vector3(p.scaleX ?? 1, p.scaleY ?? 1, p.scaleZ ?? 1) };
+        uniforms[uOff] = { value: new THREE.Vector3(p.offsetX ?? 0, p.offsetY ?? 0, p.offsetZ ?? 0) };
+        decls.push(`uniform vec3 ${uScale}; uniform vec3 ${uOff};`);
+        const vObj = `v_${uid}_obj`;
+        const vWld = `v_${uid}_wld`;
+        const vUv = `v_${uid}_uv`;
+        const vNrm = `v_${uid}_nrm`;
+        evalLines.push(`vec3 ${vObj} = vSgPos * ${uScale} + ${uOff};`);
+        evalLines.push(`vec3 ${vWld} = vSgWorldPos * ${uScale} + ${uOff};`);
+        evalLines.push(`vec2 ${vUv} = vSgUv * ${uScale}.xy + ${uOff}.xy;`);
+        evalLines.push(`vec3 ${vNrm} = normalize(vSgNormal);`);
+        socketExpr.set(`${node.id}:object`, { expr: vObj, type: 'vec3' });
+        socketExpr.set(`${node.id}:world`, { expr: vWld, type: 'vec3' });
+        socketExpr.set(`${node.id}:uv`, { expr: vUv, type: 'vec2' });
+        socketExpr.set(`${node.id}:normal`, { expr: vNrm, type: 'vec3' });
         break;
       }
       case 'ImageTexture': {
@@ -178,9 +298,15 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
         const uParams = `u_${uid}_params`;
         uniforms[uParams] = { value: new THREE.Vector4(p.scale ?? 6.0, p.detail ?? 4, p.roughness ?? 0.5, p.seed ?? 42) };
         decls.push(`uniform vec4 ${uParams};`);
-        const vecIn = toVec2(getIn(node.id, 'vector', 'vSgUv', 'vec2'));
         const fac = `v_${uid}_fac`;
-        evalLines.push(`float ${fac} = sgFbmNoise(${vecIn}, ${uParams}.x, ${uParams}.y, ${uParams}.z, ${uParams}.w);`);
+        const is3d = p.dimensions === '3D' || p.dimensions === 3;
+        if (is3d) {
+          const vecIn = toVec3(getIn(node.id, 'vector', 'vSgPos', 'vec3'));
+          evalLines.push(`float ${fac} = sgFbmNoise3D(${vecIn}, ${uParams}.x, ${uParams}.y, ${uParams}.z, ${uParams}.w);`);
+        } else {
+          const vecIn = toVec2(getIn(node.id, 'vector', 'vSgUv', 'vec2'));
+          evalLines.push(`float ${fac} = sgFbmNoise(${vecIn}, ${uParams}.x, ${uParams}.y, ${uParams}.z, ${uParams}.w);`);
+        }
         socketExpr.set(`${node.id}:fac`, { expr: fac, type: 'float' });
         socketExpr.set(`${node.id}:color`, { expr: `vec3(${fac})`, type: 'vec3' });
         break;
@@ -189,9 +315,15 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
         const uParams = `u_${uid}_params`;
         uniforms[uParams] = { value: new THREE.Vector2(p.scale ?? 6.0, p.randomness ?? 1.0) };
         decls.push(`uniform vec2 ${uParams};`);
-        const vecIn = toVec2(getIn(node.id, 'vector', 'vSgUv', 'vec2'));
         const res = `v_${uid}_vor`;
-        evalLines.push(`vec4 ${res} = sgVoronoi(${vecIn}, ${uParams}.x, ${uParams}.y);`);
+        const is3d = p.dimensions === '3D' || p.dimensions === 3;
+        if (is3d) {
+          const vecIn = toVec3(getIn(node.id, 'vector', 'vSgPos', 'vec3'));
+          evalLines.push(`vec4 ${res} = sgVoronoi3D(${vecIn}, ${uParams}.x, ${uParams}.y);`);
+        } else {
+          const vecIn = toVec2(getIn(node.id, 'vector', 'vSgUv', 'vec2'));
+          evalLines.push(`vec4 ${res} = sgVoronoi(${vecIn}, ${uParams}.x, ${uParams}.y);`);
+        }
         socketExpr.set(`${node.id}:distance`, { expr: `${res}.x`, type: 'float' });
         socketExpr.set(`${node.id}:color`, { expr: `${res}.yzw`, type: 'vec3' });
         break;
@@ -267,6 +399,11 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
         else if (op === 'MIN') expr = `min(${a}, ${b})`;
         else if (op === 'MAX') expr = `max(${a}, ${b})`;
         else if (op === 'LESS_THAN') expr = `(${a} < ${b} ? 1.0 : 0.0)`;
+        else if (op === 'SMOOTH_MIN') {
+          const kExpr = `max(1e-5, ${c})`;
+          const hExpr = `(max(0.0, ${kExpr} - abs(${a} - ${b})) / ${kExpr})`;
+          expr = `(min(${a}, ${b}) - ${hExpr} * ${hExpr} * ${kExpr} * 0.25)`;
+        }
         else if (op === 'MULTIPLY_ADD') expr = `(${a} * ${b} + ${c})`;
         if (p.clamp) expr = `clamp(${expr}, 0.0, 1.0)`;
         evalLines.push(`float ${outV} = ${expr};`);
@@ -339,6 +476,7 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
           roughness: toFloat(getIn(node.id, 'roughness', uRgh, 'float')),
           emission: `(${toVec3(getIn(node.id, 'emission', uEmC, 'vec3'))} * ${toFloat(getIn(node.id, 'emissionStrength', uEmS, 'float'))})`,
           alpha: toFloat(getIn(node.id, 'alpha', uAlp, 'float')),
+          usesAlpha: Boolean(graph.getInputLink(node.id, 'alpha') || (p.alpha !== undefined && Number(p.alpha) < 0.999)),
           normal: graph.getInputLink(node.id, 'normal') ? toVec3(getIn(node.id, 'normal', 'normal', 'vec3')) : null,
         };
         break;
@@ -348,6 +486,8 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
     }
   }
 
+  const usesUv1 = evalLines.some((l) => l.includes('vSgUv1'));
+  const evalUsesNormal = evalLines.some((l) => /\bnormal\b|sgBumpNormal|sgNormalMapPerturb/.test(l));
   return {
     uniforms,
     topologyRevision: graph.topologyRevision,
@@ -355,6 +495,8 @@ export function compileShaderGraphToGLSL(graph, resolveTexFn = null) {
     normalEvalGLSL: `${evalLines.filter((l) => l.includes('sgBumpNormal') || l.includes('sgNormalMapPerturb') || !l.includes('vSgPos_')).join('\n')}`,
     evalLines,
     outStruct,
+    usesUv1,
+    evalUsesNormal,
   };
 }
 
@@ -372,6 +514,9 @@ export function updateShaderGraphUniforms(material, graph) {
     const uid = `sg_${node.id}`;
     if (node.type === 'UVMap' && u[`u_${uid}_rep`]) {
       u[`u_${uid}_rep`].value.set(p.repeatX ?? 1, p.repeatY ?? 1, p.offsetX ?? 0, p.offsetY ?? 0);
+    } else if (node.type === 'TextureCoord') {
+      if (u[`u_${uid}_scl`]) u[`u_${uid}_scl`].value.set(p.scaleX ?? 1, p.scaleY ?? 1, p.scaleZ ?? 1);
+      if (u[`u_${uid}_off`]) u[`u_${uid}_off`].value.set(p.offsetX ?? 0, p.offsetY ?? 0, p.offsetZ ?? 0);
     } else if (node.type === 'NoiseTexture' && u[`u_${uid}_params`]) {
       u[`u_${uid}_params`].value.set(p.scale ?? 6, p.detail ?? 4, p.roughness ?? 0.5, p.seed ?? 42);
     } else if (node.type === 'VoronoiTexture' && u[`u_${uid}_params`]) {
@@ -412,8 +557,67 @@ export function updateShaderGraphUniforms(material, graph) {
       if (u[`u_${uid}_emc`]) u[`u_${uid}_emc`].value.copy(hexColor(p.emission));
       if (u[`u_${uid}_ems`]) u[`u_${uid}_ems`].value = p.emissionStrength ?? 0.0;
       if (u[`u_${uid}_alp`]) u[`u_${uid}_alp`].value = p.alpha ?? 1.0;
+      const usesAlpha = Boolean(graph.getInputLink(node.id, 'alpha') || (p.alpha !== undefined && Number(p.alpha) < 0.999));
+      const orig = ORIG_HOOKS.get(material);
+      if (usesAlpha && !material.transparent) {
+        material.transparent = true;
+        material.needsUpdate = true;
+      } else if (!usesAlpha && orig && orig.autoTransparent && !orig.transparent && material.transparent) {
+        material.transparent = false;
+        material.needsUpdate = true;
+      }
     }
   }
+  return true;
+}
+
+function _wrapCloneForShaderGraph(material) {
+  if (!material || CLONE_WRAPPED.has(material) || typeof material.clone !== 'function') return;
+  CLONE_WRAPPED.add(material);
+  const prevClone = material.clone.bind(material);
+  material.clone = function cloneWithShaderGraph() {
+    const cloned = prevClone();
+    rehydrateShaderGraphIfPresent(cloned, material);
+    return cloned;
+  };
+}
+
+/**
+ * Rehydrates compiled GLSL shader hooks onto `material` if `material` (or `sourceMaterial`) carries a ShaderGraph.
+ */
+export function rehydrateShaderGraphIfPresent(material, sourceMaterial = null) {
+  if (!material) return false;
+  const g = getShaderGraphForMaterial(material) || (sourceMaterial ? getShaderGraphForMaterial(sourceMaterial) : null);
+  if (!g) return false;
+  const isolated = ShaderGraph.fromJSON(g.toJSON());
+  applyShaderGraphToMaterial(material, isolated, { forceRecompile: true });
+  return true;
+}
+
+/**
+ * Removes ShaderGraph compilation hooks and metadata from a material cleanly.
+ */
+export function clearShaderGraphFromMaterial(material) {
+  if (!material) return false;
+  setShaderGraphForMaterial(material, null);
+  ACTIVE_SHADERS.delete(material);
+  const orig = ORIG_HOOKS.get(material);
+  if (orig) {
+    material.onBeforeCompile = orig.onBeforeCompile || function () {};
+    if (orig.customProgramCacheKey) {
+      material.customProgramCacheKey = orig.customProgramCacheKey;
+    } else {
+      delete material.customProgramCacheKey;
+    }
+    if (orig.autoTransparent && !orig.transparent) {
+      material.transparent = false;
+    }
+    ORIG_HOOKS.delete(material);
+  } else {
+    material.onBeforeCompile = function () {};
+    delete material.customProgramCacheKey;
+  }
+  material.needsUpdate = true;
   return true;
 }
 
@@ -422,11 +626,25 @@ export function updateShaderGraphUniforms(material, graph) {
  */
 export function applyShaderGraphToMaterial(material, graph, options = {}) {
   if (!material || !graph) return null;
+  if (!ORIG_HOOKS.has(material)) {
+    ORIG_HOOKS.set(material, {
+      onBeforeCompile: material.onBeforeCompile,
+      customProgramCacheKey: material.customProgramCacheKey,
+      transparent: Boolean(material.transparent),
+      autoTransparent: false,
+    });
+  }
+  const orig = ORIG_HOOKS.get(material);
   setShaderGraphForMaterial(material, graph);
+  _wrapCloneForShaderGraph(material);
 
   // Fast path: uniform-only update when topology didn't change
   if (updateShaderGraphUniforms(material, graph) && !options.forceRecompile) {
     return ACTIVE_SHADERS.get(material);
+  }
+  if (options.forceRecompile) {
+    material.userData = material.userData || {};
+    material.userData.__sgRecompileGen = (material.userData.__sgRecompileGen || 0) + 1;
   }
 
   const compiled = compileShaderGraphToGLSL(graph, options.resolveTexture || ((n) => {
@@ -434,44 +652,116 @@ export function applyShaderGraphToMaterial(material, graph, options = {}) {
     if (slot === 'normal') return material.normalMap;
     if (slot === 'roughness') return material.roughnessMap;
     if (slot === 'metalness') return material.metalnessMap;
+    if (slot === 'emissive') return material.emissiveMap;
+    if (slot === 'ao') return material.aoMap;
+    if (slot === 'alpha') return material.alphaMap;
     return material.map || null;
   }));
 
-  const cacheKey = `sg_${graph.id}_${graph.topologyRevision}`;
-  material.customProgramCacheKey = () => cacheKey;
-  material.onBeforeCompile = (shader) => {
+  if (compiled.outStruct?.usesAlpha && !material.transparent) {
+    material.transparent = true;
+    if (orig) orig.autoTransparent = true;
+  } else if (!compiled.outStruct?.usesAlpha && orig?.autoTransparent && !orig.transparent) {
+    material.transparent = false;
+    orig.autoTransparent = false;
+  }
+
+  const recompileGen = material.userData?.__sgRecompileGen || 0;
+  const cacheKey = `sg_${graph.id}_${graph.topologyRevision}${recompileGen ? `_r${recompileGen}` : ''}`;
+  const isCustomCacheKey =
+    typeof orig?.customProgramCacheKey === 'function' &&
+    orig.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey &&
+    orig.customProgramCacheKey.name !== 'shaderGraphCacheKey';
+  const prevCacheKeyFn = isCustomCacheKey ? orig.customProgramCacheKey : null;
+  const isCustomOnBeforeCompile =
+    typeof orig?.onBeforeCompile === 'function' &&
+    orig.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile &&
+    orig.onBeforeCompile.name !== 'shaderGraphOnBeforeCompile';
+  const prevOnBeforeCompile = isCustomOnBeforeCompile ? orig.onBeforeCompile : null;
+  material.customProgramCacheKey = function shaderGraphCacheKey() {
+    const baseKey = prevCacheKeyFn ? String(prevCacheKeyFn.call(this) || '') : '';
+    return baseKey ? `${cacheKey}::${baseKey}` : cacheKey;
+  };
+  material.onBeforeCompile = function shaderGraphOnBeforeCompile(shader, renderer) {
+    if (typeof prevOnBeforeCompile === 'function') {
+      prevOnBeforeCompile.call(this, shader, renderer);
+    }
     for (const [k, u] of Object.entries(compiled.uniforms)) {
       shader.uniforms[k] = u;
     }
-    shader.vertexShader = `varying vec2 vSgUv;\nvarying vec3 vSgPos;\n${shader.vertexShader}`
-      .replace('#include <begin_vertex>', `#include <begin_vertex>\n\tvSgUv = uv;\n\tvSgPos = position;\n`);
+    const vertPrefix = compiled.usesUv1
+      ? `#ifndef USE_UV1\nattribute vec2 uv1;\n#endif\nvarying vec2 vSgUv;\nvarying vec2 vSgUv1;\nvarying vec3 vSgPos;\nvarying vec3 vSgWorldPos;\nvarying vec3 vSgNormal;\n`
+      : `varying vec2 vSgUv;\nvarying vec3 vSgPos;\nvarying vec3 vSgWorldPos;\nvarying vec3 vSgNormal;\n`;
+    const vertAssign = compiled.usesUv1
+      ? `#include <begin_vertex>\n\tvSgUv = uv;\n\tvSgUv1 = uv1;\n\tvSgPos = position;\n\tvSgWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;\n\tvSgNormal = normalize(mat3(modelMatrix) * normal);\n`
+      : `#include <begin_vertex>\n\tvSgUv = uv;\n\tvSgPos = position;\n\tvSgWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;\n\tvSgNormal = normalize(mat3(modelMatrix) * normal);\n`;
+    shader.vertexShader = `${vertPrefix}${shader.vertexShader}`
+      .replace('#include <begin_vertex>', vertAssign);
 
-    const preLines = [];
-    const normalLines = [];
-    for (const l of compiled.evalLines) {
-      if (l.includes('sgBumpNormal') || l.includes('sgNormalMapPerturb')) {
-        normalLines.push(l);
-      } else {
-        preLines.push(l);
+    const fragUv1Decl = compiled.usesUv1 ? 'varying vec2 vSgUv1;\n' : '';
+    let frag = `${fragUv1Decl}${compiled.headerGLSL}\n${shader.fragmentShader}`;
+    // When graph drives alpha and does not depend on fragment `normal`, evaluate before
+    // #include <alphatest_fragment> so alphaTest and alphaHash operate on the graph's alpha!
+    const canEvalBeforeAlphaTest =
+      compiled.outStruct.usesAlpha &&
+      !compiled.evalUsesNormal &&
+      frag.includes('#include <alphatest_fragment>');
+
+    if (canEvalBeforeAlphaTest) {
+      const earlyBlock = [
+        ...compiled.evalLines,
+        `diffuseColor.rgb = ${compiled.outStruct.baseColor};`,
+        `diffuseColor.a *= ${compiled.outStruct.alpha};`,
+      ].join('\n\t');
+      const lateBlock = [
+        `roughnessFactor = clamp(${compiled.outStruct.roughness}, 0.04, 1.0);`,
+        `metalnessFactor = clamp(${compiled.outStruct.metallic}, 0.0, 1.0);`,
+        `totalEmissiveRadiance = ${compiled.outStruct.emission};`,
+        ...(compiled.outStruct.normal ? [`normal = ${compiled.outStruct.normal};`] : []),
+      ].join('\n\t');
+      frag = frag.replace(
+        '#include <alphatest_fragment>',
+        `${earlyBlock}\n\t#include <alphatest_fragment>`
+      );
+      frag = frag.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>\n\t${lateBlock}`
+      );
+    } else {
+      // Evaluate all node lines strictly in topological order (normal & vViewPosition are already initialized
+      // before #include <emissivemap_fragment>), so Bump/NormalMap/Fresnel outputs can feed any socket safely.
+      // When graph drives alpha in the late branch, defer Three.js's early alphatest/alphahash discard
+      // until after graph alpha is computed so Fresnel/normal-driven alpha respects alphaTest & alphaHash.
+      if (compiled.outStruct.usesAlpha) {
+        frag = frag
+          .replace('#include <alphatest_fragment>', '/* deferred alphatest to post-ShaderGraph */')
+          .replace('#include <alphahash_fragment>', '/* deferred alphahash to post-ShaderGraph */');
       }
+      const lateAlphaTest = compiled.outStruct.usesAlpha
+        ? [
+          '#ifdef ALPHATEST',
+          '\tif ( diffuseColor.a < alphaTest ) discard;',
+          '#endif',
+          '#ifdef USE_ALPHAHASH',
+          '\tif ( diffuseColor.a < getAlphaHashThreshold( vPosition ) ) discard;',
+          '#endif',
+        ]
+        : [];
+      const assignBlock = [
+        ...compiled.evalLines,
+        `diffuseColor.rgb = ${compiled.outStruct.baseColor};`,
+        `diffuseColor.a *= ${compiled.outStruct.alpha};`,
+        ...lateAlphaTest,
+        `roughnessFactor = clamp(${compiled.outStruct.roughness}, 0.04, 1.0);`,
+        `metalnessFactor = clamp(${compiled.outStruct.metallic}, 0.0, 1.0);`,
+        `totalEmissiveRadiance = ${compiled.outStruct.emission};`,
+        ...(compiled.outStruct.normal ? [`normal = ${compiled.outStruct.normal};`] : []),
+      ].join('\n\t');
+      frag = frag.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>\n\t${assignBlock}`
+      );
     }
-
-    let frag = `${compiled.headerGLSL}\n${shader.fragmentShader}`;
-    const assignBlock = [
-      ...preLines,
-      `diffuseColor.rgb = ${compiled.outStruct.baseColor};`,
-      `diffuseColor.a *= ${compiled.outStruct.alpha};`,
-      `roughnessFactor = clamp(${compiled.outStruct.roughness}, 0.04, 1.0);`,
-      `metalnessFactor = clamp(${compiled.outStruct.metallic}, 0.0, 1.0);`,
-      `totalEmissiveRadiance = ${compiled.outStruct.emission};`,
-      ...normalLines,
-      ...(compiled.outStruct.normal ? [`normal = ${compiled.outStruct.normal};`] : []),
-    ].join('\n\t');
-
-    frag = frag.replace(
-      '#include <emissivemap_fragment>',
-      `#include <emissivemap_fragment>\n\t${assignBlock}`
-    );
     shader.fragmentShader = frag;
   };
 

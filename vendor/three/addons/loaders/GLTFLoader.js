@@ -950,16 +950,18 @@ class GLTFMaterialsSheenExtension {
 
 		const pending = [];
 
+		const savedSheen = Number.isFinite( materialDef.extras?.hungerSheen ) ? materialDef.extras.hungerSheen : null;
 		materialParams.sheenColor = new Color( 0, 0, 0 );
 		materialParams.sheenRoughness = 0;
-		materialParams.sheen = 1;
+		materialParams.sheen = savedSheen !== null ? savedSheen : 1;
 
 		const extension = materialDef.extensions[ this.name ];
 
 		if ( extension.sheenColorFactor !== undefined ) {
 
 			const colorFactor = extension.sheenColorFactor;
-			materialParams.sheenColor.setRGB( colorFactor[ 0 ], colorFactor[ 1 ], colorFactor[ 2 ], LinearSRGBColorSpace );
+			const inv = savedSheen !== null && savedSheen > 1e-6 ? ( 1.0 / savedSheen ) : 1.0;
+			materialParams.sheenColor.setRGB( colorFactor[ 0 ] * inv, colorFactor[ 1 ] * inv, colorFactor[ 2 ] * inv, LinearSRGBColorSpace );
 
 		}
 
@@ -3569,6 +3571,24 @@ class GLTFParser {
 
 		}
 
+		const hungerDisplacement = materialDef.extras?.hungerDisplacement;
+		if ( hungerDisplacement?.texture !== undefined && materialType !== MeshBasicMaterial ) {
+
+			pending.push( parser.assignTexture( materialParams, 'displacementMap', hungerDisplacement.texture ) );
+			if ( Number.isFinite( hungerDisplacement.scale ) ) materialParams.displacementScale = hungerDisplacement.scale;
+			if ( Number.isFinite( hungerDisplacement.bias ) ) materialParams.displacementBias = hungerDisplacement.bias;
+
+		}
+
+		const hungerLightMap = materialDef.extras?.hungerLightMap;
+		if ( hungerLightMap?.texture !== undefined && materialType !== MeshBasicMaterial ) {
+
+			const lmColorSpace = hungerLightMap.srgb ? SRGBColorSpace : undefined;
+			pending.push( parser.assignTexture( materialParams, 'lightMap', hungerLightMap.texture, lmColorSpace ) );
+			if ( Number.isFinite( hungerLightMap.intensity ) ) materialParams.lightMapIntensity = hungerLightMap.intensity;
+
+		}
+
 		return Promise.all( pending ).then( function () {
 
 			const material = new materialType( materialParams );
@@ -3576,6 +3596,13 @@ class GLTFParser {
 			if ( materialDef.name ) material.name = materialDef.name;
 
 			assignExtrasToUserData( material, materialDef );
+
+			if ( material.userData ) {
+
+				delete material.userData.hungerDisplacement;
+				delete material.userData.hungerLightMap;
+
+			}
 
 			parser.associations.set( material, { materials: materialIndex } );
 

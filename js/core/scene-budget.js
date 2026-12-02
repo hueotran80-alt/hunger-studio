@@ -143,6 +143,7 @@ export function inspectSceneBudget(root, options = {}) {
   }
 
   let textureVramBytes = 0;
+  let envVramBytes = 0;
   let estColorImgBytes = 0;
   let estDataImgBytes = 0;
   let colorMapCount = 0;
@@ -162,9 +163,47 @@ export function inspectSceneBudget(root, options = {}) {
     }
   }
 
+  // Account for scene environment / PMREM / HDRI raw source textures in GPU VRAM budget
+  const seenEnvImgs = new Set();
+  const addEnvTexVram = (tex, fallbackW = 0, fallbackH = 0) => {
+    if (!tex || !tex.isTexture) return;
+    const img = tex.image;
+    const dedupKey = img || tex;
+    if (seenEnvImgs.has(dedupKey)) return;
+    seenEnvImgs.add(dedupKey);
+    const w = Number(img?.width || img?.naturalWidth || tex.source?.data?.width || fallbackW || 0);
+    const h = Number(img?.height || img?.naturalHeight || tex.source?.data?.height || fallbackH || 0);
+    if (w <= 0 || h <= 0) return;
+    // FloatType (1015) = 16 B/px, HalfFloatType (1016) = 8 B/px, UnsignedByte = 4 B/px
+    const bpp = tex.type === 1015 ? 16 : (tex.type === 1016 ? 8 : 4);
+    const mipMult = tex.generateMipmaps === false ? 1.0 : 1.33;
+    envVramBytes += Math.round(w * h * bpp * mipMult);
+  };
+  let envSource = options.scene || null;
+  if (!envSource && root) {
+    let cur = root;
+    while (cur && !cur.isScene) cur = cur.parent;
+    envSource = cur || root;
+  }
+  if (envSource) {
+    addEnvTexVram(envSource.environment);
+    if (envSource.background?.isTexture) addEnvTexVram(envSource.background);
+    if (envSource.userData?.rawEnvironmentSource?.isTexture) addEnvTexVram(envSource.userData.rawEnvironmentSource);
+    const rotTarget = envSource.userData?._rotatedEquirectTarget;
+    if (rotTarget?.texture?.isTexture) {
+      addEnvTexVram(rotTarget.texture, rotTarget.width, rotTarget.height);
+    }
+    const envTarget = envSource.userData?._envRenderTarget;
+    if (envTarget?.texture?.isTexture) {
+      addEnvTexVram(envTarget.texture, envTarget.width, envTarget.height);
+    }
+  }
+  textureVramBytes += envVramBytes;
+
   const drawCalls = renderer?.info?.render?.calls ?? estimatedDrawCalls;
   const uniqueGeomMB = +(uniqueGeomBytes / 1048576).toFixed(2);
   const expandedGeomMB = +(expandedGeomBytes / 1048576).toFixed(2);
+  const envVramMB = +(envVramBytes / 1048576).toFixed(2);
   const textureVRAM_MB = +(textureVramBytes / 1048576).toFixed(2);
   const estimatedGlbMB = +((uniqueGeomBytes + instanceDataBytes + estColorImgBytes + estDataImgBytes + 65536) / 1048576).toFixed(2);
   const jsHeapMB = (typeof performance !== 'undefined' && performance.memory)
@@ -218,6 +257,7 @@ export function inspectSceneBudget(root, options = {}) {
     indexedGeoms,
     nonIndexedGeoms,
     uniqueMaterials: matSet.size,
+    envVramMB,
     uniqueTextures: texSet.size,
     uniqueImages: imgMeta.size,
     colorMapCount,

@@ -26,6 +26,7 @@ from mcp.server.mcpserver import MCPServer
 DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
 WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+PBR_CATALOG_PATH = os.path.join(WORKSPACE_ROOT, '.agents', 'skills', 'hunger-surface-pbr', 'references', 'pbr-archetypes.json')
 mcp = MCPServer("hunger-studio")
 
 
@@ -82,6 +83,130 @@ def _request(endpoint: str, data=None, method="GET") -> dict:
             return {"success": False, "error": f"HTTP {e.code}: {err_text}"}
     except Exception as e:
         return {"success": False, "error": f"Connection error: {e}"}
+
+
+def _json_error(code, message, hint=""):
+    return json.dumps({"ok": False, "error": {"code": code, "message": message, "hint": hint, "toolId": None}}, ensure_ascii=False)
+
+
+def _require_object(value, name):
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object.")
+    return value
+
+
+def _load_pbr_catalog():
+    try:
+        with open(PBR_CATALOG_PATH, "r", encoding="utf-8") as handle:
+            catalog = json.load(handle)
+        if catalog.get("schemaVersion") != 1 or not isinstance(catalog.get("materials"), dict):
+            raise ValueError("Unsupported PBR catalog schema.")
+        return catalog
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot load PBR catalog: {exc}") from exc
+
+
+def _resolve_archetype(archetype_id, finish, overrides):
+    catalog = _load_pbr_catalog()
+    entry = catalog["materials"].get(archetype_id)
+    if not entry:
+        raise ValueError(f"Unknown archetype '{archetype_id}'. Use studio_material_catalog.")
+    overrides = _require_object({} if overrides is None else overrides, "spec")
+    for required in entry.get("requiresOverride", []):
+        if required not in overrides:
+            raise ValueError(f"Archetype '{archetype_id}' requires spec.{required}.")
+    selected_finish = finish or entry.get("defaultFinish")
+    finishes = entry.get("roughnessByFinish", {})
+    if selected_finish and selected_finish not in finishes:
+        raise ValueError(f"Unknown finish '{selected_finish}' for '{archetype_id}': {', '.join(finishes)}")
+    spec = {
+        key: entry[key]
+        for key in ("baseColor", "colorLinear", "metalness", "ior", "clearcoat", "clearcoatRoughness", "transmission", "sheen", "sheenRoughness")
+        if key in entry
+    }
+    if selected_finish:
+        spec["roughness"] = finishes[selected_finish]
+    spec.update(overrides)
+    return spec, selected_finish, entry
+
+
+@mcp.tool()
+def studio_material_catalog() -> str:
+    """Return the versioned Hunger PBR archetype catalog and provenance notes."""
+    try:
+        return json.dumps({"ok": True, "data": _load_pbr_catalog()}, ensure_ascii=False)
+    except RuntimeError as exc:
+        return _json_error("E_UNAVAILABLE", str(exc), "Restore .agents/skills/hunger-surface-pbr/references/pbr-archetypes.json.")
+
+
+@mcp.tool()
+def studio_material_calibrate(spec: dict, options: dict = None) -> str:
+    """Normalize a PBR spec without changing the scene; returns scalar, color-space and capability issues."""
+    try:
+        _require_object(spec, "spec")
+        _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call("material.calibrate", [spec, options or {}])
+
+
+@mcp.tool()
+def studio_material_apply(target: str, archetype: str = "", finish: str = "", spec: dict = None, slot_index: int = None, options: dict = None) -> str:
+    """Apply a calibrated archetype or full PBR spec to a mesh in one undoable agent transaction."""
+    if not isinstance(target, str) or not target.strip() or len(target) > 200:
+        return _json_error("E_INVALID_ARG", "target must be a non-empty scene agentId.")
+    try:
+        _require_object({} if spec is None else spec, "spec")
+        _require_object({} if options is None else options, "options")
+        if archetype:
+            resolved, selected_finish, entry = _resolve_archetype(archetype, finish, {} if spec is None else spec)
+        else:
+            resolved, selected_finish, entry = ({} if spec is None else spec), "", {}
+        if not resolved:
+            return _json_error("E_INVALID_ARG", "Provide archetype or a non-empty spec.")
+        if slot_index is not None and (not isinstance(slot_index, int) or isinstance(slot_index, bool) or slot_index < 0):
+            return _json_error("E_INVALID_ARG", "slot_index must be a non-negative integer.")
+        apply_options = dict(options or {})
+        if slot_index is not None:
+            apply_options["slotIndex"] = slot_index
+        if archetype and "materialName" not in apply_options:
+            apply_options["materialName"] = f"MAT-{archetype}{'_' + selected_finish if selected_finish else ''}"
+        result = json.loads(studio_agent_call("material.applySpec", [target.strip(), resolved, apply_options]))
+        if isinstance(result, dict) and result.get("ok") and entry.get("unsupported"):
+            result.setdefault("data", {}).setdefault("capabilityWarnings", []).extend(entry["unsupported"])
+        return json.dumps(result, ensure_ascii=False)
+    except json.JSONDecodeError:
+        return _json_error("E_DISABLED", "Hunger returned an invalid agent response.", "Open the Studio browser and check the bridge status.")
+    except (ValueError, RuntimeError) as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+
+
+@mcp.tool()
+def studio_material_validate(target: str, options: dict = None) -> str:
+    """Validate a live mesh material, including color spaces, UVs, physical layers and texture budgets."""
+    if not isinstance(target, str) or not target.strip() or len(target) > 200:
+        return _json_error("E_INVALID_ARG", "target must be a non-empty scene agentId.")
+    try:
+        _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call("material.validate", [target.strip(), options or {}])
+
+
+@mcp.tool()
+def studio_material_ingest(target: str, maps: dict, options: dict = None) -> str:
+    """Attach baseColor/normal/roughness/metalness/ao/emissive/height textures in one undoable transaction."""
+    if not isinstance(target, str) or not target.strip() or len(target) > 200:
+        return _json_error("E_INVALID_ARG", "target must be a non-empty scene agentId.")
+    try:
+        _require_object(maps, "maps")
+        _require_object({} if options is None else options, "options")
+        if not maps:
+            raise ValueError("maps must not be empty.")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call("material.ingest", [target.strip(), maps, options or {}])
+
 
 @mcp.tool()
 def studio_agent_call(method: str, args: list = None) -> str:

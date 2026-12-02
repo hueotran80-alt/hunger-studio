@@ -8,10 +8,17 @@
  */
 
 import assert from 'node:assert';
+import fs from 'node:fs';
 import * as THREE from 'three';
 import { MaterialStudio } from '../js/core/material-studio.js';
+import { RapidStudio } from '../js/scripting/rapid-api.js';
+import { calibratePBR, hexToLinearRgb, linearToSrgb, srgbToLinear, validatePBRMaterial } from '../js/core/pbr-calibrator.js';
 import { PostProcessingManager, POST_PRESETS } from '../js/render/post-processing.js';
 import { RasterRenderer } from '../js/render/raster-renderer.js';
+import { EnvironmentStudio } from '../js/core/environment-studio.js';
+import { Engine } from '../js/core/engine.js';
+import { analyzeFramePixels, classifyExposure } from '../js/core/exposure-audit.js';
+import { LOOKDEV_PRESETS, normalizeLookDevContract, validateLookDevContract } from '../js/core/lookdev-contract.js';
 import { ProceduralTextureClient } from '../js/render/procedural-texture-client.js';
 import { executeProceduralGeneration } from '../js/render/procedural-texture-worker.js';
 
@@ -41,6 +48,74 @@ async function testAsync(name, fn) {
 }
 
 console.log('=== Test Suite: Look-Dev Raster & Material Realism (Phase 4) ===');
+
+test('PBR color math round-trips sRGB and linear values', () => {
+  for (const value of [0, 0.04045, 0.18, 0.5, 1]) {
+    assert.ok(Math.abs(linearToSrgb(srgbToLinear(value)) - value) < 1e-6);
+  }
+  assert.deepEqual(hexToLinearRgb('#ffffff'), [1, 1, 1]);
+  assert.deepEqual(hexToLinearRgb('#000000'), [0, 0, 0]);
+  assert.throws(() => hexToLinearRgb('#fff'), /baseColor/);
+});
+
+test('PBR calibrator normalizes pure metalness and keeps capability warnings visible', () => {
+  const metal = calibratePBR({ baseColor: '#f7cfbf', metalness: 0.85, roughness: 0.25, ior: 1.5 });
+  assert.equal(metal.ok, true);
+  assert.equal(metal.spec.metalness, 1);
+  assert.equal(metal.warnings[0].code, 'E_METALNESS_NORMALIZED');
+  const dielectric = calibratePBR({ baseColor: '#bdbdbd', metalness: 0.05, roughness: 0.85 });
+  assert.equal(dielectric.spec.metalness, 0);
+  const layered = calibratePBR({ baseColor: '#bdbdbd', metalness: 0.5 }, { allowLayeredMetalness: true });
+  assert.equal(layered.spec.metalness, 0.5);
+  assert.equal(layered.warnings.length, 0);
+  const unsupported = calibratePBR({ baseColor: '#e8beac', metalness: 0, subsurface: 0.3 });
+  assert.ok(unsupported.issues.some(issue => issue.code === 'E_UNSUPPORTED_FEATURE'));
+  assert.equal(calibratePBR({ baseColor: '#010101', metalness: 0 }).ok, false);
+  assert.equal(calibratePBR({ baseColor: '#010101', metalness: 0 }, { albedoPolicy: 'photoreal' }).ok, true);
+});
+
+test('PBR archetype catalog is binary, calibrated and provenance-labeled', () => {
+  const catalog = JSON.parse(fs.readFileSync(new URL('../.agents/skills/hunger-surface-pbr/references/pbr-archetypes.json', import.meta.url), 'utf8'));
+  assert.equal(catalog.schemaVersion, 1);
+  assert.ok(Object.keys(catalog.materials).length >= 12);
+  for (const [id, entry] of Object.entries(catalog.materials)) {
+    assert.ok([0, 1].includes(entry.metalness), `${id} metalness must be binary`);
+    assert.ok(entry.provenance && entry.confidence, `${id} needs provenance/confidence`);
+    const finish = entry.defaultFinish;
+    const result = calibratePBR({ ...entry, roughness: entry.roughnessByFinish[finish] });
+    assert.equal(result.ok, true, `${id}: ${JSON.stringify(result.issues)}`);
+  }
+});
+
+test('PBR validator rejects data-map sRGB, vertex-color mismatch and texture over-budget', () => {
+  const geometry = new THREE.BoxGeometry(1, 1, 1);
+  const normal = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+  normal.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.MeshPhysicalMaterial({ color: 0xbdbdbd, metalness: 0, roughness: 0.85, normalMap: normal, vertexColors: true });
+  const result = validatePBRMaterial(material, geometry);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some(error => error.code === 'E_COLOR_SPACE'));
+  assert.ok(result.errors.some(error => error.code === 'E_VERTEX_COLORS'));
+  normal.colorSpace = THREE.NoColorSpace;
+  material.vertexColors = false;
+  assert.equal(validatePBRMaterial(material, geometry).ok, true);
+  const huge = new THREE.DataTexture(new Uint8Array(4), 2049, 1);
+  huge.colorSpace = THREE.NoColorSpace;
+  material.normalMap = huge;
+  assert.ok(validatePBRMaterial(material, geometry).errors.some(error => error.code === 'E_TEXTURE_BUDGET'));
+});
+
+test('RapidStudio exposes read-only PBR calibration and validation', () => {
+  const scene = new THREE.Scene();
+  const studio = new RapidStudio({ scene, camera: new THREE.PerspectiveCamera(), THREE });
+  const material = new THREE.MeshPhysicalMaterial({ color: 0xbdbdbd, metalness: 0, roughness: 0.85, ior: 1.5 });
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material);
+  mesh.name = 'CalibratedStone';
+  scene.add(mesh);
+  assert.equal(studio.calibratePBR({ baseColor: '#bdbdbd', metalness: 0.2 }).spec.metalness, 0);
+  assert.equal(studio.validatePBRMaterial(mesh).ok, true);
+  assert.equal(studio.validatePBRMaterial('CalibratedStone').ok, true);
+});
 
 // 1. Upgrade from MeshStandardMaterial (with textures) & MeshPhysicalMaterial preservation
 test('Principled Upgrade: chuyển Standard sang Physical giữ nguyên map, thuộc tính & không làm mất kênh Physical cũ', () => {
@@ -100,6 +175,49 @@ test('Principled Upgrade: chuyển Standard sang Physical giữ nguyên map, thu
   assert.strictEqual(updated.clearcoat, 0.9, 'Phải giữ nguyên clearcoat cũ khi nâng cấp lần 2');
   assert.strictEqual(updated.ior, 1.45, 'Phải giữ nguyên IOR cũ khi nâng cấp lần 2');
   assert.strictEqual(updated.sheen, 0.75, 'Phải cập nhật sheen mới');
+
+  // Preserve rendering flags on Standard -> Physical and Phong -> Physical upgrade
+  const flaggedStd = new THREE.MeshStandardMaterial({
+    color: 0x607080,
+    normalMapType: THREE.ObjectSpaceNormalMap,
+    alphaHash: true,
+    depthWrite: false,
+    depthTest: false,
+    blending: THREE.AdditiveBlending,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 3,
+    dithering: true,
+    toneMapped: false,
+  });
+  const upgradedFlagged = studio.upgradeToPhysicalMaterial(flaggedStd, { clearcoat: 0.5 });
+  assert.strictEqual(upgradedFlagged.normalMapType, THREE.ObjectSpaceNormalMap, 'normalMapType must be preserved');
+  assert.strictEqual(upgradedFlagged.alphaHash, true, 'alphaHash must be preserved');
+  assert.strictEqual(upgradedFlagged.depthWrite, false, 'depthWrite must be preserved');
+  assert.strictEqual(upgradedFlagged.depthTest, false, 'depthTest must be preserved');
+  assert.strictEqual(upgradedFlagged.blending, THREE.AdditiveBlending, 'blending must be preserved');
+  assert.strictEqual(upgradedFlagged.polygonOffset, true, 'polygonOffset must be preserved');
+  assert.strictEqual(upgradedFlagged.polygonOffsetFactor, 2, 'polygonOffsetFactor must be preserved');
+  assert.strictEqual(upgradedFlagged.polygonOffsetUnits, 3, 'polygonOffsetUnits must be preserved');
+  assert.strictEqual(upgradedFlagged.dithering, true, 'dithering must be preserved');
+  assert.strictEqual(upgradedFlagged.toneMapped, false, 'toneMapped must be preserved');
+
+  const flaggedPhong = new THREE.MeshPhongMaterial({
+    color: 0x778899,
+    normalMapType: THREE.ObjectSpaceNormalMap,
+    alphaHash: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 2,
+  });
+  const upgradedPhong = studio.upgradeToPhysicalMaterial(flaggedPhong, { sheen: 0.4 });
+  assert.strictEqual(upgradedPhong.normalMapType, THREE.ObjectSpaceNormalMap, 'Phong normalMapType must be preserved');
+  assert.strictEqual(upgradedPhong.alphaHash, true, 'Phong alphaHash must be preserved');
+  assert.strictEqual(upgradedPhong.depthWrite, false, 'Phong depthWrite must be preserved');
+  assert.strictEqual(upgradedPhong.blending, THREE.AdditiveBlending, 'Phong blending must be preserved');
+  assert.strictEqual(upgradedPhong.polygonOffset, true, 'Phong polygonOffset must be preserved');
 });
 
 // 2. Realistic Presets check
@@ -252,6 +370,85 @@ test('Environment Parity: giữ rawEnvironmentSource, rotation, intensity và t�
   renderer.dispose();
 });
 
+test('Environment fog density cập nhật near/far và preset giữ đồng bộ', () => {
+  const scene = new THREE.Scene();
+  const env = new EnvironmentStudio({ scene, camera: new THREE.PerspectiveCamera() });
+  env.enableFog(true, { density: 0.05 });
+  assert.ok(scene.fog?.isFog);
+  assert.ok(Math.abs(scene.fog.far - 78.24) < 0.01, `far=${scene.fog.far}`);
+  assert.ok(Math.abs(scene.fog.near - 11.736) < 0.01, `near=${scene.fog.near}`);
+  env.updateFog({ density: 0.1 });
+  assert.ok(Math.abs(scene.fog.far - 39.12) < 0.01, `updated far=${scene.fog.far}`);
+  env.setFogPreset('day');
+  assert.equal(scene.fog.far, 140);
+  assert.ok(Math.abs(env.fogParams.density - 3.912 / 140) < 1e-6);
+  env.enableFog(false);
+  assert.equal(scene.fog, null);
+});
+
+test('Engine setRenderQuality chuẩn hóa boolean ao/bloom/dof', () => {
+  const calls = [];
+  const target = {
+    rasterRenderer: {
+      setPreset() {},
+      postProcessing: {
+        enabled: true,
+        configurePasses(options) { calls.push(options); },
+      },
+    },
+    renderer: { toneMappingExposure: 1 },
+    markShadowDirty() {},
+    requestRender() {},
+  };
+  Engine.prototype.setRenderQuality.call(target, 'studio', { ao: false, bloom: true, dof: true });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { ao: { enabled: false }, bloom: { enabled: true }, dof: { enabled: true } });
+});
+
+test('Exposure QA phân tích luminance, histogram và clipping', () => {
+  const gradient = new Uint8ClampedArray(256 * 4);
+  for (let x = 0; x < 256; x++) {
+    const v = 16 + Math.round(x * 223 / 255);
+    gradient.set([v, v, v, 255], x * 4);
+  }
+  const report = analyzeFramePixels(gradient, 256, 1, { bins: 64 });
+  assert.equal(report.ok, true);
+  assert.equal(report.sampledPixels, 256);
+  assert.ok(Math.abs(report.histogram.reduce((a, b) => a + b, 0) - 1) < 1e-9);
+  assert.ok(report.meanLuma > 0.45 && report.meanLuma < 0.55);
+  assert.ok(report.dynamicRange > 0.75);
+  assert.equal(classifyExposure(report).status, 'ok');
+
+  const flat = new Uint8ClampedArray(64 * 4).fill(128);
+  for (let i = 3; i < flat.length; i += 4) flat[i] = 255;
+  const flatReport = analyzeFramePixels(flat, 64, 1);
+  assert.ok(Math.abs(flatReport.dynamicRange) < 1e-9);
+  assert.equal(classifyExposure(flatReport).status, 'warn');
+
+  const clipped = new Uint8ClampedArray([0, 0, 0, 255, 255, 255, 255, 255]);
+  const clippedReport = analyzeFramePixels(clipped, 2, 1);
+  assert.equal(clippedReport.clippedBlackRatio, 0.5);
+  assert.equal(clippedReport.clippedWhiteRatio, 0.5);
+  assert.equal(classifyExposure(clippedReport).status, 'fail');
+  assert.equal(analyzeFramePixels(null, 1, 1).ok, false);
+});
+
+test('Look-Dev Contract chuẩn hóa presets và validate lighting', () => {
+  assert.equal(Object.keys(LOOKDEV_PRESETS).length, 4);
+  for (const id of Object.keys(LOOKDEV_PRESETS)) {
+    const result = validateLookDevContract(id);
+    assert.equal(result.ok, true, `${id}: ${JSON.stringify(result.errors)}`);
+    assert.equal(result.contract.id, id);
+    assert.ok(result.contract.camera.focalLengthMm >= 8);
+    assert.ok(result.contract.qa.maxClippedWhite > 0);
+  }
+  const custom = normalizeLookDevContract({ id: 'custom', camera: { focalLengthMm: 999, shiftX: 2 }, lighting: { primary: 'sun', sun: { intensity: 0 }, lights: [] } });
+  assert.equal(custom.camera.focalLengthMm, 300);
+  assert.equal(custom.camera.shiftX, 1);
+  assert.equal(validateLookDevContract(custom).ok, false);
+  assert.equal(normalizeLookDevContract('missing'), null);
+});
+
 // 7. Look-Dev Presets (Fast / Studio / Cinematic) + Return to Fast + Dispose Idempotency
 test('Look-Dev Presets: cấu hình AO, Bloom, DOF giữa Fast/Studio/Cinematic & chuyển ngược về Fast + dispose', () => {
   const scene = new THREE.Scene();
@@ -304,6 +501,171 @@ test('Look-Dev Presets: cấu hình AO, Bloom, DOF giữa Fast/Studio/Cinematic 
   post.setSize(640, 360, 1);
   post.dispose();
   post.dispose();
+});
+
+async function asyncTest(name, fn) {
+  try {
+    await fn();
+    console.log(`ok   ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`FAIL ${name}\n${err.stack}`);
+    process.exitCode = 1;
+  }
+}
+
+await asyncTest('Regression: binary presets & validator handles Standard, mapped albedo, and #c31e1e boundary', async () => {
+  const { PBR_PRESET_SPECS } = await import('../js/core/pbr-preset-defs.js');
+  for (const [id, spec] of Object.entries(PBR_PRESET_SPECS)) {
+    assert.ok(spec.metalness === 0 || spec.metalness === 1, `Preset ${id} must have binary metalness, got ${spec.metalness}`);
+  }
+  const stdBoundary = new THREE.MeshStandardMaterial({ color: '#c31e1e', roughness: 0.5 });
+  const r1 = validatePBRMaterial(stdBoundary);
+  assert.strictEqual(r1.ok, true, `MeshStandardMaterial #c31e1e should pass validation, got ${JSON.stringify(r1.errors)}`);
+
+  const mappedTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  mappedTex.colorSpace = THREE.SRGBColorSpace;
+  const mappedMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: mappedTex, roughness: 0.5 });
+  const r2 = validatePBRMaterial(mappedMat);
+  assert.strictEqual(r2.ok, true, `Mapped material with #ffffff tint must pass validation, got ${JSON.stringify(r2.errors)}`);
+});
+
+await asyncTest('Regression: applyProceduralPBR Standard->Physical, emissiveFromMap, createPBRMaterial overrides & ShaderGraph hook retention', async () => {
+  const { ShaderGraph } = await import('../js/core/shader-graph.js');
+  const { applyShaderGraphToMaterial } = await import('../js/core/shader-compiler-three.js');
+  const { SceneManager } = await import('../js/core/scene-manager.js');
+
+  const scene = new THREE.Scene();
+  const sm = new SceneManager(scene, new THREE.PerspectiveCamera());
+  const rapid = new RapidStudio({ scene, camera: new THREE.PerspectiveCamera(), sceneManager: sm, THREE });
+  const mesh = rapid.addCube({ name: 'UpgradeCube', width: 1, height: 1, depth: 1 });
+  assert.strictEqual(mesh.material.isMeshPhysicalMaterial, undefined);
+
+  const g = ShaderGraph.createDefault();
+  applyShaderGraphToMaterial(mesh.material, g);
+  const cloned = mesh.material.clone();
+  assert.ok(typeof cloned.customProgramCacheKey === 'function' && String(cloned.customProgramCacheKey()).startsWith('sg_'), 'clone() must retain ShaderGraph cache key');
+
+  const ms = new MaterialStudio({ scene, sceneManager: sm, THREE });
+  const upg = ms.upgradeToPhysicalMaterial(mesh.material, { clearcoat: 0.4 });
+  assert.ok(upg.isMeshPhysicalMaterial);
+  assert.ok(typeof upg.customProgramCacheKey === 'function' && String(upg.customProgramCacheKey()).startsWith('sg_'), 'upgradeToPhysicalMaterial must retain ShaderGraph hook');
+
+  mesh.material = new THREE.MeshStandardMaterial({ color: 0x808080 });
+  applyShaderGraphToMaterial(mesh.material, ShaderGraph.createDefault());
+  await rapid.applyProceduralPBR(mesh, {
+    pattern: 'noise',
+    resolution: 32,
+    clearcoat: 0.5,
+    thickness: 1.6,
+    iridescence: 0.4,
+    anisotropy: 0.25,
+    emissiveFromMap: true,
+  });
+  assert.strictEqual(mesh.material.isMeshPhysicalMaterial, true);
+  assert.strictEqual(mesh.material.clearcoat, 0.5);
+  assert.strictEqual(mesh.material.thickness, 1.6);
+  assert.strictEqual(mesh.material.iridescence, 0.4);
+  assert.strictEqual(mesh.material.emissive.getHex(), 0xffffff, 'emissiveFromMap must default emissive to white');
+  assert.strictEqual(mesh.material.emissiveIntensity, 1.0);
+  assert.strictEqual(mesh.material.emissiveMap, mesh.material.map);
+  assert.ok(typeof mesh.material.customProgramCacheKey === 'function' && String(mesh.material.customProgramCacheKey()).startsWith('sg_'), 'applyProceduralPBR must retain ShaderGraph hook');
+
+  const customGlass = rapid.createPBRMaterial('glass', {
+    transmission: 0.72,
+    ior: 1.42,
+    clearcoat: 0.65,
+    thickness: 2.4,
+    attenuationDistance: 3.5,
+  });
+  assert.strictEqual(customGlass.transmission, 0.72);
+  assert.strictEqual(customGlass.ior, 1.42);
+  assert.strictEqual(customGlass.clearcoat, 0.65);
+  assert.strictEqual(customGlass.thickness, 2.4);
+  assert.strictEqual(customGlass.attenuationDistance, 3.5);
+  rapid.dispose?.();
+});
+
+await asyncTest('Regression: applyPreset Undo/Redo, clearCache lease protection & HDRI HalfFloat preservation', async () => {
+  const { SceneManager } = await import('../js/core/scene-manager.js');
+  const { textureLeaseRegistry } = await import('../js/render/texture-lease-registry.js');
+
+  const scene = new THREE.Scene();
+  const sm = new SceneManager(scene, new THREE.PerspectiveCamera());
+  const ms = new MaterialStudio({ scene, sceneManager: sm, THREE });
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x334455 }));
+  const origMat = mesh.material;
+  sm.addObject(mesh);
+
+  const gold = ms.applyPreset(mesh, 'gold_24k');
+  assert.strictEqual(mesh.material, gold);
+  sm.undo();
+  assert.strictEqual(mesh.material, origMat, 'Undo must restore pre-preset material');
+  sm.redo();
+  assert.strictEqual(mesh.material, gold, 'Redo must re-apply preset material');
+
+  const client = new ProceduralTextureClient();
+  const res = await client.generateTextureMaps('carbon', 32, 32, { seed: 9 });
+  let disposedCount = 0;
+  for (const t of [res.diffuseTexture, res.normalTexture, res.roughnessTexture]) {
+    if (!t) continue;
+    const prevD = t.dispose.bind(t);
+    t.dispose = () => { disposedCount++; prevD(); };
+  }
+  const activeMat = new THREE.MeshStandardMaterial({
+    map: res.diffuseTexture,
+    normalMap: res.normalTexture,
+    roughnessMap: res.roughnessTexture,
+  });
+  textureLeaseRegistry.bind(activeMat, res, client);
+  client.clearCache({ force: true });
+  assert.strictEqual(disposedCount, 0, 'clearCache({ force: true }) must NEVER dispose actively leased textures');
+  textureLeaseRegistry.release(activeMat);
+  assert.ok(disposedCount >= 2, 'Detached leased textures must auto-dispose once last lease drops to 0');
+
+  // Verify HDRI HalfFloat preservation through real Worker message -> DataTexture pipeline
+  const prevWorker = globalThis.Worker;
+  globalThis.Worker = class {
+    postMessage({ id, width, height }) {
+      queueMicrotask(() => {
+        this.onmessage?.({
+          data: {
+            id,
+            width,
+            height,
+            isHdri: true,
+            format: 'half-float',
+            rgbaBuffer: new Uint16Array(width * height * 4).fill(0x3c00).buffer,
+            normalBuffer: new ArrayBuffer(0),
+          },
+        });
+      });
+    }
+    terminate() {}
+  };
+  let clientHdri;
+  try {
+    clientHdri = new ProceduralTextureClient();
+    const hdriOut = await clientHdri.generateTextureMaps('hdri_studio', 16, 8, { isHdri: true });
+    assert.strictEqual(hdriOut.texture.isDataTexture, true, 'HDRI must stay DataTexture');
+    assert.strictEqual(hdriOut.texture.type, THREE.HalfFloatType, 'HDRI must preserve HalfFloatType');
+  } finally {
+    clientHdri?.dispose();
+    if (prevWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = prevWorker;
+  }
+  client.dispose();
+});
+
+await asyncTest('Regression: All 26 PBR_PRESET_SPECS pass strict realtime validatePBRMaterial (emissive exempted)', async () => {
+  const { PBR_PRESET_SPECS, buildPBRPresetMaterial } = await import('../js/core/pbr-preset-defs.js');
+  const ids = Object.keys(PBR_PRESET_SPECS);
+  assert.strictEqual(ids.length, 26, 'Expected 26 canonical PBR presets');
+  for (const id of ids) {
+    const mat = buildPBRPresetMaterial(THREE, id);
+    const res = validatePBRMaterial(mat, null, { albedoPolicy: 'realtime' });
+    assert.strictEqual(res.ok, true, `Preset ${id} failed strict validatePBRMaterial: ${JSON.stringify(res.errors)}`);
+  }
 });
 
 console.log(`\nALL ${passed} LOOK-DEV & MATERIAL REALISM TESTS PASSED`);

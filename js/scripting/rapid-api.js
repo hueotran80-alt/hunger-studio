@@ -5,13 +5,15 @@
  */
 
 import * as THREE from 'three';
+import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
 import { prefabLibrary } from './prefab-library.js';
 import * as ModifierStack from '../core/modifier-stack.js';
 import { executeModifier } from '../core/modifiers.js';
 import { setShadingMode } from '../core/shading.js';
 import { createImageObject } from '../core/image-objects.js';
-import { buildPBRPresetMaterial, resolvePBRPresetId } from '../core/pbr-preset-defs.js';
+import { buildPBRPresetMaterial, resolvePBRPresetId, applyPBRPresetOverrides, hasPhysicalOverrideKeys } from '../core/pbr-preset-defs.js';
+import { rehydrateShaderGraphIfPresent } from '../core/shader-compiler-three.js';
 import {
   sample2DContour,
   applyTriplanarUV,
@@ -29,8 +31,83 @@ import {
   modifyGeometrySync,
 } from '../core/geometry/parametric-cad.js';
 import { inspectSceneBudget } from '../core/scene-budget.js';
+import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
+import { auditCanvasFrame } from '../core/exposure-audit.js';
+import { setLightInfluence, getLightInfluenceInfo, refreshLightHelper, enforceShadowBudget } from '../core/light-helper.js';
+import { renderLightStudy } from '../core/light-study.js';
+import { LookDevRuntime } from '../core/lookdev-runtime.js';
+import { LOOKDEV_PRESETS, normalizeLookDevContract, validateLookDevContract } from '../core/lookdev-contract.js';
 import { ProceduralTextureClient } from '../render/procedural-texture-client.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
+
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object || {}, key);
+const clampFinite = (value, min, max, fallback) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
+};
+const lightEditSignature = (snapshot) => JSON.stringify({
+  light: snapshot?.light,
+  shadows: (snapshot?.shadows || []).map(({ light, castShadow, desired }) => ({ uuid: light.uuid, castShadow, desired })),
+});
+
+/**
+ * Approximate blackbody radiation plotted to sRGB. This is a visual lighting
+ * aid, not a spectral/color-science model (and not Blender's temperature node).
+ */
+export function approximateBlackbodyHex(temperatureK) {
+  const kelvin = clampFinite(temperatureK, 1000, 40000, 6500);
+  const temp = kelvin / 100;
+  const red = temp <= 66 ? 255 : 329.698727446 * Math.pow(temp - 60, -0.1332047592);
+  const green = temp <= 66 ? 99.4708025861 * Math.log(temp) - 161.1195681661
+    : 288.1221695283 * Math.pow(temp - 60, -0.0755148492);
+  const blue = temp >= 66 ? 255 : (temp <= 19 ? 0 : 138.5177312231 * Math.log(temp - 10) - 305.0447927307);
+  const channel = (value) => Math.round(clampFinite(value, 0, 255, 0)).toString(16).padStart(2, '0');
+  return `#${channel(red)}${channel(green)}${channel(blue)}`;
+}
+
+/** Adapts the shared Look-Dev runtime to the extended public light options. */
+class RapidLookDevRuntime extends LookDevRuntime {
+  _createLight(spec, contract) {
+    const light = super._createLight(spec, contract);
+    if (!light) return light;
+    this.studio.configureLight(light, {
+      exposureEV: spec.exposureEV,
+      temperatureK: spec.temperatureK,
+      width: spec.width,
+      height: spec.height,
+      decay: spec.decay,
+      castShadow: spec.castShadow,
+      spotAngleDeg: spec.spotAngleDeg,
+      spotBlend: spec.spotBlend,
+      targetX: spec.target[0],
+      targetY: spec.target[1],
+      targetZ: spec.target[2],
+      recordHistory: false,
+    });
+    return light;
+  }
+
+  readCurrent() {
+    const contract = super.readCurrent();
+    if (!contract) return contract;
+    const lightsByName = new Map();
+    this.sceneManager?.rootContainer?.traverse((object) => {
+      if (object.isLight) lightsByName.set(object.name, object);
+    });
+    for (const spec of contract.lighting.lights) {
+      const state = this.studio.getLightConfiguration(lightsByName.get(spec.name));
+      if (!state) continue;
+      spec.intensity = state.intensity;
+      spec.exposureEV = state.exposureEV;
+      spec.temperatureK = state.temperatureK;
+      spec.temperatureApproximate = state.temperatureApproximate;
+      spec.spotAngleDeg = state.spotAngleDeg;
+      spec.spotBlend = state.spotBlend;
+      if (state.target) spec.target = state.target.slice();
+    }
+    return contract;
+  }
+}
 
 export class RapidStudio {
   constructor(options = {}) {
@@ -79,16 +156,27 @@ export class RapidStudio {
 
   takeScreenshot() {
     const win = typeof window !== 'undefined' ? window : null;
-    const renderer = this._renderer || this._engine?.renderer || win?.engine?.renderer || win?.renderer || null;
-    const scene = this._scene || this._engine?.scene || this._sceneManager?.scene || win?.engine?.scene || win?.scene || null;
-    const camera = this._camera || this._engine?.camera || win?.engine?.camera || win?.camera || null;
+    const engine = this._engine || win?.engine || null;
+    const renderer = this._renderer || engine?.renderer || win?.renderer || null;
+    const scene = this._scene || engine?.scene || this._sceneManager?.scene || win?.scene || null;
+    const camera = this._camera || engine?.camera || win?.camera || null;
     if (!renderer || !renderer.domElement) return null;
-    if (scene && camera && typeof renderer.render === 'function') {
-      try { renderer.render(scene, camera); } catch (_) {}
+    let dataUrl = null;
+    if (engine?.rasterRenderer) {
+      dataUrl = engine.rasterRenderer.captureStill(scene, camera, {
+        mimeType: 'image/png',
+        helpersToHide: [engine.transformControls, engine.selectionBox].filter(Boolean),
+      });
+    } else if (typeof engine?.takeScreenshot === 'function') {
+      dataUrl = engine.takeScreenshot('image/png');
+    } else {
+      if (scene && camera && typeof renderer.render === 'function') {
+        try { renderer.render(scene, camera); } catch (_) {}
+      }
+      dataUrl = typeof renderer.domElement.toDataURL === 'function'
+        ? renderer.domElement.toDataURL('image/png')
+        : null;
     }
-    const dataUrl = typeof renderer.domElement.toDataURL === 'function'
-      ? renderer.domElement.toDataURL('image/png')
-      : null;
     return dataUrl ? {
       dataUrl,
       width: renderer.domElement.width || 0,
@@ -400,7 +488,8 @@ export class RapidStudio {
         : (this._sceneManager?.rootContainer || this.scene);
     }
     const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
-    return inspectSceneBudget(root, { ...opts, renderer: eng?.renderer || null });
+    const sceneRef = this._scene || eng?.scene || this.scene || null;
+    return inspectSceneBudget(root, { ...opts, scene: opts.scene || sceneRef, renderer: eng?.renderer || null });
   }
 
   async exportModel(options = {}) {
@@ -719,7 +808,8 @@ export class RapidStudio {
     const repeatY = finiteNum(options.repeatY ?? (Array.isArray(options.repeat) ? options.repeat[1] : options.repeat), 1, 0.01, 256);
     const cloneTex = (baseTex) => {
       if (!baseTex) return null;
-      if (repeatX === 1 && repeatY === 1) return baseTex;
+      // Always clone the lightweight Texture wrapper (sharing baseTex.image) even at repeat 1x1
+      // so per-object repeat/offset edits never mutate the shared procedural cache or sibling objects.
       const t = baseTex.clone();
       t.image = baseTex.image;
       t.wrapS = THREE.RepeatWrapping;
@@ -787,9 +877,11 @@ export class RapidStudio {
     const replacedOldMats = new Map(); // srcMat -> prevLeaseInfo snapshot
 
     for (const mesh of targetMeshSet) {
-      if (!mesh.geometry?.attributes?.uv) {
+      const hadUv = Boolean(mesh.geometry?.attributes?.uv);
+      if (!hadUv) {
         applyTriplanarUV(mesh.geometry, { metersPerTile: uvMeters }, THREE);
       }
+      const generatedUvAttr = !hadUv ? (mesh.geometry?.attributes?.uv || null) : null;
       const hasVC = Boolean(mesh.geometry?.attributes?.color);
       const cacheMap = hasVC ? sharedMatCacheVC1 : sharedMatCacheVC0;
       const upgradeMat = (srcMat) => {
@@ -810,7 +902,8 @@ export class RapidStudio {
           next = srcMat.clone();
         } else if (srcMat && usePhysical && srcMat.isMeshStandardMaterial) {
           next = new THREE.MeshPhysicalMaterial();
-          next.copy(srcMat);
+          THREE.MeshStandardMaterial.prototype.copy.call(next, srcMat);
+          rehydrateShaderGraphIfPresent(next, srcMat);
         } else {
           next = new (usePhysical ? THREE.MeshPhysicalMaterial : THREE.MeshStandardMaterial)();
           if (srcMat) {
@@ -829,7 +922,8 @@ export class RapidStudio {
         next.name = options.materialName || srcMat?.name || `PBR_${pattern}`;
         if (options.tint !== undefined) {
           next.color.copy(this._parseColor(options.tint, 0xffffff));
-        } else {
+        } else if (diffTex) {
+          // Neutral white multiplier only when attaching a procedural diffuse map
           next.color.setHex(0xffffff);
         }
         next.map = diffTex;
@@ -842,26 +936,54 @@ export class RapidStudio {
         if (options.emissive !== undefined && next.emissive) {
           next.emissive.copy(this._parseColor(options.emissive, 0x000000));
         }
-        if (options.emissiveFromMap) next.emissiveMap = diffTex;
+        if (options.emissiveFromMap) {
+          next.emissiveMap = diffTex;
+          if (options.emissive === undefined && next.emissive && next.emissive.getHex() === 0) {
+            next.emissive.setHex(0xffffff);
+          }
+          if (options.emissiveIntensity === undefined && !(next.emissiveIntensity > 0)) {
+            next.emissiveIntensity = 1.0;
+          }
+        }
         if (options.emissiveIntensity !== undefined) {
           next.emissiveIntensity = finiteNum(options.emissiveIntensity, 0, 0, 100);
         }
         next.vertexColors = options.vertexColors !== undefined ? Boolean(options.vertexColors) : Boolean(srcMat?.vertexColors || hasVC);
-        next.flatShading = Boolean(options.flatShading ?? false);
+        next.flatShading = options.flatShading !== undefined ? Boolean(options.flatShading) : Boolean(srcMat?.flatShading ?? false);
         if (options.doubleSided !== undefined) {
           next.side = options.doubleSided ? THREE.DoubleSide : THREE.FrontSide;
         }
         if (options.transparent !== undefined) next.transparent = Boolean(options.transparent);
         if (options.opacity !== undefined) next.opacity = finiteNum(options.opacity, 1.0, 0, 1);
 
-        if (usePhysical) {
+        if (!next.isMeshPhysicalMaterial && hasPhysicalOverrideKeys(options)) {
+          const upgraded = new THREE.MeshPhysicalMaterial();
+          if (THREE.MeshStandardMaterial?.prototype?.copy) {
+            THREE.MeshStandardMaterial.prototype.copy.call(upgraded, next);
+          }
+          if (next.userData) upgraded.userData = { ...next.userData };
+          rehydrateShaderGraphIfPresent(upgraded, next);
+          next = upgraded;
+        }
+        if (usePhysical || next.isMeshPhysicalMaterial) {
           if (options.clearcoat !== undefined) next.clearcoat = finiteNum(options.clearcoat, next.clearcoat ?? 0, 0, 1);
           if (options.clearcoatRoughness !== undefined) next.clearcoatRoughness = finiteNum(options.clearcoatRoughness, next.clearcoatRoughness ?? 0, 0, 1);
           if (options.sheen !== undefined) next.sheen = finiteNum(options.sheen, next.sheen ?? 0, 0, 1);
           if (options.sheenRoughness !== undefined) next.sheenRoughness = finiteNum(options.sheenRoughness, next.sheenRoughness ?? 1, 0, 1);
+          if (options.sheenColor !== undefined) next.sheenColor = this._parseColor(options.sheenColor, 0xffffff);
           if (options.transmission !== undefined) next.transmission = finiteNum(options.transmission, next.transmission ?? 0, 0, 1);
           if (options.ior !== undefined) next.ior = finiteNum(options.ior, next.ior ?? 1.5, 1.0, 2.5);
+          if (options.thickness !== undefined) next.thickness = finiteNum(options.thickness, next.thickness ?? 0, 0, 100);
+          if (options.attenuationDistance !== undefined) next.attenuationDistance = finiteNum(options.attenuationDistance, next.attenuationDistance ?? Infinity, 0.001, 10000);
+          if (options.attenuationColor !== undefined) next.attenuationColor = this._parseColor(options.attenuationColor, 0xffffff);
+          if (options.iridescence !== undefined) next.iridescence = finiteNum(options.iridescence, next.iridescence ?? 0, 0, 1);
+          if (options.iridescenceIOR !== undefined) next.iridescenceIOR = finiteNum(options.iridescenceIOR, next.iridescenceIOR ?? 1.3, 1.0, 2.5);
+          if (options.anisotropy !== undefined) next.anisotropy = finiteNum(options.anisotropy, next.anisotropy ?? 0, 0, 1);
+          if (options.anisotropyRotation !== undefined) next.anisotropyRotation = finiteNum(options.anisotropyRotation, next.anisotropyRotation ?? 0, -Math.PI * 2, Math.PI * 2);
+          if (options.specularIntensity !== undefined) next.specularIntensity = finiteNum(options.specularIntensity, next.specularIntensity ?? 1, 0, 1);
+          if (options.specularColor !== undefined) next.specularColor = this._parseColor(options.specularColor, 0xffffff);
         }
+        rehydrateShaderGraphIfPresent(next, srcMat);
 
         if (srcMat && !replacedOldMats.has(srcMat)) {
           const prevLease = textureLeaseRegistry.getLease(srcMat);
@@ -886,7 +1008,7 @@ export class RapidStudio {
         mesh.material = upgradeMat(mesh.material);
       }
       const nextMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
-      undoRecords.push({ mesh, prevMaterial, nextMaterial });
+      undoRecords.push({ mesh, prevMaterial, nextMaterial, addedUv: !hadUv, generatedUvAttr });
       updatedCount++;
     }
 
@@ -926,6 +1048,9 @@ export class RapidStudio {
           const restored = new Set();
           const removed = new Set();
           for (const rec of undoRecords) {
+            if (rec.addedUv && rec.generatedUvAttr && rec.mesh.geometry && !rec.mesh.geometry.attributes?.uv) {
+              rec.mesh.geometry.setAttribute('uv', rec.generatedUvAttr);
+            }
             for (const m of (Array.isArray(rec.prevMaterial) ? rec.prevMaterial : [rec.prevMaterial])) if (m) removed.add(m);
             rec.mesh.material = Array.isArray(rec.nextMaterial) ? rec.nextMaterial.slice() : rec.nextMaterial;
             for (const m of (Array.isArray(rec.nextMaterial) ? rec.nextMaterial : [rec.nextMaterial])) if (m) restored.add(m);
@@ -939,6 +1064,9 @@ export class RapidStudio {
           const restored = new Set();
           const removed = new Set();
           for (const rec of undoRecords) {
+            if (rec.addedUv && rec.mesh.geometry?.attributes?.uv === rec.generatedUvAttr) {
+              rec.mesh.geometry.deleteAttribute('uv');
+            }
             for (const m of (Array.isArray(rec.nextMaterial) ? rec.nextMaterial : [rec.nextMaterial])) if (m) removed.add(m);
             rec.mesh.material = Array.isArray(rec.prevMaterial) ? rec.prevMaterial.slice() : rec.prevMaterial;
             for (const m of (Array.isArray(rec.prevMaterial) ? rec.prevMaterial : [rec.prevMaterial])) if (m) restored.add(m);
@@ -985,6 +1113,94 @@ export class RapidStudio {
       return eng.setRenderQuality(preset, options);
     }
     return null;
+  }
+
+  auditExposure(options = {}) {
+    const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
+    const raster = eng?.rasterRenderer;
+    const canvas = eng?.renderer?.domElement;
+    if (!raster?.renderFrame || !canvas) return { ok: false, code: 'E_UNSUPPORTED' };
+    raster.renderFrame({
+      scene: this.scene,
+      camera: this._camera || eng.camera,
+      hideHelpers: true,
+      delta: 0.016,
+    });
+    return auditCanvasFrame(canvas, options);
+  }
+
+  _getLookDevRuntime() {
+    if (!this._lookdevRuntime) {
+      const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
+      this._lookdevRuntime = new RapidLookDevRuntime(this, eng);
+    }
+    return this._lookdevRuntime;
+  }
+
+  listLookDevPresets() {
+    return Object.keys(LOOKDEV_PRESETS);
+  }
+
+  normalizeLookDevContract(input) {
+    return normalizeLookDevContract(input);
+  }
+
+  validateLookDevContract(input) {
+    return validateLookDevContract(input);
+  }
+
+  readLookDevContract() {
+    return this._getLookDevRuntime().readCurrent();
+  }
+
+  applyLookDevContract(input, options = {}) {
+    return this._getLookDevRuntime().apply(input, options);
+  }
+
+  auditLookDev(input = null) {
+    return this._getLookDevRuntime().audit(input);
+  }
+
+  setLightInfluence(target, enabled) {
+    const light = this.getObject(target);
+    if (!light?.isLight) return false;
+    const result = setLightInfluence(light, enabled);
+    this._engine?.requestRender?.();
+    return result;
+  }
+
+  getLightInfluenceInfo(target) {
+    const light = this.getObject(target);
+    return light?.isLight ? getLightInfluenceInfo(light) : null;
+  }
+
+  isolateLight(target, enabled) {
+    const light = this.getObject(target);
+    if (!light?.isLight) return false;
+    if (!this._lightIsolationStates) this._lightIsolationStates = new WeakMap();
+    const lights = [];
+    this.scene.traverse((object) => { if (object.isLight) lights.push(object); });
+    if (enabled) {
+      light.userData.lightIsolated = true;
+      if (!this._lightIsolationStates.has(light)) {
+        this._lightIsolationStates.set(light, lights.map((object) => ({ object, visible: Boolean(object.visible) })));
+      }
+      for (const object of lights) object.visible = object === light;
+    } else {
+      light.userData.lightIsolated = false;
+      const snapshot = this._lightIsolationStates.get(light);
+      if (snapshot) for (const entry of snapshot) entry.object.visible = entry.visible;
+      this._lightIsolationStates.delete(light);
+    }
+    this._engine?.requestRender?.();
+    return true;
+  }
+
+  renderLightStudy(target, options = {}) {
+    const light = this.getObject(target);
+    if (!light?.isLight) return { ok: false, code: 'E_INVALID_LIGHT' };
+    const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
+    return renderLightStudy({ studio: this, engine: eng, light, analysisWidth: options.analysisWidth || 256 });
   }
 
   // ==========================================
@@ -1310,47 +1526,388 @@ export class RapidStudio {
     return this._register(group, resolvedName);
   }
 
+  _getLightIntensityState(light) {
+    const ud = light?.userData || {};
+    const exposureEV = clampFinite(ud.exposureEV, -10, 10, 0);
+    const factor = Math.pow(2, exposureEV);
+    const actualValue = Number(light?.intensity);
+    const actual = Number.isFinite(actualValue) ? Math.max(0, actualValue) : 0;
+    const applied = Number(ud.appliedLightIntensity);
+    const hasApplied = ud.appliedLightIntensity !== null && ud.appliedLightIntensity !== undefined && Number.isFinite(applied);
+    let intensity = Number(ud.lightIntensity);
+    if (!Number.isFinite(intensity) || (hasApplied && Math.abs(actual - applied) > 1e-6 * Math.max(1, Math.abs(applied)))) {
+      intensity = actual / factor;
+    }
+    return { intensity: clampFinite(intensity, 0, 1000, 0), exposureEV, actual };
+  }
+
+  _getLightTargetWorld(light) {
+    if (!light || (!light.isDirectionalLight && !light.isSpotLight && !light.isRectAreaLight)) return null;
+    const position = light.getWorldPosition(new this.THREE.Vector3());
+    const forward = new this.THREE.Vector3(0, 0, -1).applyQuaternion(light.getWorldQuaternion(new this.THREE.Quaternion()));
+    if (light.userData?.useExplicitTarget && Array.isArray(light.userData?.targetPosition)) {
+      const candidate = new this.THREE.Vector3().fromArray(light.userData.targetPosition);
+      const direction = candidate.clone().sub(position);
+      if (direction.lengthSq() > 1e-8 && direction.normalize().dot(forward) > 0.999) {
+        return candidate;
+      }
+    }
+    if ((light.isDirectionalLight || light.isSpotLight) && light.target) {
+      return light.target.getWorldPosition(new this.THREE.Vector3());
+    }
+    if (Array.isArray(light.userData?.targetPosition)) {
+      const candidate = new this.THREE.Vector3().fromArray(light.userData.targetPosition);
+      const direction = candidate.clone().sub(position);
+      if (direction.lengthSq() > 1e-8 && direction.normalize().dot(forward) > 0.9999) return candidate;
+    }
+    return position.addScaledVector(forward, 5);
+  }
+
+  getLightConfiguration(target) {
+    const light = this.getObject(target);
+    if (!light?.isLight) return null;
+    const intensity = this._getLightIntensityState(light);
+    const targetWorld = this._getLightTargetWorld(light);
+    const angle = clampFinite(light.angle, 0.0174533, 1.553343, Math.PI / 6);
+    const frustumHalf = light.isDirectionalLight && light.shadow?.camera
+      ? Math.max(1, Math.abs(light.shadow.camera.right || 12))
+      : 12;
+    return {
+      type: light.isPointLight ? 'point' : light.isSpotLight ? 'spot'
+        : light.isDirectionalLight ? 'directional' : light.isRectAreaLight ? 'area' : 'ambient',
+      intensity: intensity.intensity,
+      effectiveIntensity: Number(light.intensity) || 0,
+      exposureEV: intensity.exposureEV,
+      color: light.color?.getHexString ? `#${light.color.getHexString()}` : '#ffffff',
+      temperatureK: Number.isFinite(Number(light.userData?.temperatureK)) && light.userData?.temperatureK !== null
+        ? Number(light.userData.temperatureK) : null,
+      temperatureApproximate: Boolean(light.userData?.temperatureApproximate),
+      distance: clampFinite(light.distance, 0, 1000, 0),
+      decay: clampFinite(light.decay, 0, 4, 2),
+      radius: clampFinite(light.userData?.radius, 0, 10, 0.02),
+      sunAngleDeg: clampFinite(
+        light.userData?.angle !== undefined ? this.THREE.MathUtils.radToDeg(light.userData.angle) : 0.53,
+        0, 30, 0.53
+      ),
+      width: clampFinite(light.width, 0.05, 100, 2.5),
+      height: clampFinite(light.height, 0.05, 100, 2.5),
+      angle,
+      spotAngleDeg: this.THREE.MathUtils.radToDeg(angle),
+      penumbra: clampFinite(light.penumbra, 0, 1, 0.2),
+      target: targetWorld ? targetWorld.toArray() : null,
+      castShadow: Boolean(light.castShadow),
+      shadowDesired: Boolean(light.userData?._shadowDesired ?? light.castShadow),
+      shadowMapSize: Number(light.shadow?.mapSize?.width) || 1024,
+      shadowRadius: clampFinite(light.shadow?.radius, 0, 16, 1),
+      shadowBias: clampFinite(light.shadow?.bias, -1, 1, -0.0005),
+      shadowNormalBias: clampFinite(light.shadow?.normalBias, 0, 1, 0.02),
+      shadowFrustumSize: frustumHalf * 2,
+    };
+  }
+
+  _captureLightShadowStates() {
+    const states = [];
+    const scene = this._scene || this._engine?.scene;
+    scene?.traverse((object) => {
+      if (object.isLight) {
+        states.push({ light: object, castShadow: Boolean(object.castShadow), desired: Boolean(object.userData?._shadowDesired ?? object.castShadow) });
+      }
+    });
+    return states;
+  }
+
+  _restoreLightShadowStates(states) {
+    for (const state of states || []) {
+      state.light.castShadow = state.castShadow;
+      state.light.userData._shadowDesired = state.desired;
+    }
+  }
+
+  captureLightEditState(target) {
+    const light = this.getObject(target);
+    if (!light?.isLight) return null;
+    return { light: this.getLightConfiguration(light), shadows: this._captureLightShadowStates() };
+  }
+
+  restoreLightEditState(target, state) {
+    const light = this.getObject(target);
+    if (!light?.isLight || !state?.light) return false;
+    this._restoreLightShadowStates(state.shadows);
+    this._applyLightConfiguration(light, state.light, { enforceShadowBudget: false });
+    this._restoreLightShadowStates(state.shadows);
+    return true;
+  }
+
+  _applyLightConfiguration(light, options = {}, { enforceShadowBudget: applyShadowBudget = true } = {}) {
+    if (!light?.isLight) return false;
+    const ud = light.userData;
+    const intensityState = this._getLightIntensityState(light);
+    let intensity = intensityState.intensity;
+    let exposureEV = intensityState.exposureEV;
+    if (hasOwn(options, 'intensity')) intensity = clampFinite(options.intensity, 0, 1000, intensity);
+    if (hasOwn(options, 'exposureEV') || hasOwn(options, 'exposure')) {
+      exposureEV = clampFinite(options.exposureEV ?? options.exposure, -10, 10, exposureEV);
+    }
+    if (hasOwn(options, 'intensity') || hasOwn(options, 'exposureEV') || hasOwn(options, 'exposure')
+        || !Number.isFinite(Number(ud.lightIntensity))) {
+      ud.lightIntensity = intensity;
+      ud.exposureEV = exposureEV;
+      light.intensity = intensity * Math.pow(2, exposureEV);
+      ud.appliedLightIntensity = light.intensity;
+    }
+
+    if (hasOwn(options, 'temperatureK')) {
+      const temperatureK = options.temperatureK === null || options.temperatureK === ''
+        ? null : clampFinite(options.temperatureK, 1000, 40000, null);
+      ud.temperatureK = temperatureK;
+      ud.temperatureApproximate = temperatureK !== null;
+      if (temperatureK !== null) light.color?.set?.(approximateBlackbodyHex(temperatureK));
+      if (temperatureK === null && hasOwn(options, 'color')) light.color?.copy?.(this._parseColor(options.color));
+    } else if (hasOwn(options, 'color')) {
+      light.color?.copy?.(this._parseColor(options.color));
+      ud.temperatureK = null;
+      ud.temperatureApproximate = false;
+    }
+
+    if (light.isPointLight || light.isSpotLight) {
+      if (hasOwn(options, 'distance')) light.distance = clampFinite(options.distance, 0, 1000, light.distance || 0);
+      if (hasOwn(options, 'decay')) light.decay = clampFinite(options.decay, 0, 4, light.decay ?? 2);
+      if (hasOwn(options, 'radius')) ud.radius = clampFinite(options.radius, 0, 10, ud.radius ?? 0.02);
+    }
+    if (light.isDirectionalLight) {
+      if (hasOwn(options, 'sunAngleDeg')) {
+        ud.angle = this.THREE.MathUtils.degToRad(clampFinite(options.sunAngleDeg, 0, 30, 0.53));
+      } else if (hasOwn(options, 'sunAngle')) {
+        ud.angle = clampFinite(options.sunAngle, 0, Math.PI / 6, ud.angle ?? 0);
+      }
+    }
+    if (light.isRectAreaLight) {
+      if (hasOwn(options, 'width')) light.width = clampFinite(options.width, 0.05, 100, light.width || 2.5);
+      if (hasOwn(options, 'height')) light.height = clampFinite(options.height, 0.05, 100, light.height || 2.5);
+    }
+    if (light.isSpotLight) {
+      if (hasOwn(options, 'spotAngleDeg') || hasOwn(options, 'angle')) {
+        const degrees = hasOwn(options, 'spotAngleDeg')
+          ? clampFinite(options.spotAngleDeg, 1, 89, this.THREE.MathUtils.radToDeg(light.angle || Math.PI / 6))
+          : this.THREE.MathUtils.radToDeg(clampFinite(options.angle, 0.0174533, 1.553343, light.angle || Math.PI / 6));
+        light.angle = this.THREE.MathUtils.degToRad(clampFinite(degrees, 1, 89, 30));
+      }
+      if (hasOwn(options, 'spotBlend') || hasOwn(options, 'penumbra')) {
+        light.penumbra = clampFinite(options.spotBlend ?? options.penumbra, 0, 1, light.penumbra ?? 0.2);
+      }
+    }
+
+    const currentTarget = this._getLightTargetWorld(light);
+    const hasTarget = hasOwn(options, 'target') || hasOwn(options, 'targetX') || hasOwn(options, 'targetY') || hasOwn(options, 'targetZ');
+    if (hasTarget && currentTarget) {
+      const source = Array.isArray(options.target) ? options.target : (options.target || {});
+      const target = [
+        hasOwn(options, 'targetX') ? options.targetX : source[0] ?? source.x ?? currentTarget.x,
+        hasOwn(options, 'targetY') ? options.targetY : source[1] ?? source.y ?? currentTarget.y,
+        hasOwn(options, 'targetZ') ? options.targetZ : source[2] ?? source.z ?? currentTarget.z,
+      ].map((value, index) => clampFinite(value, -100000, 100000, currentTarget.getComponent(index)));
+      const worldTarget = new this.THREE.Vector3().fromArray(target);
+      ud.targetPosition = target.slice();
+      ud.useExplicitTarget = true;
+      ud.rotationDriven = false;
+      if (light.isDirectionalLight || light.isSpotLight) {
+        if (!light.target) light.target = new this.THREE.Object3D();
+        if (light.target.parent !== light) light.add(light.target);
+        light.target.userData.isSystemObject = true;
+        light.target.userData.isHelper = true;
+        light.target.userData.selectable = false;
+        // Three.js Object3D.lookAt aims local -Z toward worldTarget for lights (matching KHR_lights_punctual).
+        // Keeping target on the negative local Z axis at exact distance preserves both world target coordinates
+        // and exact direction in GLTFExporter without warnings.
+        light.updateWorldMatrix(true, false);
+        const targetDist = Math.max(1e-4, light.getWorldPosition(new this.THREE.Vector3()).distanceTo(worldTarget));
+        light.lookAt(worldTarget);
+        light.target.position.set(0, 0, -targetDist);
+        light.updateMatrixWorld(true);
+      } else if (light.isRectAreaLight) {
+        // Object3D.lookAt on isLight already aims local -Z (RectAreaLight emission normal) at worldTarget.
+        light.updateWorldMatrix(true, false);
+        light.lookAt(worldTarget);
+        light.updateMatrixWorld(true);
+      }
+    }
+
+    const canShadow = Boolean(light.isDirectionalLight || light.isSpotLight || light.isPointLight);
+    let shadowChanged = false;
+    if (hasOwn(options, 'castShadow')) {
+      const desired = canShadow && Boolean(options.castShadow);
+      ud._shadowDesired = desired;
+      light.castShadow = desired;
+      shadowChanged = true;
+    }
+    if (hasOwn(options, 'shadowDesired')) {
+      ud._shadowDesired = canShadow && Boolean(options.shadowDesired);
+      shadowChanged = true;
+    }
+    if (canShadow && light.shadow) {
+      if (hasOwn(options, 'shadowMapSize')) {
+        const size = Math.round(clampFinite(options.shadowMapSize, 256, 2048, light.shadow.mapSize.width || 1024));
+        light.shadow.mapSize.set(size, size);
+        light.shadow.map?.dispose?.();
+        light.shadow.map = null;
+        light.shadow.needsUpdate = true;
+        shadowChanged = true;
+      }
+      if (hasOwn(options, 'shadowRadius')) {
+        light.shadow.radius = clampFinite(options.shadowRadius, 0, 16, light.shadow.radius ?? 1);
+        shadowChanged = true;
+      }
+      if (hasOwn(options, 'shadowBias')) {
+        light.shadow.bias = clampFinite(options.shadowBias, -1, 1, light.shadow.bias ?? -0.0005);
+        shadowChanged = true;
+      }
+      if (hasOwn(options, 'shadowNormalBias')) {
+        light.shadow.normalBias = clampFinite(options.shadowNormalBias, 0, 1, light.shadow.normalBias ?? 0.02);
+        shadowChanged = true;
+      }
+      if (light.isDirectionalLight && light.shadow.camera && hasOwn(options, 'shadowFrustumSize')) {
+        const half = clampFinite(options.shadowFrustumSize, 2, 500, 24) * 0.5;
+        light.shadow.camera.left = -half;
+        light.shadow.camera.right = half;
+        light.shadow.camera.top = half;
+        light.shadow.camera.bottom = -half;
+        light.shadow.camera.far = Math.max(light.shadow.camera.far || 60, half * 5);
+        light.shadow.camera.updateProjectionMatrix();
+        shadowChanged = true;
+      }
+    }
+    if (applyShadowBudget && shadowChanged) {
+      const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+      enforceShadowBudget(sm || this._scene || this._engine?.scene, light);
+    }
+
+    refreshLightHelper(light);
+    this._engine?.markShadowDirty?.();
+    this._engine?.requestRender?.();
+    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    sm?.emit?.('sceneUpdated', { source: options.source || 'rapid-api:light', object: light });
+    return true;
+  }
+
+  configureLight(target, options = {}) {
+    const light = this.getObject(target);
+    if (!light?.isLight) return null;
+    const before = { light: this.getLightConfiguration(light), shadows: this._captureLightShadowStates() };
+    this._applyLightConfiguration(light, options);
+    const after = { light: this.getLightConfiguration(light), shadows: this._captureLightShadowStates() };
+    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    if (options.recordHistory !== false && sm?.recordExecutedCommand
+        && lightEditSignature(before) !== lightEditSignature(after)) {
+      sm.recordExecutedCommand({
+        description: options.description || `Configure Light: ${light.name}`,
+        bytes: 0,
+        execute: () => this.restoreLightEditState(light, after),
+        undo: () => this.restoreLightEditState(light, before),
+      });
+    }
+    return light;
+  }
+
   /**
-   * Add a custom Light
+   * Add a custom Light. Exposure is relative EV (2 ** EV); temperature is an
+   * approximate blackbody-to-sRGB visual aid.
    */
   addLight({
     type = 'point',
     x = 5, y = 10, z = 5,
     color = 0xffffff,
     intensity = 1.0,
+    exposure = 0,
+    exposureEV = exposure,
+    temperatureK = null,
+    targetX = null, targetY = null, targetZ = null,
     distance = 0,
+    decay = 2,
+    width = 2.5,
+    height = 2.5,
+    angle = Math.PI / 6,
+    penumbra = 0.2,
+    spotAngleDeg = null,
+    spotBlend = penumbra,
+    castShadow = null,
     name = null
   } = {}) {
     const THREE = this.THREE;
-    let light;
+    const kind = String(type).toLowerCase();
     const parsedColor = this._parseColor(color);
-
-    switch (type.toLowerCase()) {
+    const baseIntensity = clampFinite(intensity, 0, 1000, 1);
+    const range = clampFinite(distance, 0, 1000, 0);
+    const falloff = clampFinite(decay, 0, 4, 2);
+    let light;
+    switch (kind) {
       case 'directional':
-        light = new THREE.DirectionalLight(parsedColor, intensity);
-        light.castShadow = true;
+        light = new THREE.DirectionalLight(parsedColor, baseIntensity);
+        light.castShadow = castShadow === null ? true : Boolean(castShadow);
+        light.shadow.mapSize.set(2048, 2048);
+        light.shadow.camera.near = 0.5;
+        light.shadow.camera.far = 60;
+        light.shadow.camera.left = -12;
+        light.shadow.camera.right = 12;
+        light.shadow.camera.top = 12;
+        light.shadow.camera.bottom = -12;
+        light.shadow.bias = -0.0005;
+        light.shadow.normalBias = 0.02;
         break;
       case 'spot':
-        light = new THREE.SpotLight(parsedColor, intensity, distance);
-        light.castShadow = true;
+        light = new THREE.SpotLight(parsedColor, baseIntensity, range, angle, penumbra, falloff);
+        light.castShadow = castShadow === null ? true : Boolean(castShadow);
+        light.shadow.mapSize.set(1024, 1024);
+        light.shadow.bias = -0.0005;
+        light.shadow.normalBias = 0.02;
         break;
       case 'area':
       case 'rectarea':
-        light = new THREE.RectAreaLight(parsedColor, intensity, 2.5, 2.5);
+        if (!THREE.UniformsLib?.LTC_FLOAT_1) {
+          RectAreaLightUniformsLib.init();
+        }
+        light = new THREE.RectAreaLight(parsedColor, baseIntensity, width, height);
         light.castShadow = false;
         break;
       case 'ambient':
-        light = new THREE.AmbientLight(parsedColor, intensity);
+        light = new THREE.AmbientLight(parsedColor, baseIntensity);
+        light.castShadow = false;
         break;
       case 'point':
       default:
-        light = new THREE.PointLight(parsedColor, intensity, distance);
-        light.castShadow = true;
+        light = new THREE.PointLight(parsedColor, baseIntensity, range, falloff);
+        light.castShadow = castShadow === null ? true : Boolean(castShadow);
         break;
     }
 
     light.position.set(x, y, z);
-    return this._register(light, name || `${type}Light`);
+    light.userData.lightIntensity = baseIntensity;
+    light.userData.exposureEV = 0;
+    light.userData.appliedLightIntensity = baseIntensity;
+    light.userData.temperatureK = null;
+    light.userData.temperatureApproximate = false;
+    light.userData.showInfluence = false;
+    const options = {
+      color,
+      exposureEV,
+      temperatureK,
+      distance,
+      decay,
+      width,
+      height,
+      angle,
+      penumbra,
+      castShadow: castShadow === null ? Boolean(light.castShadow) : castShadow,
+      source: 'rapid-api:addLight',
+    };
+    if (spotAngleDeg !== null) options.spotAngleDeg = spotAngleDeg;
+    if (spotBlend !== undefined) options.spotBlend = spotBlend;
+    if (targetX !== null || targetY !== null || targetZ !== null) {
+      options.targetX = targetX ?? 0;
+      options.targetY = targetY ?? 0;
+      options.targetZ = targetZ ?? 0;
+    }
+    this._applyLightConfiguration(light, options, { enforceShadowBudget: false });
+    return this._register(light, name || `${kind}Light`);
   }
 
   /**
@@ -1361,6 +1918,17 @@ export class RapidStudio {
     targetX = 0, targetY = 1, targetZ = 0,
     fov = 50,
     focalLength = null,
+    sensorWidth = 36,
+    sensorHeight = 24,
+    sensorFit = 'vertical',
+    shiftX = 0,
+    shiftY = 0,
+    focusDistance = 5,
+    apertureFstop = 0,
+    dof = false,
+    frameFillRatio = 0.8,
+    near = 0.1,
+    far = 2000,
     name = 'Camera'
   } = {}) {
     const cm = typeof window !== 'undefined' ? window.cameraManager : null;
@@ -1368,13 +1936,90 @@ export class RapidStudio {
       console.warn('[RapidStudio] CameraManager is not available.');
       return null;
     }
-    const resolvedFov = focalLength ? (180 / Math.PI) * 2 * Math.atan(24 / (2 * focalLength)) : fov;
     return cm.createCamera({
       name,
       position: { x, y, z },
       target: { x: targetX, y: targetY, z: targetZ },
-      fov: resolvedFov
+      fov,
+      focalLength,
+      sensorWidth,
+      sensorHeight,
+      sensorFit,
+      shiftX,
+      shiftY,
+      focusDistance,
+      apertureFstop,
+      dof,
+      frameFillRatio,
+      near,
+      far,
     });
+  }
+
+  getCameraConfiguration(target) {
+    const cm = typeof window !== 'undefined' ? window.cameraManager : null;
+    const entry = cm?.getCameraEntry(this.getObject(target));
+    if (!entry?.camera) return null;
+    return { ...(cm.getOptics(entry) || {}), near: entry.camera.near, far: entry.camera.far };
+  }
+
+  _applyCameraConfiguration(entry, options = {}, emit = true) {
+    const camera = entry?.camera;
+    if (!camera) return false;
+    let near = camera.near;
+    let far = camera.far;
+    if (hasOwn(options, 'near')) {
+      const value = Number(options.near);
+      if (!Number.isFinite(value) || value <= 0) return false;
+      near = Math.max(0.001, value);
+    }
+    if (hasOwn(options, 'far')) {
+      const value = Number(options.far);
+      if (!Number.isFinite(value) || value <= 0) return false;
+      far = value;
+    }
+    if (far <= near) return false;
+    const cm = typeof window !== 'undefined' ? window.cameraManager : null;
+    cm?.applyOptics?.(entry, options, false);
+    camera.near = near;
+    camera.far = far;
+    camera.updateProjectionMatrix();
+    this._engine?.requestRender?.();
+    if (emit && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('blender:cameraChanged', {
+        detail: { camera: entry.group, cameras: cm?.cameras?.map((item) => item.group) || [] },
+      }));
+    }
+    return true;
+  }
+
+  configureCamera(target, options = {}) {
+    const cm = typeof window !== 'undefined' ? window.cameraManager : null;
+    const group = this.getObject(target);
+    const entry = cm?.getCameraEntry(group);
+    if (!entry) return null;
+    const before = this.getCameraConfiguration(group);
+    if (!this._applyCameraConfiguration(entry, options)) return null;
+    const after = this.getCameraConfiguration(group);
+    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    if (options.recordHistory !== false && sm?.recordExecutedCommand
+        && JSON.stringify(before) !== JSON.stringify(after)) {
+      sm.recordExecutedCommand({
+        description: options.description || `Configure Camera: ${entry.group.name}`,
+        bytes: 0,
+        execute: () => this._applyCameraConfiguration(entry, after),
+        undo: () => this._applyCameraConfiguration(entry, before),
+      });
+    }
+    return entry.camera;
+  }
+
+  frameCamera(target = null, options = {}) {
+    const cm = typeof window !== 'undefined' ? window.cameraManager : null;
+    const entry = cm?.getCameraEntry(cm.getActiveCameraObject());
+    if (!entry) return false;
+    const resolved = target ? this.getObject(target) : null;
+    return cm.frameSelection(entry, resolved, options);
   }
 
   /**
@@ -2727,6 +3372,32 @@ export class RapidStudio {
   // PBR MATERIAL STUDIO METHODS
   // ==========================================
 
+  calibratePBR(spec, options = {}) {
+    return calibratePBR(spec, options);
+  }
+
+  validatePBRMaterial(target, options = {}) {
+    const resolved = typeof target === 'string' ? this.getObject(target) : target;
+    const entries = [];
+    const inspect = (material, geometry) => entries.push({ material: material.name || material.type, ...validatePBRMaterial(material, geometry, options) });
+    if (resolved?.isMaterial) inspect(resolved, options.geometry || null);
+    else if (resolved?.isObject3D) {
+      resolved.traverse((object) => {
+        if (!object.isMesh && !object.isInstancedMesh) return;
+        const materials = Array.isArray(object.material) ? object.material : [object.material];
+        for (const material of materials) if (material) inspect(material, object.geometry);
+      });
+    }
+    if (!entries.length) return { ok: false, errors: [{ code: 'E_MATERIAL_MISSING', message: 'Target has no validated materials.' }], warnings: [], checks: 0 };
+    return {
+      ok: entries.every(entry => entry.ok),
+      errors: entries.flatMap(entry => entry.errors),
+      warnings: entries.flatMap(entry => entry.warnings),
+      checks: entries.reduce((sum, entry) => sum + entry.checks, 0),
+      materials: entries,
+    };
+  }
+
   /**
    * Apply a production-grade PBR material preset to a target mesh or group
    */
@@ -2851,13 +3522,9 @@ export class RapidStudio {
         const preset = presets && (presets[presetId] || presets[resolvedId]);
         const mat = preset && typeof preset.create === 'function' ? preset.create() : null;
         if (mat) {
-          if (overrides.color !== undefined && mat.color) mat.color.set(overrides.color);
-          if (overrides.roughness !== undefined) mat.roughness = overrides.roughness;
-          if (overrides.metalness !== undefined) mat.metalness = overrides.metalness;
-          if (overrides.emissive !== undefined && mat.emissive) mat.emissive.set(overrides.emissive);
-          if (overrides.emissiveIntensity !== undefined) mat.emissiveIntensity = overrides.emissiveIntensity;
-          mat.needsUpdate = true;
-          return mat;
+          const out = applyPBRPresetOverrides(THREE, mat, overrides);
+          if (out) rehydrateShaderGraphIfPresent(out, mat);
+          return out;
         }
       } catch (_) {}
     }
@@ -3095,12 +3762,17 @@ export class RapidStudio {
     const prevLeft = camera.left;
     const prevRight = camera.right;
     const prevControlsEnabled = engine.controls.enabled;
+    const prevEngineRunning = Boolean(engine.isRunning);
+    const rasterRenderer = engine.rasterRenderer || null;
+    const helpersToHide = [engine.transformControls, engine.selectionBox].filter(Boolean);
     let stream, recorder, blob;
 
     try {
+      if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
       engine.controls.enabled = false;
       engine.renderer.setPixelRatio(1);
       engine.renderer.setSize(width, height, false);
+      rasterRenderer?.setSize?.(width, height, 1);
       if (camera.isOrthographicCamera) {
         const halfWidth = (camera.top - camera.bottom) / 2 * width / height;
         camera.left = -halfWidth;
@@ -3139,7 +3811,11 @@ export class RapidStudio {
             const elapsed = (performance.now() - startWall) / 1000;
             const t = Math.min(duration, elapsed);
             if (typeof onFrame === 'function') onFrame(t);
-            engine.renderer.render(engine.scene, camera);
+            if (rasterRenderer) {
+              rasterRenderer.renderFrame({ scene: engine.scene, camera, hideHelpers: true, helpersToHide });
+            } else {
+              engine.renderer.render(engine.scene, camera);
+            }
             compCtx.clearRect(0, 0, width, height);
             compCtx.drawImage(glCanvas, 0, 0, width, height);
             if (typeof onOverlay === 'function') onOverlay(compCtx, width, height, t);
@@ -3161,6 +3837,7 @@ export class RapidStudio {
       engine.controls.enabled = prevControlsEnabled;
       engine.renderer.setPixelRatio(prevRatio);
       engine.renderer.setSize(prevW, prevH, false);
+      rasterRenderer?.setSize?.(prevW, prevH, prevRatio);
       if (camera.isOrthographicCamera) {
         camera.left = prevLeft;
         camera.right = prevRight;
@@ -3168,7 +3845,8 @@ export class RapidStudio {
         camera.aspect = prevAspect;
       }
       camera.updateProjectionMatrix();
-      engine.renderer.render(engine.scene, engine.camera);
+      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
+      else engine.requestRender?.();
     }
 
     // Upload to /api/agent/upload so CLI/MCP immediately has the file on disk

@@ -143,24 +143,30 @@ export function rgbaToYuv420p(rgba, width, height) {
 
   if (wasmExports && wasmExports.alloc_bytes && wasmExports.rgba_to_yuv420p) {
     const rgbaSize = width * height * 4;
-    const rgbaPtr = wasmExports.alloc_bytes(rgbaSize);
-    const yPtr = wasmExports.alloc_bytes(ySize);
-    const uPtr = wasmExports.alloc_bytes(uvSize);
-    const vPtr = wasmExports.alloc_bytes(uvSize);
+    let rgbaPtr = 0;
+    let yPtr = 0;
+    let uPtr = 0;
+    let vPtr = 0;
+    try {
+      rgbaPtr = wasmExports.alloc_bytes(rgbaSize);
+      yPtr = wasmExports.alloc_bytes(ySize);
+      uPtr = wasmExports.alloc_bytes(uvSize);
+      vPtr = wasmExports.alloc_bytes(uvSize);
 
-    if (rgbaPtr && yPtr && uPtr && vPtr) {
-      new Uint8Array(wasmExports.memory.buffer, rgbaPtr, rgbaSize).set(rgba);
-      wasmExports.rgba_to_yuv420p(rgbaPtr, width, height, yPtr, uPtr, vPtr);
-      const postMemoryU8 = new Uint8Array(wasmExports.memory.buffer);
-      yPlane.set(postMemoryU8.subarray(yPtr, yPtr + ySize));
-      uPlane.set(postMemoryU8.subarray(uPtr, uPtr + uvSize));
-      vPlane.set(postMemoryU8.subarray(vPtr, vPtr + uvSize));
-
-      wasmExports.dealloc_bytes(rgbaPtr, rgbaSize);
-      wasmExports.dealloc_bytes(yPtr, ySize);
-      wasmExports.dealloc_bytes(uPtr, uvSize);
-      wasmExports.dealloc_bytes(vPtr, uvSize);
-      return { yPlane, uPlane, vPlane };
+      if (rgbaPtr && yPtr && uPtr && vPtr) {
+        new Uint8Array(wasmExports.memory.buffer, rgbaPtr, rgbaSize).set(rgba);
+        wasmExports.rgba_to_yuv420p(rgbaPtr, width, height, yPtr, uPtr, vPtr);
+        const postMemoryU8 = new Uint8Array(wasmExports.memory.buffer);
+        yPlane.set(postMemoryU8.subarray(yPtr, yPtr + ySize));
+        uPlane.set(postMemoryU8.subarray(uPtr, uPtr + uvSize));
+        vPlane.set(postMemoryU8.subarray(vPtr, vPtr + uvSize));
+        return { yPlane, uPlane, vPlane };
+      }
+    } finally {
+      if (rgbaPtr) wasmExports.dealloc_bytes(rgbaPtr, rgbaSize);
+      if (yPtr) wasmExports.dealloc_bytes(yPtr, ySize);
+      if (uPtr) wasmExports.dealloc_bytes(uPtr, uvSize);
+      if (vPtr) wasmExports.dealloc_bytes(vPtr, uvSize);
     }
   }
 

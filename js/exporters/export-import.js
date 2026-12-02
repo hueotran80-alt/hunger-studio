@@ -23,6 +23,7 @@ import { computeBlobRef, blobStore } from '../core/blob-store.js';
 import { dataBlockRegistry } from '../core/data-blocks.js';
 import { serializeScenePaintStacksSync, restoreScenePaintStacksSync } from '../core/paint-layers.js';
 import { hydrateMaterialShaderGraphs } from '../core/shader-compiler-three.js';
+import { getShaderGraphForMaterial, evaluateShaderBytecodeCPU } from '../core/shader-graph.js';
 import { exportSceneToFBX } from '../animation/fbx-exporter.js';
 import { ThreeMFExporter } from './threemf-exporter.js';
 import { ensureBVH } from '../core/bvh-accelerator.js';
@@ -955,8 +956,27 @@ export class StudioExporter {
     const cameraManager = this._engine && (this._engine.cameraManager ||
       (typeof window !== 'undefined' ? window.cameraManager : null));
     // Scene camera views render a child camera; persist the orbit viewport instead.
-    const camera = cameraManager?.lookingThrough && controls?.object?.isCamera
-      ? controls.object : this.camera;
+    const savedView = cameraManager?.lookingThrough ? cameraManager._savedView : null;
+    const camera = cameraManager?.lookingThrough
+      ? (savedView?.camera?.isCamera ? savedView.camera : (controls?.object?.isCamera ? controls.object : this.camera))
+      : this.camera;
+    const useSavedPose = Boolean(cameraManager?.lookingThrough && savedView?.position);
+    const savedPosition = useSavedPose
+      ? (Array.isArray(savedView.position) ? savedView.position : savedView.position.toArray())
+      : camera.getWorldPosition(new THREE.Vector3()).toArray();
+    const savedQuaternion = useSavedPose && savedView.quaternion
+      ? (Array.isArray(savedView.quaternion) ? savedView.quaternion : savedView.quaternion.toArray())
+      : camera.getWorldQuaternion(new THREE.Quaternion()).toArray();
+    const savedUp = useSavedPose && savedView.up
+      ? (Array.isArray(savedView.up) ? savedView.up : savedView.up.toArray())
+      : camera.up.toArray();
+    const savedZoom = (useSavedPose && typeof savedView.zoom === 'number' && Number.isFinite(savedView.zoom))
+      ? savedView.zoom
+      : camera.zoom;
+    const savedTarget = (cameraManager?.lookingThrough && savedView?.target)
+      ? (Array.isArray(savedView.target) ? savedView.target : savedView.target.toArray())
+      : (controls?.object === camera ? controls.target.toArray() : null);
+    const activeCamObj = cameraManager?.getActiveCameraObject?.() || null;
 
     const envStudio = this._engine?.environmentStudio || (typeof window !== 'undefined' ? window.environmentStudio : null);
     const projectData = {
@@ -1003,11 +1023,13 @@ export class StudioExporter {
           : { fov: camera.fov }),
         near: camera.near,
         far: camera.far,
-        position: camera.getWorldPosition(new THREE.Vector3()).toArray(),
-        quaternion: camera.getWorldQuaternion(new THREE.Quaternion()).toArray(),
-        up: camera.up.toArray(),
-        zoom: camera.zoom,
-        ...(controls?.object === camera ? { target: controls.target.toArray() } : {})
+        position: savedPosition,
+        quaternion: savedQuaternion,
+        up: savedUp,
+        zoom: savedZoom,
+        ...(savedTarget ? { target: savedTarget } : {}),
+        activeCameraUuid: activeCamObj?.uuid || null,
+        activeCameraName: activeCamObj?.name || null
       },
       objects: [],
       lights: []
@@ -1711,6 +1733,19 @@ export class StudioExporter {
       }
 
       if (loaded) this._restoreViewportCamera(data.camera);
+      const cmRestore = this._engine?.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null);
+      if (loaded && cmRestore && (data.camera?.activeCameraUuid || data.camera?.activeCameraName)) {
+        const cams = Array.isArray(cmRestore.cameras) ? cmRestore.cameras : [];
+        let match = data.camera.activeCameraUuid
+          ? cams.find((entry) => entry?.group?.uuid === data.camera.activeCameraUuid)
+          : null;
+        if (!match && data.camera.activeCameraName) {
+          match = cams.find((entry) => entry?.group?.name === data.camera.activeCameraName) || null;
+        }
+        if (match?.group && typeof cmRestore.setActiveCamera === 'function') {
+          cmRestore.setActiveCamera(match.group);
+        }
+      }
 
         const timeline = this._resolveTimelineEngine();
         if (loaded && timeline) {
@@ -2158,14 +2193,35 @@ export class StudioExporter {
       }
 
       const knownClips = new Set(clips);
-      exportTarget.traverse((node) => {
-        if (!node.animations || node.animations.length === 0) return;
-        node.animations.forEach((clip) => {
-          if (!clip || knownClips.has(clip) || !clip.tracks || clip.tracks.length === 0) return;
-          knownClips.add(clip);
-          clips.push(clip);
-        });
-      });
+      const exportNodeNames = new Set();
+      const exportNodePaths = new Set();
+      const collectNodePaths = (node, slashPrefix, dotPrefix) => {
+        const rawName = node.name || '';
+        const sanName = rawName ? THREE.PropertyBinding.sanitizeNodeName(rawName) : '';
+        if (rawName) {
+          exportNodeNames.add(rawName);
+          exportNodeNames.add(sanName);
+        }
+        if (node.uuid) exportNodeNames.add(node.uuid);
+        const curSlash = rawName ? (slashPrefix ? `${slashPrefix}/${rawName}` : rawName) : slashPrefix;
+        const curDot = rawName ? (dotPrefix ? `${dotPrefix}.${rawName}` : rawName) : dotPrefix;
+        const curSanSlash = sanName ? (slashPrefix ? `${slashPrefix}/${sanName}` : sanName) : slashPrefix;
+        if (curSlash) exportNodePaths.add(curSlash);
+        if (curDot) exportNodePaths.add(curDot);
+        if (curSanSlash) exportNodePaths.add(curSanSlash);
+        if (node.animations && node.animations.length > 0) {
+          node.animations.forEach((clip) => {
+            if (!clip || knownClips.has(clip) || !clip.tracks || clip.tracks.length === 0) return;
+            knownClips.add(clip);
+            clips.push(clip);
+          });
+        }
+        const children = node.children || [];
+        for (let i = 0; i < children.length; i++) {
+          collectNodePaths(children[i], curSlash, curDot);
+        }
+      };
+      collectNodePaths(exportTarget, '', '');
 
       exportableClips = clips
         .map((clip) => {
@@ -2175,7 +2231,12 @@ export class StudioExporter {
             }
             try {
               const { nodeName } = THREE.PropertyBinding.parseTrackName(track.name);
-              return !!THREE.PropertyBinding.findNode(exportTarget, nodeName);
+              if (!nodeName) return true;
+              if (exportNodeNames.has(nodeName) || exportNodePaths.has(nodeName)) return true;
+              // Handle leading slash/dot or trailing segment paths in O(1) without O(N) tree walks
+              const trimmed = nodeName.replace(/^[/.]+/, '');
+              if (exportNodeNames.has(trimmed) || exportNodePaths.has(trimmed)) return true;
+              return false;
             } catch (e) {
               return false;
             }
@@ -2298,8 +2359,14 @@ export class StudioExporter {
     const colorHex = (c) => (c?.getHexString ? c.getHexString() : '');
     const vec2Str = (v) => (v ? `${Number(v.x).toFixed(3)},${Number(v.y).toFixed(3)}` : '');
 
+    const matSigCache = new Map();
     const materialSignature = (m) => {
       if (!m || (!m.isMeshStandardMaterial && !m.isMeshPhysicalMaterial)) return null;
+      if (matSigCache.has(m)) return matSigCache.get(m);
+      const sg = getShaderGraphForMaterial(m);
+      const sgKey = sg
+        ? JSON.stringify(sg.toJSON())
+        : (m.userData?.shaderGraphJson ? JSON.stringify(m.userData.shaderGraphJson) : '');
       const base = [
         m.type,
         colorHex(m.color),
@@ -2315,9 +2382,14 @@ export class StudioExporter {
         m.flatShading ? 1 : 0,
         m.depthWrite ? 1 : 0,
         m.depthTest ? 1 : 0,
+        m.alphaHash ? 1 : 0,
+        m.blending ?? THREE.NormalBlending,
+        m.normalMapType ?? THREE.TangentSpaceNormalMap,
         Number(m.aoMapIntensity ?? 1).toFixed(3),
+        Number(m.lightMapIntensity ?? 1).toFixed(3),
         Number(m.bumpScale ?? 1).toFixed(3),
         Number(m.displacementScale ?? 1).toFixed(3),
+        Number(m.displacementBias ?? 0).toFixed(3),
         vec2Str(m.normalScale),
         getImgId(m.map),
         getImgId(m.normalMap),
@@ -2325,9 +2397,11 @@ export class StudioExporter {
         getImgId(m.metalnessMap),
         getImgId(m.emissiveMap),
         getImgId(m.aoMap),
+        getImgId(m.lightMap),
         getImgId(m.alphaMap),
         getImgId(m.bumpMap),
         getImgId(m.displacementMap),
+        sgKey,
       ];
       if (m.isMeshPhysicalMaterial) {
         base.push(
@@ -2363,7 +2437,9 @@ export class StudioExporter {
           getImgId(m.specularColorMap),
         );
       }
-      return base.join('|');
+      const sig = base.join('|');
+      matSigCache.set(m, sig);
+      return sig;
     };
 
     const canonicalMats = new Map();
@@ -2374,13 +2450,59 @@ export class StudioExporter {
     const packedMetalRoughCache = new Map();
 
     const getPackedMetalRough = (roughTex) => {
-      if (!roughTex?.image || typeof document === 'undefined') return roughTex;
+      if (!roughTex?.image) return roughTex;
       const cacheKey = getImgId(roughTex);
       if (packedMetalRoughCache.has(cacheKey)) return packedMetalRoughCache.get(cacheKey);
+      const copyMeta = (dst) => {
+        dst.wrapS = roughTex.wrapS;
+        dst.wrapT = roughTex.wrapT;
+        dst.magFilter = roughTex.magFilter;
+        dst.minFilter = roughTex.minFilter;
+        dst.anisotropy = roughTex.anisotropy;
+        dst.repeat.copy(roughTex.repeat);
+        dst.offset.copy(roughTex.offset);
+        dst.center.copy(roughTex.center);
+        dst.rotation = roughTex.rotation;
+        dst.flipY = roughTex.flipY;
+        dst.channel = roughTex.channel;
+        dst.colorSpace = THREE.NoColorSpace;
+        dst.userData = { mimeType: allowLossyDataMaps ? 'image/jpeg' : 'image/png' };
+      };
+      const linG = (b) => {
+        if (roughTex.colorSpace !== THREE.SRGBColorSpace) return b;
+        const c = b / 255;
+        const l = c <= 0.04045 ? c * 0.0773993808 : Math.pow(c * 0.9478672986 + 0.0521327014, 2.4);
+        return Math.round(Math.max(0, Math.min(1, l)) * 255);
+      };
       try {
-        const w = roughTex.image.width || 0;
-        const h = roughTex.image.height || 0;
+        const w = Number(roughTex.image.width || 0);
+        const h = Number(roughTex.image.height || 0);
         if (!w || !h) return roughTex;
+        if (roughTex.isDataTexture && roughTex.image.data && ArrayBuffer.isView(roughTex.image.data)) {
+          const raw = roughTex.image.data;
+          const pixCount = w * h;
+          const stride = Math.max(1, Math.floor(raw.length / pixCount));
+          const isFloat = raw instanceof Float32Array;
+          const out = new Uint8Array(pixCount * 4);
+          for (let p = 0; p < pixCount; p++) {
+            const si = p * stride;
+            const di = p * 4;
+            const gRaw = stride >= 2
+              ? (isFloat ? Math.round(Math.max(0, Math.min(1, raw[si + 1])) * 255) : raw[si + 1])
+              : (isFloat ? Math.round(Math.max(0, Math.min(1, raw[si])) * 255) : raw[si]);
+            out[di] = 0;
+            out[di + 1] = linG(gRaw);
+            out[di + 2] = 255; // glTF metallicRoughness B channel = 1.0 * metallicFactor
+            out[di + 3] = 255;
+          }
+          const packed = new THREE.DataTexture(out, w, h, THREE.RGBAFormat);
+          copyMeta(packed);
+          packed.needsUpdate = true;
+          packedMetalRoughCache.set(cacheKey, packed);
+          tempTextures.push(packed);
+          return packed;
+        }
+        if (typeof document === 'undefined') return roughTex;
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
@@ -2388,26 +2510,16 @@ export class StudioExporter {
         ctx.drawImage(roughTex.image, 0, 0, w, h);
         const imgData = ctx.getImageData(0, 0, w, h);
         const d = imgData.data;
-        // glTF metallicRoughness: G = roughness, B = 255 (1.0 * metallicFactor)
+        // glTF metallicRoughness: R = 0, G = roughness, B = 255 (1.0 * metallicFactor)
         for (let i = 0; i < d.length; i += 4) {
+          d[i] = 0;
+          d[i + 1] = linG(d[i + 1]);
           d[i + 2] = 255;
           d[i + 3] = 255;
         }
         ctx.putImageData(imgData, 0, 0);
         const packed = new THREE.CanvasTexture(canvas);
-        packed.wrapS = roughTex.wrapS;
-        packed.wrapT = roughTex.wrapT;
-        packed.magFilter = roughTex.magFilter;
-        packed.minFilter = roughTex.minFilter;
-        packed.anisotropy = roughTex.anisotropy;
-        packed.repeat.copy(roughTex.repeat);
-        packed.offset.copy(roughTex.offset);
-        packed.center.copy(roughTex.center);
-        packed.rotation = roughTex.rotation;
-        packed.flipY = roughTex.flipY;
-        packed.channel = roughTex.channel;
-        // Data maps (roughness/metalness) ALWAYS stay lossless PNG unless explicitly overridden
-        packed.userData = { mimeType: allowLossyDataMaps ? 'image/jpeg' : 'image/png' };
+        copyMeta(packed);
         packedMetalRoughCache.set(cacheKey, packed);
         tempTextures.push(packed);
         return packed;
@@ -2444,9 +2556,12 @@ export class StudioExporter {
         dCtx.drawImage(srcC, 0, 0, dw, dh);
         const resized = new THREE.CanvasTexture(dstC);
         resized.wrapS = tex.wrapS; resized.wrapT = tex.wrapT;
+        resized.magFilter = tex.magFilter; resized.minFilter = tex.minFilter;
+        resized.anisotropy = tex.anisotropy;
         resized.repeat.copy(tex.repeat); resized.offset.copy(tex.offset);
         resized.rotation = tex.rotation; resized.center.copy(tex.center);
         resized.flipY = tex.flipY; resized.colorSpace = tex.colorSpace;
+        resized.channel = tex.channel;
         resized.userData = { mimeType: isDataSlot ? 'image/png' : (tex.userData?.mimeType || 'image/jpeg') };
         resizedDataTexCache.set(tex, resized);
         tempTextures.push(resized);
@@ -2456,12 +2571,122 @@ export class StudioExporter {
       }
     };
 
+    const packAlphaIntoBaseMap = (baseTex, alphaTex) => {
+      if (!alphaTex) return null;
+      const copyMeta = (dst, src) => {
+        if (!src) return;
+        dst.wrapS = src.wrapS;
+        dst.wrapT = src.wrapT;
+        dst.magFilter = src.magFilter;
+        dst.minFilter = src.minFilter;
+        dst.anisotropy = src.anisotropy;
+        dst.repeat.copy(src.repeat);
+        dst.offset.copy(src.offset);
+        dst.rotation = src.rotation;
+        dst.center.copy(src.center);
+        dst.flipY = src.flipY;
+        dst.channel = src.channel;
+      };
+      try {
+        if (typeof document !== 'undefined' && alphaTex.image) {
+          const readRgbaFromTex = (tex, tw, th, fallbackFill) => {
+            const c = document.createElement('canvas');
+            c.width = tw; c.height = th;
+            const ctx = c.getContext('2d');
+            if (tex?.isDataTexture && tex.image?.data) {
+              const sw = Math.max(1, Number(tex.image.width || tw));
+              const sh = Math.max(1, Number(tex.image.height || th));
+              const tmp = document.createElement('canvas');
+              tmp.width = sw; tmp.height = sh;
+              const tCtx = tmp.getContext('2d');
+              const clamped = tex.image.data instanceof Uint8ClampedArray
+                ? tex.image.data
+                : new Uint8ClampedArray(tex.image.data.buffer, tex.image.data.byteOffset, tex.image.data.byteLength);
+              tCtx.putImageData(new ImageData(clamped, sw, sh), 0, 0);
+              ctx.drawImage(tmp, 0, 0, tw, th);
+            } else if (tex?.image) {
+              ctx.drawImage(tex.image, 0, 0, tw, th);
+            } else if (fallbackFill) {
+              ctx.fillStyle = fallbackFill;
+              ctx.fillRect(0, 0, tw, th);
+            }
+            return { canvas: c, ctx, imgData: ctx.getImageData(0, 0, tw, th) };
+          };
+          const w = Math.max(1, Number(baseTex?.image?.width || alphaTex.image.width || 64));
+          const h = Math.max(1, Number(baseTex?.image?.height || alphaTex.image.height || 64));
+          const basePack = readRgbaFromTex(baseTex, w, h, 'rgba(255,255,255,1)');
+          const alphaPack = readRgbaFromTex(alphaTex, w, h, 'rgba(255,255,255,1)');
+          const bd = basePack.imgData.data;
+          const ad = alphaPack.imgData.data;
+          for (let i = 0; i < bd.length; i += 4) {
+            const aByte = ad[i + 1];
+            bd[i + 3] = baseTex ? Math.round((bd[i + 3] / 255) * aByte) : aByte;
+          }
+          basePack.ctx.putImageData(basePack.imgData, 0, 0);
+          const packed = new THREE.CanvasTexture(basePack.canvas);
+          copyMeta(packed, baseTex || alphaTex);
+          packed.colorSpace = THREE.SRGBColorSpace;
+          packed.userData = { mimeType: 'image/png' };
+          tempTextures.push(packed);
+          return packed;
+        }
+        if (alphaTex.isDataTexture && alphaTex.image?.data && (!baseTex || (baseTex.isDataTexture && baseTex.image?.data))) {
+          const aw = Math.max(1, Number(alphaTex.image.width || 64));
+          const ah = Math.max(1, Number(alphaTex.image.height || 64));
+          const w = Math.max(1, Number(baseTex?.image?.width || aw));
+          const h = Math.max(1, Number(baseTex?.image?.height || ah));
+          const ad = alphaTex.image.data;
+          const bd = baseTex?.image?.data;
+          const out = new Uint8Array(w * h * 4);
+          for (let y = 0; y < h; y++) {
+            const ay = Math.min(ah - 1, Math.floor((y / h) * ah));
+            for (let x = 0; x < w; x++) {
+              const ax = Math.min(aw - 1, Math.floor((x / w) * aw));
+              const bi = (y * w + x) * 4;
+              const ai = (ay * aw + ax) * 4;
+              const aByte = ad[ai + 1] ?? ad[ai] ?? 255;
+              out[bi] = bd ? bd[bi] : 255;
+              out[bi + 1] = bd ? bd[bi + 1] : 255;
+              out[bi + 2] = bd ? bd[bi + 2] : 255;
+              out[bi + 3] = bd ? Math.round((bd[bi + 3] / 255) * aByte) : aByte;
+            }
+          }
+          const packed = new THREE.DataTexture(out, w, h, THREE.RGBAFormat);
+          copyMeta(packed, baseTex || alphaTex);
+          packed.colorSpace = THREE.SRGBColorSpace;
+          packed.userData = { mimeType: 'image/png' };
+          packed.needsUpdate = true;
+          tempTextures.push(packed);
+          return packed;
+        }
+      } catch (_) {}
+      return null;
+    };
+
+    const restoreMatScalars = [];
+    const linToSrgbByte = (v) => {
+      const c = Math.max(0, Math.min(1, v));
+      const srgb = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      return Math.round(Math.max(0, Math.min(1, srgb)) * 255);
+    };
+
     const restoreFn = () => {
-      for (const item of restoreMatSlotOverrides) item.mat[item.slot] = item.prev;
+      for (let i = restoreMatSlotOverrides.length - 1; i >= 0; i--) {
+        const item = restoreMatSlotOverrides[i];
+        item.mat[item.slot] = item.prev;
+      }
       for (const item of restoreMatRefs) item.obj.material = item.material;
       for (const item of restoreMatProps) {
         item.mat.metalnessMap = item.metalnessMap;
         item.mat.roughnessMap = item.roughnessMap;
+      }
+      for (const item of restoreMatScalars) {
+        if (item.color && item.mat.color?.copy) item.mat.color.copy(item.color);
+        item.mat.roughness = item.roughness;
+        item.mat.metalness = item.metalness;
+        if (item.emissive && item.mat.emissive?.copy) item.mat.emissive.copy(item.emissive);
+        item.mat.emissiveIntensity = item.emissiveIntensity;
+        item.mat.transparent = item.transparent;
       }
       for (const [tex, prevMime] of restoreTexMimes.entries()) {
         if (prevMime === undefined) delete tex.userData.mimeType;
@@ -2492,8 +2717,11 @@ export class StudioExporter {
       }
     });
 
+    const touchedMats = new Set();
+    const resolvedMatCache = new Map();
     const touchMaterial = (m) => {
       if (!m) return m;
+      if (resolvedMatCache.has(m)) return resolvedMatCache.get(m);
       const sig = deduplicateMaterials ? materialSignature(m) : null;
       let targetMat = m;
       if (sig) {
@@ -2503,16 +2731,222 @@ export class StudioExporter {
           canonicalMats.set(sig, m);
         }
       }
-      if (!restoreMatProps.some((e) => e.mat === targetMat)) {
+      resolvedMatCache.set(m, targetMat);
+      if (!touchedMats.has(targetMat)) {
+        touchedMats.add(targetMat);
+        const sg = getShaderGraphForMaterial(targetMat);
+        if (sg) {
+          try {
+            const srgbToLinByte = (b) => {
+              const x = b / 255;
+              return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+            };
+            const extractBakePixels = (tex) => {
+              const img = tex?.image;
+              if (!img || !(img.width > 0 && img.height > 0)) return null;
+              const w = img.width, h = img.height;
+              if (img.data && ArrayBuffer.isView(img.data)) {
+                const raw = img.data;
+                const stride = Math.max(1, Math.floor(raw.length / (w * h)));
+                const out = new Uint8Array(w * h * 4);
+                const isFloat = raw instanceof Float32Array;
+                const flip = !!tex.flipY;
+                for (let y = 0; y < h; y++) {
+                  const sy = flip ? h - 1 - y : y;
+                  for (let x = 0; x < w; x++) {
+                    const si = (sy * w + x) * stride;
+                    const di = (y * w + x) * 4;
+                    const rd = (c) => isFloat ? Math.max(0, Math.min(255, Math.round(raw[si + c] * 255))) : raw[si + c];
+                    out[di] = rd(0);
+                    out[di + 1] = stride >= 2 ? rd(1) : out[di];
+                    out[di + 2] = stride >= 3 ? rd(2) : out[di];
+                    out[di + 3] = stride >= 4 ? rd(3) : 255;
+                  }
+                }
+                return { rgba: out, w, h };
+              }
+              if (typeof document !== 'undefined') {
+                const c = document.createElement('canvas');
+                c.width = w; c.height = h;
+                const ctx2d = c.getContext('2d', { willReadFrequently: true });
+                if (ctx2d) {
+                  if (tex.flipY) { ctx2d.translate(0, h); ctx2d.scale(1, -1); }
+                  ctx2d.drawImage(img, 0, 0, w, h);
+                  const idata = ctx2d.getImageData(0, 0, w, h);
+                  return { rgba: new Uint8Array(idata.data.buffer), w, h };
+                }
+              }
+              return null;
+            };
+            const bakeTextures = [];
+            const bc = sg.compileToBytecode((snode) => {
+              const slot = snode.props?.slot;
+              const tex = slot === 'normal' ? targetMat.normalMap
+                : (slot === 'roughness' ? targetMat.roughnessMap
+                  : (slot === 'metalness' ? targetMat.metalnessMap : targetMat.map));
+              const pix = extractBakePixels(tex);
+              if (!pix) return -1;
+              if (tex.matrixAutoUpdate !== false && typeof tex.updateMatrix === 'function') tex.updateMatrix();
+              const id = bakeTextures.length;
+              bakeTextures.push({
+                ...pix,
+                srgb: snode.props?.srgb !== false && (tex.colorSpace === THREE.SRGBColorSpace || slot === 'baseColor' || !slot),
+                me: tex.matrix?.elements || null,
+                wrapS: tex.wrapS ?? THREE.RepeatWrapping,
+                wrapT: tex.wrapT ?? THREE.RepeatWrapping,
+                nearest: tex.magFilter === THREE.NearestFilter,
+              });
+              return id;
+            });
+            const wrapBakeAxis = (t, mode) => {
+              if (mode === THREE.ClampToEdgeWrapping) return Math.max(0, Math.min(1, t));
+              if (mode === THREE.MirroredRepeatWrapping) {
+                const m = ((((t * 0.5) % 1) + 1) % 1) * 2;
+                return m <= 1 ? m : 2 - m;
+              }
+              return ((t % 1) + 1) % 1;
+            };
+            const wrapBakeIdx = (i, dim, mode) => {
+              if (mode === THREE.ClampToEdgeWrapping) return Math.max(0, Math.min(dim - 1, i));
+              if (mode === THREE.MirroredRepeatWrapping) {
+                const p = dim * 2;
+                const m = ((i % p) + p) % p;
+                return m < dim ? m : p - 1 - m;
+              }
+              return ((i % dim) + dim) % dim;
+            };
+            const fetchBakePx = (bt, x, y) => {
+              const o = (y * bt.w + x) * 4;
+              const conv = bt.srgb ? srgbToLinByte : (b) => b / 255;
+              return [conv(bt.rgba[o]), conv(bt.rgba[o + 1]), conv(bt.rgba[o + 2]), bt.rgba[o + 3] / 255];
+            };
+            const sampleBakeTex = (texId, uu, vv) => {
+              const bt = bakeTextures[texId];
+              if (!bt) return [1, 1, 1, 1];
+              let tu = uu, tv = vv;
+              if (bt.me) {
+                tu = bt.me[0] * uu + bt.me[3] * vv + bt.me[6];
+                tv = bt.me[1] * uu + bt.me[4] * vv + bt.me[7];
+              }
+              const wu = wrapBakeAxis(tu, bt.wrapS);
+              const wv = wrapBakeAxis(tv, bt.wrapT);
+              if (bt.nearest) {
+                const px = Math.min(bt.w - 1, Math.max(0, Math.floor(wu * bt.w)));
+                const py = Math.min(bt.h - 1, Math.max(0, Math.floor(wv * bt.h)));
+                return fetchBakePx(bt, px, py);
+              }
+              const fx = wu * bt.w - 0.5, fy = wv * bt.h - 0.5;
+              const x0i = Math.floor(fx), y0i = Math.floor(fy);
+              const tx = fx - x0i, ty = fy - y0i;
+              const x0 = wrapBakeIdx(x0i, bt.w, bt.wrapS), x1 = wrapBakeIdx(x0i + 1, bt.w, bt.wrapS);
+              const y0 = wrapBakeIdx(y0i, bt.h, bt.wrapT), y1 = wrapBakeIdx(y0i + 1, bt.h, bt.wrapT);
+              const c00 = fetchBakePx(bt, x0, y0), c10 = fetchBakePx(bt, x1, y0);
+              const c01 = fetchBakePx(bt, x0, y1), c11 = fetchBakePx(bt, x1, y1);
+              const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+              return [
+                c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+                c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+                c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+                c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+              ];
+            };
+            const sgRes = 128;
+            const baseRgba = new Uint8Array(sgRes * sgRes * 4);
+            const mrRgba = new Uint8Array(sgRes * sgRes * 4);
+            const emitRgba = new Uint8Array(sgRes * sgRes * 4);
+            const nrmRgba = new Uint8Array(sgRes * sgRes * 4);
+            let maxEmit = 0;
+            let minAlpha = 1;
+            let hasNormal = false;
+            for (let y = 0; y < sgRes; y++) {
+              const vv = (y + 0.5) / sgRes;
+              for (let x = 0; x < sgRes; x++) {
+                const uu = (x + 0.5) / sgRes;
+                const s = evaluateShaderBytecodeCPU(bc, { u: uu, v: vv, cosNV: 0.85, sampleTexture: sampleBakeTex });
+                const pi = (y * sgRes + x) * 4;
+                const a = Math.max(0, Math.min(1, s.alpha ?? 1));
+                minAlpha = Math.min(minAlpha, a);
+                baseRgba[pi] = linToSrgbByte(s.base?.[0] ?? 0.8);
+                baseRgba[pi + 1] = linToSrgbByte(s.base?.[1] ?? 0.8);
+                baseRgba[pi + 2] = linToSrgbByte(s.base?.[2] ?? 0.8);
+                baseRgba[pi + 3] = Math.round(a * 255);
+                mrRgba[pi] = 255;
+                mrRgba[pi + 1] = Math.round(Math.max(0, Math.min(1, s.rough ?? 0.5)) * 255);
+                mrRgba[pi + 2] = Math.round(Math.max(0, Math.min(1, s.metal ?? 0.0)) * 255);
+                mrRgba[pi + 3] = 255;
+                const er = s.emit?.[0] ?? 0;
+                const eg = s.emit?.[1] ?? 0;
+                const eb = s.emit?.[2] ?? 0;
+                maxEmit = Math.max(maxEmit, er, eg, eb);
+                emitRgba[pi] = linToSrgbByte(er);
+                emitRgba[pi + 1] = linToSrgbByte(eg);
+                emitRgba[pi + 2] = linToSrgbByte(eb);
+                emitRgba[pi + 3] = 255;
+                if (s.hasNormal && s.normal) {
+                  hasNormal = true;
+                  nrmRgba[pi] = Math.max(0, Math.min(255, Math.round((s.normal[0] * 0.5 + 0.5) * 255)));
+                  nrmRgba[pi + 1] = Math.max(0, Math.min(255, Math.round((s.normal[1] * 0.5 + 0.5) * 255)));
+                  nrmRgba[pi + 2] = Math.max(0, Math.min(255, Math.round((s.normal[2] * 0.5 + 0.5) * 255)));
+                  nrmRgba[pi + 3] = 255;
+                } else {
+                  nrmRgba[pi] = 128;
+                  nrmRgba[pi + 1] = 128;
+                  nrmRgba[pi + 2] = 255;
+                  nrmRgba[pi + 3] = 255;
+                }
+              }
+            }
+            const mkTex = (buf, srgb) => {
+              const dt = new THREE.DataTexture(buf, sgRes, sgRes, THREE.RGBAFormat);
+              dt.wrapS = THREE.RepeatWrapping;
+              dt.wrapT = THREE.RepeatWrapping;
+              dt.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+              dt.userData = { mimeType: 'image/png' };
+              dt.needsUpdate = true;
+              tempTextures.push(dt);
+              return dt;
+            };
+            restoreMatScalars.push({
+              mat: targetMat,
+              color: targetMat.color?.clone?.(),
+              roughness: targetMat.roughness,
+              metalness: targetMat.metalness,
+              emissive: targetMat.emissive?.clone?.(),
+              emissiveIntensity: targetMat.emissiveIntensity,
+              transparent: targetMat.transparent,
+            });
+            restoreMatSlotOverrides.push({ mat: targetMat, slot: 'map', prev: targetMat.map });
+            targetMat.map = mkTex(baseRgba, true);
+            targetMat.color?.setHex?.(0xffffff);
+            restoreMatSlotOverrides.push({ mat: targetMat, slot: 'roughnessMap', prev: targetMat.roughnessMap });
+            restoreMatSlotOverrides.push({ mat: targetMat, slot: 'metalnessMap', prev: targetMat.metalnessMap });
+            const mrTex = mkTex(mrRgba, false);
+            targetMat.roughnessMap = mrTex;
+            targetMat.metalnessMap = mrTex;
+            targetMat.roughness = 1.0;
+            targetMat.metalness = 1.0;
+            if (minAlpha < 0.995) targetMat.transparent = true;
+            if (hasNormal && !targetMat.normalMap) {
+              restoreMatSlotOverrides.push({ mat: targetMat, slot: 'normalMap', prev: targetMat.normalMap });
+              const nrmTex = mkTex(nrmRgba, false);
+              dataMapTextures.add(nrmTex);
+              targetMat.normalMap = nrmTex;
+            }
+            if (maxEmit > 0.005) {
+              restoreMatSlotOverrides.push({ mat: targetMat, slot: 'emissiveMap', prev: targetMat.emissiveMap });
+              targetMat.emissiveMap = mkTex(emitRgba, true);
+              targetMat.emissive?.setHex?.(0xffffff);
+              if (!(targetMat.emissiveIntensity > 0)) targetMat.emissiveIntensity = 1.0;
+            }
+          } catch (_) {}
+        }
+
         const prevMetalMap = targetMat.metalnessMap;
         const prevRoughMap = targetMat.roughnessMap;
         let touched = false;
         if (targetMat.roughnessMap && !targetMat.metalnessMap) {
-          if ((targetMat.metalness ?? 0) <= 0.001) {
-            targetMat.metalnessMap = targetMat.roughnessMap;
-            touched = true;
-          } else {
-            const packed = getPackedMetalRough(targetMat.roughnessMap);
+          const packed = getPackedMetalRough(targetMat.roughnessMap);
+          if (packed !== targetMat.roughnessMap || (targetMat.metalness ?? 0) <= 0.001) {
             targetMat.roughnessMap = packed;
             targetMat.metalnessMap = packed;
             touched = true;
@@ -2531,6 +2965,15 @@ export class StudioExporter {
               restoreMatSlotOverrides.push({ mat: targetMat, slot, prev: curTex });
               targetMat[slot] = resized;
             }
+          }
+        }
+
+        // glTF has no standalone alphaMap slot; fold alphaMap into baseColorTexture RGBA when present
+        if (targetMat.alphaMap) {
+          const packedAlphaBase = packAlphaIntoBaseMap(targetMat.map, targetMat.alphaMap);
+          if (packedAlphaBase) {
+            restoreMatSlotOverrides.push({ mat: targetMat, slot: 'map', prev: targetMat.map });
+            targetMat.map = packedAlphaBase;
           }
         }
 

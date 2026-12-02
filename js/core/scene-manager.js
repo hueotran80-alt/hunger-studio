@@ -1171,7 +1171,8 @@ export class SceneManager extends EventEmitter {
     }
     this.undoStack.push(command);
     if (this.maxHistoryBytes == null) this.maxHistoryBytes = 64 * 1024 * 1024;
-    const totalBytes = () => this.undoStack.reduce((s, c) => s + (c.bytes || 0), 0);
+    const cmdBytes = (c) => (typeof c?.bytes === 'number' ? c.bytes : (typeof c?.dataSize === 'function' ? (Number(c.dataSize()) || 0) : 0));
+    const totalBytes = () => this.undoStack.reduce((s, c) => s + cmdBytes(c), 0);
     const evicted = [];
     while (this.undoStack.length > this.maxHistory || (this.undoStack.length > 1 && totalBytes() > this.maxHistoryBytes)) {
       evicted.push(this.undoStack.shift());
@@ -1412,6 +1413,11 @@ export class SceneManager extends EventEmitter {
       });
     };
     return this._someHistoryCommandMatches((cmd) => {
+      for (const texHolder of [cmd.oldTextures, cmd.newTextures]) {
+        if (!texHolder) continue;
+        if (Array.isArray(texHolder) && texHolder.includes(texture)) return true;
+        if (texHolder === texture) return true;
+      }
       for (const holder of [cmd.oldMaterial, cmd.newMaterial, cmd.oldMaterials, cmd.newMaterials, cmd.before?.material, cmd.after?.material]) {
         if (!holder) continue;
         if (Array.isArray(holder)) holder.forEach(checkMat);
@@ -1704,6 +1710,12 @@ export class SceneManager extends EventEmitter {
           activeCtx.disposedSkeletons.add(cmd.skeleton);
           cmd.skeleton.dispose();
         }
+      }
+
+      if (typeof cmd.dispose === 'function') {
+        try {
+          cmd.dispose(activeCtx);
+        } catch (_) {}
       }
     }
   }

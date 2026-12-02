@@ -23,13 +23,17 @@ export class MaterialShelf {
     this.activeTab = 'presets';
     this.panel.innerHTML = `
       <div class="shelf-header">
-        <div class="shelf-title" style="display:flex;align-items:center;gap:6px;">
+        <div class="shelf-title" role="tablist" aria-label="Material Shelf Categories" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <span>PBR Materials</span>
-          <button type="button" class="shelf-tab-btn active" data-tab="presets" style="font-size:10px;padding:2px 6px;border-radius:3px;border:1px solid #444;background:#2f3542;color:#e5e7eb;cursor:pointer;">Presets (24)</button>
-          <button type="button" class="shelf-tab-btn" data-tab="procedural" style="font-size:10px;padding:2px 6px;border-radius:3px;border:1px solid #444;background:#1c1f26;color:#9ca3af;cursor:pointer;">Arch Procedural (9)</button>
+          <button type="button" role="tab" aria-selected="true" class="shelf-tab-btn active" data-tab="presets" style="font-size:10px;padding:2px 6px;border-radius:3px;border:1px solid #444;background:#2f3542;color:#e5e7eb;cursor:pointer;">Presets (24)</button>
+          <button type="button" role="tab" aria-selected="false" class="shelf-tab-btn" data-tab="procedural" style="font-size:10px;padding:2px 6px;border-radius:3px;border:1px solid #444;background:#1c1f26;color:#9ca3af;cursor:pointer;">Arch Procedural (9)</button>
+          <span id="shelf-slot-wrap" style="display:none;align-items:center;gap:4px;font-size:10px;color:#93c5fd;">
+            <label for="shelf-slot-select">Slot</label>
+            <select id="shelf-slot-select" aria-label="Target Material Slot" style="font-size:10px;padding:1px 4px;background:#1c1f26;color:#e5e7eb;border:1px solid #444;border-radius:3px;"></select>
+          </span>
         </div>
         <div class="shelf-actions">
-          <button class="shelf-btn-minimize" id="btn-minimize-mat-shelf" title="Minimize / Expand">_</button>
+          <button type="button" class="shelf-btn-minimize" id="btn-minimize-mat-shelf" aria-label="Minimize or expand material shelf" title="Minimize / Expand">_</button>
         </div>
       </div>
       <div class="shelf-body" id="mat-shelf-body">
@@ -45,14 +49,64 @@ export class MaterialShelf {
         this.panel.querySelectorAll('.shelf-tab-btn').forEach((b) => {
           const active = b.dataset.tab === this.activeTab;
           b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
           b.style.background = active ? '#2f3542' : '#1c1f26';
           b.style.color = active ? '#e5e7eb' : '#9ca3af';
         });
         this.renderPresets();
       });
     });
+    this.panel.querySelector('#shelf-slot-select')?.addEventListener('change', (e) => {
+      const target = this._resolveActiveMeshTarget();
+      if (!target) return;
+      target.userData = target.userData || {};
+      target.userData._activeMatSlotIndex = parseInt(e.target.value, 10) || 0;
+      if (typeof window !== 'undefined' && window.inspector) {
+        window.inspector.update(target);
+      }
+      this._syncSlotAndHighlight();
+    });
     this.renderPresets();
     this._bindEvents();
+    this._syncSlotAndHighlight();
+  }
+
+  _resolveActiveMeshTarget() {
+    const sm = this.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    const active = sm ? (sm.getActiveObject ? sm.getActiveObject() : sm.activeSelection) : null;
+    if (!active) return null;
+    if (active.isMesh) return active;
+    if (active.userData?._lastClickedMesh?.isMesh) return active.userData._lastClickedMesh;
+    let first = null;
+    active.traverse?.((c) => { if (!first && c.isMesh) first = c; });
+    return first || active;
+  }
+
+  _syncSlotAndHighlight() {
+    if (!this.panel) return;
+    const target = this._resolveActiveMeshTarget();
+    const slotWrap = this.panel.querySelector('#shelf-slot-wrap');
+    const slotSelect = this.panel.querySelector('#shelf-slot-select');
+    const mats = target && Array.isArray(target.material) ? target.material : null;
+    const slotIdx = mats ? Math.max(0, Math.min(mats.length - 1, Number(target.userData?._activeMatSlotIndex) || 0)) : 0;
+    if (slotWrap && slotSelect) {
+      if (mats && mats.length > 1) {
+        slotWrap.style.display = 'inline-flex';
+        slotSelect.innerHTML = mats
+          .map((m, idx) => `<option value="${idx}" ${idx === slotIdx ? 'selected' : ''}>${idx + 1}: ${(m?.name || 'Mat').replace(/[<>&"]/g, '')}</option>`)
+          .join('');
+      } else {
+        slotWrap.style.display = 'none';
+      }
+    }
+    const activeMat = mats ? mats[slotIdx] : target?.material;
+    const activePreset = activeMat?.userData?.presetId || null;
+    const activeProc = activeMat?.userData?.proceduralMap?.type || null;
+    this.panel.querySelectorAll('.material-card').forEach((c) => {
+      const match = (c.dataset.key && c.dataset.key === activePreset) || (c.dataset.pattern && c.dataset.pattern === activeProc);
+      c.classList.toggle('active', Boolean(match));
+      c.setAttribute('aria-pressed', match ? 'true' : 'false');
+    });
   }
 
   renderPresets() {
@@ -77,23 +131,28 @@ export class MaterialShelf {
         const card = document.createElement('div');
         card.className = 'material-card';
         card.dataset.pattern = rec.pattern;
+        card.setAttribute('role', 'button');
+        card.tabIndex = 0;
+        card.setAttribute('aria-pressed', 'false');
+        card.setAttribute('aria-label', `Apply procedural material: ${rec.name}`);
         card.title = `Generate async 1K Procedural PBR: ${rec.name} (Albedo sRGB + Normal/Roughness linear PNG)`;
         card.innerHTML = `
           <div class="material-card-swatch" style="width:26px;height:26px;border-radius:4px;background:${rec.swatch};box-shadow:inset -1px -2px 4px rgba(0,0,0,0.45);margin-bottom:4px;"></div>
           <div class="material-card-name">${rec.name}</div>
           <div class="material-card-category">${rec.category}</div>
         `;
-        card.addEventListener('click', async () => {
-          const selected = this.sceneManager?.getSelectedObjects?.() || [];
-          const target = selected[0] || this.sceneManager?.activeSelection;
+        const applyProc = async () => {
+          const target = this._resolveActiveMeshTarget();
           if (!target || typeof window === 'undefined' || !window.studio?.applyProceduralPBR) return;
           this._archPbrAbort?.abort?.();
           const ac = new AbortController();
           this._archPbrAbort = ac;
           const gen = (this._archPbrGen = (this._archPbrGen || 0) + 1);
           card.style.opacity = '0.55';
+          const slotIndex = Array.isArray(target.material) ? (Number(target.userData?._activeMatSlotIndex) || 0) : undefined;
           try {
-            await window.studio.applyProceduralPBR(target, { pattern: rec.pattern, resolution: 512, signal: ac.signal });
+            await window.studio.applyProceduralPBR(target, { pattern: rec.pattern, resolution: 512, slotIndex, signal: ac.signal });
+            this._syncSlotAndHighlight();
           } catch (err) {
             if (err?.name !== 'AbortError') throw err;
           } finally {
@@ -101,6 +160,13 @@ export class MaterialShelf {
               this._archPbrAbort = null;
             }
             card.style.opacity = '1';
+          }
+        };
+        card.addEventListener('click', applyProc);
+        card.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            applyProc();
           }
         });
         grid.appendChild(card);
@@ -130,6 +196,10 @@ export class MaterialShelf {
       const card = document.createElement('div');
       card.className = 'material-card';
       card.dataset.key = key;
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
+      card.setAttribute('aria-pressed', 'false');
+      card.setAttribute('aria-label', `Apply material: ${preset.name} (${preset.category})`);
       card.title = `Apply material: ${preset.name} (${preset.category})`;
       const bg = preset.swatch || defaultSwatches[key] || 'radial-gradient(circle at 35% 30%, #e2e8f0, #64748b)';
 
@@ -142,9 +212,16 @@ export class MaterialShelf {
       card.addEventListener('click', () => {
         this.applySelectedMaterial(key);
       });
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          this.applySelectedMaterial(key);
+        }
+      });
 
       grid.appendChild(card);
     });
+    this._syncSlotAndHighlight();
   }
 
   applySelectedMaterial(presetKey) {
@@ -152,7 +229,11 @@ export class MaterialShelf {
 
     // Highlight card
     const cards = this.panel.querySelectorAll('.material-card');
-    cards.forEach(c => c.classList.toggle('active', c.dataset.key === presetKey));
+    cards.forEach(c => {
+      const active = c.dataset.key === presetKey;
+      c.classList.toggle('active', active);
+      c.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
 
     // Get active selection from SceneManager or Engine
     const sm = this.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
@@ -173,10 +254,16 @@ export class MaterialShelf {
       }
     }
 
-    const appliedMat = this.materialStudio.applyPreset(target, presetKey);
+    const activeMesh = this._resolveActiveMeshTarget();
+    const slotIndex = activeMesh && Array.isArray(activeMesh.material)
+      ? Math.max(0, Math.min(activeMesh.material.length - 1, Number(activeMesh.userData?._activeMatSlotIndex) || 0))
+      : undefined;
+    const appliedMat = this.materialStudio.applyPreset(activeMesh || target, presetKey, { slotIndex });
     if (appliedMat && typeof window !== 'undefined' && window.codeEditor) {
-      window.codeEditor.log('success', `✓ Applied material [${presetKey}] to "${target.name || 'Object'}".`);
+      window.codeEditor.log('success', `✓ Applied material [${presetKey}] to "${(activeMesh || target).name || 'Object'}".`);
     }
+
+    this._syncSlotAndHighlight();
 
     // Refresh Inspector
     if (typeof window !== 'undefined' && window.inspector) {
@@ -192,6 +279,16 @@ export class MaterialShelf {
         const isCollapsed = body.classList.toggle('collapsed');
         btnMin.textContent = isCollapsed ? '▲' : '_';
       });
+    }
+    const sm = this.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    if (sm?.on) {
+      sm.on('selectionChanged', () => this._syncSlotAndHighlight());
+      sm.on('historyChanged', (p) => {
+        if (p?.action === 'undo' || p?.action === 'redo') this._syncSlotAndHighlight();
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blender:material-changed', () => this._syncSlotAndHighlight());
     }
   }
 }

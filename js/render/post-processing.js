@@ -13,6 +13,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { CameraManager } from '../core/camera-manager.js';
 
 export const POST_PRESETS = {
   FAST: 'fast',
@@ -74,6 +75,7 @@ export class PostProcessingManager {
     this.bloomPass = null;
     this.bokehPass = null;
     this.outputPass = null;
+    this._suppressDof = false;
 
     if (this.enabled && this.renderer && this.scene && this.camera) {
       this.initComposer();
@@ -88,10 +90,15 @@ export class PostProcessingManager {
 
     const w = Math.max(1, Math.floor(this.width));
     const h = Math.max(1, Math.floor(this.height));
+    const dpr = Number(this.pixelRatio) || 1;
+    const physW = Math.max(1, Math.floor(w * dpr));
+    const physH = Math.max(1, Math.floor(h * dpr));
 
-    // RenderTarget with HalfFloat HDR precision + WebGL2 MSAA before tonemapping
+    // RenderTarget with HalfFloat HDR precision + WebGL2 MSAA before tonemapping.
+    // Allocate directly at physical (w*dpr, h*dpr) and assign logical _width/_height/_pixelRatio
+    // so EffectComposer never double-multiplies DPR or redundantly resizes targets on init.
     const isWebGL2 = Boolean(this.renderer?.capabilities?.isWebGL2);
-    const renderTarget = new THREE.WebGLRenderTarget(w * this.pixelRatio, h * this.pixelRatio, {
+    const renderTarget = new THREE.WebGLRenderTarget(physW, physH, {
       type: THREE.HalfFloatType,
       format: THREE.RGBAFormat,
       colorSpace: THREE.LinearSRGBColorSpace,
@@ -102,8 +109,14 @@ export class PostProcessingManager {
     renderTarget.texture.name = 'PostProcessing.RT';
 
     this.composer = new EffectComposer(this.renderer, renderTarget);
-    this.composer.setPixelRatio(this.pixelRatio);
-    this.composer.setSize(w, h);
+    this.composer._width = w;
+    this.composer._height = h;
+    this.composer._pixelRatio = dpr;
+    this._composerW = w;
+    this._composerH = h;
+    this._composerDpr = dpr;
+    this._paneMaxW = 0;
+    this._paneMaxH = 0;
 
     // 1. Scene Render Pass
     this.renderPass = new RenderPass(this.scene, this.camera);
@@ -111,7 +124,7 @@ export class PostProcessingManager {
 
     // 2. Ground Truth Ambient Occlusion (GTAO) Pass
     try {
-      this.gtaoPass = new GTAOPass(this.scene, this.camera, w, h);
+      this.gtaoPass = new GTAOPass(this.scene, this.camera, physW, physH);
       this.gtaoPass.enabled = this.settings.ao.enabled;
       this.gtaoPass.output = GTAOPass.OUTPUT.Default;
       this.gtaoPass.blendIntensity = this.settings.ao.scale;
@@ -122,6 +135,10 @@ export class PostProcessingManager {
         scale: this.settings.ao.scale,
         samples: this.currentPreset === POST_PRESETS.CINEMATIC ? 16 : 8,
       });
+      if (typeof this.gtaoPass.renderOverride === 'function') {
+        const origRenderOverride = this.gtaoPass.renderOverride.bind(this.gtaoPass);
+        this.gtaoPass.renderOverride = (...args) => this._withDepthOnlyExclusions(() => origRenderOverride(...args));
+      }
       this.composer.addPass(this.gtaoPass);
     } catch (err) {
       console.warn('[PostProcessing] GTAOPass could not be initialized, skipping AO:', err);
@@ -130,7 +147,7 @@ export class PostProcessingManager {
 
     // 3. Unreal Bloom Pass
     try {
-      const bloomRes = new THREE.Vector2(w, h);
+      const bloomRes = new THREE.Vector2(physW, physH);
       this.bloomPass = new UnrealBloomPass(
         bloomRes,
         this.settings.bloom.strength,
@@ -138,6 +155,15 @@ export class PostProcessingManager {
         this.settings.bloom.threshold
       );
       this.bloomPass.enabled = this.settings.bloom.enabled;
+      if (this.bloomPass.blendMaterial) {
+        this.bloomPass.blendMaterial.blending = THREE.CustomBlending;
+        this.bloomPass.blendMaterial.blendEquation = THREE.AddEquation;
+        this.bloomPass.blendMaterial.blendSrc = THREE.SrcAlphaFactor;
+        this.bloomPass.blendMaterial.blendDst = THREE.OneFactor;
+        this.bloomPass.blendMaterial.blendEquationAlpha = THREE.AddEquation;
+        this.bloomPass.blendMaterial.blendSrcAlpha = THREE.ZeroFactor;
+        this.bloomPass.blendMaterial.blendDstAlpha = THREE.OneFactor;
+      }
       this.composer.addPass(this.bloomPass);
     } catch (err) {
       console.warn('[PostProcessing] UnrealBloomPass could not be initialized:', err);
@@ -152,6 +178,10 @@ export class PostProcessingManager {
         maxblur: this.settings.dof.maxblur,
       });
       this.bokehPass.enabled = this.settings.dof.enabled;
+      if (typeof this.bokehPass.render === 'function') {
+        const origBokehRender = this.bokehPass.render.bind(this.bokehPass);
+        this.bokehPass.render = (...args) => this._withDepthOnlyExclusions(() => origBokehRender(...args));
+      }
       this.composer.addPass(this.bokehPass);
     } catch (err) {
       console.warn('[PostProcessing] BokehPass could not be initialized:', err);
@@ -170,6 +200,83 @@ export class PostProcessingManager {
     this.applyPreset(this.currentPreset);
   }
 
+  _withDepthOnlyExclusions(fn) {
+    const hidden = [];
+    const sc = this.scene;
+    if (sc && typeof sc.traverse === 'function') {
+      sc.traverse((obj) => {
+        if (!obj || !obj.visible) return;
+        const ud = obj.userData || {};
+        const exclude =
+          ud.isShadowCatcher ||
+          (ud.isSystemObject && !ud.isRenderableStage) ||
+          ud.isHelper ||
+          ud.isGizmo ||
+          ud.isLightHelper ||
+          ud.isCameraPart ||
+          obj.isTransformControls ||
+          obj.type === 'TransformControlsGizmo' ||
+          obj.type === 'TransformControlsPlane' ||
+          /Helper$/.test(obj.type || '') ||
+          obj.name === 'Procedural_Sky_Dome';
+        if (exclude) {
+          obj.visible = false;
+          hidden.push(obj);
+        }
+      });
+    }
+    try {
+      return fn();
+    } finally {
+      for (let i = 0; i < hidden.length; i++) {
+        hidden[i].visible = true;
+      }
+    }
+  }
+
+  setDofSuppressed(suppressed) {
+    this._suppressDof = Boolean(suppressed);
+    if (this._suppressDof && this.bokehPass) {
+      this.bokehPass.enabled = false;
+    } else if (!this._suppressDof) {
+      this._syncDofWithCamera();
+    }
+  }
+
+  _syncDofWithCamera(camera = this.camera) {
+    if (!camera) return;
+    if (this._suppressDof || camera.isOrthographicCamera) {
+      this.settings.dof.enabled = false;
+      if (this.bokehPass) this.bokehPass.enabled = false;
+      return;
+    }
+    const ud = camera.userData;
+    if (ud?.isCameraData && ud.dofEnabled === false) {
+      this.settings.dof.enabled = false;
+      if (this.bokehPass) this.bokehPass.enabled = false;
+      return;
+    }
+    if (ud?.isCameraData && ud.dofEnabled && ud.apertureFstop > 0) {
+      const focus = Math.max(0.01, Number(ud.focusDistance) || 5.0);
+      const aperture = CameraManager.computeBokehPassAperture(ud.focalLengthMm, ud.apertureFstop, focus);
+      this.settings.dof.focus = focus;
+      this.settings.dof.aperture = aperture;
+      this.settings.dof.enabled = true;
+    } else if (this.currentPreset === POST_PRESETS.CINEMATIC) {
+      this.settings.dof.enabled = true;
+      if (!ud?.isCameraData || !(ud.apertureFstop > 0)) {
+        this.settings.dof.aperture = 0.0012;
+      }
+    } else {
+      this.settings.dof.enabled = false;
+    }
+    if (this.bokehPass) {
+      this.bokehPass.enabled = Boolean(this.settings.dof.enabled);
+      if (this.bokehPass.uniforms?.focus) this.bokehPass.uniforms.focus.value = this.settings.dof.focus;
+      if (this.bokehPass.uniforms?.aperture) this.bokehPass.uniforms.aperture.value = this.settings.dof.aperture;
+    }
+  }
+
   /**
    * Switches look-dev preset: 'fast', 'studio', or 'cinematic'.
    * @param {string} preset
@@ -180,9 +287,8 @@ export class PostProcessingManager {
     switch (preset) {
       case POST_PRESETS.FAST:
         this.enabled = false;
-        if (this.gtaoPass) this.gtaoPass.enabled = false;
-        if (this.bloomPass) this.bloomPass.enabled = false;
-        if (this.bokehPass) this.bokehPass.enabled = false;
+        // Release heavy HDR MSAA / GTAO / Bloom / Bokeh render targets immediately in FAST mode
+        this.dispose();
         break;
 
       case POST_PRESETS.CINEMATIC:
@@ -197,8 +303,7 @@ export class PostProcessingManager {
         this.settings.bloom.strength = 0.55;
         this.settings.bloom.radius = 0.5;
         this.settings.bloom.threshold = 0.8;
-        this.settings.dof.enabled = true;
-        this.settings.dof.aperture = 0.02;
+        this._syncDofWithCamera(this.camera);
 
         if (this.gtaoPass) {
           this.gtaoPass.enabled = true;
@@ -217,10 +322,6 @@ export class PostProcessingManager {
           this.bloomPass.radius = this.settings.bloom.radius;
           this.bloomPass.threshold = this.settings.bloom.threshold;
         }
-        if (this.bokehPass) {
-          this.bokehPass.enabled = true;
-          this.bokehPass.uniforms.aperture.value = this.settings.dof.aperture;
-        }
         break;
 
       case POST_PRESETS.STUDIO:
@@ -236,7 +337,7 @@ export class PostProcessingManager {
         this.settings.bloom.strength = 0.35;
         this.settings.bloom.radius = 0.4;
         this.settings.bloom.threshold = 0.85;
-        this.settings.dof.enabled = false;
+        this._syncDofWithCamera(this.camera);
 
         if (this.gtaoPass) {
           this.gtaoPass.enabled = true;
@@ -255,7 +356,6 @@ export class PostProcessingManager {
           this.bloomPass.radius = this.settings.bloom.radius;
           this.bloomPass.threshold = this.settings.bloom.threshold;
         }
-        if (this.bokehPass) this.bokehPass.enabled = false;
         break;
     }
   }
@@ -281,6 +381,29 @@ export class PostProcessingManager {
       this.bokehPass.camera = camera;
       if (scene) this.bokehPass.scene = scene;
     }
+    this._syncDofWithCamera(camera);
+  }
+
+  _syncComposerSize(targetW, targetH, targetDpr = this.pixelRatio) {
+    if (!this.composer) return;
+    const w = Math.max(1, Math.floor(targetW));
+    const h = Math.max(1, Math.floor(targetH));
+    const dpr = Number(targetDpr) || 1;
+    if (this._composerW === w && this._composerH === h && this._composerDpr === dpr) {
+      return;
+    }
+    // Avoid double-resizing: setPixelRatio internally calls setSize(_width, _height), so update
+    // _width/_height first when DPR changes, or call setSize alone when only dimensions changed.
+    if (this._composerDpr !== dpr) {
+      this.composer._width = w;
+      this.composer._height = h;
+      this.composer.setPixelRatio(dpr);
+    } else {
+      this.composer.setSize(w, h);
+    }
+    this._composerW = w;
+    this._composerH = h;
+    this._composerDpr = dpr;
   }
 
   /**
@@ -295,13 +418,9 @@ export class PostProcessingManager {
     this.width = w;
     this.height = h;
     if (pixelRatio !== undefined) this.pixelRatio = pixelRatio;
-
-    if (this.composer) {
-      // composer.setPixelRatio() triggers composer.setSize() at effective (w * pixelRatio, h * pixelRatio);
-      // do not call pass.setSize(w, h) afterward or it overrides DPR scaling back to 1x.
-      this.composer.setPixelRatio(this.pixelRatio);
-      this.composer.setSize(w, h);
-    }
+    this._paneMaxW = 0;
+    this._paneMaxH = 0;
+    this._syncComposerSize(w, h, this.pixelRatio);
   }
 
   /**
@@ -357,6 +476,78 @@ export class PostProcessingManager {
   }
 
   /**
+   * Renders post-processing into a specific viewport/scissor rect without reallocating composer targets.
+   */
+  renderToViewport(vx, vy, vw, vh, deltaTime = 0.016) {
+    if (!this.enabled || !this.composer) {
+      this.renderer.setRenderTarget(null);
+      this.renderer.setViewport(vx, vy, vw, vh);
+      this.renderer.setScissor(vx, vy, vw, vh);
+      this.renderer.setScissorTest(true);
+      this.renderer.clear(true, true, true);
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+
+    const renderer = this.renderer;
+    const prevAutoClear = renderer.autoClear;
+    const prevScissorTest = renderer.getScissorTest?.() ?? false;
+    const prevRenderTarget = renderer.getRenderTarget?.() ?? null;
+    const prevToScreen = this.composer.renderToScreen;
+    try {
+      const paneW = Math.max(1, Math.floor(vw));
+      const paneH = Math.max(1, Math.floor(vh));
+      // Grow-only high-water mark across multi-view panes so uneven split/quad panes
+      // never oscillate composer render-target dimensions back and forth every frame!
+      const targetW = Math.min(this.width, Math.max(this._paneMaxW || 0, paneW));
+      const targetH = Math.min(this.height, Math.max(this._paneMaxH || 0, paneH));
+      this._paneMaxW = targetW;
+      this._paneMaxH = targetH;
+      this._syncComposerSize(targetW, targetH, this.pixelRatio);
+      if (this.bokehPass?.uniforms?.aspect) {
+        this.bokehPass.uniforms.aspect.value = paneW / paneH;
+      }
+      renderer.setScissorTest(false);
+      renderer.autoClear = true;
+      this.composer.renderToScreen = false;
+      this.composer.render(deltaTime);
+
+      if (!this._blitQuad) {
+        this._blitMat = new THREE.ShaderMaterial({
+          uniforms: { tDiffuse: { value: null } },
+          vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+          fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main() { gl_FragColor = texture2D(tDiffuse, vUv); }',
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        });
+        const quadGeo = new THREE.PlaneGeometry(2, 2);
+        const quadMesh = new THREE.Mesh(quadGeo, this._blitMat);
+        quadMesh.frustumCulled = false;
+        this._blitScene = new THREE.Scene();
+        this._blitScene.add(quadMesh);
+        this._blitCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        this._blitQuad = quadMesh;
+      }
+
+      this._blitMat.uniforms.tDiffuse.value = this.composer.readBuffer.texture;
+      renderer.setRenderTarget(null);
+      renderer.autoClear = false;
+      renderer.setViewport(vx, vy, vw, vh);
+      renderer.setScissor(vx, vy, vw, vh);
+      renderer.setScissorTest(true);
+      renderer.clear(true, true, true);
+      renderer.render(this._blitScene, this._blitCam);
+      renderer.clearDepth();
+    } finally {
+      this.composer.renderToScreen = prevToScreen;
+      renderer.setRenderTarget(prevRenderTarget);
+      renderer.autoClear = prevAutoClear;
+      renderer.setScissorTest(prevScissorTest);
+    }
+  }
+
+  /**
    * Renders the post-processing stack.
    * @param {number} [deltaTime=0.016]
    */
@@ -366,6 +557,9 @@ export class PostProcessingManager {
       return;
     }
 
+    this._paneMaxW = 0;
+    this._paneMaxH = 0;
+    this._syncComposerSize(this.width, this.height, this.pixelRatio);
     this.composer.render(deltaTime);
   }
 
@@ -373,6 +567,12 @@ export class PostProcessingManager {
    * Frees GPU resources and render targets.
    */
   dispose() {
+    if (this._blitQuad?.geometry?.dispose) this._blitQuad.geometry.dispose();
+    if (this._blitMat?.dispose) this._blitMat.dispose();
+    this._blitQuad = null;
+    this._blitMat = null;
+    this._blitScene = null;
+    this._blitCam = null;
     if (this.gtaoPass?.blendMaterial?.dispose) this.gtaoPass.blendMaterial.dispose();
     if (this.gtaoPass?.gtaoMaterial?.dispose) this.gtaoPass.gtaoMaterial.dispose();
     if (this.gtaoPass?.dispose) this.gtaoPass.dispose();
@@ -387,6 +587,7 @@ export class PostProcessingManager {
     this.bloomPass = null;
     this.bokehPass = null;
     this.outputPass = null;
+    this._suppressDof = false;
     this.renderPass = null;
   }
 }

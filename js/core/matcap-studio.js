@@ -189,10 +189,12 @@ export class MatCapStudio {
     const validStyle = this._resolveStyleId(styleId);
     const flat = Boolean(options.flatShading);
     const wire = Boolean(options.wireframe);
+    const side = options.side !== undefined ? options.side : THREE.FrontSide;
+    const sideKey = side === THREE.DoubleSide ? 'double' : (side === THREE.BackSide ? 'back' : 'front');
     const hasOpacity = Number.isFinite(options.opacity) && options.opacity < 1.0;
     const transparent = Boolean(options.transparent) || hasOpacity;
     const opacity = transparent && Number.isFinite(options.opacity) ? options.opacity : 1.0;
-    const key = `${validStyle}_${flat ? 'flat' : 'smooth'}_${wire ? 'wire' : 'solid'}_${transparent ? `t${Math.round(opacity * 100)}` : 'opaque'}`;
+    const key = `${validStyle}:${sideKey}_${flat ? 'flat' : 'smooth'}_${wire ? 'wire' : 'solid'}_${transparent ? `t${Math.round(opacity * 100)}` : 'opaque'}`;
 
     if (this.materialCache.has(key)) {
       return this.materialCache.get(key);
@@ -204,6 +206,7 @@ export class MatCapStudio {
     const mat = new THREE.MeshMatcapMaterial({
       matcap: texture,
       ...matOpts,
+      side,
       flatShading: flat,
       transparent,
       opacity,
@@ -516,15 +519,15 @@ export class MatCapStudio {
           node.userData.__originalMaterial = node.material;
         }
 
-        const isFlat = Array.isArray(node.material)
-          ? !!node.material[0]?.flatShading
-          : !!node.material?.flatShading;
-        const isWire = Array.isArray(node.material)
-          ? node.material.some((m) => !!m?.wireframe)
-          : !!node.material?.wireframe;
+        const srcMats = Array.isArray(node.userData.__originalMaterial)
+          ? node.userData.__originalMaterial
+          : [node.userData.__originalMaterial];
+        const isFlat = srcMats.some((m) => !!m?.flatShading);
+        const isWire = srcMats.some((m) => !!m?.wireframe);
+        const srcSide = srcMats[0]?.side !== undefined ? srcMats[0].side : THREE.FrontSide;
 
         // Variant caching guarantees we never mutate a shared MatCap singleton
-        const matcapMaterial = this.getMaterial(validStyle, { flatShading: isFlat, wireframe: isWire });
+        const matcapMaterial = this.getMaterial(validStyle, { flatShading: isFlat, wireframe: isWire, side: srcSide });
         node.material = matcapMaterial;
       }
     });

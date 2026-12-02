@@ -86,32 +86,36 @@ function buildPermutation(seed) {
  */
 function createTileableNoise(seed = 42) {
   const perm = buildPermutation(seed);
-  const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
-  const grad = (hash, x, y) => {
-    const h = hash & 7;
-    const u = h < 4 ? x : y;
-    const v = h < 4 ? y : x;
-    return ((h & 1) === 0 ? u : -u) + ((h & 2) === 0 ? v : -v);
-  };
 
   const perlinPeriodic = (x, y, px, py) => {
-    const xi = Math.floor(x);
-    const yi = Math.floor(y);
+    const xi = x >= 0 ? (x | 0) : Math.floor(x);
+    const yi = y >= 0 ? (y | 0) : Math.floor(y);
     const xf = x - xi;
     const yf = y - yi;
-    const x0 = ((xi % px) + px) % px & 255;
-    const y0 = ((yi % py) + py) % py & 255;
-    const x1 = (((xi + 1) % px) + px) % px & 255;
-    const y1 = (((yi + 1) % py) + py) % py & 255;
-    const u = fade(xf);
-    const v = fade(yf);
-    const aa = perm[perm[x0] + y0];
-    const ab = perm[perm[x0] + y1];
-    const ba = perm[perm[x1] + y0];
-    const bb = perm[perm[x1] + y1];
-    const nx0 = (1 - u) * grad(aa, xf, yf) + u * grad(ba, xf - 1, yf);
-    const nx1 = (1 - u) * grad(ab, xf, yf - 1) + u * grad(bb, xf - 1, yf - 1);
-    return (1 - v) * nx0 + v * nx1;
+    let x0 = xi >= 0 && xi < px ? xi : ((xi % px) + px) % px;
+    let y0 = yi >= 0 && yi < py ? yi : ((yi % py) + py) % py;
+    let x1 = x0 + 1;
+    if (x1 >= px) x1 -= px;
+    let y1 = y0 + 1;
+    if (y1 >= py) y1 -= py;
+    x0 &= 255; y0 &= 255; x1 &= 255; y1 &= 255;
+    const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+    const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+    const px0 = perm[x0];
+    const px1 = perm[x1];
+    const aa = perm[px0 + y0] & 7;
+    const ab = perm[px0 + y1] & 7;
+    const ba = perm[px1 + y0] & 7;
+    const bb = perm[px1 + y1] & 7;
+    const xf1 = xf - 1;
+    const yf1 = yf - 1;
+    const gaa = ((aa & 1) === 0 ? (aa < 4 ? xf : yf) : -(aa < 4 ? xf : yf)) + ((aa & 2) === 0 ? (aa < 4 ? yf : xf) : -(aa < 4 ? yf : xf));
+    const gba = ((ba & 1) === 0 ? (ba < 4 ? xf1 : yf) : -(ba < 4 ? xf1 : yf)) + ((ba & 2) === 0 ? (ba < 4 ? yf : xf1) : -(ba < 4 ? yf : xf1));
+    const gab = ((ab & 1) === 0 ? (ab < 4 ? xf : yf1) : -(ab < 4 ? xf : yf1)) + ((ab & 2) === 0 ? (ab < 4 ? yf1 : xf) : -(ab < 4 ? yf1 : xf));
+    const gbb = ((bb & 1) === 0 ? (bb < 4 ? xf1 : yf1) : -(bb < 4 ? xf1 : yf1)) + ((bb & 2) === 0 ? (bb < 4 ? yf1 : xf1) : -(bb < 4 ? yf1 : xf1));
+    const nx0 = gaa + u * (gba - gaa);
+    const nx1 = gab + u * (gbb - gab);
+    return nx0 + v * (nx1 - nx0);
   };
 
   const fbm = (u, v, baseFreq = 6, octaves = 4, persistence = 0.5) => {
@@ -123,9 +127,27 @@ function createTileableNoise(seed = 42) {
       total += perlinPeriodic(u * freq, v * freq, freq, freq) * amp;
       maxAmp += amp;
       amp *= persistence;
-      freq *= 2;
+      freq <<= 1;
     }
-    return clamp01((total / Math.max(1e-6, maxAmp)) * 0.5 + 0.5);
+    const r = (total / maxAmp) * 0.5 + 0.5;
+    return r < 0 ? 0 : r > 1 ? 1 : r;
+  };
+
+  const fbmPeriodic = (u, v, px = 6, py = 6, octaves = 4, persistence = 0.5) => {
+    let total = 0;
+    let amp = 1.0;
+    let maxAmp = 0;
+    let fx = Math.max(1, Math.round(px));
+    let fy = Math.max(1, Math.round(py));
+    for (let i = 0; i < octaves; i++) {
+      total += perlinPeriodic(u * fx, v * fy, fx, fy) * amp;
+      maxAmp += amp;
+      amp *= persistence;
+      fx <<= 1;
+      fy <<= 1;
+    }
+    const r = (total / maxAmp) * 0.5 + 0.5;
+    return r < 0 ? 0 : r > 1 ? 1 : r;
   };
 
   const cellHash = (ix, iy) => {
@@ -133,7 +155,7 @@ function createTileableNoise(seed = 42) {
     return h / 255.0;
   };
 
-  return { perlinPeriodic, fbm, cellHash };
+  return { perlinPeriodic, fbm, fbmPeriodic, cellHash };
 }
 
 function packRoughnessRgba(roughBytes) {
@@ -231,12 +253,16 @@ function generateVoronoi(width, height, options = {}) {
   const heights = new Uint8Array(width * height);
   const rough = new Uint8Array(width * height);
 
+  const halfCellShift = 0.5 / numCells;
+
   for (let y = 0; y < height; y++) {
-    const v = y / height;
+    const vRaw = (y + 0.5) / height;
+    const v = (vRaw + halfCellShift) % 1.0;
     const cellY = Math.floor(v * numCells);
     const rowOffset = y * width;
     for (let x = 0; x < width; x++) {
-      const u = x / width;
+      const uRaw = (x + 0.5) / width;
+      const u = (uRaw + halfCellShift) % 1.0;
       const cellX = Math.floor(u * numCells);
       let d1 = 999.0;
       let d2 = 999.0;
@@ -253,8 +279,8 @@ function generateVoronoi(width, height, options = {}) {
         }
       }
       const val = mode === 'f2_minus_f1'
-        ? Math.min(1.0, (d2 - d1) * numCells * 1.5)
-        : Math.sqrt(Math.max(0.0, 1.0 - d1 * numCells * 1.6));
+        ? smoothstep(0.0, 0.72, (d2 - d1) * numCells)
+        : smoothstep(0.0, 1.0, clamp01(1.0 - d1 * numCells * 1.25));
       const [r, g, b] = mixRgb(c2, c1, val);
       const idx = (rowOffset + x) * 4;
       rgba[idx] = r; rgba[idx + 1] = g; rgba[idx + 2] = b; rgba[idx + 3] = 255;
@@ -276,7 +302,7 @@ function generateBrushed(width, height, options = {}) {
   } = options;
   const scratchDensity = clampFiniteFloat(options.scratchDensity, 0.7, 0.0, 1.0);
   const grain = clampFiniteFloat(options.grain, 0.15, 0.0, 1.0);
-  const prng = createPrng(seed);
+  const noise = createTileableNoise(seed);
   const c1 = hexToRgb(color1);
   const c2 = hexToRgb(color2);
   const hasTint = options.color1 !== undefined || options.color2 !== undefined;
@@ -284,17 +310,28 @@ function generateBrushed(width, height, options = {}) {
   const heights = new Uint8Array(width * height);
   const rough = new Uint8Array(width * height);
 
-  const majorDim = direction === 'horizontal' ? height : width;
-  const scratchLines = new Float32Array(majorDim);
-  for (let i = 0; i < majorDim; i++) {
-    scratchLines[i] = prng() < scratchDensity ? (prng() * 0.4 - 0.2) : 0;
-  }
+  const isHoriz = direction === 'horizontal';
 
   for (let y = 0; y < height; y++) {
+    const v = (y + 0.5) / height;
     const rowOffset = y * width;
     for (let x = 0; x < width; x++) {
-      const lineIdx = direction === 'horizontal' ? y : x;
-      const val = clamp01(0.5 + scratchLines[lineIdx] + (prng() - 0.5) * grain);
+      const u = (x + 0.5) / width;
+      const bandCoord = isHoriz ? v : u;
+      const scratchBand = noise.perlinPeriodic(
+        isHoriz ? 0.5 : bandCoord * 12,
+        isHoriz ? bandCoord * 12 : 0.5,
+        isHoriz ? 1 : 12,
+        isHoriz ? 12 : 1
+      ) * 0.55 + noise.perlinPeriodic(
+        isHoriz ? 0.5 : bandCoord * 24,
+        isHoriz ? bandCoord * 24 : 0.5,
+        isHoriz ? 1 : 24,
+        isHoriz ? 24 : 1
+      ) * 0.25;
+      const streak = noise.fbmPeriodic(u, v, isHoriz ? 2 : 14, isHoriz ? 14 : 2, 3, 0.52) - 0.5;
+      const microGrain = (noise.fbmPeriodic(u, v, isHoriz ? 4 : 16, isHoriz ? 16 : 4, 2, 0.45) - 0.5) * grain * 0.45;
+      const val = clamp01(0.5 + scratchBand * scratchDensity * 0.25 + streak * (0.24 + 0.18 * scratchDensity) + microGrain);
       const idx = (rowOffset + x) * 4;
       if (hasTint) {
         const [r, g, b] = mixRgb(c2, c1, val);
@@ -315,21 +352,28 @@ function generateCarbon(width, height) {
   const rgba = new Uint8ClampedArray(width * height * 4);
   const heights = new Uint8Array(width * height);
   const rough = new Uint8Array(width * height);
-  const step = Math.max(8, Math.floor(width / 16));
+  const nBlocksX = Math.max(4, Math.round(width / 16 / 4) * 4);
+  const nBlocksY = Math.max(4, Math.round(height / 16 / 4) * 4);
   const filaments = 6;
 
   for (let y = 0; y < height; y++) {
     const rowOffset = y * width;
-    const by = Math.floor(y / step);
-    const ly = y % step;
+    const vCell = ((y + 0.5) / height) * nBlocksY;
+    const by = Math.floor(vCell);
+    const lv = vCell - by;
     for (let x = 0; x < width; x++) {
-      const bx = Math.floor(x / step);
-      const lx = x % step;
+      const uCell = ((x + 0.5) / width) * nBlocksX;
+      const bx = Math.floor(uCell);
+      const lu = uCell - bx;
       const isHorizontal = ((bx + by) % 4) < 2;
-      const threadPos = isHorizontal ? (ly / step) * filaments : (lx / step) * filaments;
-      const filamentFrac = (threadPos % 1) - 0.5;
-      const bump = Math.max(0, Math.cos(filamentFrac * Math.PI));
-      const val = clamp01((isHorizontal ? 0.18 : 0.08) + bump * 0.22);
+      const tAlong = isHorizontal ? lu : lv;
+      const tAcross = isHorizontal ? lv : lu;
+      const filamentFrac = ((tAcross * filaments) % 1) - 0.5;
+      const rib = Math.max(0, Math.cos(filamentFrac * Math.PI));
+      const crimp = smoothstep(0.10, 0.34, tAlong) * smoothstep(0.10, 0.34, 1.0 - tAlong);
+      const acrossTaper = smoothstep(0.10, 0.34, tAcross) * smoothstep(0.10, 0.34, 1.0 - tAcross);
+      const bump = rib * crimp * acrossTaper;
+      const val = clamp01(0.10 + bump * 0.28);
       const b = Math.round(val * 255);
       const idx = (rowOffset + x) * 4;
       rgba[idx] = b; rgba[idx + 1] = b; rgba[idx + 2] = b; rgba[idx + 3] = 255;
@@ -368,48 +412,64 @@ function generateAshlarStone(width, height, options = {}) {
   const rawCourses = clampFiniteInt(courses, 8, 2, 64);
   const nyCourses = (rawCourses & 1) ? Math.min(64, rawCourses + 1) : rawCourses; // Even courses guarantee seamless stagger wrap at v=0/1
   const nxBlocks = clampFiniteInt(blocksPerCourse, 4, 2, 64);
+  const aspectRatio = nyCourses / nxBlocks;
+  const mortarLo = mortarWidth * 0.55;
+  const mortarSpan = Math.max(1e-6, mortarWidth * 1.0);
+  const invW = 1 / width;
+  const invH = 1 / height;
+  const dR = cLight.r - cDark.r;
+  const dG = cLight.g - cDark.g;
+  const dB = cLight.b - cDark.b;
+  const rSpan = roughnessMax - roughnessMin;
 
   for (let y = 0; y < height; y++) {
-    const v = (y + 0.5) / height;
+    const v = (y + 0.5) * invH;
     const rowOffset = y * width;
-    const courseFloat = v * nyCourses;
-    const courseIdx = wrapMod(Math.floor(courseFloat), nyCourses);
-    const localV = courseFloat - Math.floor(courseFloat);
+    const courseFloat = v * nyCourses + 0.5;
+    const cFloor = Math.floor(courseFloat);
+    const courseIdx = ((cFloor % nyCourses) + nyCourses) % nyCourses;
+    const localV = courseFloat - cFloor;
+    const edgeV = localV < 0.5 ? localV : 1 - localV;
+    const stagger = (courseIdx & 1) * 0.5;
 
     for (let x = 0; x < width; x++) {
-      const u = (x + 0.5) / width;
-      const stagger = (courseIdx & 1) * 0.5;
-      // Subtle organic mortar waviness
-      const warp = (noise.fbm(u, v, 16, 2, 0.5) - 0.5) * 0.012;
-      const blockFloat = (u + warp) * nxBlocks + stagger;
-      const blockIdx = wrapMod(Math.floor(blockFloat), nxBlocks);
-      const localU = blockFloat - Math.floor(blockFloat);
+      const u = (x + 0.5) * invW;
+      // Subtle organic mortar waviness (1 fast periodic octave)
+      const warp = noise.perlinPeriodic(u * 16, v * 16, 16, 16) * 0.006;
+      const blockFloat = (u + warp) * nxBlocks + stagger + 0.25;
+      const bFloor = Math.floor(blockFloat);
+      const blockIdx = ((bFloor % nxBlocks) + nxBlocks) % nxBlocks;
+      const localU = blockFloat - bFloor;
 
-      const edgeU = Math.min(localU, 1 - localU) * (nyCourses / nxBlocks);
-      const edgeV = Math.min(localV, 1 - localV);
-      const edgeDist = Math.min(edgeU, edgeV);
-      const blockMask = smoothstep(mortarWidth * 0.55, mortarWidth * 1.55, edgeDist);
+      const edgeU = (localU < 0.5 ? localU : 1 - localU) * aspectRatio;
+      const edgeDist = edgeU < edgeV ? edgeU : edgeV;
+      let mt = (edgeDist - mortarLo) / mortarSpan;
+      if (mt < 0) mt = 0; else if (mt > 1) mt = 1;
+      const blockMask = mt * mt * (3 - 2 * mt);
 
       const blockTint = noise.cellHash(blockIdx, courseIdx);
-      const macroFbm = noise.fbm(u, v, 6, 4, 0.55);
-      const microGrain = noise.fbm(u, v, 28, 3, 0.55);
-      const streak = noise.fbm(u * 2.0, v * 0.5, 4, 3, 0.5);
+      const macroFbm = noise.fbm(u, v, 6, 3, 0.55);
+      const microGrain = noise.fbm(u, v, 28, 2, 0.55);
+      const streak = noise.fbmPeriodic(u, v, 8, 2, 2, 0.5);
 
-      const stoneTone = clamp01(
-        0.48 + (blockTint - 0.5) * 0.26 + (macroFbm - 0.5) * 0.34 + (microGrain - 0.5) * 0.22 - (1 - streak) * weathering * 0.25
-      );
-      const stoneRgb = mixRgb(cDark, cLight, stoneTone);
-      const finalR = Math.round(cMortar.r + (stoneRgb[0] - cMortar.r) * blockMask);
-      const finalG = Math.round(cMortar.g + (stoneRgb[1] - cMortar.g) * blockMask);
-      const finalB = Math.round(cMortar.b + (stoneRgb[2] - cMortar.b) * blockMask);
+      let stoneTone = 0.48 + (blockTint - 0.5) * 0.26 + (macroFbm - 0.5) * 0.34 + (microGrain - 0.5) * 0.22 - (1 - streak) * weathering * 0.25;
+      if (stoneTone < 0) stoneTone = 0; else if (stoneTone > 1) stoneTone = 1;
+      const sR = cDark.r + dR * stoneTone;
+      const sG = cDark.g + dG * stoneTone;
+      const sB = cDark.b + dB * stoneTone;
 
       const idx = (rowOffset + x) * 4;
-      rgba[idx] = finalR; rgba[idx + 1] = finalG; rgba[idx + 2] = finalB; rgba[idx + 3] = 255;
+      rgba[idx] = (cMortar.r + (sR - cMortar.r) * blockMask + 0.5) | 0;
+      rgba[idx + 1] = (cMortar.g + (sG - cMortar.g) * blockMask + 0.5) | 0;
+      rgba[idx + 2] = (cMortar.b + (sB - cMortar.b) * blockMask + 0.5) | 0;
+      rgba[idx + 3] = 255;
 
-      const hVal = clamp01(blockMask * (0.68 + 0.20 * microGrain + 0.12 * macroFbm) + (1 - blockMask) * 0.12 * microGrain);
-      heights[rowOffset + x] = Math.round(hVal * 255);
-      const rVal = clamp01(roughnessMax - blockMask * (roughnessMax - roughnessMin) * stoneTone);
-      rough[rowOffset + x] = Math.round(rVal * 255);
+      let hVal = blockMask * (0.68 + 0.20 * microGrain + 0.12 * macroFbm) + (1 - blockMask) * 0.12 * microGrain;
+      if (hVal < 0) hVal = 0; else if (hVal > 1) hVal = 1;
+      heights[rowOffset + x] = (hVal * 255 + 0.5) | 0;
+      let rVal = roughnessMax - blockMask * rSpan * stoneTone;
+      if (rVal < 0) rVal = 0; else if (rVal > 1) rVal = 1;
+      rough[rowOffset + x] = (rVal * 255 + 0.5) | 0;
     }
   }
   return { rgba, heights, rough };
@@ -478,22 +538,22 @@ function generateRoofSlates(width, height, options = {}) {
   const nCols = clampFiniteInt(cols, 8, 3, 64);
 
   for (let y = 0; y < height; y++) {
-    const v = y / height;
+    const v = (y + 0.5) / height;
     const rowOffset = y * width;
-    const rFloat = v * nRows;
+    const rFloat = v * nRows + 0.5;
     const rIdx = wrapMod(Math.floor(rFloat), nRows);
     const lv = rFloat - Math.floor(rFloat);
 
     for (let x = 0; x < width; x++) {
-      const u = x / width;
-      const cFloat = u * nCols + (rIdx & 1) * 0.5;
+      const u = (x + 0.5) / width;
+      const cFloat = u * nCols + (rIdx & 1) * 0.5 + 0.25;
       const cIdx = wrapMod(Math.floor(cFloat), nCols);
       const lu = cFloat - Math.floor(cFloat);
 
       const sideGap = smoothstep(0.02, 0.065, Math.min(lu, 1 - lu));
       const overlapLip = smoothstep(0.0, 0.11, lv);
       const shingleSlope = 0.35 + 0.65 * lv;
-      const cleavage = noise.fbm(u, v * 2, 18, 3, 0.5);
+      const cleavage = noise.fbmPeriodic(u, v, 18, 36, 3, 0.5);
       const tileVar = noise.cellHash(cIdx, rIdx);
 
       const shade = clamp01((0.35 + tileVar * 0.30 + cleavage * 0.35) * sideGap * (0.45 + 0.55 * overlapLip));
@@ -535,16 +595,16 @@ function generateWoodGrain(width, height, options = {}) {
     const rowOffset = y * width;
     for (let x = 0; x < width; x++) {
       const u = (x + 0.5) / width;
-      const pFloat = u * nPlanks;
+      const pFloat = u * nPlanks + 0.5;
       const pIdx = wrapMod(Math.floor(pFloat), nPlanks);
       const lu = pFloat - Math.floor(pFloat);
       const plankGap = nPlanks > 1 ? smoothstep(0.008, 0.028, Math.min(lu, 1 - lu)) : 1.0;
       const plankShift = noise.cellHash(pIdx, 7) * 3.7;
 
-      const warp = noise.fbm(u, v, 4, 3, 0.5) * 0.85;
+      const warp = noise.fbmPeriodic(u, v, 4, 4, 3, 0.5) * 0.85;
       const ringArg = ((lu - 0.5) * ringScale + warp * 4.2 + plankShift) * Math.PI;
       const rings = Math.pow(0.5 + 0.5 * Math.sin(ringArg), 1.6);
-      const vessels = noise.fbm(u * 6, v * 0.5, 24, 2, 0.5);
+      const vessels = noise.fbmPeriodic(u, v, 144, 12, 2, 0.5);
 
       const grainVal = clamp01((rings * 0.68 + vessels * 0.32) * plankGap);
       const [r, g, b] = mixRgb(c2, c1, grainVal);
@@ -651,12 +711,19 @@ function generateStainedMosaic(width, height, options = {}) {
   const heights = new Uint8Array(width * height);
   const rough = new Uint8Array(width * height);
 
+  const pxCellSpan = (2.0 * numCells) / Math.max(1, Math.min(width, height));
+  const leadLo = leadWidth * 0.35;
+  const leadHi = Math.max(leadWidth * 1.25, leadLo + pxCellSpan * 2.5);
+  const halfCellShift = 0.5 / numCells;
+
   for (let y = 0; y < height; y++) {
-    const v = y / height;
+    const vRaw = (y + 0.5) / height;
+    const v = (vRaw + halfCellShift) % 1.0;
     const cellY = Math.floor(v * numCells);
     const rowOffset = y * width;
     for (let x = 0; x < width; x++) {
-      const u = x / width;
+      const uRaw = (x + 0.5) / width;
+      const u = (uRaw + halfCellShift) % 1.0;
       const cellX = Math.floor(u * numCells);
       let d1 = 999, d2 = 999;
       let winCol = rgbPalette[0];
@@ -675,8 +742,8 @@ function generateStainedMosaic(width, height, options = {}) {
       }
 
       const border = (d2 - d1) * numCells;
-      const glassMask = smoothstep(leadWidth * 0.45, leadWidth * 1.15, border);
-      const ripple = 0.78 + 0.34 * noise.fbm(u, v, 14, 3, 0.5);
+      const glassMask = smoothstep(leadLo, leadHi, border);
+      const ripple = 0.80 + 0.24 * noise.fbmPeriodic(u, v, 8, 8, 2, 0.5);
       const centerGlow = clamp01(1.12 - d1 * numCells * 0.55);
 
       const gr = Math.min(255, Math.round(winCol.r * ripple * centerGlow));
@@ -790,15 +857,15 @@ function generateClayRoofTiles(width, height, options = {}) {
   const nCols = clampFiniteInt(cols, 14, 3, 64);
 
   for (let y = 0; y < height; y++) {
-    const v = y / height;
+    const v = (y + 0.5) / height;
     const rowOffset = y * width;
-    const rFloat = v * nRows;
+    const rFloat = v * nRows + 0.5;
     const rIdx = wrapMod(Math.floor(rFloat), nRows);
     const lv = rFloat - Math.floor(rFloat);
 
     for (let x = 0; x < width; x++) {
-      const u = x / width;
-      const cFloat = u * nCols;
+      const u = (x + 0.5) / width;
+      const cFloat = u * nCols + 0.5;
       const cIdx = wrapMod(Math.floor(cFloat), nCols);
       const lu = cFloat - Math.floor(cFloat);
 
@@ -807,9 +874,9 @@ function generateClayRoofTiles(width, height, options = {}) {
       const overlapLip = smoothstep(0.0, 0.13, lv);
       const lipShadow = 0.42 + 0.58 * overlapLip;
       const kilnVar = noise.cellHash(cIdx, rIdx);
-      const clayGrain = noise.fbm(u, v, 16, 3, 0.5);
+      const clayGrain = noise.fbmPeriodic(u, v, 16, 16, 3, 0.5);
       const moss = clamp01(
-        smoothstep(0.42, 0.85, (1 - barrel) * 0.55 + (1 - overlapLip) * 0.55 + (noise.fbm(u, v, 6, 3, 0.5) - 0.35)) * weathering
+        smoothstep(0.42, 0.85, (1 - barrel) * 0.55 + (1 - overlapLip) * 0.55 + (noise.fbmPeriodic(u, v, 6, 6, 3, 0.5) - 0.35)) * weathering
       );
 
       const firingTone = clamp01((0.28 + barrel * 0.42 + kilnVar * 0.22 + (clayGrain - 0.5) * 0.16) * lipShadow);
@@ -951,7 +1018,8 @@ function generateNormalMap(heights, width, height, intensity = 1.5) {
       const dY = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
 
       let nx = -dX * intensity;
-      let ny = -dY * intensity;
+      // Row 0 is top of texture (flipY=true), so +y points toward -v: dH/dv = -dY -> OpenGL +Y normal is +dY
+      let ny = dY * intensity;
       let nz = 1.0;
       const len = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1.0;
       nx /= len; ny /= len; nz /= len;
@@ -1134,8 +1202,18 @@ export function executeProceduralGeneration(type, width, height, rawOptions = {}
 }
 
 if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {
+  const cancelledIds = new Set();
   self.onmessage = function (e) {
-    const { id, type, width, height, options } = e.data || {};
+    const data = e.data || {};
+    if (data.cancelId !== undefined) {
+      cancelledIds.add(data.cancelId);
+      return;
+    }
+    const { id, type, width, height, options } = data;
+    if (cancelledIds.has(id)) {
+      cancelledIds.delete(id);
+      return;
+    }
     try {
       const res = executeProceduralGeneration(type, width, height, options);
       if (res.isHdri) {

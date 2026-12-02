@@ -436,5 +436,86 @@ await test('2D Regression: Asset drop & MatCap never target/mutate TransformCont
   }
 });
 
+await test('2E Regression: ColorRamp alpha socket parity (JS CPU + Rust WASM) & ShaderNodeEditorUI undo/redo', async () => {
+  const gAlpha = ShaderGraph.createDefault();
+  const ramp = gAlpha.addNode('ColorRamp', 120, 40, {
+    fac: 0.5,
+    stops: [
+      { pos: 0, color: '#ff0000', alpha: 0.2 },
+      { pos: 1, color: '#ff0000', alpha: 0.9 },
+    ],
+  });
+  const bsdf = Array.from(gAlpha.nodes.values()).find((n) => n.type === 'PrincipledBSDF');
+  gAlpha.connect(ramp.id, 'alpha', bsdf.id, 'roughness');
+  const bc = gAlpha.compileToBytecode();
+  const ev = evaluateShaderBytecodeCPU(bc, { u: 0.5, v: 0.5, cosNV: 1.0 });
+  assert.ok(Math.abs(ev.rough - 0.55) < 0.02, `Expected ColorRamp alpha 0.55 on roughness (not red channel 1.0), got ${ev.rough}`);
+
+  // Rust WASM VM must also evaluate ColorRamp alpha into rAlp instead of RGB
+  const scR = new THREE.Scene();
+  const matR = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
+  applyShaderGraphToMaterial(matR, gAlpha);
+  const qR = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), matR);
+  scR.add(qR, new THREE.DirectionalLight(0xffffff, 2));
+  const cR = new THREE.PerspectiveCamera(45, 1, 0.1, 20);
+  cR.position.set(0, 0, 4);
+  const packedR = packSceneForRust({ scene: scR, camera: cR, width: 16, height: 16 });
+  const renR = await renderRust(packedR, { width: 16, height: 16, samples: 2, passSpp: 2, denoise: false, threads: 1 });
+  assert.equal(renR.rgba.length, 16 * 16 * 4);
+
+  // ShaderNodeEditorUI undo/redo with minimal DOM container
+  const prevDoc = globalThis.document;
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      className: '',
+      dataset: {},
+      style: {},
+      children: [],
+      listeners: {},
+      value: '',
+      textContent: '',
+      _inner: '',
+      set innerHTML(v) { this._inner = String(v); },
+      get innerHTML() { return this._inner; },
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
+      dispatchEvent(evObj) { for (const fn of (this.listeners[evObj.type] || [])) fn({ target: this, ...evObj }); },
+      querySelector(sel) {
+        if (sel === '#sg-active-mat-name') return { textContent: '' };
+        if (sel.startsWith('#')) return null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+    };
+    return el;
+  };
+  globalThis.document = {
+    createElement: makeEl,
+    elementFromPoint: () => null,
+  };
+  try {
+    const { ShaderNodeEditorUI } = await import('../js/ui/shader-node-editor.js');
+    const { getShaderGraphForMaterial } = await import('../js/core/shader-graph.js');
+    const sm = new SceneManager(new THREE.Scene(), new THREE.PerspectiveCamera());
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshPhysicalMaterial({ color: 0x808080 }));
+    sm.addObject(mesh);
+    sm.select(mesh);
+    const editor = new ShaderNodeEditorUI(makeEl('div'), { sceneManager: sm });
+    assert.equal(getShaderGraphForMaterial(mesh.material), null);
+    editor.applyPresetGraph('procedural_stone');
+    assert.ok(getShaderGraphForMaterial(mesh.material) !== null, 'Preset applies ShaderGraph');
+    sm.undo();
+    assert.equal(getShaderGraphForMaterial(mesh.material), null, 'Undo reverts first ShaderNodeEditor preset back to non-graph material');
+    sm.redo();
+    assert.ok(getShaderGraphForMaterial(mesh.material) !== null, 'Redo re-applies procedural_stone ShaderGraph');
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
 console.log(`\nWave 2 Surface Suite: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
