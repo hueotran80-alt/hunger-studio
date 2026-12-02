@@ -63,6 +63,37 @@ await test('packer collects triangles, UVs, materials, lights and camera', () =>
   assert.ok(Math.abs(packed.camera[5] + 1) < 0.2);
 });
 
+await test('packer bakes camera view shift và giữ focus/aperture metadata', () => {
+  const fixture = buildScene();
+  fixture.camera.userData.focusDistance = 7.5;
+  fixture.camera.userData.aperture = 0.012;
+  const base = packSceneForRust({ scene: fixture.scene, camera: fixture.camera, width: 64, height: 48 });
+  fixture.camera.setViewOffset(1200, 800, 120, -40, 1200, 800);
+  const shifted = packSceneForRust({ scene: fixture.scene, camera: fixture.camera, width: 64, height: 48 });
+  assert.ok(shifted.camera[3] > base.camera[3], 'shiftX phải làm lệch forward ray của packed camera');
+  assert.ok(shifted.camera[4] > base.camera[4], 'shiftY phải làm lệch forward ray của packed camera');
+  assert.ok(Math.abs(shifted.camera[12] - 0.012) < 1e-6);
+  assert.ok(Math.abs(shifted.camera[13] - 7.5) < 1e-6);
+  fixture.camera.userData.dofEnabled = false;
+  const dofDisabled = packSceneForRust({ scene: fixture.scene, camera: fixture.camera, width: 64, height: 48 });
+  assert.strictEqual(dofDisabled.camera[12], 0, 'dofEnabled=false phải tắt aperture của path tracer');
+});
+
+await test('orthographic view offset dịch origin chứ không xoay forward ray', () => {
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial()));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 20);
+  camera.position.set(0, 0, 5);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld(true);
+  const base = packSceneForRust({ scene, camera, width: 64, height: 64 });
+  camera.setViewOffset(1000, 1000, 100, -50, 1000, 1000);
+  const shifted = packSceneForRust({ scene, camera, width: 64, height: 64 });
+  assert.ok(Math.abs(shifted.camera[0] - base.camera[0]) > 0.01, 'Orthographic shift phải dịch origin X');
+  assert.ok(Math.abs(shifted.camera[1] - base.camera[1]) > 0.01, 'Orthographic shift phải dịch origin Y');
+  assert.deepEqual(Array.from(shifted.camera.slice(3, 6)), Array.from(base.camera.slice(3, 6)), 'Orthographic forward ray phải giữ nguyên');
+});
+
 await test('kernel builds BVH, exports extended GPU BVH2 + Emissive CDF + moved PrevTris + Motion-Union AABB', async () => {
   const k = await RenderKernel.create();
   assert.ok(k.version >= 5, `expected version >= 5, got ${k.version}`);
@@ -70,7 +101,7 @@ await test('kernel builds BVH, exports extended GPU BVH2 + Emissive CDF + moved 
   const gpu = k.exportBvh2ForGpu(0);
   assert.ok(gpu && gpu.hasExtendedAttrs && gpu.nodeCount > 10);
   assert.strictEqual(gpu.triGeomF32.length, gpu.triCount * 12);
-  assert.strictEqual(gpu.triAttrF32.length, gpu.triCount * 20);
+  assert.strictEqual(gpu.triAttrF32.length, gpu.triCount * 28);
   assert.strictEqual(k.exportPrevTrisForGpu(), null, 'frame 0 should not have prev tris before refit');
 
   // Verify Emissive Mesh CDF export across WASM FFI (lamp PlaneGeometry = 2 emissive triangles)
@@ -85,7 +116,7 @@ await test('kernel builds BVH, exports extended GPU BVH2 + Emissive CDF + moved 
     assert.ok(cdfNorm > 0 && cdfNorm <= 1.0001, `invalid cdfNorm: ${cdfNorm}`);
     if (i > 0) assert.ok(cdfNorm >= emCdf.dataF32[(i - 1) * 4 + 1], 'emissive CDF must be monotonic');
     assert.ok(areaPdf > 0, `areaPdf must be positive: ${areaPdf}`);
-    const attrPdf = gpu.triAttrF32[triIdx * 20 + 18];
+    const attrPdf = gpu.triAttrF32[triIdx * 28 + 18];
     assert.ok(Math.abs(attrPdf - areaPdf) < 1e-4, `triAttr emAreaPdf (${attrPdf}) must match emissive CDF areaPdf (${areaPdf})`);
   }
   assert.ok(Math.abs(emCdf.dataF32[(emCdf.count - 1) * 4 + 1] - 1.0) < 1e-4, 'final emissive CDF must equal 1.0');
@@ -443,6 +474,138 @@ await test('edge cases: opacity=0 vs 1, exposure=0, camera zoom=2, degenerate/Na
     width: 17, height: 11, samples: 2, passSpp: 2, threads: 1, denoise: false, tonemap: 'linear',
   });
   assert.ok(rBlk.rgba[(5 * 17 + 8) * 4] < 10, 'opacity=1 must block red plane behind');
+});
+
+await test('parity: MAT_STRIDE=56 packs specularIntensity, iridescence, thickness, aoMap & extended maps', async () => {
+  assert.strictEqual(MAT_STRIDE, 56);
+
+  const buildSingleSphere = async (matOpts) => {
+    const sc = new THREE.Scene();
+    const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.9, 32, 16), new THREE.MeshPhysicalMaterial(matOpts));
+    const key = new THREE.DirectionalLight(0xffffff, 4.0);
+    key.position.set(1, 1, 4);
+    sc.add(sphere, key);
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 20);
+    cam.position.set(0, 0, 4); cam.lookAt(0, 0, 0);
+    const p = packSceneForRust({ scene: sc, camera: cam, width: 32, height: 32 });
+    return renderRust(p, { width: 32, height: 32, samples: 8, passSpp: 8, threads: 1, denoise: false, tonemap: 'linear' });
+  };
+
+  const blackSpec0 = await buildSingleSphere({ color: 0x000000, roughness: 0.15, specularIntensity: 0.0 });
+  const blackSpec1 = await buildSingleSphere({ color: 0x000000, roughness: 0.15, specularIntensity: 1.0 });
+  const sumRgb = (buf) => buf.reduce((s, v, idx) => (idx % 4 < 3 ? s + v : s), 0);
+  assert.ok(sumRgb(blackSpec1.rgba) > sumRgb(blackSpec0.rgba) + 50, 'specularIntensity=1 must show brighter dielectric specular than specularIntensity=0');
+
+  const iridMat = new THREE.MeshPhysicalMaterial({ color: 0x202020, roughness: 0.2, iridescence: 1.0, iridescenceIOR: 1.4, thickness: 1.25 });
+  const aoDark = new THREE.DataTexture(new Uint8Array([32, 32, 32, 255]), 1, 1, THREE.RGBAFormat);
+  aoDark.needsUpdate = true;
+  const aoBright = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, THREE.RGBAFormat);
+  aoBright.needsUpdate = true;
+  const aoLow = await buildSingleSphere({ color: 0xdddddd, roughness: 0.8, aoMap: aoDark, aoMapIntensity: 1.0 });
+  const aoHigh = await buildSingleSphere({ color: 0xdddddd, roughness: 0.8, aoMap: aoBright, aoMapIntensity: 1.0 });
+  assert.ok(sumRgb(aoHigh.rgba) > sumRgb(aoLow.rgba) * 2, 'aoMap must darken diffuse contribution in Rust path tracer');
+
+  const pCheck = packSceneForRust({
+    scene: (() => { const s = new THREE.Scene(); s.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), iridMat)); return s; })(),
+    camera: new THREE.PerspectiveCamera(45, 1, 0.1, 20),
+    width: 16,
+    height: 16,
+  });
+  assert.ok(Math.abs(pCheck.mats[36] - 1.0) < 1e-4 && Math.abs(pCheck.mats[39] - 1.25) < 1e-4, 'packer must populate iridescence and thickness slots');
+});
+
+await test('parity: per-texture UV offset/channel(uv1), clearcoatNormalMap & alphaMap shadow transmittance', async () => {
+  // 1. Per-texture UV offset (2x1 red-left / green-right texture shifted by offset.x = 0.5) + uv1 channel
+  const splitTex = new THREE.DataTexture(new Uint8Array([
+    255, 0, 0, 255,   0, 255, 0, 255,
+  ]), 2, 1, THREE.RGBAFormat);
+  splitTex.colorSpace = THREE.SRGBColorSpace;
+  splitTex.wrapS = THREE.RepeatWrapping;
+  splitTex.wrapT = THREE.RepeatWrapping;
+  splitTex.needsUpdate = true;
+
+  const renderPlane = async (mat, geoSetup = null) => {
+    const sc = new THREE.Scene();
+    sc.background = new THREE.Color(0x000000);
+    const geo = new THREE.PlaneGeometry(4, 4);
+    if (geoSetup) geoSetup(geo);
+    const plane = new THREE.Mesh(geo, mat);
+    const sun = new THREE.DirectionalLight(0xffffff, 4.0);
+    sun.position.set(0, 0, 5);
+    sc.add(plane, sun);
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 20);
+    cam.position.set(0, 0, 3.2); cam.lookAt(0, 0, 0);
+    const p = packSceneForRust({ scene: sc, camera: cam, width: 24, height: 24 });
+    return renderRust(p, { width: 24, height: 24, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+  };
+
+  // Sample left side (x=4, u~0.25 -> red) without offset vs with offset.x = 0.5 (-> green!)
+  const texNoOff = splitTex.clone(); texNoOff.needsUpdate = true;
+  const texOff = splitTex.clone(); texOff.offset.set(0.5, 0); texOff.needsUpdate = true;
+  const rNoOff = await renderPlane(new THREE.MeshStandardMaterial({ color: 0xffffff, map: texNoOff, roughness: 0.9 }));
+  const rOff = await renderPlane(new THREE.MeshStandardMaterial({ color: 0xffffff, map: texOff, roughness: 0.9 }));
+  const pxL = (12 * 24 + 5) * 4;
+  assert.ok(rNoOff.rgba[pxL] > rNoOff.rgba[pxL + 1] + 50, `Expected red on left without offset: [${rNoOff.rgba.slice(pxL, pxL + 3)}]`);
+  assert.ok(rOff.rgba[pxL + 1] > rOff.rgba[pxL] + 50, `Expected green on left with offset.x=0.5: [${rOff.rgba.slice(pxL, pxL + 3)}]`);
+
+  // UV1 channel test: map.channel = 1 where uv1 maps entire quad to u=0.75 (green) while uv0 maps to u=0.25 (red)
+  const texUv1 = splitTex.clone(); texUv1.channel = 1; texUv1.needsUpdate = true;
+  const rUv1 = await renderPlane(new THREE.MeshStandardMaterial({ color: 0xffffff, map: texUv1, roughness: 0.9 }), (geo) => {
+    const uv0 = geo.attributes.uv;
+    const uv1Arr = new Float32Array(uv0.count * 2);
+    for (let i = 0; i < uv0.count; i++) {
+      uv0.setXY(i, 0.25, 0.5);
+      uv1Arr[i * 2] = 0.75;
+      uv1Arr[i * 2 + 1] = 0.5;
+    }
+    uv0.needsUpdate = true;
+    geo.setAttribute('uv1', new THREE.BufferAttribute(uv1Arr, 2));
+  });
+  const pxC = (12 * 24 + 12) * 4;
+  assert.ok(rUv1.rgba[pxC + 1] > rUv1.rgba[pxC] + 50, `Expected green from uv1 channel=1, got [${rUv1.rgba.slice(pxC, pxC + 3)}]`);
+
+  // 2. alphaMap shadow_transmittance: overhead blocker with alphaMap=0 transmits sunlight onto floor, alphaMap=255 casts shadow!
+  const renderShadowScene = async (alphaVal) => {
+    const sc = new THREE.Scene();
+    sc.background = new THREE.Color(0x000000);
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(8, 8),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    const aTex = new THREE.DataTexture(new Uint8Array([alphaVal, alphaVal, alphaVal, 255]), 1, 1, THREE.RGBAFormat);
+    aTex.needsUpdate = true;
+    const blocker = new THREE.Mesh(
+      new THREE.PlaneGeometry(6, 6),
+      new THREE.MeshStandardMaterial({ color: 0x050505, roughness: 1.0, alphaMap: aTex, transparent: true })
+    );
+    blocker.rotation.x = -Math.PI / 2;
+    blocker.position.y = 2.0;
+    const sun = new THREE.DirectionalLight(0xffffff, 5.0);
+    sun.position.set(0, 10, 0.01);
+    sc.add(floor, blocker, sun);
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 30);
+    cam.position.set(0, 1.0, 3.2); cam.lookAt(0, 0, 0);
+    const p = packSceneForRust({ scene: sc, camera: cam, width: 16, height: 16 });
+    return renderRust(p, { width: 16, height: 16, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+  };
+  const rShadowOpen = await renderShadowScene(0);
+  const rShadowSolid = await renderShadowScene(255);
+  const cMid = (10 * 16 + 8) * 4;
+  assert.ok(rShadowOpen.rgba[cMid] > 120, `alphaMap=0 blocker must transmit shadow light to floor: ${rShadowOpen.rgba[cMid]}`);
+  assert.ok(rShadowSolid.rgba[cMid] < 20, `alphaMap=255 blocker must cast dark shadow onto floor: ${rShadowSolid.rgba[cMid]}`);
+
+  // 3. clearcoatNormalMap packed into row[47] and perturbs clearcoat reflection
+  const ccNorm = new THREE.DataTexture(new Uint8Array([240, 128, 180, 255]), 1, 1, THREE.RGBAFormat);
+  ccNorm.needsUpdate = true;
+  const ccMat = new THREE.MeshPhysicalMaterial({ color: 0x050505, roughness: 0.9, clearcoat: 1.0, clearcoatRoughness: 0.08, clearcoatNormalMap: ccNorm });
+  const ccPack = packSceneForRust({
+    scene: (() => { const s = new THREE.Scene(); s.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), ccMat)); return s; })(),
+    camera: new THREE.PerspectiveCamera(45, 1, 0.1, 20),
+    width: 16,
+    height: 16,
+  });
+  assert.ok(ccPack.mats[47] >= 0, `clearcoatNormalMap must pack valid texture ID in row[47], got ${ccPack.mats[47]}`);
 });
 
 console.log(`${passed} passed`);

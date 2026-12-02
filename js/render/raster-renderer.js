@@ -7,6 +7,7 @@
 
 import * as THREE from 'three';
 import { PostProcessingManager, POST_PRESETS } from './post-processing.js';
+import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
 
 export class RasterRenderer {
   /**
@@ -284,12 +285,17 @@ export class RasterRenderer {
     } = options;
 
     if (!this.renderer || !sc || !cam) return '';
+    if (this.engine?.viewportGovernor?.isNavigating && typeof this.engine.viewportGovernor.settleNow === 'function') {
+      this.engine.viewportGovernor.settleNow(false);
+    }
 
     const origSize = new THREE.Vector2();
     this.renderer.getSize(origSize);
     const origPixelRatio = typeof this.renderer.getPixelRatio === 'function' ? this.renderer.getPixelRatio() : 1;
     const origPreset = this.preset;
     const origAspect = cam.aspect;
+    const origFov = cam.fov;
+    const origView = cam.view ? { ...cam.view } : null;
     const origOrthoLeft = cam.left;
     const origOrthoRight = cam.right;
     const origBackground = sc.background;
@@ -297,7 +303,6 @@ export class RasterRenderer {
     const origClearColor = typeof this.renderer.getClearColor === 'function'
       ? this.renderer.getClearColor(new THREE.Color())
       : null;
-
     const targetWidth = Math.max(1, Math.floor(width || origSize.x || 1));
     const targetHeight = Math.max(1, Math.floor(height || origSize.y || 1));
     const hasExplicitSize = Boolean(width || height);
@@ -310,6 +315,7 @@ export class RasterRenderer {
 
       if (transparent) {
         sc.background = null;
+        this.postProcessing?.setDofSuppressed?.(true);
         if (typeof this.renderer.setClearAlpha === 'function') {
           this.renderer.setClearAlpha(0);
         }
@@ -325,8 +331,7 @@ export class RasterRenderer {
         }
         const nextAspect = targetWidth / targetHeight;
         if (cam.isPerspectiveCamera) {
-          cam.aspect = nextAspect;
-          cam.updateProjectionMatrix();
+          applyCameraProjectionForAspect(cam, nextAspect);
         } else if (cam.isOrthographicCamera && Number.isFinite(cam.top) && Number.isFinite(cam.bottom)) {
           const halfH = Math.abs(cam.top - cam.bottom) * 0.5;
           const midX = (origOrthoLeft + origOrthoRight) * 0.5;
@@ -348,6 +353,8 @@ export class RasterRenderer {
     } finally {
       if (transparent) {
         sc.background = origBackground;
+        this.postProcessing?.setDofSuppressed?.(false);
+        this.postProcessing?._syncDofWithCamera?.(cam);
         if (typeof this.renderer.setClearColor === 'function' && origClearColor) {
           this.renderer.setClearColor(origClearColor, origClearAlpha);
         } else if (typeof this.renderer.setClearAlpha === 'function') {
@@ -364,6 +371,8 @@ export class RasterRenderer {
         }
         if (cam.isPerspectiveCamera) {
           cam.aspect = origAspect;
+          cam.fov = origFov;
+          cam.view = origView;
           cam.updateProjectionMatrix();
         } else if (cam.isOrthographicCamera) {
           cam.left = origOrthoLeft;

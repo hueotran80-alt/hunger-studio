@@ -498,4 +498,58 @@ await test('15. Copilot LIVE studio.batchToInstances detaches stale TransformCon
   assert.strictEqual(srcB.parent, sm.rootContainer, 'Undo restores source B');
 });
 
+await test('16. Agent API material.setMap rejects non-zero normal map rotation cleanly', async () => {
+  const prevDoc = globalThis.document;
+  const prevObs = globalThis.MutationObserver;
+  const prevWin = globalThis.window;
+  const fakeEl = () => ({
+    id: '', className: '', textContent: '', style: {}, children: [], dataset: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+  });
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} };
+  globalThis.document = {
+    createElement: fakeEl,
+    head: fakeEl(),
+    body: fakeEl(),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  try {
+    const { createAgent } = await import('../js/agent/agent-api.js');
+    const texStub = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, THREE.RGBAFormat);
+    const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ normalMap: texStub }));
+    const sc = new THREE.Scene();
+    const sm = new SceneManager(sc, new THREE.PerspectiveCamera());
+    sm.addObject(box);
+    const agent = await createAgent({
+      engine: { scene: sc, camera: new THREE.PerspectiveCamera(), renderer: { domElement: { width: 64, height: 64 } }, requestRender() {}, markShadowDirty() {} },
+      sceneManager: sm,
+    });
+    const listRes = await agent.scene.find({ name: box.name });
+    const id = listRes.data?.[0]?.agentId;
+    assert.ok(id, 'Agent must index box');
+    const infoRes = await agent.scene.info(id);
+    const texId = infoRes.data?.materials?.[0]?.maps?.normal?.textureId;
+    assert.ok(texId, 'Agent must index normalMap textureId');
+    const rotErr = await agent.material.setMap(id, 'normal', texId, { rotation: 0.5 });
+    assert.equal(rotErr.ok, false, 'Non-zero normal rotation must fail validation');
+    assert.match(rotErr.error?.message || '', /Normal map rotation/);
+    const rotOk = await agent.material.setMap(id, 'normal', texId, { rotation: 0 });
+    assert.equal(rotOk.ok, true, 'Zero normal rotation must succeed');
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevObs === undefined) delete globalThis.MutationObserver;
+    else globalThis.MutationObserver = prevObs;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
 console.log(`ALL ${passed} ROUND-5 P1 HARDENING TESTS PASSED`);

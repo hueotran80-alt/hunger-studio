@@ -10,6 +10,7 @@ const workerCode = [
     .replace("from '../../vendor/three/three.module.js'", `from '${pathToFileURL(resolve('vendor/three/three.module.js')).href}'`)
     .replace("from '../core/geometry/parametric-cad.js'", `from '${pathToFileURL(resolve('js/core/geometry/parametric-cad.js')).href}'`)
     .replace("from '../core/scene-budget.js'", `from '${pathToFileURL(resolve('js/core/scene-budget.js')).href}'`)
+    .replace("from '../core/pbr-calibrator.js'", `from '${pathToFileURL(resolve('js/core/pbr-calibrator.js')).href}'`)
     .replace(/\bself\b/g, 'globalThis')
     .replace('const send = globalThis.postMessage.bind(globalThis);', 'const send = message => parentPort.postMessage(message);'),
   "parentPort.on('message', data => globalThis.onmessage({ data }));"
@@ -55,6 +56,21 @@ await test('agent.exec still executes supported scene scripts', async () => {
     return studio.getObject('ExecSafeCube').name;
   `);
   assert.equal(result, 'ExecSafeCube');
+});
+
+await test('agent.exec exposes pure PBR calibration and read-only material validation', async () => {
+  const result = await runWorker(`
+    const pbr = studio.calibratePBR({ baseColor: '#f7cfbf', metalness: 0.85, roughness: 0.25, ior: 1.5 });
+    const material = new THREE.MeshPhysicalMaterial({ color: pbr.spec.baseColor, metalness: pbr.spec.metalness, roughness: pbr.spec.roughness, ior: pbr.spec.ior });
+    const cube = studio.addCube({ name: 'ExecCalibratedCube' });
+    cube.material = material;
+    const qa = studio.validatePBRMaterial(cube);
+    return { ok: pbr.ok, metalness: pbr.spec.metalness, qaOk: qa.ok, qaErrors: qa.errors, checks: qa.checks };
+  `);
+  assert.equal(result.ok, true);
+  assert.equal(result.metalness, 1);
+  assert.equal(result.qaOk, true, JSON.stringify(result.qaErrors));
+  assert.ok(result.checks >= 10);
 });
 
 await test('agent.exec supports Phase-2 CAD, Curve, Instancing, Budget & queued PBR/Boolean/Export parity', async () => {

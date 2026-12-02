@@ -887,13 +887,18 @@ export class BlenderModelingSuite {
     const selected = this.sceneManager.getSelectedObjects();
     if (selected.length === 0) return;
     const mode = typeof smooth === 'string' ? smooth : (smooth ? 'smooth' : 'flat');
-    selected.forEach((obj) => {
-      obj.traverse?.((child) => {
-        if (child.isMesh) {
-          setMeshShading(child, mode, { angleDeg, sceneManager: this.sceneManager });
-        }
+    this.sceneManager.beginBatch?.(`Set Shading: ${mode}`);
+    try {
+      selected.forEach((obj) => {
+        obj.traverse?.((child) => {
+          if (child.isMesh) {
+            setMeshShading(child, mode, { angleDeg, sceneManager: this.sceneManager });
+          }
+        });
       });
-    });
+    } finally {
+      this.sceneManager.endBatch?.();
+    }
     window.inspector?.render?.();
     this.sceneManager.requestRender();
   }
@@ -905,13 +910,18 @@ export class BlenderModelingSuite {
   recalculateSelectedNormals(inside = false) {
     const selected = this.sceneManager.getSelectedObjects();
     if (selected.length === 0) return;
-    selected.forEach((obj) => {
-      obj.traverse?.((child) => {
-        if (child.isMesh) {
-          recalculateMeshNormals(child, inside);
-        }
+    this.sceneManager.beginBatch?.(inside ? 'Recalculate Normals Inside' : 'Recalculate Normals Outside');
+    try {
+      selected.forEach((obj) => {
+        obj.traverse?.((child) => {
+          if (child.isMesh) {
+            recalculateMeshNormals(child, inside, { sceneManager: this.sceneManager });
+          }
+        });
       });
-    });
+    } finally {
+      this.sceneManager.endBatch?.();
+    }
     window.inspector?.render?.();
     this.sceneManager.requestRender();
   }
@@ -920,7 +930,7 @@ export class BlenderModelingSuite {
     // Edit Mode: flip the mesh being edited and resync its topology/markers.
     const em = this.editMode;
     if (em?.isActive && em.targetMesh?.isMesh) {
-      flipMeshNormals(em.targetMesh);
+      flipMeshNormals(em.targetMesh, { sceneManager: this.sceneManager });
       em._buildTopology(em.targetMesh);
       em.updateVisuals();
       window.inspector?.render?.();
@@ -930,13 +940,18 @@ export class BlenderModelingSuite {
 
     const selected = this.sceneManager.getSelectedObjects();
     if (selected.length === 0) return;
-    selected.forEach((obj) => {
-      obj.traverse?.((child) => {
-        if (child.isMesh) {
-          flipMeshNormals(child);
-        }
+    this.sceneManager.beginBatch?.('Flip Normals');
+    try {
+      selected.forEach((obj) => {
+        obj.traverse?.((child) => {
+          if (child.isMesh) {
+            flipMeshNormals(child, { sceneManager: this.sceneManager });
+          }
+        });
       });
-    });
+    } finally {
+      this.sceneManager.endBatch?.();
+    }
     window.inspector?.render?.();
     this.sceneManager.requestRender();
   }

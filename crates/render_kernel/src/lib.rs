@@ -22,7 +22,7 @@ use post::AOV_STRIDE;
 use tex::TexStore;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
-pub const MAT_STRIDE: usize = 32;
+pub const MAT_STRIDE: usize = 56;
 pub const LIGHT_STRIDE: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -50,6 +50,30 @@ pub struct Material {
     pub anisotropy: f32,
     pub subsurface: f32,
     pub uv_repeat: [f32; 2],
+    pub alpha_cutoff: f32,
+    pub specular_intensity: f32,
+    pub specular_color: V3,
+    pub iridescence: f32,
+    pub iridescence_ior: f32,
+    pub iridescence_thickness: f32,
+    pub thickness: f32,
+    pub ao_tex: i32,
+    pub ao_intensity: f32,
+    pub ao_factor: f32,
+    pub trans_tex: i32,
+    pub clearcoat_tex: i32,
+    pub alpha_tex: i32,
+    pub spec_tex: i32,
+    pub clearcoat_rough_tex: i32,
+    pub clearcoat_normal_tex: i32,
+    pub light_tex: i32,
+    pub light_intensity: f32,
+    pub sheen_color_tex: i32,
+    pub sheen_rough_tex: i32,
+    pub irid_tex: i32,
+    pub thickness_tex: i32,
+    pub spec_color_tex: i32,
+    pub irid_thick_tex: i32,
 }
 
 impl Default for Material {
@@ -78,6 +102,30 @@ impl Default for Material {
             anisotropy: 0.0,
             subsurface: 0.0,
             uv_repeat: [1.0, 1.0],
+            alpha_cutoff: 0.0,
+            specular_intensity: 1.0,
+            specular_color: V3::ONE,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness: 400.0,
+            thickness: 0.0,
+            ao_tex: -1,
+            ao_intensity: 1.0,
+            ao_factor: 1.0,
+            trans_tex: -1,
+            clearcoat_tex: -1,
+            alpha_tex: -1,
+            spec_tex: -1,
+            clearcoat_rough_tex: -1,
+            clearcoat_normal_tex: -1,
+            light_tex: -1,
+            light_intensity: 1.0,
+            sheen_color_tex: -1,
+            sheen_rough_tex: -1,
+            irid_tex: -1,
+            thickness_tex: -1,
+            spec_color_tex: -1,
+            irid_thick_tex: -1,
         }
     }
 }
@@ -130,6 +178,8 @@ pub struct Scene {
     pub bg: V3,
     pub vol: Volume,
     pub eps: f32,
+    pub uv1s: Vec<[[f32; 2]; 3]>,
+    pub vcols: Vec<[u32; 3]>,
     pub shader_progs: Vec<Option<node_vm::ShaderProgram>>,
     // Emissive mesh NEE data (BVH-reordered tri indices).
     emissive_tris: Vec<u32>,
@@ -147,10 +197,11 @@ pub struct Scene {
     prev_spp: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct RenderParams {
     pub spp: u32,
     pub seed: u32,
+    pub sample_offset: u32,
     pub max_bounces: u32,
     pub clamp: f32,
     pub adaptive_threshold: f32,
@@ -254,10 +305,25 @@ fn hg_sample(d: V3, g: f32, u1: f32, u2: f32) -> V3 {
     (t1 * (sin_t * phi.cos()) + t2 * (sin_t * phi.sin()) + d * cos_t).norm()
 }
 
+#[inline]
+fn eval_iridescence(vh: f32, ior: f32, thickness_nm: f32) -> V3 {
+    let sin2_t = (1.0 - vh * vh) / (ior * ior).max(1.0);
+    let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+    let opd = 2.0 * ior * thickness_nm.max(50.0) * cos_t;
+    v3(
+        0.5 + 0.5 * (2.0 * PI * opd / 650.0).cos(),
+        0.5 + 0.5 * (2.0 * PI * opd / 510.0).cos(),
+        0.5 + 0.5 * (2.0 * PI * opd / 475.0).cos(),
+    )
+}
+
 pub(crate) struct Shade {
     pub(crate) n: V3,
     pub(crate) t1: V3,
     pub(crate) t2: V3,
+    pub(crate) n_cc: V3,
+    pub(crate) t1_cc: V3,
+    pub(crate) t2_cc: V3,
     pub(crate) base: V3,
     pub(crate) metal: f32,
     pub(crate) ax: f32,
@@ -270,12 +336,16 @@ pub(crate) struct Shade {
     pub(crate) sheen_rough: f32,
     pub(crate) sheen_color: V3,
     pub(crate) subsurface: f32,
+    pub(crate) iridescence: f32,
+    pub(crate) iridescence_ior: f32,
+    pub(crate) iridescence_thickness: f32,
+    pub(crate) ao: f32,
     pub(crate) ps: f32,
     pub(crate) p_cc: f32,
 }
 
 impl Shade {
-    pub(crate) fn new(m: &Material, n: V3, t1: V3, t2: V3, v: V3) -> Shade {
+    pub(crate) fn new(m: &Material, n: V3, t1: V3, t2: V3, n_cc: V3, v: V3) -> Shade {
         let rough = m.rough.clamp(0.04, 1.0);
         let alpha = rough * rough;
         let aniso = m.anisotropy.clamp(-0.95, 0.95);
@@ -286,9 +356,11 @@ impl Shade {
             ((alpha * aspect).max(1e-3), (alpha / aspect).max(1e-3))
         };
         let f0d = ((m.ior - 1.0) / (m.ior + 1.0)).powi(2);
-        let f0 = V3::splat(f0d).lerp(m.base, m.metal);
+        let f0_spec = (m.specular_color * f0d * m.specular_intensity.clamp(0.0, 2.0)).clamp(0.0, 1.0);
+        let f0 = f0_spec.lerp(m.base, m.metal);
         let nv = n.dot(v).max(1e-4);
-        let f_coat = m.clearcoat * schlick_scalar(0.04, nv);
+        let nv_cc = n_cc.dot(v).max(1e-4);
+        let f_coat = m.clearcoat * schlick_scalar(0.04, nv_cc);
         let kd_w = (1.0 - m.metal) * m.base.lum() * (1.0 - schlick(f0, nv).lum()) * (1.0 - f_coat);
         let ks_w = schlick(f0, nv).lum() * (1.0 - f_coat);
         let cc_w = f_coat;
@@ -305,11 +377,17 @@ impl Shade {
         let alpha_eff = (ax * ay).sqrt().clamp(0.0, 1.0);
         let ess = (1.0 / (1.0 + alpha_eff * (1.35 + 0.85 * (1.0 - nv).powf(1.5)))).clamp(0.28, 1.0);
         let ms_comp = V3::ONE + f0 * ((1.0 / ess) - 1.0);
+        let (t1_cc, t2_cc) = if n_cc.dot(n) > 0.9999 { (t1, t2) } else { basis(n_cc) };
         Shade {
-            n, t1, t2, base: m.base, metal: m.metal, ax, ay, f0, ms_comp,
+            n, t1, t2, n_cc, t1_cc, t2_cc, base: m.base, metal: m.metal, ax, ay, f0, ms_comp,
             clearcoat: m.clearcoat, alpha_cc,
             sheen: m.sheen, sheen_rough: m.sheen_rough, sheen_color: m.sheen_color,
-            subsurface: m.subsurface, ps, p_cc,
+            subsurface: m.subsurface,
+            iridescence: m.iridescence.clamp(0.0, 1.0),
+            iridescence_ior: m.iridescence_ior.max(1.0),
+            iridescence_thickness: m.iridescence_thickness,
+            ao: m.ao_factor.clamp(0.0, 1.0),
+            ps, p_cc,
         }
     }
 
@@ -318,14 +396,20 @@ impl Shade {
         v3(w.dot(self.t1), w.dot(self.t2), w.dot(self.n))
     }
 
+    #[inline]
+    fn to_local_cc(&self, w: V3) -> V3 {
+        v3(w.dot(self.t1_cc), w.dot(self.t2_cc), w.dot(self.n_cc))
+    }
+
     fn eval(&self, l: V3, v: V3) -> V3 {
         let nl = self.n.dot(l);
         let nv = self.n.dot(v);
         if nl <= 0.0 || nv <= 0.0 {
-            // Subsurface wrap lighting on backface when subsurface > 0
+            // Subsurface wrap lighting on backface when subsurface > 0 (energy balanced with front diffuse)
             if self.subsurface > 0.0 && nv > 0.0 && nl > -0.5 {
                 let wrap = ((nl + 0.5) / 1.5).max(0.0);
-                return self.base * (self.subsurface * (1.0 - self.metal) * wrap / PI);
+                let kd = V3::ONE - schlick(self.f0, nv);
+                return self.base.mulv(kd) * (self.subsurface * (1.0 - self.metal) * self.ao * wrap / PI);
             }
             return V3::ZERO;
         }
@@ -335,22 +419,37 @@ impl Shade {
         let vl = self.to_local(v);
         let ll = self.to_local(l);
         let hl = self.to_local(h);
-        let f = schlick(self.f0, vh);
+        let mut f = schlick(self.f0, vh);
+        if self.iridescence > 0.0 {
+            let irid = eval_iridescence(vh, self.iridescence_ior, self.iridescence_thickness);
+            f = f.lerp(irid.max(f), self.iridescence);
+        }
         let spec = f.mulv(self.ms_comp) * (ggx_d_aniso(hl, self.ax, self.ay) * smith_g1_aniso(vl, self.ax, self.ay) * smith_g1_aniso(ll, self.ax, self.ay) / (4.0 * nv * nl));
         let kd = V3::ONE - schlick(self.f0, nv);
-        let mut diff = self.base.mulv(kd) * ((1.0 - self.metal) / PI);
+        let sss_front = 1.0 - self.subsurface.clamp(0.0, 1.0) * (1.0 / 6.0);
+        let mut diff = self.base.mulv(kd) * ((1.0 - self.metal) * self.ao * sss_front / PI);
         if self.sheen > 0.0 {
+            let sheen_atten = 1.0 - (self.sheen * self.sheen_color.maxc() * 0.45).clamp(0.0, 0.9);
             let s_val = charlie_d(nh, self.sheen_rough) / (4.0 * (nl + nv - nl * nv).max(0.1));
-            diff = diff + self.sheen_color * (self.sheen * s_val);
+            diff = diff * sheen_atten + self.sheen_color * (self.sheen * s_val);
         }
         let base_bsdf = diff + spec;
         if self.clearcoat > 0.0 {
-            let fc = self.clearcoat * schlick_scalar(0.04, vh);
-            let coat = ggx_d_aniso(hl, self.alpha_cc, self.alpha_cc)
-                * smith_g1_aniso(vl, self.alpha_cc, self.alpha_cc)
-                * smith_g1_aniso(ll, self.alpha_cc, self.alpha_cc)
-                / (4.0 * nv * nl);
-            return base_bsdf * (1.0 - self.clearcoat * schlick_scalar(0.04, nv)) + V3::splat(fc * coat);
+            let nl_cc = self.n_cc.dot(l);
+            let nv_cc = self.n_cc.dot(v);
+            if nl_cc > 0.0 && nv_cc > 0.0 {
+                let fc = self.clearcoat * schlick_scalar(0.04, vh);
+                let vl_cc = self.to_local_cc(v);
+                let ll_cc = self.to_local_cc(l);
+                let hl_cc = self.to_local_cc(h);
+                let coat = ggx_d_aniso(hl_cc, self.alpha_cc, self.alpha_cc)
+                    * smith_g1_aniso(vl_cc, self.alpha_cc, self.alpha_cc)
+                    * smith_g1_aniso(ll_cc, self.alpha_cc, self.alpha_cc)
+                    / (4.0 * nv_cc * nl_cc);
+                let cc_ratio = (nl_cc / nl.max(0.05)).min(4.0);
+                return base_bsdf * (1.0 - self.clearcoat * schlick_scalar(0.04, nv_cc)) + V3::splat(fc * coat * cc_ratio);
+            }
+            return base_bsdf * (1.0 - self.clearcoat * schlick_scalar(0.04, nv));
         }
         base_bsdf
     }
@@ -365,10 +464,14 @@ impl Shade {
         let spec = ggx_d_aniso(hl, self.ax, self.ay) * smith_g1_aniso(vl, self.ax, self.ay) / (4.0 * nv);
         let mut p = self.ps * spec + (1.0 - self.ps - self.p_cc).max(0.0) * nl / PI;
         if self.p_cc > 0.0 {
-            let cc = ggx_d_aniso(hl, self.alpha_cc, self.alpha_cc)
-                * smith_g1_aniso(vl, self.alpha_cc, self.alpha_cc)
-                / (4.0 * nv);
-            p += self.p_cc * cc;
+            let nl_cc = self.n_cc.dot(l);
+            let nv_cc = self.n_cc.dot(v);
+            if nl_cc > 0.0 && nv_cc > 0.0 {
+                let cc = ggx_d_aniso(self.to_local_cc(h), self.alpha_cc, self.alpha_cc)
+                    * smith_g1_aniso(self.to_local_cc(v), self.alpha_cc, self.alpha_cc)
+                    / (4.0 * nv_cc);
+                p += self.p_cc * cc;
+            }
         }
         p
     }
@@ -390,6 +493,8 @@ impl Scene {
             bg: V3::ZERO,
             vol: Volume::default(),
             eps,
+            uv1s: Vec::new(),
+            vcols: Vec::new(),
             shader_progs: Vec::new(),
             emissive_tris: Vec::new(),
             emissive_cdf: Vec::new(),
@@ -505,12 +610,17 @@ impl Scene {
                     if pcam.ortho {
                         (to_p.dot(pcam.right) / r_len2, to_p.dot(pcam.up) / u_len2, false)
                     } else {
-                        let z = to_p.dot(pcam.fwd);
+                        let f0 = pcam.fwd
+                            - pcam.right * (pcam.fwd.dot(pcam.right) / r_len2)
+                            - pcam.up * (pcam.fwd.dot(pcam.up) / u_len2);
+                        let f0_len2 = f0.dot(f0).max(1e-8);
+                        let z = to_p.dot(f0) / f0_len2;
                         if z <= 1e-4 {
                             out_mean[ci * 4..ci * 4 + 4].copy_from_slice(&cur_mean[ci * 4..ci * 4 + 4]);
                             continue;
                         }
-                        (to_p.dot(pcam.right) / (z * r_len2), to_p.dot(pcam.up) / (z * u_len2), false)
+                        let d_rel = to_p / z - pcam.fwd;
+                        (d_rel.dot(pcam.right) / r_len2, d_rel.dot(pcam.up) / u_len2, false)
                     }
                 } else {
                     out_mean[ci * 4..ci * 4 + 4].copy_from_slice(&cur_mean[ci * 4..ci * 4 + 4]);
@@ -622,51 +732,150 @@ impl Scene {
         self.mats.get(i as usize).copied().unwrap_or_default()
     }
 
-    fn eval_material_hit(&self, attr: &TriAttr, u_bary: f32, v_bary: f32, ng: V3, mut ns: V3, view_dir: V3) -> (Material, V3, V3, V3) {
-        let mut m = self.material(attr.mat);
+    #[inline]
+    fn tri_uvs(&self, tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, repeat: [f32; 2]) -> ((f32, f32), (f32, f32)) {
         let w0 = 1.0 - u_bary - v_bary;
-        let raw_u = attr.uv0[0] * w0 + attr.uv1[0] * u_bary + attr.uv2[0] * v_bary;
-        let raw_v = attr.uv0[1] * w0 + attr.uv1[1] * u_bary + attr.uv2[1] * v_bary;
-        let u = raw_u * m.uv_repeat[0];
-        let v = raw_v * m.uv_repeat[1];
+        let uv0 = (
+            (attr.uv0[0] * w0 + attr.uv1[0] * u_bary + attr.uv2[0] * v_bary) * repeat[0],
+            (attr.uv0[1] * w0 + attr.uv1[1] * u_bary + attr.uv2[1] * v_bary) * repeat[1],
+        );
+        let uv1 = if let Some(u1) = self.uv1s.get(tri_idx) {
+            (
+                (u1[0][0] * w0 + u1[1][0] * u_bary + u1[2][0] * v_bary) * repeat[0],
+                (u1[0][1] * w0 + u1[1][1] * u_bary + u1[2][1] * v_bary) * repeat[1],
+            )
+        } else {
+            uv0
+        };
+        (uv0, uv1)
+    }
 
-        if let Some(c) = self.textures.sample(m.base_tex, u, v) {
+    #[inline]
+    fn unpack_vcol(word: u32) -> V3 {
+        let inv = 1.0 / 255.0;
+        v3(
+            (word & 0xFF) as f32 * inv,
+            ((word >> 8) & 0xFF) as f32 * inv,
+            ((word >> 16) & 0xFF) as f32 * inv,
+        )
+    }
+
+    pub(crate) fn eval_material_hit(&self, tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, ng: V3, mut ns: V3, view_dir: V3) -> (Material, V3, V3, V3, V3) {
+        let mut m = self.material(attr.mat);
+        let (uv0, uv1) = self.tri_uvs(tri_idx, attr, u_bary, v_bary, m.uv_repeat);
+
+        if let Some(vc) = self.vcols.get(tri_idx) {
+            if vc[0] != 0xFFFF_FFFF || vc[1] != 0xFFFF_FFFF || vc[2] != 0xFFFF_FFFF {
+                let w0 = 1.0 - u_bary - v_bary;
+                let c = Self::unpack_vcol(vc[0]) * w0 + Self::unpack_vcol(vc[1]) * u_bary + Self::unpack_vcol(vc[2]) * v_bary;
+                m.base = m.base.mulv(c);
+            }
+        }
+        if let Some(c) = self.textures.sample_pair(m.base_tex, uv0, uv1) {
             m.base = m.base.mulv(v3(c[0], c[1], c[2]));
             m.opacity *= c[3];
         }
-        if let Some(c) = self.textures.sample(m.rough_tex, u, v) {
+        if let Some(c) = self.textures.sample_pair(m.rough_tex, uv0, uv1) {
             m.rough *= c[1]; // glTF G channel
         }
-        if let Some(c) = self.textures.sample(m.metal_tex, u, v) {
+        if let Some(c) = self.textures.sample_pair(m.metal_tex, uv0, uv1) {
             m.metal *= c[2]; // glTF B channel
         }
-        if let Some(c) = self.textures.sample_rgb(m.emit_tex, u, v) {
+        if let Some(c) = self.textures.sample_rgb_pair(m.emit_tex, uv0, uv1) {
             m.emit = m.emit.mulv(c);
         }
+        if let Some(c) = self.textures.sample_pair(m.ao_tex, uv0, uv1) {
+            let ao = 1.0 - m.ao_intensity.clamp(0.0, 1.0) * (1.0 - c[0]);
+            m.ao_factor *= ao.clamp(0.0, 1.0);
+        }
+        if let Some(c) = self.textures.sample_pair(m.trans_tex, uv0, uv1) {
+            m.trans *= c[0];
+        }
+        if let Some(c) = self.textures.sample_pair(m.clearcoat_tex, uv0, uv1) {
+            m.clearcoat *= c[0];
+        }
+        if let Some(c) = self.textures.sample_pair(m.clearcoat_rough_tex, uv0, uv1) {
+            m.clearcoat_rough *= c[1];
+        }
+        if let Some(c) = self.textures.sample_pair(m.alpha_tex, uv0, uv1) {
+            m.opacity *= c[1];
+        }
+        if let Some(c) = self.textures.sample_pair(m.spec_tex, uv0, uv1) {
+            m.specular_intensity *= c[3];
+        }
+        if let Some(c) = self.textures.sample_rgb_pair(m.spec_color_tex, uv0, uv1) {
+            m.specular_color = m.specular_color.mulv(c);
+        }
+        if let Some(c) = self.textures.sample_rgb_pair(m.sheen_color_tex, uv0, uv1) {
+            m.sheen_color = m.sheen_color.mulv(c);
+        }
+        if let Some(c) = self.textures.sample_pair(m.sheen_rough_tex, uv0, uv1) {
+            m.sheen_rough = (m.sheen_rough * c[3]).clamp(0.04, 1.0);
+        }
+        if let Some(c) = self.textures.sample_pair(m.irid_tex, uv0, uv1) {
+            m.iridescence = (m.iridescence * c[0]).clamp(0.0, 1.0);
+        }
+        if let Some(c) = self.textures.sample_pair(m.irid_thick_tex, uv0, uv1) {
+            m.iridescence_thickness = (m.iridescence_thickness * c[1]).max(50.0);
+        }
+        if let Some(c) = self.textures.sample_pair(m.thickness_tex, uv0, uv1) {
+            m.thickness = (m.thickness * c[1]).max(0.0);
+        }
+        if let Some(c) = self.textures.sample_rgb_pair(m.light_tex, uv0, uv1) {
+            let lm = m.base.mulv(c) * ((1.0 - m.metal.clamp(0.0, 1.0)) * m.light_intensity.max(0.0));
+            m.emit = m.emit + lm;
+        }
 
-        // Compute orthonormal tangent frame around ns.
-        let (mut t1, mut t2) = if attr.tangent.dot(attr.tangent) > 1e-6 {
+        // Compute orthonormal tangent frame around ns, preserving geometric UV tangent orientation.
+        let has_geo_tan = attr.tangent.dot(attr.tangent) > 1e-6;
+        let b_sign_geo = if has_geo_tan { attr.b_sign } else { 1.0 };
+        let (t1_base, t2_base) = if has_geo_tan {
             let t = (attr.tangent - ns * ns.dot(attr.tangent)).norm();
-            let b = ns.cross(t) * attr.b_sign;
+            let b = ns.cross(t) * b_sign_geo;
             (t, b)
         } else {
             basis(ns)
         };
+        let ns_base = ns;
+        let t1_geo = t1_base;
+        let mut t1 = t1_base;
+        let mut t2 = t2_base;
 
-        if let Some(nt) = self.textures.sample_rgb(m.normal_tex, u, v) {
+        let reortho = |new_n: V3| -> (V3, V3) {
+            if has_geo_tan {
+                let to = t1_geo - new_n * new_n.dot(t1_geo);
+                if to.dot(to) > 1e-6 {
+                    let nt1 = to.norm();
+                    return (nt1, new_n.cross(nt1) * b_sign_geo);
+                }
+            }
+            basis(new_n)
+        };
+
+        if let Some(nt) = self.textures.sample_rgb_pair(m.normal_tex, uv0, uv1) {
             let nx = (nt.x * 2.0 - 1.0) * m.normal_scale;
             let ny = (nt.y * 2.0 - 1.0) * m.normal_scale;
             let nz = (nt.z * 2.0 - 1.0).max(0.05);
             let mapped = (t1 * nx + t2 * ny + ns * nz).norm();
             // Keep perturbed normal in the geometric front hemisphere.
             ns = if mapped.dot(ng) > 0.05 { mapped } else { (mapped + ng * 0.25).norm() };
-            let (nt1, nt2) = basis(ns);
+            let (nt1, nt2) = reortho(ns);
             t1 = nt1;
             t2 = nt2;
         }
 
+        let n_cc = if let Some(cnt) = self.textures.sample_rgb_pair(m.clearcoat_normal_tex, uv0, uv1) {
+            let nx = (cnt.x * 2.0 - 1.0) * m.normal_scale;
+            let ny = (cnt.y * 2.0 - 1.0) * m.normal_scale;
+            let nz = (cnt.z * 2.0 - 1.0).max(0.05);
+            let mapped = (t1_base * nx + t2_base * ny + ns_base * nz).norm();
+            if mapped.dot(ng) > 0.05 { mapped } else { (mapped + ng * 0.25).norm() }
+        } else {
+            ns
+        };
+
         if let Some(Some(prog)) = self.shader_progs.get(attr.mat as usize) {
-            if let Some(vo) = node_vm::eval_graph(prog, raw_u, raw_v, raw_u, raw_v, ns, t1, t2, view_dir, &self.textures) {
+            if let Some(vo) = node_vm::eval_graph(prog, uv0.0, uv0.1, uv1.0, uv1.1, ns, t1, t2, view_dir, &self.textures) {
                 if vo.has_base { m.base = vo.base; }
                 if vo.has_metal { m.metal = vo.metal; }
                 if vo.has_rough { m.rough = vo.rough; }
@@ -674,13 +883,13 @@ impl Scene {
                 if vo.has_opacity { m.opacity = vo.opacity; }
                 if vo.has_normal {
                     ns = if vo.normal.dot(ng) > 0.05 { vo.normal } else { (vo.normal + ng * 0.25).norm() };
-                    let (nt1, nt2) = basis(ns);
+                    let (nt1, nt2) = reortho(ns);
                     t1 = nt1;
                     t2 = nt2;
                 }
             }
         }
-        (m, ns, t1, t2)
+        (m, ns, n_cc, t1, t2)
     }
 
     fn eval_light_sample(&self, p: V3, l: &Light, r1: f32, r2: f32) -> Option<(V3, f32, V3, f32)> {
@@ -721,7 +930,7 @@ impl Scene {
                 };
                 let t = ((cos_theta - cos_outer) / (cos_inner - cos_outer)).clamp(0.0, 1.0);
                 let atten = t * t * (3.0 - 2.0 * t);
-                let decay = if l.area_u.y > 0.0 { l.area_u.y } else { 2.0 };
+                let decay = if l.area_u.y < 0.0 { 0.0 } else if l.area_u.y > 0.0 { l.area_u.y } else { 2.0 };
                 let dist_atten = if (decay - 2.0).abs() > 1e-3 { 1.0 / dist.powf(decay).max(1e-6) } else { 1.0 / d2 };
                 if l.radius <= 1e-4 {
                     Some((w, dist, l.color * (atten * range_win * dist_atten), 1.0))
@@ -734,7 +943,8 @@ impl Scene {
                     let phi = 2.0 * PI * r2;
                     let sdir = (b1 * (sz * phi.cos()) + b2 * (sz * phi.sin()) + w * cz).norm();
                     let solid = 2.0 * PI * (1.0 - cos_max);
-                    let inv_area = 1.0 / (PI * l.radius * l.radius);
+                    let decay_ratio = if (decay - 2.0).abs() > 1e-3 { dist_atten * d2 } else { 1.0 };
+                    let inv_area = decay_ratio / (PI * l.radius * l.radius);
                     Some((sdir, dist, l.color * (atten * range_win * inv_area), solid))
                 }
             }
@@ -768,7 +978,7 @@ impl Scene {
                 } else {
                     1.0
                 };
-                let decay = if l.area_u.y > 0.0 { l.area_u.y } else { 2.0 };
+                let decay = if l.area_u.y < 0.0 { 0.0 } else if l.area_u.y > 0.0 { l.area_u.y } else { 2.0 };
                 let dist_atten = if (decay - 2.0).abs() > 1e-3 { 1.0 / dist.powf(decay).max(1e-6) } else { 1.0 / d2 };
                 if l.radius <= 1e-4 {
                     Some((w, dist, l.color * (range_win * dist_atten), 1.0))
@@ -781,7 +991,8 @@ impl Scene {
                     let phi = 2.0 * PI * r2;
                     let sdir = (b1 * (sz * phi.cos()) + b2 * (sz * phi.sin()) + w * cz).norm();
                     let solid = 2.0 * PI * (1.0 - cos_max);
-                    let inv_area = 1.0 / (PI * l.radius * l.radius);
+                    let decay_ratio = if (decay - 2.0).abs() > 1e-3 { dist_atten * d2 } else { 1.0 };
+                    let inv_area = decay_ratio / (PI * l.radius * l.radius);
                     Some((sdir, dist, l.color * (range_win * inv_area), solid))
                 }
             }
@@ -808,10 +1019,8 @@ impl Scene {
         let m = self.material(a.mat);
         let mut emit = m.emit;
         if m.emit_tex >= 0 {
-            let w0 = 1.0 - b0 - b1;
-            let u = (a.uv0[0] * w0 + a.uv1[0] * b0 + a.uv2[0] * b1) * m.uv_repeat[0];
-            let v = (a.uv0[1] * w0 + a.uv1[1] * b0 + a.uv2[1] * b1) * m.uv_repeat[1];
-            if let Some(c) = self.textures.sample_rgb(m.emit_tex, u, v) {
+            let (uv0, uv1) = self.tri_uvs(tri_idx as usize, a, b0, b1, m.uv_repeat);
+            if let Some(c) = self.textures.sample_rgb_pair(m.emit_tex, uv0, uv1) {
                 emit = emit.mulv(c);
             }
         }
@@ -819,23 +1028,28 @@ impl Scene {
         Some((tri_idx, lp, ng, emit, area_pdf))
     }
 
-    /// Evaluates shadow ray transmittance supporting colored glass (`trans > 0`) & alpha-cutout (`opacity < 1`).
+    /// Evaluates shadow ray transmittance supporting colored glass (`trans > 0`) & alpha-cutout (`opacity < 1` or `alpha_tex`).
     fn shadow_transmittance(&self, mut o: V3, d: V3, mut tmax: f32) -> V3 {
         let mut tr = V3::ONE;
         for _ in 0..8 {
             let Some(hit) = self.bvh.intersect(o, d, tmax) else { break; };
             let a = &self.bvh.attrs[hit.tri as usize];
             let mut m = self.material(a.mat);
-            if m.base_tex >= 0 || m.opacity < 1.0 {
-                let w0 = 1.0 - hit.u - hit.v;
-                let u = (a.uv0[0] * w0 + a.uv1[0] * hit.u + a.uv2[0] * hit.v) * m.uv_repeat[0];
-                let v = (a.uv0[1] * w0 + a.uv1[1] * hit.u + a.uv2[1] * hit.v) * m.uv_repeat[1];
-                if let Some(c) = self.textures.sample(m.base_tex, u, v) {
+            if m.base_tex >= 0 || m.alpha_tex >= 0 || m.opacity < 1.0 || m.alpha_cutoff > 0.0 {
+                let (uv0, uv1) = self.tri_uvs(hit.tri as usize, a, hit.u, hit.v, m.uv_repeat);
+                if let Some(c) = self.textures.sample_pair(m.base_tex, uv0, uv1) {
                     m.base = m.base.mulv(v3(c[0], c[1], c[2]));
                     m.opacity *= c[3];
                 }
+                if let Some(ca) = self.textures.sample_pair(m.alpha_tex, uv0, uv1) {
+                    m.opacity *= ca[1];
+                }
             }
-            let op = m.opacity.clamp(0.0, 1.0);
+            let op = if m.alpha_cutoff > 0.0 {
+                if m.opacity < m.alpha_cutoff { 0.0 } else { 1.0 }
+            } else {
+                m.opacity.clamp(0.0, 1.0)
+            };
             let pass_trans = m.trans.clamp(0.0, 1.0) * (1.0 - m.metal.clamp(0.0, 1.0));
             if op >= 0.999 && pass_trans <= 0.001 {
                 return V3::ZERO;
@@ -856,9 +1070,11 @@ impl Scene {
     }
 
     /// Direct lighting at a surface point (punctual/spot/area lights, emissive mesh NEE + HDRI with MIS).
-    pub(crate) fn direct(&self, p: V3, sh: &Shade, v: V3, rng: &mut Sampler) -> V3 {
+    pub(crate) fn direct(&self, p: V3, ng: V3, sh: &Shade, v: V3, rng: &mut Sampler) -> V3 {
         let mut sum = V3::ZERO;
-        let origin = p + sh.n * self.eps;
+        let origin_front = p + ng * self.eps;
+        let origin_back = p - ng * self.eps;
+        let min_cos = if sh.subsurface > 0.0 { -0.5 } else { 0.0 };
         if !self.lights.is_empty() {
             let nl = self.lights.len();
             let li = ((rng.f() * nl as f32) as usize).min(nl - 1);
@@ -866,11 +1082,13 @@ impl Scene {
             let (r1, r2) = rng.f2();
             if let Some((dir, dist, radiance, pdf_scale)) = self.eval_light_sample(p, l, r1, r2) {
                 let cos = sh.n.dot(dir);
-                if cos > 0.0 {
+                if cos > min_cos {
+                    let (sh_org, eff_cos) = if cos > 0.0 { (origin_front, cos) } else { (origin_back, 1.0) };
+                    let no_shadow = l.kind != 3 && l.area_u.z > 0.5;
                     let tmax = if dist.is_finite() { dist * 0.999 } else { f32::INFINITY };
-                    let tr_shadow = self.shadow_transmittance(origin, dir, tmax);
+                    let tr_shadow = if no_shadow { V3::ONE } else { self.shadow_transmittance(sh_org, dir, tmax) };
                     if tr_shadow.maxc() > 0.0 {
-                        sum = sum + sh.eval(dir, v).mulv(radiance).mulv(tr_shadow) * (cos * pdf_scale * nl as f32);
+                        sum = sum + sh.eval(dir, v).mulv(radiance).mulv(tr_shadow) * (eff_cos * pdf_scale * nl as f32);
                     }
                 }
             }
@@ -879,19 +1097,20 @@ impl Scene {
             let r_sel = rng.f();
             let (r1, r2) = rng.f2();
             if let Some((_ti, lp, ng_l, emit, area_pdf)) = self.sample_emissive_tri(r_sel, r1, r2) {
-                let to = lp - origin;
+                let to = lp - p;
                 let d2 = to.dot(to);
                 if d2 > 1e-8 {
                     let dist = d2.sqrt();
                     let dir = to / dist;
                     let cos_s = sh.n.dot(dir);
                     let cos_l = (-dir).dot(ng_l).abs();
-                    if cos_s > 0.0 && cos_l > 1e-4 {
-                        let tr_shadow = self.shadow_transmittance(origin, dir, dist * 0.998);
+                    if cos_s > min_cos && cos_l > 1e-4 {
+                        let (sh_org, eff_cos) = if cos_s > 0.0 { (origin_front, cos_s) } else { (origin_back, 1.0) };
+                        let tr_shadow = self.shadow_transmittance(sh_org, dir, dist * 0.998);
                         if tr_shadow.maxc() > 0.0 {
                             let solid_pdf = area_pdf * d2 / cos_l;
                             let w = power(solid_pdf, sh.pdf(dir, v));
-                            sum = sum + sh.eval(dir, v).mulv(emit).mulv(tr_shadow) * (cos_s * w / solid_pdf);
+                            sum = sum + sh.eval(dir, v).mulv(emit).mulv(tr_shadow) * (eff_cos * w / solid_pdf);
                         }
                     }
                 }
@@ -901,11 +1120,12 @@ impl Scene {
             let (r1, r2) = rng.f2();
             if let Some((dir, rad, pdf)) = self.env.sample(r1, r2) {
                 let cos = sh.n.dot(dir);
-                if cos > 0.0 {
-                    let tr_shadow = self.shadow_transmittance(origin, dir, f32::INFINITY);
+                if cos > min_cos {
+                    let (sh_org, eff_cos) = if cos > 0.0 { (origin_front, cos) } else { (origin_back, 1.0) };
+                    let tr_shadow = self.shadow_transmittance(sh_org, dir, f32::INFINITY);
                     if tr_shadow.maxc() > 0.0 {
                         let w = power(pdf, sh.pdf(dir, v));
-                        sum = sum + sh.eval(dir, v).mulv(rad).mulv(tr_shadow) * (cos * w / pdf);
+                        sum = sum + sh.eval(dir, v).mulv(rad).mulv(tr_shadow) * (eff_cos * w / pdf);
                     }
                 }
             }
@@ -956,6 +1176,7 @@ impl Scene {
         let mut last_pdf = 0.0f32;
         let mut specular = true;
         let mut inside_trans = false;
+        let mut medium_sigma = V3::ZERO;
 
         loop {
             guard += 1;
@@ -978,10 +1199,11 @@ impl Scene {
                     thr = thr.mulv(self.vol.color);
                     rad = rad + thr.mulv(self.direct_volume(vp, d, rng));
                     let (u1, u2) = rng.f2();
+                    let prev_d = d;
                     d = hg_sample(d, self.vol.anisotropy, u1, u2);
                     o = vp;
                     specular = false;
-                    last_pdf = hg_phase(1.0, self.vol.anisotropy);
+                    last_pdf = hg_phase(prev_d.dot(d), self.vol.anisotropy);
                     bounce += 1;
                     continue;
                 }
@@ -1000,8 +1222,7 @@ impl Scene {
                     }
                 } else {
                     let w = if specular || !self.env.has_image() { 1.0 } else { power(last_pdf, self.env.pdf(d)) };
-                    let tr = if self.vol.density > 0.0 { (-self.vol.density * self.vol.max_dist).exp() } else { 1.0 };
-                    rad = rad + thr.mulv(self.env.eval(d)) * (w * tr);
+                    rad = rad + thr.mulv(self.env.eval(d)) * w;
                     if !aov_done {
                         albedo = self.env.eval(d).clamp(0.0, 1.0);
                         normal = -d;
@@ -1024,16 +1245,19 @@ impl Scene {
             let front = ng.dot(d) < 0.0;
             if !front { ng = -ng; ns = -ns; }
 
-            let (m, ns, t1, t2) = self.eval_material_hit(attr, hit.u, hit.v, ng, ns, -d);
+            let (m, mut ns, n_cc, mut t1, mut t2) = self.eval_material_hit(hit.tri as usize, attr, hit.u, hit.v, ng, ns, -d);
 
             // Beer-Lambert absorption when travelling inside a transmissive volume
-            if !front && m.attenuation_dist > 0.0 {
-                let att_col = m.attenuation_color.clamp(1e-4, 1.0);
-                let sigma_a = -att_col.ln() / m.attenuation_dist;
-                thr = thr.mulv((-sigma_a * hit.t).exp());
+            if inside_trans && medium_sigma.maxc() > 0.0 {
+                thr = thr.mulv((-medium_sigma * hit.t).exp());
             }
 
-            if m.opacity < 1.0 && rng.f() > m.opacity {
+            if m.alpha_cutoff > 0.0 {
+                if m.opacity < m.alpha_cutoff {
+                    o = pt - ng * self.eps;
+                    continue;
+                }
+            } else if m.opacity < 1.0 && rng.f() > m.opacity {
                 o = pt - ng * self.eps;
                 continue;
             }
@@ -1104,6 +1328,13 @@ impl Scene {
                     if front {
                         // Tint once on entry (matches glTF KHR_materials_transmission).
                         thr = thr.mulv(m.base);
+                        medium_sigma = if m.attenuation_dist > 0.0 {
+                            -m.attenuation_color.clamp(1e-4, 1.0).ln() / m.attenuation_dist
+                        } else {
+                            V3::ZERO
+                        };
+                    } else {
+                        medium_sigma = V3::ZERO;
                     }
                     inside_trans = front;
                     o = pt - ng * self.eps;
@@ -1112,33 +1343,40 @@ impl Scene {
                     o = pt + ng * self.eps;
                 }
                 d = ndir;
-                specular = alpha < 0.02;
-                if !specular {
-                    let d_ndf = ggx_d_aniso(hl, alpha, alpha);
-                    let g1_v = smith_g1_aniso(to_local(v), alpha, alpha);
-                    let v_nv = v.dot(ns).abs().max(1e-4);
-                    last_pdf = (d_ndf * g1_v / (4.0 * v_nv)).max(1e-4);
-                } else {
-                    last_pdf = 1e6;
-                }
+                // Transmissive branch does not run direct-light NEE, so skip MIS on next hit.
+                specular = true;
+                last_pdf = 1e6;
             } else {
-                let sh = Shade::new(&m, ns, t1, t2, v);
-                if v.dot(ns) <= 0.0 { break; }
-                rad = rad + thr.mulv(self.direct(pt, &sh, v, rng));
+                if v.dot(ns) <= 1e-4 {
+                    if v.dot(ng) <= 0.0 { break; }
+                    ns = (ns + v * (1e-3 - v.dot(ns))).norm();
+                    let to = t1 - ns * ns.dot(t1);
+                    if to.dot(to) > 1e-6 {
+                        t1 = to.norm();
+                        t2 = ns.cross(t1);
+                    } else {
+                        let (b1, b2) = basis(ns);
+                        t1 = b1;
+                        t2 = b2;
+                    }
+                }
+                let sh = Shade::new(&m, ns, t1, t2, n_cc, v);
+                rad = rad + thr.mulv(self.direct(pt, ng, &sh, v, rng));
 
                 let r_lobe = rng.f();
                 let (u1, u2) = rng.f2();
                 let (ndir, w);
                 if r_lobe < sh.p_cc {
-                    let vl = sh.to_local(v);
+                    let vl = sh.to_local_cc(v);
                     let hl = sample_vndf_aniso(vl, sh.alpha_cc, sh.alpha_cc, u1, u2);
-                    let h = t1 * hl.x + t2 * hl.y + ns * hl.z;
+                    let h = sh.t1_cc * hl.x + sh.t2_cc * hl.y + sh.n_cc * hl.z;
                     let l = d - h * (2.0 * d.dot(h));
                     let nl = ns.dot(l);
-                    if nl <= 0.0 { break; }
+                    let nl_cc = sh.n_cc.dot(l);
+                    if nl <= 0.0 || nl_cc <= 0.0 { break; }
                     let fc = sh.clearcoat * schlick_scalar(0.04, v.dot(h).max(0.0));
                     ndir = l;
-                    w = V3::splat(fc * smith_g1_aniso(sh.to_local(l), sh.alpha_cc, sh.alpha_cc) / sh.p_cc);
+                    w = V3::splat(fc * smith_g1_aniso(sh.to_local_cc(l), sh.alpha_cc, sh.alpha_cc) / sh.p_cc);
                     specular = sh.alpha_cc < 0.01;
                 } else if r_lobe < sh.p_cc + sh.ps {
                     let vl = sh.to_local(v);
@@ -1147,7 +1385,12 @@ impl Scene {
                     let l = d - h * (2.0 * d.dot(h));
                     let nl = ns.dot(l);
                     if nl <= 0.0 { break; }
-                    let f = schlick(sh.f0, v.dot(h).max(0.0));
+                    let vh = v.dot(h).max(0.0);
+                    let mut f = schlick(sh.f0, vh);
+                    if sh.iridescence > 0.0 {
+                        let irid = eval_iridescence(vh, sh.iridescence_ior, sh.iridescence_thickness);
+                        f = f.lerp(irid.max(f), sh.iridescence);
+                    }
                     let coat_atten = 1.0 - sh.clearcoat * schlick_scalar(0.04, ns.dot(v));
                     ndir = l;
                     w = f.mulv(sh.ms_comp) * (coat_atten * smith_g1_aniso(sh.to_local(l), sh.ax, sh.ay) / sh.ps);
@@ -1159,7 +1402,18 @@ impl Scene {
                     let kd = V3::ONE - schlick(sh.f0, ns.dot(v));
                     let coat_atten = 1.0 - sh.clearcoat * schlick_scalar(0.04, ns.dot(v));
                     let p_diff = (1.0 - sh.ps - sh.p_cc).max(1e-4);
-                    w = sh.base.mulv(kd) * (coat_atten * (1.0 - sh.metal) / p_diff);
+                    let sss_front = 1.0 - sh.subsurface.clamp(0.0, 1.0) * (1.0 / 6.0);
+                    let mut diff_w = sh.base.mulv(kd) * ((1.0 - sh.metal) * sh.ao * sss_front);
+                    if sh.sheen > 0.0 {
+                        let sheen_atten = 1.0 - (sh.sheen * sh.sheen_color.maxc() * 0.45).clamp(0.0, 0.9);
+                        let h = (ndir + v).norm();
+                        let nh = ns.dot(h).max(0.0);
+                        let nl = ns.dot(ndir).max(1e-4);
+                        let nv = ns.dot(v).max(1e-4);
+                        let s_val = charlie_d(nh, sh.sheen_rough) / (4.0 * (nl + nv - nl * nv).max(0.1));
+                        diff_w = diff_w * sheen_atten + sh.sheen_color * (sh.sheen * s_val * PI);
+                    }
+                    w = diff_w * (coat_atten / p_diff);
                     specular = false;
                 }
                 last_pdf = sh.pdf(ndir, v);
@@ -1185,9 +1439,10 @@ impl Scene {
     pub fn render_rows(&self, accum: &mut [f32], aov: &mut [f32], w: usize, h: usize, y0: usize, y1: usize, base: usize, p: &RenderParams) {
         let cam = &self.cam;
         let adaptive = p.adaptive_threshold > 0.0 && p.spp >= 8;
-        let min_spp = 4u32.min(p.spp);
+        let min_spp = 8u32.min(p.spp);
         let can_sky_cull = cam.aperture <= 0.0 && cam.shutter <= 1e-4 && self.vol.density <= 0.0;
-        let can_sky_early_exit = can_sky_cull && p.spp > 4;
+        let can_sky_early_exit = can_sky_cull && p.spp >= 4;
+        let sky_exit_n = if p.spp <= 4 { 3u32 } else { 4u32 };
 
         // Conservative padded scene AABB for O(1) sky-pixel rejection (zero edge aliasing)
         let (b_lo, b_hi) = self.bvh.bounds();
@@ -1209,9 +1464,8 @@ impl Scene {
             for x in 0..w {
                 let idx = (y - base) * w + x;
 
-                // O(1) conservative sky cull: if center ray misses padded scene AABB,
-                // no jittered ray inside this pixel can hit any triangle.
-                if can_sky_cull && has_bvh {
+                // O(1) conservative sky cull: skip 1-ray shortcut for HDRI sky so sub-pixel edges stay anti-aliased.
+                if can_sky_cull && has_bvh && (self.bg_mode != 0 || !self.env.has_image()) {
                     let cx = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
                     let (c_org, c_dir) = if cam.ortho {
                         (cam.origin + cam.right * cx + cam.up * cy, cam.fwd)
@@ -1254,7 +1508,7 @@ impl Scene {
                 let mut any_hit = false;
 
                 for s_i in 0..p.spp {
-                    let sample_idx = p.seed.wrapping_mul(p.spp).wrapping_add(s_i);
+                    let sample_idx = p.sample_offset.wrapping_add(s_i);
                     let mut rng = Sampler::new(x as u32, y as u32, sample_idx, p.seed);
                     let (jx, jy) = rng.f2();
                     let sx = (x as f32 + jx) / w as f32 * 2.0 - 1.0;
@@ -1293,6 +1547,9 @@ impl Scene {
 
                     let mut s = self.trace(org, dir, &mut rng, p);
                     if !s.rad.is_finite() { s.rad = V3::ZERO; }
+                    if !s.albedo.is_finite() { s.albedo = V3::ZERO; }
+                    if !s.normal.is_finite() { s.normal = V3::ZERO; }
+                    if !s.alpha.is_finite() { s.alpha = 1.0; }
                     let l = s.rad.maxc();
                     if l > p.clamp { s.rad = s.rad * (p.clamp / l); }
 
@@ -1310,8 +1567,8 @@ impl Scene {
                     sum_rough += s.rough;
                     taken += 1;
 
-                    // Pure background/sky pixel: 4 stratified Sobol samples all missed geometry -> early exit!
-                    if can_sky_early_exit && taken == 4 && !any_hit {
+                    // Pure background/sky pixel: 3-4 stratified Sobol samples all missed geometry -> early exit!
+                    if can_sky_early_exit && taken == sky_exit_n && !any_hit {
                         break;
                     }
 
@@ -1484,8 +1741,32 @@ pub unsafe extern "C" fn rk_scene_load(
             subsurface: ms[b + 29],
             uv_repeat: [
                 if ms[b + 30].abs() > 1e-6 { ms[b + 30] } else { 1.0 },
-                if ms[b + 31].abs() > 1e-6 { ms[b + 31] } else { 1.0 },
+                1.0,
             ],
+            alpha_cutoff: ms[b + 31].clamp(0.0, 1.0),
+            specular_intensity: ms[b + 32],
+            specular_color: v3_at(ms, b + 33),
+            iridescence: ms[b + 36],
+            iridescence_ior: if ms[b + 37] >= 1.0 { ms[b + 37] } else { 1.3 },
+            iridescence_thickness: if ms[b + 38] > 0.0 { ms[b + 38] } else { 400.0 },
+            thickness: ms[b + 39].max(0.0),
+            ao_tex: ms[b + 40] as i32,
+            ao_intensity: ms[b + 41],
+            ao_factor: 1.0,
+            trans_tex: ms[b + 42] as i32,
+            clearcoat_tex: ms[b + 43] as i32,
+            alpha_tex: ms[b + 44] as i32,
+            spec_tex: ms[b + 45] as i32,
+            clearcoat_rough_tex: ms[b + 46] as i32,
+            clearcoat_normal_tex: ms[b + 47] as i32,
+            light_tex: ms[b + 48] as i32,
+            light_intensity: if ms[b + 49] >= 0.0 { ms[b + 49] } else { 1.0 },
+            sheen_color_tex: ms[b + 50] as i32,
+            sheen_rough_tex: ms[b + 51] as i32,
+            irid_tex: ms[b + 52] as i32,
+            thickness_tex: ms[b + 53] as i32,
+            spec_color_tex: ms[b + 54] as i32,
+            irid_thick_tex: ms[b + 55] as i32,
         }
     }).collect();
 
@@ -1535,7 +1816,7 @@ pub unsafe extern "C" fn rk_refit(pos: *const f32, nrm: *const f32, ntri: usize,
     0
 }
 
-/// Upload packed RGBA8 texture atlas + metadata (`[offset, w, h, flags]` * ntex).
+/// Upload packed RGBA8 texture atlas + metadata (`[offset, w, h, flags, e0, e1, e3, e4, e6, e7]` * ntex).
 #[no_mangle]
 pub unsafe extern "C" fn rk_set_textures(data: *const u8, data_len: usize, metas: *const u32, ntex: usize) -> i32 {
     let Some(sc) = scene() else { return -1 };
@@ -1548,6 +1829,46 @@ pub unsafe extern "C" fn rk_set_textures(data: *const u8, data_len: usize, metas
     let meta_s = std::slice::from_raw_parts(metas, ntex * tex::TEX_META_STRIDE);
     sc.textures.set(data_s, meta_s, ntex);
     sc.rebuild_emissive_table();
+    0
+}
+
+/// Optional UV1 (`TEXCOORD_1`) attribute buffer `f32[ntri * 6]` in original triangle order.
+#[no_mangle]
+pub unsafe extern "C" fn rk_set_uv1(uv1s: *const f32, ntri: usize) -> i32 {
+    let Some(sc) = scene() else { return -1 };
+    if uv1s.is_null() || ntri != sc.bvh.tris.len() {
+        sc.uv1s.clear();
+        return if uv1s.is_null() || ntri == 0 { 0 } else { -2 };
+    }
+    let s = f32s(uv1s, ntri * 6);
+    sc.uv1s = sc.bvh.orig_idx.iter().map(|&orig| {
+        let b = orig as usize * 6;
+        if b + 5 < s.len() {
+            [[s[b], s[b + 1]], [s[b + 2], s[b + 3]], [s[b + 4], s[b + 5]]]
+        } else {
+            [[0.0, 0.0]; 3]
+        }
+    }).collect();
+    0
+}
+
+/// Optional per-triangle-vertex packed RGBA8 colors `u32[ntri * 3]` in original triangle order.
+#[no_mangle]
+pub unsafe extern "C" fn rk_set_vcols(vcols: *const u32, ntri: usize) -> i32 {
+    let Some(sc) = scene() else { return -1 };
+    if vcols.is_null() || ntri != sc.bvh.tris.len() {
+        sc.vcols.clear();
+        return if vcols.is_null() || ntri == 0 { 0 } else { -2 };
+    }
+    let s = std::slice::from_raw_parts(vcols, ntri * 3);
+    sc.vcols = sc.bvh.orig_idx.iter().map(|&orig| {
+        let b = orig as usize * 3;
+        if b + 2 < s.len() {
+            [s[b], s[b + 1], s[b + 2]]
+        } else {
+            [0xFFFF_FFFF; 3]
+        }
+    }).collect();
     0
 }
 
@@ -1614,10 +1935,30 @@ pub unsafe extern "C" fn rk_render_rows(
     clamp: f32,
     adaptive_threshold: f32,
 ) -> i32 {
+    rk_render_rows_offset(accum, aov, w, h, y0, y1, spp, seed, 0, max_bounces, clamp, adaptive_threshold)
+}
+
+/// Same as `rk_render_rows`, with explicit Sobol `sample_offset` for continuous progressive passes.
+#[no_mangle]
+pub unsafe extern "C" fn rk_render_rows_offset(
+    accum: *mut f32,
+    aov: *mut f32,
+    w: usize,
+    h: usize,
+    y0: usize,
+    y1: usize,
+    spp: u32,
+    seed: u32,
+    sample_offset: u32,
+    max_bounces: u32,
+    clamp: f32,
+    adaptive_threshold: f32,
+) -> i32 {
     let Some(sc) = scene() else { return -1 };
     let p = RenderParams {
         spp,
         seed,
+        sample_offset,
         max_bounces,
         clamp: if clamp > 0.0 { clamp } else { 1e9 },
         adaptive_threshold: adaptive_threshold.max(0.0),
@@ -1853,6 +2194,18 @@ pub unsafe extern "C" fn rk_denoise_prep_rows(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rk_denoise_variance_boost_rows(
+    col_in: *const f32, nrm: *const f32, col_out: *mut f32,
+    w: usize, h: usize, y0: usize, y1: usize,
+) {
+    let n = w * h;
+    post::denoise_variance_boost_rows(
+        f32s(col_in, n * 4), f32s(nrm, n * 4), f32s_mut(col_out, n * 4),
+        w, h, y0, y1,
+    );
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rk_denoise_step_rows(
     col_in: *const f32, alb: *const f32, nrm: *const f32, col_out: *mut f32,
     w: usize, h: usize, y0: usize, y1: usize, step: i32, pass_scale_inv2: f32, vertical: u32,
@@ -2030,9 +2383,10 @@ pub unsafe extern "C" fn rk_export_bvh2_tris(out_geom: *mut f32, out_norm: *mut 
     tris.len()
 }
 
-/// Extended GPU triangle attribute export (20 floats = 5 vec4s per tri):
-/// `[n0.xyz, uv1.x,  n1.xyz, uv1.y,  n2.xyz, uv2.x,  tan.xyz, b_sign,  uv2.y, area, 0, 0]`
-/// Pairs with `out_geom` (`[p0.xyz, bits(mat), e1.xyz, uv0.x, e2.xyz, uv0.y]`) for full UV + Normal Map TBN on WebGPU.
+/// Extended GPU triangle attribute export (28 floats = 7 vec4s per tri):
+/// `[n0.xyz, uv1.x,  n1.xyz, uv1.y,  n2.xyz, uv2.x,  tan.xyz, b_sign,  uv2.y, area, emAreaPdf, bits(vc0),
+///   uv1_0.xy, uv1_1.xy,  uv1_2.xy, bits(vc1), bits(vc2)]`
+/// Pairs with `out_geom` (`[p0.xyz, bits(mat), e1.xyz, uv0.x, e2.xyz, uv0.y]`) for UV0+UV1, vertex colors, and Normal Map TBN on WebGPU.
 #[no_mangle]
 pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *mut f32) -> usize {
     let Some(sc) = scene() else { return 0 };
@@ -2040,7 +2394,9 @@ pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *
     let tris = &sc.bvh.tris;
     let attrs = &sc.bvh.attrs;
     let dg = f32s_mut(out_geom, tris.len() * 12);
-    let da = f32s_mut(out_attr, tris.len() * 20);
+    let da = f32s_mut(out_attr, tris.len() * 28);
+    let has_uv1 = sc.uv1s.len() == tris.len();
+    let has_vcols = sc.vcols.len() == tris.len();
     for i in 0..tris.len() {
         let t = &tris[i];
         let a = &attrs[i];
@@ -2049,18 +2405,22 @@ pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *
         dg[bg + 4] = t.e1.x; dg[bg + 5] = t.e1.y; dg[bg + 6] = t.e1.z; dg[bg + 7] = a.uv0[0];
         dg[bg + 8] = t.e2.x; dg[bg + 9] = t.e2.y; dg[bg + 10] = t.e2.z; dg[bg + 11] = a.uv0[1];
 
-        let ba = i * 20;
+        let ba = i * 28;
         let em_idx = sc.tri_to_emissive.get(i).copied().unwrap_or(-1);
         let em_area_pdf = if em_idx >= 0 && sc.emissive_total > 1e-12 && a.area > 1e-9 {
             sc.emissive_power[em_idx as usize] / (sc.emissive_total * a.area)
         } else {
             0.0
         };
+        let vc = if has_vcols { sc.vcols[i] } else { [0xFFFF_FFFF; 3] };
+        let u1 = if has_uv1 { sc.uv1s[i] } else { [a.uv0, a.uv1, a.uv2] };
         da[ba] = a.n0.x; da[ba + 1] = a.n0.y; da[ba + 2] = a.n0.z; da[ba + 3] = a.uv1[0];
         da[ba + 4] = a.n1.x; da[ba + 5] = a.n1.y; da[ba + 6] = a.n1.z; da[ba + 7] = a.uv1[1];
         da[ba + 8] = a.n2.x; da[ba + 9] = a.n2.y; da[ba + 10] = a.n2.z; da[ba + 11] = a.uv2[0];
         da[ba + 12] = a.tangent.x; da[ba + 13] = a.tangent.y; da[ba + 14] = a.tangent.z; da[ba + 15] = a.b_sign;
-        da[ba + 16] = a.uv2[1]; da[ba + 17] = a.area; da[ba + 18] = em_area_pdf; da[ba + 19] = 0.0;
+        da[ba + 16] = a.uv2[1]; da[ba + 17] = a.area; da[ba + 18] = em_area_pdf; da[ba + 19] = f32::from_bits(vc[0]);
+        da[ba + 20] = u1[0][0]; da[ba + 21] = u1[0][1]; da[ba + 22] = u1[1][0]; da[ba + 23] = u1[1][1];
+        da[ba + 24] = u1[2][0]; da[ba + 25] = u1[2][1]; da[ba + 26] = f32::from_bits(vc[1]); da[ba + 27] = f32::from_bits(vc[2]);
     }
     tris.len()
 }
@@ -2265,24 +2625,33 @@ mod tests {
         sc.cam.up = v3(0.0, 0.0, 0.1);
         let (w, h) = (8, 8);
         let (mut a, mut g) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
-        let p = RenderParams { spp: 128, seed: 7, max_bounces: 4, clamp: 1e9, adaptive_threshold: 0.0 };
+        let p = RenderParams { spp: 128, seed: 7, max_bounces: 4, clamp: 1e9, adaptive_threshold: 0.0, ..RenderParams::default() };
         sc.render_rows(&mut a, &mut g, w, h, 0, h, 0, &p);
         let m: f32 = (0..w * h).map(|i| a[i * 4]).sum::<f32>() / (w * h) as f32 / 128.0;
         assert!(m > 0.85 && m < 1.05, "diffuse furnace mean {m}");
 
         // Glass sphere under uniform white sky: clear glass preserves ~1.0 radiance!
         let (t_s, a_s) = sphere(v3(0.0, 0.0, 0.0), 1.0, 0);
-        let mut gs = Scene::new(t_s, a_s, vec![Material { base: V3::ONE, metal: 0.0, rough: 0.02, trans: 1.0, ior: 1.5, ..Material::default() }], vec![]);
+        let mut gs = Scene::new(t_s.clone(), a_s.clone(), vec![Material { base: V3::ONE, metal: 0.0, rough: 0.02, trans: 1.0, ior: 1.5, ..Material::default() }], vec![]);
         gs.env = Env::sky(1.0, V3::ONE, V3::ONE, V3::ONE);
         gs.cam.origin = v3(0.0, 0.0, 3.0);
         gs.cam.fwd = v3(0.0, 0.0, -1.0);
         gs.cam.right = v3(0.3, 0.0, 0.0);
         gs.cam.up = v3(0.0, 0.3, 0.0);
         let (mut ga, mut gg) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
-        let gp = RenderParams { spp: 64, seed: 5, max_bounces: 8, clamp: 1e9, adaptive_threshold: 0.0 };
+        let gp = RenderParams { spp: 64, seed: 5, max_bounces: 8, clamp: 1e9, adaptive_threshold: 0.0, ..RenderParams::default() };
         gs.render_rows(&mut ga, &mut gg, w, h, 0, h, 0, &gp);
         let gm: f32 = (0..w * h).map(|i| ga[i * 4]).sum::<f32>() / (w * h) as f32 / 64.0;
         assert!(gm > 0.90 && gm < 1.05, "glass furnace mean {gm}");
+
+        // Rough glass sphere under uniform white sky: must not lose energy from false MIS!
+        let mut rgs = Scene::new(t_s, a_s, vec![Material { base: V3::ONE, metal: 0.0, rough: 0.45, trans: 1.0, ior: 1.5, ..Material::default() }], vec![]);
+        rgs.env = Env::sky(1.0, V3::ONE, V3::ONE, V3::ONE);
+        rgs.cam = gs.cam;
+        let (mut rga, mut rgg) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
+        rgs.render_rows(&mut rga, &mut rgg, w, h, 0, h, 0, &gp);
+        let rgm: f32 = (0..w * h).map(|i| rga[i * 4]).sum::<f32>() / (w * h) as f32 / 64.0;
+        assert!(rgm > 0.85 && rgm < 1.08, "rough glass furnace mean {rgm}");
     }
 
     #[test]
@@ -2294,7 +2663,7 @@ mod tests {
         sc.cam.right = v3(0.6, 0.0, 0.0);
         sc.cam.up = v3(0.0, 0.6, 0.0);
         let (w, h) = (16, 12);
-        let p = RenderParams { spp: 16, seed: 3, max_bounces: 3, clamp: 100.0, adaptive_threshold: 0.02 };
+        let p = RenderParams { spp: 16, seed: 3, max_bounces: 3, clamp: 100.0, adaptive_threshold: 0.02, ..RenderParams::default() };
         let (mut a1, mut g1) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
         sc.render_rows(&mut a1, &mut g1, w, h, 0, h, 0, &p);
         let (mut a2, mut g2) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
@@ -2319,7 +2688,7 @@ mod tests {
         sc.cam.up = v3(0.0, 0.9, 0.0);
         let (w, h) = (16, 12);
         let (mut a, mut g) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
-        let p = RenderParams { spp: 8, seed: 1, max_bounces: 2, clamp: 100.0, adaptive_threshold: 0.0 };
+        let p = RenderParams { spp: 8, seed: 1, max_bounces: 2, clamp: 100.0, adaptive_threshold: 0.0, ..RenderParams::default() };
         sc.render_rows(&mut a, &mut g, w, h, 0, h, 0, &p);
         let center_lum = a[(6 * w + 8) * 4];
         let corner_lum = a[0];
@@ -2367,7 +2736,7 @@ mod tests {
         };
         let (w, h) = (32usize, 32usize);
         let (mut a0, mut g0) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
-        sc.render_rows(&mut a0, &mut g0, w, h, 0, h, 0, &RenderParams { spp: 4, seed: 1, max_bounces: 2, clamp: 20.0, adaptive_threshold: 0.0 });
+        sc.render_rows(&mut a0, &mut g0, w, h, 0, h, 0, &RenderParams { spp: 4, seed: 1, max_bounces: 2, clamp: 20.0, adaptive_threshold: 0.0, ..RenderParams::default() });
         let mut m0 = vec![0.0; w * h * 4];
         post::mean(&a0, &mut m0, 4.0);
 
@@ -2375,7 +2744,7 @@ mod tests {
         let pos1: Vec<f32> = pos0.chunks_exact(3).flat_map(|p| [p[0] + 0.3, p[1], p[2]]).collect();
         sc.refit(&pos1, &nrm0);
         let (mut a1, mut g1) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
-        sc.render_rows(&mut a1, &mut g1, w, h, 0, h, 0, &RenderParams { spp: 4, seed: 2, max_bounces: 2, clamp: 20.0, adaptive_threshold: 0.0 });
+        sc.render_rows(&mut a1, &mut g1, w, h, 0, h, 0, &RenderParams { spp: 4, seed: 2, max_bounces: 2, clamp: 20.0, adaptive_threshold: 0.0, ..RenderParams::default() });
         let mut m1 = vec![0.0; w * h * 4];
         post::mean(&a1, &mut m1, 4.0);
         let mut m1_t = vec![0.0; w * h * 4];
@@ -2544,7 +2913,7 @@ mod tests {
         sc.cam.origin = v3(1.0, 0.0, 3.0);
 
         let (w, h) = (32usize, 16usize);
-        let params = RenderParams { spp: 32, seed: 1, max_bounces: 1, clamp: 20.0, adaptive_threshold: 0.0 };
+        let params = RenderParams { spp: 32, seed: 1, max_bounces: 1, clamp: 20.0, adaptive_threshold: 0.0, ..RenderParams::default() };
 
         // Sharp frame (shutter = 0): center pixel (x=16, y=8) looks at x=1.0 -> misses square at x=0!
         sc.cam.shutter = 0.0;
@@ -2625,7 +2994,7 @@ mod tests {
         sc.cam.up = v3(0.0, 0.0, 0.1);
         let (w, h) = (8, 8);
         let (mut a, mut g) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
-        let p = RenderParams { spp: 128, seed: 9, max_bounces: 4, clamp: 1e9, adaptive_threshold: 0.0 };
+        let p = RenderParams { spp: 128, seed: 9, max_bounces: 4, clamp: 1e9, adaptive_threshold: 0.0, ..RenderParams::default() };
         sc.render_rows(&mut a, &mut g, w, h, 0, h, 0, &p);
         let m: f32 = (0..w * h).map(|i| a[i * 4]).sum::<f32>() / (w * h) as f32 / 128.0;
         assert!(m > 0.80 && m < 1.15, "rough metal multi-scatter furnace mean {m}");
@@ -2681,5 +3050,233 @@ mod tests {
         export_bvh2_nodes_motion_slice(&sc, &mut motion_nodes, 1.0);
         assert!(static_nodes[0] >= 4.99 && static_nodes[4] >= 5.99, "static AABB x=[{}, {}]", static_nodes[0], static_nodes[4]);
         assert!(motion_nodes[0] <= 0.01 && motion_nodes[4] >= 5.99, "motion union AABB x=[{}, {}]", motion_nodes[0], motion_nodes[4]);
+    }
+
+    #[test]
+    fn denoise_variance_boost_rows_parity_and_sss_wrap_direct() {
+        let (w, h) = (12usize, 10usize);
+        let n = w * h;
+        let mut accum = vec![0.0f32; n * 4];
+        let mut aov = vec![0.0f32; n * AOV_STRIDE];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let v = 0.2 + 0.05 * ((x + y) as f32) + if (x ^ y) & 1 == 1 { 0.4 } else { 0.0 };
+                accum[i * 4] = v;
+                accum[i * 4 + 1] = v * 0.8;
+                accum[i * 4 + 2] = v * 0.5;
+                accum[i * 4 + 3] = 1.0;
+                aov[i * AOV_STRIDE] = 0.8;
+                aov[i * AOV_STRIDE + 1] = 0.7;
+                aov[i * AOV_STRIDE + 2] = 0.6;
+                aov[i * AOV_STRIDE + 5] = 1.0;
+                aov[i * AOV_STRIDE + 6] = 1.0;
+            }
+        }
+        let spp = 1.0f32;
+        let mut full = vec![0.0f32; n * 4];
+        post::denoise(&accum, &aov, &mut full, w, h, spp, 3);
+
+        let mut col = vec![0.0f32; n * 4];
+        let mut tmp = vec![0.0f32; n * 4];
+        let mut alb = vec![0.0f32; n * 4];
+        let mut nrm = vec![0.0f32; n * 4];
+        let mut sliced = vec![0.0f32; n * 4];
+        for (y0, y1) in [(0, 5), (5, h)] {
+            post::denoise_prep_rows(&accum, &aov, &mut col, &mut alb, &mut nrm, w, h, y0, y1, spp);
+        }
+        for (y0, y1) in [(0, 5), (5, h)] {
+            post::denoise_variance_boost_rows(&col, &nrm, &mut tmp, w, h, y0, y1);
+        }
+        col.copy_from_slice(&tmp);
+        let mut scale_inv2 = 1.0f32;
+        for p in 0..3 {
+            let step = 1isize << p;
+            for (y0, y1) in [(0, 5), (5, h)] {
+                post::denoise_step_rows(&col, &alb, &nrm, &mut tmp, w, h, y0, y1, step, scale_inv2, false);
+            }
+            for (y0, y1) in [(0, 5), (5, h)] {
+                post::denoise_step_rows(&tmp, &alb, &nrm, &mut col, w, h, y0, y1, step, scale_inv2, true);
+            }
+            scale_inv2 *= 2.8;
+        }
+        for (y0, y1) in [(0, 5), (5, h)] {
+            post::denoise_remod_rows(&col, &alb, &nrm, &mut sliced, w, h, y0, y1);
+        }
+        for i in 0..n * 4 {
+            assert!((full[i] - sliced[i]).abs() < 1e-5, "boost mismatch at {i}: full={} sliced={}", full[i], sliced[i]);
+        }
+
+        // SSS wrap direct illumination should gather light from behind the terminator (cos < 0)
+        let (t_q, a_q) = quad(0.0, 4.0, 0);
+        let light = Light {
+            kind: 0,
+            pos: v3(0.0, -0.35, 1.0),
+            color: v3(12.0, 8.0, 6.0),
+            dir: V3::ZERO,
+            radius: 0.0,
+            param0: 0.0,
+            param1: 0.0,
+            area_u: V3::ZERO,
+        };
+        let mut sc_no_sss = Scene::new(
+            t_q.clone(),
+            a_q.clone(),
+            vec![Material { base: V3::ONE, rough: 1.0, subsurface: 0.0, ..Material::default() }],
+            vec![light],
+        );
+        let mut sc_sss = Scene::new(
+            t_q,
+            a_q,
+            vec![Material { base: V3::ONE, rough: 1.0, subsurface: 1.0, ..Material::default() }],
+            vec![light],
+        );
+        sc_no_sss.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        sc_sss.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        let n_dir = v3(0.0, 1.0, 0.0);
+        let t1 = v3(1.0, 0.0, 0.0);
+        let t2 = v3(0.0, 0.0, 1.0);
+        let v_dir = v3(0.0, 1.0, 0.0);
+        let sh_off = Shade::new(&sc_no_sss.mats[0], n_dir, t1, t2, n_dir, v_dir);
+        let sh_on = Shade::new(&sc_sss.mats[0], n_dir, t1, t2, n_dir, v_dir);
+        let mut rng_off = Sampler::new(0, 0, 0, 7);
+        let mut rng_on = Sampler::new(0, 0, 0, 7);
+        let d_off = sc_no_sss.direct(V3::ZERO, n_dir, &sh_off, v_dir, &mut rng_off);
+        let d_on = sc_sss.direct(V3::ZERO, n_dir, &sh_on, v_dir, &mut rng_on);
+        assert!(d_off.lum() < 1e-6, "non-SSS direct light behind terminator should be 0, got {:?}", d_off);
+        assert!(d_on.x > 0.05 && d_on.y > 0.02, "SSS wrap should illuminate behind terminator, got {:?}", d_on);
+    }
+
+    #[test]
+    fn bvh_axis_aligned_bound_ray_hits_without_nan() {
+        let n = v3(0.0, 0.0, 1.0);
+        let tris = vec![TriGeom { p0: v3(0.0, 0.0, 0.0), e1: v3(2.0, 0.0, 0.0), e2: v3(0.0, 2.0, 0.0) }];
+        let attrs = vec![TriAttr {
+            n0: n, n1: n, n2: n,
+            uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+            tangent: v3(1.0, 0.0, 0.0), b_sign: 1.0, mat: 0, area: 2.0,
+        }];
+        let bvh = crate::bvh::Bvh::build(tris, attrs);
+        let hit = bvh.intersect(v3(0.0, 0.5, 2.0), v3(0.0, 0.0, -1.0), 100.0);
+        assert!(hit.is_some(), "axis-aligned ray lying on AABB x=0 bound must still hit");
+        assert!(bvh.occluded(v3(0.0, 0.5, 2.0), v3(0.0, 0.0, -1.0), 100.0));
+    }
+
+    #[test]
+    fn grazing_normal_map_does_not_go_pitch_black() {
+        // Horizontal quad on y=0 with normal +Y and tangent +X; steep tangent normal pushes ns toward -X
+        let (t_q, a_q) = quad(0.0, 2.0, 0);
+        let mut sc = Scene::new(
+            t_q,
+            a_q,
+            vec![Material { base: v3(0.8, 0.8, 0.8), rough: 0.6, normal_tex: 0, normal_scale: 1.5, ..Material::default() }],
+            vec![Light {
+                kind: 1,
+                pos: V3::ZERO,
+                color: v3(3.0, 3.0, 3.0),
+                dir: v3(-0.2, 0.98, 0.0).norm(),
+                radius: 0.0,
+                param0: 0.0,
+                param1: 0.0,
+                area_u: V3::ZERO,
+            }],
+        );
+        sc.textures.data.extend_from_slice(&[3u8, 128, 134, 255]);
+        sc.textures.metas.push(crate::tex::TexMeta {
+            offset: 0, w: 1, h: 1, srgb: false, channel: 0, wrap_s: 0, wrap_t: 0, nearest: true,
+            uv_mat: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        });
+        sc.env = Env::sky(0.5, V3::ZERO, v3(0.4, 0.4, 0.4), v3(0.4, 0.4, 0.4));
+        let mut rng = Sampler::new(1, 1, 0, 5);
+        // Grazing view from +X, slightly +Y: v.dot(ng) > 0, while steep normal map tilts ns toward -X (v.dot(ns) < 0)
+        let d = v3(-0.98, -0.2, 0.0).norm();
+        let o = v3(0.0, 0.0, 0.0) - d * 2.0;
+        let params = RenderParams { spp: 1, seed: 1, sample_offset: 0, max_bounces: 2, clamp: 10.0, adaptive_threshold: 0.0 };
+        let smp = sc.trace(o, d, &mut rng, &params);
+        assert!(smp.rad.lum() > 0.01, "grazing normal-mapped hit must stay lit instead of black, got {:?}", smp.rad);
+    }
+
+    #[test]
+    fn denoiser_blocks_nan_normal_propagation() {
+        let (w, h) = (3usize, 3usize);
+        let n = w * h;
+        let mut col_in = vec![0.0f32; n * 4];
+        let mut alb = vec![1.0f32; n * 4];
+        let mut nrm = vec![0.0f32; n * 4];
+        for i in 0..n {
+            col_in[i * 4] = 0.5;
+            col_in[i * 4 + 1] = 0.5;
+            col_in[i * 4 + 2] = 0.5;
+            col_in[i * 4 + 3] = 1.0;
+            alb[i * 4 + 3] = 1.0;
+            nrm[i * 4 + 2] = 1.0;
+            nrm[i * 4 + 3] = 1.0;
+        }
+        // Inject a NaN normal at neighbor pixel (0, 1)
+        let bad = 1 * w + 0;
+        nrm[bad * 4] = f32::NAN;
+        nrm[bad * 4 + 2] = f32::NAN;
+        let mut col_out = vec![0.0f32; n * 4];
+        crate::post::denoise_step_rows(&col_in, &alb, &nrm, &mut col_out, w, h, 0, h, 1, 1.0, false);
+        let center = (1 * w + 1) * 4;
+        assert!(col_out[center].is_finite(), "center pixel must remain finite despite NaN neighbor");
+    }
+
+    #[test]
+    fn volume_sky_escape_no_double_attenuation_and_hg_phase_uses_scatter_angle() {
+        let mut sc = Scene::new(vec![], vec![], vec![Material::default()], vec![]);
+        sc.env = Env::sky(1.0, v3(2.0, 2.0, 2.0), v3(2.0, 2.0, 2.0), v3(2.0, 2.0, 2.0));
+        sc.vol = Volume { density: 0.4, color: v3(1.0, 1.0, 1.0), anisotropy: 0.75, max_dist: 4.0 };
+        let params = RenderParams { spp: 1, seed: 3, sample_offset: 0, max_bounces: 2, clamp: 20.0, adaptive_threshold: 0.0 };
+        let mut hits_env = 0u32;
+        let mut sum = 0.0f32;
+        for i in 0..32u32 {
+            let mut rng = Sampler::new(i, 0, 0, 3);
+            let smp = sc.trace(V3::ZERO, v3(0.0, 0.0, -1.0), &mut rng, &params);
+            if smp.rad.x > 0.0 {
+                hits_env += 1;
+                sum += smp.rad.x;
+            }
+        }
+        assert!(hits_env > 0, "homogeneous volume rays should reach constant sky");
+        let mean_escaped = sum / hits_env as f32;
+        // Constant radiance sky = 2.0 with albedo = 1.0 must remain close to 2.0 (white furnace), not exp(-0.4*4)*2 = 0.404
+        assert!(mean_escaped > 1.5, "volume escape double-attenuated: {}", mean_escaped);
+        assert!(hg_phase(-0.5, 0.75) < hg_phase(1.0, 0.75));
+    }
+
+    #[test]
+    fn beer_lambert_uses_entering_medium_when_hitting_opaque_interior_surface() {
+        // Glass entry wall at z = 0 (attenuation = red-absorbing, dist = 1.0), embedded neutral white wall at z = -2.0 (dist 0)
+        let tris = vec![
+            TriGeom { p0: v3(-2.0, -2.0, 0.0), e1: v3(4.0, 0.0, 0.0), e2: v3(0.0, 4.0, 0.0) },
+            TriGeom { p0: v3(-2.0, -2.0, -2.0), e1: v3(4.0, 0.0, 0.0), e2: v3(0.0, 4.0, 0.0) },
+        ];
+        let attrs = vec![
+            TriAttr { n0: v3(0.0, 0.0, 1.0), n1: v3(0.0, 0.0, 1.0), n2: v3(0.0, 0.0, 1.0), uv0: [0.0; 2], uv1: [1.0, 0.0], uv2: [0.0, 1.0], tangent: v3(1.0, 0.0, 0.0), b_sign: 1.0, mat: 0, area: 8.0 },
+            TriAttr { n0: v3(0.0, 0.0, 1.0), n1: v3(0.0, 0.0, 1.0), n2: v3(0.0, 0.0, 1.0), uv0: [0.0; 2], uv1: [1.0, 0.0], uv2: [0.0, 1.0], tangent: v3(1.0, 0.0, 0.0), b_sign: 1.0, mat: 1, area: 8.0 },
+        ];
+        let glass = Material { base: V3::ONE, rough: 0.02, trans: 1.0, ior: 1.01, attenuation_color: v3(0.1, 1.0, 1.0), attenuation_dist: 1.0, ..Material::default() };
+        let interior_emit = Material { emit: v3(1.0, 1.0, 1.0), ..Material::default() };
+        let sc = Scene::new(tris, attrs, vec![glass, interior_emit], vec![]);
+        let params = RenderParams { spp: 1, seed: 1, sample_offset: 0, max_bounces: 3, clamp: 10.0, adaptive_threshold: 0.0 };
+        let mut rng = Sampler::new(0, 0, 2, 11);
+        let smp = sc.trace(v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0), &mut rng, &params);
+        assert!(smp.rad.y > smp.rad.x * 4.0, "medium absorption from entry wall must tint interior hit green/blue over red: {:?}", smp.rad);
+    }
+
+    #[test]
+    fn sheen_energy_conservation_keeps_diffuse_plus_sheen_bounded() {
+        let mut m = Material { base: v3(0.9, 0.9, 0.9), rough: 0.9, sheen: 1.0, sheen_rough: 0.2, sheen_color: v3(1.0, 1.0, 1.0), ..Material::default() };
+        let n = v3(0.0, 1.0, 0.0);
+        let (t1, t2) = basis(n);
+        let v = v3(0.0, 0.2, 0.98).norm();
+        let l = v3(0.0, 0.5, 0.866).norm();
+        let sh = Shade::new(&m, n, t1, t2, n, v);
+        let val = sh.eval(l, v);
+        m.sheen = 0.0;
+        let sh_no_sheen = Shade::new(&m, n, t1, t2, n, v);
+        let val_no = sh_no_sheen.eval(l, v);
+        assert!(val.x < val_no.x + 1.2 && val.x.is_finite(), "sheen should attenuate base diffuse rather than blow up energy: sheen={} base={}", val.x, val_no.x);
     }
 }

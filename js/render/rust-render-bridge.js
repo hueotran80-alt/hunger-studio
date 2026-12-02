@@ -7,7 +7,7 @@
  */
 
 // Must not import `three` (via rust-scene-pack.js) because this module runs inside Web Workers without import maps.
-export const MAT_STRIDE = 32;
+export const MAT_STRIDE = 56;
 export const LIGHT_STRIDE = 16;
 export const TONEMAP = { linear: 0, aces: 1, agx: 2, neutral: 3 };
 export const AGX_LOOK = { base: 0, punchy: 1, 'high-contrast': 2, 'medium-high': 3, 'low-contrast': 4 };
@@ -18,6 +18,71 @@ export function encodeTonemapMode(tonemap = 'agx', look = 'base') {
 }
 export const BAKE_MODE = { ao: 0, normal: 1, worldNormal: 2, position: 3, curvature: 4, combined: 5 };
 export const AOV_STRIDE = 8;
+
+/**
+ * Deterministic fast FNV-1a content fingerprint for all non-position packed scene state
+ * (materials, matIds, UVs, UV1s, vertex colors, texture atlas/metas, shader graphs).
+ * Prevents BVH refit from silently preserving stale materials/UVs when triCount is unchanged.
+ */
+export function computePackedContentKey(packed) {
+  if (!packed) return '';
+  let h1 = 2166136261 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  const mix = (v) => {
+    const u = v >>> 0;
+    h1 = Math.imul(h1 ^ u, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (u ^ (u >>> 16)), 2246822519) >>> 0;
+  };
+  const hashView = (arr) => {
+    if (!arr || !arr.byteLength) { mix(0); return; }
+    mix(arr.byteLength);
+    const u32Len = arr.byteLength >>> 2;
+    const u32 = new Uint32Array(arr.buffer, arr.byteOffset, u32Len);
+    const step = u32Len <= 65536 ? 1 : Math.max(1, Math.floor(u32Len / 32768));
+    for (let i = 0; i < u32Len; i += step) mix(u32[i]);
+    if (u32Len > 0) mix(u32[u32Len - 1]);
+  };
+  mix(packed.triCount || 0);
+  mix(packed.mats?.length || 0);
+  mix(packed.textures?.count || 0);
+  hashView(packed.mats);
+  hashView(packed.matIds);
+  hashView(packed.uvs);
+  hashView(packed.uv1s);
+  hashView(packed.vcols);
+  hashView(packed.textures?.metas);
+  hashView(packed.textures?.data);
+  if (Array.isArray(packed.shaderProgs)) {
+    mix(packed.shaderProgs.length);
+    for (let i = 0; i < packed.shaderProgs.length; i++) {
+      const p = packed.shaderProgs[i];
+      if (!p) { mix(0x55aa); continue; }
+      hashView(p.ops);
+      hashView(p.consts);
+    }
+  }
+  if (packed.tlas) {
+    mix(packed.tlas.blasList?.length || 0);
+    mix(packed.tlas.instanceCount || 0);
+    for (const b of (packed.tlas.blasList || [])) {
+      mix(b.triCount || 0);
+      if (b.key) {
+        for (let i = 0; i < b.key.length; i++) mix(b.key.charCodeAt(i));
+      }
+      if (b.matSig) {
+        for (let i = 0; i < b.matSig.length; i++) mix(b.matSig.charCodeAt(i));
+      }
+    }
+    hashView(packed.tlas.instanceBlasIdx);
+    hashView(packed.tlas.instanceTints);
+    hashView(packed.tlas.instanceMatOverrides);
+  }
+  if (typeof packed.refitSig === 'string') {
+    mix(packed.refitSig.length);
+    for (let i = 0; i < packed.refitSig.length; i++) mix(packed.refitSig.charCodeAt(i));
+  }
+  return `${packed.triCount}:${packed.mats?.length || 0}:${packed.textures?.count || 0}:${h1.toString(16)}:${h2.toString(16)}`;
+}
 
 export async function loadKernelBytes(wasmSource = null) {
   if (wasmSource instanceof ArrayBuffer || ArrayBuffer.isView(wasmSource)) return wasmSource;
@@ -49,6 +114,7 @@ export class RenderKernel {
 
   _put(array) {
     const ptr = this.x.rk_alloc(array.byteLength);
+    if (!ptr) throw new Error(`WASM render kernel out of memory allocating ${array.byteLength} bytes.`);
     new Uint8Array(this.x.memory.buffer, ptr, array.byteLength).set(new Uint8Array(array.buffer, array.byteOffset, array.byteLength));
     return ptr;
   }
@@ -75,6 +141,20 @@ export class RenderKernel {
     } else {
       this.x.rk_set_textures(0, 0, 0, 0);
     }
+    if (packed.uv1s?.byteLength && typeof this.x.rk_set_uv1 === 'function') {
+      this._with([packed.uv1s], ([u1p]) => {
+        this.x.rk_set_uv1(u1p, triCount);
+      });
+    } else if (typeof this.x.rk_set_uv1 === 'function') {
+      this.x.rk_set_uv1(0, 0);
+    }
+    if (packed.vcols?.byteLength && typeof this.x.rk_set_vcols === 'function') {
+      this._with([packed.vcols], ([vcp]) => {
+        this.x.rk_set_vcols(vcp, triCount);
+      });
+    } else if (typeof this.x.rk_set_vcols === 'function') {
+      this.x.rk_set_vcols(0, 0);
+    }
     if (Array.isArray(packed.shaderProgs) && typeof this.x.rk_set_shader_graph === 'function') {
       packed.shaderProgs.forEach((prog, matIdx) => {
         if (!prog || !prog.ops?.length) return;
@@ -83,13 +163,23 @@ export class RenderKernel {
         });
       });
     }
+    this._sceneContentKey = computePackedContentKey(packed);
+    this._refitSig = typeof packed.refitSig === 'string' ? packed.refitSig : null;
     this._applyEnvVolumeCamera(packed);
     return nodes;
   }
 
-  /** Fast BVH refit when topology & textures did not change. Returns false if full reload needed. */
+  /** Fast BVH refit when topology, materials, UVs, textures & winding did not change. Returns false if full reload needed. */
   refitScene(packed) {
     if (!this.sceneLoaded || packed.triCount !== this.triCount) return false;
+    if (packed.refitOnly) {
+      // Geometry-only refit payload must carry a matching refitSig verified by packSceneGeometryForRefit
+      if (this._refitSig && packed.refitSig !== this._refitSig) return false;
+    } else {
+      // Full packed payload: verify materials, UVs, textures, matIds, vcols & shaderProgs are unchanged
+      const key = computePackedContentKey(packed);
+      if (key !== this._sceneContentKey) return false;
+    }
     const rc = this._with([packed.pos, packed.nrm, packed.lights], ([p, n, ls]) =>
       this.x.rk_refit(p, n, packed.triCount, ls, packed.lights.length / LIGHT_STRIDE));
     if (rc !== 0) return false;
@@ -115,14 +205,16 @@ export class RenderKernel {
   }
 
   /** Renders rows [y0,y1) and returns the partial sums for exactly those rows. */
-  renderRows({ width, height, y0, y1, spp, seed, maxBounces = 5, clamp = 20, adaptiveThreshold = 0 }) {
+  renderRows({ width, height, y0, y1, spp, seed, sampleOffset = 0, maxBounces = 5, clamp = 20, adaptiveThreshold = 0 }) {
     const rows = y1 - y0;
     const accBytes = rows * width * 16;
     const aovBytes = rows * width * AOV_STRIDE * 4;
     const a = this.x.rk_alloc(accBytes);
     const g = this.x.rk_alloc(aovBytes);
     try {
-      const rc = this.x.rk_render_rows(a, g, width, height, y0, y1, spp, seed, maxBounces, clamp, adaptiveThreshold);
+      const rc = typeof this.x.rk_render_rows_offset === 'function'
+        ? this.x.rk_render_rows_offset(a, g, width, height, y0, y1, spp, seed, sampleOffset, maxBounces, clamp, adaptiveThreshold)
+        : this.x.rk_render_rows(a, g, width, height, y0, y1, spp, seed, maxBounces, clamp, adaptiveThreshold);
       if (rc !== 0) throw new Error('Rust kernel has no scene loaded.');
       const mem = this.x.memory.buffer;
       return {
@@ -223,7 +315,7 @@ export class RenderKernel {
     const hasMotionNodes = typeof this.x.rk_export_bvh2_nodes_motion === 'function';
     const nBytes = nodeCount * 8 * 4;
     const gBytes = triCount * 12 * 4;
-    const aFloats = hasExt ? 20 : 12;
+    const aFloats = hasExt ? 28 : 12;
     const aBytes = triCount * aFloats * 4;
     const nPtr = this.x.rk_alloc(nBytes);
     const gPtr = this.x.rk_alloc(gBytes);
@@ -359,6 +451,32 @@ export class RenderKernel {
       this.x.rk_free(cPtr, b4);
       this.x.rk_free(aPtr, b4);
       this.x.rk_free(nPtr, b4);
+    }
+  }
+
+  /** Parallel worker helper: Spatial 3x3 variance boost for low-sample renders (`spp < 2.5`) on band [y0..y1). */
+  denoiseVarianceBoostBand(colIn, nrm, colOut, width, height, y0, y1) {
+    if (typeof this.x.rk_denoise_variance_boost_rows !== 'function') {
+      colOut.subarray(y0 * width * 4, y1 * width * 4).set(colIn.subarray(y0 * width * 4, y1 * width * 4));
+      return;
+    }
+    const by0 = Math.max(0, y0 - 1);
+    const by1 = Math.min(height, y1 + 1);
+    const bh = by1 - by0;
+    if (bh <= 0) return;
+    const bs4 = by0 * width * 4, be4 = by1 * width * 4;
+    const b4 = bh * width * 4 * 4;
+    const outPtr = this.x.rk_alloc(b4);
+    try {
+      this._with([colIn.subarray(bs4, be4), nrm.subarray(bs4, be4)], ([ciP, nrP]) => {
+        this.x.rk_denoise_variance_boost_rows(ciP, nrP, outPtr, width, bh, y0 - by0, y1 - by0);
+      });
+      const mem = this.x.memory.buffer;
+      const localOff = (y0 - by0) * width * 4;
+      const outSlice = new Float32Array(mem, outPtr, bh * width * 4).subarray(localOff, localOff + (y1 - y0) * width * 4);
+      colOut.set(outSlice, y0 * width * 4);
+    } finally {
+      this.x.rk_free(outPtr, b4);
     }
   }
 
@@ -551,18 +669,24 @@ export class RenderPool {
 
   async init(wasmBytes, packed) {
     this.workers = await Promise.all(Array.from({ length: this.size }, () => this._createWorker(wasmBytes, packed)));
-    this._lastSignature = `${packed.triCount}:${packed.mats.length}:${packed.textures?.count || 0}`;
+    this._lastSignature = computePackedContentKey(packed);
+    this._lastRefitSig = typeof packed.refitSig === 'string' ? packed.refitSig : null;
     this._lastTriCount = packed.triCount;
   }
 
   async updateScene(packed) {
     let canRefit = false;
     if (packed.refitOnly) {
-      canRefit = Boolean(this._lastSignature && packed.triCount === this._lastTriCount);
+      canRefit = Boolean(
+        this._lastSignature &&
+        packed.triCount === this._lastTriCount &&
+        (!this._lastRefitSig || packed.refitSig === this._lastRefitSig)
+      );
     } else {
-      const sig = `${packed.triCount}:${packed.mats?.length || 0}:${packed.textures?.count || 0}`;
+      const sig = computePackedContentKey(packed);
       canRefit = this._lastSignature === sig;
       this._lastSignature = sig;
+      this._lastRefitSig = typeof packed.refitSig === 'string' ? packed.refitSig : null;
       this._lastTriCount = packed.triCount;
     }
     const msgType = canRefit ? 'refit' : 'load';
@@ -652,29 +776,56 @@ export async function renderRust(packed, opts = {}) {
     if (!main.refitScene(packed)) main.loadScene(packed);
   }
 
+  // Ensure adaptive sampling (requires pass spp >= 8) activates whenever total samples >= 16
+  const effectivePassSpp = samples >= 16 ? Math.max(8, passSpp) : passSpp;
+
   // Zero-copy SharedArrayBuffer parallel path (COOP/COEP active + worker pool)
   const sab = activePool ? await activePool.ensureSharedFrame(width, height) : null;
-  if (sab && !onPreview) {
+  if (sab) {
+    const bands = splitRows(height, activePool.size);
+    const useTemporal = Boolean(temporal);
+    const curMeanSlot = useTemporal ? ((temporal._sabSlot || 0) & 1) : 0;
     let done = 0, pass = 0;
     try {
       while (done < samples) {
         if (signal?.aborted) return null;
-        const spp = Math.min(passSpp, samples - done);
+        const spp = Math.min(effectivePassSpp, samples - done);
         const chunks = splitRows(height, activePool.size * 3);
         const tasks = chunks.map(([y0, y1]) => ({
-          width, height, y0, y1, spp, seed: seedOffset + pass + 1, maxBounces, clamp, adaptiveThreshold,
+          width, height, y0, y1, spp, seed: seedOffset + 1, sampleOffset: done, maxBounces, clamp, adaptiveThreshold,
           clearFirst: pass === 0,
         }));
         await activePool.run(tasks, 'rows-sab');
         done += spp;
         pass++;
         onProgress?.(done / samples, done);
+        if (onPreview && done < samples && !signal?.aborted) {
+          await activePool.run(
+            bands.map(([y0, y1]) => ({ width, height, y0, y1, spp: done, denoise: false, curMeanSlot })),
+            'denoise-remod-sab'
+          );
+          await activePool.run(
+            bands.map(([y0, y1]) => ({
+              width, height, y0, y1, spp: done, prevSpp: done,
+              useTemporal: false, hasPrev: false, blend: 0,
+              exposure, tonemap, tonemapLook, curMeanSlot,
+            })),
+            'finalize-sab'
+          );
+          onPreview({
+            rgba: new Uint8ClampedArray(sab.rgba).slice(),
+            width, height, samples: done, totalSamples: samples,
+          });
+        }
       }
 
       if (signal?.aborted) return null;
-      const bands = splitRows(height, activePool.size);
       if (denoise) {
         await activePool.run(bands.map(([y0, y1]) => ({ width, height, y0, y1, spp: samples })), 'denoise-prep-sab');
+        if (samples < 2.5) {
+          await activePool.run(bands.map(([y0, y1]) => ({ width, height, y0, y1 })), 'denoise-variance-boost-sab');
+          new Float32Array(sab.col).set(new Float32Array(sab.tmp));
+        }
         let scaleInv2 = 1.0;
         for (let p = 0; p < Math.min(4, denoisePasses); p++) {
           const step = 1 << p;
@@ -690,14 +841,12 @@ export async function renderRust(packed, opts = {}) {
         }
       }
 
-      const useTemporal = Boolean(temporal);
       const hasPrev = Boolean(
         useTemporal &&
         temporal._sabReady &&
         temporal._sabWidth === width &&
         temporal._sabHeight === height
       );
-      const curMeanSlot = useTemporal ? ((temporal._sabSlot || 0) & 1) : 0;
       const prevSpp = hasPrev ? (temporal._sabPrevSpp || samples) : samples;
 
       await activePool.run(
@@ -741,10 +890,10 @@ export async function renderRust(packed, opts = {}) {
   try {
     while (done < samples) {
       if (signal?.aborted) return null;
-      const spp = Math.min(passSpp, samples - done);
+      const spp = Math.min(effectivePassSpp, samples - done);
       const chunks = splitRows(height, activePool ? activePool.size * 3 : 1);
       const tasks = chunks.map(([y0, y1]) => ({
-        width, height, y0, y1, spp, seed: seedOffset + pass + 1, maxBounces, clamp, adaptiveThreshold
+        width, height, y0, y1, spp, seed: seedOffset + 1, sampleOffset: done, maxBounces, clamp, adaptiveThreshold
       }));
       const parts = activePool ? await activePool.run(tasks) : tasks.map((t) => main.renderRows(t));
       for (const p of parts) {

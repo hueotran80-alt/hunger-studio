@@ -159,6 +159,39 @@ await test('setMeshShading chuyển đổi mượt mà giữa Flat, Smooth, Auto
   setMeshShading(mesh, SHADING_MODES.SMOOTH);
   state = getShadingState(mesh);
   assert.equal(state.mode, 'smooth');
+
+  const { SceneManager } = await import('../js/core/scene-manager.js');
+  const sm = new SceneManager(new THREE.Scene(), new THREE.PerspectiveCamera());
+  sm.addObject(mesh);
+  setMeshShading(mesh, SHADING_MODES.FLAT, { sceneManager: sm });
+  assert.equal(getShadingState(mesh).mode, 'flat');
+  sm.undo();
+  assert.equal(getShadingState(mesh).mode, 'smooth', 'Undo must restore prior shading mode');
+  sm.redo();
+  assert.equal(getShadingState(mesh).mode, 'flat', 'Redo must re-apply flat shading');
+
+  // flipMeshNormals & recalculateMeshNormals undo/redo
+  const { flipMeshNormals, recalculateMeshNormals } = await import('../js/core/shading.js');
+  const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  sm.addObject(box);
+  const origN0 = box.geometry.attributes.normal.getZ(0);
+  const origI1 = box.geometry.index.getX(1);
+  flipMeshNormals(box, { sceneManager: sm });
+  assert.equal(box.geometry.attributes.normal.getZ(0), -origN0, 'flipMeshNormals must invert normals');
+  assert.notEqual(box.geometry.index.getX(1), origI1, 'flipMeshNormals must flip winding');
+  sm.undo();
+  assert.equal(box.geometry.attributes.normal.getZ(0), origN0, 'Undo must restore original normals after flip');
+  assert.equal(box.geometry.index.getX(1), origI1, 'Undo must restore original winding after flip');
+  sm.redo();
+  assert.equal(box.geometry.attributes.normal.getZ(0), -origN0, 'Redo must re-flip normals');
+
+  const flippedZ = box.geometry.attributes.normal.getZ(0);
+  recalculateMeshNormals(box, false, { sceneManager: sm });
+  assert.equal(box.geometry.attributes.normal.getZ(0), origN0, 'recalculateMeshNormals(outside) must restore outward normals');
+  sm.undo();
+  assert.equal(box.geometry.attributes.normal.getZ(0), flippedZ, 'Undo must restore pre-recalculate normals');
+  sm.redo();
+  assert.equal(box.geometry.attributes.normal.getZ(0), origN0, 'Redo must re-apply recalculated normals');
 });
 
 if (failures.length > 0) {

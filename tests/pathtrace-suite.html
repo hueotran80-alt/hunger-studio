@@ -511,6 +511,8 @@
         const tracer=isolated(scene,camera), before=state(app);
         try {
           tracer.openDialog();const dialog=tracer._backdrop;
+          const engSel=dialog.querySelector('#pt-engine');
+          if(engSel)engSel.value='gpu';
           dialog.querySelector('#pt-start').click();
           await until(()=>!tracer.busy&&!dialog.querySelector('#pt-start').disabled);
           assert(dialog.querySelector('#pt-status').textContent.includes('UV0'),'Dialog thiếu lỗi UV0');

@@ -140,7 +140,7 @@ fn render_mt(
     let t0 = Instant::now();
     let mut accum = vec![0.0f32; w * h * 4];
     let mut aov = vec![0.0f32; w * h * AOV_STRIDE];
-    let params = RenderParams { spp, seed: 1, max_bounces, clamp: 20.0, adaptive_threshold: 0.015 };
+    let params = RenderParams { spp, seed: 1, sample_offset: 0, max_bounces, clamp: 20.0, adaptive_threshold: 0.015 };
 
     let chunk_rows = (h / threads.max(1)).max(1);
     std::thread::scope(|s| {

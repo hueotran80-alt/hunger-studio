@@ -144,12 +144,12 @@ const chrome = spawn(chromeBin, [
 
 let cdp = null;
 const watchdog = setTimeout(() => {
-  console.error('FAIL WebGPU Cycles X suite timed out after 90s');
+  console.error('FAIL WebGPU Cycles X suite timed out after 240s');
   try { cdp?.close(); } catch (_) {}
   try { chrome.kill('SIGKILL'); } catch (_) {}
   try { server.close(); } catch (_) {}
   process.exit(1);
-}, 90_000);
+}, 240_000);
 watchdog.unref?.();
 try {
   const targets = await (await waitUrl(`http://127.0.0.1:${cdpPort}/json/list`)).json();
@@ -162,8 +162,9 @@ try {
     while (!window.app?.engine || !window.app?.timelineEngine) await new Promise(r => setTimeout(r, 100));
     const THREE = await import('three');
     const { WebGPUPathTracer } = await import('./js/render/webgpu-pathtracer.js');
-    const { packSceneForRust } = await import('./js/render/rust-scene-pack.js');
+    const { packSceneForRust, packSceneGeometryForRefit } = await import('./js/render/rust-scene-pack.js');
     const { createProceduralHdriTexture } = await import('./js/render/procedural-hdri.js');
+    const { ShaderGraph, setShaderGraphForMaterial } = await import('./js/core/shader-graph.js');
     const { VideoExportManager } = await import('./js/render/video-export.js');
     const { unzipSync } = await import('three/addons/libs/fflate.module.js');
 
@@ -640,7 +641,1552 @@ try {
     let mbR = 0, mbG = 0, mbB = 0, mbN = 0;
     for (let i = 0; i < rd.length; i += 4) { mbR += rd[i]; mbG += rd[i + 1]; mbB += rd[i + 2]; mbN++; }
     const morphCenter = { r: +(mbR / mbN).toFixed(1), g: +(mbG / mbN).toFixed(1), b: +(mbB / mbN).toFixed(1) };
+
+    // ─── Test 19: WebGPU MAT_STRIDE=48 Parity (aoMap, specularIntensity, per-texture UV offset & alphaMap shadow) ───
+    const makeSolidTex = (r, g, b, srgb = false) => {
+      const t = new THREE.DataTexture(new Uint8Array([r, g, b, 255]), 1, 1, THREE.RGBAFormat);
+      t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.needsUpdate = true;
+      return t;
+    };
+    const renderParityQuad = async (mat, setupScene = null) => {
+      const sc = new THREE.Scene();
+      sc.background = new THREE.Color(0x000000);
+      const q = new THREE.Mesh(new THREE.PlaneGeometry(2.8, 2.8), mat);
+      const sun = new THREE.DirectionalLight(0xffffff, 4.0);
+      sun.position.set(0, 0, 5);
+      sc.add(q, sun);
+      if (setupScene) setupScene(sc);
+      const c = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 20);
+      c.position.set(0, 0, 3.2); c.lookAt(0, 0, 0); c.updateMatrixWorld(true);
+      const r = await ptAdv.renderFrame(
+        packSceneForRust({ scene: sc, camera: c, width: 160, height: 90 }),
+        { width: 160, height: 90, samples: 8, denoise: false, temporal: false, tonemap: 'linear', seed: 1 }
+      );
+      rctx2.drawImage(r.canvas, 0, 0);
+      const d = rctx2.getImageData(68, 34, 24, 22).data;
+      let sr = 0, sg = 0, sb = 0, sn = 0;
+      for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; sn++; }
+      return { r: +(sr / sn).toFixed(1), g: +(sg / sn).toFixed(1), b: +(sb / sn).toFixed(1), lum: +((0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / sn).toFixed(1) };
+    };
+    const aoDarkStats = await renderParityQuad(new THREE.MeshPhysicalMaterial({ color: 0xdddddd, roughness: 0.9, aoMap: makeSolidTex(30, 30, 30), aoMapIntensity: 1.0 }));
+    const aoBrightStats = await renderParityQuad(new THREE.MeshPhysicalMaterial({ color: 0xdddddd, roughness: 0.9, aoMap: makeSolidTex(255, 255, 255), aoMapIntensity: 1.0 }));
+    const splitGpuTex = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255]), 2, 1, THREE.RGBAFormat);
+    splitGpuTex.colorSpace = THREE.SRGBColorSpace;
+    splitGpuTex.wrapS = THREE.RepeatWrapping;
+    splitGpuTex.wrapT = THREE.RepeatWrapping;
+    splitGpuTex.offset.set(0.5, 0);
+    splitGpuTex.needsUpdate = true;
+    const uvShiftSc = new THREE.Scene();
+    uvShiftSc.background = new THREE.Color(0x000000);
+    uvShiftSc.add(
+      new THREE.Mesh(new THREE.PlaneGeometry(3.0, 3.0), new THREE.MeshStandardMaterial({ color: 0xffffff, map: splitGpuTex, roughness: 0.9 })),
+      (() => { const l = new THREE.DirectionalLight(0xffffff, 4.0); l.position.set(0, 0, 5); return l; })()
+    );
+    const uvShiftCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 20);
+    uvShiftCam.position.set(0, 0, 3.2); uvShiftCam.lookAt(0, 0, 0); uvShiftCam.updateMatrixWorld(true);
+    const rUvShift = await ptAdv.renderFrame(
+      packSceneForRust({ scene: uvShiftSc, camera: uvShiftCam, width: 160, height: 90 }),
+      { width: 160, height: 90, samples: 4, denoise: false, temporal: false, tonemap: 'linear', seed: 1 }
+    );
+    rctx2.drawImage(rUvShift.canvas, 0, 0);
+    const uvLeftPx = Array.from(rctx2.getImageData(58, 45, 1, 1).data);
+
+    // ─── Test 21: Phase 2A Ray-Cone Trilinear Mipmapping on Oblique High-Frequency Checker ───
+    const mipChkSize = 256;
+    const mipChkData = new Uint8Array(mipChkSize * mipChkSize * 4);
+    for (let y = 0; y < mipChkSize; y++) {
+      for (let x = 0; x < mipChkSize; x++) {
+        const idx = (y * mipChkSize + x) * 4;
+        const on = (((x >> 3) + (y >> 3)) & 1) === 0;
+        const v = on ? 240 : 16;
+        mipChkData[idx] = v; mipChkData[idx + 1] = v; mipChkData[idx + 2] = v; mipChkData[idx + 3] = 255;
+      }
+    }
+    const mipChkTex = new THREE.DataTexture(mipChkData, mipChkSize, mipChkSize, THREE.RGBAFormat);
+    mipChkTex.colorSpace = THREE.SRGBColorSpace;
+    mipChkTex.wrapS = THREE.RepeatWrapping;
+    mipChkTex.wrapT = THREE.RepeatWrapping;
+    mipChkTex.repeat.set(6, 18);
+    mipChkTex.needsUpdate = true;
+
+    const mipSc = new THREE.Scene();
+    mipSc.background = new THREE.Color(0x000000);
+    const mipGround = new THREE.Mesh(
+      new THREE.PlaneGeometry(10, 30),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, map: mipChkTex, roughness: 0.9 })
+    );
+    mipGround.rotation.x = -Math.PI / 2;
+    const mipSun = new THREE.DirectionalLight(0xffffff, 3.0);
+    mipSun.position.set(0, 10, 2);
+    mipSc.add(mipGround, mipSun);
+    const mipCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 60);
+    mipCam.position.set(0, 0.4, 8);
+    mipCam.lookAt(0, 0, -4);
+    mipCam.updateMatrixWorld(true);
+    const rMip = await ptAdv.renderFrame(
+      packSceneForRust({ scene: mipSc, camera: mipCam, width: 160, height: 90 }),
+      { width: 160, height: 90, samples: 4, denoise: false, temporal: false, tonemap: 'linear', seed: 1 }
+    );
+    rctx2.drawImage(rMip.canvas, 0, 0);
+    const rowStdDev = (rowY) => {
+      const row = rctx2.getImageData(40, rowY, 80, 1).data;
+      let s1 = 0, s2 = 0;
+      for (let i = 0; i < 80; i++) {
+        const l = row[i * 4];
+        s1 += l; s2 += l * l;
+      }
+      const m = s1 / 80;
+      return { mean: +m.toFixed(1), std: +Math.sqrt(Math.max(0, s2 / 80 - m * m)).toFixed(1) };
+    };
+    const mipFg = rowStdDev(78);
+    const mipFar = rowStdDev(48);
+
+    // ─── Test 22: Phase 2A Mixed Wrap Modes (Repeat×Clamp & Clamp×Repeat) Seamless Boundary + Zero Cross-Axis Bleed ───
+    const renderMixedWrapQuad = async (ws, wt, rep, off, dataBuilder) => {
+      const dim = 256;
+      const rgba = new Uint8Array(dim * dim * 4);
+      dataBuilder(rgba, dim);
+      const tex = new THREE.DataTexture(rgba, dim, dim, THREE.RGBAFormat);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.magFilter = THREE.LinearFilter;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.wrapS = ws;
+      tex.wrapT = wt;
+      tex.repeat.set(rep[0], rep[1]);
+      tex.offset.set(off[0], off[1]);
+      tex.needsUpdate = true;
+
+      const sc = new THREE.Scene();
+      sc.background = new THREE.Color(0x000000);
+      const mesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(4.0, 2.25),
+        new THREE.MeshStandardMaterial({ color: 0xffffff, map: tex, roughness: 0.9 })
+      );
+      const sun = new THREE.DirectionalLight(0xffffff, 4.0);
+      sun.position.set(0, 0, 5);
+      sc.add(mesh, sun);
+      const cam = new THREE.OrthographicCamera(-2.0, 2.0, 1.125, -1.125, 0.1, 10);
+      cam.position.set(0, 0, 2);
+      cam.lookAt(0, 0, 0);
+      cam.updateMatrixWorld(true);
+      const r = await ptAdv.renderFrame(
+        packSceneForRust({ scene: sc, camera: cam, width: 160, height: 90 }),
+        { width: 160, height: 90, samples: 16, denoise: false, temporal: false, tonemap: 'linear', seed: 1 }
+      );
+      rctx2.drawImage(r.canvas, 0, 0);
+      const sampleBox = (x0, y0, w, h) => {
+        const d = rctx2.getImageData(x0, y0, w, h).data;
+        let sr = 0, sg = 0, sb = 0, sn = 0;
+        for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; sn++; }
+        return { r: +(sr / sn).toFixed(1), g: +(sg / sn).toFixed(1), b: +(sb / sn).toFixed(1) };
+      };
+      return {
+        center: sampleBox(79, 44, 2, 2),
+        bottomEdge: sampleBox(76, 82, 8, 5),
+        leftEdge: sampleBox(3, 41, 5, 8),
+      };
+    };
+
+    const buildRCData = (rgba, dim) => {
+      for (let y = 0; y < dim; y++) {
+        for (let x = 0; x < dim; x++) {
+          const o = (y * dim + x) * 4;
+          if (y >= 192) { rgba[o] = 0; rgba[o + 1] = 0; rgba[o + 2] = 255; rgba[o + 3] = 255; }
+          else if (x < 128) { rgba[o] = 0; rgba[o + 1] = 255; rgba[o + 2] = 0; rgba[o + 3] = 255; }
+          else { rgba[o] = 255; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 255; }
+        }
+      }
+    };
+    const buildCRData = (rgba, dim) => {
+      for (let y = 0; y < dim; y++) {
+        for (let x = 0; x < dim; x++) {
+          const o = (y * dim + x) * 4;
+          if (x >= 192) { rgba[o] = 0; rgba[o + 1] = 0; rgba[o + 2] = 255; rgba[o + 3] = 255; }
+          else if (y < 128) { rgba[o] = 0; rgba[o + 1] = 255; rgba[o + 2] = 0; rgba[o + 3] = 255; }
+          else { rgba[o] = 255; rgba[o + 1] = 0; rgba[o + 2] = 0; rgba[o + 3] = 255; }
+        }
+      }
+    };
+
+    const rrRef = await renderMixedWrapQuad(THREE.RepeatWrapping, THREE.RepeatWrapping, [0.0625, 1], [0.96875, -0.2], buildRCData);
+    const rcRes = await renderMixedWrapQuad(THREE.RepeatWrapping, THREE.ClampToEdgeWrapping, [0.0625, 1], [0.96875, -0.2], buildRCData);
+    const crRes = await renderMixedWrapQuad(THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, [1, 0.0625], [-0.2, 0.96875], buildCRData);
+
+    // ─── Test 23: Phase 2B-1 Two-Level BLAS/TLAS Instancing (10,000 cubes + shared Spheres + mirrored Normal + Refit Motion) ───
+    const tlasSc = new THREE.Scene();
+    tlasSc.background = new THREE.Color(0x000000);
+    const tlasBoxGeo = new THREE.BoxGeometry(0.65, 0.65, 0.65);
+    const tlasIm = new THREE.InstancedMesh(
+      tlasBoxGeo,
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.0 }),
+      10000
+    );
+    const tmpM4 = new THREE.Matrix4();
+    const tmpC = new THREE.Color();
+    tmpM4.makeTranslation(-1.35, 0.25, 0); tlasIm.setMatrixAt(0, tmpM4); tmpC.setRGB(1, 0.05, 0.05); tlasIm.setColorAt(0, tmpC);
+    tmpM4.makeTranslation(0.0, 0.25, 0);   tlasIm.setMatrixAt(1, tmpM4); tmpC.setRGB(0.05, 1, 0.05); tlasIm.setColorAt(1, tmpC);
+    tmpM4.makeTranslation(1.35, 0.25, 0);  tlasIm.setMatrixAt(2, tmpM4); tmpC.setRGB(0.05, 0.15, 1); tlasIm.setColorAt(2, tmpC);
+    for (let i = 3; i < 10000; i++) {
+      const gx = ((i - 3) % 100) - 50;
+      const gy = Math.floor((i - 3) / 100) - 50;
+      tmpM4.makeScale(0.25, 0.25, 0.25).setPosition(gx * 0.4, gy * 0.4, -14);
+      tlasIm.setMatrixAt(i, tmpM4);
+      tmpC.setRGB(0.15, 0.15, 0.18);
+      tlasIm.setColorAt(i, tmpC);
+    }
+    tlasSc.add(tlasIm);
+
+    const sharedSphGeo = new THREE.SphereGeometry(0.38, 20, 14);
+    const sphGold = new THREE.Mesh(sharedSphGeo, new THREE.MeshStandardMaterial({ color: 0xffcc33, metalness: 0.85, roughness: 0.2 }));
+    sphGold.position.set(-0.7, 1.05, 0);
+    const sphCyan = new THREE.Mesh(sharedSphGeo, new THREE.MeshStandardMaterial({ color: 0x22ccff, metalness: 0.0, roughness: 0.35 }));
+    sphCyan.position.set(0.7, 1.05, 0);
+    tlasSc.add(sphGold, sphCyan);
+
+    // Mirrored (-1,1,1) vs unmirrored (1,1,1) shared Box sharing 1 BLAS + right-tilted NormalMap lit from +X
+    const tiltNrmTex = new THREE.DataTexture(new Uint8Array([240, 128, 155, 255]), 1, 1, THREE.RGBAFormat);
+    tiltNrmTex.colorSpace = THREE.NoColorSpace;
+    tiltNrmTex.needsUpdate = true;
+    const sharedNrmBox = new THREE.BoxGeometry(0.72, 0.72, 0.72);
+    const nrmMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.85, normalMap: tiltNrmTex });
+    const boxPosScale = new THREE.Mesh(sharedNrmBox, nrmMat);
+    boxPosScale.position.set(-0.7, -0.95, 0);
+    const boxMirScale = new THREE.Mesh(sharedNrmBox, nrmMat);
+    boxMirScale.position.set(0.7, -0.95, 0);
+    boxMirScale.scale.set(-1, 1, 1);
+    tlasSc.add(boxPosScale, boxMirScale);
+
+    const tlasFillLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    tlasFillLight.position.set(0, 0, 5);
+    const tlasSideLight = new THREE.DirectionalLight(0xffffff, 3.2);
+    tlasSideLight.position.set(6, 0.2, 1.5);
+    tlasSc.add(tlasFillLight, tlasSideLight);
+
+    const tlasCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 60);
+    tlasCam.position.set(0, 0, 4.8);
+    tlasCam.lookAt(0, 0, 0);
+    tlasCam.updateMatrixWorld(true);
+
+    const packedTlas0 = packSceneForRust({ scene: tlasSc, camera: tlasCam, width: 160, height: 90, supportTlas: true });
+    const upTlas0 = ptAdv.uploadScene(packedTlas0, 0);
+    const rTlas0 = await ptAdv.renderFrame(packedTlas0, { width: 160, height: 90, samples: 16, denoise: false, temporal: false, tonemap: 'linear', seed: 1 });
+    rctx2.drawImage(rTlas0.canvas, 0, 0);
+
+    const projPx = (wx, wy, wz) => {
+      const pv = new THREE.Vector3(wx, wy, wz).project(tlasCam);
+      const px = Math.max(2, Math.min(157, Math.round((pv.x * 0.5 + 0.5) * 160)));
+      const py = Math.max(2, Math.min(87, Math.round((0.5 - pv.y * 0.5) * 90)));
+      const d = rctx2.getImageData(px - 1, py - 1, 3, 3).data;
+      let sr = 0, sg = 0, sb = 0, n = 0;
+      for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; n++; }
+      return { r: +(sr / n).toFixed(1), g: +(sg / n).toFixed(1), b: +(sb / n).toFixed(1), lum: +((0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / n).toFixed(1) };
+    };
+
+    const tlasCubeRed = projPx(-1.35, 0.25, 0.33);
+    const tlasCubeGreen = projPx(0.0, 0.25, 0.33);
+    const tlasCubeBlue = projPx(1.35, 0.25, 0.33);
+    const tlasSphGold = projPx(-0.7, 1.05, 0.38);
+    const tlasSphCyan = projPx(0.7, 1.05, 0.38);
+    const tlasBoxNormalToward = projPx(-0.7, -0.95, 0.36);
+    const tlasBoxNormalMirrored = projPx(0.7, -0.95, 0.36);
+
+    // Animated TLAS refit + rigid motion blur check (move green cube to x = +0.55)
+    tmpM4.makeTranslation(0.55, 0.25, 0);
+    tlasIm.setMatrixAt(1, tmpM4);
+    tlasIm.instanceMatrix.needsUpdate = true;
+    const refitTlas1 = packSceneGeometryForRefit({ scene: tlasSc, camera: tlasCam, width: 160, height: 90, prevPacked: packedTlas0, shutter: 0.9 });
+    const upTlas1 = ptAdv.uploadScene(refitTlas1, 0.9);
+    const rTlas1 = await ptAdv.renderFrame(refitTlas1, { width: 160, height: 90, samples: 16, denoise: false, temporal: false, tonemap: 'linear', seed: 2 });
+    rctx2.drawImage(rTlas1.canvas, 0, 0);
+    const tlasMovedNew = projPx(0.55, 0.25, 0.33);
+    const tlasMotionMid = projPx(0.275, 0.25, 0.33);
+
+    // P1-1 + P2-2: Instanced-only (triCount === 0, temporal === false) rigid motion blur outside moved cube + manual uploadScene before renderFrame
+    const mbInstSc = new THREE.Scene();
+    mbInstSc.background = new THREE.Color(0x000000);
+    const mbIm = new THREE.InstancedMesh(new THREE.BoxGeometry(0.55, 0.55, 0.55), new THREE.MeshStandardMaterial({ color: 0x22ee33, roughness: 0.6 }), 1);
+    const mbM4 = new THREE.Matrix4().makeTranslation(-1.0, 0, 0);
+    mbIm.setMatrixAt(0, mbM4);
+    const mbSun = new THREE.DirectionalLight(0xffffff, 4.0);
+    mbSun.position.set(0, 0, 5);
+    mbInstSc.add(mbIm, mbSun);
+    const mbInstCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 40);
+    mbInstCam.position.set(0, 0, 4.2); mbInstCam.lookAt(0, 0, 0); mbInstCam.updateMatrixWorld(true);
+    const pTlasMb0 = packSceneForRust({ scene: mbInstSc, camera: mbInstCam, width: 160, height: 90, supportTlas: true });
+    await ptAdv.renderFrame(pTlasMb0, { width: 160, height: 90, samples: 8, denoise: false, temporal: false, tonemap: 'linear', seed: 1 });
+    mbM4.makeTranslation(1.0, 0, 0);
+    mbIm.setMatrixAt(0, mbM4);
+    mbIm.instanceMatrix.needsUpdate = true;
+    const pTlasMb1 = packSceneGeometryForRefit({ scene: mbInstSc, camera: mbInstCam, width: 160, height: 90, prevPacked: pTlasMb0, shutter: 0.9 });
+    ptAdv.uploadScene(pTlasMb1, 0.9); // Manual pre-call must NOT clobber prevMatrices (P2-2)
+    const rMb1 = await ptAdv.renderFrame(pTlasMb1, { width: 160, height: 90, samples: 16, denoise: false, temporal: false, tonemap: 'linear', seed: 3 });
+    rctx2.drawImage(rMb1.canvas, 0, 0);
+    const mbGapTrailPx = Array.from(rctx2.getImageData(80, 45, 1, 1).data); // x=0 strictly between [-1.275,-0.725] and [+0.725,+1.275]!
+
+    // P1-2: Multi-material BLAS cache invalidates cleanly when earlier mesh is removed & matIds shift
+    const mmSc = new THREE.Scene();
+    mmSc.background = new THREE.Color(0x000000);
+    const mmFiller = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshStandardMaterial({ color: 0x444444 }));
+    mmFiller.position.set(-3, 0, -2);
+    const mmGeo = new THREE.BoxGeometry(1.1, 1.1, 1.1);
+    const mmMats = Array.from({ length: 6 }, (_, i) => new THREE.MeshStandardMaterial({ color: i === 4 ? 0x11dd22 : 0x1122dd, roughness: 0.5 }));
+    const mmBoxA = new THREE.Mesh(mmGeo, mmMats);
+    const mmBoxB = new THREE.Mesh(mmGeo, mmMats);
+    mmBoxB.position.set(1.6, 0, 0);
+    const mmSun = new THREE.DirectionalLight(0xffffff, 3.5);
+    mmSun.position.set(0, 0, 5);
+    mmSc.add(mmFiller, mmBoxA, mmBoxB, mmSun);
+    const pMm0 = packSceneForRust({ scene: mmSc, camera: mbInstCam, width: 160, height: 90, supportTlas: true });
+    await ptAdv.renderFrame(pMm0, { width: 160, height: 90, samples: 8, denoise: false, temporal: false, tonemap: 'linear', seed: 1 });
+    mmSc.remove(mmFiller);
+    const pMm1 = packSceneForRust({ scene: mmSc, camera: mbInstCam, width: 160, height: 90, supportTlas: true });
+    const rMm1 = await ptAdv.renderFrame(pMm1, { width: 160, height: 90, samples: 8, denoise: false, temporal: false, tonemap: 'linear', seed: 2 });
+    rctx2.drawImage(rMm1.canvas, 0, 0);
+    const mmFrontPx = Array.from(rctx2.getImageData(80, 45, 1, 1).data);
+
+    // P1-3: All-singular (scale 0,0,0) instanced-only scene renders empty background, zero ghost mesh
+    const singSc = new THREE.Scene();
+    singSc.background = new THREE.Color(0x000000);
+    const singIm = new THREE.InstancedMesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshStandardMaterial({ color: 0xff00ff, emissive: 0xff00ff }), 2);
+    singIm.setMatrixAt(0, new THREE.Matrix4().makeScale(0, 0, 0));
+    singIm.setMatrixAt(1, new THREE.Matrix4().makeScale(0, 0, 0));
+    singSc.add(singIm);
+    const pSing = packSceneForRust({ scene: singSc, camera: mbInstCam, width: 160, height: 90, supportTlas: true });
+    const rSing = await ptAdv.renderFrame(pSing, { width: 160, height: 90, samples: 4, denoise: false, temporal: false, tonemap: 'linear', seed: 1 });
+    rctx2.drawImage(rSing.canvas, 0, 0);
+    const singCenterPx = Array.from(rctx2.getImageData(80, 45, 1, 1).data);
+
     ptAdv.dispose();
+
+    // P0-1: VideoExportManager WebGPU -> Rust fallback on WebGPUDeviceLostError clears TLAS cache cleanly
+    const fbSc = new THREE.Scene();
+    fbSc.background = new THREE.Color(0x111111);
+    const fbIm = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x33dd55, roughness: 0.5 }), 4);
+    const fbM = new THREE.Matrix4();
+    for (let i = 0; i < 4; i++) fbIm.setMatrixAt(i, fbM.makeTranslation((i - 1.5) * 1.4, 0, 0));
+    const fbSun = new THREE.DirectionalLight(0xffffff, 3.0);
+    fbSun.position.set(1, 2, 5);
+    fbSc.add(fbIm, fbSun);
+    const fbExp = new VideoExportManager({ scene: fbSc, camera: mbInstCam, renderer: engine.renderer, timeline: tl });
+    const fbCache = { pool: null, kernel: null, bytes: null, basePacked: null, refitCount: 0 };
+    fbCache.basePacked = packSceneForRust({ scene: fbSc, camera: mbInstCam, width: 160, height: 90, supportTlas: true });
+    const fbCanvas = await fbExp._renderRustFrame({
+      camera: mbInstCam, width: 160, height: 90, samples: 4, denoise: false, temporalReproject: false,
+      tonemap: 'linear', frameIdx: 1, totalFrames: 2, rustCache: fbCache,
+    });
+    rctx2.drawImage(fbCanvas, 0, 0);
+    const fbCenterPx = Array.from(rctx2.getImageData(62, 45, 1, 1).data);
+    try { fbCache.pool?.dispose?.(); } catch (_) {}
+
+    // ─── Test 24: Phase 2B-2 Wavefront Path Tracing (Default + A/B Megakernel Parity + Multi-Tile Seams + SVGF/Abort) ───
+    const wfCam = new THREE.PerspectiveCamera(45, 160 / 120, 0.1, 100);
+    wfCam.position.set(0, 1.4, 5.2);
+    wfCam.lookAt(0, 0.2, 0);
+    wfCam.updateMatrixWorld(true);
+
+    const wfSc = new THREE.Scene();
+    wfSc.background = new THREE.Color(0x0b1018);
+
+    // Procedural HDRI env for Wavefront 3-bank shadow test
+    const wfEnvRgba = new Float32Array(16 * 8 * 4);
+    for (let y = 0; y < 8; y++) {
+      const k = 1 - y / 7;
+      for (let x = 0; x < 16; x++) {
+        const i = (y * 16 + x) * 4;
+        wfEnvRgba[i] = 0.2 + 0.5 * k;
+        wfEnvRgba[i + 1] = 0.3 + 0.4 * k;
+        wfEnvRgba[i + 2] = 0.5 + 0.6 * k;
+        wfEnvRgba[i + 3] = 1.0;
+      }
+    }
+    const wfEnvTex = new THREE.DataTexture(wfEnvRgba, 16, 8, THREE.RGBAFormat, THREE.FloatType);
+    wfEnvTex.mapping = THREE.EquirectangularReflectionMapping;
+    wfEnvTex.needsUpdate = true;
+    wfSc.environment = wfEnvTex;
+
+    const wfFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(10, 10),
+      new THREE.MeshStandardMaterial({ color: 0x80848a, roughness: 0.75 })
+    );
+    wfFloor.rotation.x = -Math.PI / 2;
+    wfFloor.position.y = -0.8;
+
+    const wfGold = new THREE.Mesh(
+      new THREE.SphereGeometry(0.65, 24, 16),
+      new THREE.MeshStandardMaterial({ color: 0xffc44d, metalness: 0.95, roughness: 0.28 })
+    );
+    wfGold.position.set(-1.35, 0.0, 0.0);
+
+    const wfGlass = new THREE.Mesh(
+      new THREE.SphereGeometry(0.6, 24, 16),
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff, roughness: 0.06, metalness: 0.0, transmission: 1.0,
+        ior: 1.5, thickness: 1.2, attenuationColor: new THREE.Color(0x22ee77), attenuationDistance: 0.8,
+      })
+    );
+    wfGlass.position.set(0.0, 0.0, 0.35);
+
+    const wfCoat = new THREE.Mesh(
+      new THREE.SphereGeometry(0.55, 24, 16),
+      new THREE.MeshPhysicalMaterial({ color: 0xcc2222, roughness: 0.65, clearcoat: 1.0, clearcoatRoughness: 0.08 })
+    );
+    wfCoat.position.set(1.3, 0.0, 0.0);
+
+    const cutData = new Uint8Array(4 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        const i = (y * 4 + x) * 4;
+        const pass = ((x + y) & 1) === 0;
+        cutData[i] = 230; cutData[i + 1] = 190; cutData[i + 2] = 70;
+        cutData[i + 3] = pass ? 255 : 20;
+      }
+    }
+    const cutTex = new THREE.DataTexture(cutData, 4, 4, THREE.RGBAFormat);
+    cutTex.colorSpace = THREE.SRGBColorSpace;
+    cutTex.magFilter = THREE.NearestFilter;
+    cutTex.minFilter = THREE.NearestFilter;
+    cutTex.needsUpdate = true;
+    const wfCutout = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.0, 1.0),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, map: cutTex, alphaTest: 0.5, side: THREE.DoubleSide })
+    );
+    wfCutout.position.set(-0.7, 0.85, -0.6);
+
+    const wfEmit = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.4, 0.6),
+      new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xffaa44, emissiveIntensity: 8.0, side: THREE.DoubleSide })
+    );
+    wfEmit.position.set(0.6, 2.0, -0.3);
+    wfEmit.rotation.x = Math.PI / 2;
+
+    const wfInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.45, 0.45, 0.45),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45 }),
+      3
+    );
+    for (let i = 0; i < 3; i++) {
+      wfInst.setMatrixAt(i, new THREE.Matrix4().makeTranslation((i - 1) * 1.1, -0.55, 1.25));
+    }
+    wfInst.setColorAt(0, new THREE.Color(0xee3333));
+    wfInst.setColorAt(1, new THREE.Color(0x33ee55));
+    wfInst.setColorAt(2, new THREE.Color(0x3388ff));
+    if (wfInst.instanceColor) wfInst.instanceColor.needsUpdate = true;
+
+    const wfSun = new THREE.DirectionalLight(0xfff4dd, 2.4);
+    wfSun.position.set(3, 5, 4);
+    wfSc.add(wfFloor, wfGold, wfGlass, wfCoat, wfCutout, wfEmit, wfInst, wfSun);
+
+    const ptWf = new WebGPUPathTracer();
+    await ptWf.init();
+    const pWf0 = packSceneForRust({ scene: wfSc, camera: wfCam, width: 160, height: 120, supportTlas: true });
+
+    const rWfAb = await ptWf.renderFrame(pWf0, {
+      width: 160, height: 120, samples: 16, maxBounces: 5,
+      denoise: false, temporal: false, adaptiveThreshold: 0,
+      tonemap: 'linear', seed: 42, restirGi: false,
+    });
+    const wfDefaultIntegrator = rWfAb.integrator;
+    const wfUncapturedErr = ptWf._lastUncapturedError;
+
+    const wfCanvasCpy = document.createElement('canvas');
+    wfCanvasCpy.width = 160; wfCanvasCpy.height = 120;
+    const wfCtx = wfCanvasCpy.getContext('2d');
+    wfCtx.drawImage(rWfAb.canvas, 0, 0);
+    const wfAbImg = wfCtx.getImageData(0, 0, 160, 120).data;
+
+    const rMegaAb = await ptWf.renderFrame(pWf0, {
+      width: 160, height: 120, samples: 16, maxBounces: 5,
+      denoise: false, temporal: false, adaptiveThreshold: 0,
+      tonemap: 'linear', seed: 42, integrator: 'megakernel',
+    });
+    wfCtx.drawImage(rMegaAb.canvas, 0, 0);
+    const megaAbImg = wfCtx.getImageData(0, 0, 160, 120).data;
+
+    let abSum = 0;
+    let abMax = 0;
+    for (let i = 0; i < wfAbImg.length; i += 4) {
+      const dr = Math.abs(wfAbImg[i] - megaAbImg[i]);
+      const dg = Math.abs(wfAbImg[i + 1] - megaAbImg[i + 1]);
+      const db = Math.abs(wfAbImg[i + 2] - megaAbImg[i + 2]);
+      abSum += dr + dg + db;
+      abMax = Math.max(abMax, dr, dg, db);
+    }
+    const abMeanDiff = abSum / ((wfAbImg.length / 4) * 3);
+
+    // Multi-tile seam test (_waveCapOverride=4096 => 5 tiles on 160x120) + adaptive + chunk progress/preview
+    const wfChunksSeen = [];
+    let wfPreviewCalls = 0;
+    const rWfSingle = await ptWf.renderFrame(pWf0, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 5,
+      denoise: false, temporal: false, adaptiveThreshold: 0.025,
+      tonemap: 'agx', seed: 77, restirGi: false,
+    });
+    wfCtx.drawImage(rWfSingle.canvas, 0, 0);
+    const wfSingleImg = wfCtx.getImageData(0, 0, 160, 120).data;
+
+    const rWfTiled = await ptWf.renderFrame(pWf0, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 5,
+      denoise: false, temporal: false, adaptiveThreshold: 0.025,
+      tonemap: 'agx', seed: 77, _waveCapOverride: 4096, restirGi: false,
+      onChunkProgress: (p) => wfChunksSeen.push(p.samplesDone),
+      onPreview: () => { wfPreviewCalls++; },
+    });
+    wfCtx.drawImage(rWfTiled.canvas, 0, 0);
+    const wfTiledImg = wfCtx.getImageData(0, 0, 160, 120).data;
+
+    let tileSum = 0;
+    for (let i = 0; i < wfSingleImg.length; i += 4) {
+      tileSum += Math.abs(wfSingleImg[i] - wfTiledImg[i]) + Math.abs(wfSingleImg[i + 1] - wfTiledImg[i + 1]) + Math.abs(wfSingleImg[i + 2] - wfTiledImg[i + 2]);
+    }
+    const tileSeamMeanDiff = tileSum / ((wfSingleImg.length / 4) * 3);
+
+    // 2-frame SVGF temporal + denoise animated Wavefront + AbortController cancel
+    await ptWf.renderFrame(pWf0, { width: 160, height: 120, samples: 8, denoise: true, temporal: true, tonemap: 'agx', seed: 10 });
+    wfInst.setMatrixAt(0, new THREE.Matrix4().makeTranslation(-0.9, -0.55, 1.25));
+    const pWf1 = packSceneGeometryForRefit({ scene: wfSc, camera: wfCam, width: 160, height: 120, prevPacked: pWf0 })
+      || packSceneForRust({ scene: wfSc, camera: wfCam, width: 160, height: 120, supportTlas: true });
+    const rWfAnim = await ptWf.renderFrame(pWf1, { width: 160, height: 120, samples: 8, denoise: true, temporal: true, tonemap: 'agx', seed: 11 });
+    wfCtx.drawImage(rWfAnim.canvas, 0, 0);
+    const wfAnimMidPx = Array.from(wfCtx.getImageData(80, 75, 1, 1).data);
+
+    let wfAbortedProperly = false;
+    const wfAc = new AbortController();
+    try {
+      await ptWf.renderFrame(pWf0, {
+        width: 160, height: 120, samples: 16, samplesPerChunk: 4,
+        signal: wfAc.signal,
+        onChunkProgress: () => wfAc.abort(),
+      });
+    } catch (err) {
+      wfAbortedProperly = err?.name === 'AbortError';
+    }
+
+    // P1-1: maxBounces === 0 clamps cleanly to 1 bounce and keeps direct lighting parity in Wavefront
+    const rWfMb0 = await ptWf.renderFrame(pWf0, {
+      width: 160, height: 120, samples: 4, maxBounces: 0,
+      denoise: false, temporal: false, adaptiveThreshold: 0,
+      tonemap: 'linear', seed: 9,
+    });
+    wfCtx.drawImage(rWfMb0.canvas, 0, 0);
+    const wfMb0Data = wfCtx.getImageData(0, 0, 160, 120).data;
+    const wfMb0Px = Array.from(wfCtx.getImageData(118, 62, 1, 1).data);
+    const rMgMb0 = await ptWf.renderFrame(pWf0, {
+      width: 160, height: 120, samples: 4, maxBounces: 0,
+      denoise: false, temporal: false, adaptiveThreshold: 0,
+      tonemap: 'linear', seed: 9, integrator: 'megakernel',
+    });
+    wfCtx.drawImage(rMgMb0.canvas, 0, 0);
+    const mgMb0Data = wfCtx.getImageData(0, 0, 160, 120).data;
+    const mgMb0Px = Array.from(wfCtx.getImageData(118, 62, 1, 1).data);
+    let mb0Sum = 0;
+    for (let i = 0; i < wfMb0Data.length; i += 4) {
+      mb0Sum += Math.abs(wfMb0Data[i] - mgMb0Data[i]) + Math.abs(wfMb0Data[i + 1] - mgMb0Data[i + 1]) + Math.abs(wfMb0Data[i + 2] - mgMb0Data[i + 2]);
+    }
+    const mb0MeanDiff = mb0Sum / ((wfMb0Data.length / 4) * 3);
+    ptWf.dispose();
+
+    // ─── Test 25: Phase 2B-3 CWBVH8 Edge Cases (Flat 0-Extent Plane + 50-Tri Degenerate Cluster + Large World Offset x=5000) ───
+    const ptCw = new WebGPUPathTracer();
+    await ptCw.init();
+    const cwSc = new THREE.Scene();
+    cwSc.background = new THREE.Color(0x000000);
+    const cwCam = new THREE.PerspectiveCamera(45, 160 / 120, 0.1, 100);
+    cwCam.position.set(5000, 1.2, 4.5);
+    cwCam.lookAt(5000, 0.0, 0);
+    cwCam.updateMatrixWorld(true);
+
+    const cwFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(8, 8),
+      new THREE.MeshStandardMaterial({ color: 0x33dd44, roughness: 0.7 })
+    );
+    cwFloor.rotation.x = -Math.PI / 2;
+    cwFloor.position.set(5000, -0.5, 0);
+
+    const cwBox = new THREE.Mesh(
+      new THREE.BoxGeometry(1.1, 1.1, 1.1),
+      new THREE.MeshStandardMaterial({ color: 0xf4f4f4, roughness: 0.5 })
+    );
+    cwBox.position.set(5000, 0.25, 0);
+
+    // 50 overlapping small triangles right beside the cube (exercises leaf-wrapper >36 cascading)
+    const cwPos50 = new Float32Array(50 * 9);
+    for (let i = 0; i < 50; i++) {
+      const b = i * 9;
+      cwPos50[b] = 5000 - 1.5; cwPos50[b + 1] = 0.0; cwPos50[b + 2] = 0.2;
+      cwPos50[b + 3] = 5000 - 1.3; cwPos50[b + 4] = 0.0; cwPos50[b + 5] = 0.2;
+      cwPos50[b + 6] = 5000 - 1.4; cwPos50[b + 7] = 0.25; cwPos50[b + 8] = 0.2;
+    }
+    const cwGeo50 = new THREE.BufferGeometry();
+    cwGeo50.setAttribute('position', new THREE.BufferAttribute(cwPos50, 3));
+    cwGeo50.computeVertexNormals();
+    const cwCluster = new THREE.Mesh(cwGeo50, new THREE.MeshStandardMaterial({ color: 0x2266ff, roughness: 0.5, side: THREE.DoubleSide }));
+
+    const cwSun = new THREE.DirectionalLight(0xffffff, 3.2);
+    cwSun.position.set(5002, 5, 5);
+    cwSun.target.position.set(5000, 0, 0);
+    cwSun.target.updateMatrixWorld(true);
+    cwSc.add(cwFloor, cwBox, cwCluster, cwSun);
+
+    const pCw = packSceneForRust({ scene: cwSc, camera: cwCam, width: 160, height: 120 });
+    const upCw = ptCw.uploadScene(pCw, 0);
+    const rCwWf = await ptCw.renderFrame(pCw, { width: 160, height: 120, samples: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 5, restirGi: false });
+    const cwErr = ptCw._lastUncapturedError;
+    wfCtx.drawImage(rCwWf.canvas, 0, 0);
+    const cwWfData = wfCtx.getImageData(0, 0, 160, 120).data;
+    const cwBoxPx = Array.from(wfCtx.getImageData(80, 54, 1, 1).data);
+    const cwFloorPx = Array.from(wfCtx.getImageData(80, 100, 1, 1).data);
+
+    const rCwMg = await ptCw.renderFrame(pCw, { width: 160, height: 120, samples: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 5, integrator: 'megakernel' });
+    wfCtx.drawImage(rCwMg.canvas, 0, 0);
+    const cwMgData = wfCtx.getImageData(0, 0, 160, 120).data;
+    let cwSum = 0;
+    for (let i = 0; i < cwWfData.length; i += 4) {
+      cwSum += Math.abs(cwWfData[i] - cwMgData[i]) + Math.abs(cwWfData[i + 1] - cwMgData[i + 1]) + Math.abs(cwWfData[i + 2] - cwMgData[i + 2]);
+    }
+    const cwParityDiff = cwSum / ((cwWfData.length / 4) * 3);
+
+    // Compact tilted 1.5m lit wall at x = 5000.123 (verifies P1-1 shadow-acne fix on Wavefront + Megakernel)
+    const wallSc = new THREE.Scene();
+    wallSc.background = new THREE.Color(0x000000);
+    const wallCam = new THREE.PerspectiveCamera(45, 96 / 96, 0.1, 100);
+    wallCam.position.set(5000.123, 0, 2.2);
+    wallCam.lookAt(5000.123, 0, 0);
+    wallCam.updateMatrixWorld(true);
+    const wallMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.5, 1.5),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, side: THREE.DoubleSide })
+    );
+    wallMesh.position.set(5000.123, 0, 0);
+    wallMesh.rotation.y = Math.PI / 6;
+    const wallSun = new THREE.DirectionalLight(0xffffff, 2.5);
+    wallSun.position.set(5002.123, 1.5, 4.0);
+    wallSun.target.position.set(5000.123, 0, 0);
+    wallSun.target.updateMatrixWorld(true);
+    wallSc.add(wallMesh, wallSun);
+
+    const pWall = packSceneForRust({ scene: wallSc, camera: wallCam, width: 96, height: 96 });
+    ptCw.uploadScene(pWall, 0);
+    const rWallWf = await ptCw.renderFrame(pWall, { width: 96, height: 96, samples: 4, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 11, restirGi: false });
+    const wCanvas = document.createElement('canvas');
+    wCanvas.width = 96; wCanvas.height = 96;
+    const wCtx = wCanvas.getContext('2d');
+    wCtx.drawImage(rWallWf.canvas, 0, 0);
+    const wallWfData = wCtx.getImageData(0, 0, 96, 96).data;
+    const rWallMg = await ptCw.renderFrame(pWall, { width: 96, height: 96, samples: 4, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 11, integrator: 'megakernel' });
+    wCtx.drawImage(rWallMg.canvas, 0, 0);
+    const wallMgData = wCtx.getImageData(0, 0, 96, 96).data;
+    let darkAcnePx = 0;
+    let acneParitySum = 0;
+    for (let y = 24; y < 72; y++) {
+      for (let x = 24; x < 72; x++) {
+        const i = (y * 96 + x) * 4;
+        if (wallWfData[i] < 40 || wallMgData[i] < 40) darkAcnePx++;
+        acneParitySum += Math.abs(wallWfData[i] - wallMgData[i]) + Math.abs(wallWfData[i + 1] - wallMgData[i + 1]) + Math.abs(wallWfData[i + 2] - wallMgData[i + 2]);
+      }
+    }
+    const acneParityDiff = acneParitySum / (48 * 48 * 3);
+
+    // Test 26: Phase 2C-1 Light BVH Many-Light Stress (64 Analytic + 128 Emissive Tris + Emissive Bounce MIS)
+    const lbSc = new THREE.Scene();
+    lbSc.background = new THREE.Color(0x000000);
+    const lbCam = new THREE.PerspectiveCamera(45, 160 / 120, 0.1, 100);
+    lbCam.position.set(0, 3.0, 5.2);
+    lbCam.lookAt(0, 0.0, 0);
+    lbCam.updateMatrixWorld(true);
+
+    const lbFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(16, 16),
+      new THREE.MeshStandardMaterial({ color: 0xf0f0f0, roughness: 0.7 })
+    );
+    lbFloor.rotation.x = -Math.PI / 2;
+    lbSc.add(lbFloor);
+
+    // 1 bright nearby PointLight + 1 bright nearby RectAreaLight + 1 distant Sun + 61 far/facing-away dim SpotLights
+    const nearPt = new THREE.PointLight(0xffe8c0, 12.0, 0, 2);
+    nearPt.position.set(0.6, 1.5, 0.4);
+    const nearArea = new THREE.RectAreaLight(0x88ccff, 8.0, 1.2, 1.2);
+    nearArea.position.set(-1.6, 2.0, 0.2);
+    nearArea.lookAt(0, 0, 0);
+    const farSun = new THREE.DirectionalLight(0xffffff, 0.8);
+    farSun.position.set(3, 8, 4);
+    lbSc.add(nearPt, nearArea, farSun);
+    for (let i = 0; i < 61; i++) {
+      const sp = new THREE.SpotLight(0xff4422, 0.2, 0, 2, 0.3, 0.2);
+      sp.position.set(60 + (i % 10) * 3, 2, (Math.floor(i / 10) - 3) * 3);
+      sp.target.position.set(80, 10, 0);
+      sp.target.updateMatrixWorld(true);
+      lbSc.add(sp);
+    }
+
+    // 128 emissive triangles (8 bright nearby overhead triangles + 120 far dim triangles)
+    const emPos = new Float32Array(128 * 9);
+    for (let i = 0; i < 8; i++) {
+      const b = i * 9;
+      const ox = (i - 3.5) * 0.25;
+      emPos[b] = ox; emPos[b + 1] = 2.2; emPos[b + 2] = -0.3;
+      emPos[b + 3] = ox + 0.18; emPos[b + 4] = 2.2; emPos[b + 5] = -0.3;
+      emPos[b + 6] = ox + 0.09; emPos[b + 7] = 2.2; emPos[b + 8] = 0.0;
+    }
+    const emNearGeo = new THREE.BufferGeometry();
+    emNearGeo.setAttribute('position', new THREE.BufferAttribute(emPos.subarray(0, 8 * 9), 3));
+    emNearGeo.computeVertexNormals();
+    const emNearMesh = new THREE.Mesh(
+      emNearGeo,
+      new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffaa44, emissiveIntensity: 8.0, side: THREE.DoubleSide })
+    );
+    const farPos = new Float32Array(120 * 9);
+    for (let i = 0; i < 120; i++) {
+      const b = i * 9;
+      const ox = 80 + (i % 12) * 0.5;
+      const oz = Math.floor(i / 12) * 0.5;
+      farPos[b] = ox; farPos[b + 1] = 1.0; farPos[b + 2] = oz;
+      farPos[b + 3] = ox + 0.2; farPos[b + 4] = 1.0; farPos[b + 5] = oz;
+      farPos[b + 6] = ox + 0.1; farPos[b + 7] = 1.2; farPos[b + 8] = oz;
+    }
+    const emFarGeo = new THREE.BufferGeometry();
+    emFarGeo.setAttribute('position', new THREE.BufferAttribute(farPos, 3));
+    emFarGeo.computeVertexNormals();
+    const emFarMesh = new THREE.Mesh(
+      emFarGeo,
+      new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x112233, emissiveIntensity: 0.05, side: THREE.DoubleSide })
+    );
+    lbSc.add(emNearMesh, emFarMesh);
+
+    const pLb = packSceneForRust({ scene: lbSc, camera: lbCam, width: 160, height: 120 });
+    const upLb = ptCw.uploadScene(pLb, 0);
+    const rLbWf = await ptCw.renderFrame(pLb, { width: 160, height: 120, samples: 8, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 19, restirDi: false, restirGi: false });
+    const lbErr = ptCw._lastUncapturedError;
+    wfCtx.drawImage(rLbWf.canvas, 0, 0);
+    const lbWfData = wfCtx.getImageData(0, 0, 160, 120).data;
+    const lbFloorPx = Array.from(wfCtx.getImageData(80, 72, 1, 1).data);
+
+    const rLbMg = await ptCw.renderFrame(pLb, { width: 160, height: 120, samples: 8, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 19, integrator: 'megakernel' });
+    wfCtx.drawImage(rLbMg.canvas, 0, 0);
+    const lbMgData = wfCtx.getImageData(0, 0, 160, 120).data;
+    let lbSum = 0;
+    for (let i = 0; i < lbWfData.length; i += 4) {
+      lbSum += Math.abs(lbWfData[i] - lbMgData[i]) + Math.abs(lbWfData[i + 1] - lbMgData[i + 1]) + Math.abs(lbWfData[i + 2] - lbMgData[i + 2]);
+    }
+    const lbParityDiff = lbSum / ((lbWfData.length / 4) * 3);
+
+    // Phase 2C-1 P1 fix check: Emissive MIS unbiasedness across intermediate alphaSkip (opacity=0.5)
+    const makeAlphaMisScene = (withSheet, emInt) => {
+      const s = new THREE.Scene();
+      s.background = new THREE.Color(0x000000);
+      const fl = new THREE.Mesh(
+        new THREE.PlaneGeometry(6, 6),
+        new THREE.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.9 })
+      );
+      fl.rotation.x = -Math.PI / 2;
+      s.add(fl);
+      const em = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.4, 1.4),
+        new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffffff, emissiveIntensity: emInt, side: THREE.DoubleSide })
+      );
+      em.rotation.x = Math.PI / 2;
+      em.position.set(0, 2.5, 0);
+      s.add(em);
+      if (withSheet) {
+        const sheet = new THREE.Mesh(
+          new THREE.PlaneGeometry(5, 5),
+          new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 1.0, transparent: true, opacity: 0.5, side: THREE.DoubleSide })
+        );
+        sheet.rotation.x = Math.PI / 2;
+        sheet.position.set(0, 2.3, 0);
+        s.add(sheet);
+      }
+      return s;
+    };
+    const alphaCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    alphaCam.position.set(0, 1.2, 4.0);
+    alphaCam.lookAt(0, 0.2, 0);
+    alphaCam.updateMatrixWorld(true);
+    const aCvs = document.createElement('canvas');
+    aCvs.width = 96; aCvs.height = 72;
+    const aCtx = aCvs.getContext('2d');
+    const meanFloorRgb = (imgData) => {
+      let s = 0, n = 0;
+      for (let y = 44; y < 64; y++) {
+        for (let x = 28; x < 68; x++) {
+          const idx = (y * 96 + x) * 4;
+          s += imgData[idx] + imgData[idx + 1] + imgData[idx + 2];
+          n += 3;
+        }
+      }
+      return s / Math.max(1, n);
+    };
+
+    const pRefAlpha = packSceneForRust({ scene: makeAlphaMisScene(false, 4.0), camera: alphaCam, width: 96, height: 72 });
+    ptCw.uploadScene(pRefAlpha, 0);
+    const rAlphaRef = await ptCw.renderFrame(pRefAlpha, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 23, restirGi: false });
+    aCtx.drawImage(rAlphaRef.canvas, 0, 0);
+    const alphaRefMean = meanFloorRgb(aCtx.getImageData(0, 0, 96, 72).data);
+
+    const pSkipAlpha = packSceneForRust({ scene: makeAlphaMisScene(true, 8.0), camera: alphaCam, width: 96, height: 72 });
+    ptCw.uploadScene(pSkipAlpha, 0);
+    const rAlphaWf = await ptCw.renderFrame(pSkipAlpha, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 23, restirGi: false });
+    aCtx.drawImage(rAlphaWf.canvas, 0, 0);
+    const alphaWfData = aCtx.getImageData(0, 0, 96, 72).data;
+    const alphaWfMean = meanFloorRgb(alphaWfData);
+
+    const rAlphaMg = await ptCw.renderFrame(pSkipAlpha, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 23, integrator: 'megakernel' });
+    aCtx.drawImage(rAlphaMg.canvas, 0, 0);
+    const alphaMgData = aCtx.getImageData(0, 0, 96, 72).data;
+    let alphaParitySum = 0;
+    for (let i = 0; i < alphaWfData.length; i += 4) {
+      alphaParitySum += Math.abs(alphaWfData[i] - alphaMgData[i]) + Math.abs(alphaWfData[i + 1] - alphaMgData[i + 1]) + Math.abs(alphaWfData[i + 2] - alphaMgData[i + 2]);
+    }
+    const alphaParityDiff = alphaParitySum / ((alphaWfData.length / 4) * 3);
+    ptCw.dispose();
+
+    // ─── Test 27: Phase 2C-2 ReSTIR DI (Occluded Many-Light Variance Reduction, Temporal Dynamic Light, Multi-Tile & Unbiasedness) ───
+    const ptRe = new WebGPUPathTracer();
+    await ptRe.init();
+    const roiStats = (imgData, w, x0, x1, y0, y1) => {
+      const vals = [];
+      let sum = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = (y * w + x) * 4;
+          const lum = 0.2126 * imgData[idx] + 0.7152 * imgData[idx + 1] + 0.0722 * imgData[idx + 2];
+          vals.push(lum);
+          sum += lum;
+        }
+      }
+      const mean = sum / Math.max(1, vals.length);
+      let vSum = 0;
+      for (let i = 0; i < vals.length; i++) {
+        const d = vals[i] - mean;
+        vSum += d * d;
+      }
+      return { mean, std: Math.sqrt(vSum / Math.max(1, vals.length)) };
+    };
+
+    // 27a. Heavily occluded many-light scene (40 PointLights behind opaque box chambers + 8 visible + 16 Emissive Tris)
+    const reSc = new THREE.Scene();
+    reSc.background = new THREE.Color(0x000000);
+    const reCam = new THREE.PerspectiveCamera(45, 160 / 120, 0.1, 100);
+    reCam.position.set(0, 3.0, 5.2);
+    reCam.lookAt(0, 0.0, 0);
+    reCam.updateMatrixWorld(true);
+    const reFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(16, 16),
+      new THREE.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.75 })
+    );
+    reFloor.rotation.x = -Math.PI / 2;
+    reSc.add(reFloor);
+    // Two enclosed side chambers blocking 40 bright lights completely from the center floor
+    const wallLeft = new THREE.Mesh(new THREE.BoxGeometry(0.4, 3.2, 12.0), new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.8 }));
+    wallLeft.position.set(-2.4, 1.6, 0);
+    const wallRight = new THREE.Mesh(new THREE.BoxGeometry(0.4, 3.2, 12.0), new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.8 }));
+    wallRight.position.set(2.4, 1.6, 0);
+    const wallTopL = new THREE.Mesh(new THREE.BoxGeometry(4.0, 0.3, 12.0), new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.8 }));
+    wallTopL.position.set(-4.2, 3.1, 0);
+    const wallTopR = new THREE.Mesh(new THREE.BoxGeometry(4.0, 0.3, 12.0), new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.8 }));
+    wallTopR.position.set(4.2, 3.1, 0);
+    reSc.add(wallLeft, wallRight, wallTopL, wallTopR);
+    for (let i = 0; i < 40; i++) {
+      const side = (i & 1) ? 1 : -1;
+      const ptL = new THREE.PointLight(0xffddaa, 28.0, 0, 2);
+      ptL.position.set(side * (3.2 + (i % 5) * 0.2), 1.4, ((i >> 1) - 10) * 0.45);
+      reSc.add(ptL);
+    }
+    for (let i = 0; i < 8; i++) {
+      const visL = new THREE.PointLight(0xddeeff, 3.2, 0, 2);
+      visL.position.set(((i % 4) - 1.5) * 0.8, 2.2, (Math.floor(i / 4) - 0.5) * 1.4);
+      reSc.add(visL);
+    }
+    const reEmPos = new Float32Array(16 * 9);
+    for (let i = 0; i < 16; i++) {
+      const b = i * 9;
+      const side = i < 12 ? (i % 2 === 0 ? -3.4 : 3.4) : (i - 13.5) * 0.6;
+      const y = i < 12 ? 1.6 : 2.6;
+      const z = i < 12 ? ((i >> 1) - 3) * 0.8 : -0.4;
+      reEmPos[b] = side; reEmPos[b + 1] = y; reEmPos[b + 2] = z;
+      reEmPos[b + 3] = side + 0.35; reEmPos[b + 4] = y; reEmPos[b + 5] = z;
+      reEmPos[b + 6] = side + 0.17; reEmPos[b + 7] = y; reEmPos[b + 8] = z + 0.35;
+    }
+    const reEmGeo = new THREE.BufferGeometry();
+    reEmGeo.setAttribute('position', new THREE.BufferAttribute(reEmPos, 3));
+    reEmGeo.computeVertexNormals();
+    reSc.add(new THREE.Mesh(reEmGeo, new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xff9944, emissiveIntensity: 4.5, side: THREE.DoubleSide })));
+
+    const pRe = packSceneForRust({ scene: reSc, camera: reCam, width: 160, height: 120 });
+    ptRe.uploadScene(pRe, 0);
+    const rReAuto = await ptRe.renderFrame(pRe, { width: 160, height: 120, samples: 4, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 31, restirGi: false });
+    const reErr = ptRe._lastUncapturedError;
+    wfCtx.drawImage(rReAuto.canvas, 0, 0);
+    const reAutoData = new Uint8ClampedArray(wfCtx.getImageData(0, 0, 160, 120).data);
+    const reAutoStats = roiStats(reAutoData, 160, 62, 98, 68, 96);
+
+    const rReOff = await ptRe.renderFrame(pRe, { width: 160, height: 120, samples: 4, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 31, restirDi: false, restirGi: false });
+    wfCtx.drawImage(rReOff.canvas, 0, 0);
+    const reOffData = wfCtx.getImageData(0, 0, 160, 120).data;
+    const reOffStats = roiStats(reOffData, 160, 62, 98, 68, 96);
+
+    const rReGt = await ptRe.renderFrame(pRe, { width: 160, height: 120, samples: 128, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 37, integrator: 'megakernel' });
+    wfCtx.drawImage(rReGt.canvas, 0, 0);
+    const reGtData = wfCtx.getImageData(0, 0, 160, 120).data;
+    const reGtStats = roiStats(reGtData, 160, 62, 98, 68, 96);
+
+    // 27b. Multi-tile seam check (_waveCapOverride = 4096 => 5 tiles on 160x120)
+    const rReTiled = await ptRe.renderFrame(pRe, { width: 160, height: 120, samples: 4, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 31, _waveCapOverride: 4096, restirGi: false });
+    wfCtx.drawImage(rReTiled.canvas, 0, 0);
+    const reTiledData = wfCtx.getImageData(0, 0, 160, 120).data;
+    let reTileSum = 0;
+    for (let i = 0; i < reAutoData.length; i += 4) {
+      reTileSum += Math.abs(reAutoData[i] - reTiledData[i]) + Math.abs(reAutoData[i + 1] - reTiledData[i + 1]) + Math.abs(reAutoData[i + 2] - reTiledData[i + 2]);
+    }
+    const reTileSeamDiff = reTileSum / ((reAutoData.length / 4) * 3);
+
+    // 27c. Temporal reuse + dynamic moving light + light-count invalidation
+    const dynSc = new THREE.Scene();
+    dynSc.background = new THREE.Color(0x000000);
+    const dynCam = new THREE.PerspectiveCamera(45, 160 / 120, 0.1, 100);
+    dynCam.position.set(0, 2.8, 5.2);
+    dynCam.lookAt(0, 0, 0);
+    dynCam.updateMatrixWorld(true);
+    const dynFloor = new THREE.Mesh(new THREE.PlaneGeometry(12, 12), new THREE.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.8 }));
+    dynFloor.rotation.x = -Math.PI / 2;
+    dynSc.add(dynFloor);
+    const movLight = new THREE.PointLight(0xffffff, 18.0, 0, 2);
+    movLight.position.set(-1.6, 1.0, 0.2);
+    dynSc.add(movLight);
+    for (let i = 0; i < 4; i++) {
+      const dimL = new THREE.PointLight(0x446688, 0.3, 0, 2);
+      dimL.position.set((i - 1.5) * 2.0, 3.0, -2.0);
+      dynSc.add(dimL);
+    }
+    const pDyn0 = packSceneForRust({ scene: dynSc, camera: dynCam, width: 160, height: 120 });
+    await ptRe.renderFrame(pDyn0, { width: 160, height: 120, samples: 4, maxBounces: 1, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 41 });
+    movLight.position.set(1.6, 1.0, 0.2);
+    const pDyn1 = packSceneForRust({ scene: dynSc, camera: dynCam, width: 160, height: 120 });
+    const rDyn1 = await ptRe.renderFrame(pDyn1, { width: 160, height: 120, samples: 4, maxBounces: 1, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 42 });
+    wfCtx.drawImage(rDyn1.canvas, 0, 0);
+    const dynLeftPx = Array.from(wfCtx.getImageData(45, 76, 1, 1).data);
+    const dynRightPx = Array.from(wfCtx.getImageData(115, 76, 1, 1).data);
+
+    // Light count reduction resets history & auto-disables when <4 lights
+    const smallSc = new THREE.Scene();
+    smallSc.add(dynFloor.clone(), new THREE.DirectionalLight(0xffffff, 1.5));
+    const rSmall = await ptRe.renderFrame(packSceneForRust({ scene: smallSc, camera: dynCam, width: 160, height: 120 }), { width: 160, height: 120, samples: 2, temporal: false, tonemap: 'linear' });
+
+    // 27d. Glossy metal + Emissive + alphaSkip unbiasedness at 64 spp
+    const misReSc = new THREE.Scene();
+    misReSc.background = new THREE.Color(0x000000);
+    const misCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    misCam.position.set(0, 1.3, 4.0);
+    misCam.lookAt(0, 0.2, 0);
+    misCam.updateMatrixWorld(true);
+    const misFloor = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshStandardMaterial({ color: 0xd8c8a8, metalness: 0.9, roughness: 0.15 }));
+    misFloor.rotation.x = -Math.PI / 2;
+    misReSc.add(misFloor);
+    const misEm = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 1.6), new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffffff, emissiveIntensity: 8.0, side: THREE.DoubleSide }));
+    misEm.rotation.x = Math.PI / 2;
+    misEm.position.set(0, 2.5, 0);
+    const misSheet = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 1.0, transparent: true, opacity: 0.5, side: THREE.DoubleSide }));
+    misSheet.rotation.x = Math.PI / 2;
+    misSheet.position.set(0, 2.2, 0);
+    misReSc.add(misEm, misSheet);
+    for (let i = 0; i < 4; i++) {
+      const p = new THREE.PointLight(0xffe8cc, 2.5, 0, 2);
+      p.position.set((i - 1.5) * 1.4, 2.0, -0.5);
+      misReSc.add(p);
+    }
+    const pMisRe = packSceneForRust({ scene: misReSc, camera: misCam, width: 96, height: 72 });
+    const rMisRe = await ptRe.renderFrame(pMisRe, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 53, restirDi: true, restirGi: false });
+    aCtx.drawImage(rMisRe.canvas, 0, 0);
+    const misReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 28, 68, 44, 64);
+    const rMisGt = await ptRe.renderFrame(pMisRe, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 53, integrator: 'megakernel' });
+    aCtx.drawImage(rMisGt.canvas, 0, 0);
+    const misGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 28, 68, 44, 64);
+
+    // 27e. Dynamic moving-light & moving-blocker unbiasedness with temporal: true (P0-1 / P1-1 regression)
+    // Light jumps from left (-2) to right (+2) with samples > 1 and temporal: true
+    movLight.position.set(-2.0, 1.0, 0.2);
+    const pDynJump0 = packSceneForRust({ scene: dynSc, camera: dynCam, width: 160, height: 120 });
+    await ptRe.renderFrame(pDynJump0, { width: 160, height: 120, samples: 16, maxBounces: 1, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 61 });
+    movLight.position.set(2.0, 1.0, 0.2);
+    const pDynJump1 = packSceneForRust({ scene: dynSc, camera: dynCam, width: 160, height: 120 });
+    const rDynJumpRe = await ptRe.renderFrame(pDynJump1, { width: 160, height: 120, samples: 64, maxBounces: 1, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 62 });
+    wfCtx.drawImage(rDynJumpRe.canvas, 0, 0);
+    const dynJumpReStats = roiStats(wfCtx.getImageData(0, 0, 160, 120).data, 160, 95, 135, 65, 90);
+    const rDynJumpGt = await ptRe.renderFrame(pDynJump1, { width: 160, height: 120, samples: 64, maxBounces: 1, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 62, restirDi: false });
+    wfCtx.drawImage(rDynJumpGt.canvas, 0, 0);
+    const dynJumpGtStats = roiStats(wfCtx.getImageData(0, 0, 160, 120).data, 160, 95, 135, 65, 90);
+
+    // Moving blocker moves away between Frame 0 and Frame 1 using refitOnly
+    const blkSc = new THREE.Scene();
+    blkSc.background = new THREE.Color(0x000000);
+    const blkFloor = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.85 }));
+    blkFloor.rotation.x = -Math.PI / 2;
+    const blocker = new THREE.Mesh(new THREE.BoxGeometry(8, 0.2, 8), new THREE.MeshStandardMaterial({ color: 0x444444, roughness: 0.9 }));
+    blocker.position.set(0, 1.2, 0);
+    blkSc.add(blkFloor, blocker);
+    const blkMainLight = new THREE.PointLight(0xffffff, 22.0, 0, 2);
+    blkMainLight.position.set(0, 2.2, 0);
+    blkSc.add(blkMainLight);
+    for (let i = 0; i < 5; i++) {
+      const dl = new THREE.PointLight(0x557799, 0.4, 0, 2);
+      dl.position.set((i - 2) * 1.5, 0.8, -1.5);
+      blkSc.add(dl);
+    }
+    const pBlk0 = packSceneForRust({ scene: blkSc, camera: dynCam, width: 160, height: 120 });
+    await ptRe.renderFrame(pBlk0, { width: 160, height: 120, samples: 16, maxBounces: 1, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 71 });
+    blocker.position.set(0, 12.0, 0);
+    const pBlk1 = packSceneForRust({ scene: blkSc, camera: dynCam, width: 160, height: 120 });
+    const pBlkRefit = packSceneGeometryForRefit({ scene: blkSc, camera: dynCam, width: 160, height: 120, prevPacked: pBlk0 });
+    const rBlkRe = await ptRe.renderFrame(pBlkRefit, { width: 160, height: 120, samples: 64, maxBounces: 1, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 72 });
+    wfCtx.drawImage(rBlkRe.canvas, 0, 0);
+    const blkReStats = roiStats(wfCtx.getImageData(0, 0, 160, 120).data, 160, 55, 105, 65, 95);
+    const rBlkGt = await ptRe.renderFrame(pBlk1, { width: 160, height: 120, samples: 64, maxBounces: 1, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 72, restirDi: false });
+    wfCtx.drawImage(rBlkGt.canvas, 0, 0);
+    const blkGtStats = roiStats(wfCtx.getImageData(0, 0, 160, 120).data, 160, 55, 105, 65, 95);
+
+    // 27f. Black-metal clearcoat target-PDF parity (P2-1 regression)
+    const ccSc = new THREE.Scene();
+    ccSc.background = new THREE.Color(0x000000);
+    const ccCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    ccCam.position.set(0, 2.2, 3.2);
+    ccCam.lookAt(0, 0, 0);
+    ccCam.updateMatrixWorld(true);
+    const ccMat = new THREE.MeshPhysicalMaterial({ color: 0x000000, metalness: 1.0, roughness: 0.3, clearcoat: 1.0, clearcoatRoughness: 0.08 });
+    const ccFloor = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), ccMat);
+    ccFloor.rotation.x = -Math.PI / 2;
+    ccSc.add(ccFloor);
+    for (let i = 0; i < 6; i++) {
+      const p = new THREE.PointLight(0xffffff, 18.0, 0, 2);
+      p.position.set((i - 2.5) * 0.7, 1.4, -0.7);
+      ccSc.add(p);
+    }
+    const pCc = packSceneForRust({ scene: ccSc, camera: ccCam, width: 96, height: 72 });
+    const rCcRe = await ptRe.renderFrame(pCc, { width: 96, height: 72, samples: 64, maxBounces: 1, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 81 });
+    aCtx.drawImage(rCcRe.canvas, 0, 0);
+    const ccReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 24, 62);
+    const rCcGt = await ptRe.renderFrame(pCc, { width: 96, height: 72, samples: 64, maxBounces: 1, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 81, restirDi: false });
+    aCtx.drawImage(rCcGt.canvas, 0, 0);
+    const ccGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 24, 62);
+
+    // 27g. HDRI + 6 Analytic Lights behind primary alphaSkip cutout (P2-3 sky-miss MIS regression)
+    const cutSc = new THREE.Scene();
+    const envRgbaCut = new Float32Array([2.5, 2.2, 1.9, 1.0, 2.5, 2.2, 1.9, 1.0, 2.5, 2.2, 1.9, 1.0, 2.5, 2.2, 1.9, 1.0]);
+    const envTexCut = new THREE.DataTexture(envRgbaCut, 2, 2, THREE.RGBAFormat, THREE.FloatType);
+    envTexCut.needsUpdate = true;
+    cutSc.background = envTexCut;
+    cutSc.environment = envTexCut;
+    cutSc.backgroundIntensity = 1.0;
+    const cutFloor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.MeshStandardMaterial({ color: 0xd8d8d8, roughness: 0.75 }));
+    cutFloor.rotation.x = -Math.PI / 2;
+    cutSc.add(cutFloor);
+    const alphaCutData = new Uint8Array([
+      0, 0, 0, 0,       255, 40, 40, 255,
+      255, 40, 40, 255, 0, 0, 0, 0,
+    ]);
+    const alphaCutTex = new THREE.DataTexture(alphaCutData, 2, 2, THREE.RGBAFormat);
+    alphaCutTex.magFilter = THREE.NearestFilter;
+    alphaCutTex.minFilter = THREE.NearestFilter;
+    alphaCutTex.wrapS = THREE.RepeatWrapping;
+    alphaCutTex.wrapT = THREE.RepeatWrapping;
+    alphaCutTex.repeat.set(3, 3);
+    alphaCutTex.needsUpdate = true;
+    const cutoutPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.2, 3.2),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, map: alphaCutTex, transparent: true, alphaTest: 0.5, roughness: 0.9, side: THREE.DoubleSide })
+    );
+    cutoutPlane.position.set(0, 1.0, 1.8);
+    cutoutPlane.lookAt(ccCam.position);
+    cutSc.add(cutoutPlane);
+    for (let i = 0; i < 6; i++) {
+      const p = new THREE.PointLight(0xffeedd, 3.0, 0, 2);
+      p.position.set((i - 2.5) * 0.8, 1.8, -0.4);
+      cutSc.add(p);
+    }
+    const pCut = packSceneForRust({ scene: cutSc, camera: ccCam, width: 96, height: 72 });
+    const rCutRe = await ptRe.renderFrame(pCut, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 91, restirGi: false });
+    aCtx.drawImage(rCutRe.canvas, 0, 0);
+    const cutReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 8, 88, 12, 64);
+    const rCutGt = await ptRe.renderFrame(pCut, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 91, integrator: 'megakernel' });
+    aCtx.drawImage(rCutGt.canvas, 0, 0);
+    const cutGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 8, 88, 12, 64);
+
+    const reErrFinal = ptRe._lastUncapturedError;
+    ptRe.dispose();
+
+    // ─── Test 28: Phase 2C-3 ReSTIR GI (Indirect Alcove 4spp Variance Reduction, Combined DI+GI, Multi-Tile, Dynamic & Alpha/Mirror Unbiasedness) ───
+    const ptGi = new WebGPUPathTracer();
+    await ptGi.init();
+
+    // 28a. Indirect-only Cornell alcove (PointLight hidden behind ceiling baffle so floor sees 100% 2+ bounce GI)
+    const giSc = new THREE.Scene();
+    giSc.background = new THREE.Color(0x000000);
+    const giCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    giCam.position.set(0, 1.4, 4.6);
+    giCam.lookAt(0, 0.9, 0);
+    giCam.updateMatrixWorld(true);
+
+    const giFloor = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), new THREE.MeshStandardMaterial({ color: 0xe6e6e6, roughness: 0.9, side: THREE.DoubleSide }));
+    giFloor.rotation.x = -Math.PI / 2;
+    const giBack = new THREE.Mesh(new THREE.PlaneGeometry(5, 3), new THREE.MeshStandardMaterial({ color: 0xf08060, roughness: 0.85, side: THREE.DoubleSide }));
+    giBack.position.set(0, 1.4, -1.6);
+    const giCeil = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.9, side: THREE.DoubleSide }));
+    giCeil.rotation.x = Math.PI / 2;
+    giCeil.position.set(0, 2.6, 0);
+    const giLeftW = new THREE.Mesh(new THREE.PlaneGeometry(5, 3), new THREE.MeshStandardMaterial({ color: 0x60a0f0, roughness: 0.85, side: THREE.DoubleSide }));
+    giLeftW.rotation.y = Math.PI / 2;
+    giLeftW.position.set(-2.4, 1.4, 0);
+    const giRightW = new THREE.Mesh(new THREE.PlaneGeometry(5, 3), new THREE.MeshStandardMaterial({ color: 0x80d870, roughness: 0.85, side: THREE.DoubleSide }));
+    giRightW.rotation.y = -Math.PI / 2;
+    giRightW.position.set(2.4, 1.4, 0);
+    const giBaffle = new THREE.Mesh(new THREE.BoxGeometry(5, 0.15, 1.6), new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.9 }));
+    giBaffle.position.set(0, 1.85, -0.6);
+    const giLightMain = new THREE.PointLight(0xfff4e0, 55.0, 0, 2);
+    giLightMain.position.set(0, 2.25, -1.3);
+    giSc.add(giFloor, giBack, giCeil, giLeftW, giRightW, giBaffle, giLightMain);
+
+    const pGi = packSceneForRust({ scene: giSc, camera: giCam, width: 96, height: 72 });
+    const rGiMb1 = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 2, maxBounces: 1, denoise: false, temporal: false, tonemap: 'linear', seed: 101 });
+    const rGiAuto = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 103 });
+    const giErr0 = ptGi._lastUncapturedError;
+    aCtx.drawImage(rGiAuto.canvas, 0, 0);
+    const giAutoData = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
+    const giAutoStats = roiStats(giAutoData, 96, 20, 76, 48, 66);
+
+    const rGiOff = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 103, restirGi: false });
+    aCtx.drawImage(rGiOff.canvas, 0, 0);
+    const giOffStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
+
+    const rGiUnb = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 16, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 103 });
+    aCtx.drawImage(rGiUnb.canvas, 0, 0);
+    const giUnbStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
+
+    const rGiGt = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 128, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 107, integrator: 'megakernel' });
+    aCtx.drawImage(rGiGt.canvas, 0, 0);
+    const giGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
+
+    // 28b. Combined ReSTIR DI + ReSTIR GI (6 lights + alcove GI) + Multi-Tile seam parity (_waveCapOverride = 2048 => 4 tiles)
+    const giDiSc = giSc.clone();
+    for (let i = 0; i < 5; i++) {
+      const pl = new THREE.PointLight(0xffeedd, 2.5, 0, 2);
+      pl.position.set((i - 2) * 0.7, 2.25, -1.25);
+      giDiSc.add(pl);
+    }
+    const pGiDi = packSceneForRust({ scene: giDiSc, camera: giCam, width: 96, height: 72 });
+    const rGiDi = await ptGi.renderFrame(pGiDi, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 111 });
+    aCtx.drawImage(rGiDi.canvas, 0, 0);
+    const giDiSingle = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
+    const rGiDiTiled = await ptGi.renderFrame(pGiDi, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 111, _waveCapOverride: 2048 });
+    aCtx.drawImage(rGiDiTiled.canvas, 0, 0);
+    const giDiTiled = aCtx.getImageData(0, 0, 96, 72).data;
+    let giTileSum = 0;
+    for (let i = 0; i < giDiSingle.length; i += 4) {
+      giTileSum += Math.abs(giDiSingle[i] - giDiTiled[i]) + Math.abs(giDiSingle[i + 1] - giDiTiled[i + 1]) + Math.abs(giDiSingle[i + 2] - giDiTiled[i + 2]);
+    }
+    const giTileSeamDiff = giTileSum / ((giDiSingle.length / 4) * 3);
+
+    // 28c. Dynamic moving light & moving blocker (refitOnly, temporal: true)
+    giLightMain.position.set(-1.6, 2.25, -1.3);
+    const pGiDyn0 = packSceneForRust({ scene: giSc, camera: giCam, width: 96, height: 72 });
+    await ptGi.renderFrame(pGiDyn0, { width: 96, height: 72, samples: 8, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 121 });
+    giLightMain.position.set(1.6, 2.25, -1.3);
+    const pGiDyn1 = packSceneForRust({ scene: giSc, camera: giCam, width: 96, height: 72 });
+    const rGiDyn = await ptGi.renderFrame(pGiDyn1, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 122 });
+    aCtx.drawImage(rGiDyn.canvas, 0, 0);
+    const giDynReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 50, 76, 48, 66);
+    const rGiDynGt = await ptGi.renderFrame(pGiDyn1, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 122, restirGi: false });
+    aCtx.drawImage(rGiDynGt.canvas, 0, 0);
+    const giDynGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 50, 76, 48, 66);
+
+    // Moving blocker in front of bounce wall using refitOnly
+    giLightMain.position.set(0, 2.25, -1.3);
+    const giBlkSc = giSc.clone();
+    const giWallBlk = new THREE.Mesh(new THREE.BoxGeometry(5.2, 2.6, 0.2), new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.9 }));
+    giWallBlk.position.set(0, 1.3, -0.35);
+    giBlkSc.add(giWallBlk);
+    const pGiBlk0 = packSceneForRust({ scene: giBlkSc, camera: giCam, width: 96, height: 72 });
+    await ptGi.renderFrame(pGiBlk0, { width: 96, height: 72, samples: 8, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 131 });
+    giWallBlk.position.set(0, 12.0, -0.35);
+    const pGiBlk1 = packSceneForRust({ scene: giBlkSc, camera: giCam, width: 96, height: 72 });
+    const pGiBlkRefit = packSceneGeometryForRefit({ scene: giBlkSc, camera: giCam, width: 96, height: 72, prevPacked: pGiBlk0 });
+    const rGiBlk = await ptGi.renderFrame(pGiBlkRefit, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 132 });
+    aCtx.drawImage(rGiBlk.canvas, 0, 0);
+    const giBlkReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
+    const rGiBlkGt = await ptGi.renderFrame(pGiBlk1, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 132, restirGi: false });
+    aCtx.drawImage(rGiBlkGt.canvas, 0, 0);
+    const giBlkGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
+
+    // 28d. Semi-transparent opacity=0.5 sheet between primary floor x_v and bounce wall x_s + mirror secondary wall
+    const giTrSc = new THREE.Scene();
+    giTrSc.background = new THREE.Color(0x000000);
+    const giTrFloor = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshStandardMaterial({ color: 0xe6e6e6, roughness: 0.9, side: THREE.DoubleSide }));
+    giTrFloor.rotation.x = -Math.PI / 2;
+    const giTrEmWall = new THREE.Mesh(new THREE.PlaneGeometry(5, 2.2), new THREE.MeshStandardMaterial({ color: 0xffaa77, emissive: 0xffaa77, emissiveIntensity: 3.5, roughness: 0.85, side: THREE.DoubleSide }));
+    giTrEmWall.position.set(0, 1.1, -1.6);
+    const giTrSheet = new THREE.Mesh(new THREE.PlaneGeometry(5, 1.8), new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 1.0, transparent: true, opacity: 0.5, side: THREE.DoubleSide }));
+    giTrSheet.position.set(0, 0.9, -0.3);
+    const giTrMirror = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 2.2), new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 1.0, roughness: 0.04, side: THREE.DoubleSide }));
+    giTrMirror.rotation.y = -Math.PI / 2;
+    giTrMirror.position.set(2.0, 1.1, 0.0);
+    giTrSc.add(giTrFloor, giTrEmWall, giTrSheet, giTrMirror);
+    const pGiTr = packSceneForRust({ scene: giTrSc, camera: giCam, width: 96, height: 72 });
+    const rGiTr = await ptGi.renderFrame(pGiTr, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 141 });
+    aCtx.drawImage(rGiTr.canvas, 0, 0);
+    const giTrReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 50, 68);
+    const rGiTrGt = await ptGi.renderFrame(pGiTr, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 141, integrator: 'megakernel' });
+    aCtx.drawImage(rGiTrGt.canvas, 0, 0);
+    const giTrGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 50, 68);
+
+    // 28e. P1 HDRI parameter edit invalidates ReSTIR GI temporal history cleanly while still refitting BVH (refitted === true)
+    const giEnvSc = new THREE.Scene();
+    const envPixGi = new Float32Array([0.8, 0.85, 0.95, 1.0, 0.8, 0.85, 0.95, 1.0, 0.8, 0.85, 0.95, 1.0, 0.8, 0.85, 0.95, 1.0]);
+    const envTexGi = new THREE.DataTexture(envPixGi, 2, 2, THREE.RGBAFormat, THREE.FloatType);
+    envTexGi.needsUpdate = true;
+    giEnvSc.background = envTexGi;
+    giEnvSc.environment = envTexGi;
+    giEnvSc.environmentIntensity = 10.0;
+    giEnvSc.backgroundIntensity = 10.0;
+    const giEnvFloor = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshStandardMaterial({ color: 0xd8d8d8, roughness: 0.9, side: THREE.DoubleSide }));
+    giEnvFloor.rotation.x = -Math.PI / 2;
+    const giEnvBox = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.0, 1.4), new THREE.MeshStandardMaterial({ color: 0xe07040, roughness: 0.85 }));
+    giEnvBox.position.set(0, 0.5, -0.4);
+    giEnvSc.add(giEnvFloor, giEnvBox);
+    const pGiEnvHi = packSceneForRust({ scene: giEnvSc, camera: giCam, width: 96, height: 72 });
+    await ptGi.renderFrame(pGiEnvHi, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 151 });
+    giEnvSc.environmentIntensity = 0.1;
+    giEnvSc.backgroundIntensity = 0.1;
+    const pGiEnvLo = packSceneForRust({ scene: giEnvSc, camera: giCam, width: 96, height: 72 });
+    const rGiEnvDrop = await ptGi.renderFrame(pGiEnvLo, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 151 });
+    const giEnvHadPrev = ptGi._hasPrevGi;
+    aCtx.drawImage(rGiEnvDrop.canvas, 0, 0);
+    const giEnvDropTemp = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 16, 80, 48, 66);
+    const rGiEnvFresh = await ptGi.renderFrame(pGiEnvLo, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 151 });
+    aCtx.drawImage(rGiEnvFresh.canvas, 0, 0);
+    const giEnvDropFresh = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 16, 80, 48, 66);
+
+    const giErrFinal = ptGi._lastUncapturedError;
+    ptGi.dispose();
+
+    // === Test 29: Phase 2D Native WGSL ShaderGraph Bytecode VM ===
+    const ptVm = new WebGPUPathTracer();
+    await ptVm.init();
+
+    // 29a. 3D P_obj Noise -> ColorRamp (Zero 128x128 CPU Bake + Translation Lock + Wavefront/Megakernel Parity)
+    const sgObjSc = new THREE.Scene();
+    sgObjSc.background = new THREE.Color(0x050508);
+    const ambTex = new THREE.DataTexture(new Float32Array([0.35, 0.35, 0.35, 1, 0.35, 0.35, 0.35, 1, 0.35, 0.35, 0.35, 1, 0.35, 0.35, 0.35, 1]), 2, 2, THREE.RGBAFormat, THREE.FloatType);
+    ambTex.needsUpdate = true;
+    sgObjSc.environment = ambTex;
+    sgObjSc.environmentIntensity = 0.8;
+    const sgObjSun = new THREE.DirectionalLight(0xffffff, 2.2);
+    sgObjSun.position.set(2.5, 4.0, 3.0);
+    sgObjSc.add(sgObjSun);
+
+    const findSgNode = (g, t) => Array.from(g.nodes.values()).find((n) => n.type === t);
+
+    const sg3d = ShaderGraph.createDefault();
+    const bsdf3d = findSgNode(sg3d, 'PrincipledBSDF');
+    const nTc = sg3d.addNode('TextureCoord', 20, 20);
+    const nN3 = sg3d.addNode('NoiseTexture', 160, 20, { scale: 5.5, detail: 4, roughness: 0.55, seed: 19, dimensions: '3D' });
+    const nRamp = sg3d.addNode('ColorRamp', 300, 20, {
+      stops: [
+        { pos: 0.38, color: '#102860', alpha: 1 },
+        { pos: 0.62, color: '#ff9820', alpha: 1 },
+      ],
+    });
+    sg3d.connect(nTc.id, 'object', nN3.id, 'vector');
+    sg3d.connect(nN3.id, 'fac', nRamp.id, 'fac');
+    sg3d.connect(nRamp.id, 'color', bsdf3d.id, 'baseColor');
+
+    const objMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.75 });
+    setShaderGraphForMaterial(objMat, sg3d);
+    const objBox = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.6, 1.6), objMat);
+    objBox.rotation.set(0.35, 0.65, 0.15);
+    sgObjSc.add(objBox);
+    const camVm0 = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 100);
+    camVm0.position.set(0, 0.4, 3.2);
+    camVm0.lookAt(0, 0, 0);
+    camVm0.updateMatrixWorld(true);
+
+    const pVmA0 = packSceneForRust({ scene: sgObjSc, camera: camVm0, width: 96, height: 72, supportTlas: true });
+    const rVmAWf = await ptVm.renderFrame(pVmA0, { width: 96, height: 72, samples: 16, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301 });
+    const zeroBakeTexW = ptVm._textures.texArr0.width;
+    aCtx.drawImage(rVmAWf.canvas, 0, 0);
+    const vmAWfImg = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
+    const vmAWfStats = roiStats(vmAWfImg, 96, 36, 60, 24, 48);
+
+    const rVmAMg = await ptVm.renderFrame(pVmA0, { width: 96, height: 72, samples: 16, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301, integrator: 'megakernel' });
+    const vmAutoRoutedIntegrator = ptVm._lastIntegrator;
+    aCtx.drawImage(rVmAMg.canvas, 0, 0);
+    const vmAMgImg = aCtx.getImageData(0, 0, 96, 72).data;
+    let vmAParitySum = 0, vmAParityN = 0;
+    for (let y = 24; y < 48; y++) for (let x = 36; x < 60; x++) {
+      const o = (y * 96 + x) * 4;
+      vmAParitySum += (Math.abs(vmAWfImg[o] - vmAMgImg[o]) + Math.abs(vmAWfImg[o + 1] - vmAMgImg[o + 1]) + Math.abs(vmAWfImg[o + 2] - vmAMgImg[o + 2])) / 3;
+      vmAParityN++;
+    }
+    const vmAParityDiff = vmAParitySum / Math.max(vmAParityN, 1);
+
+    // Shift both box and camera by (+5.3, -1.7, -3.9): object-space P_obj must stay locked!
+    objBox.position.set(5.3, -1.7, -3.9);
+    camVm0.position.set(5.3, -1.3, -0.7);
+    camVm0.lookAt(5.3, -1.7, -3.9);
+    camVm0.updateMatrixWorld(true);
+    const pVmA1 = packSceneForRust({ scene: sgObjSc, camera: camVm0, width: 96, height: 72, supportTlas: true });
+    const rVmAShift = await ptVm.renderFrame(pVmA1, { width: 96, height: 72, samples: 16, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301 });
+    aCtx.drawImage(rVmAShift.canvas, 0, 0);
+    const vmAShiftImg = aCtx.getImageData(0, 0, 96, 72).data;
+    let objLockSum = 0;
+    for (let y = 24; y < 48; y++) for (let x = 36; x < 60; x++) {
+      const o = (y * 96 + x) * 4;
+      objLockSum += (Math.abs(vmAWfImg[o] - vmAShiftImg[o]) + Math.abs(vmAWfImg[o + 1] - vmAShiftImg[o + 1]) + Math.abs(vmAWfImg[o + 2] - vmAShiftImg[o + 2])) / 3;
+    }
+    const objLockDiff = objLockSum / Math.max(vmAParityN, 1);
+
+    // 29b. View-dependent LayerWeight/Fresnel rim contrast
+    const lwSc = new THREE.Scene();
+    const lwEnv = new THREE.DataTexture(new Float32Array([0.85, 0.85, 0.85, 1, 0.85, 0.85, 0.85, 1, 0.85, 0.85, 0.85, 1, 0.85, 0.85, 0.85, 1]), 2, 2, THREE.RGBAFormat, THREE.FloatType);
+    lwEnv.needsUpdate = true;
+    lwSc.environment = lwEnv;
+    lwSc.background = new THREE.Color(0x000000);
+    const sgLw = ShaderGraph.createDefault();
+    const bsdfLw = findSgNode(sgLw, 'PrincipledBSDF');
+    const nLw = sgLw.addNode('LayerWeight', 40, 40, { blend: 0.45 });
+    const nLwRamp = sgLw.addNode('ColorRamp', 200, 40, {
+      stops: [
+        { pos: 0.0, color: '#0c1630', alpha: 1 },
+        { pos: 1.0, color: '#ffffff', alpha: 1 },
+      ],
+    });
+    sgLw.connect(nLw.id, 'facing', nLwRamp.id, 'fac');
+    sgLw.connect(nLwRamp.id, 'color', bsdfLw.id, 'baseColor');
+    const lwMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92 });
+    setShaderGraphForMaterial(lwMat, sgLw);
+    lwSc.add(new THREE.Mesh(new THREE.SphereGeometry(1.0, 48, 32), lwMat));
+    const lwCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    lwCam.position.set(0, 0, 3.0);
+    lwCam.lookAt(0, 0, 0);
+    lwCam.updateMatrixWorld(true);
+    const pLw = packSceneForRust({ scene: lwSc, camera: lwCam, width: 96, height: 72 });
+    const rLw = await ptVm.renderFrame(pLw, { width: 96, height: 72, samples: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 311 });
+    aCtx.drawImage(rLw.canvas, 0, 0);
+    const lwImg = aCtx.getImageData(0, 0, 96, 72).data;
+    const lwCenter = roiStats(lwImg, 96, 44, 52, 32, 40).mean;
+    const lwRim = roiStats(lwImg, 96, 70, 74, 33, 39).mean;
+
+    // 29c. Unclamped HDR ShaderGraph emission (emissionStrength = 10.0, black Three.js mat.emissive) + Light BVH NEE + ReSTIR DI parity
+    const hdrSc = new THREE.Scene();
+    hdrSc.background = new THREE.Color(0x000000);
+    const hdrFloor = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshStandardMaterial({ color: 0xe6e6e6, roughness: 0.9, side: THREE.DoubleSide }));
+    hdrFloor.rotation.x = -Math.PI / 2;
+    const sgHdr = ShaderGraph.createDefault();
+    const bsdfHdr = findSgNode(sgHdr, 'PrincipledBSDF');
+    bsdfHdr.props.baseColor = '#000000';
+    bsdfHdr.props.emission = '#ff9030';
+    bsdfHdr.props.emissionStrength = 10.0;
+    const hdrMat = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x000000 });
+    setShaderGraphForMaterial(hdrMat, sgHdr);
+    const hdrPanel = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 2.6), hdrMat);
+    hdrPanel.position.set(0, 2.1, -0.4);
+    hdrPanel.rotation.x = Math.PI / 2;
+    hdrSc.add(hdrFloor, hdrPanel);
+    const pHdr = packSceneForRust({ scene: hdrSc, camera: giCam, width: 96, height: 72 });
+    const rHdrWf = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 16, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321 });
+    const hdrEmCount = ptVm._emissiveCount;
+    aCtx.drawImage(rHdrWf.canvas, 0, 0);
+    const hdrWfImg = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
+    const hdrWfStats = roiStats(hdrWfImg, 96, 20, 76, 48, 66);
+    const rHdrMg = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 16, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321, integrator: 'megakernel' });
+    aCtx.drawImage(rHdrMg.canvas, 0, 0);
+    const hdrMgImg = aCtx.getImageData(0, 0, 96, 72).data;
+    let hdrParitySum = 0, hdrParityN = 0;
+    for (let y = 48; y < 66; y++) for (let x = 20; x < 76; x++) {
+      const o = (y * 96 + x) * 4;
+      hdrParitySum += (Math.abs(hdrWfImg[o] - hdrMgImg[o]) + Math.abs(hdrWfImg[o + 1] - hdrMgImg[o + 1]) + Math.abs(hdrWfImg[o + 2] - hdrMgImg[o + 2])) / 3;
+      hdrParityN++;
+    }
+    const hdrParityDiff = hdrParitySum / Math.max(hdrParityN, 1);
+
+    const rHdrRe = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 16, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321, restirDi: true });
+    aCtx.drawImage(rHdrRe.canvas, 0, 0);
+    const hdrReImg = aCtx.getImageData(0, 0, 96, 72).data;
+    const hdrRestirStats = roiStats(hdrReImg, 96, 20, 76, 48, 66);
+    let hdrRestirSum = 0;
+    for (let y = 48; y < 66; y++) for (let x = 20; x < 76; x++) {
+      const o = (y * 96 + x) * 4;
+      hdrRestirSum += (Math.abs(hdrWfImg[o] - hdrReImg[o]) + Math.abs(hdrWfImg[o + 1] - hdrReImg[o + 1]) + Math.abs(hdrWfImg[o + 2] - hdrReImg[o + 2])) / 3;
+    }
+    const hdrRestirDiff = hdrRestirSum / Math.max(hdrParityN, 1);
+
+    // 29d. OP_BUMP grazing relief + Alpha cutout patterned shadow through shadowTransmittance
+    const bmSc = new THREE.Scene();
+    bmSc.background = new THREE.Color(0x000000);
+    const bmWall = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), (() => {
+      const sgB = ShaderGraph.createDefault();
+      const bOut = findSgNode(sgB, 'PrincipledBSDF');
+      bOut.props.baseColor = '#d8d8d8';
+      bOut.props.roughness = 0.7;
+      const bNoise = sgB.addNode('NoiseTexture', 40, 40, { scale: 9.0, detail: 3, roughness: 0.6, seed: 5 });
+      const bBump = sgB.addNode('Bump', 220, 40, { strength: 2.8, distance: 0.35 });
+      sgB.connect(bNoise.id, 'fac', bBump.id, 'height');
+      sgB.connect(bBump.id, 'normal', bOut.id, 'normal');
+      const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 });
+      setShaderGraphForMaterial(m, sgB);
+      return m;
+    })());
+    const bmSun = new THREE.DirectionalLight(0xffffff, 2.5);
+    bmSun.position.set(8.0, 0.8, 0.9);
+    bmSc.add(bmWall, bmSun);
+    const bmCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    bmCam.position.set(0, 0, 2.8);
+    bmCam.lookAt(0, 0, 0);
+    bmCam.updateMatrixWorld(true);
+    const pBm = packSceneForRust({ scene: bmSc, camera: bmCam, width: 96, height: 72 });
+    const rBm = await ptVm.renderFrame(pBm, { width: 96, height: 72, samples: 16, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 331 });
+    aCtx.drawImage(rBm.canvas, 0, 0);
+    const bmStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 24, 72, 18, 54);
+
+    const alSc = new THREE.Scene();
+    alSc.background = new THREE.Color(0x000000);
+    const alFloor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.MeshStandardMaterial({ color: 0xe6e6e6, roughness: 0.9 }));
+    alFloor.rotation.x = -Math.PI / 2;
+    const alSheet = new THREE.Mesh(new THREE.PlaneGeometry(3.6, 3.6), (() => {
+      const sgAl = ShaderGraph.createDefault();
+      const aOut = findSgNode(sgAl, 'PrincipledBSDF');
+      aOut.props.baseColor = '#202020';
+      const aVor = sgAl.addNode('VoronoiTexture', 40, 40, { scale: 3.5, randomness: 0.2 });
+      const aCmp = sgAl.addNode('Math', 200, 40, { operation: 'LESS_THAN', b: 0.42 });
+      sgAl.connect(aVor.id, 'distance', aCmp.id, 'a');
+      sgAl.connect(aCmp.id, 'value', aOut.id, 'alpha');
+      const m = new THREE.MeshStandardMaterial({ color: 0x202020, alphaTest: 0.5, side: THREE.DoubleSide });
+      setShaderGraphForMaterial(m, sgAl);
+      return m;
+    })());
+    alSheet.position.set(0, 1.5, -0.5);
+    alSheet.rotation.x = -Math.PI / 2;
+    const alSun = new THREE.DirectionalLight(0xffffff, 2.5);
+    alSun.position.set(0.0, 5.0, -0.5);
+    alSc.add(alFloor, alSheet, alSun);
+    const alCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 50);
+    alCam.position.set(0, 1.2, 3.2);
+    alCam.lookAt(0, 0, -0.5);
+    alCam.updateMatrixWorld(true);
+    const pAl = packSceneForRust({ scene: alSc, camera: alCam, width: 96, height: 72 });
+    const rAl = await ptVm.renderFrame(pAl, { width: 96, height: 72, samples: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 341 });
+    aCtx.drawImage(rAl.canvas, 0, 0);
+    const alImg = aCtx.getImageData(0, 0, 96, 72).data;
+    let alMinL = 255, alMaxL = 0;
+    for (let y = 42; y < 66; y++) for (let x = 22; x < 74; x++) {
+      const o = (y * 96 + x) * 4;
+      const l = 0.2126 * alImg[o] + 0.7152 * alImg[o + 1] + 0.0722 * alImg[o + 2];
+      if (l < alMinL) alMinL = l;
+      if (l > alMaxL) alMaxL = l;
+    }
+
+    // 29e. Intel Gen-9 mod-8 column uniformity & zero NaN on combined Wavefront + ReSTIR DI + ReSTIR GI + ShaderGraph
+    const modSc = new THREE.Scene();
+    modSc.background = new THREE.Color(0x000000);
+    const modFloor = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), (() => {
+      const sgM = ShaderGraph.createDefault();
+      const mOut = findSgNode(sgM, 'PrincipledBSDF');
+      mOut.props.baseColor = '#cccccc';
+      mOut.props.roughness = 0.85;
+      const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 });
+      setShaderGraphForMaterial(m, sgM);
+      return m;
+    })());
+    modFloor.rotation.x = -Math.PI / 2;
+    const modBack = new THREE.Mesh(new THREE.PlaneGeometry(6, 3), objMat);
+    modBack.position.set(0, 1.5, -2.2);
+    modSc.add(modFloor, modBack);
+    for (let li = 0; li < 4; li++) {
+      const pl = new THREE.PointLight(0xffe8d0, 1.8, 12, 2);
+      pl.position.set(-1.5 + li * 1.0, 2.2, 0.2);
+      modSc.add(pl);
+    }
+    const pMod = packSceneForRust({ scene: modSc, camera: giCam, width: 96, height: 72 });
+    const rMod = await ptVm.renderFrame(pMod, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 351, restirDi: true, restirGi: true });
+    aCtx.drawImage(rMod.canvas, 0, 0);
+    const modImg = aCtx.getImageData(0, 0, 96, 72).data;
+    const colSum = new Float64Array(8), colCnt = new Int32Array(8);
+    let modMeanSum = 0, modMeanN = 0, modNonFinite = 0;
+    const colMeanAt = (cx) => {
+      let s = 0, c = 0;
+      for (let y = 50; y < 66; y++) {
+        const o = (y * 96 + cx) * 4;
+        const l = 0.2126 * modImg[o] + 0.7152 * modImg[o + 1] + 0.0722 * modImg[o + 2];
+        if (!Number.isFinite(l)) modNonFinite++;
+        s += l; c++;
+      }
+      return s / c;
+    };
+    for (let x = 20; x < 76; x++) {
+      const mc = colMeanAt(x);
+      const lap = mc - 0.5 * (colMeanAt(x - 1) + colMeanAt(x + 1));
+      colSum[x & 7] += lap;
+      colCnt[x & 7]++;
+      modMeanSum += mc;
+      modMeanN++;
+    }
+    const modMean = modMeanSum / Math.max(modMeanN, 1);
+    let mod8MaxRes = 0;
+    for (let k = 0; k < 8; k++) {
+      const resK = Math.abs(colSum[k] / Math.max(colCnt[k], 1)) / Math.max(modMean, 1);
+      if (resK > mod8MaxRes) mod8MaxRes = resK;
+    }
+
+    // 29f. P1-2 Regression: ReSTIR DI alphaTest=0.5 ShaderGraph cutout unbiasedness
+    const rAlWf16 = await ptVm.renderFrame(pAl, { width: 96, height: 72, samples: 16, samplesPerChunk: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 361, restirDi: false, restirGi: false });
+    aCtx.drawImage(rAlWf16.canvas, 0, 0);
+    const alWf16Img = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
+    const alWfMean = roiStats(alWf16Img, 96, 22, 74, 42, 66).mean;
+    const rAlRe16 = await ptVm.renderFrame(pAl, { width: 96, height: 72, samples: 16, samplesPerChunk: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 361, restirDi: true, restirGi: false, restirSpatialPasses: 0 });
+    aCtx.drawImage(rAlRe16.canvas, 0, 0);
+    const alRe16Img = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
+    const alRestirMean = roiStats(alRe16Img, 96, 22, 74, 42, 66).mean;
+
+    // 29g. P1-1 Regression: Non-uniformly scaled TLAS instance normal transform in shadowTransmittance
+    const sgLwAlpha = ShaderGraph.createDefault();
+    const nLwA = sgLwAlpha.addNode('LayerWeight', 60, 100, { blend: 0.5 });
+    const nRampLwA = sgLwAlpha.addNode('ColorRamp', 200, 100, {
+      stops: [{ pos: 0.35, color: '#ffffff', alpha: 0.0 }, { pos: 0.45, color: '#ffffff', alpha: 1.0 }],
+    });
+    const bsdfLwA = findSgNode(sgLwAlpha, 'PrincipledBSDF');
+    sgLwAlpha.connect(nLwA.id, 'facing', nRampLwA.id, 'fac');
+    sgLwAlpha.connect(nRampLwA.id, 'alpha', bsdfLwA.id, 'alpha');
+    const runTlasScaleCheck = async (bakeIntoGeo) => {
+      const tsSc = new THREE.Scene();
+      tsSc.background = new THREE.Color(0x000000);
+      tsSc.environmentIntensity = 0.0;
+      const tsFloor = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }));
+      tsFloor.rotation.x = -Math.PI / 2;
+      tsFloor.position.y = -1.0;
+      const tsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, side: THREE.DoubleSide });
+      setShaderGraphForMaterial(tsMat, sgLwAlpha);
+      const tsGeo = new THREE.PlaneGeometry(3.0, 3.0);
+      tsGeo.rotateX(-Math.PI / 2 + 0.78);
+      if (bakeIntoGeo) tsGeo.scale(1.0, 1.0, 6.0);
+      const tsSheet = new THREE.Mesh(tsGeo, tsMat);
+      if (!bakeIntoGeo) tsSheet.scale.set(1.0, 1.0, 6.0);
+      tsSheet.position.set(0, 0.5, 0);
+      const tsClone = new THREE.Mesh(tsGeo, tsMat);
+      tsClone.position.set(50, 50, 50);
+      const tsPl = new THREE.PointLight(0xffffff, 40.0, 50.0, 2.0);
+      tsPl.position.set(0, 4.0, 0);
+      tsSc.add(tsFloor, tsSheet, tsClone, tsPl);
+      const tsCam = new THREE.PerspectiveCamera(45, 96 / 72, 0.1, 100);
+      tsCam.position.set(0, -0.2, 2.8);
+      tsCam.lookAt(0, -1.0, 0);
+      tsCam.updateMatrixWorld(true);
+      const pTs = packSceneForRust({ scene: tsSc, camera: tsCam, width: 96, height: 72, supportTlas: true });
+      const rTs = await ptVm.renderFrame(pTs, { width: 96, height: 72, samples: 16, samplesPerChunk: 8, denoise: false, temporal: false, maxBounces: 1, adaptiveThreshold: 0, tonemap: 'linear', seed: 371, restirDi: false, restirGi: false });
+      aCtx.drawImage(rTs.canvas, 0, 0);
+      return roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 33, 63, 36, 63).mean;
+    };
+    const tlasScaleBakedLum = await runTlasScaleCheck(true);
+    const tlasScaleInstLum = await runTlasScaleCheck(false);
+
+    const vmErr = ptVm._lastUncapturedError;
+    ptVm.dispose();
 
     return {
       skip: false,
@@ -648,7 +2194,7 @@ try {
       initOk,
       hasEnvCdf,
       texCount: packed.textures?.count || 0,
-      matTexIds: Array.from(packed.mats).filter((_, idx) => idx % 32 === 11),
+      matTexIds: Array.from(packed.mats).filter((_, idx) => idx % 48 === 11),
       chunksSeen,
       abortedProperly,
       checkerMinL: +cMinL.toFixed(1),
@@ -667,6 +2213,134 @@ try {
       ortho: { center: orthoCenter, corner: orthoCorner },
       transparentPng: { skyPx, midPx, entryCount: Object.keys(zipEntries).length },
       instMorphResize: { instLeft, instRight, morphCenter },
+      mat48Parity: { aoDark: aoDarkStats, aoBright: aoBrightStats, uvLeftPx },
+      rayConeMip: { fg: mipFg, far: mipFar },
+      mixedWrap: { rrRef, rcRes, crRes },
+      tlas2b1: {
+        hasTlas: Boolean(packedTlas0.tlas),
+        uniqueTris: packedTlas0.tlas?.uniqueTriCount || 0,
+        effectiveTris: packedTlas0.tlas?.effectiveTriCount || 0,
+        blasCount: packedTlas0.tlas?.blasList?.length || 0,
+        up0: upTlas0,
+        up1: upTlas1,
+        refitOk: Boolean(refitTlas1?.tlasRefit),
+        cubes: [tlasCubeRed, tlasCubeGreen, tlasCubeBlue],
+        spheres: { gold: tlasSphGold, cyan: tlasSphCyan },
+        normalMirror: { toward: tlasBoxNormalToward, mirrored: tlasBoxNormalMirrored },
+        motion: { movedNew: tlasMovedNew, midBlur: tlasMotionMid },
+        qaP1Hardening: { mbGapTrailPx, mmFrontPx, singCenterPx, fbCenterPx },
+      },
+      wavefront2b2: {
+        defaultIntegrator: wfDefaultIntegrator,
+        uncapturedErr: wfUncapturedErr,
+        abMeanDiff: +abMeanDiff.toFixed(4),
+        abMaxDiff: abMax,
+        tileSeamMeanDiff: +tileSeamMeanDiff.toFixed(4),
+        chunksSeen: wfChunksSeen,
+        previewCalls: wfPreviewCalls,
+        animMidPx: wfAnimMidPx,
+        abortedProperly: wfAbortedProperly,
+        wfMb0Px,
+        mgMb0Px,
+        mb0MeanDiff: +mb0MeanDiff.toFixed(4),
+      },
+      cwbvh2b3: {
+        tlasFormat: upTlas0.bvhFormat,
+        tlasCwbvhBytes: (upTlas0.nodeCount || 0) * 80,
+        tlasBvh2Bytes: (upTlas0.bvh2NodeCount || 0) * 32,
+        singleFormat: upCw.bvhFormat,
+        err: cwErr,
+        boxPx: cwBoxPx,
+        floorPx: cwFloorPx,
+        parityDiff: +cwParityDiff.toFixed(4),
+        darkAcnePx,
+        acneParityDiff: +acneParityDiff.toFixed(4),
+      },
+      lightBvh2c1: {
+        analyticNodes: upLb.lightBvhAnalyticNodes || 0,
+        emissiveNodes: upLb.lightBvhEmissiveNodes || 0,
+        distantCount: upLb.lightBvhDistantCount || 0,
+        err: lbErr,
+        floorPx: lbFloorPx,
+        parityDiff: +lbParityDiff.toFixed(4),
+        alphaRefMean: +alphaRefMean.toFixed(2),
+        alphaWfMean: +alphaWfMean.toFixed(2),
+        alphaParityDiff: +alphaParityDiff.toFixed(4),
+      },
+      restirDi2c2: {
+        active: Boolean(rReAuto.restirDi),
+        smallActive: Boolean(rSmall.restirDi),
+        err: reErr || reErrFinal || '',
+        autoMean: +reAutoStats.mean.toFixed(2),
+        autoStd: +reAutoStats.std.toFixed(2),
+        offMean: +reOffStats.mean.toFixed(2),
+        offStd: +reOffStats.std.toFixed(2),
+        gtMean: +reGtStats.mean.toFixed(2),
+        tileSeamDiff: +reTileSeamDiff.toFixed(4),
+        dynLeftPx,
+        dynRightPx,
+        misReMean: +misReStats.mean.toFixed(2),
+        misGtMean: +misGtStats.mean.toFixed(2),
+        dynJumpReMean: +dynJumpReStats.mean.toFixed(2),
+        dynJumpGtMean: +dynJumpGtStats.mean.toFixed(2),
+        blkReMean: +blkReStats.mean.toFixed(2),
+        blkGtMean: +blkGtStats.mean.toFixed(2),
+        ccReMean: +ccReStats.mean.toFixed(2),
+        ccGtMean: +ccGtStats.mean.toFixed(2),
+        cutReMean: +cutReStats.mean.toFixed(2),
+        cutGtMean: +cutGtStats.mean.toFixed(2),
+      },
+      restirGi2c3: {
+        active: Boolean(rGiAuto.restirGi),
+        diOnRoom: Boolean(rGiAuto.restirDi),
+        mb1Active: Boolean(rGiMb1.restirGi),
+        combinedDi: Boolean(rGiDi.restirDi),
+        combinedGi: Boolean(rGiDi.restirGi),
+        err: giErr0 || giErrFinal || '',
+        autoMean: +giAutoStats.mean.toFixed(2),
+        autoStd: +giAutoStats.std.toFixed(2),
+        offMean: +giOffStats.mean.toFixed(2),
+        offStd: +giOffStats.std.toFixed(2),
+        unbMean: +giUnbStats.mean.toFixed(2),
+        gtMean: +giGtStats.mean.toFixed(2),
+        tileSeamDiff: +giTileSeamDiff.toFixed(4),
+        dynReMean: +giDynReStats.mean.toFixed(2),
+        dynGtMean: +giDynGtStats.mean.toFixed(2),
+        blkReMean: +giBlkReStats.mean.toFixed(2),
+        blkGtMean: +giBlkGtStats.mean.toFixed(2),
+        trReMean: +giTrReStats.mean.toFixed(2),
+        trGtMean: +giTrGtStats.mean.toFixed(2),
+        envDropRefitted: Boolean(rGiEnvDrop.refitted),
+        envDropHasPrevAfter: Boolean(giEnvHadPrev),
+        envDropTempMean: +giEnvDropTemp.mean.toFixed(2),
+        envDropFreshMean: +giEnvDropFresh.mean.toFixed(2),
+      },
+      shaderVm2d: {
+        err: vmErr || '',
+        zeroBakeTexW,
+        autoRoutedIntegrator: vmAutoRoutedIntegrator,
+        objStd: +vmAWfStats.std.toFixed(2),
+        objParityDiff: +vmAParityDiff.toFixed(4),
+        objLockDiff: +objLockDiff.toFixed(4),
+        lwCenter: +lwCenter.toFixed(2),
+        lwRim: +lwRim.toFixed(2),
+        hdrEmCount,
+        hdrFloorMean: +hdrWfStats.mean.toFixed(2),
+        hdrParityDiff: +hdrParityDiff.toFixed(4),
+        hdrRestirActive: Boolean(rHdrRe.restirDi),
+        hdrRestirMean: +hdrRestirStats.mean.toFixed(2),
+        hdrRestirDiff: +hdrRestirDiff.toFixed(4),
+        bumpStd: +bmStats.std.toFixed(2),
+        alphaMinL: +alMinL.toFixed(2),
+        alphaMaxL: +alMaxL.toFixed(2),
+        alWfMean: +alWfMean.toFixed(2),
+        alRestirMean: +alRestirMean.toFixed(2),
+        tlasScaleBakedLum: +tlasScaleBakedLum.toFixed(2),
+        tlasScaleInstLum: +tlasScaleInstLum.toFixed(2),
+        mod8MaxRes: +mod8MaxRes.toFixed(6),
+        modNonFinite,
+        modMean: +modMean.toFixed(2),
+      },
     };
   })()`);
 
@@ -788,7 +2462,182 @@ try {
   );
   console.log(`ok   WebGPU InstancedMesh + MorphTarget + Resize + Topology Change verified (L.r=${res.instMorphResize.instLeft.r}, R.g=${res.instMorphResize.instRight.g}, MorphCenter.b=${res.instMorphResize.morphCenter.b})`);
 
-  console.log('\nALL 19 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
+  // Test 19: WebGPU MAT_STRIDE=48 Parity (aoMap & per-texture UV offset)
+  assert.ok(
+    res.mat48Parity.aoBright.lum > res.mat48Parity.aoDark.lum * 2,
+    `WebGPU aoMap failed: ${JSON.stringify(res.mat48Parity)}`
+  );
+  assert.ok(
+    res.mat48Parity.uvLeftPx[1] > res.mat48Parity.uvLeftPx[0] + 40,
+    `WebGPU per-texture UV offset.x=0.5 failed: ${JSON.stringify(res.mat48Parity.uvLeftPx)}`
+  );
+  console.log(`ok   WebGPU MAT_STRIDE=48 Parity verified (aoDark=${res.mat48Parity.aoDark.lum} -> aoBright=${res.mat48Parity.aoBright.lum}, uvOffsetLeftRGBA=[${res.mat48Parity.uvLeftPx}])`);
+
+  // Test 20: Phase 2A Ray-Cone Trilinear Mipmapping (oblique high-frequency checkerboard)
+  assert.ok(
+    res.rayConeMip.fg.std > 35 && res.rayConeMip.far.std < res.rayConeMip.fg.std * 0.55 && res.rayConeMip.far.mean > 60,
+    `Ray-Cone Mipmapping did not smooth far oblique high-frequency texture while preserving foreground contrast: ${JSON.stringify(res.rayConeMip)}`
+  );
+  console.log(`ok   Phase 2A Ray-Cone Trilinear Mipmapping verified (fgStd=${res.rayConeMip.fg.std} -> farStd=${res.rayConeMip.far.std}, farMean=${res.rayConeMip.far.mean})`);
+
+  // Test 22: Mixed Wrap Modes (Repeat×Clamp & Clamp×Repeat) Seamless Boundary + Zero Cross-Axis Bleed
+  const mw = res.mixedWrap;
+  assert.ok(
+    mw.rcRes.center.r > 70 && mw.rcRes.center.g > 70 &&
+    Math.abs(mw.rcRes.center.r - mw.rrRef.center.r) <= 10 &&
+    Math.abs(mw.rcRes.center.g - mw.rrRef.center.g) <= 10,
+    `Repeat×ClampToEdge seam must blend smoothly matching Repeat×Repeat: ${JSON.stringify(mw)}`
+  );
+  assert.ok(
+    mw.rcRes.bottomEdge.b < 60 && mw.rrRef.bottomEdge.b > 200 && mw.rcRes.bottomEdge.b < mw.rrRef.bottomEdge.b - 150,
+    `Repeat×ClampToEdge must clamp V<0 without wrapping into y>=192 blue stripe (rc=${JSON.stringify(mw.rcRes.bottomEdge)}, rr=${JSON.stringify(mw.rrRef.bottomEdge)})`
+  );
+  assert.ok(
+    mw.crRes.center.r > 70 && mw.crRes.center.g > 70 && mw.crRes.leftEdge.b < 60 && (mw.crRes.leftEdge.r + mw.crRes.leftEdge.g) > 200,
+    `ClampToEdge×Repeat must blend seamlessly at v=1.0 while clamping u<0: ${JSON.stringify(mw.crRes)}`
+  );
+  console.log(`ok   Mixed Wrap Modes (Repeat×Clamp & Clamp×Repeat) seamless boundary verified (rcCenter=[${mw.rcRes.center.r},${mw.rcRes.center.g}], crCenter=[${mw.crRes.center.r},${mw.crRes.center.g}], clampB=${mw.rcRes.bottomEdge.b}/${mw.crRes.leftEdge.b})`);
+
+  // Test 23: Phase 2B-1 Two-Level BLAS/TLAS Instancing (10k instances + matOverride + mirrored normal + refit motion blur)
+  const t23 = res.tlas2b1;
+  assert.strictEqual(t23.hasTlas, true, 'packSceneForRust(supportTlas=true) must populate tlas');
+  assert.ok(t23.uniqueTris < 1500 && t23.effectiveTris > 120000, `BLAS dedup failed: unique=${t23.uniqueTris}, effective=${t23.effectiveTris}`);
+  assert.strictEqual(t23.up0.hasTlas, true);
+  assert.strictEqual(t23.up0.instanceCount, 10004);
+  assert.strictEqual(t23.refitOk, true, 'packSceneGeometryForRefit must produce tlasRefit');
+  assert.strictEqual(t23.up1.refitted, true, 'TLAS animated refit must succeed');
+  assert.strictEqual(t23.up1.blasRebuilt, false, 'TLAS animated refit must NOT rebuild BLAS');
+  assert.ok(t23.cubes[0].r > 120 && t23.cubes[0].r > t23.cubes[0].g + 60, `Instanced Red cube mismatch: ${JSON.stringify(t23.cubes[0])}`);
+  assert.ok(t23.cubes[1].g > 120 && t23.cubes[1].g > t23.cubes[1].r + 60, `Instanced Green cube mismatch: ${JSON.stringify(t23.cubes[1])}`);
+  assert.ok(t23.cubes[2].b > 120 && t23.cubes[2].b > t23.cubes[2].r + 60, `Instanced Blue cube mismatch: ${JSON.stringify(t23.cubes[2])}`);
+  assert.ok(t23.spheres.gold.r > 100 && t23.spheres.gold.r > t23.spheres.gold.b + 40, `Shared Sphere gold matOverride mismatch: ${JSON.stringify(t23.spheres.gold)}`);
+  assert.ok(t23.spheres.cyan.b > 110 && t23.spheres.cyan.b > t23.spheres.cyan.r + 40, `Shared Sphere cyan matOverride mismatch: ${JSON.stringify(t23.spheres.cyan)}`);
+  assert.ok(
+    t23.normalMirror.toward.lum > t23.normalMirror.mirrored.lum + 15 && t23.normalMirror.mirrored.lum > 20,
+    `Mirrored (-1,1,1) tangent normal handing mismatch: ${JSON.stringify(t23.normalMirror)}`
+  );
+  assert.ok(
+    t23.motion.movedNew.g > 65 && t23.motion.midBlur.g > 55,
+    `Animated TLAS rigid refit / motion blur failed: ${JSON.stringify(t23.motion)}`
+  );
+  const qp = t23.qaP1Hardening;
+  assert.ok(qp.mbGapTrailPx[1] > 45 && qp.mbGapTrailPx[1] > qp.mbGapTrailPx[0] + 20, `P1-1/P2-2: instanced-only rigid motion trail missing at gap x=0: ${JSON.stringify(qp.mbGapTrailPx)}`);
+  assert.ok(qp.mmFrontPx[1] > qp.mmFrontPx[2] + 50, `P1-2: multi-material BLAS shifted matId returned stale material: ${JSON.stringify(qp.mmFrontPx)}`);
+  assert.ok(qp.singCenterPx[0] < 5 && qp.singCenterPx[1] < 5 && qp.singCenterPx[2] < 5, `P1-3: all-singular scene rendered ghost mesh: ${JSON.stringify(qp.singCenterPx)}`);
+  assert.ok(qp.fbCenterPx[1] > 40, `P0-1: VideoExportManager Rust fallback after TLAS cache failed: ${JSON.stringify(qp.fbCenterPx)}`);
+  console.log(`ok   Phase 2B-1 Two-Level BLAS/TLAS verified (${t23.up0.instanceCount} insts, ${t23.uniqueTris} unique -> ${t23.effectiveTris} eff tris, blasRebuilt=${t23.up1.blasRebuilt}, mirLum=${t23.normalMirror.toward.lum}/${t23.normalMirror.mirrored.lum}, trailG=${qp.mbGapTrailPx[1]}, mmG=${qp.mmFrontPx[1]})`);
+
+  // Test 24: Phase 2B-2 Wavefront Path Tracing (Default + A/B Parity + Multi-Tile Seams + SVGF/Abort)
+  const wf = res.wavefront2b2;
+  assert.strictEqual(wf.defaultIntegrator, 'wavefront', 'WebGPUPathTracer.renderFrame() must default to wavefront');
+  assert.strictEqual(wf.uncapturedErr, '', `Unexpected WebGPU uncaptured validation error: ${wf.uncapturedErr}`);
+  assert.ok(wf.abMeanDiff < 1.5, `Wavefront vs Megakernel A/B parity diff too high: meanAbs=${wf.abMeanDiff} max=${wf.abMaxDiff}`);
+  assert.ok(wf.tileSeamMeanDiff < 0.5, `Multi-tile (_waveCapOverride=4096) seam diff too high: meanAbs=${wf.tileSeamMeanDiff}`);
+  assert.deepStrictEqual(wf.chunksSeen, [8, 16], `Expected progressive chunks [8, 16], got ${wf.chunksSeen}`);
+  assert.ok(wf.previewCalls >= 1, `Expected onPreview calls >= 1, got ${wf.previewCalls}`);
+  assert.ok(wf.animMidPx[1] > 15, `SVGF temporal animated Wavefront pixel looks blank: ${wf.animMidPx}`);
+  assert.strictEqual(wf.abortedProperly, true, 'Wavefront renderFrame must cancel cleanly via AbortController');
+  assert.ok(wf.wfMb0Px[0] > 80 && wf.mb0MeanDiff < 0.5 && Math.abs(wf.wfMb0Px[0] - wf.mgMb0Px[0]) <= 2,
+    `P1-1: maxBounces=0 Wavefront must match Megakernel direct lighting: diff=${wf.mb0MeanDiff}, wf=${wf.wfMb0Px}, mg=${wf.mgMb0Px}`);
+  console.log(`ok   Phase 2B-2 Wavefront Path Tracing verified (integrator=${wf.defaultIntegrator}, abMeanDiff=${wf.abMeanDiff}/255, tileSeamDiff=${wf.tileSeamMeanDiff}/255, mb0Diff=${wf.mb0MeanDiff}, chunks=${wf.chunksSeen}, mb0Wf=${wf.wfMb0Px.slice(0,3)}==mg=${wf.mgMb0Px.slice(0,3)}, abort=${wf.abortedProperly})`);
+
+  // Test 25: Phase 2B-3 Quantized 8-Wide CWBVH
+  const cw = res.cwbvh2b3;
+  assert.strictEqual(cw.tlasFormat, 'cwbvh8', 'TLAS upload must emit cwbvh8');
+  assert.strictEqual(cw.singleFormat, 'cwbvh8', 'Single-level upload must emit cwbvh8');
+  assert.strictEqual(cw.err, '', `Unexpected WebGPU error in CWBVH: ${cw.err}`);
+  assert.ok(cw.tlasCwbvhBytes > 0 && cw.tlasCwbvhBytes < cw.tlasBvh2Bytes * 0.70,
+    `CWBVH8 must compress 10k-instance BVH below 70% bytes: cwbvh=${cw.tlasCwbvhBytes} B vs bvh2=${cw.tlasBvh2Bytes} B`);
+  assert.ok(cw.boxPx[0] > 140 && cw.floorPx[1] > 90, `Large-offset (x=5000) + flat plane CWBVH crack/miss: box=${cw.boxPx}, floor=${cw.floorPx}`);
+  assert.ok(cw.parityDiff < 0.5, `CWBVH Wavefront vs Megakernel parity mismatch: ${cw.parityDiff}`);
+  assert.strictEqual(cw.darkAcnePx, 0, `Far-offset tilted wall shadow acne detected: ${cw.darkAcnePx}/2304 dark pixels`);
+  assert.ok(cw.acneParityDiff < 0.5, `Far-offset wall Wavefront vs Megakernel mismatch: ${cw.acneParityDiff}`);
+  const ratioPct = ((cw.tlasCwbvhBytes / cw.tlasBvh2Bytes) * 100).toFixed(1);
+  console.log(`ok   Phase 2B-3 Quantized 8-Wide CWBVH verified (${cw.tlasCwbvhBytes} B vs BVH2 ${cw.tlasBvh2Bytes} B [${ratioPct}%], offset5kBox=${cw.boxPx.slice(0,3)}, flatFloor=${cw.floorPx.slice(0,3)}, parityDiff=${cw.parityDiff}, farAcne=${cw.darkAcnePx})`);
+
+  // Test 26: Phase 2C-1 Power + Orientation-Cone Light BVH (Many-Light + Bit-Trail MIS Parity)
+  const lb = res.lightBvh2c1;
+  assert.strictEqual(lb.err, '', `Unexpected WebGPU error in Light BVH: ${lb.err}`);
+  assert.ok(lb.analyticNodes > 10 && lb.emissiveNodes > 10 && lb.distantCount === 1,
+    `Light BVH stats invalid: analyticNodes=${lb.analyticNodes}, emissiveNodes=${lb.emissiveNodes}, distant=${lb.distantCount}`);
+  assert.ok(lb.floorPx[0] > 80 && lb.floorPx[1] > 70, `Light BVH floor lighting unexpectedly dark: ${lb.floorPx}`);
+  assert.ok(lb.parityDiff < 0.5, `Light BVH Wavefront vs Megakernel parity mismatch: ${lb.parityDiff}`);
+  const alphaRelErr = Math.abs(lb.alphaWfMean - lb.alphaRefMean) / Math.max(lb.alphaRefMean, 1);
+  assert.ok(lb.alphaRefMean > 50 && alphaRelErr < 0.06,
+    `alphaSkip Emissive MIS bias detected: wf=${lb.alphaWfMean} vs ref=${lb.alphaRefMean} (relErr=${(alphaRelErr * 100).toFixed(2)}%)`);
+  assert.ok(lb.alphaParityDiff < 0.5, `alphaSkip Wavefront vs Megakernel mismatch: ${lb.alphaParityDiff}`);
+  console.log(`ok   Phase 2C-1 Light BVH verified (analyticNodes=${lb.analyticNodes}, emissiveNodes=${lb.emissiveNodes}, distant=${lb.distantCount}, floor=${lb.floorPx.slice(0,3)}, parityDiff=${lb.parityDiff}, alphaSkip=${lb.alphaWfMean}/${lb.alphaRefMean})`);
+
+  // Test 27: Phase 2C-2 ReSTIR DI (Occluded Variance Reduction, Temporal Tracking, Multi-Tile Parity, Unbiasedness)
+  const re = res.restirDi2c2;
+  assert.strictEqual(re.active, true, 'ReSTIR DI must auto-activate on many-light scene');
+  assert.strictEqual(re.smallActive, false, 'ReSTIR DI auto mode must stay off when <4 lights');
+  assert.strictEqual(re.err, '', `Unexpected WebGPU error in ReSTIR DI: ${re.err}`);
+  assert.ok(re.autoStd < re.offStd * 0.65, `ReSTIR DI must cut floor spatial std < 0.65x LightBVH at 4spp: restirStd=${re.autoStd} vs lightBvhStd=${re.offStd}`);
+  const occlRelErr = Math.abs(re.autoMean - re.gtMean) / Math.max(re.gtMean, 1);
+  assert.ok(re.gtMean > 25 && occlRelErr < 0.06, `ReSTIR DI occluded scene unbiasedness failed: mean=${re.autoMean} vs gt=${re.gtMean} (${(occlRelErr * 100).toFixed(2)}%)`);
+  assert.ok(re.tileSeamDiff < 0.5, `ReSTIR DI multi-tile seam diff too high: ${re.tileSeamDiff}`);
+  assert.ok(re.dynRightPx[0] > re.dynLeftPx[0] + 30, `ReSTIR DI temporal reuse must track moving light without ghosting: right=${re.dynRightPx} vs left=${re.dynLeftPx}`);
+  const misReRelErr = Math.abs(re.misReMean - re.misGtMean) / Math.max(re.misGtMean, 1);
+  assert.ok(re.misGtMean > 40 && misReRelErr < 0.05, `ReSTIR DI glossy+emissive+alphaSkip unbiasedness failed: restir=${re.misReMean} vs mg=${re.misGtMean}`);
+  const dynJumpRelErr = Math.abs(re.dynJumpReMean - re.dynJumpGtMean) / Math.max(re.dynJumpGtMean, 1);
+  assert.ok(re.dynJumpGtMean > 40 && dynJumpRelErr < 0.08, `ReSTIR DI dynamic moving-light bias (P0-1/P1-1): restir=${re.dynJumpReMean} vs gt=${re.dynJumpGtMean} (${(dynJumpRelErr * 100).toFixed(2)}%)`);
+  const blkRelErr = Math.abs(re.blkReMean - re.blkGtMean) / Math.max(re.blkGtMean, 1);
+  assert.ok(re.blkGtMean > 40 && blkRelErr < 0.08, `ReSTIR DI moving-blocker refit bias (P0-1): restir=${re.blkReMean} vs gt=${re.blkGtMean} (${(blkRelErr * 100).toFixed(2)}%)`);
+  const ccRelErr = Math.abs(re.ccReMean - re.ccGtMean) / Math.max(re.ccGtMean, 1);
+  assert.ok(re.ccGtMean > 10 && ccRelErr < 0.15, `ReSTIR DI black-metal clearcoat parity (P2-1): restir=${re.ccReMean} vs gt=${re.ccGtMean} (${(ccRelErr * 100).toFixed(2)}%)`);
+  const cutRelErr = Math.abs(re.cutReMean - re.cutGtMean) / Math.max(re.cutGtMean, 1);
+  assert.ok(re.cutGtMean > 25 && cutRelErr < 0.035, `ReSTIR DI HDRI+analytic behind alphaSkip cutout MIS bias (P2-3): restir=${re.cutReMean} vs mg=${re.cutGtMean} (${(cutRelErr * 100).toFixed(2)}%)`);
+  console.log(`ok   Phase 2C-2 ReSTIR DI verified (4spp std=${re.autoStd} vs lightBvh=${re.offStd}, mean=${re.autoMean}/gt=${re.gtMean}, tileSeam=${re.tileSeamDiff}, movLight R=${re.dynRightPx[0]}>L=${re.dynLeftPx[0]}, mis64=${re.misReMean}/${re.misGtMean}, dynJump=${re.dynJumpReMean}/${re.dynJumpGtMean}, blk=${re.blkReMean}/${re.blkGtMean}, cc=${re.ccReMean}/${re.ccGtMean}, hdriCut=${re.cutReMean}/${re.cutGtMean})`);
+
+  // Test 28: Phase 2C-3 ReSTIR GI (Indirect Alcove Variance Reduction, Combined DI+GI, Multi-Tile, Dynamic & Alpha/Mirror)
+  const gi = res.restirGi2c3;
+  assert.strictEqual(gi.active, true, 'ReSTIR GI must auto-activate when maxBounces >= 2');
+  assert.strictEqual(gi.diOnRoom, false, 'Single-light alcove room must run ReSTIR GI independently without ReSTIR DI');
+  assert.strictEqual(gi.mb1Active, false, 'ReSTIR GI must auto-disable when maxBounces < 2');
+  assert.strictEqual(gi.combinedDi, true, 'Combined DI+GI scene must activate ReSTIR DI');
+  assert.strictEqual(gi.combinedGi, true, 'Combined DI+GI scene must activate ReSTIR GI');
+  assert.strictEqual(gi.err, '', `Unexpected WebGPU error in ReSTIR GI: ${gi.err}`);
+  assert.ok(gi.autoStd < gi.offStd * 0.65, `ReSTIR GI must cut indirect floor 4spp std < 0.65x Wavefront: restirGiStd=${gi.autoStd} vs wfStd=${gi.offStd}`);
+  const giRelErr = Math.abs(gi.unbMean - gi.gtMean) / Math.max(gi.gtMean, 1);
+  assert.ok(gi.gtMean > 15 && giRelErr < 0.06, `ReSTIR GI indirect alcove unbiasedness failed: mean16=${gi.unbMean} vs gt=${gi.gtMean} (${(giRelErr * 100).toFixed(2)}%)`);
+  assert.ok(gi.tileSeamDiff < 0.5, `ReSTIR GI+DI multi-tile seam diff too high: ${gi.tileSeamDiff}`);
+  const giDynRelErr = Math.abs(gi.dynReMean - gi.dynGtMean) / Math.max(gi.dynGtMean, 1);
+  assert.ok(gi.dynGtMean > 15 && giDynRelErr < 0.08, `ReSTIR GI dynamic moving-light bias: restir=${gi.dynReMean} vs gt=${gi.dynGtMean} (${(giDynRelErr * 100).toFixed(2)}%)`);
+  const giBlkRelErr = Math.abs(gi.blkReMean - gi.blkGtMean) / Math.max(gi.blkGtMean, 1);
+  assert.ok(gi.blkGtMean > 15 && giBlkRelErr < 0.08, `ReSTIR GI moving-blocker refit bias: restir=${gi.blkReMean} vs gt=${gi.blkGtMean} (${(giBlkRelErr * 100).toFixed(2)}%)`);
+  const giTrRelErr = Math.abs(gi.trReMean - gi.trGtMean) / Math.max(gi.trGtMean, 1);
+  assert.ok(gi.trGtMean > 25 && giTrRelErr < 0.06, `ReSTIR GI alphaSkip/mirror unbiasedness failed: restir=${gi.trReMean} vs mg=${gi.trGtMean} (${(giTrRelErr * 100).toFixed(2)}%)`);
+  assert.strictEqual(gi.envDropRefitted, true, 'HDRI intensity change must keep BVH refit fast-path without full rebuild');
+  const envDropRelErr = Math.abs(gi.envDropTempMean - gi.envDropFreshMean) / Math.max(gi.envDropFreshMean, 1);
+  assert.ok(gi.envDropFreshMean > 5 && envDropRelErr < 0.05, `ReSTIR GI HDRI intensity edit left stale temporal ghosting (P1): temp=${gi.envDropTempMean} vs fresh=${gi.envDropFreshMean} (${(envDropRelErr * 100).toFixed(2)}%)`);
+  console.log(`ok   Phase 2C-3 ReSTIR GI verified (4spp std=${gi.autoStd} vs wf=${gi.offStd}, mean16=${gi.unbMean}/gt=${gi.gtMean}, mb1=${gi.mb1Active}, di+gi=${gi.combinedDi}&&${gi.combinedGi}, tileSeam=${gi.tileSeamDiff}, dyn=${gi.dynReMean}/${gi.dynGtMean}, blk=${gi.blkReMean}/${gi.blkGtMean}, trMir=${gi.trReMean}/${gi.trGtMean}, envDrop=${gi.envDropTempMean}/${gi.envDropFreshMean})`);
+
+  // Test 29: Phase 2D Native WGSL ShaderGraph Bytecode VM (3D P_obj, LayerWeight, HDR Emit, Bump/Alpha, Gen-9 mod-8)
+  const vm = res.shaderVm2d;
+  assert.strictEqual(vm.err, '', `Unexpected WebGPU error in ShaderGraph VM: ${vm.err}`);
+  assert.strictEqual(vm.zeroBakeTexW, 1, `Expected zero CPU 128x128 bake (texArr0 width=1), got ${vm.zeroBakeTexW}`);
+  assert.strictEqual(vm.autoRoutedIntegrator, 'wavefront', `ShaderGraph VM scenes must auto-route megakernel requests to wavefront, got ${vm.autoRoutedIntegrator}`);
+  assert.ok(vm.objStd > 12, `3D Noise->ColorRamp contrast too low: std=${vm.objStd}`);
+  assert.ok(vm.objParityDiff < 2.0, `3D ShaderGraph Wavefront vs auto-routed megakernel parity diff=${vm.objParityDiff}`);
+  assert.ok(vm.objLockDiff < 6.0, `3D P_obj must stay object-locked under world translation: diff=${vm.objLockDiff}`);
+  assert.ok(vm.lwRim > vm.lwCenter * 1.8, `LayerWeight grazing rim contrast too low: rim=${vm.lwRim} vs center=${vm.lwCenter}`);
+  assert.ok(vm.hdrEmCount > 0, `Light BVH must register ShaderGraph HDR emitter: emCount=${vm.hdrEmCount}`);
+  assert.ok(vm.hdrFloorMean > 80, `HDR 10x ShaderGraph emission floor lighting too weak: mean=${vm.hdrFloorMean}`);
+  assert.ok(vm.hdrParityDiff < 2.5, `HDR ShaderGraph Wavefront vs auto-routed parity diff=${vm.hdrParityDiff}`);
+  assert.strictEqual(vm.hdrRestirActive, true, 'HDR ShaderGraph emitter test with restirDi:true must activate ReSTIR DI');
+  assert.ok(vm.hdrRestirMean > 25 && vm.hdrRestirDiff < 18.0, `ReSTIR DI + HDR 10x ShaderGraph emission NEE parity failed: mean=${vm.hdrRestirMean}, diff=${vm.hdrRestirDiff}`);
+  assert.ok(vm.bumpStd > 6, `OP_BUMP grazing normal perturbation too weak: std=${vm.bumpStd}`);
+  assert.ok(vm.alphaMinL < 45 && vm.alphaMaxL > 100, `Alpha cutout shadow pattern missing: minL=${vm.alphaMinL}, maxL=${vm.alphaMaxL}`);
+  const alRestirRelErr = Math.abs(vm.alRestirMean - vm.alWfMean) / Math.max(vm.alWfMean, 1);
+  assert.ok(vm.alRestirMean > 40 && alRestirRelErr < 0.10, `ReSTIR DI alphaTest=0.5 ShaderGraph cutout unbiasedness failed: restir=${vm.alRestirMean} vs wf=${vm.alWfMean} (${(alRestirRelErr * 100).toFixed(2)}%)`);
+  const tlasScaleRelErr = Math.abs(vm.tlasScaleInstLum - vm.tlasScaleBakedLum) / Math.max(vm.tlasScaleBakedLum, 1);
+  assert.ok(vm.tlasScaleBakedLum > 60 && tlasScaleRelErr < 0.08, `Non-uniform TLAS scale normal shadow transform failed: inst=${vm.tlasScaleInstLum} vs baked=${vm.tlasScaleBakedLum} (${(tlasScaleRelErr * 100).toFixed(2)}%)`);
+  assert.strictEqual(vm.modNonFinite, 0, `ShaderGraph VM produced non-finite pixels: ${vm.modNonFinite}`);
+  assert.ok(vm.mod8MaxRes < 0.005, `Intel Gen-9 mod-8 column artifact detected: ${(vm.mod8MaxRes * 100).toFixed(3)}% (mean=${vm.modMean})`);
+  console.log(`ok   Phase 2D Native ShaderGraph VM verified (texW=${vm.zeroBakeTexW}, autoRoute=${vm.autoRoutedIntegrator}, objStd=${vm.objStd}, pObjLockDiff=${vm.objLockDiff}, lw=${vm.lwCenter}->${vm.lwRim}, hdrEmit=${vm.hdrEmCount}/${vm.hdrFloorMean}, restirHdr=${vm.hdrRestirMean}/${vm.hdrRestirDiff}, bumpStd=${vm.bumpStd}, alpha=${vm.alphaMinL}/${vm.alphaMaxL}, alMaskRe=${vm.alRestirMean}/${vm.alWfMean}, tlasScale=${vm.tlasScaleInstLum}/${vm.tlasScaleBakedLum}, mod8=${(vm.mod8MaxRes * 100).toFixed(4)}%)`);
+
+  console.log('\nALL 29 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
   process.exitCode = 0;
 } catch (err) {
   console.error(err);

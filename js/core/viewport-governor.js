@@ -164,7 +164,9 @@ export class ViewportGovernor {
     if (targetDpr < currentDpr - 0.02 && typeof renderer.setPixelRatio === 'function') {
       renderer.setPixelRatio(targetDpr);
       const post = this.engine.rasterRenderer?.postProcessing;
-      if (post?.composer && typeof post.composer.setPixelRatio === 'function') {
+      if (post && typeof post.setSize === 'function') {
+        post.setSize(post.width || 800, post.height || 600, targetDpr);
+      } else if (post?.composer && typeof post.composer.setPixelRatio === 'function') {
         post.composer.setPixelRatio(targetDpr);
       }
     }
@@ -220,7 +222,9 @@ export class ViewportGovernor {
         : this._savedDpr;
       renderer.setPixelRatio(targetDpr);
       const post = this.engine.rasterRenderer?.postProcessing;
-      if (post?.composer && typeof post.composer.setPixelRatio === 'function') {
+      if (post && typeof post.setSize === 'function') {
+        post.setSize(post.width || 800, post.height || 600, targetDpr);
+      } else if (post?.composer && typeof post.composer.setPixelRatio === 'function') {
         post.composer.setPixelRatio(targetDpr);
       }
     }

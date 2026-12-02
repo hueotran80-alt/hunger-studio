@@ -161,4 +161,37 @@ await test('6. applyProceduralPBR stores lease in private WeakMap (0 userData/JS
   assert.equal(bud.tier, 'product');
 });
 
+await test('7. Edge-to-edge tile seam MAE stays bounded across all procedural patterns', () => {
+  const maeEdge = (buf, w, h, ch = 4) => {
+    let lr = 0, tb = 0;
+    const cols = Math.min(3, ch);
+    for (let y = 0; y < h; y++) {
+      for (let c = 0; c < cols; c++) {
+        lr += Math.abs(buf[(y * w + 0) * ch + c] - buf[(y * w + (w - 1)) * ch + c]);
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      for (let c = 0; c < cols; c++) {
+        tb += Math.abs(buf[(0 * w + x) * ch + c] - buf[((h - 1) * w + x) * ch + c]);
+      }
+    }
+    return Math.max(lr / (h * cols), tb / (w * cols));
+  };
+  for (const pattern of [
+    'brushed', 'carbon', 'ashlar_stone', 'stained_mosaic',
+    'voronoi', 'roof_slates', 'wood_grain', 'clay_roof_tiles', 'mullioned_glass',
+  ]) {
+    const out = executeProceduralGeneration(pattern, 256, 256);
+    const a = maeEdge(out.rgba, 256, 256, 4);
+    const n = maeEdge(out.normals, 256, 256, 4);
+    const r = maeEdge(out.roughness, 256, 256, 4);
+    assert.ok(a < 12, `${pattern} albedo seam MAE too high: ${a}`);
+    assert.ok(n < 15, `${pattern} normal seam MAE too high: ${n}`);
+    assert.ok(r < 12, `${pattern} roughness seam MAE too high: ${r}`);
+    if (pattern === 'carbon') {
+      assert.equal(n, 0, `carbon normal seam MAE must be 0, got ${n}`);
+    }
+  }
+});
+
 console.log(`ALL ${passed} PROCEDURAL & MATERIAL CONTRACT TESTS PASSED`);

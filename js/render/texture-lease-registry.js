@@ -152,6 +152,15 @@ export class TextureLeaseRegistry {
     try {
       held.client?.releaseLease?.(held.entry);
     } catch (_) {}
+    if ((held.entry.leases || 0) <= 0 && held.entry.detachedFromCache) {
+      this.unregisterCacheEntry(held.entry);
+      for (const tex of this._collectEntryTextures(held.entry)) {
+        if (!this.isTextureOwned(tex)) {
+          tex.dispose?.();
+        }
+      }
+      held.entry.detachedFromCache = false;
+    }
     return true;
   }
 

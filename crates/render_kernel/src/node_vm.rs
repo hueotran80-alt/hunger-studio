@@ -277,7 +277,7 @@ fn eval_prefix(
             }
             OP_COLOR_RAMP => {
                 let fac = read_reg_or_const1(regs, consts, arg0, f_off).clamp(0.0, 1.0);
-                let count = (flags as usize).max(1);
+                let count = ((flags & 0xFFFF) as usize).max(1);
                 let base_c = f_off + 1;
                 if base_c + count * 5 <= consts.len() {
                     let mut out_c = [consts[base_c + 1], consts[base_c + 2], consts[base_c + 3], consts[base_c + 4]];
@@ -307,6 +307,10 @@ fn eval_prefix(
                         }
                     }
                     regs[dst] = out_c;
+                    if (flags & 0x10000) != 0 && (arg1 as usize) < 64 {
+                        let a = out_c[3];
+                        regs[arg1 as usize] = [a, a, a, 1.0];
+                    }
                 }
             }
             OP_MIX => {
@@ -403,8 +407,8 @@ fn eval_prefix(
                     let hy = regs_dy[arg0 as usize][0];
                     let dhdu = (hx - h0) / eps_uv;
                     let dhdv = (hy - h0) / eps_uv;
-                    let scale = strength * dist;
-                    mapped = (ns - t1 * (dhdu * scale * 0.02) - t2 * (dhdv * scale * 0.02)).norm();
+                    let scale = strength * dist * 0.25;
+                    mapped = (ns - t1 * (dhdu * scale) - t2 * (dhdv * scale)).norm();
                 }
                 regs[dst] = [mapped.x, mapped.y, mapped.z, 1.0];
             }

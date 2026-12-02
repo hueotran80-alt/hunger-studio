@@ -637,12 +637,37 @@ export class SceneSnapshotter {
 
   /** Releases GPU resources of nodes that only existed on one discarded side. */
   disposeOrphans(nodes, keepSnapshot) {
+    const sm = this.sm;
     const keepGeo = new Set(keepSnapshot.geos.keys());
     const keepMat = new Set(keepSnapshot.mats.keys());
+    const keepTex = new Set(keepSnapshot.texs.keys());
     nodes.forEach(o => o.traverse(c => {
       if (c.geometry && !keepGeo.has(c.geometry)) c.geometry.dispose?.();
-      materialsOf(c).forEach(m => { if (!keepMat.has(m)) m.dispose?.(); });
+      materialsOf(c).forEach(m => {
+        if (!keepMat.has(m)) {
+          if (typeof sm?.disposeMaterial === 'function') sm.disposeMaterial(m);
+          else m.dispose?.();
+        }
+      });
     }));
+    // Also dispose orphaned textures from in-place or replaced materials not in keepSnapshot
+    if (sm) {
+      const liveTex = new Set();
+      this.collectNodes().forEach(o => {
+        materialsOf(o).forEach(m => {
+          sm._forEachMaterialTexture?.(m, t => liveTex.add(t));
+        });
+      });
+      nodes.forEach(o => o.traverse(c => {
+        materialsOf(c).forEach(m => {
+          sm._forEachMaterialTexture?.(m, t => {
+            if (!keepTex.has(t) && !liveTex.has(t) && !sm._isTextureLiveInHistory?.(t)) {
+              t.dispose?.();
+            }
+          });
+        });
+      }));
+    }
   }
 }
 
@@ -757,13 +782,124 @@ export class TxManager {
     tx.changes = summary;
     if (!tx.nested && !d.empty) {
       const label = `Agent: ${tx.label}`;
-      this._origExecute({
+      const sm = this.ctx.sceneManager;
+      const oldMatSet = new Set();
+      const newMatSet = new Set();
+      const diffTexSet = new Set();
+      const collectMatHolder = (holder, target) => {
+        if (!holder) return;
+        if (Array.isArray(holder)) holder.forEach(m => { if (m?.isMaterial) target.add(m); });
+        else if (holder.isMaterial) target.add(holder);
+      };
+      const collectMatTex = (m) => {
+        if (!m || !sm?._forEachMaterialTexture) return;
+        sm._forEachMaterialTexture(m, t => { if (t?.isTexture) diffTexSet.add(t); });
+      };
+      d.nodes.forEach(({ b, a }) => {
+        if (b) { collectMatHolder(b.material, oldMatSet); collectMatHolder(b.origMaterial, oldMatSet); }
+        if (a) { collectMatHolder(a.material, newMatSet); collectMatHolder(a.origMaterial, newMatSet); }
+      });
+      d.mats.forEach(({ m, b, a }) => {
+        oldMatSet.add(m);
+        newMatSet.add(m);
+        Object.values(b.maps || {}).forEach(t => { if (t?.isTexture) diffTexSet.add(t); });
+        Object.values(a.maps || {}).forEach(t => { if (t?.isTexture) diffTexSet.add(t); });
+      });
+      oldMatSet.forEach(collectMatTex);
+      newMatSet.forEach(collectMatTex);
+      const oldMaterials = [...oldMatSet];
+      const newMaterials = [...newMatSet];
+      const diffTextures = [...diffTexSet];
+      const estimateBytes = () => {
+        let bytes = 0;
+        const countedGeos = new Set();
+        const countedSkels = new Set();
+        const texBytes = (t) => {
+          if (!t) return 0;
+          const w = t.image?.width || 0;
+          const h = t.image?.height || 0;
+          if (!(w > 0 && h > 0)) return 0;
+          const bpp = t.type === THREE.FloatType ? 16 : (t.type === THREE.HalfFloatType ? 8 : 4);
+          const mipFactor = t.generateMipmaps === false ? 1 : 1.33;
+          return Math.round(w * h * bpp * mipFactor);
+        };
+        for (const t of diffTextures) {
+          bytes += texBytes(t);
+        }
+        for (const m of [...oldMaterials, ...newMaterials]) {
+          if (!m) continue;
+          bytes += 2048; // material shader/uniform struct baseline
+          const sgJson = m.userData?.shaderGraphJson;
+          if (typeof sgJson === 'string') bytes += sgJson.length * 2;
+        }
+        for (const e of d.geos) {
+          for (const side of ['b', 'a']) {
+            const copies = e[side]?.copies;
+            if (copies) copies.forEach(arr => { bytes += arr?.byteLength || 0; });
+          }
+        }
+        for (const e of d.nodes) {
+          if (e.b && e.a) continue; // only added/removed nodes hold extra geometry/skeleton in history
+          const obj = e.obj;
+          if (!obj) continue;
+          obj.traverse?.((c) => {
+            if (c.geometry && !countedGeos.has(c.geometry)) {
+              countedGeos.add(c.geometry);
+              for (const attr of Object.values(c.geometry.attributes || {})) {
+                bytes += attr?.array?.byteLength || 0;
+              }
+              if (c.geometry.index?.array) bytes += c.geometry.index.array.byteLength;
+            }
+            if (c.skeleton && !countedSkels.has(c.skeleton)) {
+              countedSkels.add(c.skeleton);
+              bytes += (c.skeleton.bones?.length || 0) * 192;
+              bytes += (c.skeleton.boneInverses?.length || 0) * 64;
+              if (c.skeleton.boneMatrices?.byteLength) bytes += c.skeleton.boneMatrices.byteLength;
+              if (c.skeleton.boneTexture) bytes += texBytes(c.skeleton.boneTexture);
+            }
+          });
+        }
+        return bytes;
+      };
+      const cmdBytes = estimateBytes();
+      const cmd = {
         description: label,
         isAgentCommand: true,
         txId: tx.txId,
+        bytes: cmdBytes,
+        oldMaterials,
+        newMaterials,
         execute: () => this.snap.apply(d, 'a'),
-        undo: () => this.snap.apply(d, 'b')
-      });
+        undo: () => this.snap.apply(d, 'b'),
+        dataSize: () => cmdBytes,
+        dispose: (activeCtx = null) => {
+          if (!sm) return;
+          const disposedMats = activeCtx?.disposedMats || new Set();
+          const disposedTexs = activeCtx?.disposedTexs || new Set();
+          for (const m of [...oldMaterials, ...newMaterials]) {
+            if (!m || disposedMats.has(m)) continue;
+            if (!sm._isMaterialLive?.(m)) {
+              sm.disposeMaterial?.(m, null, activeCtx);
+              disposedMats.add(m);
+            }
+          }
+          const liveTex = new Set();
+          this.snap.collectNodes().forEach(o => {
+            materialsOf(o).forEach(m => {
+              sm._forEachMaterialTexture?.(m, t => liveTex.add(t));
+            });
+          });
+          for (const t of diffTextures) {
+            if (!t || liveTex.has(t) || disposedTexs.has(t)) continue;
+            if (sm._isTextureLiveInHistory?.(t)) continue;
+            disposedTexs.add(t);
+            try {
+              t.dispose?.();
+            } catch (_) {}
+          }
+        },
+      };
+      this._origExecute(cmd);
     }
     if (!tx.nested) clearTimeout(this._idleTimer);
     this._record(tx);

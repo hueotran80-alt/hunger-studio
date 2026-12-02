@@ -12,6 +12,7 @@ import { VideoEncoderClient } from './video-encoder.js';
 import { FrameSource } from './frame-source.js';
 import { prepareAudioTrackForExport } from './audio-extractor.js';
 import { runWithRenderSubdiv } from '../core/render-subdiv.js';
+import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
 import { applyColorGradeInPlace, burnInMetadataInPlace } from './video-kernel-bridge.js';
 
 export function formatTimecode(frame, fps = 30) {
@@ -231,7 +232,9 @@ export class VideoExportManager {
       resolvedFormat = caps.mp4 ? 'mp4' : (caps.webm ? 'webm' : 'png-sequence');
     }
 
+    const previewOnly = Boolean(options.previewOnly);
     const isPngSequence = resolvedFormat === 'png-sequence';
+    const needEncoder = !isPngSequence && !previewOnly;
     const transparent = Boolean(options.transparent && resolvedFormat !== 'mp4');
     const filename = buildExportFilename(options.filename, resolvedFormat, width, height);
 
@@ -251,7 +254,14 @@ export class VideoExportManager {
 
     let encoder = null;
     let preparedAudio = null;
-    const includeAudio = !isPngSequence && options.includeAudio !== false;
+    const toAudioEncoderOpts = (audio) => (audio ? {
+      codec: audio.codec,
+      webcodecsCodec: audio.webcodecsCodec,
+      numberOfChannels: audio.numberOfChannels,
+      sampleRate: audio.sampleRate,
+      bitrate: audio.bitrate,
+    } : null);
+    const includeAudio = needEncoder && options.includeAudio !== false;
     const audioSource = includeAudio ? (options.audioSource || options.audioBuffer || null) : null;
     const audioStartSec = Number.isFinite(options.audioStartSec)
       ? Math.max(0, options.audioStartSec)
@@ -260,15 +270,27 @@ export class VideoExportManager {
 
     const origFrame = this.timeline ? this.timeline.currentFrame : 0;
     const origPlaying = this.timeline ? this.timeline.isPlaying : false;
+    const origTimelineStart = this.timeline ? this.timeline.startFrame : undefined;
     const origTimelineEnd = this.timeline ? this.timeline.endFrame : undefined;
     if (this.timeline && origPlaying) {
       this.timeline.pause();
     }
-    if (this.timeline && endFrame > this.timeline.endFrame) {
-      this.timeline.endFrame = endFrame;
+    if (this.timeline) {
+      if (startFrame < this.timeline.startFrame) {
+        this.timeline.startFrame = startFrame;
+      }
+      if (endFrame > this.timeline.endFrame) {
+        this.timeline.endFrame = endFrame;
+      }
     }
 
-    // Pause viewport rAF loop, suppress seekToFrame side-renders & lock ViewportGovernor at full LOD0
+    const hasPrevToneExposure = this.renderer && typeof this.renderer.toneMappingExposure === 'number';
+    const prevToneMappingExposure = hasPrevToneExposure ? this.renderer.toneMappingExposure : null;
+    if (!isCycles && hasPrevToneExposure && Number.isFinite(options.exposure)) {
+      this.renderer.toneMappingExposure = Math.max(0, Number(options.exposure));
+    }
+
+    // Pause viewport rAF loop, settle ViewportGovernor to LOD0 & lock it before frame 0
     const prevEngineRunning = Boolean(engineInst?.isRunning);
     const prevOverrideSize = engineInst ? engineInst._renderOverrideSize : null;
     const prevControlsEnabled = engineInst?.controls ? engineInst.controls.enabled : null;
@@ -280,51 +302,53 @@ export class VideoExportManager {
       }
       engineInst._suppressRender = true;
       if (engineInst.viewportGovernor) {
+        engineInst.viewportGovernor.settleNow?.(false);
         engineInst.viewportGovernor.enabled = false;
         engineInst.viewportGovernor.isNavigating = false;
         engineInst.viewportGovernor.lowFpsProtection = false;
       }
       engineInst._renderOverrideSize = { width, height };
       if (engineInst.controls) engineInst.controls.enabled = false;
+      engineInst.lodManager?.update?.(renderCamera, 1.0);
+      engineInst.instancingSystem?.update?.(renderCamera, 1.0, 0);
     }
 
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const pngArchive = isPngSequence ? {} : null;
+    const pngArchive = (isPngSequence && !previewOnly) ? {} : null;
 
     return await runWithRenderSubdiv(this.scene, async () => {
       try {
         await frameSource.init();
 
-        if (audioSource && !isPngSequence) {
+        const prepareAudioForCodec = async (codec) => {
+          if (!audioSource || !needEncoder) return null;
           try {
-            preparedAudio = await prepareAudioTrackForExport(audioSource, {
+            return await prepareAudioTrackForExport(audioSource, {
               startSec: audioStartSec,
               durationSec: clipDurationSec,
               bitrate: options.audioBitrate || 128_000,
-              codec: resolvedFormat === 'webm' ? 'opus' : 'aac',
+              codec,
               signal,
             });
           } catch (err) {
             if (err?.name === 'AbortError') throw err;
             console.warn('[VideoExport] Audio decode/prepare skipped:', err?.message || err);
-            preparedAudio = null;
+            return null;
           }
+        };
+
+        if (audioSource && needEncoder) {
+          preparedAudio = await prepareAudioForCodec(resolvedFormat === 'webm' ? 'opus' : 'aac');
         }
 
-        if (!isPngSequence) {
+        if (needEncoder) {
           encoder = new VideoEncoderClient({
             width,
             height,
             fps,
             bitrate,
             format: resolvedFormat,
-            audio: preparedAudio ? {
-              codec: preparedAudio.codec,
-              webcodecsCodec: preparedAudio.webcodecsCodec,
-              numberOfChannels: preparedAudio.numberOfChannels,
-              sampleRate: preparedAudio.sampleRate,
-              bitrate: preparedAudio.bitrate,
-            } : null,
+            audio: toAudioEncoderOpts(preparedAudio),
           });
           await encoder.init();
 
@@ -332,13 +356,16 @@ export class VideoExportManager {
           if (!encoder.canEncode() && options.allowWebmFallback && resolvedFormat === 'mp4') {
             encoder.dispose();
             resolvedFormat = 'webm';
+            if (audioSource) {
+              preparedAudio = await prepareAudioForCodec('opus');
+            }
             encoder = new VideoEncoderClient({
               width,
               height,
               fps,
               bitrate,
               format: 'webm',
-              audio: null,
+              audio: toAudioEncoderOpts(preparedAudio),
             });
             await encoder.init();
           }
@@ -375,6 +402,12 @@ export class VideoExportManager {
           const currentFrame = startFrame + i * frameStep;
           if (this.timeline) {
             this.timeline.seekToFrame(currentFrame, true);
+          }
+          if (engineInst && typeof engineInst.markShadowDirty === 'function') {
+            engineInst.markShadowDirty();
+          }
+          if (this.renderer?.shadowMap) {
+            this.renderer.shadowMap.needsUpdate = true;
           }
           if (stepPhysics && i > 0) {
             try {
@@ -469,6 +502,10 @@ export class VideoExportManager {
                   console.warn('[VideoExport] WebGPU device lost mid-render — seamlessly switching to Rust CPU Path Tracer:', err.message);
                   try { webgpuTracer.dispose(); } catch (_) {}
                   webgpuTracer = null;
+                  if (rustCache) {
+                    rustCache.basePacked = null;
+                    rustCache.refitCount = 0;
+                  }
                   engineKind = 'rust';
                 } else {
                   throw err;
@@ -521,6 +558,8 @@ export class VideoExportManager {
                 camera: renderCamera,
                 renderer: this.renderer,
                 timeline: this.timeline,
+                rootContainer: this.engine?.sceneManager?.rootContainer || null,
+                lightsGroup: this.engine?.lights?.group || null,
               });
             }
             const ptResult = await pathtraceSession.renderHeroFrame({
@@ -532,19 +571,26 @@ export class VideoExportManager {
               signal,
             });
             frameInput = ptResult?.canvas || frameSource.canvas;
+            if (frameInput && (colorGrade || metadataText)) {
+              frameInput = this._applyPostGradeToCanvas(frameInput, width, height, {
+                colorGrade,
+                metadataText,
+                metadataPosition,
+              });
+            }
             previewCanvas = frameInput;
           }
           let ownedVideoFrame = null;
           try {
             if (!frameInput) {
-              const needPixels = isPngSequence || Boolean(colorGrade || metadataText || transparent);
+              const needPixels = isPngSequence || Boolean(previewOnly || colorGrade || metadataText || transparent);
               const captured = frameSource.captureFrame({
                 timestampUs,
                 durationUs: frameDurationUs,
-                createVideoFrame: !isPngSequence,
+                createVideoFrame: needEncoder,
                 zeroCopy: !needPixels,
                 needPixels,
-                drawToCanvas: needPixels && (isPngSequence || Boolean(onFramePreview)),
+                drawToCanvas: needPixels && (isPngSequence || previewOnly || Boolean(onFramePreview)),
                 colorGrade,
                 metadataText,
                 metadataPosition,
@@ -555,12 +601,26 @@ export class VideoExportManager {
               previewCanvas = captured.canvas || frameSource.canvas;
             }
 
-            if (isPngSequence) {
-              const pngBytes = await frameSource.encodeCanvasToPngBytes(previewCanvas);
-              const frameLabel = String(currentFrame).padStart(padWidth, '0');
-              pngArchive[`frame_${frameLabel}.png`] = pngBytes;
-            } else {
-              await encoder.addFrame(frameInput, i, timestampUs);
+            if (onFramePreview && previewCanvas) {
+              try {
+                onFramePreview({
+                  canvas: previewCanvas,
+                  frame: currentFrame,
+                  frameIndex: i,
+                  totalFrames,
+                  frameHash,
+                });
+              } catch (_) {}
+            }
+
+            if (!previewOnly) {
+              if (isPngSequence) {
+                const pngBytes = await frameSource.encodeCanvasToPngBytes(previewCanvas);
+                const frameLabel = String(currentFrame).padStart(padWidth, '0');
+                pngArchive[`frame_${frameLabel}.png`] = pngBytes;
+              } else {
+                await encoder.addFrame(frameInput, i, timestampUs);
+              }
             }
           } finally {
             if (ownedVideoFrame && typeof ownedVideoFrame.close === 'function') {
@@ -568,18 +628,6 @@ export class VideoExportManager {
                 ownedVideoFrame.close();
               } catch (_) {}
             }
-          }
-
-          if (onFramePreview && previewCanvas) {
-            try {
-              onFramePreview({
-                canvas: previewCanvas,
-                frame: currentFrame,
-                frameIndex: i,
-                totalFrames,
-                frameHash,
-              });
-            } catch (_) {}
           }
 
           if (onProgress) {
@@ -611,7 +659,11 @@ export class VideoExportManager {
         let audioCodec = null;
         let mimeType = 'video/mp4';
 
-        if (isPngSequence) {
+        if (previewOnly) {
+          blob = null;
+          mimeType = 'image/png';
+          videoCodec = 'preview';
+        } else if (isPngSequence) {
           const { zipSync, strToU8 } = await import('three/addons/libs/fflate.module.js');
           const manifest = {
             studio: 'Web Blender Studio',
@@ -679,6 +731,7 @@ export class VideoExportManager {
         };
       } finally {
         this.isExporting = false;
+        this._transferCanvas = null;
         webgpuTracer?.dispose();
         rustCache?.pool?.dispose();
         frameSource.dispose();
@@ -690,8 +743,13 @@ export class VideoExportManager {
 
         // Restore timeline state
         if (this.timeline) {
+          if (origTimelineStart !== undefined) this.timeline.startFrame = origTimelineStart;
           if (origTimelineEnd !== undefined) this.timeline.endFrame = origTimelineEnd;
           this.timeline.seekToFrame(origFrame, true);
+        }
+
+        if (hasPrevToneExposure && prevToneMappingExposure !== null) {
+          this.renderer.toneMappingExposure = prevToneMappingExposure;
         }
 
         // Restore engine rAF loop & viewport controls
@@ -715,6 +773,30 @@ export class VideoExportManager {
         }
       }
     });
+  }
+
+  _getTransferCanvas(width, height) {
+    if (!this._transferCanvas) {
+      this._transferCanvas = typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(width, height)
+        : Object.assign(document.createElement('canvas'), { width, height });
+    } else if (this._transferCanvas.width !== width || this._transferCanvas.height !== height) {
+      this._transferCanvas.width = width;
+      this._transferCanvas.height = height;
+    }
+    return this._transferCanvas;
+  }
+
+  _applyPostGradeToCanvas(sourceCanvas, width, height, { colorGrade, metadataText, metadataPosition = 'bottom' } = {}) {
+    if (!sourceCanvas || (!colorGrade && !metadataText)) return sourceCanvas;
+    const c2d = this._getTransferCanvas(width, height);
+    const ctx = c2d.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(sourceCanvas, 0, 0, width, height);
+    const img = ctx.getImageData(0, 0, width, height);
+    if (colorGrade) applyColorGradeInPlace(img.data, width, height, colorGrade);
+    if (metadataText) burnInMetadataInPlace(img.data, width, height, metadataText, { position: metadataPosition });
+    ctx.putImageData(img, 0, 0);
+    return c2d;
   }
 
   async _renderWebGpuFrame({
@@ -750,8 +832,7 @@ export class VideoExportManager {
 
     const camera = activeCam.clone();
     if (camera.isPerspectiveCamera) {
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      applyCameraProjectionForAspect(camera, width / height);
     } else if (camera.isOrthographicCamera) {
       const halfH = (camera.top - camera.bottom) / 2;
       camera.left = -halfH * (width / height);
@@ -769,7 +850,7 @@ export class VideoExportManager {
       if (packed) rustCache.refitCount = (rustCache.refitCount || 0) + 1;
     }
     if (!packed) {
-      packed = packSceneForRust({ scene: this.scene, camera, width, height, transparent, shutter });
+      packed = packSceneForRust({ scene: this.scene, camera, width, height, transparent, shutter, supportTlas: true });
       if (rustCache) rustCache.basePacked = packed;
     }
 
@@ -793,16 +874,11 @@ export class VideoExportManager {
     if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
 
     if (colorGrade || metadataText) {
-      const c2d = typeof OffscreenCanvas !== 'undefined'
-        ? new OffscreenCanvas(width, height)
-        : Object.assign(document.createElement('canvas'), { width, height });
-      const ctx = c2d.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(res.canvas, 0, 0);
-      const img = ctx.getImageData(0, 0, width, height);
-      if (colorGrade) applyColorGradeInPlace(img.data, width, height, colorGrade);
-      if (metadataText) burnInMetadataInPlace(img.data, width, height, metadataText, { position: metadataPosition });
-      ctx.putImageData(img, 0, 0);
-      return c2d;
+      return this._applyPostGradeToCanvas(res.canvas, width, height, {
+        colorGrade,
+        metadataText,
+        metadataPosition,
+      });
     }
     return res.canvas;
   }
@@ -846,8 +922,7 @@ export class VideoExportManager {
     }
     const camera = activeCam.clone();
     if (camera.isPerspectiveCamera) {
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      applyCameraProjectionForAspect(camera, width / height);
     } else if (camera.isOrthographicCamera) {
       const halfH = (camera.top - camera.bottom) / 2;
       camera.left = -halfH * (width / height);
@@ -858,6 +933,10 @@ export class VideoExportManager {
 
     // Fast O(N) BVH refit path for frames 1..N (skips texture extraction & worker texture IPC!)
     let packed = null;
+    if (rustCache?.basePacked?.tlas) {
+      rustCache.basePacked = null;
+      rustCache.refitCount = 0;
+    }
     if (rustCache?.basePacked) {
       packed = packSceneGeometryForRefit({
         scene: this.scene,
@@ -933,9 +1012,7 @@ export class VideoExportManager {
       burnInMetadataInPlace(result.rgba, width, height, metadataText, { position: metadataPosition });
     }
 
-    const canvas = typeof OffscreenCanvas !== 'undefined'
-      ? new OffscreenCanvas(width, height)
-      : Object.assign(document.createElement('canvas'), { width, height });
+    const canvas = this._getTransferCanvas(width, height);
     canvas.getContext('2d').putImageData(new ImageData(result.rgba, width, height), 0, 0);
     return canvas;
   }

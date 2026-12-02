@@ -785,23 +785,42 @@ class GLTFWriter {
 		let didTransform = false;
 		const transformDef = {};
 
-		if ( texture.offset.x !== 0 || texture.offset.y !== 0 ) {
+		const cx = texture.center ? texture.center.x : 0;
+		const cy = texture.center ? texture.center.y : 0;
+		const tx = texture.offset ? texture.offset.x : 0;
+		const ty = texture.offset ? texture.offset.y : 0;
+		const sx = texture.repeat ? texture.repeat.x : 1;
+		const sy = texture.repeat ? texture.repeat.y : 1;
+		const rot = texture.rotation || 0;
 
-			transformDef.offset = texture.offset.toArray();
+		let effTx = tx;
+		let effTy = ty;
+		if ( cx !== 0 || cy !== 0 ) {
+
+			const c = Math.cos( rot );
+			const s = Math.sin( rot );
+			effTx = - sx * ( c * cx + s * cy ) + cx + tx;
+			effTy = - sy * ( - s * cx + c * cy ) + cy + ty;
+
+		}
+
+		if ( Math.abs( effTx ) > 1e-7 || Math.abs( effTy ) > 1e-7 ) {
+
+			transformDef.offset = [ effTx, effTy ];
 			didTransform = true;
 
 		}
 
-		if ( texture.rotation !== 0 ) {
+		if ( rot !== 0 ) {
 
-			transformDef.rotation = texture.rotation;
+			transformDef.rotation = rot;
 			didTransform = true;
 
 		}
 
-		if ( texture.repeat.x !== 1 || texture.repeat.y !== 1 ) {
+		if ( sx !== 1 || sy !== 1 ) {
 
-			transformDef.scale = texture.repeat.toArray();
+			transformDef.scale = [ sx, sy ];
 			didTransform = true;
 
 		}
@@ -870,9 +889,49 @@ class GLTFWriter {
 
 		const composite = context.getImageData( 0, 0, width, height );
 
+		const drawSourceImage = ( srcImg ) => {
+
+			if ( srcImg && srcImg.data && ArrayBuffer.isView( srcImg.data ) && srcImg.width > 0 && srcImg.height > 0 ) {
+
+				const tmp = getCanvas();
+				tmp.width = srcImg.width;
+				tmp.height = srcImg.height;
+				const tctx = tmp.getContext( '2d' );
+				const raw = srcImg.data;
+				const pixCount = srcImg.width * srcImg.height;
+				const stride = Math.max( 1, Math.floor( raw.length / pixCount ) );
+				const rgba = new Uint8ClampedArray( pixCount * 4 );
+				const isFloat = raw instanceof Float32Array;
+				for ( let p = 0; p < pixCount; p ++ ) {
+
+					const si = p * stride;
+					const di = p * 4;
+					const r = isFloat ? Math.round( Math.max( 0, Math.min( 1, raw[ si ] ) ) * 255 ) : raw[ si ];
+					const g = stride >= 2 ? ( isFloat ? Math.round( Math.max( 0, Math.min( 1, raw[ si + 1 ] ) ) * 255 ) : raw[ si + 1 ] ) : r;
+					const b = stride >= 3 ? ( isFloat ? Math.round( Math.max( 0, Math.min( 1, raw[ si + 2 ] ) ) * 255 ) : raw[ si + 2 ] ) : r;
+					const a = stride >= 4 ? ( isFloat ? Math.round( Math.max( 0, Math.min( 1, raw[ si + 3 ] ) ) * 255 ) : raw[ si + 3 ] ) : 255;
+					rgba[ di ] = r;
+					rgba[ di + 1 ] = g;
+					rgba[ di + 2 ] = b;
+					rgba[ di + 3 ] = a;
+
+				}
+				const imgData = typeof ImageData !== 'undefined'
+					? new ImageData( rgba, srcImg.width, srcImg.height )
+					: Object.assign( tctx.createImageData( srcImg.width, srcImg.height ), { data: rgba } );
+				tctx.putImageData( imgData, 0, 0 );
+				context.drawImage( tmp, 0, 0, width, height );
+				return;
+
+			}
+
+			context.drawImage( srcImg, 0, 0, width, height );
+
+		};
+
 		if ( metalness ) {
 
-			context.drawImage( metalness, 0, 0, width, height );
+			drawSourceImage( metalness );
 
 			const convert = getEncodingConversion( metalnessMap );
 			const data = context.getImageData( 0, 0, width, height ).data;
@@ -887,7 +946,7 @@ class GLTFWriter {
 
 		if ( roughness ) {
 
-			context.drawImage( roughness, 0, 0, width, height );
+			drawSourceImage( roughness );
 
 			const convert = getEncodingConversion( roughnessMap );
 			const data = context.getImageData( 0, 0, width, height ).data;
@@ -1273,18 +1332,25 @@ class GLTFWriter {
 
 				}
 
-				const data = new Uint8ClampedArray( image.height * image.width * 4 );
+				const width = image.width;
+				const height = image.height;
+				const data = new Uint8ClampedArray( height * width * 4 );
 
-				for ( let i = 0; i < data.length; i += 4 ) {
+				for ( let y = 0; y < height; y ++ ) {
 
-					data[ i + 0 ] = image.data[ i + 0 ];
-					data[ i + 1 ] = image.data[ i + 1 ];
-					data[ i + 2 ] = image.data[ i + 2 ];
-					data[ i + 3 ] = image.data[ i + 3 ];
+					const srcY = flipY === true ? ( height - 1 - y ) : y;
+					const srcRow = srcY * width * 4;
+					const dstRow = y * width * 4;
+
+					for ( let x = 0; x < width * 4; x ++ ) {
+
+						data[ dstRow + x ] = image.data[ srcRow + x ];
+
+					}
 
 				}
 
-				ctx.putImageData( new ImageData( data, image.width, image.height ), 0, 0 );
+				ctx.putImageData( new ImageData( data, width, height ), 0, 0 );
 
 			} else {
 
@@ -1468,7 +1534,7 @@ class GLTFWriter {
 
 			const metalRoughMapDef = {
 				index: this.processTexture( metalRoughTexture ),
-				channel: metalRoughTexture.channel
+				texCoord: metalRoughTexture.channel
 			};
 			this.applyTextureTransform( metalRoughMapDef, metalRoughTexture );
 			materialDef.pbrMetallicRoughness.metallicRoughnessTexture = metalRoughMapDef;
@@ -1552,8 +1618,13 @@ class GLTFWriter {
 
 		}
 
-		// alphaMode
-		if ( material.transparent ) {
+		// alphaMode: honor MASK cutout whenever alphaTest > 0 and surface is not semi-transparent (opacity < 1)
+		if ( material.alphaTest > 0.0 && ( material.opacity === undefined || material.opacity >= 0.999 ) ) {
+
+			materialDef.alphaMode = 'MASK';
+			materialDef.alphaCutoff = material.alphaTest;
+
+		} else if ( material.transparent ) {
 
 			materialDef.alphaMode = 'BLEND';
 
@@ -1573,6 +1644,38 @@ class GLTFWriter {
 		if ( material.name !== '' ) materialDef.name = material.name;
 
 		this.serializeUserData( material, materialDef );
+
+		if ( material.displacementMap ) {
+
+			const displacementMapDef = {
+				index: this.processTexture( material.displacementMap ),
+				texCoord: material.displacementMap.channel
+			};
+			this.applyTextureTransform( displacementMapDef, material.displacementMap );
+			materialDef.extras = materialDef.extras || {};
+			materialDef.extras.hungerDisplacement = {
+				texture: displacementMapDef,
+				scale: material.displacementScale !== undefined ? material.displacementScale : 1.0,
+				bias: material.displacementBias !== undefined ? material.displacementBias : 0.0
+			};
+
+		}
+
+		if ( material.lightMap ) {
+
+			const lightMapDef = {
+				index: this.processTexture( material.lightMap ),
+				texCoord: material.lightMap.channel
+			};
+			this.applyTextureTransform( lightMapDef, material.lightMap );
+			materialDef.extras = materialDef.extras || {};
+			materialDef.extras.hungerLightMap = {
+				texture: lightMapDef,
+				intensity: material.lightMapIntensity !== undefined ? material.lightMapIntensity : 1.0,
+				srgb: material.lightMap.colorSpace === SRGBColorSpace
+			};
+
+		}
 
 		this._invokeAll( function ( ext ) {
 
@@ -2021,8 +2124,7 @@ class GLTFWriter {
 
 		}
 
-		// Question: Is saving "type" as name intentional?
-		if ( camera.name !== '' ) cameraDef.name = camera.type;
+		if ( camera.name !== '' ) cameraDef.name = camera.name;
 
 		return json.cameras.push( cameraDef ) - 1;
 
@@ -2051,11 +2153,30 @@ class GLTFWriter {
 		const channels = [];
 		const samplers = [];
 
+		// Pre-index scene nodes once in O(N) so animation export scales O(T + N) instead of O(T * N)
+		const animNodeLookup = new Map();
+		const indexAnimNodes = ( node, prefix ) => {
+			if ( node.name ) {
+				if ( ! animNodeLookup.has( node.name ) ) animNodeLookup.set( node.name, node );
+				const san = PropertyBinding.sanitizeNodeName( node.name );
+				if ( ! animNodeLookup.has( san ) ) animNodeLookup.set( san, node );
+			}
+			if ( node.uuid && ! animNodeLookup.has( node.uuid ) ) animNodeLookup.set( node.uuid, node );
+			const curPath = node.name ? ( prefix ? `${prefix}/${node.name}` : node.name ) : prefix;
+			if ( curPath && ! animNodeLookup.has( curPath ) ) animNodeLookup.set( curPath, node );
+			const children = node.children || [];
+			for ( let c = 0; c < children.length; c ++ ) {
+				indexAnimNodes( children[ c ], curPath );
+			}
+		};
+		indexAnimNodes( root, '' );
+
 		for ( let i = 0; i < tracks.length; ++ i ) {
 
 			const track = tracks[ i ];
 			const trackBinding = PropertyBinding.parseTrackName( track.name );
-			let trackNode = PropertyBinding.findNode( root, trackBinding.nodeName );
+			let trackNode = animNodeLookup.get( trackBinding.nodeName );
+			if ( ! trackNode ) trackNode = PropertyBinding.findNode( root, trackBinding.nodeName );
 			const trackProperty = PATH_PROPERTIES[ trackBinding.propertyName ];
 
 			if ( trackBinding.objectName === 'bones' ) {
@@ -2491,9 +2612,9 @@ class GLTFLightExtension {
 
 		if ( light.target
 				&& ( light.target.parent !== light
-				|| light.target.position.x !== 0
-				|| light.target.position.y !== 0
-				|| light.target.position.z !== - 1 ) ) {
+				|| Math.abs( light.target.position.x ) > 1e-5
+				|| Math.abs( light.target.position.y ) > 1e-5
+				|| light.target.position.z >= 0 ) ) {
 
 			console.warn( 'THREE.GLTFExporter: Light direction may be lost. For best results, '
 				+ 'make light.target a child of the light with position 0,0,-1.' );
@@ -2762,7 +2883,11 @@ class GLTFMaterialsVolumeExtension {
 
 		}
 
-		extensionDef.attenuationDistance = material.attenuationDistance;
+		if ( Number.isFinite( material.attenuationDistance ) && material.attenuationDistance > 0 ) {
+
+			extensionDef.attenuationDistance = material.attenuationDistance;
+
+		}
 		extensionDef.attenuationColor = material.attenuationColor.toArray();
 
 		materialDef.extensions = materialDef.extensions || {};
@@ -2912,8 +3037,15 @@ class GLTFMaterialsSheenExtension {
 
 		}
 
+		const sheenStrength = Number.isFinite( material.sheen ) ? Math.max( 0, material.sheen ) : 1;
 		extensionDef.sheenRoughnessFactor = material.sheenRoughness;
-		extensionDef.sheenColorFactor = material.sheenColor.toArray();
+		extensionDef.sheenColorFactor = material.sheenColor.toArray().map( ( c ) => Math.max( 0, Math.min( 1, c * sheenStrength ) ) );
+		if ( Math.abs( sheenStrength - 1 ) > 1e-6 ) {
+
+			materialDef.extras = materialDef.extras || {};
+			materialDef.extras.hungerSheen = sheenStrength;
+
+		}
 
 		materialDef.extensions = materialDef.extensions || {};
 		materialDef.extensions[ this.name ] = extensionDef;
@@ -2949,7 +3081,10 @@ class GLTFMaterialsAnisotropyExtension {
 
 		if ( material.anisotropyMap ) {
 
-			const anisotropyMapDef = { index: writer.processTexture( material.anisotropyMap ) };
+			const anisotropyMapDef = {
+				index: writer.processTexture( material.anisotropyMap ),
+				texCoord: material.anisotropyMap.channel
+			};
 			writer.applyTextureTransform( anisotropyMapDef, material.anisotropyMap );
 			extensionDef.anisotropyTexture = anisotropyMapDef;
 
@@ -3209,7 +3344,6 @@ GLTFExporter.Utils = {
 
 			let sourceTrack = sourceTracks[ i ];
 			const sourceTrackBinding = PropertyBinding.parseTrackName( sourceTrack.name );
-			const sourceTrackNode = PropertyBinding.findNode( root, sourceTrackBinding.nodeName );
 
 			if ( sourceTrackBinding.propertyName !== 'morphTargetInfluences' || sourceTrackBinding.propertyIndex === undefined ) {
 
@@ -3218,6 +3352,8 @@ GLTFExporter.Utils = {
 				continue;
 
 			}
+
+			const sourceTrackNode = PropertyBinding.findNode( root, sourceTrackBinding.nodeName );
 
 			if ( sourceTrack.createInterpolant !== sourceTrack.InterpolantFactoryMethodDiscrete
 				&& sourceTrack.createInterpolant !== sourceTrack.InterpolantFactoryMethodLinear ) {

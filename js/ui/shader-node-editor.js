@@ -15,6 +15,7 @@ import {
 import {
   applyShaderGraphToMaterial,
   updateShaderGraphUniforms,
+  clearShaderGraphFromMaterial,
 } from '../core/shader-compiler-three.js';
 
 const SOCKET_COLORS = {
@@ -32,6 +33,7 @@ export class ShaderNodeEditorUI {
 
     this.targetMesh = null;
     this.targetMaterial = null;
+    this.targetSlotIndex = 0;
     this.graph = null;
 
     this.panX = 40;
@@ -42,7 +44,9 @@ export class ShaderNodeEditorUI {
     this._dragNode = null;
     this._panDrag = null;
     this._wireDrag = null;
+    this._pendingKeyboardWire = null;
     this._nodeEls = new Map();
+    this._committedGraphByMat = new WeakMap();
 
     this._initDOM();
     this._bindEvents();
@@ -66,11 +70,12 @@ export class ShaderNodeEditorUI {
       <div class="sg-toolbar" style="display:flex;align-items:center;gap:6px;padding:5px 10px;background:#24262c;border-bottom:1px solid #353842;flex-wrap:wrap;">
         <span style="font-weight:600;color:#fff;">Shader Nodes</span>
         <span id="sg-active-mat-name" style="padding:2px 6px;border-radius:3px;background:#1a1c22;border:1px solid #3b3f4c;color:#93c5fd;">No Material</span>
-        <select id="sg-add-node-select" style="height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;">
+        <select id="sg-slot-select" aria-label="Material Slot" style="display:none;height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;"></select>
+        <select id="sg-add-node-select" aria-label="Add Shader Node" style="height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;">
           <option value="">+ Add Node…</option>
           ${nodeOptions}
         </select>
-        <select id="sg-preset-select" style="height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;">
+        <select id="sg-preset-select" aria-label="Shader Graph Presets" style="height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;">
           <option value="">Presets…</option>
           <option value="procedural_stone">Noise + ColorRamp + Bump</option>
           <option value="fresnel_rim">Fresnel + Voronoi Coated</option>
@@ -79,7 +84,7 @@ export class ShaderNodeEditorUI {
         <button type="button" id="sg-btn-frame" class="uv-btn" title="Reset Pan & Zoom">Frame</button>
         <button type="button" id="sg-btn-delete" class="uv-btn" title="Delete Selected Node (Del)">Delete</button>
       </div>
-      <div id="sg-stage" style="position:relative;flex:1;overflow:hidden;background-image:radial-gradient(circle,#2f323b 1px,transparent 1px);background-size:20px 20px;cursor:default;">
+      <div id="sg-stage" tabindex="0" role="application" aria-label="Shader Node Graph Stage — Arrow keys pan or move selected node, Enter on socket connects" style="position:relative;flex:1;overflow:hidden;background-image:radial-gradient(circle,#2f323b 1px,transparent 1px);background-size:20px 20px;cursor:default;">
         <svg id="sg-wire-svg" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;"></svg>
         <div id="sg-world" style="position:absolute;left:0;top:0;transform-origin:0 0;"></div>
       </div>
@@ -91,6 +96,7 @@ export class ShaderNodeEditorUI {
     this.worldEl = root.querySelector('#sg-world');
     this.svgEl = root.querySelector('#sg-wire-svg');
     this.matBadgeEl = root.querySelector('#sg-active-mat-name');
+    this.slotSelectEl = root.querySelector('#sg-slot-select');
   }
 
   _bindEvents() {
@@ -100,13 +106,14 @@ export class ShaderNodeEditorUI {
       const type = e.target.value;
       if (!type) return;
       e.target.value = '';
-      if (!this.graph) this.ensureGraphOnSelection();
+      if (!this.targetMaterial || !this.graph) this.ensureGraphOnSelection({ apply: false });
       if (!this.graph) return;
+      this._ensureBaseline(this.targetMaterial);
       const cx = (180 - this.panX) / this.zoom;
       const cy = (120 - this.panY) / this.zoom;
       const n = this.graph.addNode(type, cx + Math.random() * 40, cy + Math.random() * 40);
       this.selectedNodeId = n.id;
-      this.applyAndRender();
+      this.applyAndRender(false, { historyName: `Add Shader Node: ${type}` });
     });
 
     this.rootEl.querySelector('#sg-preset-select')?.addEventListener('change', (e) => {
@@ -125,9 +132,10 @@ export class ShaderNodeEditorUI {
 
     this.rootEl.querySelector('#sg-btn-delete')?.addEventListener('click', () => {
       if (this.graph && this.selectedNodeId) {
+        this._ensureBaseline(this.targetMaterial);
         if (this.graph.removeNode(this.selectedNodeId)) {
           this.selectedNodeId = null;
-          this.applyAndRender();
+          this.applyAndRender(false, { historyName: 'Delete Shader Node' });
         }
       }
     });
@@ -209,14 +217,116 @@ export class ShaderNodeEditorUI {
       this.stageEl.addEventListener('pointercancel', stopDrag);
     }
 
+    this.slotSelectEl?.addEventListener('change', (e) => {
+      if (!this.targetMesh) return;
+      const idx = parseInt(e.target.value, 10) || 0;
+      this.targetSlotIndex = idx;
+      this.targetMesh.userData = this.targetMesh.userData || {};
+      this.targetMesh.userData._activeMatSlotIndex = idx;
+      this.syncFromSelection();
+      if (typeof window !== 'undefined' && window.inspector?.targetObject) {
+        window.inspector.update(window.inspector.targetObject);
+      }
+    });
+
     if (this.sceneManager?.on) {
       this.sceneManager.on('selectionChanged', () => this.syncFromSelection());
+      this.sceneManager.on('historyChanged', (p) => {
+        if (p?.action === 'undo' || p?.action === 'redo') this.syncFromSelection();
+      });
+    }
+    if (this.stageEl) {
+      this.stageEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this._pendingKeyboardWire) {
+          this._pendingKeyboardWire = null;
+          this.render();
+          return;
+        }
+        if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+        if ((e.key === 'Delete' || e.key === 'Backspace') && this.graph && this.selectedNodeId) {
+          e.preventDefault();
+          this._ensureBaseline(this.targetMaterial);
+          if (this.graph.removeNode(this.selectedNodeId)) {
+            this.selectedNodeId = null;
+            this.applyAndRender(false, { historyName: 'Delete Shader Node' });
+          }
+          return;
+        }
+        const step = e.shiftKey ? 40 : 20;
+        const dirs = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+        const d = dirs[e.key];
+        if (!d) return;
+        e.preventDefault();
+        const node = this.selectedNodeId ? this.graph?.nodes.get(this.selectedNodeId) : null;
+        if (node && (e.target.classList?.contains('sg-node') || e.target === this.stageEl)) {
+          node.x += d[0];
+          node.y += d[1];
+          const el = this._nodeEls.get(node.id);
+          if (el) {
+            el.style.left = `${node.x}px`;
+            el.style.top = `${node.y}px`;
+          }
+          this._renderWires();
+        } else {
+          this.panX += d[0];
+          this.panY += d[1];
+          this._applyTransform();
+          this._renderWires();
+        }
+      });
     }
   }
 
-  ensureGraphOnSelection() {
+  _readCommittedJson(mat) {
+    if (!mat) return null;
+    const g = getShaderGraphForMaterial(mat);
+    return g ? JSON.stringify(g.toJSON()) : null;
+  }
+
+  _ensureBaseline(mat) {
+    if (!mat) return null;
+    if (!this._committedGraphByMat.has(mat)) {
+      this._committedGraphByMat.set(mat, this._readCommittedJson(mat));
+    }
+    return this._committedGraphByMat.get(mat) ?? null;
+  }
+
+  _applyGraphSnapshot(mat, jsonStr) {
+    if (!mat) return;
+    if (!jsonStr) {
+      clearShaderGraphFromMaterial(mat);
+      this._committedGraphByMat.set(mat, null);
+      if (this.targetMaterial === mat) {
+        this.graph = ShaderGraph.createDefault();
+      }
+    } else {
+      const parsed = ShaderGraph.fromJSON(JSON.parse(jsonStr));
+      setShaderGraphForMaterial(mat, parsed);
+      applyShaderGraphToMaterial(mat, parsed, { forceRecompile: true });
+      this._committedGraphByMat.set(mat, jsonStr);
+      if (this.targetMaterial === mat) {
+        this.graph = parsed;
+      }
+    }
+    this.sceneManager?.markDirty?.();
+    this.engine?.render?.();
+    this.render();
+  }
+
+  _previewUniformUpdate() {
+    if (!this.targetMaterial || !this.graph) return;
+    this._ensureBaseline(this.targetMaterial);
+    if (!updateShaderGraphUniforms(this.targetMaterial, this.graph)) {
+      applyShaderGraphToMaterial(this.targetMaterial, this.graph);
+    }
+    this.sceneManager?.markDirty?.();
+    this.engine?.render?.();
+  }
+
+  ensureGraphOnSelection(options = {}) {
     const obj = this.sceneManager?.getActiveObject();
     let mesh = obj?.isMesh ? obj : null;
+    if (!mesh && obj?.userData?._lastClickedMesh?.isMesh) mesh = obj.userData._lastClickedMesh;
     if (!mesh && obj?.traverse) {
       obj.traverse((c) => { if (!mesh && c.isMesh) mesh = c; });
     }
@@ -224,41 +334,70 @@ export class ShaderNodeEditorUI {
     if (!mesh.material || (Array.isArray(mesh.material) && !mesh.material[0])) {
       mesh.material = new THREE.MeshPhysicalMaterial({ color: 0xcccccc, roughness: 0.5 });
     }
-    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const matList = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const slotIdx = matList.length > 1
+      ? Math.max(0, Math.min(matList.length - 1, Number(mesh.userData?._activeMatSlotIndex) || 0))
+      : 0;
+    const mat = matList[slotIdx] || matList[0];
+    this.targetSlotIndex = slotIdx;
+    this._ensureBaseline(mat);
     let g = getShaderGraphForMaterial(mat);
+    const createdFresh = !g;
     if (!g) {
       g = ShaderGraph.createDefault();
-      setShaderGraphForMaterial(mat, g);
-      applyShaderGraphToMaterial(mat, g);
     }
     this.targetMesh = mesh;
     this.targetMaterial = mat;
     this.graph = g;
+    if (createdFresh && options.apply !== false) {
+      this.applyAndRender(true, { historyName: 'Attach Shader Graph' });
+    }
     return g;
   }
 
   syncFromSelection() {
     const obj = this.sceneManager?.getActiveObject();
     let mesh = obj?.isMesh ? obj : null;
+    if (!mesh && obj?.userData?._lastClickedMesh?.isMesh) mesh = obj.userData._lastClickedMesh;
     if (!mesh && obj?.traverse) {
       obj.traverse((c) => { if (!mesh && c.isMesh) mesh = c; });
     }
     this.targetMesh = mesh;
-    const mat = mesh ? (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) : null;
+    const matList = mesh?.material ? (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) : [];
+    const slotIdx = matList.length > 1
+      ? Math.max(0, Math.min(matList.length - 1, Number(mesh.userData?._activeMatSlotIndex) || 0))
+      : 0;
+    this.targetSlotIndex = slotIdx;
+    const mat = matList[slotIdx] || null;
     this.targetMaterial = mat;
+    if (this.slotSelectEl) {
+      if (matList.length > 1) {
+        this.slotSelectEl.style.display = 'inline-block';
+        this.slotSelectEl.innerHTML = matList
+          .map((m, i) => `<option value="${i}" ${i === slotIdx ? 'selected' : ''}>Slot ${i + 1}: ${(m?.name || 'Material').replace(/[<>&"]/g, '')}</option>`)
+          .join('');
+      } else {
+        this.slotSelectEl.style.display = 'none';
+      }
+    }
     // IMPORTANT: Never write a blank default ShaderGraph onto `mat.userData.shaderGraphJson`
     // merely from selecting an object — doing so overwrites textured PBR materials on save/reload or Path Tracing!
     const existingGraph = mat ? getShaderGraphForMaterial(mat) : null;
+    if (mat) {
+      this._committedGraphByMat.set(mat, existingGraph ? JSON.stringify(existingGraph.toJSON()) : null);
+    }
     this.graph = existingGraph || (mat ? ShaderGraph.createDefault() : null);
+    this._pendingKeyboardWire = null;
     if (this.matBadgeEl) {
-      this.matBadgeEl.textContent = mat ? (mat.name || 'Material') : 'No Material';
+      this.matBadgeEl.textContent = mat ? (mat.name || `Slot ${slotIdx + 1}`) : 'No Material';
     }
     this.render();
   }
 
   applyPresetGraph(presetName) {
-    if (!this.targetMaterial) this.ensureGraphOnSelection();
+    if (!this.targetMaterial) this.ensureGraphOnSelection({ apply: false });
     if (!this.targetMaterial) return;
+    this._ensureBaseline(this.targetMaterial);
     const g = ShaderGraph.createDefault();
     const bsdf = Array.from(g.nodes.values()).find((n) => n.type === 'PrincipledBSDF');
     if (presetName === 'procedural_stone' && bsdf) {
@@ -293,12 +432,27 @@ export class ShaderNodeEditorUI {
       g.connect(mix.id, 'result', bsdf.id, 'baseColor');
     }
     this.graph = g;
-    this.applyAndRender(true);
+    this.applyAndRender(true, { historyName: `Shader Preset: ${presetName}` });
   }
 
-  applyAndRender(forceRecompile = false) {
-    if (this.targetMaterial && this.graph) {
-      applyShaderGraphToMaterial(this.targetMaterial, this.graph, { forceRecompile });
+  applyAndRender(forceRecompile = false, options = {}) {
+    const mat = this.targetMaterial;
+    if (mat && this.graph) {
+      const beforeJson = this._ensureBaseline(mat);
+      applyShaderGraphToMaterial(mat, this.graph, { forceRecompile });
+      const afterJson = JSON.stringify(this.graph.toJSON());
+      if (options.recordHistory !== false && beforeJson !== afterJson) {
+        const sm = this.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+        if (sm && typeof sm.recordExecutedCommand === 'function') {
+          sm.recordExecutedCommand({
+            name: options.historyName || 'Edit Shader Graph',
+            execute: () => this._applyGraphSnapshot(mat, afterJson),
+            redo: () => this._applyGraphSnapshot(mat, afterJson),
+            undo: () => this._applyGraphSnapshot(mat, beforeJson),
+          });
+        }
+      }
+      this._committedGraphByMat.set(mat, afterJson);
       this.sceneManager?.markDirty?.();
       this.engine?.render?.();
     }
@@ -337,7 +491,16 @@ export class ShaderNodeEditorUI {
     const isSel = this.selectedNodeId === node.id;
     el.className = 'sg-node';
     el.dataset.nodeId = node.id;
+    el.tabIndex = 0;
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-label', `${def.label} shader node`);
     el.style.cssText = `position:absolute;left:${node.x}px;top:${node.y}px;width:190px;background:#25272e;border:1px solid ${isSel ? '#f59e0b' : '#3d414d'};border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,0.45);overflow:visible;`;
+    el.addEventListener('focus', () => {
+      this.selectedNodeId = node.id;
+      this.worldEl?.querySelectorAll('.sg-node').forEach((n) => {
+        n.style.borderColor = n.dataset.nodeId === node.id ? '#f59e0b' : '#3d414d';
+      });
+    });
 
     const hdr = document.createElement('div');
     hdr.style.cssText = `padding:4px 8px;background:${def.color};color:#fff;font-weight:600;border-radius:5px 5px 0 0;cursor:grab;display:flex;justify-content:space-between;align-items:center;`;
@@ -345,6 +508,7 @@ export class ShaderNodeEditorUI {
     hdr.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
       this.selectedNodeId = node.id;
+      el.focus?.({ preventScroll: true });
       this._dragNode = { nodeId: node.id, startX: e.clientX, startY: e.clientY, origX: node.x, origY: node.y };
       this.worldEl.querySelectorAll('.sg-node').forEach((n) => {
         n.style.borderColor = n.dataset.nodeId === node.id ? '#f59e0b' : '#3d414d';
@@ -359,8 +523,10 @@ export class ShaderNodeEditorUI {
     for (const out of def.outputs) {
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;justify-content:flex-end;align-items:center;gap:6px;position:relative;';
-      row.innerHTML = `<span>${out.label}</span><span class="sg-socket" data-socket-dir="out" data-node-id="${node.id}" data-socket-id="${out.id}" style="width:10px;height:10px;border-radius:50%;background:${SOCKET_COLORS[out.type] || '#ccc'};border:1px solid #111;margin-right:-13px;cursor:crosshair;pointer-events:auto;"></span>`;
-      row.querySelector('.sg-socket').addEventListener('pointerdown', (e) => {
+      const isArmed = this._pendingKeyboardWire?.fromNode === node.id && this._pendingKeyboardWire?.fromSocket === out.id;
+      row.innerHTML = `<span>${out.label}</span><span class="sg-socket" role="button" tabindex="0" aria-label="${def.label} output ${out.label}" aria-pressed="${isArmed ? 'true' : 'false'}" title="Drag to input, or press Enter/Space to connect by keyboard" data-socket-dir="out" data-node-id="${node.id}" data-socket-id="${out.id}" style="width:10px;height:10px;border-radius:50%;background:${SOCKET_COLORS[out.type] || '#ccc'};border:${isArmed ? '2px solid #f59e0b' : '1px solid #111'};margin-right:-13px;cursor:crosshair;pointer-events:auto;"></span>`;
+      const outSock = row.querySelector('.sg-socket');
+      outSock.addEventListener('pointerdown', (e) => {
         e.stopPropagation();
         const rect = this.stageEl.getBoundingClientRect();
         this._wireDrag = {
@@ -371,6 +537,15 @@ export class ShaderNodeEditorUI {
           curX: e.clientX - rect.left,
           curY: e.clientY - rect.top,
         };
+      });
+      outSock.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          const same = this._pendingKeyboardWire?.fromNode === node.id && this._pendingKeyboardWire?.fromSocket === out.id;
+          this._pendingKeyboardWire = same ? null : { fromNode: node.id, fromSocket: out.id };
+          this.render();
+        }
       });
       body.appendChild(row);
     }
@@ -384,14 +559,34 @@ export class ShaderNodeEditorUI {
       row.style.cssText = 'display:flex;align-items:center;gap:6px;position:relative;';
       const dot = document.createElement('span');
       dot.className = 'sg-socket';
+      dot.setAttribute('role', 'button');
+      dot.tabIndex = 0;
+      dot.setAttribute('aria-label', `${def.label} input ${inp.label}`);
       dot.dataset.socketDir = 'in';
       dot.dataset.nodeId = node.id;
       dot.dataset.socketId = inp.id;
-      dot.title = 'Drop wire to connect, click to disconnect';
+      dot.title = 'Drop wire to connect, click or Enter/Space to connect/disconnect';
       dot.style.cssText = `width:10px;height:10px;border-radius:50%;background:${SOCKET_COLORS[inp.type] || '#ccc'};border:1px solid #111;margin-left:-13px;cursor:pointer;flex-shrink:0;`;
-      dot.addEventListener('click', (e) => {
+      const activateInSocket = (e) => {
         e.stopPropagation();
-        if (this.graph.disconnect(node.id, inp.id)) this.applyAndRender();
+        if (this._pendingKeyboardWire && this.graph) {
+          const { fromNode, fromSocket } = this._pendingKeyboardWire;
+          this._pendingKeyboardWire = null;
+          if (this.graph.connect(fromNode, fromSocket, node.id, inp.id)) {
+            this.applyAndRender(false, { historyName: 'Connect Shader Nodes' });
+          } else {
+            this.render();
+          }
+          return;
+        }
+        if (this.graph.disconnect(node.id, inp.id)) this.applyAndRender(false, { historyName: 'Disconnect Shader Socket' });
+      };
+      dot.addEventListener('click', activateInSocket);
+      dot.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activateInSocket(e);
+        }
       });
       row.appendChild(dot);
       const lbl = document.createElement('span');
@@ -416,13 +611,16 @@ export class ShaderNodeEditorUI {
       const wrap = document.createElement('label');
       wrap.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:10px;color:#b0b5c0;';
       wrap.innerHTML = `<span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${p[key] ?? min}" style="width:90px;height:4px;">`;
-      wrap.querySelector('input').addEventListener('input', (e) => {
+      const inputEl = wrap.querySelector('input');
+      inputEl.addEventListener('input', (e) => {
+        this._ensureBaseline(this.targetMaterial);
         this.graph.updateNodeProps(node.id, { [key]: parseFloat(e.target.value) });
-        if (this.targetMaterial) {
-          updateShaderGraphUniforms(this.targetMaterial, this.graph);
-          this.sceneManager?.markDirty?.();
-          this.engine?.render?.();
-        }
+        this._previewUniformUpdate();
+      });
+      inputEl.addEventListener('change', (e) => {
+        this._ensureBaseline(this.targetMaterial);
+        this.graph.updateNodeProps(node.id, { [key]: parseFloat(e.target.value) });
+        this.applyAndRender(false, { historyName: `Shader ${label}` });
       });
       body.appendChild(wrap);
     };
@@ -444,24 +642,46 @@ export class ShaderNodeEditorUI {
         sel.appendChild(opt);
       });
       sel.addEventListener('change', () => {
+        this._ensureBaseline(this.targetMaterial);
         this.graph.updateNodeProps(node.id, { blendMode: sel.value });
-        this.applyAndRender();
+        this.applyAndRender(false, { historyName: 'Shader Mix Mode' });
       });
       body.appendChild(sel);
     } else if (node.type === 'Math') {
       const sel = document.createElement('select');
       sel.style.cssText = 'background:#1b1d22;color:#ddd;border:1px solid #3c404d;border-radius:3px;font-size:10px;';
-      ['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'POWER', 'SINE', 'MIN', 'MAX', 'LESS_THAN', 'MULTIPLY_ADD'].forEach((m) => {
+      ['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'POWER', 'SINE', 'MIN', 'MAX', 'SMOOTH_MIN', 'LESS_THAN', 'MULTIPLY_ADD'].forEach((m) => {
         const opt = document.createElement('option');
         opt.value = m; opt.textContent = m;
         if (p.operation === m) opt.selected = true;
         sel.appendChild(opt);
       });
       sel.addEventListener('change', () => {
+        this._ensureBaseline(this.targetMaterial);
         this.graph.updateNodeProps(node.id, { operation: sel.value });
-        this.applyAndRender();
+        this.applyAndRender(false, { historyName: 'Shader Math Op' });
       });
       body.appendChild(sel);
+    } else if (node.type === 'UVMap') {
+      const wrap = document.createElement('label');
+      wrap.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:10px;color:#b0b5c0;';
+      wrap.innerHTML = '<span>Channel</span>';
+      const sel = document.createElement('select');
+      sel.style.cssText = 'background:#1b1d22;color:#ddd;border:1px solid #3c404d;border-radius:3px;font-size:10px;';
+      [0, 1].forEach((ch) => {
+        const opt = document.createElement('option');
+        opt.value = String(ch);
+        opt.textContent = `UV${ch}`;
+        if ((Number(p.channel) || 0) === ch) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.addEventListener('change', () => {
+        this._ensureBaseline(this.targetMaterial);
+        this.graph.updateNodeProps(node.id, { channel: parseInt(sel.value, 10) || 0 });
+        this.applyAndRender(false, { historyName: 'Shader UV Channel' });
+      });
+      wrap.appendChild(sel);
+      body.appendChild(wrap);
     } else if (node.type === 'Bump') {
       addSlider('Dist', 'distance', 0.01, 1.0, 0.01);
     } else if (node.type === 'ColorRamp' && Array.isArray(p.stops)) {
@@ -473,13 +693,16 @@ export class ShaderNodeEditorUI {
         ci.value = st.color || '#ffffff';
         ci.style.cssText = 'width:24px;height:18px;padding:0;border:none;background:transparent;cursor:pointer;';
         ci.addEventListener('input', () => {
+          this._ensureBaseline(this.targetMaterial);
           p.stops[idx].color = ci.value;
           this.graph.updateNodeProps(node.id, { stops: p.stops });
-          if (this.targetMaterial) {
-            updateShaderGraphUniforms(this.targetMaterial, this.graph);
-            this.sceneManager?.markDirty?.();
-            this.engine?.render?.();
-          }
+          this._previewUniformUpdate();
+        });
+        ci.addEventListener('change', () => {
+          this._ensureBaseline(this.targetMaterial);
+          p.stops[idx].color = ci.value;
+          this.graph.updateNodeProps(node.id, { stops: p.stops });
+          this.applyAndRender(false, { historyName: 'Edit ColorRamp Stop' });
         });
         row.appendChild(ci);
       });
@@ -495,12 +718,14 @@ export class ShaderNodeEditorUI {
       ci.value = val;
       ci.style.cssText = 'width:26px;height:16px;padding:0;border:none;background:transparent;cursor:pointer;';
       ci.addEventListener('input', () => {
+        this._ensureBaseline(this.targetMaterial);
         this.graph.updateNodeProps(node.id, { [inp.id]: ci.value });
-        if (this.targetMaterial) {
-          updateShaderGraphUniforms(this.targetMaterial, this.graph);
-          this.sceneManager?.markDirty?.();
-          this.engine?.render?.();
-        }
+        this._previewUniformUpdate();
+      });
+      ci.addEventListener('change', () => {
+        this._ensureBaseline(this.targetMaterial);
+        this.graph.updateNodeProps(node.id, { [inp.id]: ci.value });
+        this.applyAndRender(false, { historyName: `Edit Shader ${inp.label}` });
       });
       row.appendChild(ci);
     } else if (inp.type === 'float') {
@@ -512,12 +737,17 @@ export class ShaderNodeEditorUI {
       ni.addEventListener('input', () => {
         const num = parseFloat(ni.value);
         if (Number.isFinite(num)) {
+          this._ensureBaseline(this.targetMaterial);
           this.graph.updateNodeProps(node.id, { [inp.id]: num });
-          if (this.targetMaterial) {
-            updateShaderGraphUniforms(this.targetMaterial, this.graph);
-            this.sceneManager?.markDirty?.();
-            this.engine?.render?.();
-          }
+          this._previewUniformUpdate();
+        }
+      });
+      ni.addEventListener('change', () => {
+        const num = parseFloat(ni.value);
+        if (Number.isFinite(num)) {
+          this._ensureBaseline(this.targetMaterial);
+          this.graph.updateNodeProps(node.id, { [inp.id]: num });
+          this.applyAndRender(false, { historyName: `Edit Shader ${inp.label}` });
         }
       });
       row.appendChild(ni);

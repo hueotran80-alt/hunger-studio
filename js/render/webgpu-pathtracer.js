@@ -23,12 +23,288 @@
  * File: js/render/webgpu-pathtracer.js
  */
 
-import { RenderKernel, loadKernelBytes, TONEMAP, AGX_LOOK, encodeTonemapMode } from './rust-render-bridge.js';
+import { RenderKernel, loadKernelBytes, TONEMAP, AGX_LOOK, encodeTonemapMode, MAT_STRIDE, computePackedContentKey } from './rust-render-bridge.js';
+import { evaluateShaderBytecodeCPU } from '../core/shader-graph.js';
+import { packShaderVmTexture } from './webgpu-shader-vm.js';
+import { buildBlasForMesh, buildTwoLevelSceneForGpu } from './tlas-builder.js';
+import { collapseBvh2ToCwbvh } from './cwbvh-builder.js';
+import { buildSceneLightBvhTexture } from './light-bvh.js';
+import {
+  WGSL_CORE_STRUCTS,
+  WGSL_QMC_LIB,
+  WGSL_TEX_SAMPLING_LIB,
+  WGSL_ENV_EVAL_LIB,
+  WGSL_ENV_CDF_LIB,
+  WGSL_AABB_HELPER,
+  WGSL_INST_PREV_LIB,
+  WGSL_LIGHT_BVH_LIB,
+  WGSL_BVH_TRAVERSAL_LIB,
+  WGSL_SHADOW_TRANSMITTANCE_LEGACY_LIB,
+  WGSL_PRINCIPLED_BSDF_LIB,
+} from './webgpu-wgsl-core.js';
+import {
+  MAX_WAVE_PATHS,
+  WF_POOL_VEC4_PER_SLOT,
+  WF_SHADOW_VEC4_PER_RAY,
+  WF_CTRL_BYTES,
+  WF_INDIRECT_BYTES,
+  computeWaveTileCap,
+  createWfStepBgl,
+  createWavefrontPipelines,
+  encodeWavefrontTileChunk,
+} from './webgpu-wavefront.js';
+import {
+  RESTIR_SURF_BYTES_PER_PIXEL,
+  RESTIR_PREV_BYTES_PER_PIXEL,
+  RESTIR_PARAM_BYTES,
+  shouldEnableRestirDi,
+  createRestirDiPipelines,
+  encodeRestirDiSample,
+} from './webgpu-restir-di.js';
+import {
+  RESTIR_GI_RES_BYTES_PER_PIXEL,
+  RESTIR_GI_PREV_BYTES_PER_PIXEL,
+  RESTIR_GI_DIRECT_BYTES_PER_PIXEL,
+  RESTIR_GI_PARAM_BYTES,
+  shouldEnableRestirGi,
+  createRestirGiPipelines,
+  encodeRestirGiSample,
+} from './webgpu-restir-gi.js';
 
-const MAX_ATLAS_TEXTURES = 64;
-const MAX_ATLAS_DIM = 2048;
+export { computeWaveTileCap, MAX_WAVE_PATHS };
+
+const MAX_ATLAS_TEXTURES = 256;
+const MAX_ATLAS_DIM = 4096;
 const DEFAULT_SAMPLES_PER_CHUNK = 8;
-const TARGET_GPU_BUFFER_LIMIT = 512 * 1024 * 1024; // Request up to 512 MiB on discrete GPUs
+const TARGET_GPU_BUFFER_LIMIT = 1024 * 1024 * 1024; // Request up to 1 GiB (clamped by adapter.limits) for DCI 4K G-buffers
+
+function fnv1aFloat32(arr, maxSamples = 1048576) {
+  if (!arr || !arr.length) return '0';
+  let u;
+  if (arr instanceof Float32Array && (arr.byteOffset & 3) === 0) {
+    u = new Uint32Array(arr.buffer, arr.byteOffset, arr.length);
+  } else {
+    const f = Float32Array.from(arr);
+    u = new Uint32Array(f.buffer);
+  }
+  let h = (0x811c9dc5 ^ u.length) >>> 0;
+  const step = u.length > maxSamples ? Math.max(1, Math.floor(u.length / maxSamples)) : 1;
+  for (let i = 0; i < u.length; i += step) {
+    const v = u[i] === 0x80000000 ? 0 : u[i];
+    h = Math.imul(h ^ v, 0x01000193);
+  }
+  if (step > 1) {
+    const tailStart = Math.max(0, u.length - 4096);
+    for (let i = tailStart; i < u.length; i++) {
+      const v = u[i] === 0x80000000 ? 0 : u[i];
+      h = Math.imul(h ^ v, 0x01000193);
+    }
+  }
+  return (h >>> 0).toString(16);
+}
+
+/**
+ * Computes a deterministic content signature for ReSTIR DI/GI temporal validity.
+ * Ignores camera-only changes while invalidating on any light, emissive, HDRI/env, geometry,
+ * instance-transform, or material edit so moving blockers/lights/HDRI never leave temporal lag.
+ */
+export function computeRestirTemporalContentSig({
+  lightsF32 = null,
+  emCdfF32 = null,
+  posF32 = null,
+  instanceMatricesF32 = null,
+  matsF32 = null,
+  envParamsF32 = null,
+  numLights = 0,
+  emCount = 0,
+  triCount = 0,
+  hasTlas = false,
+  sceneSig = '',
+  envSig = '',
+} = {}) {
+  const lH = fnv1aFloat32(lightsF32);
+  const eH = fnv1aFloat32(emCdfF32);
+  const pH = fnv1aFloat32(posF32);
+  const iH = fnv1aFloat32(instanceMatricesF32);
+  const mH = fnv1aFloat32(matsF32);
+  const evH = fnv1aFloat32(envParamsF32);
+  return `${numLights}:${emCount}:${triCount}:${hasTlas ? 1 : 0}:${sceneSig || ''}:ES${envSig || ''}:V${evH}:L${lH}:E${eH}:P${pH}:I${iH}:M${mH}`;
+}
+
+/**
+ * Bake Rust-bytecode ShaderGraph programs into RGBA textures packed into the GPU atlas
+ * so WebGPU Cycles X achieves full visual parity with Three.js GLSL & Rust CPU without
+ * exceeding WebGPU's 8-storage-buffer limit.
+ */
+export function bakeShaderProgsForWebGPU(matsIn, texturesIn, shaderProgs, res = 128) {
+  const mats = new Float32Array(matsIn);
+  const srcData = texturesIn?.data instanceof Uint8Array ? texturesIn.data : new Uint8Array(0);
+  const srcMetas = texturesIn?.metas instanceof Uint32Array ? texturesIn.metas : new Uint32Array(0);
+  const metaStride = (srcMetas.length > 0 && srcMetas.length % 10 === 0) ? 10 : 4;
+  const existingCount = Math.floor(srcMetas.length / metaStride);
+
+  const srgbToLin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const linToSrgbByte = (c) => {
+    const cl = Math.max(0, Math.min(1, c));
+    const s = cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, s)) * 255);
+  };
+  const f32Bits = new Float32Array(1);
+  const u32Bits = new Uint32Array(f32Bits.buffer);
+  const u32ToF32 = (u) => { u32Bits[0] = u >>> 0; return f32Bits[0]; };
+  const ONE_BITS = 0x3f800000;
+
+  const samplePackedTex = (texId, u, v) => {
+    if (texId < 0 || texId >= existingCount) return [1, 1, 1, 1];
+    const mb = texId * metaStride;
+    const pixelOffset = srcMetas[mb];
+    const tw = srcMetas[mb + 1];
+    const th = srcMetas[mb + 2];
+    const srgb = (srcMetas[mb + 3] & 1) !== 0;
+    if (!tw || !th) return [1, 1, 1, 1];
+    let tu = u, tv = v;
+    if (metaStride === 10) {
+      const e0 = u32ToF32(srcMetas[mb + 4]), e1 = u32ToF32(srcMetas[mb + 5]);
+      const e3 = u32ToF32(srcMetas[mb + 6]), e4 = u32ToF32(srcMetas[mb + 7]);
+      const e6 = u32ToF32(srcMetas[mb + 8]), e7 = u32ToF32(srcMetas[mb + 9]);
+      tu = e0 * u + e3 * v + e6;
+      tv = e1 * u + e4 * v + e7;
+    }
+    const fu = ((tu % 1) + 1) % 1;
+    const fv = ((tv % 1) + 1) % 1;
+    const tx = Math.min(tw - 1, Math.floor(fu * tw));
+    const ty = Math.min(th - 1, Math.floor(fv * th));
+    const off = (pixelOffset + ty * tw + tx) * 4;
+    if (off + 3 >= srcData.length) return [1, 1, 1, 1];
+    let r = srcData[off] / 255, g = srcData[off + 1] / 255, b = srcData[off + 2] / 255;
+    const a = srcData[off + 3] / 255;
+    if (srgb) { r = srgbToLin(r); g = srgbToLin(g); b = srgbToLin(b); }
+    return [r, g, b, a];
+  };
+
+  // Normalize existing metas to stride 10 so we can append new textures cleanly
+  const metaRows = [];
+  for (let i = 0; i < existingCount; i++) {
+    const mb = i * metaStride;
+    if (metaStride === 10) {
+      metaRows.push(Array.from(srcMetas.subarray(mb, mb + 10)));
+    } else {
+      metaRows.push([srcMetas[mb], srcMetas[mb + 1], srcMetas[mb + 2], srcMetas[mb + 3], ONE_BITS, 0, 0, ONE_BITS, 0, 0]);
+    }
+  }
+  const extraChunks = [];
+  let pixelCursor = Math.floor(srcData.length / 4);
+  const appendRgba = (rgba, w, h, srgb) => {
+    if (metaRows.length >= MAX_ATLAS_TEXTURES) return -1;
+    const id = metaRows.length;
+    extraChunks.push(rgba);
+    metaRows.push([pixelCursor, w, h, srgb ? 1 : 0, ONE_BITS, 0, 0, ONE_BITS, 0, 0]);
+    pixelCursor += w * h;
+    return id;
+  };
+
+  const size = Math.max(16, Math.min(256, res | 0));
+  const nMats = Math.floor(mats.length / MAT_STRIDE);
+  for (let mIdx = 0; mIdx < nMats; mIdx++) {
+    const prog = shaderProgs[mIdx];
+    if (!prog) continue;
+    const baseData = new Uint8Array(size * size * 4);
+    const roughData = new Uint8Array(size * size * 4);
+    const metalData = new Uint8Array(size * size * 4);
+    const emitRaw = new Float32Array(size * size * 3);
+    const normData = new Uint8Array(size * size * 4);
+    let hasAlpha = false, hasEmit = false, hasNorm = false;
+    let maxEmit = 1.0;
+
+    for (let y = 0; y < size; y++) {
+      const v = (y + 0.5) / size;
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) / size;
+        const ev = evaluateShaderBytecodeCPU(prog, { u, v, cosNV: 1.0, sampleTexture: samplePackedTex });
+        const px = y * size + x;
+        const off = px * 4;
+        const alpha = Math.max(0, Math.min(1, ev.alpha ?? 1));
+        if (alpha < 0.995) hasAlpha = true;
+        baseData[off] = linToSrgbByte(ev.base[0]);
+        baseData[off + 1] = linToSrgbByte(ev.base[1]);
+        baseData[off + 2] = linToSrgbByte(ev.base[2]);
+        baseData[off + 3] = Math.round(alpha * 255);
+
+        const rb = Math.round(Math.max(0, Math.min(1, ev.rough)) * 255);
+        roughData[off] = rb; roughData[off + 1] = rb; roughData[off + 2] = rb; roughData[off + 3] = 255;
+
+        const mb2 = Math.round(Math.max(0, Math.min(1, ev.metal)) * 255);
+        metalData[off] = mb2; metalData[off + 1] = mb2; metalData[off + 2] = mb2; metalData[off + 3] = 255;
+
+        const em = ev.emit || [0, 0, 0];
+        const er = Math.max(0, em[0] || 0);
+        const eg = Math.max(0, em[1] || 0);
+        const eb = Math.max(0, em[2] || 0);
+        if (er > 0.001 || eg > 0.001 || eb > 0.001) hasEmit = true;
+        if (er > maxEmit) maxEmit = er;
+        if (eg > maxEmit) maxEmit = eg;
+        if (eb > maxEmit) maxEmit = eb;
+        emitRaw[px * 3] = er;
+        emitRaw[px * 3 + 1] = eg;
+        emitRaw[px * 3 + 2] = eb;
+
+        if (ev.hasNormal && ev.normal) {
+          hasNorm = true;
+          normData[off] = Math.round(Math.max(0, Math.min(1, ev.normal[0] * 0.5 + 0.5)) * 255);
+          normData[off + 1] = Math.round(Math.max(0, Math.min(1, ev.normal[1] * 0.5 + 0.5)) * 255);
+          normData[off + 2] = Math.round(Math.max(0, Math.min(1, ev.normal[2] * 0.5 + 0.5)) * 255);
+          normData[off + 3] = 255;
+        } else {
+          normData[off] = 128; normData[off + 1] = 128; normData[off + 2] = 255; normData[off + 3] = 255;
+        }
+      }
+    }
+
+    const b = mIdx * MAT_STRIDE;
+    const baseId = appendRgba(baseData, size, size, true);
+    const roughId = appendRgba(roughData, size, size, false);
+    const metalId = appendRgba(metalData, size, size, false);
+    if (baseId >= 0) {
+      mats[b] = 1; mats[b + 1] = 1; mats[b + 2] = 1;
+      mats[b + 11] = baseId;
+      if (hasAlpha) mats[b + 10] = 1.0;
+    }
+    if (roughId >= 0) { mats[b + 4] = 1; mats[b + 13] = roughId; }
+    if (metalId >= 0) { mats[b + 3] = 1; mats[b + 14] = metalId; }
+    if (hasEmit) {
+      const emitData = new Uint8Array(size * size * 4);
+      const invMax = 1.0 / maxEmit;
+      for (let px = 0; px < size * size; px++) {
+        const off = px * 4;
+        emitData[off] = linToSrgbByte(emitRaw[px * 3] * invMax);
+        emitData[off + 1] = linToSrgbByte(emitRaw[px * 3 + 1] * invMax);
+        emitData[off + 2] = linToSrgbByte(emitRaw[px * 3 + 2] * invMax);
+        emitData[off + 3] = 255;
+      }
+      const emitId = appendRgba(emitData, size, size, true);
+      if (emitId >= 0) {
+        mats[b + 5] = maxEmit;
+        mats[b + 6] = maxEmit;
+        mats[b + 7] = maxEmit;
+        mats[b + 15] = emitId;
+      }
+    }
+    if (hasNorm) {
+      const normId = appendRgba(normData, size, size, false);
+      if (normId >= 0) { mats[b + 12] = normId; mats[b + 27] = 1; }
+    }
+  }
+
+  let totalBytes = srcData.byteLength;
+  for (const c of extraChunks) totalBytes += c.byteLength;
+  const mergedData = new Uint8Array(totalBytes);
+  mergedData.set(srcData, 0);
+  let off = srcData.byteLength;
+  for (const c of extraChunks) { mergedData.set(c, off); off += c.byteLength; }
+  const mergedMetas = new Uint32Array(metaRows.length * 10);
+  metaRows.forEach((r, i) => mergedMetas.set(r, i * 10));
+  return { mats, textures: { count: metaRows.length, data: mergedData, metas: mergedMetas } };
+}
 
 export class WebGPUDeviceLostError extends Error {
   constructor(message = 'WebGPU device lost during rendering') {
@@ -106,60 +382,10 @@ export function classifyGpuAdapterInfo(info = {}, isFallback = false) {
 }
 
 const TRACE_WGSL = /* wgsl */ `
-struct Uniforms {
-  camOrigin: vec4<f32>,      // xyz, aperture
-  camFwd: vec4<f32>,         // xyz, focus
-  camRight: vec4<f32>,       // xyz, isOrtho
-  camUp: vec4<f32>,          // xyz, shutter
-  prevOrigin: vec4<f32>,     // xyz, hasPrevCam
-  prevFwd: vec4<f32>,        // xyz, exposure
-  prevRight: vec4<f32>,      // xyz, adaptiveThreshold
-  prevUp: vec4<f32>,         // xyz, bgMode (0=env, 1=solid, 2=transparent)
-  bgColor: vec4<f32>,        // rgb, envIntensity
-  miscF: vec4<f32>,          // envRot, clampVal, hasEnvCdf, frameIdx
-  dims: vec4<u32>,           // width, height, totalSpp, maxBounces
-  counts: vec4<u32>,         // seed, numLights, envW, envH
-  chunk: vec4<u32>,          // sampleStart, sampleEnd, flags (1=first, 2=last), pad
-  extra: vec4<u32>,          // emissiveCount, emissiveTexW, hasPrevTris, prevTriTexW
-};
-
-struct BvhNode {
-  bmin: vec3<f32>,
-  a: u32,
-  bmax: vec3<f32>,
-  nodeMeta: u32,
-};
-
-struct TriGeom {
-  p0: vec3<f32>,
-  mat: u32,
-  e1: vec3<f32>,
-  uv0x: f32,
-  e2: vec3<f32>,
-  uv0y: f32,
-};
-
-struct TriAttr {
-  n0: vec3<f32>,
-  uv1x: f32,
-  n1: vec3<f32>,
-  uv1y: f32,
-  n2: vec3<f32>,
-  uv2x: f32,
-  tan: vec3<f32>,
-  bSign: f32,
-  uv2y: f32,
-  area: f32,
-  emAreaPdf: f32,
-  pad1: f32,
-};
-
-struct TexAtlasUniforms {
-  rects: array<vec4<f32>, 64>, // (uOff, vOff, uScale * (srgb ? +1 : -1), vScale)
-};
+${WGSL_CORE_STRUCTS}
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read> bvhNodes: array<BvhNode>;
+@group(0) @binding(1) var<storage, read> bvhNodes: array<CwbvhNode>;
 @group(0) @binding(2) var<storage, read> triGeom: array<TriGeom>;
 @group(0) @binding(3) var<storage, read> triAttr: array<TriAttr>;
 @group(0) @binding(4) var<storage, read> materials: array<vec4<f32>>;
@@ -168,573 +394,40 @@ struct TexAtlasUniforms {
 @group(0) @binding(7) var<storage, read_write> gbuf: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> stateBuf: array<vec4<f32>>;
 @group(0) @binding(9) var<uniform> texAtlas: TexAtlasUniforms;
-@group(0) @binding(10) var atlasTex: texture_2d<f32>;
+@group(0) @binding(10) var texArr0: texture_2d_array<f32>;
 @group(0) @binding(11) var atlasSampler: sampler;
 @group(0) @binding(12) var envTex: texture_2d<f32>;
 @group(0) @binding(13) var envCdfTex: texture_2d<f32>;
 @group(0) @binding(14) var envRowCdfTex: texture_2d<f32>;
 @group(0) @binding(15) var emissiveTex: texture_2d<f32>;
 @group(0) @binding(16) var prevTriTex: texture_2d<f32>;
+@group(0) @binding(17) var texArr1: texture_2d_array<f32>;
+@group(0) @binding(18) var texArr2: texture_2d_array<f32>;
+@group(0) @binding(19) var clampSampler: sampler;
+@group(0) @binding(20) var repeatClampSampler: sampler;
+@group(0) @binding(21) var clampRepeatSampler: sampler;
+@group(0) @binding(22) var instTex: texture_2d<f32>;
 
-const PI: f32 = 3.14159265359;
-const INV_PI: f32 = 0.31830988618;
-const TWO_PI: f32 = 6.28318530718;
-
-// ─── Algorithm 1: Owen-Scrambled Sobol QMC + R2 Blue-Noise Cranley-Patterson Shift ───
-fn pcgHash(v_in: u32) -> u32 {
-  var state = v_in * 747796405u + 2891336453u;
-  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-// Laine-Karras hash for Owen scrambling (Burley 2020, Practical Hash-Based Owen Scrambling)
-fn lkHash(x_in: u32, seed: u32) -> u32 {
-  var x = x_in + seed;
-  x ^= x * 0x6c50b47cu;
-  x ^= x * 0xb82f1e52u;
-  x ^= x * 0xc7afe638u;
-  x ^= x * 0x8d22f6e6u;
-  return x;
-}
-
-fn owenScramble(v: u32, seed: u32) -> u32 {
-  return reverseBits(lkHash(reverseBits(v), seed));
-}
-
-fn sobol2nd(idx_in: u32) -> u32 {
-  var idx = idx_in;
-  var r: u32 = 0u;
-  var v: u32 = 0x80000000u;
-  while (idx != 0u) {
-    if ((idx & 1u) != 0u) { r ^= v; }
-    idx >>= 1u;
-    v ^= v >> 1u;
-  }
-  return r;
-}
-
-struct QmcSampler {
-  sampleIdx: u32,
-  dim: u32,
-  pixelHash: u32,
-  r2Shift: vec2<f32>,
-};
-
-fn makeQmc(px: u32, py: u32, sampleIdx: u32, seed: u32) -> QmcSampler {
-  // R2 low-discrepancy screen-space blue-noise sequence (Roberts 2018)
-  let r2x = fract(f32(px) * 0.7548776662466927 + f32(py) * 0.5698402909980532 + f32(seed & 1023u) * 0.381966011);
-  let r2y = fract(f32(px) * 0.5698402909980532 + f32(py) * 0.4301597090019468 + f32(seed & 1023u) * 0.618033989);
-  let ph = pcgHash((px * 1973u) ^ (py * 9277u) ^ (seed * 26699u));
-  return QmcSampler(sampleIdx, 0u, ph, vec2<f32>(r2x, r2y));
-}
-
-fn qmc2D(q: ptr<function, QmcSampler>) -> vec2<f32> {
-  let d = (*q).dim;
-  (*q).dim = d + 2u;
-  let idx = (*q).sampleIdx;
-  let s0 = pcgHash((*q).pixelHash ^ (d * 0x9e3779b9u));
-  let s1 = pcgHash((*q).pixelHash ^ ((d + 1u) * 0x85ebca6bu));
-  // Permute sample index per bounce pair to decorrelate dimensions cleanly (Cycles style)
-  let permIdx = owenScramble(idx, s0 ^ 0x27d4eb2du);
-  let u0 = f32(owenScramble(reverseBits(permIdx), s0) >> 8u) * (1.0 / 16777216.0);
-  let u1 = f32(owenScramble(sobol2nd(permIdx), s1) >> 8u) * (1.0 / 16777216.0);
-  if (d == 0u) {
-    return fract(vec2<f32>(u0, u1) + (*q).r2Shift);
-  }
-  return vec2<f32>(u0, u1);
-}
-
-fn qmc1D(q: ptr<function, QmcSampler>) -> f32 {
-  let d = (*q).dim;
-  (*q).dim = d + 1u;
-  let s = pcgHash((*q).pixelHash ^ (d * 0x9e3779b9u));
-  let u = f32(owenScramble(reverseBits((*q).sampleIdx), s) >> 8u) * (1.0 / 16777216.0);
-  return u;
-}
-
-// ─── Texture Atlas Sampling (Hardware GPU Cache + sRGB decode) ───
-fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
-  let lo = c / 12.92;
-  let hi = pow(max((c + 0.055) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4));
-  return select(hi, lo, c <= vec3<f32>(0.04045));
-}
-
-fn sampleAtlas(texIdF: f32, uv: vec2<f32>) -> vec4<f32> {
-  let tid = i32(round(texIdF));
-  if (tid < 0 || tid >= 64) { return vec4<f32>(-1.0); }
-  let rect = texAtlas.rects[tid];
-  let absScaleU = abs(rect.z);
-  if (absScaleU < 1e-6 || rect.w < 1e-6) { return vec4<f32>(-1.0); }
-  let wrapped = fract(uv);
-  // Inset by half a texel to avoid bleeding across atlas borders
-  let eps = 0.0005;
-  let u = rect.x + clamp(wrapped.x, eps, 1.0 - eps) * absScaleU;
-  let v = rect.y + clamp(wrapped.y, eps, 1.0 - eps) * rect.w;
-  let raw = textureSampleLevel(atlasTex, atlasSampler, vec2<f32>(u, v), 0.0);
-  if (rect.z > 0.0) {
-    return vec4<f32>(srgbToLinear(raw.rgb), raw.a);
-  }
-  return raw;
-}
-
-// ─── Algorithm 4: 2D HDRI Importance Sampling (Marginal/Conditional CDF from Rust) + MIS ───
-fn envToLocal(dir: vec3<f32>) -> vec3<f32> {
-  let rot = -U.miscF.x;
-  let c = cos(rot);
-  let s = sin(rot);
-  return vec3<f32>(c * dir.x + s * dir.z, dir.y, -s * dir.x + c * dir.z);
-}
-
-fn envFromLocal(dir: vec3<f32>) -> vec3<f32> {
-  let rot = U.miscF.x;
-  let c = cos(rot);
-  let s = sin(rot);
-  return vec3<f32>(c * dir.x + s * dir.z, dir.y, -s * dir.x + c * dir.z);
-}
-
-fn evalEnv(dir: vec3<f32>) -> vec3<f32> {
-  if (U.bgColor.w <= 0.0) { return vec3<f32>(0.0); }
-  let ew = U.counts.z;
-  let eh = U.counts.w;
-  if (ew > 0u && eh > 0u) {
-    let d = envToLocal(dir);
-    let u = fract(atan2(d.z, d.x) * (0.5 * INV_PI) + 0.5);
-    let v = clamp(acos(clamp(d.y, -1.0, 1.0)) * INV_PI, 0.0, 1.0);
-    let ix = min(i32(u * f32(ew)), i32(ew) - 1);
-    let iy = min(i32(v * f32(eh)), i32(eh) - 1);
-    return textureLoad(envTex, vec2<i32>(ix, iy), 0).rgb * U.bgColor.w;
-  }
-  let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-  let sky = mix(vec3<f32>(0.18, 0.19, 0.22), vec3<f32>(0.55, 0.65, 0.80), t);
-  return sky * U.bgColor.w;
-}
-
-fn envPdf(dir: vec3<f32>) -> f32 {
-  if (U.miscF.z < 0.5 || U.bgColor.w <= 0.0) { return 0.0; }
-  let ew = U.counts.z;
-  let eh = U.counts.w;
-  if (ew == 0u || eh == 0u) { return 0.0; }
-  let d = envToLocal(dir);
-  let u = fract(atan2(d.z, d.x) * (0.5 * INV_PI) + 0.5);
-  let v = clamp(acos(clamp(d.y, -1.0, 1.0)) * INV_PI, 0.0, 1.0);
-  let ix = min(i32(u * f32(ew)), i32(ew) - 1);
-  let iy = min(i32(v * f32(eh)), i32(eh) - 1);
-  return textureLoad(envCdfTex, vec2<i32>(ix, iy), 0).g;
-}
-
-struct EnvSample {
-  dir: vec3<f32>,
-  pdf: f32,
-  rad: vec3<f32>,
-  valid: f32,
-};
-
-fn sampleEnvCdf(r1: f32, r2: f32) -> EnvSample {
-  var out = EnvSample(vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0), 0.0);
-  if (U.miscF.z < 0.5 || U.bgColor.w <= 0.0) { return out; }
-  let ew = i32(U.counts.z);
-  let eh = i32(U.counts.w);
-  if (ew <= 0 || eh <= 0) { return out; }
-
-  // Binary search 1D marginal row CDF
-  var loY: i32 = 0;
-  var hiY: i32 = eh - 1;
-  while (loY < hiY) {
-    let mid = (loY + hiY) >> 1;
-    let c = textureLoad(envRowCdfTex, vec2<i32>(mid, 0), 0).r;
-    if (c < r1) { loY = mid + 1; } else { hiY = mid; }
-  }
-  let y = loY;
-
-  // Binary search 1D conditional column CDF along row y
-  var loX: i32 = 0;
-  var hiX: i32 = ew - 1;
-  while (loX < hiX) {
-    let mid = (loX + hiX) >> 1;
-    let c = textureLoad(envCdfTex, vec2<i32>(mid, y), 0).r;
-    if (c < r2) { loX = mid + 1; } else { hiX = mid; }
-  }
-  let x = loX;
-
-  let cdfPdf = textureLoad(envCdfTex, vec2<i32>(x, y), 0);
-  let pdf = cdfPdf.g;
-  if (pdf <= 1e-7) { return out; }
-
-  let u = (f32(x) + 0.5) / f32(ew);
-  let v = (f32(y) + 0.5) / f32(eh);
-  let theta = v * PI;
-  let phi = (u - 0.5) * TWO_PI;
-  let st = sin(theta);
-  let localDir = vec3<f32>(st * cos(phi), cos(theta), st * sin(phi));
-  out.dir = envFromLocal(localDir);
-  out.rad = textureLoad(envTex, vec2<i32>(x, y), 0).rgb * U.bgColor.w;
-  out.pdf = pdf;
-  out.valid = 1.0;
-  return out;
-}
-
-fn powerHeuristic(pa: f32, pb: f32) -> f32 {
-  let a2 = pa * pa;
-  let b2 = pb * pb;
-  return a2 / max(a2 + b2, 1e-12);
-}
-
-// ─── BVH2 Traversal (Rust Binned-SAH 32B Nodes) ───
-fn buildBasis(n: vec3<f32>) -> mat2x3<f32> {
-  let signVal = select(-1.0, 1.0, n.z >= 0.0);
-  let a = -1.0 / (signVal + n.z);
-  let b = n.x * n.y * a;
-  let t1 = vec3<f32>(1.0 + signVal * n.x * n.x * a, signVal * b, -signVal * n.x);
-  let t2 = vec3<f32>(b, signVal + n.y * n.y * a, -n.y);
-  return mat2x3<f32>(t1, t2);
-}
-
-fn hitAabb(bmin: vec3<f32>, bmax: vec3<f32>, o: vec3<f32>, invD: vec3<f32>, tmax: f32) -> f32 {
-  let t0 = (bmin - o) * invD;
-  let t1 = (bmax - o) * invD;
-  let lo = min(t0, t1);
-  let hi = max(t0, t1);
-  let tmin = max(max(lo.x, lo.y), max(lo.z, 0.0));
-  let tExit = min(min(hi.x, hi.y), min(hi.z, tmax));
-  return select(1e30, tmin, tmin <= tExit * 1.000001);
-}
-
-struct HitInfo {
-  t: f32,
-  u: f32,
-  v: f32,
-  tri: u32,
-};
-
-fn loadPrevTri(ti: u32) -> mat3x3<f32> {
-  let pw = max(1u, U.extra.w);
-  let base = ti * 3u;
-  let c0 = textureLoad(prevTriTex, vec2<i32>(i32(base % pw), i32(base / pw)), 0).xyz;
-  let b1 = base + 1u;
-  let c1 = textureLoad(prevTriTex, vec2<i32>(i32(b1 % pw), i32(b1 / pw)), 0).xyz;
-  let b2 = base + 2u;
-  let c2 = textureLoad(prevTriTex, vec2<i32>(i32(b2 % pw), i32(b2 / pw)), 0).xyz;
-  return mat3x3<f32>(c0, c1, c2);
-}
-
-fn loadEmissiveEntry(idx: u32) -> vec4<f32> {
-  let ew = max(1u, U.extra.y);
-  return textureLoad(emissiveTex, vec2<i32>(i32(idx % ew), i32(idx / ew)), 0);
-}
-
-fn intersectBvh(o: vec3<f32>, d: vec3<f32>, tmaxIn: f32, tShut: f32) -> HitInfo {
-  var best = HitInfo(tmaxIn, 0.0, 0.0, 0xFFFFFFFFu);
-  let nNodes = arrayLength(&bvhNodes);
-  if (nNodes == 0u) { return best; }
-  let invD = 1.0 / d;
-  if (hitAabb(bvhNodes[0].bmin, bvhNodes[0].bmax, o, invD, best.t) >= 1e29) {
-    return best;
-  }
-  let useMotion = tShut > 1e-4 && U.extra.z != 0u;
-  var stack: array<u32, 64>;
-  stack[0] = 0u;
-  var sp: i32 = 1;
-
-  while (sp > 0) {
-    sp -= 1;
-    let idx = stack[sp];
-    let node = bvhNodes[idx];
-    let cnt = node.nodeMeta & 0x3FFFFFFFu;
-    if (cnt > 0u) {
-      let start = node.a;
-      for (var i: u32 = 0u; i < cnt; i += 1u) {
-        let ti = start + i;
-        let tg = triGeom[ti];
-        var p0 = tg.p0;
-        var e1 = tg.e1;
-        var e2 = tg.e2;
-        if (useMotion) {
-          let pv = loadPrevTri(ti);
-          p0 = mix(p0, pv[0], tShut);
-          e1 = mix(e1, pv[1], tShut);
-          e2 = mix(e2, pv[2], tShut);
-        }
-        let p = cross(d, e2);
-        let det = dot(e1, p);
-        if (abs(det) < 1e-10) { continue; }
-        let invDet = 1.0 / det;
-        let s = o - p0;
-        let u = dot(s, p) * invDet;
-        if (u < 0.0 || u > 1.0) { continue; }
-        let q = cross(s, e1);
-        let v = dot(d, q) * invDet;
-        if (v < 0.0 || u + v > 1.0) { continue; }
-        let dist = dot(e2, q) * invDet;
-        if (dist > 1e-5 && dist < best.t) {
-          best.t = dist;
-          best.u = u;
-          best.v = v;
-          best.tri = ti;
-        }
-      }
-    } else {
-      let leftIdx = idx + 1u;
-      let rightIdx = node.a;
-      let dl = hitAabb(bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, o, invD, best.t);
-      let dr = hitAabb(bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, o, invD, best.t);
-      if (dl < 1e29 && dr < 1e29) {
-        if (dl < dr) {
-          if (sp < 62) { stack[sp] = rightIdx; sp += 1; stack[sp] = leftIdx; sp += 1; }
-        } else {
-          if (sp < 62) { stack[sp] = leftIdx; sp += 1; stack[sp] = rightIdx; sp += 1; }
-        }
-      } else if (dl < 1e29) {
-        if (sp < 63) { stack[sp] = leftIdx; sp += 1; }
-      } else if (dr < 1e29) {
-        if (sp < 63) { stack[sp] = rightIdx; sp += 1; }
-      }
-    }
-  }
-  return best;
-}
-
-fn occludedBvh(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> bool {
-  let nNodes = arrayLength(&bvhNodes);
-  if (nNodes == 0u) { return false; }
-  let invD = 1.0 / d;
-  if (hitAabb(bvhNodes[0].bmin, bvhNodes[0].bmax, o, invD, tmax) >= 1e29) {
-    return false;
-  }
-  let useMotion = tShut > 1e-4 && U.extra.z != 0u;
-  var stack: array<u32, 64>;
-  stack[0] = 0u;
-  var sp: i32 = 1;
-
-  while (sp > 0) {
-    sp -= 1;
-    let idx = stack[sp];
-    let node = bvhNodes[idx];
-    let cnt = node.nodeMeta & 0x3FFFFFFFu;
-    if (cnt > 0u) {
-      let start = node.a;
-      for (var i: u32 = 0u; i < cnt; i += 1u) {
-        let ti = start + i;
-        let tg = triGeom[ti];
-        var p0 = tg.p0;
-        var e1 = tg.e1;
-        var e2 = tg.e2;
-        if (useMotion) {
-          let pv = loadPrevTri(ti);
-          p0 = mix(p0, pv[0], tShut);
-          e1 = mix(e1, pv[1], tShut);
-          e2 = mix(e2, pv[2], tShut);
-        }
-        let p = cross(d, e2);
-        let det = dot(e1, p);
-        if (abs(det) < 1e-10) { continue; }
-        let invDet = 1.0 / det;
-        let s = o - p0;
-        let u = dot(s, p) * invDet;
-        if (u < 0.0 || u > 1.0) { continue; }
-        let q = cross(s, e1);
-        let v = dot(d, q) * invDet;
-        if (v < 0.0 || u + v > 1.0) { continue; }
-        let dist = dot(e2, q) * invDet;
-        if (dist > 1e-5 && dist < tmax) {
-          return true;
-        }
-      }
-    } else {
-      let leftIdx = idx + 1u;
-      let rightIdx = node.a;
-      if (hitAabb(bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, o, invD, tmax) < 1e29 && sp < 63) {
-        stack[sp] = leftIdx; sp += 1;
-      }
-      if (hitAabb(bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, o, invD, tmax) < 1e29 && sp < 63) {
-        stack[sp] = rightIdx; sp += 1;
-      }
-    }
-  }
-  return false;
-}
-
-fn shadowTransmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> vec3<f32> {
-  var ro = o;
-  var remT = tmax;
-  var tr = vec3<f32>(1.0);
-  for (var hop: u32 = 0u; hop < 6u; hop += 1u) {
-    let h = intersectBvh(ro, d, remT, tShut);
-    if (h.tri == 0xFFFFFFFFu) { break; }
-    let tg = triGeom[h.tri];
-    let mb = tg.mat * 8u;
-    let m0 = materials[mb];
-    let m2 = materials[mb + 2u];
-    let m7 = materials[mb + 7u];
-    var base = m0.rgb;
-    var opacity = clamp(m2.z, 0.0, 1.0);
-    if (m2.w >= -0.5) {
-      let ta = triAttr[h.tri];
-      let w0 = 1.0 - h.u - h.v;
-      let uv = (vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * h.u + vec2<f32>(ta.uv2x, ta.uv2y) * h.v) * vec2<f32>(m7.z, m7.w);
-      let texBase = sampleAtlas(m2.w, uv);
-      if (texBase.x >= 0.0) {
-        base = base * texBase.rgb;
-        opacity *= texBase.a;
-      }
-    }
-    let passTrans = clamp(m2.x, 0.0, 1.0) * (1.0 - clamp(m0.w, 0.0, 1.0));
-    if (opacity >= 0.999 && passTrans <= 0.001) {
-      return vec3<f32>(0.0);
-    }
-    let tint = vec3<f32>(1.0 - opacity) + base * (opacity * passTrans);
-    tr = tr * tint;
-    if (max(tr.x, max(tr.y, tr.z)) < 1e-3) {
-      return vec3<f32>(0.0);
-    }
-    let stepT = h.t + 2e-4;
-    if (remT < 1e19) {
-      if (stepT >= remT) { break; }
-      remT -= stepT;
-    }
-    ro = ro + d * stepT;
-  }
-  return tr;
-}
-
-// ─── Algorithm 3: Principled BSDF v2 (Heitz GGX VNDF + Multi-Scattering GGX + Clearcoat + Sheen) ───
-fn schlick(f0: vec3<f32>, c: f32) -> vec3<f32> {
-  let m = clamp(1.0 - c, 0.0, 1.0);
-  let m2 = m * m;
-  return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
-}
-
-fn schlickScalar(f0: f32, c: f32) -> f32 {
-  let m = clamp(1.0 - c, 0.0, 1.0);
-  let m2 = m * m;
-  return f0 + (1.0 - f0) * (m2 * m2 * m);
-}
-
-fn ggxD(nh: f32, a2: f32) -> f32 {
-  let d = nh * nh * (a2 - 1.0) + 1.0;
-  return a2 / max(PI * d * d, 1e-7);
-}
-
-fn smithG1(nz: f32, a2: f32) -> f32 {
-  let nz2 = max(nz * nz, 1e-7);
-  return 2.0 / (1.0 + sqrt(1.0 + a2 * (1.0 - nz2) / nz2));
-}
-
-fn charlieD(nh: f32, rough: f32) -> f32 {
-  let r = clamp(rough, 0.05, 1.0);
-  let invR = 1.0 / (r * r);
-  let sin2h = max(1.0 - nh * nh, 1e-5);
-  return (2.0 + invR) * pow(sin2h, invR * 0.5) / TWO_PI;
-}
-
-// Heitz (2018) Sampling the GGX Distribution of Visible Normals (exact Cycles algorithm)
-fn sampleGgxVndf(vl: vec3<f32>, alpha: f32, u1: f32, u2: f32) -> vec3<f32> {
-  let vh = normalize(vec3<f32>(alpha * vl.x, alpha * vl.y, max(vl.z, 1e-4)));
-  let lensq = vh.x * vh.x + vh.y * vh.y;
-  let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(lensq), lensq > 1e-7);
-  let t2 = cross(vh, t1);
-  let r = sqrt(clamp(u1, 0.0, 0.999999));
-  let phi = TWO_PI * u2;
-  let p1 = r * cos(phi);
-  let p2Raw = r * sin(phi);
-  let s = 0.5 * (1.0 + vh.z);
-  let p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2Raw;
-  let nh = t1 * p1 + t2 * p2 + vh * sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2));
-  return normalize(vec3<f32>(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
-}
-
-struct ShadeState {
-  n: vec3<f32>,
-  t1: vec3<f32>,
-  t2: vec3<f32>,
-  base: vec3<f32>,
-  f0: vec3<f32>,
-  msComp: vec3<f32>,
-  metal: f32,
-  alpha: f32,
-  a2: f32,
-  clearcoat: f32,
-  alphaCc: f32,
-  sheen: f32,
-  sheenRough: f32,
-  sheenColor: vec3<f32>,
-  ps: f32,
-  pCc: f32,
-};
-
-fn buildShade(
-  n: vec3<f32>, t1: vec3<f32>, t2: vec3<f32>, v: vec3<f32>,
-  base: vec3<f32>, metal: f32, rough: f32, ior: f32,
-  clearcoat: f32, ccRough: f32, sheen: f32, sheenRough: f32, sheenColor: vec3<f32>
-) -> ShadeState {
-  let r = clamp(rough, 0.04, 1.0);
-  let alpha = r * r;
-  let a2 = alpha * alpha;
-  let f0d = ((ior - 1.0) / (ior + 1.0));
-  let f0 = mix(vec3<f32>(f0d * f0d), base, metal);
-  let nv = max(dot(n, v), 1e-4);
-
-  // Turquin / Blender Principled BSDF v2 Multi-Scattering GGX energy compensation
-  let ess = clamp(1.0 / (1.0 + alpha * (1.35 + 0.85 * pow(max(0.0, 1.0 - nv), 1.5))), 0.28, 1.0);
-  let msComp = vec3<f32>(1.0) + f0 * ((1.0 / ess) - 1.0);
-
-  let fCoat = clearcoat * schlickScalar(0.04, nv);
-  let fNv = schlick(f0, nv);
-  let fLum = dot(fNv, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let bLum = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let kdW = (1.0 - metal) * bLum * (1.0 - fLum) * (1.0 - fCoat);
-  let ksW = fLum * (1.0 - fCoat);
-  let sumW = kdW + ksW + fCoat;
-  let pCc = select(0.0, clamp(fCoat / sumW, 0.0, 0.7), sumW > 1e-5);
-  let rem = 1.0 - pCc;
-  let ps = select(clamp(ksW / max(ksW + kdW, 1e-5), 0.05, 0.95) * rem, rem, kdW < 1e-4);
-  let alphaCc = clamp(ccRough, 0.04, 1.0) * clamp(ccRough, 0.04, 1.0);
-  return ShadeState(n, t1, t2, base, f0, msComp, metal, alpha, a2, clearcoat, alphaCc, sheen, sheenRough, sheenColor, ps, pCc);
-}
-
-fn evalBsdf(sh: ShadeState, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
-  let nv = dot(sh.n, v);
-  let nl = dot(sh.n, l);
-  if (nv <= 1e-4 || nl <= 1e-4) { return vec3<f32>(0.0); }
-  let h = normalize(v + l);
-  let nh = max(dot(sh.n, h), 0.0);
-  let vh = max(dot(v, h), 0.0);
-  let f = schlick(sh.f0, vh);
-  let spec = f * sh.msComp * (ggxD(nh, sh.a2) * smithG1(nv, sh.a2) * smithG1(nl, sh.a2) / max(4.0 * nv * nl, 1e-5));
-  let kd = vec3<f32>(1.0) - schlick(sh.f0, nv);
-  var diff = sh.base * kd * ((1.0 - sh.metal) * INV_PI);
-  if (sh.sheen > 0.0) {
-    let sv = charlieD(nh, sh.sheenRough) / max(4.0 * (nl + nv - nl * nv), 0.1);
-    diff = diff + sh.sheenColor * (sh.sheen * sv);
-  }
-  var res = diff + spec;
-  if (sh.clearcoat > 0.0) {
-    let a2c = sh.alphaCc * sh.alphaCc;
-    let fc = sh.clearcoat * schlickScalar(0.04, vh);
-    let coat = ggxD(nh, a2c) * smithG1(nv, a2c) * smithG1(nl, a2c) / max(4.0 * nv * nl, 1e-5);
-    res = res * (1.0 - sh.clearcoat * schlickScalar(0.04, nv)) + vec3<f32>(fc * coat);
-  }
-  return res;
-}
-
-fn evalBsdfPdf(sh: ShadeState, v: vec3<f32>, l: vec3<f32>) -> f32 {
-  let nv = dot(sh.n, v);
-  let nl = dot(sh.n, l);
-  if (nv <= 1e-4 || nl <= 1e-4) { return 0.0; }
-  let h = normalize(v + l);
-  let nh = max(dot(sh.n, h), 0.0);
-  let specPdf = ggxD(nh, sh.a2) * smithG1(nv, sh.a2) / max(4.0 * nv, 1e-5);
-  var p = sh.ps * specPdf + max(1.0 - sh.ps - sh.pCc, 0.0) * nl * INV_PI;
-  if (sh.pCc > 0.0) {
-    let a2c = sh.alphaCc * sh.alphaCc;
-    let ccPdf = ggxD(nh, a2c) * smithG1(nv, a2c) / max(4.0 * nv, 1e-5);
-    p += sh.pCc * ccPdf;
-  }
-  return p;
-}
+${WGSL_QMC_LIB}
+${WGSL_TEX_SAMPLING_LIB}
+${WGSL_ENV_EVAL_LIB}
+${WGSL_ENV_CDF_LIB}
+${WGSL_AABB_HELPER}
+${WGSL_INST_PREV_LIB}
+${WGSL_LIGHT_BVH_LIB}
+${WGSL_BVH_TRAVERSAL_LIB}
+${WGSL_SHADOW_TRANSMITTANCE_LEGACY_LIB}
+${WGSL_PRINCIPLED_BSDF_LIB}
 
 fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, bounce: u32, tShut: f32, q: ptr<function, QmcSampler>) -> vec3<f32> {
   var sum = vec3<f32>(0.0);
-  let origin = pt + ng * 1e-4;
+  let sceneEps = max(U.miscF2.x, 1e-5);
+  let hitEps = rayOriginEps(pt, sceneEps);
+  let origin = pt + ng * hitEps;
+  let originBack = pt - ng * hitEps;
+  let nTree = decodeOctNormalF32(encodeOctNormalF32(sh.n));
+  let hasSss = sh.subsurface > 0.0;
+  let minCos = select(0.0, -0.5, hasSss);
   let nl = U.counts.y;
   let hasAnalytic = nl > 0u;
   let hasHdri = U.miscF.z > 0.5 && U.bgColor.w > 0.0;
@@ -754,10 +447,13 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
     groupScale = 2.0;
   }
 
-  // 1. Analytic scene lights (Point/Sphere, Sun, Spot, RectArea)
+  // 1. Analytic scene lights (Light BVH importance + Distant CDF)
   if (doAnalytic) {
-    let li = min(u32(qmc1D(q) * f32(nl)), nl - 1u);
+    let rLight = qmc1D(q);
     let r2 = qmc2D(q);
+    let ls = sampleAnalyticLightBvh(origin, nTree, hasSss, rLight);
+    if (ls.valid != 0u && ls.pmf > 0.0) {
+    let li = ls.idx;
     let b = li * 4u;
     let l0 = lights[b];
     let l1 = lights[b + 1u];
@@ -768,6 +464,7 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
     let lcol = vec3<f32>(l1.x, l1.y, l1.z);
     let ldirRaw = vec3<f32>(l1.w, l2.x, l2.y);
     let lrad = l2.z;
+    let noShadow = (kind != 3u) && (l3.w > 0.5);
     var wi = vec3<f32>(0.0);
     var dist = 1e20;
     var rad = vec3<f32>(0.0);
@@ -796,20 +493,34 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
       let d2 = dot(to, to);
       if (d2 > 1e-8) {
         dist = sqrt(d2);
-        wi = to / dist;
-        var atten = 1.0 / d2;
-        if (kind == 2u) {
-          let cosA = dot(-wi, normalize(ldirRaw));
-          let cosOuter = l2.w;
-          let cosInner = l3.x;
-          if (cosA <= cosOuter) { atten = 0.0; }
-          else if (cosA < cosInner) {
-            let t = clamp((cosA - cosOuter) / max(cosInner - cosOuter, 1e-5), 0.0, 1.0);
-            atten *= t * t * (3.0 - 2.0 * t);
+        let rangeMax = l3.y;
+        if (rangeMax <= 0.0 || dist < rangeMax) {
+          wi = to / dist;
+          var rangeWin = 1.0;
+          if (rangeMax > 0.0) {
+            let rNorm = dist / rangeMax;
+            let r4 = rNorm * rNorm * rNorm * rNorm;
+            let rf = clamp(1.0 - r4, 0.0, 1.0);
+            rangeWin = rf * rf;
           }
+          let rawDecay = l3.z;
+          var decay = 2.0;
+          if (rawDecay < 0.0) { decay = 0.0; }
+          else if (rawDecay > 0.0) { decay = rawDecay; }
+          var atten = rangeWin / max(pow(dist, decay), 1e-6);
+          if (kind == 2u) {
+            let cosA = dot(-wi, normalize(ldirRaw));
+            let cosOuter = l2.w;
+            let cosInner = l3.x;
+            if (cosA <= cosOuter) { atten = 0.0; }
+            else if (cosA < cosInner) {
+              let t = clamp((cosA - cosOuter) / max(cosInner - cosOuter, 1e-5), 0.0, 1.0);
+              atten *= t * t * (3.0 - 2.0 * t);
+            }
+          }
+          rad = lcol * atten;
+          valid = atten > 0.0;
         }
-        rad = lcol * atten;
-        valid = atten > 0.0;
       }
     } else if (kind == 3u) {
       let lnorm = normalize(ldirRaw);
@@ -834,28 +545,28 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
 
     if (valid) {
       let cosS = dot(sh.n, wi);
-      if (cosS > 0.0) {
-        let trSh = shadowTransmittance(origin, wi, dist * 0.998, tShut);
+      if (cosS > minCos) {
+        let shOrg = select(originBack, origin, cosS > 0.0);
+        let effCos = select(1.0, cosS, cosS > 0.0);
+        var trSh = vec3<f32>(1.0);
+        if (!noShadow) {
+          trSh = shadowTransmittance(shOrg, wi, dist * 0.998, tShut);
+        }
         if (trSh.x + trSh.y + trSh.z > 0.0) {
-          sum = sum + evalBsdf(sh, v, wi) * rad * trSh * (cosS * f32(nl) * groupScale);
+          sum = sum + evalBsdf(sh, v, wi) * rad * trSh * (effCos * groupScale / ls.pmf);
         }
       }
     }
+    }
   }
 
-  // 2. Emissive Mesh NEE (O(log N) CDF binary search from Rust + Power-Heuristic MIS!)
+  // 2. Emissive Mesh NEE (Power + Orientation-Cone Light BVH + Power-Heuristic MIS!)
   if (hasEmissive) {
     let rSel = qmc1D(q);
-    var loE: u32 = 0u;
-    var hiE: u32 = emCount - 1u;
-    while (loE < hiE) {
-      let mid = (loE + hiE) >> 1u;
-      let c = loadEmissiveEntry(mid).y;
-      if (c < rSel) { loE = mid + 1u; } else { hiE = mid; }
-    }
-    let entry = loadEmissiveEntry(loE);
-    let ti = bitcast<u32>(entry.x);
-    let areaPdf = entry.z;
+    let esL = sampleEmissiveLightBvh(origin, nTree, hasSss, rSel);
+    if (esL.valid != 0u && esL.pmf > 0.0) {
+    let ti = esL.idx;
+    let areaPdf = esL.pmf / max(triAttr[ti].area, 1e-9);
     if (areaPdf > 1e-10) {
       let rTri = qmc2D(q);
       let s0 = sqrt(clamp(rTri.x, 0.0, 1.0));
@@ -880,10 +591,12 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
         let wi = to / dist;
         let cosS = dot(sh.n, wi);
         let cosL = abs(dot(-wi, ngL));
-        if (cosS > 0.0 && cosL > 1e-4) {
-          let trSh = shadowTransmittance(origin, wi, dist * 0.996, tShut);
+        if (cosS > minCos && cosL > 1e-4) {
+          let shOrg = select(originBack, origin, cosS > 0.0);
+          let effCos = select(1.0, cosS, cosS > 0.0);
+          let trSh = shadowTransmittance(shOrg, wi, dist * 0.996, tShut);
           if (trSh.x + trSh.y + trSh.z > 0.0) {
-            let mb = tg.mat * 8u;
+            let mb = tg.mat * 14u;
             let m1 = materials[mb + 1u];
             let m3 = materials[mb + 3u];
             let m7 = materials[mb + 7u];
@@ -891,16 +604,18 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
             if (m3.w >= -0.5) {
               let ta = triAttr[ti];
               let bw0 = 1.0 - bu - bv;
-              let uvL = (vec2<f32>(tg.uv0x, tg.uv0y) * bw0 + vec2<f32>(ta.uv1x, ta.uv1y) * bu + vec2<f32>(ta.uv2x, ta.uv2y) * bv) * vec2<f32>(m7.z, m7.w);
-              let tEm = sampleAtlas(m3.w, uvL);
+              let uvL = vec2<f32>(tg.uv0x, tg.uv0y) * bw0 + vec2<f32>(ta.uv1x, ta.uv1y) * bu + vec2<f32>(ta.uv2x, ta.uv2y) * bv;
+              let uv1L = ta.uv1_01.xy * bw0 + ta.uv1_01.zw * bu + ta.uv1_2_vc12.xy * bv;
+              let tEm = sampleAtlas(m3.w, uvL, uv1L, vec2<f32>(0.0));
               if (tEm.x >= 0.0) { emCol = emCol * tEm.rgb; }
             }
             let solidPdf = areaPdf * d2 / cosL;
             let misW = powerHeuristic(solidPdf, evalBsdfPdf(sh, v, wi));
-            sum = sum + evalBsdf(sh, v, wi) * emCol * trSh * (cosS * misW / solidPdf);
+            sum = sum + evalBsdf(sh, v, wi) * emCol * trSh * (effCos * misW / solidPdf);
           }
         }
       }
+    }
     }
   }
 
@@ -910,13 +625,15 @@ fn evalDirectLights(pt: vec3<f32>, ng: vec3<f32>, sh: ShadeState, v: vec3<f32>, 
     let es = sampleEnvCdf(rEnv.x, rEnv.y);
     if (es.valid > 0.5) {
       let cosS = dot(sh.n, es.dir);
-      if (cosS > 0.0) {
-        let trSh = shadowTransmittance(origin, es.dir, 1e20, tShut);
+      if (cosS > minCos) {
+        let shOrg = select(originBack, origin, cosS > 0.0);
+        let effCos = select(1.0, cosS, cosS > 0.0);
+        let trSh = shadowTransmittance(shOrg, es.dir, 1e20, tShut);
         if (trSh.x + trSh.y + trSh.z > 0.0) {
           let bsdfPdf = evalBsdfPdf(sh, v, es.dir);
           let effEnvPdf = es.pdf / groupScale;
           let misW = powerHeuristic(effEnvPdf, bsdfPdf);
-          sum = sum + evalBsdf(sh, v, es.dir) * es.rad * trSh * (cosS * misW * groupScale / es.pdf);
+          sum = sum + evalBsdf(sh, v, es.dir) * es.rad * trSh * (effCos * misW * groupScale / es.pdf);
         }
       }
     }
@@ -938,7 +655,7 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let isFirst = (U.chunk.z & 1u) != 0u;
   let isLast = (U.chunk.z & 2u) != 0u;
   let maxBounces = max(1u, U.dims.w);
-  let clampVal = max(1.0, U.miscF.y);
+  let clampVal = select(1e20, max(1.0, U.miscF.y), U.miscF.y > 0.0);
   let bgMode = u32(round(U.prevUp.w));
   let isOrtho = U.camRight.w > 0.5;
   let aperture = U.camOrigin.w;
@@ -947,7 +664,7 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hasPrev = U.prevOrigin.w > 0.5;
   let adaptThresh = U.prevRight.w;
   let useAdaptive = adaptThresh > 0.0 && totalSpp >= 8u;
-  let minSpp = min(max(4u, totalSpp / 4u), totalSpp);
+  let minSpp = min(max(12u, totalSpp / 4u), totalSpp);
 
   var accRad = vec3<f32>(0.0);
   var accAlpha: f32 = 0.0;
@@ -978,9 +695,10 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         roC = U.camOrigin.xyz + U.camRight.xyz * ndcX + U.camUp.xyz * ndcY;
         rdC = normalize(U.camFwd.xyz);
       }
-      let rootMin = bvhNodes[0].bmin - vec3<f32>(0.08);
-      let rootMax = bvhNodes[0].bmax + vec3<f32>(0.08);
-      if (hitAabb(rootMin, rootMax, roC, 1.0 / rdC, 1e20) >= 1e29) {
+      let rb = cwbvhRootBounds(bvhNodes[0]);
+      let rootMin = rb[0] - vec3<f32>(0.08);
+      let rootMax = rb[1] + vec3<f32>(0.08);
+      if (U.miscF2.y < -0.5 || hitAabb(rootMin, rootMax, roC, safeInvDir(rdC), 1e20) >= 1e29) {
         var bgRad = vec3<f32>(0.0);
         var bgA = 1.0;
         if (bgMode == 1u) { bgRad = U.bgColor.xyz; }
@@ -1042,7 +760,7 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cRight = U.camRight.xyz;
     var cUp = U.camUp.xyz;
     var tShut: f32 = 0.0;
-    if (shutter > 1e-4 && (hasPrev || U.extra.z != 0u)) {
+    if (shutter > 1e-4 && (hasPrev || U.extra.z != 0u || U.miscF2.y >= 0.5)) {
       tShut = qmc1D(&q) * shutter;
       if (hasPrev) {
         cOrigin = mix(cOrigin, U.prevOrigin.xyz, tShut);
@@ -1061,7 +779,7 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let dLens = qmc2D(&q);
       let lr = sqrt(dLens.x) * aperture;
       let lphi = TWO_PI * dLens.y;
-      let focusPt = ro + rd * focusDist;
+      let focusPt = ro + rd * (focusDist / max(dot(rd, normalize(cFwd)), 1e-4));
       ro = ro + normalize(cRight) * (lr * cos(lphi)) + normalize(cUp) * (lr * sin(lphi));
       rd = normalize(focusPt - ro);
     }
@@ -1073,6 +791,14 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     var lastBsdfPdf: f32 = 0.0;
     var specularBounce = true;
     var insideTrans = false;
+    var prevHasSss = false;
+    var prevShadeNOct: f32 = 0.0;
+    var accumSkipT: f32 = 0.0;
+    var mediumSigma = vec3<f32>(0.0);
+    let pxSpread = min(length(U.camRight.xyz) / max(f32(w), 1.0), length(U.camUp.xyz) / max(f32(h), 1.0)) * 2.0;
+    var coneWidth: f32 = select(0.0, pxSpread, isOrtho);
+    var coneSpread: f32 = select(pxSpread, 0.0, isOrtho);
+    let sceneEps = max(U.miscF2.x, 1e-5);
 
     for (var bounce: u32 = 0u; bounce <= maxBounces; bounce += 1u) {
       let hit = intersectBvh(ro, rd, 1e20, tShut);
@@ -1091,7 +817,17 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
               envMis = powerHeuristic(lastBsdfPdf, effEpdf);
             }
           }
-          rad = rad + thr * evalEnv(rd) * envMis;
+          let envCol = evalEnv(rd);
+          rad = rad + thr * envCol * envMis;
+          if (!aovDone) {
+            accAlb = accAlb + clamp(envCol, vec3<f32>(0.0), vec3<f32>(1.0));
+            accNrm = accNrm + (-rd);
+            accHitPos = accHitPos + ro;
+            accHitDist += 100.0;
+            accRough += 0.1;
+            hitCount += 1.0;
+            aovDone = true;
+          }
         }
         break;
       }
@@ -1099,15 +835,42 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let tg = triGeom[hit.tri];
       let ta = triAttr[hit.tri];
       let pt = ro + rd * hit.t;
-      var ng = normalize(cross(tg.e1, tg.e2));
+      let hitEps = rayOriginEps(pt, sceneEps);
       let w0 = 1.0 - hit.u - hit.v;
-      var ns = ta.n0 * w0 + ta.n1 * hit.u + ta.n2 * hit.v;
-      ns = select(ng, normalize(ns), dot(ns, ns) > 1e-8);
+
+      var instMatIdx = tg.mat;
+      var instTint = vec3<f32>(1.0);
+      var instFlags: u32 = 0u;
+      var instDetSign: f32 = 1.0;
+      var instIsIdentity = true;
+      var instFwd = Affine3x4(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0));
+      var instInv = instFwd;
+
+      if (U.miscF2.y >= 0.5 && hit.inst != 0xFFFFFFFFu) {
+        let iMeta = loadInstTexel(hit.inst, 6u);
+        instFlags = bitcast<u32>(iMeta.y);
+        instIsIdentity = (instFlags & 1u) != 0u;
+        let matOv = bitcast<u32>(iMeta.z);
+        if (matOv != 0xFFFFFFFFu) { instMatIdx = matOv; }
+        instDetSign = iMeta.w;
+        instTint = loadInstTexel(hit.inst, 7u).rgb;
+        if (!instIsIdentity) {
+          let xf = getInstanceXforms(hit.inst, instFlags, tShut > 1e-4, tShut);
+          instFwd = xf.fwd;
+          instInv = xf.inv;
+        }
+      }
+
+      let ngL = cross(tg.e1, tg.e2);
+      let nsL = ta.n0 * w0 + ta.n1 * hit.u + ta.n2 * hit.v;
+      var ng = normalize(select(xformNormal(instInv, ngL), ngL, instIsIdentity));
+      let nsMapped = select(xformNormal(instInv, nsL), nsL, instIsIdentity);
+      var ns = select(ng, normalize(nsMapped), dot(nsMapped, nsMapped) > 1e-8);
       if (dot(ns, ng) < 0.0) { ns = -ns; }
       let front = dot(ng, rd) < 0.0;
       if (!front) { ng = -ng; ns = -ns; }
 
-      let mb = tg.mat * 8u;
+      let mb = instMatIdx * 14u;
       let m0 = materials[mb];
       let m1 = materials[mb + 1u];
       let m2 = materials[mb + 2u];
@@ -1116,15 +879,40 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let m5 = materials[mb + 5u];
       let m6 = materials[mb + 6u];
       let m7 = materials[mb + 7u];
+      let m8 = materials[mb + 8u];
+      let m9 = materials[mb + 9u];
+      let m10 = materials[mb + 10u];
+      let m11 = materials[mb + 11u];
+      let m12 = materials[mb + 12u];
+      let m13 = materials[mb + 13u];
 
-      // Interpolate UV & apply material repeat
-      let uvRaw = vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * hit.u + vec2<f32>(ta.uv2x, ta.uv2y) * hit.v;
-      let uv = uvRaw * vec2<f32>(m7.z, m7.w);
+      coneWidth = coneWidth + coneSpread * hit.t;
+      let worldArea2 = select(
+        length(cross(xformDir(instFwd, tg.e1), xformDir(instFwd, tg.e2))),
+        length(ngL),
+        instIsIdentity
+      );
+      let duv0_1 = vec2<f32>(ta.uv1x - tg.uv0x, ta.uv1y - tg.uv0y);
+      let duv0_2 = vec2<f32>(ta.uv2x - tg.uv0x, ta.uv2y - tg.uv0y);
+      let uv0Area2 = abs(duv0_1.x * duv0_2.y - duv0_1.y * duv0_2.x);
+      let duv1_1 = ta.uv1_01.zw - ta.uv1_01.xy;
+      let duv1_2 = ta.uv1_2_vc12.xy - ta.uv1_01.xy;
+      let uv1Area2 = abs(duv1_1.x * duv1_2.y - duv1_1.y * duv1_2.x);
+      let cosInc = max(abs(dot(rd, ng)), 0.15);
+      let surfFp = coneWidth / cosInc;
+      let uvFp0 = select(0.0, surfFp * sqrt(uv0Area2 / max(worldArea2, 1e-12)), worldArea2 > 1e-12);
+      let uvFp1 = select(0.0, surfFp * sqrt(uv1Area2 / max(worldArea2, 1e-12)), worldArea2 > 1e-12);
+      let uvFp = vec2<f32>(uvFp0, uvFp1);
 
-      // Sample GPU Texture Atlas (BaseColor, Roughness, Metalness, Emissive, Normal Map)
-      var base = m0.rgb;
+      // Interpolate UV0, UV1 & per-vertex colors (per-texture UV transforms live in texAtlas.uvCol0/uvOff)
+      let uv = vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * hit.u + vec2<f32>(ta.uv2x, ta.uv2y) * hit.v;
+      let uv1 = ta.uv1_01.xy * w0 + ta.uv1_01.zw * hit.u + ta.uv1_2_vc12.xy * hit.v;
+      let vcol = unpackVcol(ta.vc0) * w0 + unpackVcol(ta.uv1_2_vc12.z) * hit.u + unpackVcol(ta.uv1_2_vc12.w) * hit.v;
+
+      // Sample Tiered GPU Texture Arrays (all 19 PBR channels with Ray-Cone LOD + UV0/UV1 + Nearest/Linear)
+      var base = m0.rgb * vcol * instTint;
       var opacity = m2.z;
-      let texBase = sampleAtlas(m2.w, uv);
+      let texBase = sampleAtlas(m2.w, uv, uv1, uvFp);
       if (texBase.x >= 0.0) {
         base = base * texBase.rgb;
         opacity *= texBase.a;
@@ -1132,117 +920,236 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       var metal = clamp(m0.w, 0.0, 1.0);
       var rough = clamp(m1.x, 0.04, 1.0);
-      let texRough = sampleAtlas(m3.y, uv);
+      let texRough = sampleAtlas(m3.y, uv, uv1, uvFp);
       if (texRough.x >= 0.0) { rough = clamp(rough * texRough.g, 0.04, 1.0); }
-      let texMetal = sampleAtlas(m3.z, uv);
+      let texMetal = sampleAtlas(m3.z, uv, uv1, uvFp);
       if (texMetal.x >= 0.0) { metal = clamp(metal * texMetal.b, 0.0, 1.0); }
 
       var emit = vec3<f32>(m1.y, m1.z, m1.w);
-      let texEmit = sampleAtlas(m3.w, uv);
+      let texEmit = sampleAtlas(m3.w, uv, uv1, uvFp);
       if (texEmit.x >= 0.0) { emit = emit * texEmit.rgb; }
+      let texLight = sampleAtlas(m12.x, uv, uv1, uvFp);
+      if (texLight.x >= 0.0) {
+        emit = emit + base * texLight.rgb * ((1.0 - metal) * max(m12.y, 0.0));
+      }
 
-      // TBN Normal Mapping
+      var aoFactor: f32 = 1.0;
+      let texAo = sampleAtlas(m10.x, uv, uv1, uvFp);
+      if (texAo.x >= 0.0) {
+        let aoVal = 1.0 - clamp(m10.y, 0.0, 1.0) * (1.0 - texAo.r);
+        aoFactor *= clamp(aoVal, 0.0, 1.0);
+      }
+      var trans = clamp(m2.x, 0.0, 1.0);
+      let texTrans = sampleAtlas(m10.z, uv, uv1, uvFp);
+      if (texTrans.x >= 0.0) { trans = clamp(trans * texTrans.r, 0.0, 1.0); }
+      var clearcoat = clamp(m4.x, 0.0, 1.0);
+      let texCc = sampleAtlas(m10.w, uv, uv1, uvFp);
+      if (texCc.x >= 0.0) { clearcoat = clamp(clearcoat * texCc.r, 0.0, 1.0); }
+      let texAlp = sampleAtlas(m11.x, uv, uv1, uvFp);
+      if (texAlp.x >= 0.0) { opacity *= texAlp.g; }
+      var specInt = m8.x;
+      let texSpec = sampleAtlas(m11.y, uv, uv1, uvFp);
+      if (texSpec.x >= 0.0) { specInt *= texSpec.a; }
+      var specColor = m8.yzw;
+      let texSpecCol = sampleAtlas(m13.z, uv, uv1, uvFp);
+      if (texSpecCol.x >= 0.0) { specColor = specColor * texSpecCol.rgb; }
+      var ccRough = m4.y;
+      let texCcRough = sampleAtlas(m11.z, uv, uv1, uvFp);
+      if (texCcRough.x >= 0.0) { ccRough = clamp(ccRough * texCcRough.g, 0.04, 1.0); }
+      var sheenRough = m4.w;
+      let texSheenR = sampleAtlas(m12.w, uv, uv1, uvFp);
+      if (texSheenR.x >= 0.0) { sheenRough = clamp(sheenRough * texSheenR.a, 0.04, 1.0); }
+      var sheenColor = m5.xyz;
+      let texSheenC = sampleAtlas(m12.z, uv, uv1, uvFp);
+      if (texSheenC.x >= 0.0) { sheenColor = sheenColor * texSheenC.rgb; }
+      var irid = m9.x;
+      let texIrid = sampleAtlas(m13.x, uv, uv1, uvFp);
+      if (texIrid.x >= 0.0) { irid = clamp(irid * texIrid.r, 0.0, 1.0); }
+      var iridThick = m9.z;
+      let texIridTh = sampleAtlas(m13.w, uv, uv1, uvFp);
+      if (texIridTh.x >= 0.0) { iridThick = max(iridThick * texIridTh.g, 50.0); }
+      var thickness = m9.w;
+      let texThick = sampleAtlas(m13.y, uv, uv1, uvFp);
+      if (texThick.x >= 0.0) { thickness = max(thickness * texThick.g, 0.0); }
+
+      // TBN Normal Mapping (+ independent clearcoat normal map)
       let basis = buildBasis(ns);
       var t1 = basis[0];
       var t2 = basis[1];
-      if (dot(ta.tan, ta.tan) > 1e-6) {
-        let tOrtho = ta.tan - ns * dot(ta.tan, ns);
+      let geoTanW = select(xformDir(instFwd, ta.tan), ta.tan, instIsIdentity);
+      let bSignW = select(ta.bSign * instDetSign, ta.bSign, instIsIdentity);
+      let hasGeoTan = dot(geoTanW, geoTanW) > 1e-6;
+      if (hasGeoTan) {
+        let tOrtho = geoTanW - ns * dot(geoTanW, ns);
         if (dot(tOrtho, tOrtho) > 1e-6) {
           t1 = normalize(tOrtho);
-          t2 = cross(ns, t1) * ta.bSign;
+          t2 = cross(ns, t1) * bSignW;
         }
       }
-      let texNorm = sampleAtlas(m3.x, uv);
+      let nsBase = ns;
+      let t1Base = t1;
+      let t2Base = t2;
+      let nScale = m6.w;
+      let texNorm = sampleAtlas(m3.x, uv, uv1, uvFp);
       if (texNorm.x >= 0.0) {
-        let nScale = m6.w;
         let tn = vec3<f32>((texNorm.x * 2.0 - 1.0) * nScale, (texNorm.y * 2.0 - 1.0) * nScale, max(0.05, texNorm.z * 2.0 - 1.0));
         let nMap = normalize(t1 * tn.x + t2 * tn.y + ns * tn.z);
-        if (dot(nMap, ng) > 0.0) {
-          ns = nMap;
+        ns = select(normalize(nMap + ng * 0.25), nMap, dot(nMap, ng) > 0.05);
+        if (hasGeoTan) {
+          let toOrtho = t1Base - ns * dot(ns, t1Base);
+          if (dot(toOrtho, toOrtho) > 1e-6) {
+            t1 = normalize(toOrtho);
+            t2 = cross(ns, t1) * bSignW;
+          } else {
+            let b2 = buildBasis(ns);
+            t1 = b2[0];
+            t2 = b2[1];
+          }
+        } else {
           let b2 = buildBasis(ns);
           t1 = b2[0];
           t2 = b2[1];
         }
       }
-
-      // Beer-Lambert volume absorption inside transmissive dielectric
-      if (!front && m6.z > 0.0) {
-        let attCol = clamp(vec3<f32>(m5.w, m6.x, m6.y), vec3<f32>(1e-4), vec3<f32>(1.0));
-        thr = thr * exp(log(attCol) * (hit.t / m6.z));
+      var nCc = ns;
+      let texCcNorm = sampleAtlas(m11.w, uv, uv1, uvFp);
+      if (texCcNorm.x >= 0.0) {
+        let ctn = vec3<f32>((texCcNorm.x * 2.0 - 1.0) * nScale, (texCcNorm.y * 2.0 - 1.0) * nScale, max(0.05, texCcNorm.z * 2.0 - 1.0));
+        let cnMap = normalize(t1Base * ctn.x + t2Base * ctn.y + nsBase * ctn.z);
+        if (dot(cnMap, ng) > 0.0) { nCc = cnMap; }
       }
 
-      // Stochastic alpha cutout
-      if (opacity < 0.999 && qmc1D(&q) > opacity) {
-        ro = pt + rd * 1e-4;
+      // Beer-Lambert volume absorption inside transmissive dielectric
+      if (insideTrans && max(mediumSigma.x, max(mediumSigma.y, mediumSigma.z)) > 0.0) {
+        thr = thr * exp(-mediumSigma * hit.t);
+      }
+
+      // Alpha cutout: deterministic MASK when alphaCutoff > 0, else stochastic blend
+      let alphaCutoff = clamp(m7.w, 0.0, 1.0);
+      if (alphaCutoff > 0.0) {
+        if (opacity < alphaCutoff) {
+          accumSkipT += hit.t + hitEps;
+          ro = pt + rd * hitEps;
+          continue;
+        }
+      } else if (opacity < 0.999 && qmc1D(&q) > opacity) {
+        accumSkipT += hit.t + hitEps;
+        ro = pt + rd * hitEps;
         continue;
       }
 
-      let trans = clamp(m2.x, 0.0, 1.0);
       let ior = max(1.01, m2.y);
 
-      if (!aovDone && trans < 0.5) {
+      let isDeltaForAov = (trans >= 0.5 && rough < 0.15) || (metal > 0.85 && rough < 0.12);
+      if (!aovDone && (!isDeltaForAov || bounce >= maxBounces)) {
         accAlb = accAlb + base;
         accNrm = accNrm + ns;
-        // Exact per-vertex previous-frame world point for SVGF Object + SkinnedMesh Motion Vectors!
+        // Exact per-vertex or rigid-instance previous-frame world point for SVGF Motion Vectors!
         var prevWorldPt = pt;
-        if (U.extra.z != 0u) {
-          let pv = loadPrevTri(hit.tri);
-          prevWorldPt = pv[0] + pv[1] * hit.u + pv[2] * hit.v;
+        if (instIsIdentity) {
+          if (U.extra.z != 0u) {
+            let pv = loadPrevTri(hit.tri);
+            prevWorldPt = pv[0] + pv[1] * hit.u + pv[2] * hit.v;
+          }
+        } else if ((instFlags & 2u) != 0u) {
+          let p0R = loadInstTexel(hit.inst, 8u);
+          let p1R = loadInstTexel(hit.inst, 9u);
+          let p2R = loadInstTexel(hit.inst, 10u);
+          let prevXf = Affine3x4(p0R, p1R, p2R);
+          prevWorldPt = xformPoint(prevXf, tg.p0 + tg.e1 * hit.u + tg.e2 * hit.v);
         }
         accHitPos = accHitPos + prevWorldPt;
-        accHitDist += hit.t;
+        accHitDist += hit.t + accumSkipT;
         accRough += rough;
-        primaryMatId = f32(tg.mat);
+        primaryMatId = f32(instMatIdx);
         hitCount += 1.0;
         aovDone = true;
       }
 
       if (dot(emit, emit) > 1e-6) {
         var emMis: f32 = 1.0;
-        if (bounce > 0u && !specularBounce && ta.emAreaPdf > 1e-10) {
-          let cosL = max(abs(dot(-rd, ng)), 1e-4);
-          let solidPdf = ta.emAreaPdf * (hit.t * hit.t) / cosL;
-          emMis = powerHeuristic(lastBsdfPdf, solidPdf);
+        if (bounce > 0u && !specularBounce && U.extra.x > 0u && ta.emAreaPdf > 0.5) {
+          let emEntryIdx = u32(round(ta.emAreaPdf)) - 1u;
+          let prevN = decodeOctNormalF32(prevShadeNOct);
+          let prevShadeOrg = ro - rd * accumSkipT;
+          let effHitT = hit.t + accumSkipT;
+          let areaPdf = evalEmissiveLightBvhPdf(emEntryIdx, prevShadeOrg, prevN, prevHasSss, ta.area);
+          if (areaPdf > 1e-10) {
+            let cosL = max(abs(dot(-rd, ng)), 1e-4);
+            let solidPdf = areaPdf * (effHitT * effHitT) / cosL;
+            emMis = powerHeuristic(lastBsdfPdf, solidPdf);
+          }
         }
         rad = rad + thr * emit * emMis;
       }
       if (bounce >= maxBounces) { break; }
 
       let v = -rd;
-      if (trans > 0.0 && qmc1D(&q) < trans) {
+      if (trans > 0.0 && qmc1D(&q) < trans * (1.0 - metal)) {
         let eta = select(ior, 1.0 / ior, front);
         let alphaG = clamp(rough, 0.02, 1.0) * clamp(rough, 0.02, 1.0);
+        let a2G = alphaG * alphaG;
         let rG = qmc2D(&q);
         let vl = vec3<f32>(dot(v, t1), dot(v, t2), max(dot(v, ns), 1e-4));
         let hl = sampleGgxVndf(vl, alphaG, rG.x, rG.y);
         let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
         let cosI = clamp(dot(v, hVec), 0.0, 1.0);
-        let r0 = (1.0 - eta) / (1.0 + eta);
-        let fr = schlickScalar(r0 * r0, cosI);
+        let fr = fresnelDielectric(cosI, eta);
         let sin2t = eta * eta * (1.0 - cosI * cosI);
+        var refracted = false;
         if (sin2t > 1.0 || qmc1D(&q) < fr) {
           rd = reflect(rd, hVec);
-          ro = pt + ng * 1e-4;
-          insideTrans = !front;
         } else {
           rd = normalize(eta * rd + (eta * cosI - sqrt(max(0.0, 1.0 - sin2t))) * hVec);
+          refracted = true;
           if (front) { thr = thr * base; }
-          ro = pt - ng * 1e-4;
-          insideTrans = front;
         }
-        specularBounce = alphaG < 0.04;
-        if (specularBounce) {
-          lastBsdfPdf = 1e6;
-        } else {
-          let a2G = alphaG * alphaG;
-          let nhG = max(dot(ns, hVec), 1e-4);
-          let nvG = max(dot(v, ns), 1e-4);
-          lastBsdfPdf = max(ggxD(nhG, a2G) * smithG1(nvG, a2G) / (4.0 * nvG), 1e-4);
+        let entersSurface = dot(rd, ng) < 0.0;
+        let offsetSign = select(1.0, -1.0, entersSurface);
+        ro = pt + ng * (hitEps * offsetSign);
+        accumSkipT = 0.0;
+        insideTrans = select(!entersSurface, entersSurface, front);
+        if (refracted) {
+          if (front) {
+            if (m6.z > 0.0) {
+              let attCol = clamp(vec3<f32>(m5.w, m6.x, m6.y), vec3<f32>(1e-4), vec3<f32>(1.0));
+              mediumSigma = -log(attCol) / m6.z;
+            } else {
+              mediumSigma = vec3<f32>(0.0);
+            }
+          } else {
+            mediumSigma = vec3<f32>(0.0);
+          }
         }
+        let nlAbs = max(abs(dot(rd, ns)), 1e-4);
+        thr = thr * smithG1(nlAbs, a2G);
+        // Transmissive branch does not run direct-light NEE, so skip MIS on next hit.
+        specularBounce = true;
+        lastBsdfPdf = 1e6;
+        coneSpread = min(coneSpread + rough * 0.5, 1.0);
       } else {
         let nv = dot(ns, v);
-        if (nv <= 1e-4) { break; }
-        let sh = buildShade(ns, t1, t2, v, base, metal, rough, ior, m4.x, m4.y, m4.z, m4.w, m5.xyz);
+        if (nv <= 1e-4) {
+          if (!aovDone) {
+            accAlb = accAlb + base;
+            accNrm = accNrm + ns;
+            accHitPos = accHitPos + pt;
+            accHitDist += hit.t + accumSkipT;
+            accRough += rough;
+            primaryMatId = f32(instMatIdx);
+            hitCount += 1.0;
+            aovDone = true;
+          }
+          break;
+        }
+        let sh = buildShade(
+          ns, t1, t2, nCc, v, base, metal, rough, ior,
+          clearcoat, ccRough, m4.z, sheenRough, sheenColor,
+          specInt, specColor, irid, m9.y, iridThick, aoFactor,
+          m7.x, m7.y
+        );
+        prevShadeNOct = encodeOctNormalF32(sh.n);
+        prevHasSss = sh.subsurface > 0.0;
         rad = rad + thr * evalDirectLights(pt, ng, sh, v, bounce, tShut, &q);
 
         let rLobe = qmc1D(&q);
@@ -1250,41 +1157,65 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         var ndir = vec3<f32>(0.0);
         var bw = vec3<f32>(0.0);
 
+        var bounceRough = 0.5;
         if (rLobe < sh.pCc) {
-          let vl = vec3<f32>(dot(v, t1), dot(v, t2), nv);
+          let nvCc = max(dot(sh.nCc, v), 1e-4);
+          let vl = vec3<f32>(dot(v, sh.t1Cc), dot(v, sh.t2Cc), nvCc);
           let hl = sampleGgxVndf(vl, sh.alphaCc, rBsdf.x, rBsdf.y);
-          let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
+          let hVec = normalize(sh.t1Cc * hl.x + sh.t2Cc * hl.y + sh.nCc * hl.z);
           ndir = reflect(-v, hVec);
           let nl = dot(ns, ndir);
-          if (nl <= 1e-4) { break; }
+          let nlCc = dot(sh.nCc, ndir);
+          if (nl <= 1e-4 || nlCc <= 1e-4) { break; }
           let fc = sh.clearcoat * schlickScalar(0.04, max(dot(v, hVec), 0.0));
-          bw = vec3<f32>(fc * smithG1(nl, sh.alphaCc * sh.alphaCc) / sh.pCc);
-          specularBounce = sh.alphaCc < 0.02;
+          bw = vec3<f32>(fc * smithG1(nlCc, sh.alphaCc * sh.alphaCc) / sh.pCc);
+          specularBounce = false;
+          bounceRough = ccRough;
         } else if (rLobe < sh.pCc + sh.ps) {
           let vl = vec3<f32>(dot(v, t1), dot(v, t2), nv);
-          let hl = sampleGgxVndf(vl, sh.alpha, rBsdf.x, rBsdf.y);
+          let hl = sampleVndfAniso(vl, sh.ax, sh.ay, rBsdf.x, rBsdf.y);
           let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
           ndir = reflect(-v, hVec);
           let nl = dot(ns, ndir);
           if (nl <= 1e-4) { break; }
-          let f = schlick(sh.f0, max(dot(v, hVec), 0.0));
-          let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, nv);
-          bw = f * sh.msComp * (coatAtten * smithG1(nl, sh.a2) / sh.ps);
-          specularBounce = sh.alpha < 0.02;
+          let ll = vec3<f32>(dot(ndir, t1), dot(ndir, t2), nl);
+          let vhSpec = max(dot(v, hVec), 0.0);
+          var f = schlick(sh.f0, vhSpec);
+          if (sh.irid > 0.0) {
+            let iridCol = evalIridescence(vhSpec, sh.iridIor, sh.iridThick);
+            f = mix(f, max(f, iridCol), sh.irid);
+          }
+          let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, v), 1e-4));
+          bw = f * sh.msComp * (coatAtten * smithG1Aniso(ll, sh.ax, sh.ay) / sh.ps);
+          specularBounce = false;
+          bounceRough = rough;
         } else {
           let r = sqrt(rBsdf.x);
           let phi = TWO_PI * rBsdf.y;
           ndir = normalize(t1 * (r * cos(phi)) + t2 * (r * sin(phi)) + ns * sqrt(max(0.0, 1.0 - rBsdf.x)));
           let kd = vec3<f32>(1.0) - schlick(sh.f0, nv);
-          let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, nv);
+          let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, v), 1e-4));
           let pDiff = max(1.0 - sh.ps - sh.pCc, 1e-4);
-          bw = sh.base * kd * (coatAtten * (1.0 - sh.metal) / pDiff);
+          let sssFront = 1.0 - sh.subsurface * (1.0 / 6.0);
+          var diffW = sh.base * kd * ((1.0 - sh.metal) * sh.ao * sssFront);
+          if (sh.sheen > 0.0) {
+            let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
+            let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
+            let hSheen = normalize(ndir + v);
+            let nhSheen = max(dot(ns, hSheen), 0.0);
+            let nlSheen = max(dot(ns, ndir), 1e-4);
+            let sv = charlieD(nhSheen, sh.sheenRough) / max(4.0 * (nlSheen + nv - nlSheen * nv), 0.1);
+            diffW = diffW * sheenAtten + sh.sheenColor * (sh.sheen * sv * PI);
+          }
+          bw = diffW * (coatAtten / pDiff);
           specularBounce = false;
         }
+        coneSpread = min(coneSpread + bounceRough * 0.5, 1.0);
         lastBsdfPdf = evalBsdfPdf(sh, v, ndir);
         thr = thr * bw;
-        ro = pt + ng * 1e-4;
+        ro = pt + ng * hitEps;
         rd = ndir;
+        accumSkipT = 0.0;
       }
 
       // Russian Roulette after bounce 2
@@ -1411,10 +1342,17 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       ndcY = dot(rel, T.prevUp.xyz) / max(T.prevRight.w, 1e-8);
       validProj = true;
     } else {
-      let z = dot(rel, T.prevFwd.xyz) / max(T.prevUp.w, 1e-8);
+      let rLen2 = max(T.prevFwd.w, 1e-8);
+      let uLen2 = max(T.prevRight.w, 1e-8);
+      let f0 = T.prevFwd.xyz
+        - T.prevRight.xyz * (dot(T.prevFwd.xyz, T.prevRight.xyz) / rLen2)
+        - T.prevUp.xyz * (dot(T.prevFwd.xyz, T.prevUp.xyz) / uLen2);
+      let f0Len2 = max(dot(f0, f0), 1e-8);
+      let z = dot(rel, f0) / f0Len2;
       if (z > 1e-4) {
-        ndcX = dot(rel, T.prevRight.xyz) / max(T.prevFwd.w * z, 1e-8);
-        ndcY = dot(rel, T.prevUp.xyz) / max(T.prevRight.w * z, 1e-8);
+        let dRel = rel / z - T.prevFwd.xyz;
+        ndcX = dot(dRel, T.prevRight.xyz) / rLen2;
+        ndcY = dot(dRel, T.prevUp.xyz) / uLen2;
         validProj = true;
       }
     }
@@ -1422,43 +1360,75 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (validProj && abs(ndcX) <= 1.0 && abs(ndcY) <= 1.0) {
       let pxF = (ndcX * 0.5 + 0.5) * f32(w) - 0.5;
       let pyF = (0.5 - ndcY * 0.5) * f32(h) - 0.5;
-      let px = i32(round(pxF));
-      let py = i32(round(pyF));
-      if (px >= 0 && px < i32(w) && py >= 0 && py < i32(h)) {
-        let pIdx = u32(py) * w + u32(px);
-        let pGb = pIdx * 4u;
-        let pg0 = prevGbuf[pGb];
-        let pg1 = prevGbuf[pGb + 1u];
-        let pg2 = prevGbuf[pGb + 2u];
+      let wi = i32(w);
+      let hi = i32(h);
+      let x0 = i32(floor(pxF));
+      let y0 = i32(floor(pyF));
+      let fx = clamp(pxF - f32(x0), 0.0, 1.0);
+      let fy = clamp(pyF - f32(y0), 0.0, 1.0);
 
-        let nDot = dot(g1.xyz, pg1.xyz);
-        let dDiff = abs(g0.w - pg0.w) / max(g0.w, 0.1);
-        let matOk = abs(g2.w - pg2.w) < 0.5;
-        if (pg1.w > 0.5 && nDot > 0.88 && dDiff < 0.14 && matOk) {
-          // 3x3 spatial neighborhood color clamping to prevent ghosting on moving objects/lights
-          var cMin = cRad.rgb;
-          var cMax = cRad.rgb;
-          let wi = i32(w);
-          let hi = i32(h);
-          for (var dy: i32 = -1; dy <= 1; dy += 1) {
-            let yy = clamp(i32(gid.y) + dy, 0, hi - 1);
-            for (var dx: i32 = -1; dx <= 1; dx += 1) {
-              let xx = clamp(i32(gid.x) + dx, 0, wi - 1);
-              let qi = u32(yy) * w + u32(xx);
-              let qc = curRad[qi].rgb;
-              cMin = min(cMin, qc);
-              cMax = max(cMax, qc);
-            }
+      var prevCol = vec3<f32>(0.0);
+      var prevM1: f32 = 0.0;
+      var prevM2: f32 = 0.0;
+      var prevHist: f32 = 0.0;
+      var wSum: f32 = 0.0;
+
+      for (var ty: i32 = 0; ty <= 1; ty += 1) {
+        let py = y0 + ty;
+        if (py < 0 || py >= hi) { continue; }
+        let wy = select(1.0 - fy, fy, ty == 1);
+        for (var tx: i32 = 0; tx <= 1; tx += 1) {
+          let px = x0 + tx;
+          if (px < 0 || px >= wi) { continue; }
+          let wt = wy * select(1.0 - fx, fx, tx == 1);
+          if (wt <= 1e-6) { continue; }
+          let pIdx = u32(py) * w + u32(px);
+          let pGb = pIdx * 4u;
+          let pg0 = prevGbuf[pGb];
+          let pg1 = prevGbuf[pGb + 1u];
+          let pg2 = prevGbuf[pGb + 2u];
+
+          let nDot = dot(g1.xyz, pg1.xyz);
+          let dDiff = abs(g0.w - pg0.w) / max(g0.w, 0.1);
+          let matOk = abs(g2.w - pg2.w) < 0.5;
+          if (pg1.w > 0.5 && nDot > 0.88 && dDiff < 0.14 && matOk) {
+            let pm = prevMom[pIdx];
+            prevCol = prevCol + prevRad[pIdx].rgb * wt;
+            prevM1 += pm.x * wt;
+            prevM2 += pm.y * wt;
+            prevHist += pm.z * wt;
+            wSum += wt;
           }
-          let margin = (cMax - cMin) * 0.25 + vec3<f32>(0.02);
-          let clampedPrev = clamp(prevRad[pIdx].rgb, max(vec3<f32>(0.0), cMin - margin), cMax + margin);
-          let pm = prevMom[pIdx];
-          histLen = min(pm.z + 1.0, T.cfg.y);
-          let alpha = max(1.0 / histLen, T.cfg.x);
-          blended = mix(clampedPrev, cRad.rgb, alpha);
-          m1 = mix(pm.x, curM1, alpha);
-          m2 = mix(pm.y, curM2, alpha);
         }
+      }
+
+      if (wSum > 1e-4) {
+        let invW = 1.0 / wSum;
+        prevCol = prevCol * invW;
+        prevM1 *= invW;
+        prevM2 *= invW;
+        prevHist *= invW;
+
+        // 3x3 spatial neighborhood color clamping to prevent ghosting on moving objects/lights
+        var cMin = cRad.rgb;
+        var cMax = cRad.rgb;
+        for (var dy: i32 = -1; dy <= 1; dy += 1) {
+          let yy = clamp(i32(gid.y) + dy, 0, hi - 1);
+          for (var dx: i32 = -1; dx <= 1; dx += 1) {
+            let xx = clamp(i32(gid.x) + dx, 0, wi - 1);
+            let qi = u32(yy) * w + u32(xx);
+            let qc = curRad[qi].rgb;
+            cMin = min(cMin, qc);
+            cMax = max(cMax, qc);
+          }
+        }
+        let margin = (cMax - cMin) * 0.25 + vec3<f32>(0.02);
+        let clampedPrev = clamp(prevCol, max(vec3<f32>(0.0), cMin - margin), cMax + margin);
+        histLen = min(prevHist + 1.0, T.cfg.y);
+        let alpha = max(1.0 / histLen, T.cfg.x);
+        blended = mix(clampedPrev, cRad.rgb, alpha);
+        m1 = mix(prevM1, curM1, alpha);
+        m2 = mix(prevM2, curM2, alpha);
       }
     }
   }
@@ -1494,18 +1464,14 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  // Optional albedo demodulation before à-trous so sharp textures stay crisp!
-  if (T.cfg.z > 0.5) {
-    let denom = g0.rgb + vec3<f32>(0.02);
-    outRad[idx] = vec4<f32>(blended / denom, cRad.a);
-  } else {
-    outRad[idx] = vec4<f32>(blended, cRad.a);
-  }
+  // Keep outRad in modulated HDR radiance space so prevRad and raw output share one consistent space;
+  // albedo demodulation happens at the start of the first spatial à-trous pass.
+  outRad[idx] = vec4<f32>(blended, cRad.a);
   outMom[idx] = vec4<f32>(m1, m2, histLen, variance);
 }
 `;
 
-// ─── Algorithm 5b: SVGF Variance-Guided Edge-Avoiding Separable À-Trous + Albedo Remodulation ───
+// ─── Algorithm 5b: SVGF Variance-Guided Edge-Avoiding Separable À-Trous + Albedo Demod/Remod ───
 const DENOISE_WGSL = /* wgsl */ `
 struct DenoiseParams {
   width: u32,
@@ -1514,7 +1480,7 @@ struct DenoiseParams {
   vertical: u32,
   scaleInv2: f32,
   remodAlbedo: f32,
-  pad1: f32,
+  demodAlbedo: f32,
   pad2: f32,
 };
 
@@ -1532,23 +1498,27 @@ fn denoiseStep(@builtin(global_invocation_id) gid: vec3<u32>) {
   let gb = ci * 4u;
   let g0 = gbuf[gb];
   let n0 = gbuf[gb + 1u];
-  if (n0.w < 0.5) {
+  if (n0.w < 0.5 || c0.a <= 1e-4) {
     dstBuf[ci] = c0;
     return;
   }
 
   let a0 = g0.rgb;
+  let c0a = max(c0.a, 1e-4);
+  let c0Unpremult = c0.rgb / c0a;
+  let demod = D.demodAlbedo > 0.5;
+  let c0Rgb = select(c0Unpremult, c0Unpremult / (a0 + vec3<f32>(0.02)), demod);
   let z0 = max(g0.w, 0.05);
   let rough = gbuf[gb + 3u].w;
   let variance = max(moments[ci].w, 0.0);
   let specDamp = select(1.0, 0.3, rough < 0.08);
-  let lum0 = dot(c0.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let lum0 = dot(c0Rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
   // SVGF variance-guided edge stopping sigma
   let sigma = max((0.25 * (0.12 + lum0) + 2.8 * sqrt(variance)) * specDamp, 0.06);
   let invS2 = D.scaleInv2 / (sigma * sigma);
 
   var kWeights = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
-  var sum = c0.rgb * 0.375;
+  var sum = c0Rgb * 0.375;
   var wsum = 0.375;
   let wi = i32(D.width);
   let hi = i32(D.height);
@@ -1574,8 +1544,11 @@ fn denoiseStep(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dn2 = dn * dn;
     let dn4 = dn2 * dn2;
     let dn8 = dn4 * dn4;
-    let cq = srcBuf[qi].rgb;
-    let dc = c0.rgb - cq;
+    let cqSrc = srcBuf[qi];
+    if (cqSrc.a <= 1e-4) { continue; }
+    let cqUnpremult = cqSrc.rgb / max(cqSrc.a, 1e-4);
+    let cq = select(cqUnpremult, cqUnpremult / (q0.rgb + vec3<f32>(0.02)), demod);
+    let dc = c0Rgb - cq;
     let e = dz * 1.2 + da2 * 25.0 + dot(dc, dc) * invS2;
     let y = 1.0 + e * 0.25;
     let y2 = y * y;
@@ -1588,7 +1561,7 @@ fn denoiseStep(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (D.remodAlbedo > 0.5) {
     outCol = outCol * (a0 + vec3<f32>(0.02));
   }
-  dstBuf[ci] = vec4<f32>(outCol, c0.a);
+  dstBuf[ci] = vec4<f32>(outCol * c0a, c0.a);
 }
 `;
 
@@ -1607,6 +1580,7 @@ struct BlitParams {
 
 @group(0) @binding(0) var<uniform> B: BlitParams;
 @group(0) @binding(1) var<storage, read> pixels: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> stateBuf: array<vec4<f32>>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -1722,7 +1696,14 @@ fn oetf(x: vec3<f32>) -> vec3<f32> {
 fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
   let x = min(u32(fragPos.x), B.width - 1u);
   let y = min(u32(fragPos.y), B.height - 1u);
-  let s = pixels[y * B.width + x];
+  let pxIdx = y * B.width + x;
+  var s = pixels[pxIdx];
+  if (B.pad != 0u) {
+    let st = stateBuf[pxIdx];
+    if (st.w < 1.5) {
+      s = s / max(1.0, st.z);
+    }
+  }
   let a = clamp(s.a, 0.0, 1.0);
   let c = select(vec3<f32>(0.0), s.rgb / a, a > 1e-4);
   let baseMode = B.tonemapMode & 0xFFu;
@@ -1739,60 +1720,161 @@ fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
  * Shelf-packs all extracted scene RGBA8 textures into a single GPU 2D texture atlas (<= 2048x2048)
  * and returns normalized UV rects for WGSL hardware bilinear sampling.
  */
-function buildTextureAtlas(textures) {
-  const rects = new Float32Array(MAX_ATLAS_TEXTURES * 4);
+const atlasU32F32ViewF = new Float32Array(1);
+const atlasU32F32ViewU = new Uint32Array(atlasU32F32ViewF.buffer);
+function u32BitsToFloat(bits) {
+  atlasU32F32ViewU[0] = bits >>> 0;
+  return atlasU32F32ViewF[0];
+}
+
+const SRGB8_TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const s = i / 255;
+  SRGB8_TO_LIN[i] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+const LIN_TO_SRGB8 = new Uint8Array(4096);
+for (let i = 0; i < 4096; i++) {
+  const l = i / 4095;
+  const s = l <= 0.0031308 ? l * 12.92 : 1.055 * Math.pow(l, 1 / 2.4) - 0.055;
+  LIN_TO_SRGB8[i] = Math.round(Math.max(0, Math.min(1, s)) * 255);
+}
+
+function parseTextureAtlasInputs(textures, uniformData) {
+  const uvCol0 = uniformData.subarray(MAX_ATLAS_TEXTURES * 4, MAX_ATLAS_TEXTURES * 8);
+  const uvOff = uniformData.subarray(MAX_ATLAS_TEXTURES * 8, MAX_ATLAS_TEXTURES * 12);
+  for (let i = 0; i < MAX_ATLAS_TEXTURES; i++) {
+    uvCol0[i * 4] = 1;
+    uvCol0[i * 4 + 3] = 1;
+  }
   const metaArr = textures?.metas || textures?.meta;
-  if (!textures?.count || !textures.data?.byteLength || !metaArr?.length) {
-    return { width: 4, height: 4, rgba: new Uint8Array(4 * 4 * 4).fill(255), rects };
+  const inferredCount = textures?.count ?? (metaArr?.length ? Math.floor(metaArr.length / 10) : 0);
+  if (!inferredCount || !textures.data?.byteLength || !metaArr?.length) {
+    return { count: 0, items: [] };
   }
 
-  const count = Math.min(textures.count, MAX_ATLAS_TEXTURES);
+  const count = Math.min(inferredCount, MAX_ATLAS_TEXTURES);
+  const metaStride = metaArr.length >= count * 10 ? 10 : 4;
   const items = [];
-  const capPerTex = count <= 4 ? 1024 : (count <= 16 ? 512 : 256);
   for (let i = 0; i < count; i++) {
-    const b = i * 4;
+    const b = i * metaStride;
     const offset = metaArr[b];
     const sw = metaArr[b + 1];
     const sh = metaArr[b + 2];
-    const srgb = (metaArr[b + 3] & 1) !== 0;
+    const flags = metaArr[b + 3];
+    const srgb = (flags & 1) !== 0;
+    const ch = (flags >> 1) & 7;
+    const isNearest = (flags & 256) !== 0;
+    const nearest = isNearest ? 16 : 0;
+    const wrapBits = ((flags >> 4) & 3) | (((flags >> 6) & 3) << 2) | nearest;
+    if (metaStride === 10) {
+      uvCol0[i * 4] = u32BitsToFloat(metaArr[b + 4]);
+      uvCol0[i * 4 + 1] = u32BitsToFloat(metaArr[b + 5]);
+      uvCol0[i * 4 + 2] = u32BitsToFloat(metaArr[b + 6]);
+      uvCol0[i * 4 + 3] = u32BitsToFloat(metaArr[b + 7]);
+      uvOff[i * 4] = u32BitsToFloat(metaArr[b + 8]);
+      uvOff[i * 4 + 1] = u32BitsToFloat(metaArr[b + 9]);
+      uvOff[i * 4 + 2] = ch;
+      uvOff[i * 4 + 3] = wrapBits;
+    } else {
+      uvOff[i * 4 + 2] = ch;
+      uvOff[i * 4 + 3] = wrapBits;
+    }
     if (!(sw > 0 && sh > 0)) continue;
-    const scale = Math.min(1, capPerTex / Math.max(sw, sh));
-    const dw = Math.max(1, Math.round(sw * scale));
-    const dh = Math.max(1, Math.round(sh * scale));
-    items.push({ id: i, offset, sw, sh, dw, dh, srgb });
+    items.push({
+      id: i,
+      offset,
+      sw,
+      sh,
+      srgb,
+      ws: (flags >> 4) & 3,
+      wt: (flags >> 6) & 3,
+      nearest: isNearest,
+    });
   }
-  if (items.length === 0) {
-    return { width: 4, height: 4, rgba: new Uint8Array(4 * 4 * 4).fill(255), rects };
+  return { count, items };
+}
+
+export function buildTextureAtlas(textures, maxDimOverride = MAX_ATLAS_DIM) {
+  const maxAtlasDim = Math.max(2048, Math.min(MAX_ATLAS_DIM, Number(maxDimOverride) || MAX_ATLAS_DIM));
+  const uniformData = new Float32Array(MAX_ATLAS_TEXTURES * 12);
+  const rects = uniformData.subarray(0, MAX_ATLAS_TEXTURES * 4);
+  const { items: rawItems, count } = parseTextureAtlasInputs(textures, uniformData);
+  if (rawItems.length === 0) {
+    return { width: 4, height: 4, rgba: new Uint8Array(4 * 4 * 4).fill(255), rects, uniformData };
   }
 
-  // Shelf-pack sorted by height descending
-  const sorted = [...items].sort((a, b) => b.dh - a.dh);
+  const baseCapPerTex = (maxAtlasDim >= 4096 && count > 64)
+    ? 256
+    : (count <= 4 ? 1024 : (count <= 16 ? 512 : (count <= 64 ? 256 : 128)));
+  const maxInnerDim = Math.max(1, maxAtlasDim - 2);
+  let sorted = [];
   let atlasW = 64;
-  for (const it of sorted) atlasW = Math.max(atlasW, it.dw + 2);
-  let totalArea = 0;
-  for (const it of sorted) totalArea += (it.dw + 2) * (it.dh + 2);
-  atlasW = Math.min(MAX_ATLAS_DIM, Math.max(atlasW, 1 << Math.ceil(Math.log2(Math.sqrt(totalArea * 1.35)))));
+  let atlasH = 4;
 
-  let curX = 0, curY = 0, shelfH = 0;
-  for (const it of sorted) {
-    if (curX + it.dw + 2 > atlasW) {
-      curX = 0;
-      curY += shelfH;
-      shelfH = 0;
+  for (const mult of [1.0, 0.75, 0.5, 0.35, 0.25, 0.125, 0.0625]) {
+    const capPerTex = Math.max(8, Math.floor(baseCapPerTex * mult));
+    const items = rawItems.map((it) => {
+      const scale = Math.min(1, capPerTex / Math.max(it.sw, it.sh), maxInnerDim / Math.max(it.sw, it.sh));
+      return {
+        ...it,
+        dw: Math.max(1, Math.round(it.sw * scale)),
+        dh: Math.max(1, Math.round(it.sh * scale)),
+        ax: 0,
+        ay: 0,
+        placed: false,
+      };
+    });
+    items.sort((a, b) => b.dh - a.dh);
+
+    let minW = 64;
+    let totalArea = 0;
+    for (const it of items) {
+      minW = Math.max(minW, it.dw + 2);
+      totalArea += (it.dw + 2) * (it.dh + 2);
     }
-    if (curY + it.dh + 2 > MAX_ATLAS_DIM) {
-      it.placed = false;
-      continue;
+    const estW = Math.min(maxAtlasDim, Math.max(minW, 1 << Math.ceil(Math.log2(Math.sqrt(totalArea * 1.35)))));
+    const widthCandidates = estW < maxAtlasDim ? [estW, maxAtlasDim] : [maxAtlasDim];
+
+    let allPlaced = false;
+    for (const candidateW of widthCandidates) {
+      let curX = 0, curY = 0, shelfH = 0;
+      let overflow = false;
+      for (const it of items) {
+        it.placed = false;
+        if (curX + it.dw + 2 > candidateW) {
+          curX = 0;
+          curY += shelfH;
+          shelfH = 0;
+        }
+        if (curY + it.dh + 2 > maxAtlasDim) {
+          overflow = true;
+          break;
+        }
+        it.ax = curX + 1;
+        it.ay = curY + 1;
+        it.placed = true;
+        curX += it.dw + 2;
+        shelfH = Math.max(shelfH, it.dh + 2);
+      }
+      sorted = items;
+      atlasW = candidateW;
+      atlasH = Math.min(maxAtlasDim, Math.max(4, Math.ceil((curY + shelfH) / 4) * 4));
+      if (!overflow) {
+        allPlaced = true;
+        break;
+      }
     }
-    it.ax = curX + 1;
-    it.ay = curY + 1;
-    it.placed = true;
-    curX += it.dw + 2;
-    shelfH = Math.max(shelfH, it.dh + 2);
+    if (allPlaced) break;
   }
-  const atlasH = Math.min(MAX_ATLAS_DIM, Math.max(4, Math.ceil((curY + shelfH) / 4) * 4));
+
   const rgba = new Uint8Array(atlasW * atlasH * 4);
   const src = textures.data;
+
+  const wrapGutterIdx = (idx, len, mode) => {
+    if (idx >= 0 && idx < len) return idx;
+    if (mode === 0) return ((idx % len) + len) % len;
+    return idx < 0 ? 0 : len - 1;
+  };
 
   for (const it of sorted) {
     if (!it.placed) continue;
@@ -1808,6 +1890,20 @@ function buildTextureAtlas(textures) {
         rgba[di + 3] = src[si + 3];
       }
     }
+    // Fill 1-px gutter around every sub-rect per wrapS/wrapT so bilinear filtering never bleeds
+    for (let y = -1; y <= it.dh; y++) {
+      const wy = wrapGutterIdx(y, it.dh, it.wt);
+      for (let x = -1; x <= it.dw; x++) {
+        if (x >= 0 && x < it.dw && y >= 0 && y < it.dh) continue;
+        const wx = wrapGutterIdx(x, it.dw, it.ws);
+        const si = ((it.ay + wy) * atlasW + (it.ax + wx)) * 4;
+        const di = ((it.ay + y) * atlasW + (it.ax + x)) * 4;
+        rgba[di] = rgba[si];
+        rgba[di + 1] = rgba[si + 1];
+        rgba[di + 2] = rgba[si + 2];
+        rgba[di + 3] = rgba[si + 3];
+      }
+    }
     const rb = it.id * 4;
     rects[rb] = it.ax / atlasW;
     rects[rb + 1] = it.ay / atlasH;
@@ -1816,7 +1912,244 @@ function buildTextureAtlas(textures) {
     rects[rb + 3] = it.dh / atlasH;
   }
 
-  return { width: atlasW, height: atlasH, rgba, rects };
+  return { width: atlasW, height: atlasH, rgba, rects, uniformData };
+}
+
+/**
+ * Generates a complete mip chain from mip0 (dim x dim RGBA8) down to 1x1.
+ * Averaging for sRGB textures is performed in linear space to avoid darkening over distance.
+ */
+export function generateMipChainRGBA8(mip0, dim, srgb = false) {
+  const levels = [{ width: dim, height: dim, data: mip0 }];
+  let prev = mip0;
+  let w = dim;
+  while (w > 1) {
+    const nw = w >> 1;
+    const dst = new Uint8Array(nw * nw * 4);
+    for (let y = 0; y < nw; y++) {
+      const sy0 = (y * 2) * w;
+      const sy1 = (y * 2 + 1) * w;
+      for (let x = 0; x < nw; x++) {
+        const sx0 = x * 2;
+        const sx1 = sx0 + 1;
+        const i00 = (sy0 + sx0) * 4;
+        const i10 = (sy0 + sx1) * 4;
+        const i01 = (sy1 + sx0) * 4;
+        const i11 = (sy1 + sx1) * 4;
+        const di = (y * nw + x) * 4;
+        if (srgb) {
+          for (let c = 0; c < 3; c++) {
+            const lin = (
+              SRGB8_TO_LIN[prev[i00 + c]] +
+              SRGB8_TO_LIN[prev[i10 + c]] +
+              SRGB8_TO_LIN[prev[i01 + c]] +
+              SRGB8_TO_LIN[prev[i11 + c]]
+            ) * 0.25;
+            dst[di + c] = LIN_TO_SRGB8[Math.min(4095, Math.max(0, Math.round(lin * 4095)))];
+          }
+          dst[di + 3] = (prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >> 2;
+        } else {
+          for (let c = 0; c < 4; c++) {
+            dst[di + c] = (prev[i00 + c] + prev[i10 + c] + prev[i01 + c] + prev[i11 + c] + 2) >> 2;
+          }
+        }
+      }
+    }
+    levels.push({ width: nw, height: nw, data: dst });
+    prev = dst;
+    w = nw;
+  }
+  return levels;
+}
+
+function wrapTexIdx(idx, len, mode) {
+  if (idx >= 0 && idx < len) return idx;
+  if (mode === 0) return ((idx % len) + len) % len;
+  if (mode === 2) {
+    const period = len * 2;
+    const m = ((idx % period) + period) % period;
+    return m < len ? m : (period - 1 - m);
+  }
+  return idx < 0 ? 0 : len - 1;
+}
+
+function resampleTextureSquareRGBA8(src, offset, sw, sh, dim, ws, wt, nearest, srgb) {
+  const dst = new Uint8Array(dim * dim * 4);
+  const srcByteOff = offset * 4;
+  if (sw === dim && sh === dim) {
+    dst.set(src.subarray(srcByteOff, srcByteOff + dim * dim * 4));
+    return dst;
+  }
+  if (nearest) {
+    for (let y = 0; y < dim; y++) {
+      const sy = Math.min(sh - 1, Math.floor((y + 0.5) * sh / dim));
+      const rowOff = srcByteOff + sy * sw * 4;
+      const dstRow = y * dim * 4;
+      for (let x = 0; x < dim; x++) {
+        const sx = Math.min(sw - 1, Math.floor((x + 0.5) * sw / dim));
+        const si = rowOff + sx * 4;
+        const di = dstRow + x * 4;
+        dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2]; dst[di + 3] = src[si + 3];
+      }
+    }
+    return dst;
+  }
+  const downX = sw > dim;
+  const downY = sh > dim;
+  const sampleBilinear = (fx, fy) => {
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const tx = fx - x0, ty = fy - y0;
+    const ix0 = wrapTexIdx(x0, sw, ws), ix1 = wrapTexIdx(x0 + 1, sw, ws);
+    const iy0 = wrapTexIdx(y0, sh, wt), iy1 = wrapTexIdx(y0 + 1, sh, wt);
+    const i00 = srcByteOff + (iy0 * sw + ix0) * 4;
+    const i10 = srcByteOff + (iy0 * sw + ix1) * 4;
+    const i01 = srcByteOff + (iy1 * sw + ix0) * 4;
+    const i11 = srcByteOff + (iy1 * sw + ix1) * 4;
+    const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+    if (srgb) {
+      return [
+        SRGB8_TO_LIN[src[i00]] * w00 + SRGB8_TO_LIN[src[i10]] * w10 + SRGB8_TO_LIN[src[i01]] * w01 + SRGB8_TO_LIN[src[i11]] * w11,
+        SRGB8_TO_LIN[src[i00 + 1]] * w00 + SRGB8_TO_LIN[src[i10 + 1]] * w10 + SRGB8_TO_LIN[src[i01 + 1]] * w01 + SRGB8_TO_LIN[src[i11 + 1]] * w11,
+        SRGB8_TO_LIN[src[i00 + 2]] * w00 + SRGB8_TO_LIN[src[i10 + 2]] * w10 + SRGB8_TO_LIN[src[i01 + 2]] * w01 + SRGB8_TO_LIN[src[i11 + 2]] * w11,
+        src[i00 + 3] * w00 + src[i10 + 3] * w10 + src[i01 + 3] * w01 + src[i11 + 3] * w11,
+      ];
+    }
+    return [
+      src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11,
+      src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11,
+      src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11,
+      src[i00 + 3] * w00 + src[i10 + 3] * w10 + src[i01 + 3] * w01 + src[i11 + 3] * w11,
+    ];
+  };
+  for (let y = 0; y < dim; y++) {
+    for (let x = 0; x < dim; x++) {
+      let c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+      if (downX || downY) {
+        for (const oy of [-0.25, 0.25]) {
+          for (const ox of [-0.25, 0.25]) {
+            const p = sampleBilinear(((x + 0.5 + ox) / dim) * sw - 0.5, ((y + 0.5 + oy) / dim) * sh - 0.5);
+            c0 += p[0]; c1 += p[1]; c2 += p[2]; c3 += p[3];
+          }
+        }
+        c0 *= 0.25; c1 *= 0.25; c2 *= 0.25; c3 *= 0.25;
+      } else {
+        const p = sampleBilinear(((x + 0.5) / dim) * sw - 0.5, ((y + 0.5) / dim) * sh - 0.5);
+        c0 = p[0]; c1 = p[1]; c2 = p[2]; c3 = p[3];
+      }
+      const di = (y * dim + x) * 4;
+      if (srgb) {
+        dst[di] = LIN_TO_SRGB8[Math.min(4095, Math.max(0, Math.round(c0 * 4095)))];
+        dst[di + 1] = LIN_TO_SRGB8[Math.min(4095, Math.max(0, Math.round(c1 * 4095)))];
+        dst[di + 2] = LIN_TO_SRGB8[Math.min(4095, Math.max(0, Math.round(c2 * 4095)))];
+        dst[di + 3] = Math.min(255, Math.max(0, Math.round(c3)));
+      } else {
+        dst[di] = Math.min(255, Math.max(0, Math.round(c0)));
+        dst[di + 1] = Math.min(255, Math.max(0, Math.round(c1)));
+        dst[di + 2] = Math.min(255, Math.max(0, Math.round(c2)));
+        dst[di + 3] = Math.min(255, Math.max(0, Math.round(c3)));
+      }
+    }
+  }
+  return dst;
+}
+
+/**
+ * Packs extracted scene textures into 3 power-of-2 WebGPU `texture_2d_array` tiers
+ * (256, 512, 1024) with full linear-space mip chains and graceful VRAM/layer demotion.
+ */
+export function buildTieredTextureArrays(textures, opts = {}) {
+  const maxTexDim = Math.max(256, Math.min(MAX_ATLAS_DIM, Number(opts.maxTextureDim) || 2048));
+  const maxArrayLayers = Math.max(1, Math.min(MAX_ATLAS_TEXTURES, Number(opts.maxArrayLayers) || MAX_ATLAS_TEXTURES));
+  const maxVramBytes = Math.max(1024 * 1024, Number(opts.maxVramBytes) || 256 * 1024 * 1024);
+  const tier2Dim = maxTexDim >= 1024 ? 1024 : 512;
+  const tierDims = [256, 512, tier2Dim];
+  const mipBytesForDim = (d) => Math.ceil(d * d * 4 * 1.334);
+
+  const uniformData = new Float32Array(MAX_ATLAS_TEXTURES * 12);
+  const rects = uniformData.subarray(0, MAX_ATLAS_TEXTURES * 4);
+  for (let i = 0; i < MAX_ATLAS_TEXTURES; i++) rects[i * 4] = -1;
+
+  const { items } = parseTextureAtlasInputs(textures, uniformData);
+  const tiers = tierDims.map((dim) => ({ dim, mipCount: Math.floor(Math.log2(dim)) + 1, layers: [] }));
+  if (items.length === 0) {
+    return { tiers, uniformData, rects, count: 0, droppedCount: 0 };
+  }
+
+  const maxTotalLayers = maxArrayLayers * 3;
+  const activeItems = items.length > maxTotalLayers ? items.slice(0, maxTotalLayers) : items;
+  const droppedCount = items.length - activeItems.length;
+  if (droppedCount > 0) {
+    console.warn(`WebGPUPathTracer: ${droppedCount} texture(s) exceeded 3×maxArrayLayers (${maxTotalLayers}) limit and fell back to scalar material values.`);
+  }
+
+  for (const it of activeItems) {
+    const m = Math.max(it.sw, it.sh);
+    it.tierIdx = m <= 256 ? 0 : (m <= 512 ? 1 : 2);
+  }
+
+  const countInTier = (ti) => activeItems.filter((it) => it.tierIdx === ti).length;
+  const totalVram = () => activeItems.reduce((s, it) => s + mipBytesForDim(tierDims[it.tierIdx]), 0);
+  const pickVictim = (ti, preferLargest) => {
+    let victim = null;
+    for (const it of activeItems) {
+      if (it.tierIdx !== ti) continue;
+      const m = Math.max(it.sw, it.sh);
+      if (!victim || (preferLargest ? m > Math.max(victim.sw, victim.sh) : m < Math.max(victim.sw, victim.sh))) {
+        victim = it;
+      }
+    }
+    return victim;
+  };
+
+  // Pass A1: Top-down per-tier layer cap (Tier 2 -> Tier 1 -> Tier 0)
+  for (let ti = 2; ti >= 1; ti--) {
+    while (countInTier(ti) > maxArrayLayers) {
+      const victim = pickVictim(ti, false);
+      if (!victim) break;
+      victim.tierIdx = ti - 1;
+    }
+  }
+  // Pass A2: Bottom-up per-tier layer spill (Tier 0 -> Tier 1 -> Tier 2) so Tier 0 never overflows
+  for (let ti = 0; ti <= 1; ti++) {
+    while (countInTier(ti) > maxArrayLayers) {
+      const victim = pickVictim(ti, true);
+      if (!victim) break;
+      victim.tierIdx = ti + 1;
+    }
+  }
+  // Pass B: Global VRAM budget demotion while strictly preserving countInTier(dst) <= maxArrayLayers
+  while (totalVram() > maxVramBytes) {
+    let moved = false;
+    for (let ti = 2; ti >= 1; ti--) {
+      if (countInTier(ti) === 0) continue;
+      if (countInTier(ti - 1) < maxArrayLayers) {
+        const victim = pickVictim(ti, false);
+        if (victim) { victim.tierIdx = ti - 1; moved = true; break; }
+      } else if (ti === 2 && countInTier(0) < maxArrayLayers) {
+        const cascade = pickVictim(1, false);
+        if (cascade) { cascade.tierIdx = 0; moved = true; break; }
+      }
+    }
+    if (!moved) break;
+  }
+
+  const src = textures.data;
+  for (const it of activeItems) {
+    const t = tiers[it.tierIdx];
+    const layerIdx = t.layers.length;
+    const mip0 = resampleTextureSquareRGBA8(src, it.offset, it.sw, it.sh, t.dim, it.ws, it.wt, it.nearest, it.srgb);
+    const mips = generateMipChainRGBA8(mip0, t.dim, it.srgb);
+    t.layers.push({ id: it.id, srgb: it.srgb, mips });
+
+    const rb = it.id * 4;
+    const maxMip = mips.length - 1;
+    rects[rb] = it.tierIdx;
+    rects[rb + 1] = layerIdx;
+    rects[rb + 2] = (1 + maxMip) * (it.srgb ? 1 : -1);
+    rects[rb + 3] = t.dim;
+  }
+
+  return { tiers, uniformData, rects, count: activeItems.length, droppedCount };
 }
 
 function computeEnvSignature(env) {
@@ -1880,6 +2213,15 @@ export class WebGPUPathTracer {
     this.width = 0;
     this.height = 0;
     this._tracePipeline = null;
+    this._tracePipelinePromise = null;
+    this._wfPipelines = null;
+    this._wfLayouts = null;
+    this._restirPipelines = null;
+    this._restirLayouts = null;
+    this._restirGiPipelines = null;
+    this._restirGiLayouts = null;
+    this._waveCap = 0;
+    this._lastIntegrator = 'wavefront';
     this._temporalPipeline = null;
     this._denoisePipeline = null;
     this._blitPipeline = null;
@@ -1888,13 +2230,53 @@ export class WebGPUPathTracer {
     this._sampler = null;
     this._prevCam = null;
     this._hasPrevHistory = false;
+    this._hasPrevRestir = false;
+    this._hasPrevGi = false;
+    this._restirLightSig = null;
+    this._envLightHistorySig = null;
     this._hasEnvCdf = false;
     this._emissiveCount = 0;
-    this._emissiveTexW = 1;
+    this._emissiveTexW = 2;
+    this._lightBvhStats = { analyticNodeCount: 0, emissiveNodeCount: 0, distantCount: 0 };
     this._hasPrevTris = false;
     this._prevTriTexW = 1;
+    this._hasTlas = false;
+    this._sceneEmpty = false;
+    this._instPerRow = 1;
+    this._blasCache = new Map();
+    this._tlasState = null;
+    this._dummyKernelLoaded = false;
+    this._lastUploadRecord = null;
     this._frameCounter = 0;
     this._sceneSig = null;
+    this._shaderVmSig = null;
+    this._hasAnyVm = false;
+  }
+
+  async _ensureTracePipeline() {
+    if (this._tracePipeline) return this._tracePipeline;
+    if (!this.device) throw new Error('WebGPUPathTracer: device not initialized');
+    if (!this._tracePipelinePromise) {
+      this._tracePipelinePromise = (async () => {
+        const mod = this.device.createShaderModule({ label: 'trace', code: TRACE_WGSL });
+        const info = await mod.getCompilationInfo();
+        const errs = info.messages.filter((m) => m.type === 'error');
+        if (errs.length) {
+          const msg = errs.map((e) => `trace:${e.lineNum}:${e.linePos} ${e.message}`).join('\n');
+          throw new Error(`WGSL compile error:\n${msg}`);
+        }
+        const pipe = await this.device.createComputePipelineAsync({
+          layout: 'auto',
+          compute: { module: mod, entryPoint: 'traceMain' },
+        });
+        this._tracePipeline = pipe;
+        return pipe;
+      })().catch((err) => {
+        this._tracePipelinePromise = null;
+        throw err;
+      });
+    }
+    return this._tracePipelinePromise;
   }
 
   async init(wasmBytes = null) {
@@ -1923,6 +2305,10 @@ export class WebGPUPathTracer {
     }
     this._deviceLost = false;
     this._deviceLostReason = '';
+    this._lastUncapturedError = '';
+    this.device.addEventListener?.('uncapturederror', (ev) => {
+      this._lastUncapturedError = String(ev?.error?.message || ev?.error || 'WebGPU uncaptured error');
+    });
     this.device.lost.then((lostInfo) => {
       this._deviceLost = true;
       this._deviceLostReason = lostInfo?.message || lostInfo?.reason || 'GPU device lost';
@@ -1945,49 +2331,85 @@ export class WebGPUPathTracer {
       return mod;
     };
 
-    const traceMod = await compileAndCheck('trace', TRACE_WGSL);
-    this._tracePipeline = await this.device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: traceMod, entryPoint: 'traceMain' },
-    });
+    const wfStepBGL = createWfStepBgl(this.device);
+    const [
+      wfBuilt,
+      restirBuilt,
+      giBuilt,
+      temporalPipe,
+      denoisePipe,
+      blitPipe,
+    ] = await Promise.all([
+      createWavefrontPipelines(this.device, compileAndCheck, wfStepBGL),
+      createRestirDiPipelines(this.device, compileAndCheck),
+      createRestirGiPipelines(this.device, compileAndCheck, wfStepBGL),
+      compileAndCheck('svgf_temporal', SVGF_TEMPORAL_WGSL).then((tempMod) => this.device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: tempMod, entryPoint: 'temporalMain' },
+      })),
+      compileAndCheck('svgf_denoise', DENOISE_WGSL).then((denoiseMod) => this.device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: denoiseMod, entryPoint: 'denoiseStep' },
+      })),
+      compileAndCheck('blit', BLIT_WGSL).then((blitMod) => this.device.createRenderPipelineAsync({
+        layout: 'auto',
+        vertex: { module: blitMod, entryPoint: 'vsMain' },
+        fragment: {
+          module: blitMod,
+          entryPoint: 'fsMain',
+          targets: [{ format: this.format }],
+        },
+        primitive: { topology: 'triangle-list' },
+      })),
+    ]);
 
-    const tempMod = await compileAndCheck('svgf_temporal', SVGF_TEMPORAL_WGSL);
-    this._temporalPipeline = await this.device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: tempMod, entryPoint: 'temporalMain' },
-    });
-
-    const denoiseMod = await compileAndCheck('svgf_denoise', DENOISE_WGSL);
-    this._denoisePipeline = await this.device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: denoiseMod, entryPoint: 'denoiseStep' },
-    });
-
-    const blitMod = await compileAndCheck('blit', BLIT_WGSL);
-    this._blitPipeline = await this.device.createRenderPipelineAsync({
-      layout: 'auto',
-      vertex: { module: blitMod, entryPoint: 'vsMain' },
-      fragment: {
-        module: blitMod,
-        entryPoint: 'fsMain',
-        targets: [{ format: this.format }],
-      },
-      primitive: { topology: 'triangle-list' },
-    });
+    this._tracePipeline = null;
+    this._tracePipelinePromise = null;
+    this._wfPipelines = wfBuilt.pipelines;
+    this._wfLayouts = wfBuilt.layouts;
+    this._restirPipelines = restirBuilt.pipelines;
+    this._restirLayouts = restirBuilt.layouts;
+    this._restirGiPipelines = giBuilt.pipelines;
+    this._restirGiLayouts = giBuilt.layouts;
+    this._temporalPipeline = temporalPipe;
+    this._denoisePipeline = denoisePipe;
+    this._blitPipeline = blitPipe;
 
     this._sampler = this.device.createSampler({
       magFilter: 'linear',
       minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+    });
+    this._clampSampler = this.device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
       addressModeU: 'clamp-to-edge',
       addressModeV: 'clamp-to-edge',
     });
+    this._repeatClampSampler = this.device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'repeat',
+      addressModeV: 'clamp-to-edge',
+    });
+    this._clampRepeatSampler = this.device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'repeat',
+    });
 
     this._buffers.uniform = this.device.createBuffer({
-      size: 224,
+      size: 240,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._buffers.texRects = this.device.createBuffer({
-      size: MAX_ATLAS_TEXTURES * 16,
+      size: MAX_ATLAS_TEXTURES * 48,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._buffers.temporalUniform = this.device.createBuffer({
@@ -1998,16 +2420,64 @@ export class WebGPUPathTracer {
       size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this._buffers.restirDummy = this.device.createBuffer({
+      size: 32,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
 
-    // Initialize default 1x1 dummy textures so bindings are always valid
-    this._uploadTexture2D('atlas', 4, 4, 'rgba8unorm', new Uint8Array(4 * 4 * 4).fill(255), 4);
+    // Initialize default 1x1x1 dummy texture arrays & scalar textures so bindings are always valid
+    this._uploadTexture2DArray('texArr0', null);
+    this._uploadTexture2DArray('texArr1', null);
+    this._uploadTexture2DArray('texArr2', null);
     this._uploadTexture2D('env', 1, 1, 'rgba32float', new Float32Array([0, 0, 0, 1]), 16);
     this._uploadTexture2D('envCdf', 1, 1, 'rg32float', new Float32Array([1, 0]), 8);
     this._uploadTexture2D('envRowCdf', 1, 1, 'r32float', new Float32Array([1]), 4);
-    this._uploadTexture2D('emissive', 1, 1, 'rgba32float', new Float32Array([0, 1, 0, 0]), 16);
+    this._uploadTexture2D('emissive', 2, 1, 'rgba32float', new Float32Array(8), 16);
     this._uploadTexture2D('prevTri', 1, 1, 'rgba32float', new Float32Array([0, 0, 0, 0]), 16);
+    this._uploadTexture2D('instTex', 12, 1, 'rgba32float', new Float32Array(48), 16);
+    this._uploadTexture2D('shaderVmTex', 256, 1, 'rgba32float', new Float32Array(256 * 4), 16);
 
     return true;
+  }
+
+  _uploadTexture2DArray(key, tier) {
+    this._textures[key]?.destroy?.();
+    if (!tier || !tier.layers?.length) {
+      const tex = this.device.createTexture({
+        size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+        mipLevelCount: 1,
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.device.queue.writeTexture(
+        { texture: tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        new Uint8Array([255, 255, 255, 255]),
+        { bytesPerRow: 4, rowsPerImage: 1 },
+        { width: 1, height: 1, depthOrArrayLayers: 1 }
+      );
+      this._textures[key] = tex;
+      return tex;
+    }
+    const tex = this.device.createTexture({
+      size: { width: tier.dim, height: tier.dim, depthOrArrayLayers: tier.layers.length },
+      mipLevelCount: tier.mipCount,
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    for (let layerIdx = 0; layerIdx < tier.layers.length; layerIdx++) {
+      const mips = tier.layers[layerIdx].mips;
+      for (let lv = 0; lv < mips.length; lv++) {
+        const mip = mips[lv];
+        this.device.queue.writeTexture(
+          { texture: tex, mipLevel: lv, origin: { x: 0, y: 0, z: layerIdx } },
+          mip.data,
+          { bytesPerRow: mip.width * 4, rowsPerImage: mip.height },
+          { width: mip.width, height: mip.height, depthOrArrayLayers: 1 }
+        );
+      }
+    }
+    this._textures[key] = tex;
+    return tex;
   }
 
   _uploadTexture2D(key, width, height, format, dataView, bytesPerPixel) {
@@ -2029,6 +2499,15 @@ export class WebGPUPathTracer {
 
   _ensureBuffer(key, byteLength, usage) {
     const minSize = Math.max(16, Math.ceil(byteLength / 16) * 16);
+    const limits = this.device?.limits;
+    if (limits) {
+      if (typeof limits.maxBufferSize === 'number' && minSize > limits.maxBufferSize) {
+        throw new Error(`WebGPU buffer "${key}" (${minSize} B) exceeds device maxBufferSize (${limits.maxBufferSize} B).`);
+      }
+      if ((usage & GPUBufferUsage.STORAGE) && typeof limits.maxStorageBufferBindingSize === 'number' && minSize > limits.maxStorageBufferBindingSize) {
+        throw new Error(`WebGPU storage buffer "${key}" (${minSize} B) exceeds maxStorageBufferBindingSize (${limits.maxStorageBufferBindingSize} B).`);
+      }
+    }
     const existing = this._buffers[key];
     if (existing && existing.size >= minSize) return existing;
     existing?.destroy();
@@ -2066,66 +2545,310 @@ export class WebGPUPathTracer {
     this._ensureBuffer('curMom', n * 16, rw);
     this._ensureBuffer('denoiseA', n * 16, rw);
     this._ensureBuffer('denoiseB', n * 16, rw);
+    this._prevCam = null;
     this._hasPrevHistory = false;
+    this._hasPrevRestir = false;
+    this._hasPrevGi = false;
   }
 
   resetHistory() {
     this._prevCam = null;
     this._hasPrevHistory = false;
+    this._hasPrevRestir = false;
+    this._hasPrevGi = false;
+    this._restirLightSig = null;
+    this._envLightHistorySig = null;
     this._frameCounter = 0;
+    this._lastUploadRecord = null;
+    this._shaderVmSig = null;
+  }
+
+  _ensureStubKernelForEnv(packed) {
+    if (!this.kernel.sceneLoaded || !this._dummyKernelLoaded) {
+      this.kernel.loadScene({
+        triCount: 1,
+        pos: new Float32Array([0, 0, 0, 1e-6, 0, 0, 0, 1e-6, 0]),
+        nrm: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+        uvs: new Float32Array(6),
+        matIds: new Uint32Array(1),
+        mats: new Float32Array(MAT_STRIDE),
+        lights: new Float32Array(16),
+        env: packed.env,
+        volume: packed.volume,
+        camera: packed.camera,
+      });
+      this._dummyKernelLoaded = true;
+    } else {
+      this.kernel._applyEnvVolumeCamera(packed);
+    }
   }
 
   /**
    * Uploads packed scene to Rust WASM (builds BVH2 on frame 0, O(N) refit on frames 1..N)
-   * and syncs GPU storage buffers, Texture Atlas, and 2D HDRI Importance Sampling CDF.
+   * or builds Two-Level BLAS/TLAS for instanced WebGPU rendering, and syncs GPU buffers.
    */
   uploadScene(packed, shutter = 0) {
+    if (
+      this._lastUploadRecord &&
+      this._lastUploadRecord.packed === packed &&
+      Math.abs(this._lastUploadRecord.shutter - shutter) < 1e-6 &&
+      !this._lastUploadRecord.consumed
+    ) {
+      return { ...this._lastUploadRecord.result };
+    }
     let refitted = false;
+    let blasRebuilt = false;
+    let pendingSig = null;
+    let effectiveMats = packed.mats;
+    let effectiveTextures = packed.textures;
     const envSig = computeEnvSignature(packed.env);
-    if (packed.refitOnly) {
-      refitted = this.kernel.refitScene(packed);
-    } else {
-      const sig = `${packed.triCount}:${packed.mats?.length || 0}:${packed.textures?.count || 0}:${envSig}`;
-      if (this._sceneSig === sig && this.kernel.refitScene(packed)) {
-        refitted = true;
+    const isTlasMode = Boolean(packed.tlas || packed.tlasRefit);
+    const matCount = Math.floor((packed.mats?.length || 0) / MAT_STRIDE);
+    const vmPack = !packed.refitOnly
+      ? packShaderVmTexture(packed.shaderProgs, matCount, packed.matInvWorlds || null)
+      : null;
+    if (vmPack) {
+      this._hasAnyVm = Boolean(vmPack.hasAnyVm);
+    }
+    const vmSig = vmPack ? vmPack.sig : (this._shaderVmSig || '');
+    const withVmEmissiveHints = (matsIn) => {
+      if (!vmPack?.hasAnyVm || !matsIn) return matsIn;
+      let cloned = null;
+      for (let m = 0; m < matCount; m++) {
+        const hint = vmPack.emissiveHints[m];
+        if (hint > 1e-4) {
+          const mb = m * MAT_STRIDE;
+          if (Math.max(matsIn[mb + 5] || 0, matsIn[mb + 6] || 0, matsIn[mb + 7] || 0) < 1e-4) {
+            if (!cloned) cloned = new Float32Array(matsIn);
+            cloned[mb + 5] = hint;
+            cloned[mb + 6] = hint;
+            cloned[mb + 7] = hint;
+          }
+        }
+      }
+      return cloned || matsIn;
+    };
+
+    let worldBvh = null;
+    let builtTlas = null;
+
+    if (isTlasMode) {
+      if (packed.refitOnly) {
+        if (!this._tlasState) {
+          throw new Error('WebGPUPathTracer: TLAS refit requested before initial scene upload.');
+        }
+        if (packed.triCount > 0) {
+          refitted = this.kernel.refitScene(packed);
+          if (!refitted) {
+            throw new Error('WebGPUPathTracer: refitScene failed for refitOnly payload (full scene reload required).');
+          }
+          worldBvh = this.kernel.exportBvh2ForGpu(shutter);
+          if (!worldBvh) throw new Error('Failed to export Rust BVH2 for WebGPU TLAS world BLAS.');
+        } else {
+          this._ensureStubKernelForEnv(packed);
+          refitted = true;
+        }
+        const prevMatrices = this._tlasState.curMatrices;
+        const curMatrices = new Float32Array(packed.tlasRefit.instanceMatrices);
+        builtTlas = buildTwoLevelSceneForGpu({
+          worldBvh,
+          blasList: this._tlasState.blasList,
+          tlasSpec: { ...this._tlasState.baseSpec, instanceMatrices: curMatrices },
+          prevMatrices,
+          shutter,
+        });
+        this._tlasState.prevMatrices = prevMatrices;
+        this._tlasState.curMatrices = curMatrices;
       } else {
-        this.kernel.loadScene(packed);
-        this._sceneSig = sig;
-        this.resetHistory();
+        const contentKey = computePackedContentKey(packed);
+        const sig = `${contentKey}:${envSig}:${vmSig}`;
+        if (this._sceneSig === sig && this._tlasState && (packed.triCount === 0 || this.kernel.refitScene({ ...packed, refitOnly: true }))) {
+          refitted = true;
+          if (packed.triCount > 0) {
+            worldBvh = this.kernel.exportBvh2ForGpu(shutter);
+            if (!worldBvh) throw new Error('Failed to export Rust BVH2 for WebGPU TLAS world BLAS.');
+          } else {
+            this._ensureStubKernelForEnv(packed);
+          }
+          const prevMatrices = this._tlasState.curMatrices;
+          const curMatrices = new Float32Array(packed.tlas.instanceMatrices);
+          builtTlas = buildTwoLevelSceneForGpu({
+            worldBvh,
+            blasList: this._tlasState.blasList,
+            tlasSpec: packed.tlas,
+            prevMatrices,
+            shutter,
+          });
+          this._tlasState.prevMatrices = prevMatrices;
+          this._tlasState.curMatrices = curMatrices;
+        } else {
+          const kernelMats = withVmEmissiveHints(effectiveMats);
+          const kernelPacked = kernelMats === effectiveMats ? packed : { ...packed, mats: kernelMats };
+          if (packed.triCount > 0) {
+            this._dummyKernelLoaded = false;
+            this.kernel.loadScene(kernelPacked);
+            worldBvh = this.kernel.exportBvh2ForGpu(shutter);
+            if (!worldBvh) throw new Error('Failed to export Rust BVH2 for WebGPU TLAS world BLAS.');
+          } else {
+            this._ensureStubKernelForEnv(kernelPacked);
+          }
+
+          if (this._blasCache.size > 256) this._blasCache.clear();
+          const builtBlasList = [];
+          for (const blasSpec of packed.tlas.blasList) {
+            const cacheKey = blasSpec.matSig ? `${blasSpec.key}|mids:${blasSpec.matSig}` : blasSpec.key;
+            let cached = this._blasCache.get(cacheKey);
+            if (!cached) {
+              cached = buildBlasForMesh(blasSpec);
+              this._blasCache.set(cacheKey, cached);
+            }
+            builtBlasList.push(cached);
+          }
+
+          const curMatrices = new Float32Array(packed.tlas.instanceMatrices);
+          builtTlas = buildTwoLevelSceneForGpu({
+            worldBvh,
+            blasList: builtBlasList,
+            tlasSpec: packed.tlas,
+            prevMatrices: null,
+            shutter,
+          });
+          this._tlasState = {
+            baseSpec: packed.tlas,
+            blasList: builtBlasList,
+            curMatrices,
+            prevMatrices: null,
+          };
+          this._sceneSig = null;
+          pendingSig = sig;
+          this.resetHistory();
+          blasRebuilt = true;
+        }
+      }
+    } else {
+      this._tlasState = null;
+      if (packed.refitOnly) {
+        refitted = this.kernel.refitScene(packed);
+        if (!refitted) {
+          throw new Error('WebGPUPathTracer: refitScene failed for refitOnly payload (full scene reload required).');
+        }
+      } else {
+        const contentKey = computePackedContentKey(packed);
+        const sig = `${contentKey}:${envSig}:${vmSig}`;
+        if (this._sceneSig === sig && this.kernel.refitScene({ ...packed, refitOnly: true })) {
+          refitted = true;
+        } else {
+          const kernelMats = withVmEmissiveHints(effectiveMats);
+          const kernelPacked = kernelMats === effectiveMats ? packed : { ...packed, mats: kernelMats };
+          this._dummyKernelLoaded = false;
+          this.kernel.loadScene(kernelPacked);
+          this._sceneSig = null;
+          pendingSig = sig;
+          this.resetHistory();
+        }
+      }
+      worldBvh = this.kernel.exportBvh2ForGpu(shutter);
+      if (!worldBvh) throw new Error('Failed to export Rust BVH2 for WebGPU.');
+    }
+
+    let gpuNodesU32 = null;
+    let gpuNodeCount = 0;
+    let bvh2NodeCount = 0;
+    let rootMin = null;
+    let rootMax = null;
+    if (builtTlas) {
+      gpuNodesU32 = builtTlas.nodesU32;
+      gpuNodeCount = builtTlas.totalNodeCount;
+      bvh2NodeCount = builtTlas.bvh2NodeCount || 0;
+      rootMin = builtTlas.rootMin;
+      rootMax = builtTlas.rootMax;
+    } else {
+      const wNodeCount = worldBvh.nodeCount ?? Math.floor((worldBvh.nodesF32?.length || 0) / 8);
+      const worldCwbvh = collapseBvh2ToCwbvh(worldBvh.nodesF32, wNodeCount);
+      gpuNodesU32 = worldCwbvh.nodesU32;
+      gpuNodeCount = worldCwbvh.nodeCount;
+      bvh2NodeCount = worldCwbvh.bvh2NodeCount;
+      rootMin = worldCwbvh.rootMin;
+      rootMax = worldCwbvh.rootMax;
+    }
+
+    const gpuGeomF32 = builtTlas ? builtTlas.triGeomF32 : worldBvh.triGeomF32;
+    const gpuAttrF32 = builtTlas ? builtTlas.triAttrF32 : (worldBvh.triAttrF32 || worldBvh.triNormF32);
+    const gpuTriCount = builtTlas ? builtTlas.totalTriCount : worldBvh.triCount;
+
+    if (rootMin && rootMax && Number.isFinite(rootMin[0]) && Number.isFinite(rootMax[0])) {
+      const dx = rootMax[0] - rootMin[0];
+      const dy = rootMax[1] - rootMin[1];
+      const dz = rootMax[2] - rootMin[2];
+      const sceneDiag = Math.hypot(dx, dy, dz);
+      const maxCoord = Math.max(
+        Math.abs(rootMin[0]), Math.abs(rootMin[1]), Math.abs(rootMin[2]),
+        Math.abs(rootMax[0]), Math.abs(rootMax[1]), Math.abs(rootMax[2])
+      );
+      this._sceneEps = (Number.isFinite(sceneDiag) && Number.isFinite(maxCoord))
+        ? Math.max(sceneDiag * 2e-6, maxCoord * 1e-6, 1e-5)
+        : 1e-5;
+    } else {
+      this._sceneEps = 1e-5;
+    }
+
+    const lightsArr = packed.lights?.byteLength ? packed.lights : new Float32Array(16);
+    const hasWorldTris = packed.triCount > 0 && worldBvh && worldBvh.triCount > 0;
+    const emCdf = hasWorldTris ? this.kernel.exportEmissiveCdfForGpu() : null;
+    const prevTris = hasWorldTris ? this.kernel.exportPrevTrisForGpu() : null;
+    const maxLightTexW = Math.min(2048, this.device?.limits?.maxTextureDimension2D || 2048);
+    const lightBvh = buildSceneLightBvhTexture({
+      lightsF32: lightsArr,
+      emCdfF32: emCdf?.dataF32 || null,
+      emCount: emCdf?.count || 0,
+      triGeomF32: hasWorldTris ? worldBvh.triGeomF32 : null,
+      triAttrF32: hasWorldTris ? worldBvh.triAttrF32 : null,
+      prevGeomF32: prevTris?.prevGeomF32 || null,
+      worldTriCount: hasWorldTris ? worldBvh.triCount : 0,
+      maxTexDim: maxLightTexW,
+    });
+
+    let gpuAttrUpload = gpuAttrF32;
+    if (lightBvh.emCount > 0 && gpuAttrF32?.length) {
+      gpuAttrUpload = builtTlas ? gpuAttrF32 : new Float32Array(gpuAttrF32);
+      const clearCount = Math.min(worldBvh.triCount, Math.floor(gpuAttrUpload.length / 28));
+      for (let i = 0; i < clearCount; i++) gpuAttrUpload[i * 28 + 18] = 0;
+      for (let ei = 0; ei < lightBvh.emCount; ei++) {
+        const ti = lightBvh.emTriIndices[ei];
+        if (ti < clearCount) gpuAttrUpload[ti * 28 + 18] = ei + 1;
       }
     }
 
-    const gpuBvh = this.kernel.exportBvh2ForGpu(shutter);
-    if (!gpuBvh) throw new Error('Failed to export Rust BVH2 for WebGPU.');
-
     const ro = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    const bNodes = this._ensureBuffer('bvhNodes', gpuBvh.nodesF32.byteLength, ro);
-    const bGeom = this._ensureBuffer('triGeom', gpuBvh.triGeomF32.byteLength, ro);
-    const attrF32 = gpuBvh.triAttrF32 || gpuBvh.triNormF32;
-    const bAttr = this._ensureBuffer('triAttr', attrF32.byteLength, ro);
-    this.device.queue.writeBuffer(bNodes, 0, gpuBvh.nodesF32);
-    this.device.queue.writeBuffer(bGeom, 0, gpuBvh.triGeomF32);
-    this.device.queue.writeBuffer(bAttr, 0, attrF32);
+    const bNodes = this._ensureBuffer('bvhNodes', gpuNodesU32.byteLength, ro);
+    const bGeom = this._ensureBuffer('triGeom', gpuGeomF32.byteLength, ro);
+    const bAttr = this._ensureBuffer('triAttr', gpuAttrUpload.byteLength, ro);
+    this.device.queue.writeBuffer(bNodes, 0, gpuNodesU32);
+    this.device.queue.writeBuffer(bGeom, 0, gpuGeomF32);
+    this.device.queue.writeBuffer(bAttr, 0, gpuAttrUpload);
 
-    // Upload Emissive Mesh CDF texture for GPU Emissive NEE + MIS
-    const emCdf = this.kernel.exportEmissiveCdfForGpu();
-    if (emCdf && emCdf.count > 0) {
-      const emW = Math.min(2048, emCdf.count);
-      const emH = Math.ceil(emCdf.count / emW);
-      const padded = new Float32Array(emW * emH * 4);
-      padded.set(emCdf.dataF32);
-      this._uploadTexture2D('emissive', emW, emH, 'rgba32float', padded, 16);
-      this._emissiveCount = emCdf.count;
-      this._emissiveTexW = emW;
+    if (builtTlas) {
+      this._uploadTexture2D('instTex', builtTlas.instTexW, builtTlas.instTexH, 'rgba32float', builtTlas.instTexF32, 16);
+      this._hasTlas = builtTlas.instanceCount > 0;
+      this._sceneEmpty = builtTlas.instanceCount === 0;
+      this._instPerRow = builtTlas.instPerRow;
     } else {
-      this._uploadTexture2D('emissive', 1, 1, 'rgba32float', new Float32Array([0, 1, 0, 0]), 16);
-      this._emissiveCount = 0;
-      this._emissiveTexW = 1;
+      if (this._hasTlas || this._sceneEmpty) {
+        this._uploadTexture2D('instTex', 12, 1, 'rgba32float', new Float32Array(48), 16);
+      }
+      this._hasTlas = false;
+      this._sceneEmpty = false;
+      this._instPerRow = 1;
     }
 
+    // Upload Unified Power + Orientation-Cone Light BVH texture (analytic + distant + emissive + MIS bit-trails)
+    this._uploadTexture2D('emissive', lightBvh.texW, lightBvh.texH, 'rgba32float', lightBvh.texData, 16);
+    this._emissiveCount = lightBvh.emCount;
+    this._emissiveTexW = lightBvh.texW;
+    this._lightBvhStats = lightBvh.stats;
+
     // Upload Previous-Frame BVH-ordered triangles for Per-Vertex SVGF Motion Vectors & Deformation Motion Blur
-    const prevTris = this.kernel.exportPrevTrisForGpu();
-    if (prevTris && prevTris.triCount === gpuBvh.triCount && prevTris.triCount > 0) {
+    if (prevTris && prevTris.triCount === worldBvh.triCount && prevTris.triCount > 0) {
       const nTexels = prevTris.triCount * 3;
       const pw = Math.min(2048, nTexels);
       const ph = Math.ceil(nTexels / pw);
@@ -2140,23 +2863,35 @@ export class WebGPUPathTracer {
       this._prevTriTexW = 1;
     }
 
-    if (!packed.refitOnly && packed.mats) {
-      const bMats = this._ensureBuffer('materials', Math.max(128, packed.mats.byteLength), ro);
-      this.device.queue.writeBuffer(bMats, 0, packed.mats);
+    if (vmPack && this._shaderVmSig !== vmPack.sig) {
+      this._uploadTexture2D('shaderVmTex', vmPack.width, vmPack.height, 'rgba32float', vmPack.texData, 16);
+      this._shaderVmSig = vmPack.sig;
     }
 
-    if (!packed.refitOnly) {
-      // Upload packed Texture Atlas (BaseColor / Normal / Roughness / Metalness / Emissive)
-      const atlas = buildTextureAtlas(packed.textures);
-      this._uploadTexture2D('atlas', atlas.width, atlas.height, 'rgba8unorm', atlas.rgba, 4);
-      this.device.queue.writeBuffer(this._buffers.texRects, 0, atlas.rects);
+    if (!packed.refitOnly && !refitted && effectiveMats) {
+      const nMats = Math.max(1, Math.floor(effectiveMats.length / MAT_STRIDE));
+      const gpuMats = effectiveMats.length === nMats * MAT_STRIDE
+        ? effectiveMats
+        : effectiveMats.subarray(0, nMats * MAT_STRIDE);
+      const bMats = this._ensureBuffer('materials', Math.max(192, gpuMats.byteLength), ro);
+      this.device.queue.writeBuffer(bMats, 0, gpuMats);
     }
 
-    const lightsArr = packed.lights?.byteLength ? packed.lights : new Float32Array(16);
+    if (!packed.refitOnly && !refitted) {
+      // Upload Tiered Texture2DArrays (256, 512, 1024) with linear-space mipmaps for Ray-Cone LOD
+      const maxDim = Math.min(MAX_ATLAS_DIM, this.device?.limits?.maxTextureDimension2D || MAX_ATLAS_DIM);
+      const maxArrayLayers = Math.min(MAX_ATLAS_TEXTURES, this.device?.limits?.maxTextureArrayLayers || MAX_ATLAS_TEXTURES);
+      const tiered = buildTieredTextureArrays(effectiveTextures, { maxTextureDim: maxDim, maxArrayLayers });
+      this._uploadTexture2DArray('texArr0', tiered.tiers[0]);
+      this._uploadTexture2DArray('texArr1', tiered.tiers[1]);
+      this._uploadTexture2DArray('texArr2', tiered.tiers[2]);
+      this.device.queue.writeBuffer(this._buffers.texRects, 0, tiered.uniformData || tiered.rects);
+    }
+
     const bLights = this._ensureBuffer('lights', lightsArr.byteLength, ro);
     this.device.queue.writeBuffer(bLights, 0, lightsArr);
 
-    if (!packed.refitOnly) {
+    if (!packed.refitOnly && !refitted) {
       // Upload HDRI equirect texture + Rust-computed 2D Importance Sampling CDF
       const ew = packed.env?.w || 0;
       const eh = packed.env?.h || 0;
@@ -2187,13 +2922,418 @@ export class WebGPUPathTracer {
       }
     }
 
-    return { refitted, nodeCount: gpuBvh.nodeCount, triCount: gpuBvh.triCount };
+    if (pendingSig !== null) {
+      this._sceneSig = pendingSig;
+    }
+    const numLightsCount = Math.floor((packed.lights?.length || 0) / 16);
+    const instMats = packed.tlasRefit?.instanceMatrices || packed.tlas?.instanceMatrices || null;
+    const nextLightSig = computeRestirTemporalContentSig({
+      lightsF32: packed.lights,
+      emCdfF32: emCdf?.dataF32 || null,
+      posF32: packed.pos || null,
+      instanceMatricesF32: instMats,
+      matsF32: effectiveMats || packed.mats || null,
+      envParamsF32: packed.env?.params || null,
+      numLights: numLightsCount,
+      emCount: this._emissiveCount,
+      triCount: worldBvh?.triCount || 0,
+      hasTlas: this._hasTlas,
+      sceneSig: `${this._sceneSig || ''}:${this._shaderVmSig || ''}`,
+      envSig,
+    });
+    if (this._restirLightSig !== nextLightSig) {
+      this._hasPrevRestir = false;
+      this._hasPrevGi = false;
+      this._restirLightSig = nextLightSig;
+    }
+    const nextEnvLightSig = `${envSig || ''}:${fnv1aFloat32(packed.env?.params || null)}:${fnv1aFloat32(packed.lights)}:${fnv1aFloat32(emCdf?.dataF32 || null)}:${this._shaderVmSig || ''}`;
+    if (this._envLightHistorySig !== nextEnvLightSig) {
+      this._hasPrevHistory = false;
+      this._envLightHistorySig = nextEnvLightSig;
+    }
+    const result = {
+      refitted,
+      nodeCount: gpuNodeCount,
+      bvh2NodeCount,
+      bvhFormat: 'cwbvh8',
+      triCount: gpuTriCount,
+      hasTlas: this._hasTlas,
+      instanceCount: builtTlas ? builtTlas.instanceCount : 0,
+      uniqueBlasCount: builtTlas ? builtTlas.uniqueBlasCount : 0,
+      blasRebuilt,
+      lightBvhAnalyticNodes: lightBvh.analyticNodeCount,
+      lightBvhEmissiveNodes: lightBvh.emissiveNodeCount,
+      lightBvhDistantCount: lightBvh.distantCount,
+    };
+    this._lastUploadRecord = { packed, shutter, consumed: false, result };
+    return result;
+  }
+
+  _ensureWavefrontBuffers(waveCap, batchSpp, maxBounces) {
+    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    this._ensureBuffer('wfPool', waveCap * WF_POOL_VEC4_PER_SLOT * 16, rw);
+    this._ensureBuffer('wfRayQueue', 2 * waveCap * 4, rw);
+    this._ensureBuffer('wfShadowBuf', 3 * waveCap * WF_SHADOW_VEC4_PER_RAY * 16, rw);
+    this._ensureBuffer('wfCtrl', WF_CTRL_BYTES, rw);
+    this._ensureBuffer('wfIndirect', WF_INDIRECT_BYTES, rw | GPUBufferUsage.INDIRECT);
+    this._waveCap = waveCap;
+    const mb = Math.max(1, Math.round(Number(maxBounces) || 1));
+    const stepAlign = Math.max(256, this.device?.limits?.minUniformBufferOffsetAlignment || 256);
+    const perSampleSlots = 1 + (mb + 1) + 1;
+    const totalSlots = 8 + Math.max(1, batchSpp) * perSampleSlots;
+    this._ensureBuffer('wfStep', totalSlots * stepAlign, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    return stepAlign;
+  }
+
+  _ensureRestirBuffers(nPix, spatialPasses = 1) {
+    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    const clampedSpatial = Math.max(0, Math.min(2, Math.round(Number(spatialPasses) || 0)));
+    this._ensureBuffer('restirSurf', nPix * RESTIR_SURF_BYTES_PER_PIXEL, rw);
+    this._ensureBuffer('restirRes', nPix * RESTIR_SURF_BYTES_PER_PIXEL, rw);
+    this._ensureBuffer('restirPrev', nPix * RESTIR_PREV_BYTES_PER_PIXEL, rw);
+    const paramAlign = Math.max(256, this.device?.limits?.minUniformBufferOffsetAlignment || 256);
+    const totalSlots = 4 + clampedSpatial;
+    this._ensureBuffer('restirParam', totalSlots * paramAlign, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    return paramAlign;
+  }
+
+  _ensureRestirGiBuffers(nPix, spatialPasses = 2) {
+    const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    const clampedSpatial = Math.max(0, Math.min(2, Math.round(Number(spatialPasses) || 0)));
+    this._ensureBuffer('restirSurf', nPix * RESTIR_SURF_BYTES_PER_PIXEL, rw);
+    this._ensureBuffer('giRes', nPix * RESTIR_GI_RES_BYTES_PER_PIXEL * 2, rw);
+    this._ensureBuffer('giPrev', nPix * RESTIR_GI_PREV_BYTES_PER_PIXEL, rw);
+    this._ensureBuffer('giDirect', nPix * RESTIR_GI_DIRECT_BYTES_PER_PIXEL, rw);
+    const paramAlign = Math.max(256, this.device?.limits?.minUniformBufferOffsetAlignment || 256);
+    const totalSlots = 4 + clampedSpatial;
+    this._ensureBuffer('giParam', totalSlots * paramAlign, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    return paramAlign;
+  }
+
+  _createRestirBindGroups() {
+    const L = this._restirLayouts;
+    const B = this._buffers;
+    const T = this._textures;
+    const arr0View = T.texArr0.createView({ dimension: '2d-array' });
+    const arr1View = T.texArr1.createView({ dimension: '2d-array' });
+    const arr2View = T.texArr2.createView({ dimension: '2d-array' });
+    const emissiveView = T.emissive.createView();
+    const prevTriView = T.prevTri.createView();
+    const instView = T.instTex.createView();
+    const shaderVmView = T.shaderVmTex.createView();
+
+    const commonTexEntries = (base, withEmissive) => {
+      const list = [
+        { binding: base, resource: { buffer: B.texRects } },
+        { binding: base + 1, resource: arr0View },
+        { binding: base + 2, resource: this._sampler },
+      ];
+      let b = base + 3;
+      if (withEmissive) list.push({ binding: b++, resource: emissiveView });
+      list.push(
+        { binding: b++, resource: prevTriView },
+        { binding: b++, resource: arr1View },
+        { binding: b++, resource: arr2View },
+        { binding: b++, resource: this._clampSampler },
+        { binding: b++, resource: this._repeatClampSampler },
+        { binding: b++, resource: this._clampRepeatSampler },
+        { binding: b++, resource: instView },
+        { binding: b++, resource: shaderVmView },
+      );
+      return list;
+    };
+
+    return {
+      restirParamBG: this.device.createBindGroup({
+        layout: L.restirParamBGL,
+        entries: [{ binding: 0, resource: { buffer: B.restirParam, offset: 0, size: RESTIR_PARAM_BYTES } }],
+      }),
+      initBG: this.device.createBindGroup({
+        layout: L.initBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.lights } },
+          { binding: 6, resource: { buffer: B.restirSurf } },
+          { binding: 7, resource: { buffer: B.restirRes } },
+          { binding: 8, resource: { buffer: B.stateBuf } },
+          ...commonTexEntries(9, true),
+        ],
+      }),
+      temporalBG: this.device.createBindGroup({
+        layout: L.temporalBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.lights } },
+          { binding: 6, resource: { buffer: B.restirSurf } },
+          { binding: 7, resource: { buffer: B.restirRes } },
+          { binding: 8, resource: { buffer: B.restirPrev } },
+          ...commonTexEntries(9, false),
+        ],
+      }),
+      spatialBG: this.device.createBindGroup({
+        layout: L.spatialBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.lights } },
+          { binding: 6, resource: { buffer: B.restirSurf } },
+          { binding: 7, resource: { buffer: B.restirRes } },
+          ...commonTexEntries(8, false),
+        ],
+      }),
+      shadeBG: this.device.createBindGroup({
+        layout: L.shadeBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.lights } },
+          { binding: 6, resource: { buffer: B.restirSurf } },
+          { binding: 7, resource: { buffer: B.restirRes } },
+          { binding: 8, resource: { buffer: B.restirPrev } },
+          ...commonTexEntries(9, true),
+        ],
+      }),
+    };
+  }
+
+  _createRestirGiBindGroups() {
+    const L = this._restirGiLayouts;
+    const B = this._buffers;
+    const T = this._textures;
+    const arr0View = T.texArr0.createView({ dimension: '2d-array' });
+    const arr1View = T.texArr1.createView({ dimension: '2d-array' });
+    const arr2View = T.texArr2.createView({ dimension: '2d-array' });
+    const prevTriView = T.prevTri.createView();
+    const instView = T.instTex.createView();
+    const shaderVmView = T.shaderVmTex.createView();
+
+    const commonTexEntries = (base) => [
+      { binding: base, resource: { buffer: B.texRects } },
+      { binding: base + 1, resource: arr0View },
+      { binding: base + 2, resource: this._sampler },
+      { binding: base + 3, resource: prevTriView },
+      { binding: base + 4, resource: arr1View },
+      { binding: base + 5, resource: arr2View },
+      { binding: base + 6, resource: this._clampSampler },
+      { binding: base + 7, resource: this._repeatClampSampler },
+      { binding: base + 8, resource: this._clampRepeatSampler },
+      { binding: base + 9, resource: instView },
+      { binding: base + 10, resource: shaderVmView },
+    ];
+
+    return {
+      giParamBG: this.device.createBindGroup({
+        layout: L.giParamBGL,
+        entries: [{ binding: 0, resource: { buffer: B.giParam, offset: 0, size: RESTIR_GI_PARAM_BYTES } }],
+      }),
+      captureBG: this.device.createBindGroup({
+        layout: L.captureBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.gbuf } },
+          { binding: 2, resource: { buffer: B.stateBuf } },
+          { binding: 3, resource: { buffer: B.wfPool } },
+          { binding: 4, resource: { buffer: B.restirRes || B.restirDummy } },
+          { binding: 5, resource: { buffer: B.restirSurf } },
+          { binding: 6, resource: { buffer: B.giRes } },
+          { binding: 7, resource: { buffer: B.giDirect } },
+          { binding: 8, resource: { buffer: B.materials } },
+        ],
+      }),
+      temporalBG: this.device.createBindGroup({
+        layout: L.temporalBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.restirSurf } },
+          { binding: 6, resource: { buffer: B.giRes } },
+          { binding: 7, resource: { buffer: B.giPrev } },
+          ...commonTexEntries(8),
+        ],
+      }),
+      spatialBG: this.device.createBindGroup({
+        layout: L.spatialBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.restirSurf } },
+          { binding: 6, resource: { buffer: B.giRes } },
+          ...commonTexEntries(7),
+        ],
+      }),
+      shadeBG: this.device.createBindGroup({
+        layout: L.shadeBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.restirSurf } },
+          { binding: 6, resource: { buffer: B.giRes } },
+          { binding: 7, resource: { buffer: B.giPrev } },
+          ...commonTexEntries(8),
+        ],
+      }),
+      accumBG: this.device.createBindGroup({
+        layout: L.accumBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.accum } },
+          { binding: 2, resource: { buffer: B.gbuf } },
+          { binding: 3, resource: { buffer: B.stateBuf } },
+          { binding: 4, resource: { buffer: B.giDirect } },
+          { binding: 5, resource: { buffer: B.giRes } },
+        ],
+      }),
+    };
+  }
+
+  _createWavefrontBindGroups() {
+    const L = this._wfLayouts;
+    const B = this._buffers;
+    const T = this._textures;
+    const arr0View = T.texArr0.createView({ dimension: '2d-array' });
+    const arr1View = T.texArr1.createView({ dimension: '2d-array' });
+    const arr2View = T.texArr2.createView({ dimension: '2d-array' });
+    const envView = T.env.createView();
+    const envCdfView = T.envCdf.createView();
+    const envRowCdfView = T.envRowCdf.createView();
+    const emissiveView = T.emissive.createView();
+    const prevTriView = T.prevTri.createView();
+    const instView = T.instTex.createView();
+    const shaderVmView = T.shaderVmTex.createView();
+
+    return {
+      wfStepBG: this.device.createBindGroup({
+        layout: L.wfStepBGL,
+        entries: [{ binding: 0, resource: { buffer: B.wfStep, offset: 0, size: 32 } }],
+      }),
+      prepBG: this.device.createBindGroup({
+        layout: L.prepBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.wfCtrl } },
+          { binding: 1, resource: { buffer: B.wfIndirect } },
+        ],
+      }),
+      rayGenBG: this.device.createBindGroup({
+        layout: L.rayGenBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.accum } },
+          { binding: 3, resource: { buffer: B.gbuf } },
+          { binding: 4, resource: { buffer: B.stateBuf } },
+          { binding: 5, resource: { buffer: B.wfPool } },
+          { binding: 6, resource: { buffer: B.wfRayQueue } },
+          { binding: 7, resource: { buffer: B.wfCtrl } },
+          { binding: 8, resource: envView },
+        ],
+      }),
+      intersectBG: this.device.createBindGroup({
+        layout: L.intersectBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.wfPool } },
+          { binding: 4, resource: { buffer: B.wfRayQueue } },
+          { binding: 5, resource: { buffer: B.wfCtrl } },
+          { binding: 6, resource: prevTriView },
+          { binding: 7, resource: instView },
+        ],
+      }),
+      shadeBG: this.device.createBindGroup({
+        layout: L.shadeBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.triGeom } },
+          { binding: 2, resource: { buffer: B.triAttr } },
+          { binding: 3, resource: { buffer: B.materials } },
+          { binding: 4, resource: { buffer: B.lights } },
+          { binding: 5, resource: { buffer: B.wfPool } },
+          { binding: 6, resource: { buffer: B.wfRayQueue } },
+          { binding: 7, resource: { buffer: B.wfShadowBuf } },
+          { binding: 8, resource: { buffer: B.wfCtrl } },
+          { binding: 9, resource: { buffer: B.texRects } },
+          { binding: 10, resource: arr0View },
+          { binding: 11, resource: this._sampler },
+          { binding: 12, resource: envView },
+          { binding: 13, resource: envCdfView },
+          { binding: 14, resource: envRowCdfView },
+          { binding: 15, resource: emissiveView },
+          { binding: 16, resource: prevTriView },
+          { binding: 17, resource: arr1View },
+          { binding: 18, resource: arr2View },
+          { binding: 19, resource: this._clampSampler },
+          { binding: 20, resource: this._repeatClampSampler },
+          { binding: 21, resource: this._clampRepeatSampler },
+          { binding: 22, resource: instView },
+          { binding: 23, resource: shaderVmView },
+        ],
+      }),
+      shadowBG: this.device.createBindGroup({
+        layout: L.shadowBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.bvhNodes } },
+          { binding: 2, resource: { buffer: B.triGeom } },
+          { binding: 3, resource: { buffer: B.triAttr } },
+          { binding: 4, resource: { buffer: B.materials } },
+          { binding: 5, resource: { buffer: B.wfShadowBuf } },
+          { binding: 6, resource: { buffer: B.wfPool } },
+          { binding: 7, resource: { buffer: B.wfCtrl } },
+          { binding: 8, resource: { buffer: B.texRects } },
+          { binding: 9, resource: arr0View },
+          { binding: 10, resource: this._sampler },
+          { binding: 11, resource: prevTriView },
+          { binding: 12, resource: arr1View },
+          { binding: 13, resource: arr2View },
+          { binding: 14, resource: this._clampSampler },
+          { binding: 15, resource: this._repeatClampSampler },
+          { binding: 16, resource: this._clampRepeatSampler },
+          { binding: 17, resource: instView },
+          { binding: 18, resource: shaderVmView },
+        ],
+      }),
+      accumBG: this.device.createBindGroup({
+        layout: L.accumBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.uniform } },
+          { binding: 1, resource: { buffer: B.accum } },
+          { binding: 2, resource: { buffer: B.gbuf } },
+          { binding: 3, resource: { buffer: B.stateBuf } },
+          { binding: 4, resource: { buffer: B.wfPool } },
+          { binding: 5, resource: { buffer: B.restirRes || B.restirDummy } },
+        ],
+      }),
+    };
   }
 
   /**
-   * Renders one frame on GPU (Cycles X QMC+Adaptive+Principled v2+HDRI MIS -> SVGF Temporal +
-   * Variance-Guided Separable À-Trous -> Blender 4.5 AgX/Neutral/ACES Blit onto WebGPU canvas).
-   * Returns `{ canvas, width, height, refitted }` ready for Zero-Copy `VideoFrame(canvas)`.
+   * Renders one frame on GPU (Wavefront Cycles X default with automatic tiling, or Megakernel ->
+   * SVGF Temporal + Variance-Guided Separable À-Trous -> Blender 4.5 AgX/Neutral/ACES Blit).
+   * Returns `{ canvas, width, height, refitted, integrator }` ready for Zero-Copy `VideoFrame(canvas)`.
    */
   async renderFrame(packed, opts = {}) {
     if (this._deviceLost || !this.device) {
@@ -2203,7 +3343,7 @@ export class WebGPUPathTracer {
       width,
       height,
       samples = 16,
-      maxBounces = 5,
+      maxBounces: maxBouncesOpt = 5,
       denoise = true,
       denoisePasses = 3,
       temporal = true,
@@ -2212,23 +3352,47 @@ export class WebGPUPathTracer {
       tonemap = 'agx',
       tonemapLook = 'base',
       seed = 1,
-      clamp = 20.0,
+      clamp = 200.0,
       samplesPerChunk = DEFAULT_SAMPLES_PER_CHUNK,
+      integrator: integratorOpt = 'wavefront',
+      restirDi = 'auto',
+      restirCandidates = 32,
+      restirSpatialPasses = 2,
+      restirSpatialNeighbors = 5,
+      restirSpatialRadius = 20,
+      restirGi = 'auto',
+      restirGiSpatialPasses = 2,
+      restirGiSpatialNeighbors = 5,
+      restirGiSpatialRadius = 24,
+      restirGiMaxTemporalM = 20,
+      restirGiMaxJacobian = 10.0,
+      _waveCapOverride = 0,
       signal = null,
       onChunkProgress = null,
+      onPreview = null,
     } = opts;
+    const maxBounces = Math.max(1, Number.isFinite(Number(maxBouncesOpt)) ? Math.round(Number(maxBouncesOpt)) : 1);
 
     if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
     this._ensureOutput(width, height);
     const cam = packed.camera;
     const shutterVal = Math.max(0, Math.min(1, Number(cam?.[15]) || 0));
     const { refitted } = this.uploadScene(packed, shutterVal);
+    if (this._lastUploadRecord && this._lastUploadRecord.packed === packed) {
+      this._lastUploadRecord.consumed = true;
+    }
 
-    // Pack Trace Uniforms (224 bytes, including chunk + extra emissive/prevTri slots)
-    const uBuf = new ArrayBuffer(224);
+    const integrator = (integratorOpt === 'megakernel' && !this._hasAnyVm) || !this._wfPipelines
+      ? 'megakernel'
+      : 'wavefront';
+    this._lastIntegrator = integrator;
+
+    // Pack Trace Uniforms (240 bytes, including chunk, emissive/prevTri slots & sceneEps)
+    const uBuf = new ArrayBuffer(240);
     const f32 = new Float32Array(uBuf);
     const u32 = new Uint32Array(uBuf);
-    const prev = this._prevCam || cam;
+    const usePrevCam = Boolean(temporal && this._prevCam);
+    const prev = usePrevCam ? this._prevCam : cam;
     const ep = packed.env.params;
     const toneMode = encodeTonemapMode(tonemap, tonemapLook);
 
@@ -2238,46 +3402,118 @@ export class WebGPUPathTracer {
     f32.set([cam[6], cam[7], cam[8], cam[14]], 8);
     f32.set([cam[9], cam[10], cam[11], cam[15]], 12);
     // 4..7: prevCam + adaptiveThreshold + bgMode
-    f32.set([prev[0], prev[1], prev[2], this._prevCam ? 1 : 0], 16);
+    f32.set([prev[0], prev[1], prev[2], usePrevCam ? 1 : 0], 16);
     f32.set([prev[3], prev[4], prev[5], exposure], 20);
     f32.set([prev[6], prev[7], prev[8], adaptiveThreshold], 24);
     f32.set([prev[9], prev[10], prev[11], ep[11]], 28);
     // 8..9: bgColor + envIntensity, miscF (envRot, clamp, hasEnvCdf, frameIdx)
     f32.set([ep[12], ep[13], ep[14], ep[0]], 32);
     f32.set([ep[1], clamp, this._hasEnvCdf ? 1 : 0, this._frameCounter], 36);
-    // 10..11: dims & counts (u32), 13: extra (emissiveCount, emissiveTexW, hasPrevTris, prevTriTexW)
+    // 10..11: dims & counts (u32), 13: extra, 14: miscF2 (sceneEps)
     u32.set([width, height, samples, maxBounces], 40);
     u32.set([seed >>> 0, Math.floor((packed.lights?.length || 0) / 16), packed.env?.w || 0, packed.env?.h || 0], 44);
     u32.set([this._emissiveCount, this._emissiveTexW, this._hasPrevTris ? 1 : 0, this._prevTriTexW], 52);
+    const tlasMode = this._sceneEmpty ? -1 : (this._hasTlas ? 1 : 0);
+    f32.set([this._sceneEps || 1e-5, tlasMode, this._instPerRow || 1, 1], 56);
 
     const wx = Math.ceil(width / 8);
     const wy = Math.ceil(height / 8);
-
-    // 1. TDR-Safe Progressive Chunked Path Trace Compute Passes
-    const traceBG = this.device.createBindGroup({
-      layout: this._tracePipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this._buffers.uniform } },
-        { binding: 1, resource: { buffer: this._buffers.bvhNodes } },
-        { binding: 2, resource: { buffer: this._buffers.triGeom } },
-        { binding: 3, resource: { buffer: this._buffers.triAttr } },
-        { binding: 4, resource: { buffer: this._buffers.materials } },
-        { binding: 5, resource: { buffer: this._buffers.lights } },
-        { binding: 6, resource: { buffer: this._buffers.accum } },
-        { binding: 7, resource: { buffer: this._buffers.gbuf } },
-        { binding: 8, resource: { buffer: this._buffers.stateBuf } },
-        { binding: 9, resource: { buffer: this._buffers.texRects } },
-        { binding: 10, resource: this._textures.atlas.createView() },
-        { binding: 11, resource: this._sampler },
-        { binding: 12, resource: this._textures.env.createView() },
-        { binding: 13, resource: this._textures.envCdf.createView() },
-        { binding: 14, resource: this._textures.envRowCdf.createView() },
-        { binding: 15, resource: this._textures.emissive.createView() },
-        { binding: 16, resource: this._textures.prevTri.createView() },
-      ],
-    });
-
+    const nPix = width * height;
     const schedule = computeChunkSchedule(samples, samplesPerChunk);
+
+    let traceBG = null;
+    let wfBindGroups = null;
+    let restirBindGroups = null;
+    let giBindGroups = null;
+    let wfWaveCap = 0;
+    let wfStepAlign = 256;
+    let restirParamAlign = 256;
+    let giParamAlign = 256;
+    const numAnalyticLights = Math.floor((packed.lights?.length || 0) / 16);
+    const hasAnalyticLights = numAnalyticLights > 0;
+    const hasEmissiveLights = this._emissiveCount > 0;
+    const hasHdriLights = Boolean(this._hasEnvCdf && (ep?.[0] || 0) > 0);
+    const maxSbb = this.device?.limits?.maxStorageBufferBindingSize || (128 * 1024 * 1024);
+    const restirDiActive = Boolean(
+      this._restirPipelines &&
+      shouldEnableRestirDi({
+        integrator,
+        restirDiOpt: restirDi,
+        numAnalytic: numAnalyticLights,
+        numEmissive: this._emissiveCount,
+        aperture: cam[12],
+        shutter: shutterVal,
+        pixelCount: nPix,
+        maxStorageBindingSize: maxSbb,
+      })
+    );
+    const restirGiActive = Boolean(
+      this._restirGiPipelines &&
+      shouldEnableRestirGi({
+        integrator,
+        restirGiOpt: restirGi,
+        maxBounces,
+        aperture: cam[12],
+        shutter: shutterVal,
+        pixelCount: nPix,
+        maxStorageBindingSize: maxSbb,
+      })
+    );
+    const enableTemporalRestir = Boolean(restirDiActive && temporal && this._hasPrevRestir && usePrevCam);
+    const enableTemporalGi = Boolean(restirGiActive && temporal && this._hasPrevGi && usePrevCam);
+    const clampedRestirSpatial = Math.max(0, Math.min(2, Math.round(Number(restirSpatialPasses) || 0)));
+    const clampedGiSpatial = Math.max(0, Math.min(2, Math.round(Number(restirGiSpatialPasses) || 0)));
+    const restirFinalBank = ((enableTemporalRestir ? 1 : 0) + clampedRestirSpatial) & 1;
+    const restirDirectBank = restirFinalBank ^ 1;
+    const giFlagBit = restirGiActive ? 4 : 0;
+    const chunkRestirFlags = (restirDiActive ? (1 | (restirDirectBank << 1)) : 0) | giFlagBit;
+
+    if (integrator === 'wavefront') {
+      wfWaveCap = computeWaveTileCap(nPix, maxSbb, _waveCapOverride);
+      const maxBatchSpp = schedule.reduce((m, c) => Math.max(m, c.sampleEnd - c.sampleStart), 1);
+      wfStepAlign = this._ensureWavefrontBuffers(wfWaveCap, maxBatchSpp, maxBounces);
+      if (restirDiActive) {
+        restirParamAlign = this._ensureRestirBuffers(nPix, clampedRestirSpatial);
+        restirBindGroups = this._createRestirBindGroups();
+      }
+      if (restirGiActive) {
+        giParamAlign = this._ensureRestirGiBuffers(nPix, clampedGiSpatial);
+        giBindGroups = this._createRestirGiBindGroups();
+      }
+      wfBindGroups = this._createWavefrontBindGroups();
+    } else {
+      // Megakernel fallback bind group (lazy-compiled only for legacy non-VM parity paths)
+      await this._ensureTracePipeline();
+      traceBG = this.device.createBindGroup({
+        layout: this._tracePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this._buffers.uniform } },
+          { binding: 1, resource: { buffer: this._buffers.bvhNodes } },
+          { binding: 2, resource: { buffer: this._buffers.triGeom } },
+          { binding: 3, resource: { buffer: this._buffers.triAttr } },
+          { binding: 4, resource: { buffer: this._buffers.materials } },
+          { binding: 5, resource: { buffer: this._buffers.lights } },
+          { binding: 6, resource: { buffer: this._buffers.accum } },
+          { binding: 7, resource: { buffer: this._buffers.gbuf } },
+          { binding: 8, resource: { buffer: this._buffers.stateBuf } },
+          { binding: 9, resource: { buffer: this._buffers.texRects } },
+          { binding: 10, resource: this._textures.texArr0.createView({ dimension: '2d-array' }) },
+          { binding: 11, resource: this._sampler },
+          { binding: 12, resource: this._textures.env.createView() },
+          { binding: 13, resource: this._textures.envCdf.createView() },
+          { binding: 14, resource: this._textures.envRowCdf.createView() },
+          { binding: 15, resource: this._textures.emissive.createView() },
+          { binding: 16, resource: this._textures.prevTri.createView() },
+          { binding: 17, resource: this._textures.texArr1.createView({ dimension: '2d-array' }) },
+          { binding: 18, resource: this._textures.texArr2.createView({ dimension: '2d-array' }) },
+          { binding: 19, resource: this._clampSampler },
+          { binding: 20, resource: this._repeatClampSampler },
+          { binding: 21, resource: this._clampRepeatSampler },
+          { binding: 22, resource: this._textures.instTex.createView() },
+        ],
+      });
+    }
+
     for (let ci = 0; ci < schedule.length; ci++) {
       if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
       if (this._deviceLost) {
@@ -2285,21 +3521,199 @@ export class WebGPUPathTracer {
       }
       const ch = schedule[ci];
       const flags = (ch.isFirst ? 1 : 0) | (ch.isLast ? 2 : 0);
-      u32.set([ch.sampleStart, ch.sampleEnd, flags, 0], 48);
+      const startTemporal = Boolean(enableTemporalRestir && ch.sampleStart === 0);
+      const startFinalBank = ((startTemporal ? 1 : 0) + clampedRestirSpatial) & 1;
+      const chunkStartRestirFlags = (restirDiActive ? (1 | ((startFinalBank ^ 1) << 1)) : 0) | giFlagBit;
+      u32.set([ch.sampleStart, ch.sampleEnd, flags, chunkStartRestirFlags], 48);
       this.device.queue.writeBuffer(this._buffers.uniform, 0, uBuf);
 
-      const chunkEnc = this.device.createCommandEncoder();
-      const tracePass = chunkEnc.beginComputePass();
-      tracePass.setPipeline(this._tracePipeline);
-      tracePass.setBindGroup(0, traceBG);
-      tracePass.dispatchWorkgroups(wx, wy);
-      tracePass.end();
-      this.device.queue.submit([chunkEnc.finish()]);
-      await this.device.queue.onSubmittedWorkDone();
+      if (integrator === 'wavefront' && (restirDiActive || restirGiActive)) {
+        for (let s = ch.sampleStart; s < ch.sampleEnd; s++) {
+          if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
+          if (this._deviceLost) {
+            throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device lost mid-sample');
+          }
+          const enableTemporalSample = Boolean(enableTemporalRestir && s === 0);
+          const enableTemporalGiSample = Boolean(enableTemporalGi && s === 0);
+          const sampleFinalBank = ((enableTemporalSample ? 1 : 0) + clampedRestirSpatial) & 1;
+          const sampleDirectBank = sampleFinalBank ^ 1;
+          const sampleRestirFlags = (restirDiActive ? (1 | (sampleDirectBank << 1)) : 0) | giFlagBit;
+          if (u32[51] !== sampleRestirFlags) {
+            u32[51] = sampleRestirFlags;
+            this.device.queue.writeBuffer(this._buffers.uniform, 0, uBuf);
+          }
+
+          if (restirDiActive) {
+            const restirEnc = this.device.createCommandEncoder();
+            encodeRestirDiSample({
+              device: this.device,
+              enc: restirEnc,
+              pipelines: this._restirPipelines,
+              bindGroups: restirBindGroups,
+              paramUniformBuf: this._buffers.restirParam,
+              paramAlign: restirParamAlign,
+              width,
+              height,
+              sampleIdx: s,
+              isFirstSample: Boolean(ch.isFirst && s === ch.sampleStart),
+              enableTemporal: enableTemporalSample,
+              savePrev: Boolean(temporal && ch.isLast && s === ch.sampleEnd - 1),
+              prevCam: prev,
+              hasAnalytic: hasAnalyticLights,
+              hasEmissive: hasEmissiveLights,
+              candidates: restirCandidates,
+              spatialPasses: clampedRestirSpatial,
+              spatialNeighbors: restirSpatialNeighbors,
+              spatialRadius: restirSpatialRadius,
+              maxBounces,
+              frameSeed: (temporal ? (this._frameCounter >>> 0) : (seed >>> 0)),
+            });
+            this.device.queue.submit([restirEnc.finish()]);
+          }
+
+          for (let tileStart = 0; tileStart < nPix; tileStart += wfWaveCap) {
+            if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
+            if (this._deviceLost) {
+              throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device lost mid-tile');
+            }
+            const tileCount = Math.min(wfWaveCap, nPix - tileStart);
+            const tileEnc = this.device.createCommandEncoder();
+            encodeWavefrontTileChunk({
+              device: this.device,
+              enc: tileEnc,
+              pipelines: this._wfPipelines,
+              bindGroups: wfBindGroups,
+              wfIndirectBuf: this._buffers.wfIndirect,
+              stepUniformBuf: this._buffers.wfStep,
+              stepAlign: wfStepAlign,
+              tileStart,
+              tileCount,
+              waveCap: wfWaveCap,
+              sampleStart: s,
+              sampleEnd: s + 1,
+              maxBounces,
+              isFirstChunk: Boolean(ch.isFirst && s === ch.sampleStart),
+              isLastChunk: Boolean(ch.isLast && s === ch.sampleEnd - 1),
+              hasAnalytic: hasAnalyticLights,
+              hasEmissive: hasEmissiveLights,
+              hasHdri: hasHdriLights,
+              giCapturePipe: restirGiActive ? this._restirGiPipelines.wfGiCapture : null,
+              giCaptureBG: restirGiActive ? giBindGroups.captureBG : null,
+            });
+            this.device.queue.submit([tileEnc.finish()]);
+            await this.device.queue.onSubmittedWorkDone();
+          }
+
+          if (restirGiActive) {
+            if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
+            if (this._deviceLost) {
+              throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device lost mid-gi');
+            }
+            const giEnc = this.device.createCommandEncoder();
+            encodeRestirGiSample({
+              device: this.device,
+              enc: giEnc,
+              pipelines: this._restirGiPipelines,
+              bindGroups: giBindGroups,
+              paramUniformBuf: this._buffers.giParam,
+              paramAlign: giParamAlign,
+              width,
+              height,
+              sampleIdx: s,
+              isFirstSample: Boolean(ch.isFirst && s === ch.sampleStart),
+              isFinalSample: Boolean(ch.isLast && s === ch.sampleEnd - 1),
+              enableTemporal: enableTemporalGiSample,
+              savePrev: Boolean(temporal && ch.isLast && s === ch.sampleEnd - 1),
+              prevCam: prev,
+              spatialPasses: clampedGiSpatial,
+              spatialNeighbors: restirGiSpatialNeighbors,
+              spatialRadius: restirGiSpatialRadius,
+              maxBounces,
+              frameSeed: (temporal ? (this._frameCounter >>> 0) : (seed >>> 0)),
+              maxTemporalM: restirGiMaxTemporalM,
+              maxJacobian: restirGiMaxJacobian,
+            });
+            this.device.queue.submit([giEnc.finish()]);
+            await this.device.queue.onSubmittedWorkDone();
+          }
+        }
+      } else if (integrator === 'wavefront') {
+        for (let tileStart = 0; tileStart < nPix; tileStart += wfWaveCap) {
+          if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
+          if (this._deviceLost) {
+            throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device lost mid-tile');
+          }
+          const tileCount = Math.min(wfWaveCap, nPix - tileStart);
+          const tileEnc = this.device.createCommandEncoder();
+          encodeWavefrontTileChunk({
+            device: this.device,
+            enc: tileEnc,
+            pipelines: this._wfPipelines,
+            bindGroups: wfBindGroups,
+            wfIndirectBuf: this._buffers.wfIndirect,
+            stepUniformBuf: this._buffers.wfStep,
+            stepAlign: wfStepAlign,
+            tileStart,
+            tileCount,
+            waveCap: wfWaveCap,
+            sampleStart: ch.sampleStart,
+            sampleEnd: ch.sampleEnd,
+            maxBounces,
+            isFirstChunk: ch.isFirst,
+            isLastChunk: ch.isLast,
+            hasAnalytic: hasAnalyticLights,
+            hasEmissive: hasEmissiveLights,
+            hasHdri: hasHdriLights,
+          });
+          this.device.queue.submit([tileEnc.finish()]);
+          await this.device.queue.onSubmittedWorkDone();
+        }
+      } else {
+        const chunkEnc = this.device.createCommandEncoder();
+        const tracePass = chunkEnc.beginComputePass();
+        tracePass.setPipeline(this._tracePipeline);
+        tracePass.setBindGroup(0, traceBG);
+        tracePass.dispatchWorkgroups(wx, wy);
+        tracePass.end();
+        this.device.queue.submit([chunkEnc.finish()]);
+        await this.device.queue.onSubmittedWorkDone();
+      }
 
       if (typeof onChunkProgress === 'function') {
         try {
           onChunkProgress({ samplesDone: ch.sampleEnd, samplesTarget: samples, chunkIndex: ci, chunkCount: schedule.length });
+        } catch (_) {}
+      }
+      if (typeof onPreview === 'function' && !ch.isLast) {
+        const previewU = new ArrayBuffer(32);
+        new Uint32Array(previewU, 0, 4).set([width, height, toneMode, 1]);
+        new Float32Array(previewU, 16, 4).set([exposure, 0, 0, 0]);
+        this.device.queue.writeBuffer(this._buffers.blitUniform, 0, previewU);
+        const pBlitBG = this.device.createBindGroup({
+          layout: this._blitPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this._buffers.blitUniform } },
+            { binding: 1, resource: { buffer: this._buffers.accum } },
+            { binding: 2, resource: { buffer: this._buffers.stateBuf } },
+          ],
+        });
+        const pEnc = this.device.createCommandEncoder();
+        const pPass = pEnc.beginRenderPass({
+          colorAttachments: [{
+            view: this.ctx.getCurrentTexture().createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+            loadOp: 'clear',
+            storeOp: 'store',
+          }],
+        });
+        pPass.setPipeline(this._blitPipeline);
+        pPass.setBindGroup(0, pBlitBG);
+        pPass.draw(3);
+        pPass.end();
+        this.device.queue.submit([pEnc.finish()]);
+        await this.device.queue.onSubmittedWorkDone();
+        try {
+          onPreview({ canvas: this.canvas, samplesDone: ch.sampleEnd, samplesTarget: samples });
         } catch (_) {}
       }
     }
@@ -2322,12 +3736,12 @@ export class WebGPUPathTracer {
     tf.set([prev[9], prev[10], prev[11], fLen2], 12);
     const doDenoise = Boolean(denoise && denoisePasses > 0);
     tu.set([width, height, this._hasPrevHistory ? 1 : 0, temporal ? 1 : 0], 16);
-    tf.set([0.2, 8.0, doDenoise ? 1.0 : 0.0, 0.0], 20);
+    tf.set([0.2, 8.0, 0.0, 0.0], 20);
     this.device.queue.writeBuffer(this._buffers.temporalUniform, 0, tBuf);
 
     const enc = this.device.createCommandEncoder();
 
-    // 2. SVGF Temporal Reprojection + Moments + Albedo Demodulation (writes denoiseA + curMom)
+    // 2. SVGF Temporal Reprojection + Moments (denoiseA stays modulated HDR radiance)
     const tempBG = this.device.createBindGroup({
       layout: this._temporalPipeline.getBindGroupLayout(0),
       entries: [
@@ -2347,13 +3761,12 @@ export class WebGPUPathTracer {
     tempPass.dispatchWorkgroups(wx, wy);
     tempPass.end();
 
-    // Save temporally-accumulated UN-FILTERED radiance BEFORE spatial À-trous overwrites denoiseA
-    const nPix = width * height;
+    // Save temporally-accumulated UN-FILTERED modulated radiance BEFORE spatial À-trous overwrites denoiseA
     enc.copyBufferToBuffer(this._buffers.denoiseA, 0, this._buffers.prevRad, 0, nPix * 16);
     enc.copyBufferToBuffer(this._buffers.gbuf, 0, this._buffers.prevGbuf, 0, nPix * 64);
     enc.copyBufferToBuffer(this._buffers.curMom, 0, this._buffers.prevMom, 0, nPix * 16);
 
-    // 3. SVGF Variance-Guided Separable À-Trous Passes (ping-pong denoiseA <-> denoiseB)
+    // 3. SVGF Variance-Guided Separable À-Trous Passes (demodulate on p===0, vertical===0; remodulate on final pass)
     let finalBuf = this._buffers.denoiseA;
     if (doDenoise) {
       const nPasses = Math.min(3, denoisePasses);
@@ -2361,8 +3774,9 @@ export class WebGPUPathTracer {
       for (let p = 0; p < nPasses; p++) {
         const step = 1 << p;
         const isLast = p === nPasses - 1;
-        this._dispatchDenoise(enc, this._buffers.denoiseA, this._buffers.denoiseB, width, height, step, 0, scaleInv2, 0.0, wx, wy);
-        this._dispatchDenoise(enc, this._buffers.denoiseB, this._buffers.denoiseA, width, height, step, 1, scaleInv2, isLast ? 1.0 : 0.0, wx, wy);
+        const demod = p === 0 ? 1.0 : 0.0;
+        this._dispatchDenoise(enc, this._buffers.denoiseA, this._buffers.denoiseB, width, height, step, 0, scaleInv2, demod, 0.0, wx, wy);
+        this._dispatchDenoise(enc, this._buffers.denoiseB, this._buffers.denoiseA, width, height, step, 1, scaleInv2, 0.0, isLast ? 1.0 : 0.0, wx, wy);
         scaleInv2 *= 2.8;
       }
       finalBuf = this._buffers.denoiseA;
@@ -2379,6 +3793,7 @@ export class WebGPUPathTracer {
       entries: [
         { binding: 0, resource: { buffer: this._buffers.blitUniform } },
         { binding: 1, resource: { buffer: finalBuf } },
+        { binding: 2, resource: { buffer: this._buffers.stateBuf } },
       ],
     });
 
@@ -2399,18 +3814,27 @@ export class WebGPUPathTracer {
     this.device.queue.submit([enc.finish()]);
     await this.device.queue.onSubmittedWorkDone();
 
-    this._prevCam = new Float32Array(cam);
-    this._hasPrevHistory = true;
+    if (temporal) {
+      this._prevCam = new Float32Array(cam);
+      this._hasPrevHistory = true;
+      this._hasPrevRestir = restirDiActive;
+      this._hasPrevGi = restirGiActive;
+    } else {
+      this._prevCam = null;
+      this._hasPrevHistory = false;
+      this._hasPrevRestir = false;
+      this._hasPrevGi = false;
+    }
     this._frameCounter += 1;
 
-    return { canvas: this.canvas, width, height, refitted };
+    return { canvas: this.canvas, width, height, refitted, integrator, restirDi: restirDiActive, restirGi: restirGiActive };
   }
 
-  _dispatchDenoise(enc, srcBuf, dstBuf, width, height, step, vertical, scaleInv2, remodAlbedo, wx, wy) {
+  _dispatchDenoise(enc, srcBuf, dstBuf, width, height, step, vertical, scaleInv2, demodAlbedo, remodAlbedo, wx, wy) {
     const uBuf = new ArrayBuffer(32);
     new Uint32Array(uBuf, 0, 4).set([width, height, step, vertical]);
-    new Float32Array(uBuf, 16, 4).set([scaleInv2, remodAlbedo, 0, 0]);
-    const passKey = `du_${step}_${vertical}_${remodAlbedo > 0.5 ? 1 : 0}`;
+    new Float32Array(uBuf, 16, 4).set([scaleInv2, remodAlbedo, demodAlbedo, 0]);
+    const passKey = `du_${step}_${vertical}_${demodAlbedo > 0.5 ? 1 : 0}_${remodAlbedo > 0.5 ? 1 : 0}`;
     const du = this._ensureBuffer(passKey, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.device.queue.writeBuffer(du, 0, uBuf);
 
@@ -2441,6 +3865,9 @@ export class WebGPUPathTracer {
     this._buffers = {};
     this._textures = {};
     this._sampler = null;
+    this._clampSampler = null;
+    this._repeatClampSampler = null;
+    this._clampRepeatSampler = null;
     try { this.device?.destroy?.(); } catch (_) {}
     this.device = null;
     this.ctx = null;
@@ -2448,6 +3875,28 @@ export class WebGPUPathTracer {
     this.kernel = null;
     this._prevCam = null;
     this._hasPrevHistory = false;
+    this._hasTlas = false;
+    this._sceneEmpty = false;
+    this._instPerRow = 1;
+    this._blasCache?.clear?.();
+    this._tlasState = null;
+    this._dummyKernelLoaded = false;
+    this._lastUploadRecord = null;
     this._sceneSig = null;
+    this._shaderVmSig = null;
+    this._hasAnyVm = false;
+    this._tracePipeline = null;
+    this._tracePipelinePromise = null;
+    this._wfPipelines = null;
+    this._wfLayouts = null;
+    this._restirPipelines = null;
+    this._restirLayouts = null;
+    this._restirGiPipelines = null;
+    this._restirGiLayouts = null;
+    this._hasPrevRestir = false;
+    this._hasPrevGi = false;
+    this._restirLightSig = null;
+    this._envLightHistorySig = null;
+    this._waveCap = 0;
   }
 }

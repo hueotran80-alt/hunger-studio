@@ -103,6 +103,30 @@ for (const skill of GENERIC_SKILLS) {
   });
 }
 
+await test('Hunger PBR plugin source has a valid manifest, MCP launcher and secret-free connector skill', () => {
+  const root = path.join(ROOT, 'plugins', 'hunger-pbr');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, '.qoder-plugin', 'plugin.json'), 'utf8'));
+  assert.equal(manifest.name, 'hunger-pbr');
+  assert.equal(manifest.skills, './skills/');
+  assert.equal(manifest.mcpServers, './.mcp.json');
+  const mcp = JSON.parse(fs.readFileSync(path.join(root, '.mcp.json'), 'utf8'));
+  assert.equal(mcp.mcpServers['hunger-studio'].command, 'python3');
+  assert.ok(fs.existsSync(path.join(root, 'bin', 'hunger_mcp.py')));
+  const skillPath = path.join(root, 'skills', 'hunger-pbr-connector', 'SKILL.md');
+  const skill = fs.readFileSync(skillPath, 'utf8');
+  assert.ok(skill.startsWith('---\n'));
+  assert.ok(skill.includes('name: hunger-pbr-connector'));
+  assert.ok(skill.includes('studio_material_apply'));
+  assert.ok(!/STUDIO_TOKEN\s*=|sk-[A-Za-z0-9]|\/Users\/trantuan/i.test(skill));
+  const linkRegex = /\[[^\]]+\]\(([^)]+)\)/g;
+  let match;
+  while ((match = linkRegex.exec(skill))) {
+    const target = match[1];
+    if (/^https?:\/\//i.test(target) || target.startsWith('#')) continue;
+    assert.ok(fs.existsSync(path.resolve(path.dirname(skillPath), target.split('#')[0])), `Dead plugin link: ${target}`);
+  }
+});
+
 await test('Project Profile "hung-nghia-gothic-archviz" cleanly composes the generic skill suite', () => {
   const file = path.join(SKILLS_DIR, 'hung-nghia-gothic-archviz', 'SKILL.md');
   assert.ok(fs.existsSync(file), 'Project profile exists');
@@ -185,6 +209,15 @@ await test('Antigravity skills document Round 1-5 invariants (TextureLeaseRegist
   assert.ok(budgetDoc.includes('LIVE_COMMAND_META') && budgetDoc.includes('E_BUSY') && budgetDoc.includes('ALLOWED_NEW_NODE_TYPES'), 'hunger-runtime-budget-agent documents sandbox & export mutex contracts');
   assert.ok(cadDoc.includes('addLoft') && cadDoc.includes('addInstancedMesh') && cadDoc.includes('bakeModifiers'), 'hunger-parametric-cad documents full CAD + modifier rollback');
   assert.ok(lookDoc.includes('setupSunLight') && lookDoc.includes('castShadow: false'), 'hunger-camera-look documents 4K frustum protection');
+  for (const ref of ['optics-composition.md', 'lighting-lookdev.md', 'runtime-capability-matrix.md', 'qa-audit.md']) {
+    assert.ok(fs.existsSync(path.join(SKILLS_DIR, 'hunger-camera-look', 'references', ref)), `hunger-camera-look missing ${ref}`);
+  }
+  assert.ok(lookDoc.includes('E_UNSUPPORTED') && lookDoc.includes('runtime-capability-matrix.md'), 'hunger-camera-look enforces capability gates');
+  assert.ok(lookDoc.includes('distance²') && lookDoc.includes('Daylight Balance Test'), 'hunger-camera-look documents physical light scaling and isolation workflow');
+  assert.ok(lookDoc.includes('studio.configureCamera') && lookDoc.includes('studio.frameCamera'), 'hunger-camera-look documents the public optics and framing APIs');
+  assert.ok(lookDoc.includes('studio.auditExposure') && lookDoc.includes('Exposure QA'), 'hunger-camera-look documents the real-render exposure audit');
+  assert.ok(lookDoc.includes('studio.applyLookDevContract') && lookDoc.includes('lookdev-contract.md'), 'hunger-camera-look documents the shared UI/AI contract');
+  assert.ok(lookDoc.includes('studio.renderLightStudy') && lookDoc.includes('setLightInfluence'), 'hunger-camera-look documents influence overlays and rendered light studies');
 });
 
 await test('Copilot Modular Skill System: 8 domain-agnostic skills, 0 hardcodes, 0 Worker-missing API traps', () => {
@@ -201,6 +234,10 @@ await test('Copilot Modular Skill System: 8 domain-agnostic skills, 0 hardcodes,
     assert.ok(!skill.prompt.includes('createSignTexture'), `Copilot Worker skill ${skill.id} must not cite DOM-only createSignTexture`);
     assert.ok(!skill.prompt.includes('localStorage'), `Copilot Worker skill ${skill.id} must not cite blocked localStorage`);
   }
+  const pbrPrompt = COPILOT_SKILLS.find(skill => skill.id === 'surface-pbr').prompt;
+  assert.ok(pbrPrompt.includes('studio.calibratePBR') && pbrPrompt.includes('studio.validatePBRMaterial'), 'Copilot PBR skill documents the live calibrator/validator contract');
+  const lookPrompt = COPILOT_SKILLS.find(skill => skill.id === 'camera-lighting').prompt;
+  assert.ok(lookPrompt.includes('E_UNSUPPORTED') && lookPrompt.includes('Daylight Balance') && lookPrompt.includes('distance²'), 'Copilot camera skill documents capability gates and disciplined lighting');
 });
 
 await test('Copilot Skill Router routes Vietnamese/English intents, images, pinning & char budget accurately', () => {

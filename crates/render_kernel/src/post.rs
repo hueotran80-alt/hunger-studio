@@ -18,6 +18,18 @@ fn fast_decay(x: f32) -> f32 {
     1.0 / (y2 * y2)
 }
 
+/// Computes inverse squared edge-stopping sigma from sample mean, second luminance moment, and roughness.
+#[inline(always)]
+fn compute_sigma_inv2(dcol: V3, c: V3, l2_sum: f32, rough_sum: f32, inv: f32) -> f32 {
+    let l_mean = c.lum();
+    let l2_mean = l2_sum * inv;
+    let v_raw = (l2_mean - l_mean * l_mean).max(0.0) * inv;
+    let rough = (rough_sum * inv).clamp(0.0, 1.0);
+    let spec_damp = if rough < 0.06 { 0.35 } else { 1.0 };
+    let sigma = ((0.3 * (0.15 + dcol.lum()) + 12.0 * v_raw.sqrt()) * spec_damp).max(0.08);
+    1.0 / (sigma * sigma)
+}
+
 /// Separable (H + V) variance-guided à-trous denoiser.
 /// - Skips pure sky/background pixels (no surface normal) in O(1).
 /// - Uses 5+5 = 10 taps per pass instead of 5x5 = 25 taps (2.5x fewer memory reads).
@@ -28,7 +40,6 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
         return;
     }
     let inv = 1.0 / spp.max(1.0);
-    let inv_sqrt_spp = 1.0 / spp.sqrt().max(1.0);
 
     let mut col: Vec<V3> = Vec::with_capacity(n);
     let mut alb: Vec<V3> = Vec::with_capacity(n);
@@ -43,17 +54,12 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
         let nv = v3(aov[ab + 3], aov[ab + 4], aov[ab + 5]);
         let nv2 = nv.dot(nv);
         if nv2 > 1e-6 {
-            col.push(v3(c.x / (a.x + 0.02), c.y / (a.y + 0.02), c.z / (a.z + 0.02)));
+            let dcol = v3(c.x / (a.x + 0.02), c.y / (a.y + 0.02), c.z / (a.z + 0.02));
+            sigma_inv2.push(compute_sigma_inv2(dcol, c, aov[ab + 6], aov[ab + 7], inv));
+            col.push(dcol);
             alb.push(a);
             nrm.push(nv / nv2.sqrt());
             has_surf.push(1);
-            let l_mean = c.lum();
-            let l2_mean = aov[ab + 6] * inv;
-            let v_raw = (l2_mean - l_mean * l_mean).max(0.0) * inv_sqrt_spp;
-            let rough = (aov[ab + 7] * inv).clamp(0.0, 1.0);
-            let spec_damp = if rough < 0.06 { 0.35 } else { 1.0 };
-            let sigma = ((0.3 * (0.15 + col[i].lum()) + 12.0 * v_raw.sqrt()) * spec_damp).max(0.08);
-            sigma_inv2.push(1.0 / (sigma * sigma));
         } else {
             // Sky / background pixel: preserve exact radiance, skip bilateral passes.
             col.push(c);
@@ -95,7 +101,9 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                 if cnt > 1.5 {
                     let m = s1 / cnt;
                     let v_sp = (s2 / cnt - m * m).max(0.0);
-                    let s = (0.3 * (0.15 + col[ci].lum()) + 12.0 * v_sp.sqrt()).max(0.08);
+                    let rough = (aov[ci * AOV_STRIDE + 7] * inv).clamp(0.0, 1.0);
+                    let spec_damp = if rough < 0.06 { 0.35 } else { 1.0 };
+                    let s = ((0.3 * (0.15 + col[ci].lum()) + 12.0 * v_sp.sqrt()) * spec_damp).max(0.08);
                     sigma_inv2[ci] = sigma_inv2[ci].min(1.0 / (s * s));
                 }
             }
@@ -139,12 +147,12 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                         continue;
                     }
                     let dn = n0.dot(nrm[qi]);
-                    if dn < 0.72 {
+                    if !(dn >= 0.72) {
                         continue;
                     }
                     let da = a0 - alb[qi];
                     let da2 = da.dot(da);
-                    if da2 > 0.16 {
+                    if !(da2 <= 0.16) {
                         continue;
                     }
                     let dn2 = dn * dn;
@@ -188,12 +196,12 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                         continue;
                     }
                     let dn = n0.dot(nrm[qi]);
-                    if dn < 0.72 {
+                    if !(dn >= 0.72) {
                         continue;
                     }
                     let da = a0 - alb[qi];
                     let da2 = da.dot(da);
-                    if da2 > 0.16 {
+                    if !(da2 <= 0.16) {
                         continue;
                     }
                     let dn2 = dn * dn;
@@ -411,7 +419,6 @@ pub fn denoise_prep_rows(
     spp: f32,
 ) {
     let inv = 1.0 / spp.max(1.0);
-    let inv_sqrt_spp = 1.0 / spp.sqrt().max(1.0);
     for y in y0..y1.min(h) {
         let row = y * w;
         for x in 0..w {
@@ -424,25 +431,20 @@ pub fn denoise_prep_rows(
             let o4 = i * 4;
             if nv2 > 1e-6 {
                 let dcol = v3(c.x / (a.x + 0.02), c.y / (a.y + 0.02), c.z / (a.z + 0.02));
-                let l_mean = c.lum();
-                let l2_mean = aov[ab + 6] * inv;
-                let v_raw = (l2_mean - l_mean * l_mean).max(0.0) * inv_sqrt_spp;
-                let rough = (aov[ab + 7] * inv).clamp(0.0, 1.0);
-                let spec_damp = if rough < 0.06 { 0.35 } else { 1.0 };
-                let sigma = ((0.3 * (0.15 + dcol.lum()) + 12.0 * v_raw.sqrt()) * spec_damp).max(0.08);
                 let nn = nv / nv2.sqrt();
                 col_out[o4] = dcol.x;
                 col_out[o4 + 1] = dcol.y;
                 col_out[o4 + 2] = dcol.z;
-                col_out[o4 + 3] = 1.0 / (sigma * sigma);
+                col_out[o4 + 3] = compute_sigma_inv2(dcol, c, aov[ab + 6], aov[ab + 7], inv);
                 alb_out[o4] = a.x;
                 alb_out[o4 + 1] = a.y;
                 alb_out[o4 + 2] = a.z;
                 alb_out[o4 + 3] = accum[o4 + 3] * inv;
+                let rough = (aov[ab + 7] * inv).clamp(0.0, 1.0);
                 nrm_out[o4] = nn.x;
                 nrm_out[o4 + 1] = nn.y;
                 nrm_out[o4 + 2] = nn.z;
-                nrm_out[o4 + 3] = 1.0;
+                nrm_out[o4 + 3] = 1.0 + rough;
             } else {
                 col_out[o4] = c.x;
                 col_out[o4 + 1] = c.y;
@@ -457,6 +459,63 @@ pub fn denoise_prep_rows(
                 nrm_out[o4 + 2] = 0.0;
                 nrm_out[o4 + 3] = 0.0;
             }
+        }
+    }
+}
+
+/// Parallel row-sliced spatial variance boost for low-sample renders (`spp < 2.5`).
+/// Reads 3x3 neighborhood of `col_in` (demodulated RGB) and `nrm`, writing updated `sigma_inv2` in `.w` of `col_out`.
+pub fn denoise_variance_boost_rows(
+    col_in: &[f32],
+    nrm: &[f32],
+    col_out: &mut [f32],
+    w: usize,
+    h: usize,
+    y0: usize,
+    y1: usize,
+) {
+    let wi = w as isize;
+    let hi = h as isize;
+    for y in y0..y1.min(h) {
+        let yi = y as isize;
+        let row = y * w;
+        for x in 0..w {
+            let ci = row + x;
+            let o4 = ci * 4;
+            col_out[o4] = col_in[o4];
+            col_out[o4 + 1] = col_in[o4 + 1];
+            col_out[o4 + 2] = col_in[o4 + 2];
+            let mut sigma_inv2 = col_in[o4 + 3];
+            if nrm[o4 + 3] >= 0.5 {
+                let n0 = v3(nrm[o4], nrm[o4 + 1], nrm[o4 + 2]);
+                let c0 = v3(col_in[o4], col_in[o4 + 1], col_in[o4 + 2]);
+                let xi = x as isize;
+                let (mut s1, mut s2, mut cnt) = (0.0f32, 0.0f32, 0.0f32);
+                for dy in -1..=1 {
+                    let yy = yi + dy;
+                    if yy < 0 || yy >= hi { continue; }
+                    for dx in -1..=1 {
+                        let xx = xi + dx;
+                        if xx < 0 || xx >= wi { continue; }
+                        let q4 = (yy as usize * w + xx as usize) * 4;
+                        if nrm[q4 + 3] >= 0.5 && ((n0.x * nrm[q4] + n0.y * nrm[q4 + 1] + n0.z * nrm[q4 + 2]) > 0.8) {
+                            let l = v3(col_in[q4], col_in[q4 + 1], col_in[q4 + 2]).lum();
+                            s1 += l;
+                            s2 += l * l;
+                            cnt += 1.0;
+                        }
+                    }
+                }
+                if cnt > 1.5 {
+                    let m = s1 / cnt;
+                    let v_sp = (s2 / cnt - m * m).max(0.0);
+                    let rough = (nrm[o4 + 3] - 1.0).clamp(0.0, 1.0);
+                    let spec_damp = if rough < 0.06 { 0.35 } else { 1.0 };
+                    let s = ((0.3 * (0.15 + c0.lum()) + 12.0 * v_sp.sqrt()) * spec_damp).max(0.08);
+                    sigma_inv2 = sigma_inv2.min(1.0 / (s * s));
+                }
+            }
+            col_out[o4 + 3] = sigma_inv2;
         }
     }
 }
@@ -513,12 +572,12 @@ pub fn denoise_step_rows(
                 let q4 = qi * 4;
                 if nrm[q4 + 3] < 0.5 { continue; }
                 let dn = n0.x * nrm[q4] + n0.y * nrm[q4 + 1] + n0.z * nrm[q4 + 2];
-                if dn < 0.72 { continue; }
+                if !(dn >= 0.72) { continue; }
                 let dax = a0.x - alb[q4];
                 let day = a0.y - alb[q4 + 1];
                 let daz = a0.z - alb[q4 + 2];
                 let da2 = dax * dax + day * day + daz * daz;
-                if da2 > 0.16 { continue; }
+                if !(da2 <= 0.16) { continue; }
                 let dn2 = dn * dn;
                 let dn4 = dn2 * dn2;
                 let dn8 = dn4 * dn4;

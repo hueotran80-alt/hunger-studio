@@ -210,7 +210,8 @@ class BlenderApp {
           scene: this.engine.scene,
           camera: this.engine.camera,
           lights: this.engine.lights,
-          renderer: this.engine.renderer
+          renderer: this.engine.renderer,
+          engine: this.engine
         });
         window.environmentStudio = this.environmentStudio;
         this.engine.environmentStudio = this.environmentStudio;
@@ -236,7 +237,7 @@ class BlenderApp {
     try {
       // 11. Initialize PBR Material Studio
       if (this.engine) {
-        this.materialStudio = new MaterialStudio({ scene: this.engine.scene, THREE });
+        this.materialStudio = new MaterialStudio({ scene: this.engine.scene, sceneManager: this.sceneManager, THREE });
         window.materialStudio = this.materialStudio;
       }
     } catch (e) {
@@ -1706,14 +1707,46 @@ class BlenderApp {
     }
 
     const tabs = document.querySelectorAll('.dock-tab');
+    const activateTab = (tab) => {
+      tabs.forEach(t => {
+        const isTarget = t === tab;
+        t.classList.toggle('active', isTarget);
+        t.setAttribute('aria-selected', isTarget ? 'true' : 'false');
+      });
+      tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      const paneId = tab.dataset.pane;
+      document.querySelectorAll('.dock-pane').forEach(p => p.classList.remove('active'));
+      document.getElementById(paneId)?.classList.add('active');
+      return paneId;
+    };
     tabs.forEach(tab => {
+      if (!tab.hasAttribute('role')) tab.setAttribute('role', 'tab');
+      if (!tab.hasAttribute('tabindex')) tab.setAttribute('tabindex', '0');
+      if (!tab.hasAttribute('aria-selected')) tab.setAttribute('aria-selected', tab.classList.contains('active') ? 'true' : 'false');
+      if (tab.dataset.pane && !tab.hasAttribute('aria-controls')) tab.setAttribute('aria-controls', tab.dataset.pane);
+      tab.addEventListener('keydown', (e) => {
+        const visibleTabs = [...tabs].filter(t => t.offsetParent !== null);
+        const idx = visibleTabs.indexOf(tab);
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          tab.click();
+          return;
+        }
+        if (!visibleTabs.length || idx === -1) return;
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % visibleTabs.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + visibleTabs.length) % visibleTabs.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = visibleTabs.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          const nextTab = visibleTabs[nextIdx];
+          nextTab.focus();
+          nextTab.click();
+        }
+      });
       tab.addEventListener('click', () => {
-        tabs.forEach(t => t.classList.remove('active'));
-        tab.classList.add('active');
-        tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-        const paneId = tab.dataset.pane;
-        document.querySelectorAll('.dock-pane').forEach(p => p.classList.remove('active'));
-        document.getElementById(paneId)?.classList.add('active');
+        const paneId = activateTab(tab);
 
         if (paneId === 'dock-timeline' && this.timelineUI) {
           setTimeout(() => {

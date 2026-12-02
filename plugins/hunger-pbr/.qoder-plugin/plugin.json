@@ -1,0 +1,9 @@
+{
+  "name": "hunger-pbr",
+  "version": "0.1.0",
+  "description": "Kết nối Qoder agent tới Hunger 3D Studio qua MCP và chuẩn hóa vật liệu PBR web-native bằng calibrator, archetype, texture ingest và LookDev QA.",
+  "author": { "name": "Hunger Studio Team" },
+  "keywords": ["qoder-plugin", "hunger", "3d", "pbr", "mcp", "materials"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

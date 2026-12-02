@@ -2801,6 +2801,7 @@ export class MocapUI {
         camera,
         rasterRenderer: engine.rasterRenderer || null,
         timeline: mocapTimeline,
+        engineInstance: engine,
       });
 
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);

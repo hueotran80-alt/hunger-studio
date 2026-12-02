@@ -556,12 +556,13 @@
 
       win.sceneManager.select(lamp);
       await sleep(80);
-      if (!lamp.userData.lightHelper.visible) throw new Error('gizmo đèn không hiện khi chọn');
+      if (!lamp.userData.lightHelper.visible || !lamp.userData.lightHelperSelected) throw new Error('gizmo đèn không đánh dấu chọn khi chọn');
       win.sceneManager.select(cam);
       await sleep(80);
       const entry = win.cameraManager.cameras.find((e) => e.group === cam);
       if (!entry?.helper?.visible) throw new Error('frustum camera không hiện khi chọn');
-      if (lamp.userData.lightHelper.visible) throw new Error('gizmo đèn vẫn hiện sau khi bỏ chọn');
+      const halo = lamp.userData.lightHelper.children.find((c) => c.userData?.isLightSelectionHalo);
+      if (lamp.userData.lightHelperSelected || halo?.visible) throw new Error('halo chọn đèn vẫn hiện sau khi bỏ chọn');
 
       const data = JSON.parse(win.app.exporter.exportProjectJSON({ download: false }));
       const leaked = [];

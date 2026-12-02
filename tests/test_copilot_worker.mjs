@@ -24,6 +24,7 @@ const workerCode = [
     .replace("from '../core/pbr-preset-defs.js'", `from '${pathToFileURL(resolve('js/core/pbr-preset-defs.js')).href}'`)
     .replace("from '../core/geometry/parametric-cad.js'", `from '${pathToFileURL(resolve('js/core/geometry/parametric-cad.js')).href}'`)
     .replace("from '../core/scene-budget.js'", `from '${pathToFileURL(resolve('js/core/scene-budget.js')).href}'`)
+    .replace("from '../core/pbr-calibrator.js'", `from '${pathToFileURL(resolve('js/core/pbr-calibrator.js')).href}'`)
     .replace(/\bself\b/g, 'globalThis')
     .replace('const send = globalThis.postMessage.bind(globalThis);', 'const send = message => parentPort.postMessage(message);'),
   "parentPort.on('message', data => globalThis.onmessage({ data }));",
@@ -249,6 +250,10 @@ await test('Worker createPBRMaterial applies real presets/aliases and createArti
     const goldAlias = studio.createPBRMaterial('gold', { roughness: 0.22 });
     const glass = studio.createPBRMaterial('glass_crystal');
     const velvet = studio.createPBRMaterial('velvet');
+    const calibrated = studio.calibratePBR({ baseColor: '#f7cfbf', metalness: 0.85, roughness: 0.25, ior: 1.5 });
+    const calibratedMaterial = new THREE.MeshPhysicalMaterial({ color: calibrated.spec.baseColor, metalness: calibrated.spec.metalness, roughness: calibrated.spec.roughness, ior: calibrated.spec.ior });
+    const calibratedCube = studio.addCube({ name: 'CalibratedCube', material: calibratedMaterial });
+    const qa = studio.validatePBRMaterial(calibratedCube);
     const actor = studio.createArticulatedActor({ name: 'WorkerHero', hasJacketLayer: true });
     actor.leftArm.shoulder.rotation.z = 0.5;
     actor.rightArm.elbow.rotation.x = -0.3;
@@ -263,6 +268,10 @@ await test('Worker createPBRMaterial applies real presets/aliases and createArti
       glassTransmission: glass.transmission,
       glassIor: glass.ior,
       velvetSheen: velvet.sheen,
+      calibratedMetalness: calibrated.spec.metalness,
+      calibratedOk: calibrated.ok,
+      calibratedQaOk: qa.ok,
+      calibratedQaChecks: qa.checks,
       hasLeftArm: Boolean(actor.leftArm?.shoulder?.isObject3D && actor.leftArm?.elbow?.isObject3D && actor.leftArm?.hand?.isMesh),
       hasRightArm: Boolean(actor.rightArm?.shoulder?.isObject3D && actor.rightArm?.elbow?.isObject3D && actor.rightArm?.hand?.isMesh),
       jacketName: actor.jacketGroup?.name || null,
@@ -271,7 +280,7 @@ await test('Worker createPBRMaterial applies real presets/aliases and createArti
     };
   `);
   assert.equal(result.value.goldHex, 0xffd700);
-  assert.equal(result.value.goldMetalness, 0.95);
+  assert.equal(result.value.goldMetalness, 1);
   assert.equal(result.value.goldRoughness, 0.15);
   assert.equal(result.value.aliasHex, 0xffd700);
   assert.equal(result.value.aliasRoughness, 0.22);
@@ -279,6 +288,10 @@ await test('Worker createPBRMaterial applies real presets/aliases and createArti
   assert.equal(result.value.glassTransmission, 0.98);
   assert.equal(result.value.glassIor, 1.52);
   assert.equal(result.value.velvetSheen, 1.0);
+  assert.equal(result.value.calibratedMetalness, 1);
+  assert.equal(result.value.calibratedOk, true);
+  assert.equal(result.value.calibratedQaOk, true);
+  assert.ok(result.value.calibratedQaChecks >= 10);
   assert.equal(result.value.hasLeftArm, true);
   assert.equal(result.value.hasRightArm, true);
   assert.equal(result.value.jacketName, 'WorkerHero_Jacket');
@@ -375,6 +388,20 @@ await test('Live command payloads are allowlisted facades with serializable obje
   assert.deepEqual(result.commands.map((command) => command.method), ['studio.enterEditMode', 'studio.setShadingMode']);
   assert.equal(result.commands[0].args[0].__copilotObject, validateScenePayload(payload).scene.children[0].uuid);
   assert.equal(result.commands[1].args[0], 'material');
+});
+
+await test('Look-Dev Contract live command dùng chung preset cho AI', async () => {
+  const { payload } = fixtureScene();
+  const result = await runWorker(`
+    studio.applyLookDevContract('archviz_day', { audit: false });
+    studio.setLightInfluence('lgt_key', true);
+    studio.isolateLight('lgt_key', true);
+    return 'queued';
+  `, { scene: payload });
+  assert.deepEqual(result.commands.map((command) => command.method), ['studio.applyLookDevContract', 'studio.setLightInfluence', 'studio.isolateLight']);
+  assert.equal(result.commands[0].args[0], 'archviz_day');
+  assert.equal(result.commands[0].args[1].audit, false);
+  assert.equal(result.commands[1].args[0], 'lgt_key');
 });
 
 await test('Worker preserves parameterized geometry buffers and restores original resources', () => {

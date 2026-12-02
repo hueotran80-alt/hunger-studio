@@ -82,15 +82,77 @@ const region = { anyOf: [
 ], description: '3D face-region descriptor or selection returned by uv.selectRegion; not a rectangle in UV space.' };
 const pbr = obj({
   baseColor: color, emissive: color, metalness: bounded(0, 1, 'Metallic fraction.'), roughness: bounded(0, 1, 'Roughness.'),
-  emissiveIntensity: { type: 'number', minimum: 0 }, clearcoat: bounded(0, 1, 'Clearcoat amount.'), clearcoatRoughness: bounded(0, 1, 'Clearcoat roughness.'),
-  transmission: bounded(0, 1, 'Transmission amount.'), ior: bounded(1, 2.333, 'Index of refraction.'),
-  sheen: bounded(0, 1, 'Sheen amount.'), sheenRoughness: bounded(0, 1, 'Sheen roughness.'), opacity: bounded(0, 1, 'Opacity; transparency is derived automatically.')
+  emissiveIntensity: { type: 'number', minimum: 0 }, specularIntensity: bounded(0, 1, 'Specular intensity; prefer IOR to avoid double attenuation.'),
+  clearcoat: bounded(0, 1, 'Clearcoat amount.'), clearcoatRoughness: bounded(0, 1, 'Clearcoat roughness.'),
+  transmission: bounded(0, 1, 'Transmission amount.'), ior: bounded(1, 2.5, 'Index of refraction.'),
+  sheen: bounded(0, 1, 'Sheen amount.'), sheenRoughness: bounded(0, 1, 'Sheen roughness.'), sheenColor: color,
+  opacity: bounded(0, 1, 'Opacity; transparency is derived automatically.')
 }, [], 'Supported agent PBR patch keys; baseColor is used instead of Three.js color.');
+const pbrSpec = obj({
+  baseColor: color, colorLinear: vector(3, 'Linear RGB; takes precedence over baseColor.'),
+  metalness: bounded(0, 1, 'Metallic fraction; pure materials normalize to 0 or 1.'), roughness: bounded(0, 1, 'Roughness.'),
+  ior: bounded(1, 2.5, 'Index of refraction.'), specularIntensity: bounded(0, 1, 'Optional specular intensity; do not combine with non-default IOR to reproduce the same F0.'),
+  opacity: bounded(0, 1, 'Opacity.'), transparent: bool('Explicit transparency; otherwise derived from opacity.'),
+  emissive: color, emissiveIntensity: { type: 'number', minimum: 0 },
+  clearcoat: bounded(0, 1, 'Clearcoat amount.'), clearcoatRoughness: bounded(0, 1, 'Clearcoat roughness.'),
+  transmission: bounded(0, 1, 'Transmission amount.'), sheen: bounded(0, 1, 'Sheen amount.'),
+  sheenRoughness: bounded(0, 1, 'Sheen roughness.'), sheenColor: color
+}, [], 'Full calibrated PBR specification. Unsupported Blender-only layers are rejected rather than emulated.');
+const pbrCalibrationOptions = obj({
+  albedoPolicy: en(['realtime', 'photoreal'], 'Albedo validation policy; both use the supplied 30–240 sRGB envelope.'),
+  allowLayeredMetalness: bool('Allow intermediate metalness only for an explicit layered mask.')
+});
+const pbrApplyOptions = obj({
+  ...pbrCalibrationOptions.properties,
+  slotIndex: { type: 'integer', minimum: 0, description: 'Optional material slot; omitted patches every slot.' },
+  materialName: { ...str('Optional material name.'), minLength: 1, maxLength: 200 }
+});
+const pbrValidateOptions = obj({
+  ...pbrCalibrationOptions.properties,
+  maxTextureSize: { type: 'integer', minimum: 64, maximum: 4096, description: 'Maximum accepted texture dimension; default 2048.' }
+});
+const ingestOptions = obj({
+  uvChannel: channel, wrap: en(['repeat', 'clamp', 'mirror'], 'Wrapping mode.'),
+  repeat: vector(2, 'UV repeat.'), offset: vector(2, 'UV offset.'), rotation: num('Texture rotation radians; normal maps must remain zero.'),
+  flipY: bool('Vertical flip.'), normalConvention: en(['opengl', 'directx'], 'DirectX inverts the green channel.'),
+  roughnessMode: en(['roughness', 'glossiness'], 'Glossiness is inverted to roughness.'), bumpScale: bounded(0, 10, 'Height-to-bump strength.'),
+  slotIndex: { type: 'integer', minimum: 0 }, materialName: { ...str('Optional material name.'), minLength: 1, maxLength: 200 }
+});
+const textureSet = obj({
+  baseColor: { type: ['string', 'null'] }, normal: { type: ['string', 'null'] }, roughness: { type: ['string', 'null'] },
+  metalness: { type: ['string', 'null'] }, ao: { type: ['string', 'null'] }, emissive: { type: ['string', 'null'] }, height: { type: ['string', 'null'] }
+}, [], 'Map slot to registered textureId; null removes that map.');
 const assetTypes = ['auto', 'glb', 'gltf', 'fbx', 'obj', 'stl', 'ply', 'hdr', 'exr', 'texture'];
 const importOptions = obj({ type: en(assetTypes, 'Explicit type or auto inference.'), name: str('Imported root name.'),
   position: vector(3, 'Root position.'), scale: scalarVector(3, 'Root scale.'), colorSpace: en(['srgb', 'linear'], 'For image assets.'), onProgress: callback
 });
 const approve = obj({ confirm: bool('Request trusted user approval; never a confirmation bypass.') });
+const vec3OrObj = description => ({
+  anyOf: [
+    vector(3, description),
+    obj({ x: num('X coordinate.'), y: num('Y coordinate.'), z: num('Z coordinate.') }, ['x', 'y', 'z'], description)
+  ],
+  description
+});
+const cameraOpticsFields = {
+  focalLength: bounded(8, 300, 'Focal length in millimeters (8–300 mm).'),
+  focalLengthMm: bounded(8, 300, 'Alias for focalLength in millimeters.'),
+  fov: bounded(1, 150, 'Vertical field of view in degrees (used when focalLength is omitted).'),
+  sensorWidth: bounded(1, 100, 'Sensor width in millimeters; default 36.'),
+  sensorWidthMm: bounded(1, 100, 'Alias for sensorWidth in millimeters.'),
+  sensorHeight: bounded(1, 100, 'Sensor height in millimeters; default 24.'),
+  sensorHeightMm: bounded(1, 100, 'Alias for sensorHeight in millimeters.'),
+  sensorFit: en(['vertical', 'horizontal', 'auto'], 'Sensor fit mode; default vertical.'),
+  shiftX: bounded(-1, 1, 'Horizontal lens shift (-1..1).'),
+  shiftY: bounded(-1, 1, 'Vertical lens shift (-1..1).'),
+  focusDistance: bounded(0.01, 10000, 'DOF focus distance in scene units.'),
+  apertureFstop: bounded(0, 64, 'Aperture f-stop (0 disables DOF blur).'),
+  dof: bool('Enable depth of field.'),
+  dofEnabled: bool('Alias for dof.'),
+  frameFillRatio: bounded(0.3, 0.95, 'Target framing fill ratio (0.3–0.95).'),
+  near: { type: 'number', exclusiveMinimum: 0, description: 'Near clipping plane (> 0).' },
+  far: { type: 'number', exclusiveMinimum: 0, description: 'Far clipping plane (> near).' }
+};
 
 function definition(id, description, params, args, result, pitfalls, related, extra = {}) {
   const properties = Object.fromEntries(params.map(({ name, required, ...schema }) => [name, schema]));
@@ -121,6 +183,12 @@ export const API_TOOL_DEFS = [
   definition('scene.rename', 'Rename an object while preserving its agentId.', [p('agentId', idSchema), p('name', { ...str('Nonempty name; surrounding whitespace is trimmed.'), minLength: 1, maxLength: 200 })], ['obj_1', 'Hero'], 'Updated compact descriptor.', 'Names are made unique. Name-bound animation tracks can be affected.', ['scene.info', 'undo']),
   definition('scene.delete', 'Delete one scene object and its descendants after user approval.', [p('agentId', idSchema), opt('options', approve)], ['obj_1', { confirm: true }], '{agentId,deleted:true}.', 'Destructive: inspect descendants first. This accepts one id, not an array.', ['scene.tree', 'undo'], { requiresConfirm: true }),
   definition('scene.clear', 'Clear all user scene objects after user approval.', [opt('options', approve)], [{ confirm: true }], '{cleared:true}.', 'Destructive: not a selection or console clear. Helpers are outside agent-visible scope.', ['scene.tree', 'undo'], { requiresConfirm: true }),
+  definition('camera.list', 'List all scene cameras with active/view state, world position, optics and clip planes.', [], [], 'Array of {agentId,name,active,lookingThrough,position,optics,near,far}.', 'Lists persisted scene cameras managed by CameraManager, not the viewport orbit camera.', ['camera.create', 'camera.setActive', 'camera.lookThrough']),
+  definition('camera.create', 'Create a scene camera object with physical lens, sensor, shift, DOF and clip settings.', [opt('options', obj({ name: { ...str('Camera name; default Camera.'), minLength: 1, maxLength: 200 }, position: vec3OrObj('World position [x,y,z] or {x,y,z}.'), target: vec3OrObj('Look-at target [x,y,z] or {x,y,z}.'), makeActive: bool('Make the created camera active; default true.'), ...cameraOpticsFields }, [], 'Camera creation options.'))], [{ name: 'HeroCam', position: [6, 4, 8], target: [0, 1, 0], focalLength: 50 }], '{agentId,name,active,optics}.', 'far must exceed near. Creating a camera records an undoable scene command.', ['camera.list', 'camera.configure', 'camera.frame']),
+  definition('camera.configure', 'Configure lens, sensor, shift, DOF and clip planes on an existing scene camera with undo support.', [p('agentId', idSchema), opt('options', obj({ ...cameraOpticsFields, description: str('Optional undo label.'), recordHistory: bool('Record undo history; default true.') }, [], 'Camera optics and clip patch.'))], ['obj_1', { focalLength: 85, apertureFstop: 2.8, dof: true }], 'Updated configuration {agentId,name,...optics,near,far}.', 'Rejects invalid clip ranges where far <= near or near <= 0. Pass a camera agentId from camera.list.', ['camera.list', 'camera.frame', 'undo']),
+  definition('camera.setActive', 'Set the active scene camera used for rendering and camera view.', [p('agentId', idSchema)], ['obj_1'], '{agentId,name,active:true}.', 'Does not automatically enter look-through view; call camera.lookThrough(agentId) to switch viewport.', ['camera.list', 'camera.lookThrough']),
+  definition('camera.frame', 'Position and aim a scene camera to frame a target object or current selection.', [p('agentId', idSchema), opt('targetId', { anyOf: [idSchema, { type: 'null' }], description: 'Target object agentId; null frames current selection.' }), opt('options', obj({ fillRatio: bounded(0.3, 0.95, 'Target frame fill ratio (0.3–0.95).'), padding: bounded(1, 2, 'Extra distance multiplier (1–2).') }, [], 'Framing options.'))], ['obj_1', 'obj_2', { fillRatio: 0.8 }], '{agentId,name,targetId,position,framed:true}.', 'Ground, sky, camera bodies and helpers are excluded from framing bounds. Fails with E_NOT_FOUND if no frameable target exists.', ['camera.list', 'camera.lookThrough', 'scene.select']),
+  definition('camera.lookThrough', 'Enter look-through view for a scene camera, or pass null to exit back to the viewport camera.', [opt('agentId', { anyOf: [idSchema, { type: 'null' }], description: 'Camera agentId to look through; null exits camera view.' })], ['obj_1'], '{agentId,name,lookingThrough,active:true} or {lookingThrough:null,active:false,exited}.', 'Entering camera view hides the camera body/frustum helper and sets that camera active.', ['camera.list', 'camera.setActive', 'observe.screenshot']),
   definition('assets.importURL', 'Import a model or image asset from a URL.', [p('url', { ...str('HTTP(S), same-origin relative URL, uploaded blob, or bounded PNG/JPEG/WebP data URL.'), minLength: 1 }), opt('options', importOptions)], ['models/model.glb', { type: 'glb', name: 'ImportedModel', scale: 1 }], 'Model handle {assetId,agentId,clips,textures,bones,size}, or image texture handle.', 'External HTTP resources use the server proxy allowlist. Models and batches have 50MB/5000-object limits; onProgress is browser-only.', ['assets.list', 'scene.tree']),
   definition('assets.importFiles', 'Import a browser File array or FileList supplied by the user.', [p('files', files)], [], 'Array of imported asset handles.', 'JSON paths are not File objects. A batch is limited to 50MB; files also provide dependencies to model loaders.', ['assets.pickFile', 'assets.importURL'], { agentCallable: false, browserOnly: true, examples: [{ method: 'assets.importFiles', browserCall: 'const picked = await agent.assets.pickFile({accept:".glb"}); if (picked.ok && picked.data) await agent.assets.importFiles([picked.data]);' }], exampleCall: 'const picked = await agent.assets.pickFile({accept:".glb"}); if (picked.ok && picked.data) await agent.assets.importFiles([picked.data]);' }),
   definition('assets.pickFile', 'Ask the user to choose one local file through a trusted browser gesture.', [opt('options', obj({ accept: str('File accept filter; default common model/image formats.') }))], [{ accept: '.glb,.gltf' }], 'One browser File or null on cancellation.', 'No multiple option is supported. File objects cannot be faithfully serialized over HTTP; prefer importURL for remote automation.', ['assets.importFiles', 'assets.importURL'], { browserOnly: true }),
@@ -128,10 +196,14 @@ export const API_TOOL_DEFS = [
   definition('assets.loadTexture', 'Load and register an image, HDR or EXR texture.', [p('source', { anyOf: [str('URL or image data URL.'), { 'x-js-type': 'File', description: 'Browser File; not JSON serializable.' }] }), opt('options', obj({ type: en(['texture', 'hdr', 'exr', 'auto'], 'Explicit loader type; URL default texture.'), name: str('Texture name.'), colorSpace: en(['srgb', 'linear'], 'Color textures use srgb; data maps use linear.') }))], ['models/albedo.png', { type: 'texture', colorSpace: 'srgb' }], '{textureId,assetId,size:[width,height],format}.', 'GPU maximum texture size and 50MB resource limits apply. Set HDR/EXR type explicitly for URL loads.', ['material.setMap', 'assets.list']),
   definition('assets.delete', 'Delete an asset catalogue entry and its model or unassigned texture.', [p('assetId', str('assetId from assets.list, not textureId.')), opt('options', approve)], ['asset_1', { confirm: true }], '{assetId,deleted:true}.', 'Destructive. Assigned textures cannot be deleted until their scene material maps are removed.', ['assets.list', 'material.setMap'], { requiresConfirm: true }),
   definition('material.create', 'Create a named physical PBR material and register its matId.', [p('name', str('Material name; empty string falls back to Material.')), opt('pbr', pbr)], ['Copper', { baseColor: '#b87333', roughness: 0.3, metalness: 1 }], 'matId string, e.g. mat_1.', 'Pass supported agent PBR keys; color, map and arbitrary Three.js options are not accepted.', ['material.assign', 'material.set']),
+  definition('material.calibrate', 'Normalize and validate a full PBR specification without mutating the scene.', [p('spec', pbrSpec), opt('options', pbrCalibrationOptions)], [{ baseColor: '#f7cfbf', metalness: 0.85, roughness: 0.25, ior: 1.5 }], '{ok,spec,colorLinear,warnings,issues,policy}.', 'Pure metals normalize to metalness 1; error-level albedo issues must be corrected before applySpec.', ['material.applySpec', 'material.validate']),
+  definition('material.validate', 'Validate live material scalars, physical layers, color spaces, UVs and texture budgets.', [p('agentId', idSchema), opt('options', pbrValidateOptions)], ['obj_1'], '{ok,errors,warnings,checks,materials}.', 'Read-only; visual LookDev still requires rendered multi-zoom inspection.', ['material.calibrate', 'scene.info', 'material.listMaps']),
+  definition('material.applySpec', 'Clone and apply one calibrated PBR specification in a single undoable agent transaction.', [p('agentId', idSchema), p('spec', pbrSpec), opt('options', pbrApplyOptions)], ['obj_1', { baseColor: '#f7cfbf', metalness: 1, roughness: 0.25, ior: 1.5 }, { materialName: 'MAT-copper_satin' }], '{agentId,calibration,materials}.', 'Preserves maps and material slots; slotIndex limits the patch. Shared source materials are not mutated.', ['material.calibrate', 'material.validate', 'undo']),
+  definition('material.ingest', 'Attach a texture set with correct color spaces and optional DirectX/glossiness conversion in one transaction.', [p('agentId', idSchema), p('maps', textureSet), opt('options', ingestOptions)], ['obj_1', { baseColor: 'tex_1', normal: 'tex_2', roughness: 'tex_3', ao: 'tex_4' }, { normalConvention: 'directx', repeat: [2, 2] }], '{agentId,maps,materials}; map keys use agent slot names.', 'Normal-map UV rotation must be zero. Pixel conversion requires decodable same-origin image data; AO uses aoMap, not albedo multiplication.', ['assets.loadTexture', 'material.listMaps', 'material.validate']),
   definition('material.assign', 'Assign a registered material to a mesh, replacing its material array.', [p('agentId', idSchema), p('matId', str('Material id returned by material.create.'))], ['obj_1', 'mat_1'], '{agentId,matId}.', 'A mesh id is required. No material slot option is supported; this replaces every material slot.', ['material.create', 'scene.info']),
   definition('material.set', 'Clone and patch every material on a scene mesh.', [p('agentId', idSchema), p('patch', pbr)], ['obj_1', { roughness: 0.4, baseColor: '#ff8800' }], 'Updated material detail array.', 'The first argument is a mesh agentId, not matId. Cloning avoids mutating other meshes sharing the original materials.', ['material.assign', 'scene.info']),
-  definition('material.listMaps', 'Inspect supported texture map slots on a scene mesh.', [p('agentId', idSchema)], ['obj_1'], 'Object mapping baseColor/normal/roughness/metalness/ao/emissive to per-material texture arrays.', 'The first argument is a mesh agentId. Empty slots are null.', ['material.setMap', 'scene.info']),
-  definition('material.setMap', 'Clone mesh materials and attach or remove a texture map.', [p('agentId', idSchema), p('slot', en(['baseColor', 'normal', 'roughness', 'metalness', 'ao', 'emissive'], 'Agent map slot, not raw Three.js map property.')), p('textureId', { type: ['string', 'null'], description: 'Registered texture id; null removes the map.' }), opt('options', obj({ uvChannel: channel, wrap: en(['repeat', 'clamp', 'mirror'], 'Wrapping mode.'), repeat: vector(2, 'UV repeat.'), offset: vector(2, 'UV offset.'), rotation: num('Texture rotation radians.'), flipY: bool('Vertical flip; default false.') }))], ['obj_1', 'baseColor', 'tex_1', { repeat: [2, 2], wrap: 'repeat', uvChannel: 0 }], '{agentId,slot,textureId}; attached texture is cloned and receives a new textureId.', 'The mesh must have the requested UV channel. Color space is chosen by slot; use baseColor instead of map.', ['assets.loadTexture', 'material.listMaps', 'uv.list']),
+  definition('material.listMaps', 'Inspect supported texture map slots on a scene mesh.', [p('agentId', idSchema)], ['obj_1'], 'Object mapping baseColor/normal/roughness/metalness/ao/emissive/height to per-material texture arrays.', 'The first argument is a mesh agentId. Empty slots are null.', ['material.setMap', 'scene.info']),
+  definition('material.setMap', 'Clone mesh materials and attach or remove a texture map.', [p('agentId', idSchema), p('slot', en(['baseColor', 'normal', 'roughness', 'metalness', 'ao', 'emissive', 'height'], 'Agent map slot, not raw Three.js map property.')), p('textureId', { type: ['string', 'null'], description: 'Registered texture id; null removes the map.' }), opt('options', obj({ uvChannel: channel, wrap: en(['repeat', 'clamp', 'mirror'], 'Wrapping mode.'), repeat: vector(2, 'UV repeat.'), offset: vector(2, 'UV offset.'), rotation: num('Texture rotation radians.'), flipY: bool('Vertical flip; default false.') }))], ['obj_1', 'baseColor', 'tex_1', { repeat: [2, 2], wrap: 'repeat', uvChannel: 0 }], '{agentId,slot,textureId}; attached texture is cloned and receives a new textureId.', 'The mesh must have the requested UV channel. Color space is chosen by slot; use baseColor instead of map.', ['assets.loadTexture', 'material.listMaps', 'uv.list']),
   definition('uv.list', 'Inspect available UV channels and their coordinate bounds on a mesh.', [p('agentId', idSchema)], ['obj_1'], '{meshAgentId,channels:[{channel,attribute,vertices,min,max}]}.', 'No coordinate sampling or limit option is exposed. Only triangle BufferGeometry and channels 0–3 are supported.', ['uv.unwrap', 'scene.info']),
   definition('uv.unwrap', 'Generate and pack smart or cube-projected UV charts.', [p('agentId', idSchema), opt('options', obj({ method: en(['smart', 'cube', 'angle', 'conformal'], 'smart/cube supported; angle/conformal return E_UNSUPPORTED.'), angleLimit: bounded(0, 180, 'Degrees; default 66, smart only.'), margin, channel }))], ['obj_1', { method: 'smart', angleLimit: 66, margin: 0.02, channel: 0 }], 'UV operation summary including charts, packingScale, vertices and faces.', 'Not true angle/conformal unwrapping. Indexed geometry is expanded to independent triangle vertices; cube rejects angleLimit.', ['uv.pack', 'uv.list', 'undo']),
   definition('uv.project', 'Project mesh UVs from a preset, camera direction or explicit direction vector.', [p('agentId', idSchema), opt('options', obj({ from: { anyOf: [en(['front', 'back', 'left', 'right', 'top', 'bottom', 'camera'], 'Projection direction; default front.'), vector(3, 'Nonzero direction.')] }, channel, scale: scalarVector(2, 'UV scale.'), offset: vector(2, 'UV offset.') }))], ['obj_1', { from: 'camera', channel: 0, scale: [1, 1], offset: [0, 0] }], 'Projection summary with meshAgentId, channel, from, scale and offset.', 'Camera mode projects world coordinates orthographically along camera direction, not a perspective screenshot. Other directions use local geometry.', ['scene.focus', 'uv.list', 'undo']),

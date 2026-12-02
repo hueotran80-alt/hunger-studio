@@ -10,6 +10,19 @@ import * as THREE from 'three';
 import { executeProceduralGeneration } from './procedural-texture-worker.js';
 import { textureLeaseRegistry } from './texture-lease-registry.js';
 
+const PROCEDURAL_NON_PIXEL_OPTION_KEYS = new Set([
+  'signal', 'timeoutMs', 'keepRawBuffers',
+  'repeat', 'repeatX', 'repeatY', 'offset', 'offsetX', 'offsetY', 'rotation',
+  'tint', 'color', 'clearcoat', 'clearcoatRoughness', 'normalScale', 'bumpScale',
+  'roughness', 'metalness', 'ior', 'specularIntensity', 'specularColor',
+  'sheen', 'sheenRoughness', 'sheenColor', 'transmission', 'thickness', 'iridescence',
+  'emissive', 'emissiveIntensity', 'opacity', 'transparent', 'alphaTest', 'alphaHash',
+  'flatShading', 'side', 'materialName', 'slotIndex', 'materialIndex', 'recordHistory',
+  'useDiffuseMap', 'useNormalMap', 'useRoughnessMap', 'useBumpMap',
+  'anisotropy', 'envMapIntensity', 'aoMapIntensity', 'displacementScale', 'displacementBias',
+  'pattern', 'resolution', 'size', 'width', 'height', 'name', 'label', 'type',
+]);
+
 export class ProceduralTextureClient {
   /**
    * @param {Object} [options]
@@ -37,13 +50,19 @@ export class ProceduralTextureClient {
           ? new Worker(this.workerUrl, { type: 'module' })
           : new Worker(new URL('./procedural-texture-worker.js', import.meta.url), { type: 'module' });
         this.worker.onmessage = (e) => {
-          const { id, width, height, rgbaBuffer, normalBuffer, roughnessBuffer, error } = e.data || {};
+          const { id, width, height, rgbaBuffer, normalBuffer, roughnessBuffer, isHdri, format, error } = e.data || {};
           const entry = this.pending.get(id);
           if (!entry) return;
           this.pending.delete(id);
 
           if (error) {
             entry.reject(new Error(error));
+            return;
+          }
+
+          if (isHdri) {
+            const rgba = format === 'float' ? new Float32Array(rgbaBuffer) : new Uint16Array(rgbaBuffer);
+            entry.resolve({ width, height, rgba, isHdri: true, format: format || 'half-float' });
             return;
           }
 
@@ -71,12 +90,20 @@ export class ProceduralTextureClient {
   }
 
   getCacheKey(type, width, height, options = {}) {
+    // Strip ONLY known non-pixel caller/material options so EVERY generator pixel parameter
+    // (including rainStreaks, streakFrequency, microGrain, frameWidth, paneColor1/2, etc.,
+    // and any future generator options) is preserved and never collides in cache.
     const normalized = {
       seed: 42,
       bumpIntensity: 1.5,
-      ...options,
     };
-    delete normalized.signal;
+    if (options && typeof options === 'object') {
+      for (const [k, v] of Object.entries(options)) {
+        if (v === undefined || typeof v === 'function') continue;
+        if (PROCEDURAL_NON_PIXEL_OPTION_KEYS.has(k)) continue;
+        normalized[k] = v;
+      }
+    }
     const encodeVal = (v) => {
       if (v === undefined) return '"__undef__"';
       if (typeof v === 'number') {
@@ -100,7 +127,50 @@ export class ProceduralTextureClient {
     return `${String(type).toLowerCase()}_${width}x${height}_${sorted}`;
   }
 
+  _recycleWorker() {
+    if (this.worker) {
+      try { this.worker.terminate?.(); } catch (_) {}
+      this.worker = null;
+    }
+    this._initWorker();
+  }
+
+  _storeCacheEntry(cacheKey, cachedEntry) {
+    const estimatedBytes = cachedEntry?.estimatedBytes || 0;
+    if (this.cache.has(cacheKey)) {
+      const prev = this.cache.get(cacheKey);
+      this.cacheBytes = Math.max(0, this.cacheBytes - (prev?.estimatedBytes || 0));
+      textureLeaseRegistry.unregisterCacheEntry(prev);
+      this.cache.delete(cacheKey);
+    }
+
+    while (this.cache.size >= this.maxCacheEntries || (this.cacheBytes + estimatedBytes > this.maxCacheBytes && this.cache.size > 0)) {
+      let evictedKey = null;
+      for (const [k, entry] of this.cache.entries()) {
+        if ((entry.leases || 0) <= 0) {
+          evictedKey = k;
+          break;
+        }
+      }
+      if (!evictedKey) break;
+      const oldest = this.cache.get(evictedKey);
+      if (oldest) {
+        this.cacheBytes = Math.max(0, this.cacheBytes - (oldest.estimatedBytes || 0));
+        textureLeaseRegistry.unregisterCacheEntry(oldest);
+        oldest.diffuseTexture?.dispose?.();
+        oldest.normalTexture?.dispose?.();
+        oldest.roughnessTexture?.dispose?.();
+      }
+      this.cache.delete(evictedKey);
+    }
+    textureLeaseRegistry.registerCacheEntry(cachedEntry);
+    this.cache.set(cacheKey, cachedEntry);
+    this.cacheBytes += estimatedBytes;
+    return cachedEntry;
+  }
+
   _configureMipmappedDataTexture(tex, isSrgb = false) {
+    tex.flipY = true;
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
     tex.generateMipmaps = true;
@@ -115,27 +185,11 @@ export class ProceduralTextureClient {
   }
 
   _buildBufferTexture(rgba, width, height, isSrgb = false) {
-    if (
-      typeof document !== 'undefined' &&
-      typeof document.createElement === 'function' &&
-      typeof ImageData !== 'undefined'
-    ) {
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const clamped = rgba instanceof Uint8ClampedArray
-            ? rgba
-            : new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-          ctx.putImageData(new ImageData(clamped, width, height), 0, 0);
-          return this._configureMipmappedDataTexture(new THREE.CanvasTexture(canvas), isSrgb);
-        }
-      } catch (_) {}
-    }
+    const bytes = rgba instanceof Uint8Array
+      ? rgba
+      : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
     return this._configureMipmappedDataTexture(
-      new THREE.DataTexture(rgba, width, height, THREE.RGBAFormat, THREE.UnsignedByteType),
+      new THREE.DataTexture(bytes, width, height, THREE.RGBAFormat, THREE.UnsignedByteType),
       isSrgb
     );
   }
@@ -167,55 +221,87 @@ export class ProceduralTextureClient {
       return hit;
     }
 
-    // Deduplicate concurrent requests for the exact same cacheKey so cache & byte accounting never race
+    // Deduplicate concurrent requests for the exact same cacheKey with per-caller AbortSignal isolation.
+    // Aborting one caller rejects ONLY that caller; the underlying worker task is aborted ONLY when
+    // every coalesced caller has aborted.
     if (!this._inFlight) this._inFlight = new Map();
-    if (this._inFlight.has(cacheKey)) {
-      const sharedPromise = this._inFlight.get(cacheKey);
-      if (!signal) return sharedPromise;
+    const attachCaller = (flight) => {
+      flight.activeCallers++;
       return new Promise((resolve, reject) => {
-        const onAbort = () => reject(Object.assign(new Error('Procedural texture generation aborted'), { name: 'AbortError' }));
-        if (signal.aborted) return onAbort();
-        signal.addEventListener('abort', onAbort, { once: true });
-        sharedPromise.then(
-          (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
-          (err) => { signal.removeEventListener('abort', onAbort); reject(err); }
+        let settled = false;
+        const finish = (fn, arg) => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          fn(arg);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          flight.activeCallers = Math.max(0, flight.activeCallers - 1);
+          if (flight.activeCallers === 0) {
+            flight.internalAbort.abort();
+          }
+          finish(reject, Object.assign(new Error('Procedural texture generation aborted'), { name: 'AbortError' }));
+        };
+        if (signal) {
+          if (signal.aborted) return onAbort();
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        flight.promise.then(
+          (val) => finish(resolve, val),
+          (err) => finish(reject, err)
         );
       });
+    };
+
+    if (this._inFlight.has(cacheKey)) {
+      return attachCaller(this._inFlight.get(cacheKey));
     }
 
+    const internalAbort = new AbortController();
+    const internalSignal = internalAbort.signal;
     const taskPromise = (async () => {
       let rawData;
       if (this.worker) {
         const id = this._nextId++;
         rawData = await new Promise((resolve, reject) => {
-          const timeoutMs = Math.max(2000, Math.min(30000, Number(options.timeoutMs) || 8000));
+          const pixelScale = Math.max(1, Math.ceil((width * height) / (512 * 512)));
+          const defaultTimeoutMs = Math.min(60000, Math.max(8000, pixelScale * 8000));
+          const timeoutMs = Math.max(2000, Math.min(60000, Number(options.timeoutMs) || defaultTimeoutMs));
           const cleanup = () => {
             clearTimeout(timer);
-            if (signal) signal.removeEventListener('abort', onAbort);
+            internalSignal.removeEventListener('abort', onAbort);
           };
           const onAbort = () => {
             if (!this.pending.has(id)) return;
             this.pending.delete(id);
             cleanup();
+            // Stop aborted work from burning CPU and blocking subsequent requests:
+            // if no other jobs are active on this worker, terminate & respawn immediately;
+            // otherwise notify the worker to skip the cancelled job if still queued.
+            if (this.pending.size === 0 && this.worker) {
+              this._recycleWorker();
+            } else {
+              try { this.worker?.postMessage?.({ cancelId: id }); } catch (_) {}
+            }
             reject(Object.assign(new Error('Procedural texture generation aborted'), { name: 'AbortError' }));
           };
           const timer = setTimeout(() => {
             if (!this.pending.has(id)) return;
             const timeoutErr = new Error(`Procedural texture generation timed out after ${timeoutMs}ms (${type} ${width}x${height}).`);
-            try { this.worker?.terminate?.(); } catch (_) {}
-            this.worker = null;
-            // Reject this request AND every other orphaned in-flight request on the terminated worker
-            for (const [pid, req] of [...this.pending.entries()]) {
-              this.pending.delete(pid);
+            // Reject this request AND every other orphaned in-flight request on the terminated worker,
+            // then respawn a fresh worker so subsequent requests stay off-main-thread.
+            const orphaned = [...this.pending.entries()];
+            this.pending.clear();
+            this._recycleWorker();
+            for (const [pid, req] of orphaned) {
               try {
                 req.reject(pid === id ? timeoutErr : new Error('Procedural texture Worker terminated after sibling request timeout.'));
               } catch (_) {}
             }
           }, timeoutMs);
-          if (signal) {
-            if (signal.aborted) return onAbort();
-            signal.addEventListener('abort', onAbort, { once: true });
-          }
+          if (internalSignal.aborted) return onAbort();
+          internalSignal.addEventListener('abort', onAbort, { once: true });
           const workerOpts = { ...options };
           delete workerOpts.signal; // AbortSignal is not structured-cloneable
           this.pending.set(id, {
@@ -242,11 +328,38 @@ export class ProceduralTextureClient {
           rgba: res.rgba,
           normals: res.normals,
           roughness: res.roughness,
+          isHdri: Boolean(res.isHdri),
+          format: res.format || null,
         };
       }
 
-      if (signal?.aborted) {
+      if (internalSignal.aborted) {
         throw Object.assign(new Error('Procedural texture generation aborted'), { name: 'AbortError' });
+      }
+
+      if (rawData.isHdri) {
+        const texType = rawData.format === 'float' ? THREE.FloatType : THREE.HalfFloatType;
+        const hdriTex = new THREE.DataTexture(rawData.rgba, rawData.width, rawData.height, THREE.RGBAFormat, texType);
+        hdriTex.mapping = THREE.EquirectangularReflectionMapping;
+        hdriTex.magFilter = THREE.LinearFilter;
+        hdriTex.minFilter = THREE.LinearFilter;
+        hdriTex.generateMipmaps = false;
+        if (THREE.LinearSRGBColorSpace) hdriTex.colorSpace = THREE.LinearSRGBColorSpace;
+        hdriTex.needsUpdate = true;
+        const bytesPerTexel = rawData.format === 'float' ? 16 : 8;
+        const hdriEntry = {
+          width: rawData.width,
+          height: rawData.height,
+          isHdri: true,
+          format: rawData.format || 'half-float',
+          rgba: rawData.rgba,
+          data: rawData.rgba,
+          texture: hdriTex,
+          diffuseTexture: hdriTex,
+          estimatedBytes: Math.round(rawData.width * rawData.height * bytesPerTexel),
+          leases: 0,
+        };
+        return this._storeCacheEntry(cacheKey, hdriEntry);
       }
 
       const diffuseTexture = this._buildBufferTexture(rawData.rgba, rawData.width, rawData.height, true);
@@ -271,45 +384,17 @@ export class ProceduralTextureClient {
         leases: 0,
       };
 
-      // If key already populated concurrently, adjust byte accounting cleanly before overwrite
-      if (this.cache.has(cacheKey)) {
-        const prev = this.cache.get(cacheKey);
-        this.cacheBytes = Math.max(0, this.cacheBytes - (prev?.estimatedBytes || 0));
-        textureLeaseRegistry.unregisterCacheEntry(prev);
-        this.cache.delete(cacheKey);
-      }
-
-      while (this.cache.size >= this.maxCacheEntries || (this.cacheBytes + estimatedBytes > this.maxCacheBytes && this.cache.size > 0)) {
-        let evictedKey = null;
-        for (const [k, entry] of this.cache.entries()) {
-          if ((entry.leases || 0) <= 0) {
-            evictedKey = k;
-            break;
-          }
-        }
-        if (!evictedKey) break;
-        const oldest = this.cache.get(evictedKey);
-        if (oldest) {
-          this.cacheBytes = Math.max(0, this.cacheBytes - (oldest.estimatedBytes || 0));
-          textureLeaseRegistry.unregisterCacheEntry(oldest);
-          oldest.diffuseTexture?.dispose?.();
-          oldest.normalTexture?.dispose?.();
-          oldest.roughnessTexture?.dispose?.();
-        }
-        this.cache.delete(evictedKey);
-      }
-      textureLeaseRegistry.registerCacheEntry(cachedEntry);
-      this.cache.set(cacheKey, cachedEntry);
-      this.cacheBytes += estimatedBytes;
-      return cachedEntry;
+      return this._storeCacheEntry(cacheKey, cachedEntry);
     })();
 
-    this._inFlight.set(cacheKey, taskPromise);
-    try {
-      return await taskPromise;
-    } finally {
-      this._inFlight.delete(cacheKey);
-    }
+    const flight = { promise: taskPromise, activeCallers: 0, internalAbort };
+    this._inFlight.set(cacheKey, flight);
+    taskPromise.finally(() => {
+      if (this._inFlight.get(cacheKey) === flight) {
+        this._inFlight.delete(cacheKey);
+      }
+    }).catch(() => {});
+    return attachCaller(flight);
   }
 
   acquireLease(entryOrKey) {
@@ -330,15 +415,21 @@ export class ProceduralTextureClient {
     return 0;
   }
 
-  clearCache({ force = false } = {}) {
+  clearCache({ force = false, disposeLeased = false } = {}) {
     for (const [k, item] of [...this.cache.entries()]) {
-      if (!force && (item.leases || 0) > 0) continue;
+      const hasActiveLeases = (item.leases || 0) > 0;
+      if (!force && hasActiveLeases) continue;
       this.cacheBytes = Math.max(0, this.cacheBytes - (item.estimatedBytes || 0));
+      this.cache.delete(k);
+      if (hasActiveLeases && !disposeLeased) {
+        // Protect textures still actively bound to scene materials; release() disposes them when leases hit 0.
+        item.detachedFromCache = true;
+        continue;
+      }
       textureLeaseRegistry.unregisterCacheEntry(item);
       item.diffuseTexture?.dispose?.();
       item.normalTexture?.dispose?.();
       item.roughnessTexture?.dispose?.();
-      this.cache.delete(k);
     }
     if (force) {
       this.cache.clear();

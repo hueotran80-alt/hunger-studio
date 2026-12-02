@@ -8,21 +8,129 @@
 
 import * as THREE from 'three';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
+import { rehydrateShaderGraphIfPresent } from './shader-compiler-three.js';
+import { buildPBRPresetMaterial } from './pbr-preset-defs.js';
 
 export class MaterialStudio {
   /**
    * @param {Object} [options]
    * @param {Object} [options.THREE]
    * @param {THREE.Scene} [options.scene]
+   * @param {Object} [options.sceneManager]
    */
   constructor(options = {}) {
     this.THREE = options.THREE || THREE || (typeof window !== 'undefined' ? window.THREE : null);
     this.scene = options.scene || null;
+    this.sceneManager = options.sceneManager || null;
     this._textureCache = new Map();
+    this._textureCacheBytes = 0;
+    this._maxTextureCacheEntries = 32;
+    this._maxTextureCacheBytes = 64 * 1024 * 1024;
     this.activeMaterial = null;
 
     // Seeded random helper
     this._seed = 12345;
+  }
+
+  _estimateLegacyEntryBytes(entry) {
+    if (!entry) return 0;
+    const texBytes = (t) => {
+      const w = t?.image?.width || 0;
+      const h = t?.image?.height || 0;
+      return w > 0 && h > 0 ? Math.round(w * h * 4 * 1.33) : 0;
+    };
+    if (entry.isTexture) return texBytes(entry);
+    let total = 0;
+    if (entry.texture) total += texBytes(entry.texture);
+    if (entry.normalMap) total += texBytes(entry.normalMap);
+    if (entry.heightCanvas?.width && entry.heightCanvas?.height) {
+      total += entry.heightCanvas.width * entry.heightCanvas.height * 4;
+    }
+    return total;
+  }
+
+  _disposeLegacyEntry(entry) {
+    if (!entry) return;
+    try {
+      if (entry.isTexture) entry.dispose?.();
+      else {
+        entry.texture?.dispose?.();
+        entry.normalMap?.dispose?.();
+      }
+    } catch (_) {}
+  }
+
+  _setLegacyCache(cacheKey, entry) {
+    const bytes = this._estimateLegacyEntryBytes(entry);
+    if (bytes > this._maxTextureCacheBytes) {
+      return entry;
+    }
+    if (this._textureCache.has(cacheKey)) {
+      const prev = this._textureCache.get(cacheKey);
+      this._textureCacheBytes = Math.max(0, this._textureCacheBytes - (prev?.__cacheBytes || 0));
+      if (prev && prev !== entry) this._disposeLegacyEntry(prev);
+      this._textureCache.delete(cacheKey);
+    }
+    while (
+      this._textureCache.size >= this._maxTextureCacheEntries ||
+      (this._textureCacheBytes + bytes > this._maxTextureCacheBytes && this._textureCache.size > 0)
+    ) {
+      const oldestKey = this._textureCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this._textureCache.get(oldestKey);
+      this._textureCacheBytes = Math.max(0, this._textureCacheBytes - (oldest?.__cacheBytes || 0));
+      this._disposeLegacyEntry(oldest);
+      this._textureCache.delete(oldestKey);
+    }
+    if (entry && typeof entry === 'object') {
+      Object.defineProperty(entry, '__cacheBytes', { value: bytes, configurable: true, enumerable: false });
+    }
+    this._textureCache.set(cacheKey, entry);
+    this._textureCacheBytes += bytes;
+    return this._cloneCachedEntry(entry);
+  }
+
+  _getLegacyCache(cacheKey) {
+    if (!this._textureCache.has(cacheKey)) return null;
+    const hit = this._textureCache.get(cacheKey);
+    this._textureCache.delete(cacheKey);
+    this._textureCache.set(cacheKey, hit);
+    return this._cloneCachedEntry(hit);
+  }
+
+  clearTextureCache() {
+    for (const entry of this._textureCache.values()) {
+      this._disposeLegacyEntry(entry);
+    }
+    this._textureCache.clear();
+    this._textureCacheBytes = 0;
+  }
+
+  _cloneTexWrapper(tex) {
+    if (!tex) return null;
+    const c = typeof tex.clone === 'function' ? tex.clone() : tex;
+    if (c !== tex && tex.image) c.image = tex.image;
+    if (c && this.THREE?.LinearMipmapLinearFilter !== undefined) {
+      c.magFilter = this.THREE.LinearFilter;
+      c.minFilter = this.THREE.LinearMipmapLinearFilter;
+      c.generateMipmaps = true;
+      c.anisotropy = Math.max(8, c.anisotropy || 1);
+    }
+    if (c && c !== tex) c.needsUpdate = true;
+    return c;
+  }
+
+  _cloneCachedEntry(entry) {
+    if (!entry) return entry;
+    if (entry.isTexture) return this._cloneTexWrapper(entry);
+    if (typeof entry === 'object' && ('texture' in entry || 'normalMap' in entry)) {
+      return {
+        ...entry,
+        texture: this._cloneTexWrapper(entry.texture),
+        normalMap: this._cloneTexWrapper(entry.normalMap),
+      };
+    }
+    return entry;
   }
 
   // =========================================================================
@@ -57,64 +165,29 @@ export class MaterialStudio {
     const seed = clampInt(options.seed, 42, 0, 1000000);
 
     const cacheKey = `noise_${width}_${height}_${scale}_${octaves}_${persistence}_${lacunarity}_${seed}_${color1}_${color2}`;
-    if (this._textureCache.has(cacheKey)) {
-      const hit = this._textureCache.get(cacheKey);
-      // LRU refresh
-      this._textureCache.delete(cacheKey);
-      this._textureCache.set(cacheKey, hit);
-      return hit;
-    }
-    if (this._textureCache.size >= 32) {
-      const oldestKey = this._textureCache.keys().next().value;
-      if (oldestKey !== undefined) this._textureCache.delete(oldestKey);
-    }
+    const cachedNoise = this._getLegacyCache(cacheKey);
+    if (cachedNoise) return cachedNoise;
 
-    // Permutation table for gradient noise
+    // Fast inlined periodic 2D Perlin fBm (zero per-pixel closure overhead)
     const perm = this._buildPermutationTable(seed);
-
-    const grad = (hash, x, y) => {
-      const h = hash & 7;
-      const u = h < 4 ? x : y;
-      const v = h < 4 ? y : x;
-      return ((h & 1) === 0 ? u : -u) + ((h & 2) === 0 ? v : -v);
-    };
-
-    const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10); // Quintic curve
-
-    const perlin2D = (x, y) => {
-      const X = Math.floor(x) & 255;
-      const Y = Math.floor(y) & 255;
-      const xf = x - Math.floor(x);
-      const yf = y - Math.floor(y);
-      const u = fade(xf);
-      const v = fade(yf);
-
-      const aa = perm[perm[X] + Y];
-      const ab = perm[perm[X] + Y + 1];
-      const ba = perm[perm[X + 1] + Y];
-      const bb = perm[perm[X + 1] + Y + 1];
-
-      const x1 = (1 - u) * grad(aa, xf, yf) + u * grad(ba, xf - 1, yf);
-      const x2 = (1 - u) * grad(ab, xf, yf - 1) + u * grad(bb, xf - 1, yf - 1);
-      return (1 - v) * x1 + v * x2;
-    };
-
-    const fbm = (x, y) => {
-      let total = 0;
-      let freq = scale;
-      let amp = 1.0;
-      let maxAmp = 0;
-      for (let i = 0; i < octaves; i++) {
-        total += perlin2D(x * freq, y * freq) * amp;
-        maxAmp += amp;
-        amp *= persistence;
-        freq *= lacunarity;
-      }
-      return (total / maxAmp) * 0.5 + 0.5; // Normalized to 0.0 - 1.0
-    };
-
     const c1 = this._hexToRgb(color1);
     const c2 = this._hexToRgb(color2);
+    const dR = c1.r - c2.r, dG = c1.g - c2.g, dB = c1.b - c2.b;
+    const freqs = new Int32Array(octaves);
+    const amps = new Float32Array(octaves);
+    let maxAmp = 0;
+    let fCur = Math.max(1, Math.round(scale));
+    let aCur = 1.0;
+    for (let i = 0; i < octaves; i++) {
+      freqs[i] = fCur;
+      amps[i] = aCur;
+      maxAmp += aCur;
+      aCur *= persistence;
+      fCur = Math.max(1, Math.round(fCur * lacunarity));
+    }
+    const invMaxAmp = 0.5 / (maxAmp || 1);
+    const invW = 1 / width;
+    const invH = 1 / height;
 
     // Diffuse Canvas
     const canvas = document.createElement('canvas');
@@ -133,25 +206,51 @@ export class MaterialStudio {
     const hData = hImgData.data;
 
     for (let y = 0; y < height; y++) {
+      const ny = y * invH;
+      const rowOff = y * width;
       for (let x = 0; x < width; x++) {
-        const nx = x / width;
-        const ny = y / height;
-        const nVal = Math.min(1.0, Math.max(0.0, fbm(nx, ny)));
+        const nx = x * invW;
+        let total = 0;
+        for (let o = 0; o < octaves; o++) {
+          const p = freqs[o];
+          const px = nx * p;
+          const py = ny * p;
+          const xi = px | 0;
+          const yi = py | 0;
+          const xf = px - xi;
+          const yf = py - yi;
+          let x0 = xi < p ? xi : (xi % p);
+          let y0 = yi < p ? yi : (yi % p);
+          let x1 = x0 + 1; if (x1 >= p) x1 = 0;
+          let y1 = y0 + 1; if (y1 >= p) y1 = 0;
+          x0 &= 255; y0 &= 255; x1 &= 255; y1 &= 255;
+          const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+          const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+          const px0 = perm[x0], px1 = perm[x1];
+          const aa = perm[px0 + y0] & 7;
+          const ab = perm[px0 + y1] & 7;
+          const ba = perm[px1 + y0] & 7;
+          const bb = perm[px1 + y1] & 7;
+          const xf1 = xf - 1, yf1 = yf - 1;
+          const gaa = ((aa & 1) === 0 ? (aa < 4 ? xf : yf) : -(aa < 4 ? xf : yf)) + ((aa & 2) === 0 ? (aa < 4 ? yf : xf) : -(aa < 4 ? yf : xf));
+          const gba = ((ba & 1) === 0 ? (ba < 4 ? xf1 : yf) : -(ba < 4 ? xf1 : yf)) + ((ba & 2) === 0 ? (ba < 4 ? yf : xf1) : -(ba < 4 ? yf : xf1));
+          const gab = ((ab & 1) === 0 ? (ab < 4 ? xf : yf1) : -(ab < 4 ? xf : yf1)) + ((ab & 2) === 0 ? (ab < 4 ? yf1 : xf) : -(ab < 4 ? yf1 : xf));
+          const gbb = ((bb & 1) === 0 ? (bb < 4 ? xf1 : yf1) : -(bb < 4 ? xf1 : yf1)) + ((bb & 2) === 0 ? (bb < 4 ? yf1 : xf1) : -(bb < 4 ? yf1 : xf1));
+          const nx0 = gaa + u * (gba - gaa);
+          const nx1 = gab + u * (gbb - gab);
+          total += (nx0 + v * (nx1 - nx0)) * amps[o];
+        }
+        let nVal = total * invMaxAmp + 0.5;
+        if (nVal < 0) nVal = 0; else if (nVal > 1) nVal = 1;
 
-        const idx = (y * width + x) * 4;
-
-        // Diffuse
-        data[idx] = Math.round(c2.r + (c1.r - c2.r) * nVal);
-        data[idx + 1] = Math.round(c2.g + (c1.g - c2.g) * nVal);
-        data[idx + 2] = Math.round(c2.b + (c1.b - c2.b) * nVal);
+        const idx = (rowOff + x) * 4;
+        data[idx] = (c2.r + dR * nVal + 0.5) | 0;
+        data[idx + 1] = (c2.g + dG * nVal + 0.5) | 0;
+        data[idx + 2] = (c2.b + dB * nVal + 0.5) | 0;
         data[idx + 3] = 255;
 
-        // Height (Grayscale)
-        const b = Math.round(nVal * 255);
-        hData[idx] = b;
-        hData[idx + 1] = b;
-        hData[idx + 2] = b;
-        hData[idx + 3] = 255;
+        const b = (nVal * 255 + 0.5) | 0;
+        hData[idx] = b; hData[idx + 1] = b; hData[idx + 2] = b; hData[idx + 3] = 255;
       }
     }
 
@@ -165,8 +264,7 @@ export class MaterialStudio {
     const normalMap = this.generateNormalMapFromCanvas(hCanvas, 2.0);
 
     const result = { canvas, heightCanvas: hCanvas, texture, normalMap };
-    this._textureCache.set(cacheKey, result);
-    return result;
+    return this._setLegacyCache(cacheKey, result);
   }
 
   /**
@@ -190,7 +288,7 @@ export class MaterialStudio {
 
     const cacheKey = `brushed_${width}_${height}_${direction}_${baseColor}_${seed}`;
     if (this._textureCache.has(cacheKey)) {
-      return this._textureCache.get(cacheKey);
+      return this._cloneCachedEntry(this._textureCache.get(cacheKey));
     }
 
     const canvas = document.createElement('canvas');
@@ -267,8 +365,7 @@ export class MaterialStudio {
     const normalMap = this.generateNormalMapFromCanvas(hCanvas, 2.5);
 
     const result = { canvas, heightCanvas: hCanvas, texture, normalMap };
-    this._textureCache.set(cacheKey, result);
-    return result;
+    return this._setLegacyCache(cacheKey, result);
   }
 
   /**
@@ -294,16 +391,8 @@ export class MaterialStudio {
     const seed = clampInt(options.seed, 999, 0, 1000000);
 
     const cacheKey = `voronoi_${width}_${height}_${cells}_${mode}_${seed}_${color1}_${color2}`;
-    if (this._textureCache.has(cacheKey)) {
-      const hit = this._textureCache.get(cacheKey);
-      this._textureCache.delete(cacheKey);
-      this._textureCache.set(cacheKey, hit);
-      return hit;
-    }
-    if (this._textureCache.size >= 32) {
-      const oldestKey = this._textureCache.keys().next().value;
-      if (oldestKey !== undefined) this._textureCache.delete(oldestKey);
-    }
+    const cachedVor = this._getLegacyCache(cacheKey);
+    if (cachedVor) return cachedVor;
 
     // Generate grid points with jitter
     let s = seed;
@@ -340,61 +429,68 @@ export class MaterialStudio {
 
     const c1 = this._hexToRgb(color1);
     const c2 = this._hexToRgb(color2);
+    const dR = c1.r - c2.r, dG = c1.g - c2.g, dB = c1.b - c2.b;
+    const invW = 1 / width, invH = 1 / height;
+    const isF2 = mode === 'f2_minus_f1';
+    // Flat Float32Array feature points (eliminates 2D array + object dereference in inner 3x3 loop)
+    const ptX = new Float32Array(numCells * numCells);
+    const ptY = new Float32Array(numCells * numCells);
+    for (let gy = 0; gy < numCells; gy++) {
+      for (let gx = 0; gx < numCells; gx++) {
+        ptX[gy * numCells + gx] = points[gy][gx].x;
+        ptY[gy * numCells + gx] = points[gy][gx].y;
+      }
+    }
 
     for (let y = 0; y < height; y++) {
+      const v = y * invH;
+      const cellY = (v * numCells) | 0;
+      const rowOff = y * width;
       for (let x = 0; x < width; x++) {
-        const u = x / width;
-        const v = y / height;
+        const u = x * invW;
+        const cellX = (u * numCells) | 0;
 
-        const cellX = Math.floor(u * numCells);
-        const cellY = Math.floor(v * numCells);
-
-        let d1 = 999.0;
-        let d2 = 999.0;
-
-        // Check 3x3 neighbor grid with toroidal wrap
+        // Compare squared distances inside 3x3 loop; only 1..2 Math.sqrt per pixel instead of 9!
+        let d1Sq = 999.0;
+        let d2Sq = 999.0;
         for (let dy = -1; dy <= 1; dy++) {
+          const cy = cellY + dy;
+          const ny = cy < 0 ? numCells - 1 : (cy >= numCells ? 0 : cy);
+          const offY = cy < 0 ? -1 : (cy >= numCells ? 1 : 0);
+          const nyRow = ny * numCells;
           for (let dx = -1; dx <= 1; dx++) {
-            const ny = (cellY + dy + numCells) % numCells;
-            const nx = (cellX + dx + numCells) % numCells;
-            const pt = points[ny][nx];
-
-            let px = pt.x + (cellX + dx < 0 ? -1 : (cellX + dx >= numCells ? 1 : 0));
-            let py = pt.y + (cellY + dy < 0 ? -1 : (cellY + dy >= numCells ? 1 : 0));
-
-            const dist = Math.sqrt((u - px) * (u - px) + (v - py) * (v - py));
-            if (dist < d1) {
-              d2 = d1;
-              d1 = dist;
-            } else if (dist < d2) {
-              d2 = dist;
+            const cx = cellX + dx;
+            const nx = cx < 0 ? numCells - 1 : (cx >= numCells ? 0 : cx);
+            const offX = cx < 0 ? -1 : (cx >= numCells ? 1 : 0);
+            const du = u - (ptX[nyRow + nx] + offX);
+            const dv = v - (ptY[nyRow + nx] + offY);
+            const distSq = du * du + dv * dv;
+            if (distSq < d1Sq) {
+              d2Sq = d1Sq;
+              d1Sq = distSq;
+            } else if (distSq < d2Sq) {
+              d2Sq = distSq;
             }
           }
         }
 
-        let val = 0;
-        if (mode === 'f2_minus_f1') {
-          val = Math.min(1.0, (d2 - d1) * numCells * 1.5);
+        let val;
+        if (isF2) {
+          val = (Math.sqrt(d2Sq) - Math.sqrt(d1Sq)) * numCells * 1.5;
+          if (val > 1.0) val = 1.0; else if (val < 0) val = 0;
         } else {
-          // f1: smooth rounded dome
-          val = Math.max(0.0, 1.0 - d1 * numCells * 1.6);
-          val = Math.sqrt(val); // hemispherical profile
+          const r = 1.0 - Math.sqrt(d1Sq) * numCells * 1.6;
+          val = r > 0 ? Math.sqrt(r) : 0;
         }
 
-        const idx = (y * width + x) * 4;
-
-        // Diffuse
-        data[idx] = Math.round(c2.r + (c1.r - c2.r) * val);
-        data[idx + 1] = Math.round(c2.g + (c1.g - c2.g) * val);
-        data[idx + 2] = Math.round(c2.b + (c1.b - c2.b) * val);
+        const idx = (rowOff + x) * 4;
+        data[idx] = (c2.r + dR * val + 0.5) | 0;
+        data[idx + 1] = (c2.g + dG * val + 0.5) | 0;
+        data[idx + 2] = (c2.b + dB * val + 0.5) | 0;
         data[idx + 3] = 255;
 
-        // Height
-        const b = Math.round(val * 255);
-        hData[idx] = b;
-        hData[idx + 1] = b;
-        hData[idx + 2] = b;
-        hData[idx + 3] = 255;
+        const b = (val * 255 + 0.5) | 0;
+        hData[idx] = b; hData[idx + 1] = b; hData[idx + 2] = b; hData[idx + 3] = 255;
       }
     }
 
@@ -408,8 +504,7 @@ export class MaterialStudio {
     const normalMap = this.generateNormalMapFromCanvas(hCanvas, 2.2);
 
     const result = { canvas, heightCanvas: hCanvas, texture, normalMap };
-    this._textureCache.set(cacheKey, result);
-    return result;
+    return this._setLegacyCache(cacheKey, result);
   }
 
   /**
@@ -423,7 +518,7 @@ export class MaterialStudio {
     const { size = 512 } = options;
     const cacheKey = `carbon_twill_${size}`;
     if (this._textureCache.has(cacheKey)) {
-      return this._textureCache.get(cacheKey);
+      return this._cloneCachedEntry(this._textureCache.get(cacheKey));
     }
 
     const canvas = document.createElement('canvas');
@@ -500,8 +595,7 @@ export class MaterialStudio {
     const normalMap = this.generateNormalMapFromCanvas(hCanvas, 2.5);
 
     const result = { canvas, heightCanvas: hCanvas, texture, normalMap };
-    this._textureCache.set(cacheKey, result);
-    return result;
+    return this._setLegacyCache(cacheKey, result);
   }
 
   /**
@@ -509,7 +603,7 @@ export class MaterialStudio {
    */
   generateSkinTexture(width = 512, height = 512, baseColor = '#eac3ad') {
     const key = `skin_${width}_${height}_${baseColor}`;
-    if (this._textureCache.has(key)) return this._textureCache.get(key);
+    if (this._textureCache.has(key)) return this._cloneCachedEntry(this._textureCache.get(key));
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -533,8 +627,7 @@ export class MaterialStudio {
     const tex = new this.THREE.CanvasTexture(canvas);
     tex.wrapS = this.THREE.RepeatWrapping;
     tex.wrapT = this.THREE.RepeatWrapping;
-    this._textureCache.set(key, tex);
-    return tex;
+    return this._setLegacyCache(key, tex);
   }
 
   /**
@@ -550,7 +643,7 @@ export class MaterialStudio {
    */
   generateWoodTexture(width = 512, height = 512) {
     const key = `wood_${width}_${height}`;
-    if (this._textureCache.has(key)) return this._textureCache.get(key);
+    if (this._textureCache.has(key)) return this._cloneCachedEntry(this._textureCache.get(key));
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -580,8 +673,7 @@ export class MaterialStudio {
     const tex = new this.THREE.CanvasTexture(canvas);
     tex.wrapS = this.THREE.RepeatWrapping;
     tex.wrapT = this.THREE.RepeatWrapping;
-    this._textureCache.set(key, tex);
-    return tex;
+    return this._setLegacyCache(key, tex);
   }
 
   /**
@@ -589,7 +681,7 @@ export class MaterialStudio {
    */
   generateMarbleTexture(width = 512, height = 512) {
     const key = `marble_${width}_${height}`;
-    if (this._textureCache.has(key)) return this._textureCache.get(key);
+    if (this._textureCache.has(key)) return this._cloneCachedEntry(this._textureCache.get(key));
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -619,8 +711,7 @@ export class MaterialStudio {
     const tex = new this.THREE.CanvasTexture(canvas);
     tex.wrapS = this.THREE.RepeatWrapping;
     tex.wrapT = this.THREE.RepeatWrapping;
-    this._textureCache.set(key, tex);
-    return tex;
+    return this._setLegacyCache(key, tex);
   }
 
   // =========================================================================
@@ -796,10 +887,12 @@ export class MaterialStudio {
       }
 
       if (mapSlot === 'map' || mapSlot === 'all') {
-        mat.map = cloneWithRepeat(proc.texture);
+        const diffTex = cloneWithRepeat(proc.texture);
+        if (diffTex && this.THREE.SRGBColorSpace) diffTex.colorSpace = this.THREE.SRGBColorSpace;
+        mat.map = diffTex;
       }
 
-      if (mapSlot === 'roughnessMap') {
+      if (mapSlot === 'roughnessMap' || mapSlot === 'all') {
         let rCanvas = proc.roughnessCanvas || null;
         if (!rCanvas && proc.heightCanvas && typeof document !== 'undefined') {
           // Derive a physically calibrated linear roughness map (inverted cavity roughness [0.25..0.88]) instead of raw height
@@ -873,53 +966,86 @@ export class MaterialStudio {
    * @param {Object} [props] transmission, ior, thickness, clearcoat, sheen, etc.
    * @returns {THREE.MeshPhysicalMaterial}
    */
+  _applyMaterialProps(mat, props = {}) {
+    if (!mat || !props || typeof props !== 'object') return mat;
+    const THREE = this.THREE;
+    const colorKeys = new Set(['color', 'emissive', 'sheenColor', 'attenuationColor', 'specularColor']);
+    const vec2Keys = new Set(['normalScale', 'clearcoatNormalScale']);
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined) continue;
+      if (colorKeys.has(k) && mat[k]?.isColor && v !== null) {
+        if (v.isColor) mat[k].copy(v);
+        else mat[k].set(v);
+      } else if (vec2Keys.has(k) && mat[k]?.isVector2 && v !== null) {
+        if (v.isVector2) mat[k].copy(v);
+        else if (Array.isArray(v)) mat[k].set(v[0] ?? 1, v[1] ?? 1);
+        else if (typeof v === 'object') mat[k].set(v.x ?? 1, v.y ?? 1);
+      } else if (k === 'iridescenceThicknessRange' && Array.isArray(v) && v.length >= 2) {
+        mat.iridescenceThicknessRange = [v[0], v[1]];
+      } else {
+        mat[k] = v;
+      }
+    }
+    return mat;
+  }
+
   upgradeToPhysicalMaterial(mat, props = {}) {
     const THREE = this.THREE;
-    if (!mat) return new THREE.MeshPhysicalMaterial(props);
+    if (!mat) {
+      const physical = new THREE.MeshPhysicalMaterial();
+      this._applyMaterialProps(physical, props);
+      if (!physical.name) physical.name = 'Principled BSDF';
+      if (physical.transmission > 0 && !physical.transparent && props?.transparent === undefined) {
+        physical.transparent = true;
+      }
+      physical.needsUpdate = true;
+      return physical;
+    }
 
     if (mat.isMeshPhysicalMaterial) {
-      Object.assign(mat, props);
-      if (mat.transmission > 0 && !mat.transparent) {
+      this._applyMaterialProps(mat, props);
+      if (mat.transmission > 0 && !mat.transparent && props?.transparent === undefined) {
         mat.transparent = true;
       }
       mat.needsUpdate = true;
       return mat;
     }
 
-    const physical = new THREE.MeshPhysicalMaterial({
-      color: mat.color ? mat.color.clone() : new THREE.Color(0xcccccc),
-      roughness: mat.roughness !== undefined ? mat.roughness : 0.5,
-      metalness: mat.metalness !== undefined ? mat.metalness : 0.0,
-      map: mat.map || null,
-      roughnessMap: mat.roughnessMap || null,
-      metalnessMap: mat.metalnessMap || null,
-      normalMap: mat.normalMap || null,
-      normalScale: mat.normalScale ? mat.normalScale.clone() : new THREE.Vector2(1, 1),
-      emissive: mat.emissive ? mat.emissive.clone() : new THREE.Color(0x000000),
-      emissiveIntensity: mat.emissiveIntensity !== undefined ? mat.emissiveIntensity : 1.0,
-      emissiveMap: mat.emissiveMap || null,
-      aoMap: mat.aoMap || null,
-      aoMapIntensity: mat.aoMapIntensity !== undefined ? mat.aoMapIntensity : 1.0,
-      bumpMap: mat.bumpMap || null,
-      bumpScale: mat.bumpScale !== undefined ? mat.bumpScale : 1.0,
-      displacementMap: mat.displacementMap || null,
-      displacementScale: mat.displacementScale !== undefined ? mat.displacementScale : 1.0,
-      displacementBias: mat.displacementBias !== undefined ? mat.displacementBias : 0.0,
-      lightMap: mat.lightMap || null,
-      lightMapIntensity: mat.lightMapIntensity !== undefined ? mat.lightMapIntensity : 1.0,
-      envMap: mat.envMap || null,
-      envMapIntensity: mat.envMapIntensity !== undefined ? mat.envMapIntensity : 1.0,
-      alphaMap: mat.alphaMap || null,
-      alphaTest: mat.alphaTest || 0,
-      vertexColors: !!mat.vertexColors,
-      wireframe: !!mat.wireframe,
-      flatShading: !!mat.flatShading,
-      side: mat.side !== undefined ? mat.side : THREE.FrontSide,
-      transparent: mat.transparent !== undefined ? mat.transparent : false,
-      opacity: mat.opacity !== undefined ? mat.opacity : 1.0,
-      name: mat.name || 'Principled BSDF',
-      ...props
-    });
+    const physical = new THREE.MeshPhysicalMaterial();
+    const copyPreservingUserData = (copyFn) => {
+      try {
+        copyFn();
+      } catch (_) {
+        const savedUd = mat.userData;
+        mat.userData = {};
+        try {
+          copyFn();
+        } finally {
+          mat.userData = savedUd;
+        }
+      }
+    };
+
+    if (mat.isMeshStandardMaterial && THREE.MeshStandardMaterial?.prototype?.copy) {
+      copyPreservingUserData(() => THREE.MeshStandardMaterial.prototype.copy.call(physical, mat));
+    } else {
+      if (mat.isMaterial && THREE.Material?.prototype?.copy) {
+        copyPreservingUserData(() => THREE.Material.prototype.copy.call(physical, mat));
+      }
+      if (mat.color && physical.color) physical.color.copy(mat.color);
+      if (mat.emissive && physical.emissive) physical.emissive.copy(mat.emissive);
+      if (mat.normalScale && physical.normalScale) physical.normalScale.copy(mat.normalScale);
+      for (const k of [
+        'map', 'roughness', 'metalness', 'roughnessMap', 'metalnessMap',
+        'normalMap', 'normalMapType', 'emissiveIntensity', 'emissiveMap',
+        'aoMap', 'aoMapIntensity', 'bumpMap', 'bumpScale',
+        'displacementMap', 'displacementScale', 'displacementBias',
+        'lightMap', 'lightMapIntensity', 'envMap', 'envMapIntensity',
+        'alphaMap', 'wireframe', 'flatShading', 'side', 'transparent', 'opacity',
+      ]) {
+        if (mat[k] !== undefined) physical[k] = mat[k];
+      }
+    }
 
     if (mat.userData) {
       try {
@@ -928,12 +1054,15 @@ export class MaterialStudio {
         physical.userData = { ...mat.userData };
       }
     }
+    if (!physical.name) physical.name = 'Principled BSDF';
+    this._applyMaterialProps(physical, props);
 
-    if (physical.transmission > 0 && !physical.transparent) {
+    if (physical.transmission > 0 && !physical.transparent && props?.transparent === undefined) {
       physical.transparent = true;
     }
 
     textureLeaseRegistry.transfer(mat, physical);
+    rehydrateShaderGraphIfPresent(physical, mat);
     physical.needsUpdate = true;
     return physical;
   }
@@ -958,7 +1087,7 @@ export class MaterialStudio {
         create: () => new THREE.MeshPhysicalMaterial({
           color: 0xb91c1c,
           roughness: 0.18,
-          metalness: 0.85,
+          metalness: 1.0,
           clearcoat: 1.0,
           clearcoatRoughness: 0.06,
         })
@@ -967,10 +1096,10 @@ export class MaterialStudio {
         name: 'Midnight Velvet',
         category: 'Fabric',
         icon: '👗',
-        color: 0x1e1b4b,
+        color: 0x221f54,
         swatch: 'radial-gradient(circle at 35% 30%, #a5b4fc, #312e81 58%, #0f0d2e)',
         create: () => new THREE.MeshPhysicalMaterial({
-          color: 0x1e1b4b,
+          color: 0x221f54,
           roughness: 0.88,
           metalness: 0.0,
           sheen: 1.0,
@@ -1036,7 +1165,7 @@ export class MaterialStudio {
         create: () => new THREE.MeshStandardMaterial({
           color: 0xffd700,
           roughness: 0.15,
-          metalness: 0.95
+          metalness: 1.0
         })
       },
       chrome_mirror: {
@@ -1057,18 +1186,7 @@ export class MaterialStudio {
         icon: '⚙️',
         color: 0x959ea8,
         swatch: 'radial-gradient(circle at 35% 30%, #e2e8f0, #94a3b8 60%, #334155)',
-        create: () => {
-          const mat = new THREE.MeshStandardMaterial({
-            color: 0x959ea8,
-            roughness: 0.32,
-            metalness: 0.90
-          });
-          const brushed = this.generateBrushedMetalMap({ direction: 'horizontal', baseColor: '#959ea8' });
-          brushed.normalMap.repeat.set(4, 4);
-          mat.normalMap = brushed.normalMap;
-          mat.normalScale = new THREE.Vector2(1.2, 1.2);
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'brushed_titanium')
       },
       glass_crystal: {
         name: 'Crystal Glass',
@@ -1076,16 +1194,7 @@ export class MaterialStudio {
         icon: '💎',
         color: 0xbae6fd,
         swatch: 'radial-gradient(circle at 35% 30%, #ffffff, #bae6fd 60%, #0284c7)',
-        create: () => new THREE.MeshPhysicalMaterial({
-          color: 0xffffff,
-          roughness: 0.04,
-          metalness: 0.0,
-          transmission: 0.98,
-          ior: 1.52,
-          thickness: 1.5,
-          transparent: true,
-          opacity: 1.0
-        })
+        create: () => buildPBRPresetMaterial(THREE, 'glass_crystal')
       },
       water_surface: {
         name: 'Clear Water Surface',
@@ -1093,21 +1202,7 @@ export class MaterialStudio {
         icon: '💧',
         color: 0x22a6b3,
         swatch: 'radial-gradient(circle at 35% 30%, #a5f3fc, #06b6d4 65%, #164e63)',
-        create: () => {
-          const mat = new THREE.MeshPhysicalMaterial({
-            color: 0x22a6b3,
-            roughness: 0.08,
-            metalness: 0.05,
-            transmission: 0.88,
-            transparent: true,
-            opacity: 0.88
-          });
-          const vor = this.generateVoronoiMap({ cells: 12, mode: 'f1' });
-          vor.normalMap.repeat.set(6, 6);
-          mat.normalMap = vor.normalMap;
-          mat.normalScale = new THREE.Vector2(0.8, 0.8);
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'water_surface')
       },
       carbon_fiber: {
         name: 'Carbon Fiber Weave',
@@ -1115,21 +1210,7 @@ export class MaterialStudio {
         icon: '🏁',
         color: 0x202428,
         swatch: 'radial-gradient(circle at 35% 30%, #64748b, #1e293b 65%, #090d16)',
-        create: () => {
-          const mat = new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            roughness: 0.28,
-            metalness: 0.70
-          });
-          const carbon = this.generateCarbonFiberWeaveMap({ size: 512 });
-          carbon.texture.repeat.set(8, 8);
-          carbon.normalMap.repeat.set(8, 8);
-          if (THREE.SRGBColorSpace) carbon.texture.colorSpace = THREE.SRGBColorSpace;
-          mat.map = carbon.texture;
-          mat.normalMap = carbon.normalMap;
-          mat.normalScale = new THREE.Vector2(1.5, 1.5);
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'carbon_fiber')
       },
       wood_polished: {
         name: 'Polished Oak Wood',
@@ -1137,69 +1218,31 @@ export class MaterialStudio {
         icon: '🪵',
         color: 0xb57845,
         swatch: 'radial-gradient(circle at 35% 30%, #d97706, #92400e 65%, #451a03)',
-        create: () => {
-          const mat = new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            roughness: 0.38,
-            metalness: 0.05
-          });
-          mat.map = this.generateWoodTexture(512, 512);
-          if (mat.map && THREE.SRGBColorSpace) mat.map.colorSpace = THREE.SRGBColorSpace;
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'wood_polished')
       },
       marble_white: {
         name: 'White Marble',
         category: 'Architectural',
         icon: '🏛️',
-        color: 0xf5f5f7,
+        color: 0xeeeeef,
         swatch: 'radial-gradient(circle at 35% 30%, #ffffff, #e2e8f0 70%, #94a3b8)',
-        create: () => {
-          const mat = new THREE.MeshPhysicalMaterial({
-            color: 0xffffff,
-            roughness: 0.20,
-            metalness: 0.05,
-            clearcoat: 0.45,
-            clearcoatRoughness: 0.15
-          });
-          mat.map = this.generateMarbleTexture(512, 512);
-          if (mat.map && THREE.SRGBColorSpace) mat.map.colorSpace = THREE.SRGBColorSpace;
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'marble_white')
       },
       fabric_velvet: {
         name: 'Royal Velvet',
         category: 'Fabric',
         icon: '🧶',
-        color: 0x3d124d,
+        color: 0x461f56,
         swatch: 'radial-gradient(circle at 35% 30%, #d8b4fe, #6b21a8 65%, #2e1065)',
-        create: () => new THREE.MeshPhysicalMaterial({
-          color: 0x3d124d,
-          roughness: 0.85,
-          metalness: 0.0,
-          sheen: 1.0,
-          sheenColor: new THREE.Color(0xb540e6),
-          sheenRoughness: 0.5
-        })
+        create: () => buildPBRPresetMaterial(THREE, 'fabric_velvet')
       },
       leather_black: {
         name: 'Black Leather',
         category: 'Organic',
         icon: '👞',
-        color: 0x18181b,
+        color: 0x1f1f24,
         swatch: 'radial-gradient(circle at 35% 30%, #52525b, #18181b 70%, #09090b)',
-        create: () => {
-          const mat = new THREE.MeshStandardMaterial({
-            color: 0x18181b,
-            roughness: 0.45,
-            metalness: 0.05
-          });
-          const vor = this.generateVoronoiMap({ cells: 16, mode: 'f1', color1: '#252528', color2: '#121214' });
-          vor.normalMap.repeat.set(10, 10);
-          mat.normalMap = vor.normalMap;
-          mat.normalScale = new THREE.Vector2(1.0, 1.0);
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'leather_black')
       },
       neon_cyan: {
         name: 'Cyber Neon Emissive',
@@ -1212,16 +1255,16 @@ export class MaterialStudio {
           emissive: 0x00cec9,
           emissiveIntensity: 3.5,
           roughness: 0.2,
-          metalness: 0.8
+          metalness: 0.0
         })
       },
       ceramic_clay: {
         name: 'Glazed Ceramic',
         category: 'Craft',
-        color: 0xffffff,
+        color: 0xeeeeee,
         swatch: 'radial-gradient(circle at 35% 30%, #ffffff, #cbd5e1 70%, #64748b)',
         create: () => new THREE.MeshPhysicalMaterial({
-          color: 0xffffff,
+          color: 0xeeeeee,
           roughness: 0.15,
           metalness: 0.0,
           clearcoat: 0.8,
@@ -1236,18 +1279,18 @@ export class MaterialStudio {
         create: () => new THREE.MeshStandardMaterial({
           color: 0x222428,
           roughness: 0.92,
-          metalness: 0.02
+          metalness: 0.0
         })
       },
       cotton_shirt_sale: {
         name: 'Streetwear Jacket Fabric',
         category: 'Fabric',
-        color: 0xe11d48,
+        color: 0xe11f48,
         swatch: 'radial-gradient(circle at 35% 30%, #fb7185, #e11d48 70%, #881337)',
         create: () => new THREE.MeshPhysicalMaterial({
-          color: 0xe11d48,
+          color: 0xe11f48,
           roughness: 0.78,
-          metalness: 0.02,
+          metalness: 0.0,
           sheen: 0.9,
           sheenColor: new THREE.Color(0xffb4c4),
           sheenRoughness: 0.55
@@ -1258,21 +1301,7 @@ export class MaterialStudio {
         category: 'Fabric',
         color: 0x254e7a,
         swatch: 'radial-gradient(circle at 35% 30%, #60a5fa, #1d4ed8 70%, #1e3a8a)',
-        create: () => {
-          const mat = new THREE.MeshPhysicalMaterial({
-            color: 0xffffff,
-            roughness: 0.84,
-            metalness: 0.0,
-            sheen: 0.55,
-            sheenColor: new THREE.Color(0x93c5fd),
-            sheenRoughness: 0.7
-          });
-          const noise = this.generateNoiseMap({ scale: 18, color1: '#2f5d8c', color2: '#1b3857' });
-          noise.texture.repeat.set(6, 6);
-          if (THREE.SRGBColorSpace) noise.texture.colorSpace = THREE.SRGBColorSpace;
-          mat.map = noise.texture;
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'denim_jeans')
       },
       phone_oled_screen: {
         name: 'Smartphone OLED Screen',
@@ -1284,7 +1313,7 @@ export class MaterialStudio {
           emissive: 0x38bdf8,
           emissiveIntensity: 1.4,
           roughness: 0.05,
-          metalness: 0.1,
+          metalness: 0.0,
           clearcoat: 1.0,
           clearcoatRoughness: 0.03
         })
@@ -1297,7 +1326,7 @@ export class MaterialStudio {
         create: () => new THREE.MeshStandardMaterial({
           color: 0x64748b,
           roughness: 0.26,
-          metalness: 0.88
+          metalness: 1.0
         })
       },
       wall_pastel_cream: {
@@ -1316,24 +1345,15 @@ export class MaterialStudio {
         category: 'Interior',
         color: 0x6b4423,
         swatch: 'radial-gradient(circle at 35% 30%, #a16207, #713f12 70%, #422006)',
-        create: () => {
-          const mat = new THREE.MeshStandardMaterial({
-            color: 0xc29268,
-            roughness: 0.42,
-            metalness: 0.04
-          });
-          mat.map = this.generateWoodTexture(512, 512);
-          if (mat.map && THREE.SRGBColorSpace) mat.map.colorSpace = THREE.SRGBColorSpace;
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'desk_walnut')
       },
       bedding_linen: {
         name: 'Soft Bedding Linen',
         category: 'Interior',
-        color: 0xdbeafe,
+        color: 0xd5e3ef,
         swatch: 'radial-gradient(circle at 35% 30%, #f8fafc, #cbd5e1 70%, #64748b)',
         create: () => new THREE.MeshPhysicalMaterial({
-          color: 0xdbeafe,
+          color: 0xd5e3ef,
           roughness: 0.88,
           metalness: 0.0,
           sheen: 0.75,
@@ -1346,18 +1366,7 @@ export class MaterialStudio {
         category: 'Interior',
         color: 0x4b5563,
         swatch: 'radial-gradient(circle at 35% 30%, #94a3b8, #475569 70%, #1e293b)',
-        create: () => {
-          const mat = new THREE.MeshStandardMaterial({
-            color: 0x4b5563,
-            roughness: 0.96,
-            metalness: 0.0
-          });
-          const noise = this.generateNoiseMap({ scale: 22, color1: '#64748b', color2: '#334155' });
-          noise.normalMap.repeat.set(8, 8);
-          mat.normalMap = noise.normalMap;
-          mat.normalScale = new THREE.Vector2(0.8, 0.8);
-          return mat;
-        }
+        create: () => buildPBRPresetMaterial(THREE, 'carpet_woven')
       }
     };
   }
@@ -1386,7 +1395,7 @@ export class MaterialStudio {
   /**
    * Applies preset material to a target mesh, group, or Object3D hierarchy
    */
-  applyPreset(target, presetKey) {
+  applyPreset(target, presetKey, options = {}) {
     if (!target || this._isSystemObject(target)) return null;
     const presets = this.getMaterialPresets();
     const preset = presets[presetKey];
@@ -1397,13 +1406,31 @@ export class MaterialStudio {
 
     const newMaterial = preset.create();
     newMaterial.name = `Mat_${presetKey}`;
+    const prevActiveMaterial = this.activeMaterial;
+    const undoRecords = [];
 
     const assignMeshMaterial = (mesh) => {
       if (!mesh?.isMesh || this._isSystemObject(mesh)) return;
       mesh.userData = mesh.userData || {};
+      const prevMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
+      const prevOriginal = Array.isArray(mesh.userData.__originalMaterial)
+        ? mesh.userData.__originalMaterial.slice()
+        : (mesh.userData.__originalMaterial ?? undefined);
+      const prevImported = Array.isArray(mesh.userData.__importedMaterial)
+        ? mesh.userData.__importedMaterial.slice()
+        : (mesh.userData.__importedMaterial ?? undefined);
+
       const prevMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      const keepVertexColors = Boolean(mesh.geometry?.attributes?.color) || prevMats.some((m) => m?.vertexColors);
-      const targetMat = keepVertexColors ? Object.assign(newMaterial.clone(), { vertexColors: true }) : newMaterial;
+      const hasMultiSlots = Array.isArray(mesh.material) && mesh.material.length > 1;
+      const targetSlotIdx = hasMultiSlots && options.replaceAllSlots !== true
+        ? Math.max(0, Math.min(prevMats.length - 1, Number.isInteger(options.slotIndex) ? options.slotIndex : (Number(mesh.userData?._activeMatSlotIndex) || 0)))
+        : null;
+      const slotPrevMat = targetSlotIdx !== null ? prevMats[targetSlotIdx] : null;
+      const keepVertexColors = Boolean(mesh.geometry?.attributes?.color) || (slotPrevMat ? Boolean(slotPrevMat.vertexColors) : prevMats.some((m) => m?.vertexColors));
+      const slotMat = keepVertexColors ? Object.assign(newMaterial.clone(), { vertexColors: true }) : newMaterial;
+      const targetMat = targetSlotIdx !== null
+        ? prevMats.map((m, idx) => (idx === targetSlotIdx ? slotMat : m))
+        : (Array.isArray(mesh.material) ? [slotMat] : slotMat);
       if (!mesh.userData.__importedMaterial && mesh.material) {
         if (prevMats.some((m) => m && !m.userData?.isDefaultClay)) {
           mesh.userData.__importedMaterial = Array.isArray(mesh.material)
@@ -1413,15 +1440,33 @@ export class MaterialStudio {
       }
       if (mesh.userData?.__originalMaterial) {
         // Keep MatCap backup in sync so restoring shading never reverts to stale material
-        mesh.userData.__originalMaterial = targetMat;
+        mesh.userData.__originalMaterial = Array.isArray(targetMat) ? targetMat.slice() : targetMat;
         if (!mesh.material?.isMeshMatcapMaterial) {
           mesh.material = targetMat;
-          mesh.material.needsUpdate = true;
+          (Array.isArray(targetMat) ? targetMat : [targetMat]).forEach((m) => { if (m) m.needsUpdate = true; });
         }
       } else {
         mesh.material = targetMat;
-        mesh.material.needsUpdate = true;
+        (Array.isArray(targetMat) ? targetMat : [targetMat]).forEach((m) => { if (m) m.needsUpdate = true; });
       }
+
+      const nextMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
+      const nextOriginal = Array.isArray(mesh.userData.__originalMaterial)
+        ? mesh.userData.__originalMaterial.slice()
+        : (mesh.userData.__originalMaterial ?? undefined);
+      const nextImported = Array.isArray(mesh.userData.__importedMaterial)
+        ? mesh.userData.__importedMaterial.slice()
+        : (mesh.userData.__importedMaterial ?? undefined);
+
+      undoRecords.push({
+        mesh,
+        prevMaterial,
+        nextMaterial,
+        prevOriginal,
+        nextOriginal,
+        prevImported,
+        nextImported,
+      });
     };
 
     if (target.isMesh) {
@@ -1433,16 +1478,58 @@ export class MaterialStudio {
     }
 
     this.activeMaterial = newMaterial;
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('blender:material-changed', {
-        detail: { material: newMaterial, presetKey, target }
-      }));
-      if (typeof window.engine?.requestRender === 'function') {
-        window.engine.requestRender();
-      } else if (typeof window.engine?.render === 'function') {
-        window.engine.render();
+    const sm = options.sceneManager || this.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    const notifyApply = (material, restoring = false) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('blender:material-changed', {
+          detail: { material, presetKey: restoring ? null : presetKey, target }
+        }));
+        if (typeof window.engine?.requestRender === 'function') {
+          window.engine.requestRender();
+        } else if (typeof window.engine?.render === 'function') {
+          window.engine.render();
+        }
       }
+    };
+
+    if (options.recordHistory !== false && sm && typeof sm.recordExecutedCommand === 'function' && undoRecords.length > 0) {
+      const studio = this;
+      const oldMaterials = undoRecords.flatMap((r) => (Array.isArray(r.prevMaterial) ? r.prevMaterial : [r.prevMaterial])).filter(Boolean);
+      const newMaterials = undoRecords.flatMap((r) => (Array.isArray(r.nextMaterial) ? r.nextMaterial : [r.nextMaterial])).filter(Boolean);
+      const restoreSlot = (rec, useNext) => {
+        const ud = rec.mesh.userData || (rec.mesh.userData = {});
+        const mat = useNext ? rec.nextMaterial : rec.prevMaterial;
+        const orig = useNext ? rec.nextOriginal : rec.prevOriginal;
+        const imp = useNext ? rec.nextImported : rec.prevImported;
+        rec.mesh.material = Array.isArray(mat) ? mat.slice() : mat;
+        if (orig === undefined) delete ud.__originalMaterial;
+        else ud.__originalMaterial = Array.isArray(orig) ? orig.slice() : orig;
+        if (imp === undefined) delete ud.__importedMaterial;
+        else ud.__importedMaterial = Array.isArray(imp) ? imp.slice() : imp;
+        const mats = Array.isArray(rec.mesh.material) ? rec.mesh.material : [rec.mesh.material];
+        mats.forEach((m) => { if (m) m.needsUpdate = true; });
+      };
+      sm.recordExecutedCommand({
+        description: `Apply Material Preset (${presetKey})`,
+        objects: undoRecords.map((r) => r.mesh),
+        oldMaterials,
+        newMaterials,
+        execute() {
+          for (const rec of undoRecords) restoreSlot(rec, true);
+          studio.activeMaterial = newMaterial;
+          notifyApply(newMaterial, false);
+          sm.emit?.('sceneChanged', { source: 'applyMaterialPreset', presetKey });
+        },
+        undo() {
+          for (const rec of undoRecords) restoreSlot(rec, false);
+          studio.activeMaterial = prevActiveMaterial;
+          notifyApply(prevActiveMaterial, true);
+          sm.emit?.('sceneChanged', { source: 'applyMaterialPreset:undo', presetKey });
+        },
+      });
     }
+
+    notifyApply(newMaterial, false);
     return newMaterial;
   }
 

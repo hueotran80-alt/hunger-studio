@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hunger-studio": {
+      "command": "python3",
+      "args": ["${QODER_PLUGIN_ROOT}/bin/hunger_mcp.py"],
+      "timeout": 120000
+    }
+  }
+}

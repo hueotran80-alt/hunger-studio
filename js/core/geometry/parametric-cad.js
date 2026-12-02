@@ -572,23 +572,13 @@ export function indexGeometry(geometry, options = {}, THREE = DEFAULT_THREE) {
     throw new Error(`indexGeometry input (${totalRefs} refs) exceeds budget (${DEFAULT_CAD_BUDGET.maxTotalVerts}).`);
   }
 
-  const attrNames = Object.keys(geometry.attributes);
-  const attrs = attrNames.map((name) => {
-    const a = geometry.attributes[name];
-    const isColor = name === 'color' && a.itemSize === 3;
-    return {
-      name,
-      attr: a,
-      itemSize: a.itemSize,
-      isColor,
-      isUint8Norm: isColor || (a.normalized && a.array instanceof Uint8Array),
-      ArrayCtor: isColor
-        ? Uint8Array
-        : (a.array?.constructor && a.array.constructor !== Array ? a.array.constructor : Float32Array),
-      normalized: isColor ? true : Boolean(a.normalized),
-      out: [],
-    };
-  });
+  // O(1) fast path: geometry is already meaningfully indexed (pos.count < index.count),
+  // no re-welding forced, and no uncompacted Float32 vertex colors needing Uint8 quantization.
+  const colorAttr = geometry.attributes.color;
+  const needsColorCompact = Boolean(colorAttr && colorAttr.itemSize === 3 && !(colorAttr.array instanceof Uint8Array));
+  if (srcIndex && !options.forceReindex && !options.weldIndexed && pos.count < totalRefs && !needsColorCompact) {
+    return geometry;
+  }
 
   // Compute adaptive position quantization tolerance scaled by bounding diagonal if unspecified
   let posEps = Number(options.posTolerance ?? 0);
@@ -602,77 +592,145 @@ export function indexGeometry(geometry, options = {}, THREE = DEFAULT_THREE) {
   const nrmEps = Number(options.nrmTolerance ?? 1e-3);
   const uvEps = Number(options.uvTolerance ?? 1e-4);
 
-  const buckets = new Map();
+  const attrNames = Object.keys(geometry.attributes);
+  const attrs = attrNames.map((name) => {
+    const a = geometry.attributes[name];
+    const isColor = name === 'color' && a.itemSize === 3;
+    const ArrayCtor = isColor
+      ? Uint8Array
+      : (a.array?.constructor && a.array.constructor !== Array ? a.array.constructor : Float32Array);
+    const tol = name === 'position'
+      ? posEps
+      : (name === 'normal' || name === 'tangent')
+        ? nrmEps
+        : (name === 'uv' || name === 'uv1')
+          ? uvEps
+          : isColor
+            ? 1.5
+            : 1e-4;
+    const directArr = (!a.isInterleavedBufferAttribute && a.array) ? a.array : null;
+    const readScale = (isColor && directArr && !(directArr instanceof Uint8Array)) ? 255 : 1;
+    const srcIsU8Color = isColor && directArr instanceof Uint8Array;
+    return {
+      name,
+      attr: a,
+      directArr,
+      itemSize: a.itemSize,
+      isColor,
+      srcIsU8Color,
+      readScale,
+      tol,
+      ArrayCtor,
+      normalized: isColor ? true : Boolean(a.normalized),
+      out: new ArrayCtor(totalRefs * a.itemSize),
+    };
+  });
+
+  // Flat power-of-two open-chained Int32Array hash table (zero JS Map / Array bucket allocations)
+  let tableSize = 1024;
+  while (tableSize < totalRefs * 2) tableSize <<= 1;
+  const tableMask = tableSize - 1;
+  const head = new Int32Array(tableSize);
+  head.fill(-1);
+  const next = new Int32Array(totalRefs);
   const newIndices = new Uint32Array(totalRefs);
   let uniqueCount = 0;
 
+  const posArr = (!pos.isInterleavedBufferAttribute && pos.array) ? pos.array : null;
+  const idxArr = srcIndex ? srcIndex.array : null;
   const nrmAttr = geometry.attributes.normal || null;
-  const uvAttr = geometry.attributes.uv || null;
+  const nrmArr = (nrmAttr && !nrmAttr.isInterleavedBufferAttribute && nrmAttr.array) ? nrmAttr.array : null;
+  const attrCount = attrs.length;
 
   for (let i = 0; i < totalRefs; i++) {
-    const vi = srcIndex ? srcIndex.getX(i) : i;
-    const px = pos.getX(vi), py = pos.getY(vi), pz = pos.getZ(vi);
+    const vi = idxArr ? idxArr[i] : i;
+    const px = posArr ? posArr[vi * 3] : pos.getX(vi);
+    const py = posArr ? posArr[vi * 3 + 1] : pos.getY(vi);
+    const pz = posArr ? posArr[vi * 3 + 2] : pos.getZ(vi);
     const qx = Math.round(px * posInv) | 0;
     const qy = Math.round(py * posInv) | 0;
     const qz = Math.round(pz * posInv) | 0;
-    // Fast 32-bit integer spatial hash (zero string allocation)
     let h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) | 0;
     if (nrmAttr) {
-      const qnx = Math.round(nrmAttr.getX(vi) * 100) | 0;
-      const qny = Math.round(nrmAttr.getY(vi) * 100) | 0;
-      const qnz = Math.round(nrmAttr.getZ(vi) * 100) | 0;
+      const nx = nrmArr ? nrmArr[vi * 3] : nrmAttr.getX(vi);
+      const ny = nrmArr ? nrmArr[vi * 3 + 1] : nrmAttr.getY(vi);
+      const nz = nrmArr ? nrmArr[vi * 3 + 2] : nrmAttr.getZ(vi);
+      const qnx = Math.round(nx * 100) | 0;
+      const qny = Math.round(ny * 100) | 0;
+      const qnz = Math.round(nz * 100) | 0;
       h = (h ^ Math.imul(qnx, 2654435761) ^ Math.imul(qny, 2246822519) ^ Math.imul(qnz, 3266489917)) | 0;
     }
 
-    let bucket = buckets.get(h);
+    const slot = h & tableMask;
     let found = -1;
-    if (bucket) {
-      for (let b = 0; b < bucket.length; b++) {
-        const cand = bucket[b];
-        let match = true;
-        for (let aIdx = 0; aIdx < attrs.length; aIdx++) {
-          const info = attrs[aIdx];
-          const sz = info.itemSize;
-          const base = cand * sz;
-          const tol = info.name === 'position'
-            ? posEps
-            : info.name === 'normal' || info.name === 'tangent'
-              ? nrmEps
-              : info.name === 'uv' || info.name === 'uv1'
-                ? uvEps
-                : info.isColor
-                  ? 1.5
-                  : 1e-4;
+    for (let cand = head[slot]; cand !== -1; cand = next[cand]) {
+      let match = true;
+      for (let aIdx = 0; aIdx < attrCount; aIdx++) {
+        const info = attrs[aIdx];
+        const sz = info.itemSize;
+        const base = cand * sz;
+        const tol = info.tol;
+        const out = info.out;
+        const da = info.directArr;
+        if (da) {
+          const srcBase = vi * sz;
+          if (info.isColor) {
+            for (let c = 0; c < sz; c++) {
+              const raw = da[srcBase + c];
+              const val = info.srcIsU8Color ? raw : (raw <= 0 ? 0 : raw >= 1 ? 255 : Math.round(raw * 255));
+              const diff = out[base + c] - val;
+              if (diff > tol || diff < -tol) { match = false; break; }
+            }
+          } else {
+            for (let c = 0; c < sz; c++) {
+              const diff = out[base + c] - da[srcBase + c];
+              if (diff > tol || diff < -tol) { match = false; break; }
+            }
+          }
+        } else {
           for (let c = 0; c < sz; c++) {
             let val = c === 0 ? info.attr.getX(vi) : c === 1 ? info.attr.getY(vi) : c === 2 ? info.attr.getZ(vi) : info.attr.getW(vi);
             if (info.isColor) val = Math.max(0, Math.min(255, Math.round(val * 255)));
-            if (Math.abs(info.out[base + c] - val) > tol) {
-              match = false;
-              break;
-            }
+            const diff = out[base + c] - val;
+            if (diff > tol || diff < -tol) { match = false; break; }
           }
-          if (!match) break;
         }
-        if (match) {
-          found = cand;
-          break;
-        }
+        if (!match) break;
+      }
+      if (match) {
+        found = cand;
+        break;
       }
     }
 
     if (found < 0) {
       found = uniqueCount++;
-      for (let aIdx = 0; aIdx < attrs.length; aIdx++) {
+      for (let aIdx = 0; aIdx < attrCount; aIdx++) {
         const info = attrs[aIdx];
         const sz = info.itemSize;
-        for (let c = 0; c < sz; c++) {
-          let val = c === 0 ? info.attr.getX(vi) : c === 1 ? info.attr.getY(vi) : c === 2 ? info.attr.getZ(vi) : info.attr.getW(vi);
-          if (info.isColor) val = Math.max(0, Math.min(255, Math.round(val * 255)));
-          info.out.push(val);
+        const base = found * sz;
+        const out = info.out;
+        const da = info.directArr;
+        if (da) {
+          const srcBase = vi * sz;
+          if (info.isColor) {
+            for (let c = 0; c < sz; c++) {
+              const raw = da[srcBase + c];
+              out[base + c] = info.srcIsU8Color ? raw : (raw <= 0 ? 0 : raw >= 1 ? 255 : Math.round(raw * 255));
+            }
+          } else {
+            for (let c = 0; c < sz; c++) out[base + c] = da[srcBase + c];
+          }
+        } else {
+          for (let c = 0; c < sz; c++) {
+            let val = c === 0 ? info.attr.getX(vi) : c === 1 ? info.attr.getY(vi) : c === 2 ? info.attr.getZ(vi) : info.attr.getW(vi);
+            if (info.isColor) val = Math.max(0, Math.min(255, Math.round(val * 255)));
+            out[base + c] = val;
+          }
         }
       }
-      if (bucket) bucket.push(found);
-      else buckets.set(h, [found]);
+      next[found] = head[slot];
+      head[slot] = found;
     }
     newIndices[i] = found;
   }
@@ -684,7 +742,7 @@ export function indexGeometry(geometry, options = {}, THREE = DEFAULT_THREE) {
   out.name = geometry.name || '';
   if (geometry.userData) out.userData = { ...geometry.userData };
   for (const info of attrs) {
-    out.setAttribute(info.name, new T.BufferAttribute(new info.ArrayCtor(info.out), info.itemSize, info.normalized));
+    out.setAttribute(info.name, new T.BufferAttribute(info.out.slice(0, uniqueCount * info.itemSize), info.itemSize, info.normalized));
   }
   const idxArray = uniqueCount <= 65535 ? new Uint16Array(newIndices) : newIndices;
   out.setIndex(new T.BufferAttribute(idxArray, 1));
