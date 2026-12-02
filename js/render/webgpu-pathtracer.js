@@ -334,6 +334,50 @@ export function computeChunkSchedule(totalSamples, chunkSize = DEFAULT_SAMPLES_P
 }
 
 /**
+ * Computes SVGF 2.0 roughness-aware demodulation albedo with exact WGSL parity.
+ * Matte surfaces demodulate diffuse albedo cleanly (clamped >= 0.03); smooth glossy/clearcoat
+ * surfaces blend smoothly toward 1.0 so low-albedo glossy reflections keep energy and contrast.
+ */
+export function computeSvgfDemodAlbedo(albedoRgb = [1, 1, 1], roughness = 0.5) {
+  const r = Number.isFinite(Number(roughness)) ? Number(roughness) : 0.5;
+  const u = Math.max(0, Math.min(1, (r - 0.12) / (0.45 - 0.12)));
+  const t = u * u * (3 - 2 * u);
+  const specBlend = 1.0 - t;
+  const out = new Float32Array(3);
+  for (let i = 0; i < 3; i++) {
+    const a = Math.max(Number(albedoRgb?.[i]) || 0, 0.03);
+    out[i] = a * (1.0 - specBlend) + 1.0 * specBlend;
+  }
+  return out;
+}
+
+/**
+ * Plans the 2D 3x3 edge-avoiding À-Trous ping-pong schedule across denoiseA <-> denoiseB.
+ * Clamps pass count to [1, 5] and guarantees exact demod/remod symmetry and final output buffer.
+ */
+export function computeSvgfPassSchedule(denoisePasses = 4) {
+  const raw = Number(denoisePasses);
+  const nPasses = Math.min(5, Math.max(1, Number.isFinite(raw) ? Math.round(raw) : 4));
+  const passes = [];
+  for (let p = 0; p < nPasses; p++) {
+    const src = (p % 2 === 0) ? 'denoiseA' : 'denoiseB';
+    const dst = (p % 2 === 0) ? 'denoiseB' : 'denoiseA';
+    passes.push({
+      passIdx: p,
+      step: 1 << p,
+      src,
+      dst,
+      demod: p === 0 ? 1.0 : 0.0,
+      remod: p === nPasses - 1 ? 1.0 : 0.0,
+      varDecay: Math.pow(0.62, p),
+      phiColor: 3.2,
+    });
+  }
+  const finalBuf = (nPasses % 2 === 1) ? 'denoiseB' : 'denoiseA';
+  return { nPasses, finalBuf, passes };
+}
+
+/**
  * Selects safe elevated WebGPU device limits clamped to the user's actual GPU adapter capabilities.
  */
 export function selectRequiredGpuLimits(adapterLimits) {
@@ -1280,7 +1324,7 @@ fn traceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-// ─── Algorithm 5a: SVGF Spatiotemporal Reprojection + 3x3 Clamping + Moment Accumulation ───
+// ─── Algorithm 5a: SVGF 2.0 Spatiotemporal Reprojection + YCoCg Variance Clipping + Disocclusion Pre-Filter ───
 const SVGF_TEMPORAL_WGSL = /* wgsl */ `
 struct TemporalParams {
   prevOrigin: vec4<f32>, // xyz, isOrtho
@@ -1299,6 +1343,22 @@ struct TemporalParams {
 @group(0) @binding(5) var<storage, read> prevMom: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> outRad: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> outMom: array<vec4<f32>>;
+
+fn rgbToYCoCg(c: vec3<f32>) -> vec3<f32> {
+  let co = c.r - c.b;
+  let t = c.b + co * 0.5;
+  let cg = c.g - t;
+  let y = t + cg * 0.5;
+  return vec3<f32>(y, co, cg);
+}
+
+fn yCoCgToRgb(ycc: vec3<f32>) -> vec3<f32> {
+  let t = ycc.x - ycc.z * 0.5;
+  let g = ycc.z + t;
+  let b = t - ycc.y * 0.5;
+  let r = b + ycc.y;
+  return vec3<f32>(r, g, b);
+}
 
 @compute @workgroup_size(8, 8)
 fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1329,10 +1389,15 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   var m1 = curM1;
   var m2 = curM2;
   var histLen: f32 = 1.0;
+  var wSum: f32 = 0.0;
+  let wi = i32(w);
+  let hi = i32(h);
+  let hitP = g2.xyz;
+  let zCur = max(g0.w, 0.1);
+  let curRough = g3.w;
 
   // Motion-vector reprojection into previous frame using world hit position
   if (T.dims.z != 0u && T.dims.w != 0u) {
-    let hitP = g2.xyz;
     let rel = hitP - T.prevOrigin.xyz;
     var ndcX: f32 = -10.0;
     var ndcY: f32 = -10.0;
@@ -1360,8 +1425,6 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (validProj && abs(ndcX) <= 1.0 && abs(ndcY) <= 1.0) {
       let pxF = (ndcX * 0.5 + 0.5) * f32(w) - 0.5;
       let pyF = (0.5 - ndcY * 0.5) * f32(h) - 0.5;
-      let wi = i32(w);
-      let hi = i32(h);
       let x0 = i32(floor(pxF));
       let y0 = i32(floor(pyF));
       let fx = clamp(pxF - f32(x0), 0.0, 1.0);
@@ -1371,7 +1434,6 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       var prevM1: f32 = 0.0;
       var prevM2: f32 = 0.0;
       var prevHist: f32 = 0.0;
-      var wSum: f32 = 0.0;
 
       for (var ty: i32 = 0; ty <= 1; ty += 1) {
         let py = y0 + ty;
@@ -1384,14 +1446,16 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (wt <= 1e-6) { continue; }
           let pIdx = u32(py) * w + u32(px);
           let pGb = pIdx * 4u;
-          let pg0 = prevGbuf[pGb];
           let pg1 = prevGbuf[pGb + 1u];
           let pg2 = prevGbuf[pGb + 2u];
+          let qRough = prevGbuf[pGb + 3u].w;
 
           let nDot = dot(g1.xyz, pg1.xyz);
-          let dDiff = abs(g0.w - pg0.w) / max(g0.w, 0.1);
+          let pDiff = hitP - pg2.xyz;
+          let planeDist = abs(dot(pDiff, g1.xyz));
+          let worldDist = length(pDiff);
           let matOk = abs(g2.w - pg2.w) < 0.5;
-          if (pg1.w > 0.5 && nDot > 0.88 && dDiff < 0.14 && matOk) {
+          if (pg1.w > 0.5 && nDot > 0.90 && planeDist < zCur * 0.025 + 0.012 && worldDist < zCur * 0.12 + 0.05 && matOk && abs(curRough - qRough) < 0.22) {
             let pm = prevMom[pIdx];
             prevCol = prevCol + prevRad[pIdx].rgb * wt;
             prevM1 += pm.x * wt;
@@ -1409,21 +1473,35 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         prevM2 *= invW;
         prevHist *= invW;
 
-        // 3x3 spatial neighborhood color clamping to prevent ghosting on moving objects/lights
-        var cMin = cRad.rgb;
-        var cMax = cRad.rgb;
+        // 3x3 same-surface YCoCg Variance Clipping (Salvi 2016) to suppress temporal ghosting
+        var sumY = vec3<f32>(0.0);
+        var sumY2 = vec3<f32>(0.0);
+        var yCnt: f32 = 0.0;
         for (var dy: i32 = -1; dy <= 1; dy += 1) {
-          let yy = clamp(i32(gid.y) + dy, 0, hi - 1);
+          let yy = i32(gid.y) + dy;
+          if (yy < 0 || yy >= hi) { continue; }
           for (var dx: i32 = -1; dx <= 1; dx += 1) {
-            let xx = clamp(i32(gid.x) + dx, 0, wi - 1);
+            let xx = i32(gid.x) + dx;
+            if (xx < 0 || xx >= wi) { continue; }
             let qi = u32(yy) * w + u32(xx);
-            let qc = curRad[qi].rgb;
-            cMin = min(cMin, qc);
-            cMax = max(cMax, qc);
+            let qGb = qi * 4u;
+            let qn = curGbuf[qGb + 1u];
+            let q2 = curGbuf[qGb + 2u];
+            if ((dx == 0 && dy == 0) || (qn.w > 0.5 && dot(g1.xyz, qn.xyz) > 0.85 && abs(g2.w - q2.w) < 0.5)) {
+              let qy = rgbToYCoCg(curRad[qi].rgb);
+              sumY += qy;
+              sumY2 += qy * qy;
+              yCnt += 1.0;
+            }
           }
         }
-        let margin = (cMax - cMin) * 0.25 + vec3<f32>(0.02);
-        let clampedPrev = clamp(prevCol, max(vec3<f32>(0.0), cMin - margin), cMax + margin);
+        let invY = 1.0 / max(yCnt, 1.0);
+        let muY = sumY * invY;
+        let sigY = sqrt(max(sumY2 * invY - muY * muY, vec3<f32>(0.0)));
+        let prevY = rgbToYCoCg(prevCol);
+        let clampedY = clamp(prevY, muY - 1.35 * sigY, muY + 1.35 * sigY);
+        let clampedPrev = max(yCoCgToRgb(clampedY), vec3<f32>(0.0));
+
         histLen = min(prevHist + 1.0, T.cfg.y);
         let alpha = max(1.0 / histLen, T.cfg.x);
         blended = mix(clampedPrev, cRad.rgb, alpha);
@@ -1433,14 +1511,59 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  // Estimate spatial 3x3 variance boost when temporal history is short (SVGF §4.2)
+  // Disocclusion Spatial 5x5 Pre-Filter when temporal history fails during fast camera motion
   var variance = max(m2 - m1 * m1, curVar * 0.25);
-  if (histLen < 4.0) {
+  let isDisoccluded = T.dims.z != 0u && T.dims.w != 0u && wSum <= 1e-4;
+  if (isDisoccluded) {
+    let a0 = g0.rgb;
+    var spCol = vec3<f32>(0.0);
+    var spM1: f32 = 0.0;
+    var spM2: f32 = 0.0;
+    var spLum1: f32 = 0.0;
+    var spLum2: f32 = 0.0;
+    var gwSum: f32 = 0.0;
+    for (var dy: i32 = -2; dy <= 2; dy += 1) {
+      let yy = i32(gid.y) + dy;
+      if (yy < 0 || yy >= hi) { continue; }
+      for (var dx: i32 = -2; dx <= 2; dx += 1) {
+        let xx = i32(gid.x) + dx;
+        if (xx < 0 || xx >= wi) { continue; }
+        let qi = u32(yy) * w + u32(xx);
+        let qGb = qi * 4u;
+        let q0 = curGbuf[qGb];
+        let qn = curGbuf[qGb + 1u];
+        let q2 = curGbuf[qGb + 2u];
+        let q3 = curGbuf[qGb + 3u];
+        if (qn.w > 0.5 && dot(g1.xyz, qn.xyz) > 0.90 && abs(g2.w - q2.w) < 0.5 && abs(dot(q2.xyz - hitP, g1.xyz)) < zCur * 0.03 + 0.012) {
+          let da2 = dot(a0 - q0.rgb, a0 - q0.rgb);
+          let gw = exp(-f32(dx * dx + dy * dy) * 0.35 - da2 * 16.0);
+          let qc = curRad[qi].rgb;
+          let ql = dot(qc, vec3<f32>(0.2126, 0.7152, 0.0722));
+          spCol += qc * gw;
+          spM1 += q3.x * gw;
+          spM2 += q3.y * gw;
+          spLum1 += ql * gw;
+          spLum2 += ql * ql * gw;
+          gwSum += gw;
+        }
+      }
+    }
+    if (gwSum > 1e-4) {
+      let invG = 1.0 / gwSum;
+      blended = spCol * invG;
+      m1 = spM1 * invG;
+      m2 = spM2 * invG;
+      let sm = spLum1 * invG;
+      let spVar = max(spLum2 * invG - sm * sm, 0.0);
+      variance = max(max(m2 - m1 * m1, curVar * 0.25), spVar * 2.0 + 0.03);
+    } else {
+      variance = max(variance, curVar + 0.03);
+    }
+  } else if (histLen < 4.0) {
+    // Estimate spatial 3x3 variance boost when temporal history is short (SVGF §4.2)
     var s1: f32 = 0.0;
     var s2: f32 = 0.0;
     var cnt: f32 = 0.0;
-    let wi = i32(w);
-    let hi = i32(h);
     for (var dy: i32 = -1; dy <= 1; dy += 1) {
       let yy = i32(gid.y) + dy;
       if (yy < 0 || yy >= hi) { continue; }
@@ -1448,8 +1571,10 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         let xx = i32(gid.x) + dx;
         if (xx < 0 || xx >= wi) { continue; }
         let qi = u32(yy) * w + u32(xx);
-        let qn = curGbuf[qi * 4u + 1u];
-        if (qn.w > 0.5 && dot(g1.xyz, qn.xyz) > 0.85) {
+        let qGb = qi * 4u;
+        let qn = curGbuf[qGb + 1u];
+        let q2 = curGbuf[qGb + 2u];
+        if (qn.w > 0.5 && dot(g1.xyz, qn.xyz) > 0.85 && abs(g2.w - q2.w) < 0.5 && abs(dot(q2.xyz - hitP, g1.xyz)) < zCur * 0.04 + 0.015) {
           let l = dot(curRad[qi].rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
           s1 += l;
           s2 += l * l;
@@ -1471,17 +1596,17 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-// ─── Algorithm 5b: SVGF Variance-Guided Edge-Avoiding Separable À-Trous + Albedo Demod/Remod ───
+// ─── Algorithm 5b: SVGF 2.0 2D 3x3 Edge-Avoiding À-Trous + Roughness-Aware Demod/Remod + Firefly Clamp ───
 const DENOISE_WGSL = /* wgsl */ `
 struct DenoiseParams {
   width: u32,
   height: u32,
   step: i32,
-  vertical: u32,
-  scaleInv2: f32,
+  passIdx: u32,
+  phiColor: f32,
   remodAlbedo: f32,
   demodAlbedo: f32,
-  pad2: f32,
+  varDecay: f32,
 };
 
 @group(0) @binding(0) var<uniform> D: DenoiseParams;
@@ -1489,6 +1614,11 @@ struct DenoiseParams {
 @group(0) @binding(2) var<storage, read> gbuf: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> moments: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> dstBuf: array<vec4<f32>>;
+
+fn svgfDemodAlbedo(a0: vec3<f32>, rough: f32) -> vec3<f32> {
+  let specBlend = 1.0 - smoothstep(0.12, 0.45, rough);
+  return mix(max(a0, vec3<f32>(0.03)), vec3<f32>(1.0), specBlend);
+}
 
 @compute @workgroup_size(8, 8)
 fn denoiseStep(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1504,62 +1634,136 @@ fn denoiseStep(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let a0 = g0.rgb;
+  let z0 = max(g0.w, 0.05);
+  let p0 = gbuf[gb + 2u].xyz;
+  let mId0 = gbuf[gb + 2u].w;
+  let rough = gbuf[gb + 3u].w;
   let c0a = max(c0.a, 1e-4);
   let c0Unpremult = c0.rgb / c0a;
   let demod = D.demodAlbedo > 0.5;
-  let c0Rgb = select(c0Unpremult, c0Unpremult / (a0 + vec3<f32>(0.02)), demod);
-  let z0 = max(g0.w, 0.05);
-  let rough = gbuf[gb + 3u].w;
-  let variance = max(moments[ci].w, 0.0);
-  let specDamp = select(1.0, 0.3, rough < 0.08);
-  let lum0 = dot(c0Rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-  // SVGF variance-guided edge stopping sigma
-  let sigma = max((0.25 * (0.12 + lum0) + 2.8 * sqrt(variance)) * specDamp, 0.06);
-  let invS2 = D.scaleInv2 / (sigma * sigma);
+  let demod0 = svgfDemodAlbedo(a0, rough);
+  var c0Rgb = select(c0Unpremult, c0Unpremult / demod0, demod);
 
-  var kWeights = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
-  var sum = c0Rgb * 0.375;
-  var wsum = 0.375;
   let wi = i32(D.width);
   let hi = i32(D.height);
+  let histLen = moments[ci].z;
 
-  for (var k: i32 = -2; k <= 2; k += 1) {
-    if (k == 0) { continue; }
-    let ox = select(k * D.step, 0, D.vertical != 0u);
-    let oy = select(0, k * D.step, D.vertical != 0u);
-    let xx = i32(gid.x) + ox;
-    let yy = i32(gid.y) + oy;
-    if (xx < 0 || xx >= wi || yy < 0 || yy >= hi) { continue; }
-    let qi = u32(yy) * D.width + u32(xx);
-    let qGb = qi * 4u;
-    let nq = gbuf[qGb + 1u];
-    if (nq.w < 0.5) { continue; }
-    let dn = dot(n0.xyz, nq.xyz);
-    if (dn < 0.78) { continue; }
-    let q0 = gbuf[qGb];
-    let dz = abs(z0 - q0.w) / (z0 * 0.15 + 0.02);
-    if (dz > 3.5) { continue; }
-    let da = a0 - q0.rgb;
-    let da2 = dot(da, da);
-    let dn2 = dn * dn;
-    let dn4 = dn2 * dn2;
-    let dn8 = dn4 * dn4;
-    let cqSrc = srcBuf[qi];
-    if (cqSrc.a <= 1e-4) { continue; }
-    let cqUnpremult = cqSrc.rgb / max(cqSrc.a, 1e-4);
-    let cq = select(cqUnpremult, cqUnpremult / (q0.rgb + vec3<f32>(0.02)), demod);
-    let dc = c0Rgb - cq;
-    let e = dz * 1.2 + da2 * 25.0 + dot(dc, dc) * invS2;
-    let y = 1.0 + e * 0.25;
-    let y2 = y * y;
-    let wt = kWeights[k + 2] * dn8 / (y2 * y2);
-    sum = sum + cq * wt;
-    wsum += wt;
+  // Pass-0 Same-Surface 3x3 Firefly Suppression in demodulated space (preserves extended emissive lights)
+  if (demod && histLen < 4.5) {
+    var fSum: f32 = 0.0;
+    var fSum2: f32 = 0.0;
+    var fCnt: f32 = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy += 1) {
+      let yy = i32(gid.y) + dy;
+      if (yy < 0 || yy >= hi) { continue; }
+      for (var dx: i32 = -1; dx <= 1; dx += 1) {
+        if (dx == 0 && dy == 0) { continue; }
+        let xx = i32(gid.x) + dx;
+        if (xx < 0 || xx >= wi) { continue; }
+        let qi = u32(yy) * D.width + u32(xx);
+        let qGb = qi * 4u;
+        let qn = gbuf[qGb + 1u];
+        let qmId = gbuf[qGb + 2u].w;
+        let qSrc = srcBuf[qi];
+        if (qn.w > 0.5 && qSrc.a > 1e-4 && dot(n0.xyz, qn.xyz) > 0.85 && abs(mId0 - qmId) < 0.5) {
+          let q0 = gbuf[qGb];
+          let qRough = gbuf[qGb + 3u].w;
+          let qDemod = (qSrc.rgb / max(qSrc.a, 1e-4)) / svgfDemodAlbedo(q0.rgb, qRough);
+          let qLum = dot(qDemod, vec3<f32>(0.2126, 0.7152, 0.0722));
+          fSum += qLum;
+          fSum2 += qLum * qLum;
+          fCnt += 1.0;
+        }
+      }
+    }
+    if (fCnt >= 3.0) {
+      let mL = fSum / fCnt;
+      let sL = sqrt(max(fSum2 / fCnt - mL * mL, 0.0));
+      let cLum = dot(c0Rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+      let capLum = mL + max(3.5 * sL, 1.5 * mL + 0.35);
+      if (cLum > capLum && cLum > 1e-4) {
+        c0Rgb = c0Rgb * (capLum / cLum);
+      }
+    }
+  }
+
+  // SVGF §4.3 3x3 Gaussian-filtered variance scaled by pass decay
+  var gW = array<f32, 3>(0.25, 0.5, 0.25);
+  var varSum: f32 = 0.0;
+  var varW: f32 = 0.0;
+  for (var dy: i32 = -1; dy <= 1; dy += 1) {
+    let yy = i32(gid.y) + dy;
+    if (yy < 0 || yy >= hi) { continue; }
+    for (var dx: i32 = -1; dx <= 1; dx += 1) {
+      let xx = i32(gid.x) + dx;
+      if (xx < 0 || xx >= wi) { continue; }
+      let qi = u32(yy) * D.width + u32(xx);
+      if (gbuf[qi * 4u + 1u].w > 0.5) {
+        let wv = gW[dy + 1] * gW[dx + 1];
+        varSum += max(moments[qi].w, 0.0) * wv;
+        varW += wv;
+      }
+    }
+  }
+  let varF = select(max(moments[ci].w, 0.0), varSum / varW, varW > 1e-4) * D.varDecay;
+  let demodLuma = max(dot(demod0, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.03);
+  let stdLum = sqrt(max(varF, 0.0)) / demodLuma;
+
+  let lum0 = dot(c0Rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let specDamp = select(1.0, 0.35, rough < 0.08);
+  let sigmaL = max(max(D.phiColor * stdLum, 0.08 * (0.15 + lum0)) * specDamp, 1e-4);
+
+  var sum = c0Rgb * 0.25;
+  var wsum: f32 = 0.25;
+
+  for (var dy: i32 = -1; dy <= 1; dy += 1) {
+    let yy = i32(gid.y) + dy * D.step;
+    if (yy < 0 || yy >= hi) { continue; }
+    for (var dx: i32 = -1; dx <= 1; dx += 1) {
+      if (dx == 0 && dy == 0) { continue; }
+      let xx = i32(gid.x) + dx * D.step;
+      if (xx < 0 || xx >= wi) { continue; }
+
+      let qi = u32(yy) * D.width + u32(xx);
+      let qGb = qi * 4u;
+      let nq = gbuf[qGb + 1u];
+      if (nq.w < 0.5) { continue; }
+      let dn = max(dot(n0.xyz, nq.xyz), 0.0);
+      if (dn < 0.78) { continue; }
+
+      let q0 = gbuf[qGb];
+      let q2 = gbuf[qGb + 2u];
+      let qRough = gbuf[qGb + 3u].w;
+      let planeDist = abs(dot(q2.xyz - p0, n0.xyz));
+      let dz = planeDist / (z0 * 0.035 + 0.004);
+      if (dz > 4.0) { continue; }
+
+      let cqSrc = srcBuf[qi];
+      if (cqSrc.a <= 1e-4) { continue; }
+      let cqUnpremult = cqSrc.rgb / max(cqSrc.a, 1e-4);
+      let cq = select(cqUnpremult, cqUnpremult / svgfDemodAlbedo(q0.rgb, qRough), demod);
+
+      let wSpatial = select(0.0625, 0.125, (abs(dx) + abs(dy)) == 1);
+      let dn2 = dn * dn;
+      let dn4 = dn2 * dn2;
+      let dn8 = dn4 * dn4;
+      let dn16 = dn8 * dn8;
+      let wN = dn16 * dn16; // pow(dn, 32.0)
+      let wZ = exp(-dz);
+      let wR = exp(-abs(rough - qRough) / 0.14);
+      let wA = exp(-dot(a0 - q0.rgb, a0 - q0.rgb) * 18.0);
+      let lumQ = dot(cq, vec3<f32>(0.2126, 0.7152, 0.0722));
+      let wL = exp(-abs(lum0 - lumQ) / sigmaL);
+
+      let wt = wSpatial * wN * wZ * wR * wA * wL;
+      sum = sum + cq * wt;
+      wsum += wt;
+    }
   }
 
   var outCol = sum / wsum;
   if (D.remodAlbedo > 0.5) {
-    outCol = outCol * (a0 + vec3<f32>(0.02));
+    outCol = outCol * demod0;
   }
   dstBuf[ci] = vec4<f32>(outCol * c0a, c0.a);
 }
@@ -3345,7 +3549,7 @@ export class WebGPUPathTracer {
       samples = 16,
       maxBounces: maxBouncesOpt = 5,
       denoise = true,
-      denoisePasses = 3,
+      denoisePasses = 4,
       temporal = true,
       adaptiveThreshold = 0.025,
       exposure = 1.0,
@@ -3736,12 +3940,12 @@ export class WebGPUPathTracer {
     tf.set([prev[9], prev[10], prev[11], fLen2], 12);
     const doDenoise = Boolean(denoise && denoisePasses > 0);
     tu.set([width, height, this._hasPrevHistory ? 1 : 0, temporal ? 1 : 0], 16);
-    tf.set([0.2, 8.0, 0.0, 0.0], 20);
+    tf.set([0.1, 16.0, 0.0, 0.0], 20);
     this.device.queue.writeBuffer(this._buffers.temporalUniform, 0, tBuf);
 
     const enc = this.device.createCommandEncoder();
 
-    // 2. SVGF Temporal Reprojection + Moments (denoiseA stays modulated HDR radiance)
+    // 2. SVGF 2.0 Temporal Reprojection + Moments (denoiseA stays modulated HDR radiance)
     const tempBG = this.device.createBindGroup({
       layout: this._temporalPipeline.getBindGroupLayout(0),
       entries: [
@@ -3766,20 +3970,28 @@ export class WebGPUPathTracer {
     enc.copyBufferToBuffer(this._buffers.gbuf, 0, this._buffers.prevGbuf, 0, nPix * 64);
     enc.copyBufferToBuffer(this._buffers.curMom, 0, this._buffers.prevMom, 0, nPix * 16);
 
-    // 3. SVGF Variance-Guided Separable À-Trous Passes (demodulate on p===0, vertical===0; remodulate on final pass)
+    // 3. SVGF 2.0 2D 3x3 Edge-Avoiding À-Trous Passes (demodulate on pass 0; remodulate on final pass)
     let finalBuf = this._buffers.denoiseA;
     if (doDenoise) {
-      const nPasses = Math.min(3, denoisePasses);
-      let scaleInv2 = 1.0;
-      for (let p = 0; p < nPasses; p++) {
-        const step = 1 << p;
-        const isLast = p === nPasses - 1;
-        const demod = p === 0 ? 1.0 : 0.0;
-        this._dispatchDenoise(enc, this._buffers.denoiseA, this._buffers.denoiseB, width, height, step, 0, scaleInv2, demod, 0.0, wx, wy);
-        this._dispatchDenoise(enc, this._buffers.denoiseB, this._buffers.denoiseA, width, height, step, 1, scaleInv2, 0.0, isLast ? 1.0 : 0.0, wx, wy);
-        scaleInv2 *= 2.8;
+      const sched = computeSvgfPassSchedule(denoisePasses);
+      for (const p of sched.passes) {
+        this._dispatchDenoise(
+          enc,
+          this._buffers[p.src],
+          this._buffers[p.dst],
+          width,
+          height,
+          p.step,
+          p.passIdx,
+          p.phiColor,
+          p.demod,
+          p.remod,
+          p.varDecay,
+          wx,
+          wy
+        );
       }
-      finalBuf = this._buffers.denoiseA;
+      finalBuf = this._buffers[sched.finalBuf];
     }
 
     // 4. Exact Blender 4.5 AgX / ACES / Khronos Neutral / Linear Fragment Blit -> WebGPU Canvas
@@ -3830,11 +4042,11 @@ export class WebGPUPathTracer {
     return { canvas: this.canvas, width, height, refitted, integrator, restirDi: restirDiActive, restirGi: restirGiActive };
   }
 
-  _dispatchDenoise(enc, srcBuf, dstBuf, width, height, step, vertical, scaleInv2, demodAlbedo, remodAlbedo, wx, wy) {
+  _dispatchDenoise(enc, srcBuf, dstBuf, width, height, step, passIdx, phiColor, demodAlbedo, remodAlbedo, varDecay, wx, wy) {
     const uBuf = new ArrayBuffer(32);
-    new Uint32Array(uBuf, 0, 4).set([width, height, step, vertical]);
-    new Float32Array(uBuf, 16, 4).set([scaleInv2, remodAlbedo, demodAlbedo, 0]);
-    const passKey = `du_${step}_${vertical}_${demodAlbedo > 0.5 ? 1 : 0}_${remodAlbedo > 0.5 ? 1 : 0}`;
+    new Uint32Array(uBuf, 0, 4).set([width, height, step, passIdx]);
+    new Float32Array(uBuf, 16, 4).set([phiColor, remodAlbedo, demodAlbedo, varDecay]);
+    const passKey = `du_${step}_${passIdx}_${demodAlbedo > 0.5 ? 1 : 0}_${remodAlbedo > 0.5 ? 1 : 0}`;
     const du = this._ensureBuffer(passKey, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.device.queue.writeBuffer(du, 0, uBuf);
 

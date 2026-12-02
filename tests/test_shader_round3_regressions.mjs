@@ -31,7 +31,7 @@ import { SceneManager } from '../js/core/scene-manager.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { textureLeaseRegistry } from '../js/render/texture-lease-registry.js';
 import { packSceneForRust, packSceneGeometryForRefit, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
-import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig } from '../js/render/webgpu-pathtracer.js';
+import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule } from '../js/render/webgpu-pathtracer.js';
 import {
   WAVEFRONT_WGSL_SHADERS,
   MAX_WAVE_PATHS,
@@ -4198,6 +4198,47 @@ await test('Phase 2D Native WGSL ShaderGraph VM: 3D P_obj, flags, GLSL parity, z
     const n = countStorage(wgsl);
     assert.ok(n <= 8, `${name} exceeded 8 storage buffers: ${n}`);
   }
+});
+
+// 79. Phase 3A: SVGF 2.0 Demod Albedo, 2D 3x3 Pass Schedule & WGSL Storage/Feature Invariants
+await test('Phase 3A SVGF 2.0: roughness-aware demod, 2D ping-pong schedule & WGSL invariants', () => {
+  // 1. Matte vs mid-rough vs mirror/clearcoat demodulation parity
+  const dMatte = computeSvgfDemodAlbedo([0.4, 0.2, 0.01], 0.85);
+  assert.ok(Math.abs(dMatte[0] - 0.4) < 1e-5 && Math.abs(dMatte[1] - 0.2) < 1e-5 && Math.abs(dMatte[2] - 0.03) < 1e-5,
+    `Matte demod must preserve albedo and clamp >= 0.03: ${Array.from(dMatte)}`);
+  const dGloss = computeSvgfDemodAlbedo([0.04, 0.04, 0.04], 0.05);
+  assert.ok(Math.abs(dGloss[0] - 1.0) < 1e-5 && Math.abs(dGloss[1] - 1.0) < 1e-5,
+    `Smooth glossy surface (rough=0.05) must blend demod albedo to 1.0: ${Array.from(dGloss)}`);
+  const dMid = computeSvgfDemodAlbedo([0.2, 0.2, 0.2], 0.285);
+  assert.ok(dMid[0] > 0.25 && dMid[0] < 0.95, `Mid-roughness demod must blend smoothly: ${dMid[0]}`);
+
+  // 2. Pass schedule clamps 1..5, sets exact steps, demod/remod symmetry, and odd/even finalBuf
+  for (const [req, expN, expFinal] of [[0, 1, 'denoiseB'], [1, 1, 'denoiseB'], [2, 2, 'denoiseA'], [3, 3, 'denoiseB'], [4, 4, 'denoiseA'], [5, 5, 'denoiseB'], [9, 5, 'denoiseB']]) {
+    const sch = computeSvgfPassSchedule(req);
+    assert.strictEqual(sch.nPasses, expN, `Schedule nPasses mismatch for ${req}`);
+    assert.strictEqual(sch.finalBuf, expFinal, `Schedule finalBuf mismatch for ${req}`);
+    assert.strictEqual(sch.passes[0].demod, 1.0);
+    assert.strictEqual(sch.passes[expN - 1].remod, 1.0);
+    for (let i = 0; i < expN; i++) {
+      assert.strictEqual(sch.passes[i].step, 1 << i);
+      if (i > 0) assert.strictEqual(sch.passes[i].demod, 0.0);
+      if (i < expN - 1) assert.strictEqual(sch.passes[i].remod, 0.0);
+      if (i + 1 < expN) assert.strictEqual(sch.passes[i].dst, sch.passes[i + 1].src);
+    }
+  }
+
+  // 3. WGSL invariants in webgpu-pathtracer.js
+  const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
+  const tempMatch = ptSrc.match(/const SVGF_TEMPORAL_WGSL = \/\* wgsl \*\/ `([\s\S]*?)`;/);
+  const denMatch = ptSrc.match(/const DENOISE_WGSL = \/\* wgsl \*\/ `([\s\S]*?)`;/);
+  assert.ok(tempMatch && denMatch, 'SVGF_TEMPORAL_WGSL and DENOISE_WGSL must exist');
+  const countStorage = (s) => (s.match(/var<storage,/g) || []).length;
+  assert.ok(countStorage(tempMatch[1]) <= 8, `SVGF_TEMPORAL_WGSL exceeded 8 storage buffers: ${countStorage(tempMatch[1])}`);
+  assert.ok(countStorage(denMatch[1]) <= 8, `DENOISE_WGSL exceeded 8 storage buffers: ${countStorage(denMatch[1])}`);
+  assert.ok(tempMatch[1].includes('rgbToYCoCg') && tempMatch[1].includes('planeDist') && tempMatch[1].includes('isDisoccluded'),
+    'SVGF_TEMPORAL_WGSL missing YCoCg variance clipping, planeDist, or 5x5 disocclusion pre-filter');
+  assert.ok(denMatch[1].includes('svgfDemodAlbedo') && denMatch[1].includes('D.varDecay') && denMatch[1].includes('D.step'),
+    'DENOISE_WGSL missing svgfDemodAlbedo, varDecay, or 2D À-Trous step');
 });
 
 console.log(`\nRound 3 Regression Summary: ${passed} passed, ${failed} failed`);

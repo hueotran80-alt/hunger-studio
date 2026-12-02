@@ -861,7 +861,7 @@ export class VideoExportManager {
       samples,
       maxBounces,
       denoise,
-      denoisePasses: 3,
+      denoisePasses: 4,
       temporal: useTemporal,
       adaptiveThreshold,
       exposure: Number.isFinite(exposure) ? exposure : (this.renderer?.toneMappingExposure || 1),

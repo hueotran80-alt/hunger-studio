@@ -2188,6 +2188,246 @@ try {
     const vmErr = ptVm._lastUncapturedError;
     ptVm.dispose();
 
+    // =========================================================================
+    // Test 30: Phase 3A SVGF 2.0 Production Denoiser (Low-SPP Wall, Dark Clearcoat,
+    // Fast-Orbit Disocclusion, Ping-Pong Pass Parity, Emissive Lamp Preservation)
+    // =========================================================================
+    let svgf3aData;
+    {
+    const pt3a = new WebGPUPathTracer();
+    await pt3a.init();
+    pt3a._lastUncapturedError = '';
+
+    const countNaNs3a = (data) => {
+      let n = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (!Number.isFinite(data[i]) || !Number.isFinite(data[i + 1]) || !Number.isFinite(data[i + 2])) n++;
+      }
+      return n;
+    };
+
+    // 30a: Low-spp (4 spp) indirectly-lit diffuse studio wall + glossy dark box noise reduction
+    const sc3a = new THREE.Scene();
+    sc3a.background = new THREE.Color(0x181a20);
+    const wall3a = new THREE.Mesh(
+      new THREE.PlaneGeometry(8, 5),
+      new THREE.MeshStandardMaterial({ color: 0x7a6554, roughness: 0.90 })
+    );
+    wall3a.position.set(0, 1.5, -1.6);
+    const box3a = new THREE.Mesh(
+      new THREE.BoxGeometry(0.9, 0.9, 0.9),
+      new THREE.MeshPhysicalMaterial({ color: 0x0a0a0d, roughness: 0.06, clearcoat: 1.0, clearcoatRoughness: 0.04 })
+    );
+    box3a.position.set(0, 0.45, 0);
+    box3a.rotation.y = 0.4;
+    const floor3a = new THREE.Mesh(
+      new THREE.PlaneGeometry(10, 10),
+      new THREE.MeshStandardMaterial({ color: 0xc8c0b4, roughness: 0.85 })
+    );
+    floor3a.rotation.x = -Math.PI / 2;
+    // Key softbox aimed downward onto floor/box so wall receives noisy multi-bounce GI at 4 spp
+    const key3a = new THREE.RectAreaLight(0xfff1dc, 28.0, 1.6, 1.6);
+    key3a.position.set(0.0, 2.2, 0.6);
+    key3a.lookAt(0, 0.0, 0.2);
+    sc3a.add(wall3a, box3a, floor3a, key3a);
+    const cam3a = new THREE.PerspectiveCamera(40, 160 / 120, 0.1, 30);
+    cam3a.position.set(0, 1.15, 3.0);
+    cam3a.lookAt(0, 0.85, -0.3);
+    cam3a.updateMatrixWorld(true);
+
+    const p3a = packSceneForRust({ scene: sc3a, camera: cam3a, width: 160, height: 120 });
+    const c3a = document.createElement('canvas'); c3a.width = 160; c3a.height = 120;
+    const ctx3a = c3a.getContext('2d', { willReadFrequently: true });
+
+    const roiRmse = (dataA, dataB, width, x0, x1, y0, y1) => {
+      let sq = 0, cnt = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const i = (y * width + x) * 4;
+          const dr = dataA[i] - dataB[i];
+          const dg = dataA[i + 1] - dataB[i + 1];
+          const db = dataA[i + 2] - dataB[i + 2];
+          sq += (dr * dr + dg * dg + db * db) / 3;
+          cnt++;
+        }
+      }
+      return Math.sqrt(sq / Math.max(1, cnt));
+    };
+
+    pt3a.resetHistory();
+    const r3aGt = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 128, samplesPerChunk: 16, maxBounces: 2,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 5,
+    });
+    ctx3a.drawImage(r3aGt.canvas, 0, 0);
+    const d3aGt = ctx3a.getImageData(0, 0, 160, 120).data;
+    const wallGt = roiStats(d3aGt, 160, 15, 145, 5, 38);
+
+    pt3a.resetHistory();
+    const r3aRaw = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 4, samplesPerChunk: 4, maxBounces: 2,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 11,
+    });
+    ctx3a.drawImage(r3aRaw.canvas, 0, 0);
+    const d3aRaw = ctx3a.getImageData(0, 0, 160, 120).data;
+    const wallRawRmse = roiRmse(d3aRaw, d3aGt, 160, 15, 145, 5, 38);
+
+    pt3a.resetHistory();
+    const r3aDn = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 4, samplesPerChunk: 4, maxBounces: 2,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 11,
+    });
+    ctx3a.drawImage(r3aDn.canvas, 0, 0);
+    const d3aDn = ctx3a.getImageData(0, 0, 160, 120).data;
+    const wallDn = roiStats(d3aDn, 160, 15, 145, 5, 38);
+    const wallDnRmse = roiRmse(d3aDn, d3aGt, 160, 15, 145, 5, 38);
+    const wallNans = countNaNs3a(d3aDn);
+
+    // 30b: Dark glossy clearcoat energy conservation at 16 spp
+    pt3a.resetHistory();
+    const rCcRaw = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 3,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 23,
+    });
+    ctx3a.drawImage(rCcRaw.canvas, 0, 0);
+    const ccRaw = roiStats(ctx3a.getImageData(0, 0, 160, 120).data, 160, 62, 98, 56, 86);
+
+    pt3a.resetHistory();
+    const rCcDn = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 3,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 23,
+    });
+    ctx3a.drawImage(rCcDn.canvas, 0, 0);
+    const dCcDn = ctx3a.getImageData(0, 0, 160, 120).data;
+    const ccDn = roiStats(dCcDn, 160, 62, 98, 56, 86);
+    const ccNans = countNaNs3a(dCcDn);
+
+    // 30d: Pass count parity (1, 3, 4, 5 passes)
+    const passMeans = [];
+    let passNans = 0;
+    for (const np of [1, 3, 4, 5]) {
+      pt3a.resetHistory();
+      const rp = await pt3a.renderFrame(p3a, {
+        width: 160, height: 120, samples: 8, samplesPerChunk: 8, maxBounces: 2,
+        denoise: true, denoisePasses: np, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 31,
+      });
+      ctx3a.drawImage(rp.canvas, 0, 0);
+      const dp = ctx3a.getImageData(0, 0, 160, 120).data;
+      passNans += countNaNs3a(dp);
+      passMeans.push(+roiStats(dp, 160, 20, 140, 10, 110).mean.toFixed(2));
+    }
+
+    // 30c: Fast-orbit disocclusion test (8 deg/frame across 5 frames, 2 spp, temporal=true)
+    const scOrb = new THREE.Scene();
+    scOrb.background = new THREE.Color(0x505055);
+    const orbWall = new THREE.Mesh(
+      new THREE.PlaneGeometry(14, 7),
+      new THREE.MeshStandardMaterial({ color: 0xbcb9b3, roughness: 0.90 })
+    );
+    orbWall.position.set(0, 1.5, -2.5);
+    const orbSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.45, 24, 16),
+      new THREE.MeshStandardMaterial({ color: 0xb82424, emissive: 0x550808, emissiveIntensity: 1.0, roughness: 0.45 })
+    );
+    orbSphere.position.set(0, 0.9, 0.2);
+    const orbLight = new THREE.RectAreaLight(0xffffff, 5.5, 4.0, 2.0);
+    // Light placed between sphere (z=+0.2) and wall (z=-2.5) at unsaturated intensity so sphere casts zero shadow onto back wall
+    orbLight.position.set(0, 2.8, -0.8);
+    orbLight.lookAt(0, 1.0, -2.5);
+    scOrb.add(orbWall, orbSphere, orbLight);
+    const camOrb = new THREE.PerspectiveCamera(42, 160 / 120, 0.1, 30);
+    pt3a.resetHistory();
+    let pOrb = null;
+    for (let f = 0; f < 5; f++) {
+      const ang = -0.28 + f * (8 * Math.PI / 180); // moves camera right -> foreground sphere shifts left across screen, disoccluding right edge
+      camOrb.position.set(Math.sin(ang) * 2.6, 1.05, Math.cos(ang) * 2.6);
+      camOrb.lookAt(0, 0.95, 0);
+      camOrb.updateMatrixWorld(true);
+      pOrb = packSceneForRust({ scene: scOrb, camera: camOrb, width: 160, height: 120 });
+      await pt3a.renderFrame(pOrb, {
+        width: 160, height: 120, samples: 2, samplesPerChunk: 2, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: true, tonemap: 'linear', exposure: 1.0, seed: 700 + f,
+      });
+    }
+    ctx3a.drawImage(pt3a.canvas, 0, 0);
+    const dOrb = ctx3a.getImageData(0, 0, 160, 120).data;
+    // Dynamically find right edge of red foreground sphere at y=60 and measure trailing disoccluded wall strip
+    let sphereMaxX = 60;
+    for (let x = 15; x < 145; x++) {
+      const i = (60 * 160 + x) * 4;
+      if (dOrb[i] > dOrb[i + 1] + 25) sphereMaxX = x;
+    }
+    const disX0 = Math.min(132, sphereMaxX + 5);
+    const orbDisocc = roiStats(dOrb, 160, disX0, disX0 + 18, 50, 70);
+    const orbNans = countNaNs3a(dOrb);
+
+    // Reference fresh frame at exact same frame-4 camera (temporal=false, 16 spp) at exact same ROI
+    pt3a.resetHistory();
+    await pt3a.renderFrame(pOrb, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 1,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 799,
+    });
+    ctx3a.drawImage(pt3a.canvas, 0, 0);
+    const dOrbRef = ctx3a.getImageData(0, 0, 160, 120).data;
+    const orbCtrl = roiStats(dOrbRef, 160, disX0, disX0 + 18, 50, 70);
+    const orbRmse = roiRmse(dOrb, dOrbRef, 160, disX0, disX0 + 18, 50, 70);
+
+    // 30e: Extended emissive lamp preservation (firefly clamp must not dim real emissives)
+    const scEm = new THREE.Scene();
+    scEm.background = new THREE.Color(0x050508);
+    const emPanel = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.4, 1.0),
+      new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffe8c0, emissiveIntensity: 6.0 })
+    );
+    scEm.add(emPanel);
+    const camEm = new THREE.PerspectiveCamera(40, 128 / 96, 0.1, 20);
+    camEm.position.set(0, 0, 3.0);
+    camEm.lookAt(0, 0, 0);
+    camEm.updateMatrixWorld(true);
+    const pEm = packSceneForRust({ scene: scEm, camera: camEm, width: 128, height: 96 });
+    const cEm = document.createElement('canvas'); cEm.width = 128; cEm.height = 96;
+    const ctxEm = cEm.getContext('2d', { willReadFrequently: true });
+
+    pt3a.resetHistory();
+    const rEmRaw = await pt3a.renderFrame(pEm, {
+      width: 128, height: 96, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 41,
+    });
+    ctxEm.drawImage(rEmRaw.canvas, 0, 0);
+    const emRaw = roiStats(ctxEm.getImageData(0, 0, 128, 96).data, 128, 48, 80, 36, 60);
+
+    pt3a.resetHistory();
+    const rEmDn = await pt3a.renderFrame(pEm, {
+      width: 128, height: 96, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 41,
+    });
+    ctxEm.drawImage(rEmDn.canvas, 0, 0);
+    const emDn = roiStats(ctxEm.getImageData(0, 0, 128, 96).data, 128, 48, 80, 36, 60);
+
+    const err3a = pt3a._lastUncapturedError;
+    pt3a.dispose();
+    svgf3aData = {
+      err: err3a || '',
+      wallGtMean: +wallGt.mean.toFixed(2),
+      wallRawRmse: +wallRawRmse.toFixed(2),
+      wallDnMean: +wallDn.mean.toFixed(2),
+      wallDnRmse: +wallDnRmse.toFixed(2),
+      wallNans,
+      ccRawMean: +ccRaw.mean.toFixed(2),
+      ccDnMean: +ccDn.mean.toFixed(2),
+      ccNans,
+      passMeans,
+      passNans,
+      orbDisoccMean: +orbDisocc.mean.toFixed(2),
+      orbDisoccStd: +orbDisocc.std.toFixed(2),
+      orbCtrlMean: +orbCtrl.mean.toFixed(2),
+      orbRmse: +orbRmse.toFixed(2),
+      orbNans,
+      emRawMean: +emRaw.mean.toFixed(2),
+      emDnMean: +emDn.mean.toFixed(2),
+    };
+    }
+
     return {
       skip: false,
       adapterInfo,
@@ -2341,6 +2581,7 @@ try {
         modNonFinite,
         modMean: +modMean.toFixed(2),
       },
+      svgf3a: svgf3aData,
     };
   })()`);
 
@@ -2637,7 +2878,30 @@ try {
   assert.ok(vm.mod8MaxRes < 0.005, `Intel Gen-9 mod-8 column artifact detected: ${(vm.mod8MaxRes * 100).toFixed(3)}% (mean=${vm.modMean})`);
   console.log(`ok   Phase 2D Native ShaderGraph VM verified (texW=${vm.zeroBakeTexW}, autoRoute=${vm.autoRoutedIntegrator}, objStd=${vm.objStd}, pObjLockDiff=${vm.objLockDiff}, lw=${vm.lwCenter}->${vm.lwRim}, hdrEmit=${vm.hdrEmCount}/${vm.hdrFloorMean}, restirHdr=${vm.hdrRestirMean}/${vm.hdrRestirDiff}, bumpStd=${vm.bumpStd}, alpha=${vm.alphaMinL}/${vm.alphaMaxL}, alMaskRe=${vm.alRestirMean}/${vm.alWfMean}, tlasScale=${vm.tlasScaleInstLum}/${vm.tlasScaleBakedLum}, mod8=${(vm.mod8MaxRes * 100).toFixed(4)}%)`);
 
-  console.log('\nALL 29 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
+  // Test 30: Phase 3A SVGF 2.0 Production Denoiser
+  const d3a = res.svgf3a;
+  assert.strictEqual(d3a.err, '', `Unexpected WebGPU error in SVGF 2.0: ${d3a.err}`);
+  assert.strictEqual(d3a.wallNans + d3a.ccNans + d3a.passNans + d3a.orbNans, 0, 'SVGF 2.0 produced NaNs');
+  assert.ok(d3a.wallRawRmse > 4.0, `Expected genuine 4spp GI noise on indirect wall: rawRmse=${d3a.wallRawRmse}`);
+  assert.ok(d3a.wallDnRmse <= d3a.wallRawRmse * 0.45,
+    `SVGF 2.0 must cut 4spp GI wall RMSE vs 128spp GT by >= 55%: rawRmse=${d3a.wallRawRmse} vs svgf2Rmse=${d3a.wallDnRmse}`);
+  const wallDrift = Math.abs(d3a.wallDnMean - d3a.wallGtMean) / Math.max(d3a.wallGtMean, 1);
+  assert.ok(wallDrift < 0.08, `SVGF 2.0 4spp wall energy drift vs GT too high: gt=${d3a.wallGtMean} vs dn=${d3a.wallDnMean}`);
+  const ccDrift = Math.abs(d3a.ccDnMean - d3a.ccRawMean) / Math.max(d3a.ccRawMean, 1);
+  assert.ok(d3a.ccDnMean > 10 && ccDrift < 0.12, `SVGF 2.0 dark clearcoat energy loss: raw=${d3a.ccRawMean} vs dn=${d3a.ccDnMean}`);
+  for (const pm of d3a.passMeans) {
+    assert.ok(pm > 20 && Math.abs(pm - d3a.passMeans[2]) / d3a.passMeans[2] < 0.08,
+      `SVGF 2.0 odd/even ping-pong pass parity failed: ${JSON.stringify(d3a.passMeans)}`);
+  }
+  const orbDiff = Math.abs(d3a.orbDisoccMean - d3a.orbCtrlMean) / Math.max(d3a.orbCtrlMean, 1);
+  assert.ok(d3a.orbCtrlMean > 40 && d3a.orbCtrlMean < 240, `Expected unsaturated orb reference wall: ref=${d3a.orbCtrlMean}`);
+  assert.ok(orbDiff < 0.08 && d3a.orbRmse < 8.0,
+    `SVGF 2.0 fast-orbit disocclusion ghosting detected: disocc=${d3a.orbDisoccMean} (rmse=${d3a.orbRmse}) vs ref=${d3a.orbCtrlMean}`);
+  assert.ok(d3a.emDnMean >= d3a.emRawMean * 0.90,
+    `SVGF 2.0 firefly clamp dimmed extended emissive light: raw=${d3a.emRawMean} vs dn=${d3a.emDnMean}`);
+  console.log(`ok   Phase 3A SVGF 2.0 Denoiser verified (wall4spp rmse=${d3a.wallRawRmse}->${d3a.wallDnRmse} vs gt128=${d3a.wallGtMean}, cc=${d3a.ccRawMean}/${d3a.ccDnMean}, passes=${d3a.passMeans.join('/')}, disocc=${d3a.orbDisoccMean}/${d3a.orbCtrlMean} rmse=${d3a.orbRmse}, em=${d3a.emRawMean}/${d3a.emDnMean})`);
+
+  console.log('\nALL 30 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
   process.exitCode = 0;
 } catch (err) {
   console.error(err);

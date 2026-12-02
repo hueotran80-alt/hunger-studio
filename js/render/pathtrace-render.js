@@ -258,7 +258,7 @@ export class PathTraceRenderManager {
           height,
           samples,
           denoise,
-          denoisePasses: 3,
+          denoisePasses: 4,
           temporal: false,
           adaptiveThreshold,
           exposure: engine.renderer.toneMappingExposure || 1,
