@@ -41,6 +41,12 @@ import {
   WGSL_BVH_TRAVERSAL_LIB,
   WGSL_SHADOW_TRANSMITTANCE_LEGACY_LIB,
   WGSL_PRINCIPLED_BSDF_LIB,
+  WGSL_SHADOW_TERMINATOR_LIB,
+} from './webgpu-wgsl-core.js';
+export {
+  chiangSssSingleScatterAlbedo,
+  evalShadowTerminatorFactor,
+  evalShadowTerminatorOffset,
 } from './webgpu-wgsl-core.js';
 import {
   MAX_WAVE_PATHS,
@@ -51,6 +57,7 @@ import {
   computeWaveTileCap,
   createWfStepBgl,
   createWavefrontPipelines,
+  createWavefrontSssPipeline,
   encodeWavefrontTileChunk,
 } from './webgpu-wavefront.js';
 import {
@@ -2453,6 +2460,8 @@ export class WebGPUPathTracer {
     this._upscalePipelinesPromise = null;
     this._wfPipelines = null;
     this._wfLayouts = null;
+    this._wfSssPipe = null;
+    this._wfSssPipePromise = null;
     this._restirPipelines = null;
     this._restirLayouts = null;
     this._restirGiPipelines = null;
@@ -2518,6 +2527,33 @@ export class WebGPUPathTracer {
       });
     }
     return this._tracePipelinePromise;
+  }
+
+  async _ensureWfSssPipeline() {
+    if (this._wfSssPipe) return this._wfSssPipe;
+    if (!this.device || !this._wfLayouts) throw new Error('WebGPUPathTracer: device not initialized');
+    if (!this._wfSssPipePromise) {
+      this._wfSssPipePromise = createWavefrontSssPipeline(
+        this.device,
+        async (label, code) => {
+          const mod = this.device.createShaderModule({ label, code });
+          const info = await mod.getCompilationInfo();
+          const errs = info.messages.filter((m) => m.type === 'error');
+          if (errs.length) {
+            throw new Error(`WGSL compile error:\n${errs.map((e) => `${label}:${e.lineNum}:${e.linePos} ${e.message}`).join('\n')}`);
+          }
+          return mod;
+        },
+        this._wfLayouts
+      ).then((pipe) => {
+        this._wfSssPipe = pipe;
+        return pipe;
+      }).catch((err) => {
+        this._wfSssPipePromise = null;
+        throw err;
+      });
+    }
+    return this._wfSssPipePromise;
   }
 
   async init(wasmBytes = null) {
@@ -2608,6 +2644,8 @@ export class WebGPUPathTracer {
     this._tracePipelinePromise = null;
     this._wfPipelines = wfBuilt.pipelines;
     this._wfLayouts = wfBuilt.layouts;
+    this._wfSssPipe = null;
+    this._wfSssPipePromise = null;
     this._restirPipelines = restirBuilt.pipelines;
     this._restirLayouts = restirBuilt.layouts;
     this._restirGiPipelines = giBuilt.pipelines;
@@ -3716,10 +3754,20 @@ export class WebGPUPathTracer {
       this._lastUploadRecord.consumed = true;
     }
 
-    const integrator = (integratorOpt === 'megakernel' && !this._hasAnyVm) || !this._wfPipelines
+    let sceneHasSss = false;
+    if (maxBounces >= 2 && packed.mats?.length >= 56) {
+      for (let mi = 29; mi < packed.mats.length; mi += 56) {
+        if (packed.mats[mi] > 0) {
+          sceneHasSss = true;
+          break;
+        }
+      }
+    }
+    const integrator = (integratorOpt === 'megakernel' && !this._hasAnyVm && !sceneHasSss) || !this._wfPipelines
       ? 'megakernel'
       : 'wavefront';
     this._lastIntegrator = integrator;
+    const wfSssPipe = (integrator === 'wavefront' && sceneHasSss) ? await this._ensureWfSssPipeline() : null;
 
     // Pack Trace Uniforms (240 bytes, including chunk, emissive/prevTri slots & sceneEps)
     const uBuf = new ArrayBuffer(240);
@@ -3935,6 +3983,8 @@ export class WebGPUPathTracer {
               hasAnalytic: hasAnalyticLights,
               hasEmissive: hasEmissiveLights,
               hasHdri: hasHdriLights,
+              hasSss: sceneHasSss,
+              sssWalkPipe: wfSssPipe,
               giCapturePipe: restirGiActive ? this._restirGiPipelines.wfGiCapture : null,
               giCaptureBG: restirGiActive ? giBindGroups.captureBG : null,
             });
@@ -4002,6 +4052,8 @@ export class WebGPUPathTracer {
             hasAnalytic: hasAnalyticLights,
             hasEmissive: hasEmissiveLights,
             hasHdri: hasHdriLights,
+            hasSss: sceneHasSss,
+            sssWalkPipe: wfSssPipe,
           });
           this.device.queue.submit([tileEnc.finish()]);
           await this.device.queue.onSubmittedWorkDone();
@@ -4346,6 +4398,8 @@ export class WebGPUPathTracer {
     this._upscalePipelinesPromise = null;
     this._wfPipelines = null;
     this._wfLayouts = null;
+    this._wfSssPipe = null;
+    this._wfSssPipePromise = null;
     this._restirPipelines = null;
     this._restirLayouts = null;
     this._restirGiPipelines = null;

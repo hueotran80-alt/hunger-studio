@@ -22,6 +22,7 @@ import {
   WGSL_SHADOW_TRANSMITTANCE_LIB,
   WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB,
   WGSL_PRINCIPLED_BSDF_LIB,
+  WGSL_SHADOW_TERMINATOR_LIB,
 } from './webgpu-wgsl-core.js';
 import { WGSL_SHADER_VM_META_LIB, WGSL_SHADER_VM_CORE_LIB, WGSL_SHADER_VM_LIB } from './webgpu-shader-vm.js';
 
@@ -210,7 +211,8 @@ fn evalApproxBsdfFromSurf(surf: RestirSurf, wi: vec3<f32>) -> vec3<f32> {
     }
     let spec = fSpec * (dGgx * smithG1(nv, a2) * smithG1(cosS, a2) / max(4.0 * nv * cosS, 1e-4));
     let kd = vec3<f32>(1.0) - schlick(f0, nv);
-    var diff = base * kd * ((1.0 - metal) * INV_PI);
+    let sssFront = select(1.0 - subsurface, 1.0 - subsurface * (1.0 / 6.0), U.dims.w < 2u);
+    var diff = base * kd * ((1.0 - metal) * sssFront * INV_PI);
     if (hasMat) {
       let m4 = materials[matBase + 4u];
       let sheen = max(m4.z, 0.0);
@@ -235,7 +237,7 @@ fn evalApproxBsdfFromSurf(surf: RestirSurf, wi: vec3<f32>) -> vec3<f32> {
     } else {
       bsdfVal = diff + spec;
     }
-  } else if (hasSss) {
+  } else if (hasSss && U.dims.w < 2u) {
     let wrap = max((cosS + 0.5) / 1.5, 0.0);
     let kdSss = vec3<f32>(1.0) - schlick(f0, nv);
     bsdfVal = base * kdSss * (subsurface * (1.0 - metal) * wrap * INV_PI);
@@ -971,7 +973,11 @@ fn restirInitMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let sh = shRes.sh;
+  var sh = shRes.sh;
+  if (U.dims.w >= 2u && sh.subsurface > 0.0) {
+    sh.ao = sh.ao * (1.0 - clamp(sh.subsurface, 0.0, 1.0));
+    sh.subsurface = 0.0;
+  }
   let hasSss = sh.subsurface > 0.0;
   let metaPack = select(0u, 1u, hasSss) | ((shRes.matIdx & 0xFFFFFFu) << 8u);
   let roughEst = clamp(sqrt(max(sh.alphaEff, 1e-4)), 0.04, 1.0);
@@ -1551,6 +1557,7 @@ ${WGSL_BVH_TRAVERSAL_LIB}
 ${WGSL_SHADER_VM_LIB}
 ${WGSL_SHADOW_TRANSMITTANCE_LIB}
 ${WGSL_PRINCIPLED_BSDF_LIB}
+${WGSL_SHADOW_TERMINATOR_LIB}
 ${WGSL_LIGHT_BVH_LIB}
 ${buildRestirCommonLib(true)}
 ${WGSL_RESTIR_EXACT_HIT_LIB}
@@ -1613,8 +1620,41 @@ fn restirShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let sh = shRes.sh;
-  let origin = shRes.pt + shRes.ng * shRes.hitEps;
+  var sh = shRes.sh;
+  if (U.dims.w >= 2u && sh.subsurface > 0.0) {
+    sh.ao = sh.ao * (1.0 - clamp(sh.subsurface, 0.0, 1.0));
+    sh.subsurface = 0.0;
+  }
+  var rTermOff = vec3<f32>(0.0);
+  if (hitTri < arrayLength(&triGeom)) {
+    let tgR = triGeom[hitTri];
+    let taR = triAttr[hitTri];
+    let rw0 = 1.0 - hitU - hitV;
+    var rIsId = true;
+    var rFwd = Affine3x4(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0));
+    var rInv = rFwd;
+    if (U.miscF2.y >= 0.5 && hitInst != 0xFFFFFFFFu) {
+      let imR = loadInstTexel(hitInst, 6u);
+      let ifR = bitcast<u32>(imR.y);
+      rIsId = (ifR & 1u) != 0u;
+      if (!rIsId) {
+        let xfR = getInstanceXforms(hitInst, ifR, tShut > 1e-4, tShut);
+        rFwd = xfR.fwd;
+        rInv = xfR.inv;
+      }
+    }
+    let rp0W = select(xformPoint(rFwd, tgR.p0), tgR.p0, rIsId);
+    let rp1W = select(xformPoint(rFwd, tgR.p0 + tgR.e1), tgR.p0 + tgR.e1, rIsId);
+    let rp2W = select(xformPoint(rFwd, tgR.p0 + tgR.e2), tgR.p0 + tgR.e2, rIsId);
+    let rn0Raw = select(xformNormal(rInv, taR.n0), taR.n0, rIsId);
+    let rn1Raw = select(xformNormal(rInv, taR.n1), taR.n1, rIsId);
+    let rn2Raw = select(xformNormal(rInv, taR.n2), taR.n2, rIsId);
+    let rn0W = select(shRes.ng, normalize(rn0Raw), dot(rn0Raw, rn0Raw) > 1e-8);
+    let rn1W = select(shRes.ng, normalize(rn1Raw), dot(rn1Raw, rn1Raw) > 1e-8);
+    let rn2W = select(shRes.ng, normalize(rn2Raw), dot(rn2Raw, rn2Raw) > 1e-8);
+    rTermOff = shadowTerminatorOffset(shRes.pt, shRes.ng, rp0W, rp1W, rp2W, rn0W, rn1W, rn2W, rw0, hitU, hitV);
+  }
+  let origin = shRes.pt + rTermOff + shRes.ng * shRes.hitEps;
   let originBack = shRes.pt - shRes.ng * shRes.hitEps;
   let ev = evalRestirLight(lKind, lIdx, r1.y, r1.z, origin, tShut);
   if (ev.valid == 0u) {
@@ -1656,7 +1696,8 @@ fn restirShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let effCos = select(1.0, cosS, cosS > 0.0);
-  var contrib = evalBsdf(sh, shRes.v, ev.wi) * ev.radVal * trSh * (effCos * misW * resW);
+  let termW = select(1.0, shadowTerminatorFactor(shRes.ng, sh.n, ev.wi), cosS > 0.0);
+  var contrib = evalBsdf(sh, shRes.v, ev.wi) * ev.radVal * trSh * (effCos * termW * misW * resW);
   contrib = vec3<f32>(
     select(0.0, contrib.x, contrib.x >= 0.0 && contrib.x < 1e20),
     select(0.0, contrib.y, contrib.y >= 0.0 && contrib.y < 1e20),

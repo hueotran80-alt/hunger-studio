@@ -30,8 +30,8 @@ import {
 import { SceneManager } from '../js/core/scene-manager.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { textureLeaseRegistry } from '../js/render/texture-lease-registry.js';
-import { packSceneForRust, packSceneGeometryForRefit, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
-import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule, UPSCALE_PRESETS, resolveUpscaleConfig, halton1D, halton2D, applyCameraSubpixelJitter } from '../js/render/webgpu-pathtracer.js';
+import { packSceneForRust, packSceneGeometryForRefit, resolveSubsurfaceMaterialParams, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
+import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule, UPSCALE_PRESETS, resolveUpscaleConfig, halton1D, halton2D, applyCameraSubpixelJitter, chiangSssSingleScatterAlbedo, evalShadowTerminatorFactor, evalShadowTerminatorOffset } from '../js/render/webgpu-pathtracer.js';
 import { UPSCALE_WGSL, UPSCALE_BLIT_WGSL } from '../js/render/webgpu-upscaler.js';
 import {
   WAVEFRONT_WGSL_SHADERS,
@@ -4316,6 +4316,126 @@ await test('Phase 3B Upscaler: resolveUpscaleConfig presets, Halton2D jitter, ca
   assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), false);
   assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 1920 * 1080, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
   assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'discrete' }), true);
+});
+
+// 81. Phase 3C: Random-Walk SSS + Chiang Single-Scatter + Cycles X Shadow Terminator Fix
+await test('Phase 3C Random-Walk SSS & Shadow Terminator: packing, Chiang albedo, C1 terminator & WGSL parity', () => {
+  // 1. resolveSubsurfaceMaterialParams defaults, clamping & MAT_STRIDE=56 slot reuse
+  assert.strictEqual(MAT_STRIDE, 56);
+  const defP = resolveSubsurfaceMaterialParams(new THREE.MeshPhysicalMaterial());
+  assert.strictEqual(defP.subsurface, 0);
+  assert.deepStrictEqual(defP.radius, [1.0, 0.35, 0.2]);
+  assert.strictEqual(defP.scale, 0.05);
+  assert.strictEqual(defP.anisotropy, 0);
+
+  const waxMat = new THREE.MeshPhysicalMaterial({ color: 0xf4d8c8, thickness: 0.12 });
+  waxMat.userData = {
+    subsurface: 1.4,
+    subsurfaceRadius: [1.2, 0.001, 0.18],
+    subsurfaceScale: 0.08,
+    subsurfaceAnisotropy: 1.5,
+  };
+  const waxP = resolveSubsurfaceMaterialParams(waxMat);
+  assert.strictEqual(waxP.subsurface, 1.0);
+  assert.ok(waxP.radius[0] === 1.2 && waxP.radius[1] >= 0.005 && waxP.radius[2] === 0.18);
+  assert.strictEqual(waxP.scale, 0.08);
+  assert.strictEqual(waxP.anisotropy, 0.85);
+
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    transmission: 0.9,
+    attenuationColor: new THREE.Color(0.2, 0.8, 0.4),
+    attenuationDistance: 1.75,
+    thickness: 0.42,
+  });
+  glassMat.userData = { subsurface: 0.5, subsurfaceRadius: [1, 0, 0], subsurfaceScale: 0.05, subsurfaceAnisotropy: 0.4 };
+
+  const sc = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+  cam.position.set(0, 0, 5);
+  sc.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), waxMat));
+  sc.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), glassMat));
+  const packed = packSceneForRust({ scene: sc, camera: cam, width: 64, height: 64 });
+  assert.strictEqual(packed.mats.length % MAT_STRIDE, 0);
+  // Row 0 = wax (useSssSlots=true)
+  assert.ok(Math.abs(packed.mats[23] - 1.2) < 1e-5);
+  assert.ok(Math.abs(packed.mats[24] - 0.005) < 1e-5);
+  assert.ok(Math.abs(packed.mats[25] - 0.18) < 1e-5);
+  assert.ok(Math.abs(packed.mats[26] - 0.08) < 1e-5);
+  assert.ok(Math.abs(packed.mats[29] - 1.0) < 1e-5);
+  assert.ok(Math.abs(packed.mats[39] - 0.85) < 1e-5);
+  // Row 1 = transmissive glass (preserves attenuation slots)
+  assert.ok(Math.abs(packed.mats[MAT_STRIDE + 26] - 1.75) < 1e-5);
+  assert.ok(Math.abs(packed.mats[MAT_STRIDE + 39] - 0.42) < 1e-5);
+
+  const refitSame = packSceneGeometryForRefit({ scene: sc, camera: cam, width: 64, height: 64, prevPacked: packed });
+  assert.ok(refitSame, 'Unchanged SSS material refit must succeed');
+  waxMat.userData.subsurfaceScale = 0.22;
+  const refitAfter = packSceneGeometryForRefit({ scene: sc, camera: cam, width: 64, height: 64, prevPacked: packed });
+  assert.strictEqual(refitAfter, null, 'Changing userData.subsurfaceScale must invalidate material refit sig');
+
+  // 2. Chiang (2016) single-scatter albedo inversion + anisotropy similarity adjustment
+  assert.ok(Math.abs(chiangSssSingleScatterAlbedo(0, 0)) < 1e-5);
+  const aLow = chiangSssSingleScatterAlbedo(0.2, 0);
+  const aMid = chiangSssSingleScatterAlbedo(0.5, 0);
+  const aHi = chiangSssSingleScatterAlbedo(0.9, 0);
+  assert.ok(aLow < aMid && aMid < aHi && aHi <= 0.9995, `Expected monotonic Chiang albedo, got ${aLow}, ${aMid}, ${aHi}`);
+  const aVec = chiangSssSingleScatterAlbedo([0.9, 0.4, 0.2], 0);
+  assert.ok(Array.isArray(aVec) && aVec.length === 3 && aVec[0] > aVec[1] && aVec[1] > aVec[2]);
+  const aFwd = chiangSssSingleScatterAlbedo(0.5, 0.6);
+  const aBack = chiangSssSingleScatterAlbedo(0.5, -0.6);
+  assert.ok(aFwd > aMid && aMid > aBack, `Expected anisotropy g>0 > g=0 > g<0, got ${aFwd}, ${aMid}, ${aBack}`);
+
+  // 3. Shadow Terminator Factor & Geometry Offset
+  const ng = [0, 0, 1];
+  const wiUp = [0, 0, 1];
+  assert.strictEqual(evalShadowTerminatorFactor(ng, ng, [0.5, 0, Math.sqrt(0.75)]), 1.0);
+  const nsTilt = [Math.sin(Math.PI / 6), 0, Math.cos(Math.PI / 6)]; // tilted 30 deg toward +X
+  assert.strictEqual(evalShadowTerminatorFactor(ng, nsTilt, wiUp), 1.0);
+  const wiGrazing = [Math.sin(82 * Math.PI / 180), 0, Math.cos(82 * Math.PI / 180)];
+  const gTerm = evalShadowTerminatorFactor(ng, nsTilt, wiGrazing);
+  assert.ok(gTerm > 0 && gTerm < 1, `Expected smooth terminator attenuation in (0,1), got ${gTerm}`);
+  assert.strictEqual(evalShadowTerminatorFactor(ng, nsTilt, [1, 0, -0.05]), 0.0);
+
+  // Convex low-poly sphere chord midpoint offset vs flat/concave
+  const p0 = [-0.5, 0, Math.cos(Math.PI / 6)];
+  const p1 = [0.5, 0, Math.cos(Math.PI / 6)];
+  const p2 = [0, 0.5, Math.cos(Math.PI / 6)];
+  const n0 = [-0.5, 0, Math.cos(Math.PI / 6)];
+  const n1 = [0.5, 0, Math.cos(Math.PI / 6)];
+  const n2 = [0, 0.5, Math.cos(Math.PI / 6)];
+  const ptMid = [0, 0, Math.cos(Math.PI / 6)];
+  const offConv = evalShadowTerminatorOffset(ptMid, ng, p0, p1, p2, n0, n1, n2, 0.5, 0.5, 0.0);
+  assert.ok(offConv[2] > 0.01, `Expected outward terminator offset on convex chord midpoint, got ${offConv}`);
+  assert.deepStrictEqual(
+    evalShadowTerminatorOffset(ptMid, ng, p0, p1, p2, ng, ng, ng, 0.5, 0.5, 0.0),
+    [0, 0, 0],
+    'Flat mesh must produce zero terminator offset'
+  );
+  assert.deepStrictEqual(
+    evalShadowTerminatorOffset(p0, ng, p0, p1, p2, n0, n1, n2, 1.0, 0.0, 0.0),
+    [0, 0, 0],
+    'Vertex itself must have zero terminator offset'
+  );
+
+  // 4. WGSL invariants across Wavefront, Megakernel & ReSTIR DI
+  const wfI = WAVEFRONT_WGSL_SHADERS.wfIntersect;
+  const wfSss = WAVEFRONT_WGSL_SHADERS.wfSssWalk;
+  const wfS = WAVEFRONT_WGSL_SHADERS.wfShade;
+  const rsS = RESTIR_DI_WGSL_SHADERS.restirShade;
+  const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
+  assert.strictEqual((wfI.match(/var<storage,/g) || []).length, 5, 'wfIntersect must keep strictly 5 storage buffers');
+  assert.strictEqual((wfSss.match(/var<storage,/g) || []).length, 5, 'wfSssWalk must keep strictly 5 storage buffers');
+  assert.strictEqual((wfS.match(/var<storage,/g) || []).length, 8, 'wfShade must keep strictly 8 storage buffers');
+  assert.strictEqual(wfI.includes('runRandomWalkSss'), false, 'wfIntersect must stay lean without runRandomWalkSss spill');
+  assert.strictEqual((wfSss.replace(/fn\s+intersectBvh\(/g, '').match(/intersectBvh\(/g) || []).length, 1, 'wfSssWalk runRandomWalkSss must have strictly 1 intersectBvh call site');
+  assert.strictEqual(wfSss.includes('select(intersectBvh('), false, 'wfSssWalk must not use select() on HitInfo structs');
+  assert.ok(wfSss.includes('runRandomWalkSss') && wfS.includes('shadowTerminatorOffset'));
+  assert.strictEqual(ptSrc.includes('runRandomWalkSss('), false, 'TRACE_WGSL must stay free of nested runRandomWalkSss');
+  assert.strictEqual(ptSrc.includes('shadowTerminatorFactor'), false, 'TRACE_WGSL must stay lean without shadowTerminatorFactor spill');
+  assert.ok(ptSrc.includes('!sceneHasSss'), 'SSS scenes with maxBounces >= 2 must auto-route megakernel requests to wavefront');
+  assert.ok(wfS.includes('shadowTerminatorFactor') && wfS.includes('shadowTerminatorOffset'));
+  assert.ok(rsS.includes('shadowTerminatorFactor') && rsS.includes('shadowTerminatorOffset') && rsS.includes('U.dims.w >= 2u'));
+  assert.ok(wfS.includes('128u | 256u') && wfS.includes('flags & 512u') && wfS.includes('&& !sssReq'));
 });
 
 console.log(`\nRound 3 Regression Summary: ${passed} passed, ${failed} failed`);

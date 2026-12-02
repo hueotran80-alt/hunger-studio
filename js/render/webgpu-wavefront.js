@@ -29,6 +29,8 @@ import {
   WGSL_BVH_TRAVERSAL_LIB,
   WGSL_SHADOW_TRANSMITTANCE_LIB,
   WGSL_PRINCIPLED_BSDF_LIB,
+  WGSL_SHADOW_TERMINATOR_LIB,
+  WGSL_RANDOM_WALK_SSS_LIB,
 } from './webgpu-wgsl-core.js';
 import { WGSL_SHADER_VM_CORE_LIB, WGSL_SHADER_VM_LIB } from './webgpu-shader-vm.js';
 
@@ -307,6 +309,8 @@ fn wfIntersectMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let C = wfStep.p1.x;
   let readBank = wfStep.p1.y;
   let slotIdx = wfRayQueue[readBank * C + gid.x];
+  let pBase = 4u * C + slotIdx * 4u;
+  if ((bitcast<u32>(wfPool[pBase + 3u].z) & 64u) != 0u) { return; }
 
   let rBase = slotIdx * 2u;
   let r0 = wfPool[rBase];
@@ -317,6 +321,93 @@ fn wfIntersectMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hBase = 2u * C + slotIdx * 2u;
   wfPool[hBase] = vec4<f32>(hit.t, hit.u, hit.v, 0.0);
   wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(hit.tri), bitcast<f32>(hit.inst), 0.0, 0.0);
+}
+`;
+
+// ─── Stage 3b: Dedicated Random-Walk Subsurface Scattering Stage (5 storage buffers, lazy-compiled on SSS scenes) ───
+export const WF_SSS_WALK_WGSL = /* wgsl */ `
+${WGSL_CORE_STRUCTS}
+${WGSL_WF_STEP_STRUCT}
+
+@group(0) @binding(0) var<uniform> U: Uniforms;
+@group(0) @binding(1) var<storage, read> bvhNodes: array<CwbvhNode>;
+@group(0) @binding(2) var<storage, read> triGeom: array<TriGeom>;
+@group(0) @binding(3) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> wfRayQueue: array<u32>;
+@group(0) @binding(5) var<storage, read> wfCtrl: array<u32>;
+@group(0) @binding(6) var prevTriTex: texture_2d<f32>;
+@group(0) @binding(7) var instTex: texture_2d<f32>;
+
+@group(1) @binding(0) var<uniform> wfStep: WfStep;
+
+${WGSL_QMC_LIB}
+${WGSL_AABB_HELPER}
+${WGSL_INST_PREV_LIB}
+${WGSL_BVH_TRAVERSAL_LIB}
+${WGSL_RANDOM_WALK_SSS_LIB}
+
+@compute @workgroup_size(64)
+fn wfSssWalkMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let activeCount = wfCtrl[0];
+  if (gid.x >= activeCount) { return; }
+
+  let C = wfStep.p1.x;
+  let readBank = wfStep.p1.y;
+  let slotIdx = wfRayQueue[readBank * C + gid.x];
+
+  let pBase = 4u * C + slotIdx * 4u;
+  let ps3 = wfPool[pBase + 3u];
+  let flags = bitcast<u32>(ps3.z);
+  if ((flags & 64u) == 0u) { return; }
+
+  let rBase = slotIdx * 2u;
+  let r0 = wfPool[rBase];
+  let r1 = wfPool[rBase + 1u];
+  let hBase = 2u * C + slotIdx * 2u;
+  let w = U.dims.x;
+  let pixelIdx = bitcast<u32>(r1.w);
+  let sss0 = wfPool[hBase];
+  let sss1 = wfPool[hBase + 1u];
+  let packedSss = unpack4x8unorm(bitcast<u32>(sss1.x));
+  let sssAniso = clamp(packedSss.x * 2.0 - 1.0, -0.85, 0.85);
+  let entryU = packedSss.y;
+  let entryV = packedSss.z;
+  let entryMat = bitcast<u32>(sss1.y);
+  let entryTri = bitcast<u32>(sss1.z);
+  let entryInst = bitcast<u32>(sss1.w);
+  let ps2 = wfPool[pBase + 2u];
+  let baseAlbedo = ps2.xyz;
+
+  var q = makeQmc(pixelIdx % w, pixelIdx / w, wfStep.p0.x, U.counts.x);
+  q.dim = bitcast<u32>(ps3.y);
+  let walk = runRandomWalkSss(
+    r0.xyz, r1.xyz, entryMat, baseAlbedo,
+    sss0.xyz, sss0.w, sssAniso, r0.w, &q
+  );
+  wfPool[pBase + 2u] = vec4<f32>(0.0, 0.0, 0.0, ps2.w);
+  var outFlags = flags & ~(64u | 128u | 256u | 512u);
+  let curPs0 = wfPool[pBase];
+  if (walk.exitKind == 0u) {
+    outFlags = outFlags | 512u;
+    wfPool[pBase] = vec4<f32>(0.0, 0.0, 0.0, curPs0.w);
+    wfPool[hBase] = vec4<f32>(1e20, 0.0, 0.0, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(walk.hit.tri), bitcast<f32>(walk.hit.inst), 0.0, 0.0);
+  } else if (walk.exitKind == 1u) {
+    outFlags = outFlags | 128u;
+    wfPool[pBase] = vec4<f32>(curPs0.xyz * walk.throughput, curPs0.w);
+    wfPool[rBase] = vec4<f32>(walk.prevPt, r0.w);
+    wfPool[rBase + 1u] = vec4<f32>(walk.stepDir, r1.w);
+    wfPool[hBase] = vec4<f32>(walk.hit.t, walk.hit.u, walk.hit.v, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(walk.hit.tri), bitcast<f32>(walk.hit.inst), 0.0, 0.0);
+  } else {
+    outFlags = outFlags | 256u;
+    wfPool[pBase] = vec4<f32>(curPs0.xyz * walk.throughput, curPs0.w);
+    wfPool[rBase] = vec4<f32>(r0.xyz, r0.w);
+    wfPool[rBase + 1u] = vec4<f32>(walk.stepDir, r1.w);
+    wfPool[hBase] = vec4<f32>(0.0, entryU, entryV, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(entryTri), bitcast<f32>(entryInst), 0.0, 0.0);
+  }
+  wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlags), ps3.w);
 }
 `;
 
@@ -360,6 +451,7 @@ ${WGSL_ENV_CDF_LIB}
 ${WGSL_INST_PREV_LIB}
 ${WGSL_LIGHT_BVH_LIB}
 ${WGSL_PRINCIPLED_BSDF_LIB}
+${WGSL_SHADOW_TERMINATOR_LIB}
 
 fn pushShadowRay(bank: u32, C: u32, slotIdx: u32, shOrg: vec3<f32>, tMax: f32, wi: vec3<f32>, tShut: f32, contrib: vec3<f32>) {
   let pos = atomicAdd(&wfCtrl[2u + bank], 1u);
@@ -439,6 +531,16 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   // 1. Ray missed scene geometry
   if (hitTri == 0xFFFFFFFFu) {
+    if ((flags & 512u) != 0u) {
+      if (curGiState == 1u) {
+        rad = vec3<f32>(0.0);
+        wfPool[giBase + 6u].z = bitcast<f32>(3u);
+      }
+      wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
+      let outFlagsAbs = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
+      wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(savedDim), bitcast<f32>(outFlagsAbs), prevShadeNOct);
+      return;
+    }
     if (bounce == 0u) {
       if (bgMode == 1u) { rad = rad + thr * U.bgColor.xyz; }
       else if (bgMode == 2u) { alpha = 0.0; }
@@ -752,7 +854,8 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     aovDone = true;
   }
 
-  if (dot(emit, emit) > 1e-6) {
+  let isSssExit = (flags & (128u | 256u)) != 0u;
+  if (!isSssExit && dot(emit, emit) > 1e-6) {
     var emMis: f32 = 1.0;
     if (bounce > 0u && !specularBounce && U.extra.x > 0u && ta.emAreaPdf > 0.5) {
       let emEntryIdx = u32(round(ta.emAreaPdf)) - 1u;
@@ -774,7 +877,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       rad = rad + thr * emit * emMis;
     }
   }
-  if (bounce >= maxBounces) {
+  if (bounce >= maxBounces && !isSssExit) {
     wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
     let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
     wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlags), prevShadeNOct);
@@ -787,8 +890,9 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   var nextHasSss = prevHasSss;
   var nextHdriHalf = false;
   var giPrimCapturedHere = false;
+  var sssReq = false;
 
-  if (trans > 0.0 && qmc1D(&q) < trans * (1.0 - metal)) {
+  if (!isSssExit && trans > 0.0 && qmc1D(&q) < trans * (1.0 - metal)) {
     if (curGiState == 1u) {
       thr = wfPool[giBase + 5u].xyz;
       wfPool[giBase + 6u].z = bitcast<f32>(3u);
@@ -836,7 +940,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     wfPool[8u * C + slotIdx * 4u + 3u].y = 0.0;
   } else {
     let nv = dot(ns, v);
-    if (nv <= 1e-4) {
+    if (!isSssExit && nv <= 1e-4) {
       if (!aovDone) {
         let aBaseN = 8u * C + slotIdx * 4u;
         let skipN = wfPool[aBaseN + 3u].y;
@@ -853,8 +957,12 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     wfPool[8u * C + slotIdx * 4u + 3u].y = 0.0;
+    if (isSssExit) {
+      if (dot(ng, rd) < 0.0) { ng = -ng; }
+      if (dot(ns, ng) < 0.0) { ns = -ns; }
+    }
     if (curGiState == 1u) {
-      let giSecOk = trans <= 0.01 && rough >= 0.15;
+      let giSecOk = (trans <= 0.01 && rough >= 0.15) || isSssExit;
       if (giSecOk) {
         wfPool[giBase + 5u] = vec4<f32>(rad, wfPool[giBase + 5u].w);
         wfPool[giBase + 4u] = vec4<f32>(pt, encodeOctNormalF32(ns));
@@ -867,21 +975,53 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         curGiState = 3u;
       }
     }
+    let vS = select(v, ns, isSssExit);
+    let sssWeight = select(clamp(m7.y, 0.0, 1.0), 0.0, isSssExit);
+    let useWalkSss = (U.dims.w >= 2u) && (sssWeight > 0.0);
     let sh = buildShade(
-      ns, t1, t2, nCc, v, base, metal, rough, ior,
-      clearcoat, ccRough, m4.z, sheenRough, sheenColor,
-      specInt, specColor, irid, m9.y, iridThick, aoFactor,
-      m7.x, m7.y
+      ns, t1, t2, select(nCc, ns, isSssExit), vS,
+      select(base, vec3<f32>(1.0), isSssExit),
+      select(metal, 0.0, isSssExit),
+      select(rough, 1.0, isSssExit),
+      select(ior, 1.0, isSssExit),
+      select(clearcoat, 0.0, isSssExit),
+      select(ccRough, 0.1, isSssExit),
+      select(m4.z, 0.0, isSssExit),
+      sheenRough, sheenColor,
+      select(specInt, 0.0, isSssExit),
+      select(specColor, vec3<f32>(0.0), isSssExit),
+      select(irid, 0.0, isSssExit),
+      m9.y, iridThick,
+      select(select(aoFactor, aoFactor * (1.0 - sssWeight), useWalkSss), 1.0, isSssExit),
+      select(m7.x, 0.0, isSssExit),
+      select(sssWeight, 0.0, useWalkSss)
     );
 
     // ─── Emit Direct-Light NEE Shadow Rays into 3 Race-Free Banks (0=Analytic, 1=Emissive, 2=HDRI) ───
-    let origin = pt + ng * hitEps;
+    let p0W = select(xformPoint(instFwd, tg.p0), tg.p0, instIsIdentity);
+    let p1W = select(xformPoint(instFwd, tg.p0 + tg.e1), tg.p0 + tg.e1, instIsIdentity);
+    let p2W = select(xformPoint(instFwd, tg.p0 + tg.e2), tg.p0 + tg.e2, instIsIdentity);
+    let n0Raw = select(xformNormal(instInv, ta.n0), ta.n0, instIsIdentity);
+    let n1Raw = select(xformNormal(instInv, ta.n1), ta.n1, instIsIdentity);
+    let n2Raw = select(xformNormal(instInv, ta.n2), ta.n2, instIsIdentity);
+    let n0Base = select(ng, normalize(n0Raw), dot(n0Raw, n0Raw) > 1e-8);
+    let n1Base = select(ng, normalize(n1Raw), dot(n1Raw, n1Raw) > 1e-8);
+    let n2Base = select(ng, normalize(n2Raw), dot(n2Raw, n2Raw) > 1e-8);
+    let n0W = select(n0Base, -n0Base, dot(n0Base, ng) < 0.0);
+    let n1W = select(n1Base, -n1Base, dot(n1Base, ng) < 0.0);
+    let n2W = select(n2Base, -n2Base, dot(n2Base, ng) < 0.0);
+    let termOff = select(
+      vec3<f32>(0.0),
+      shadowTerminatorOffset(pt, ng, p0W, p1W, p2W, n0W, n1W, n2W, w0, hitU, hitV),
+      (flags & 256u) == 0u
+    );
+    let origin = pt + termOff + ng * hitEps;
     let originBack = pt - ng * hitEps;
     let nTreeOct = encodeOctNormalF32(sh.n);
     let nTree = decodeOctNormalF32(nTreeOct);
     let hasSss = sh.subsurface > 0.0;
     nextShadeNOct = nTreeOct;
-    nextHasSss = hasSss;
+    nextHasSss = sssWeight > 0.0 || isSssExit;
     let minCos = select(0.0, -0.5, hasSss);
     let nl = U.counts.y;
     let hasAnalytic = nl > 0u;
@@ -1004,12 +1144,14 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cosS = dot(sh.n, wi);
         if (cosS > minCos) {
           let effCos = select(1.0, cosS, cosS > 0.0);
-          let contrib = thr * evalBsdf(sh, v, wi) * lradVal * (effCos * groupScale / ls.pmf);
+          let termW = select(1.0, shadowTerminatorFactor(ng, sh.n, wi), cosS > 0.0);
+          let contrib = thr * evalBsdf(sh, vS, wi) * lradVal * (effCos * termW * groupScale / ls.pmf);
           if (noShadow) {
             rad = rad + contrib;
           } else {
             let shOrg = select(originBack, origin, cosS > 0.0);
-            pushShadowRay(0u, C, slotIdx, shOrg, dist * 0.998, wi, tShut, contrib);
+            let tmax = select(dist * 0.998, 1e20, kind == 1u);
+            pushShadowRay(0u, C, slotIdx, shOrg, tmax, wi, tShut, contrib);
           }
         }
       }
@@ -1068,9 +1210,10 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
               if (tEm.x >= 0.0) { emCol = emCol * tEm.rgb; }
             }
             let solidPdf = areaPdf * d2 / cosL;
-            let misW = powerHeuristic(solidPdf, evalBsdfPdf(sh, v, wi));
+            let misW = powerHeuristic(solidPdf, evalBsdfPdf(sh, vS, wi));
             let effCos = select(1.0, cosS, cosS > 0.0);
-            let contrib = thr * evalBsdf(sh, v, wi) * emCol * (effCos * misW / solidPdf);
+            let termW = select(1.0, shadowTerminatorFactor(ng, sh.n, wi), cosS > 0.0);
+            let contrib = thr * evalBsdf(sh, vS, wi) * emCol * (effCos * termW * misW / solidPdf);
             let shOrg = select(originBack, origin, cosS > 0.0);
             pushShadowRay(1u, C, slotIdx, shOrg, dist * 0.996, wi, tShut, contrib);
           }
@@ -1086,14 +1229,24 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cosS = dot(sh.n, es.dir);
         if (cosS > minCos) {
           let effCos = select(1.0, cosS, cosS > 0.0);
-          let bsdfPdf = evalBsdfPdf(sh, v, es.dir);
+          let bsdfPdf = evalBsdfPdf(sh, vS, es.dir);
           let effEnvPdf = es.pdf / groupScale;
           let misW = powerHeuristic(effEnvPdf, bsdfPdf);
-          let contrib = thr * evalBsdf(sh, v, es.dir) * es.rad * (effCos * misW * groupScale / es.pdf);
+          let termW = select(1.0, shadowTerminatorFactor(ng, sh.n, es.dir), cosS > 0.0);
+          let contrib = thr * evalBsdf(sh, vS, es.dir) * es.rad * (effCos * termW * misW * groupScale / es.pdf);
           let shOrg = select(originBack, origin, cosS > 0.0);
           pushShadowRay(2u, C, slotIdx, shOrg, 1e20, es.dir, tShut, contrib);
         }
       }
+    }
+
+    if (bounce >= maxBounces) {
+      wfPool[pBase] = vec4<f32>(thr, lastBsdfPdf);
+      wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
+      wfPool[pBase + 2u] = vec4<f32>(mediumSigma, coneWidth);
+      let outFlagsDone = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
+      wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlagsDone), prevShadeNOct);
+      return;
     }
 
     // ─── Sample Next-Bounce BSDF Direction ───
@@ -1103,6 +1256,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     var bw = vec3<f32>(0.0);
     var bounceRough = 0.5;
 
+    let nvDiff = max(dot(sh.n, vS), 1e-4);
     if (rLobe < sh.pCc) {
       let nvCc = max(dot(sh.nCc, v), 1e-4);
       let vl = vec3<f32>(dot(v, sh.t1Cc), dot(v, sh.t2Cc), nvCc);
@@ -1141,35 +1295,52 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         bounceRough = rough;
       }
     } else {
-      let r = sqrt(rBsdf.x);
-      let phi = TWO_PI * rBsdf.y;
-      ndir = normalize(t1 * (r * cos(phi)) + t2 * (r * sin(phi)) + ns * sqrt(max(0.0, 1.0 - rBsdf.x)));
-      let kd = vec3<f32>(1.0) - schlick(sh.f0, nv);
-      let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, v), 1e-4));
+      let kd = vec3<f32>(1.0) - schlick(sh.f0, nvDiff);
+      let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, vS), 1e-4));
       let pDiff = max(1.0 - sh.ps - sh.pCc, 1e-4);
-      let sssFront = 1.0 - sh.subsurface * (1.0 / 6.0);
-      var diffW = sh.base * kd * ((1.0 - sh.metal) * sh.ao * sssFront);
-      if (sh.sheen > 0.0) {
-        let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
-        let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
-        let hSheen = normalize(ndir + v);
-        let nhSheen = max(dot(ns, hSheen), 0.0);
-        let nlSheen = max(dot(ns, ndir), 1e-4);
-        let sv = charlieD(nhSheen, sh.sheenRough) / max(4.0 * (nlSheen + nv - nlSheen * nv), 0.1);
-        diffW = diffW * sheenAtten + sh.sheenColor * (sh.sheen * sv * PI);
+      var takeSss = false;
+      if (useWalkSss && (bounce + 1u) < maxBounces) {
+        takeSss = qmc1D(&q) < sssWeight;
       }
-      bw = diffW * (coatAtten / pDiff);
-      specularBounce = false;
+      if (takeSss) {
+        sssReq = true;
+        var sssInW = kd * ((1.0 - sh.metal) * aoFactor);
+        if (sh.sheen > 0.0) {
+          let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
+          let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
+          sssInW = sssInW * sheenAtten;
+        }
+        bw = sssInW * (coatAtten / pDiff);
+        ndir = -ng;
+        specularBounce = false;
+      } else {
+        let r = sqrt(rBsdf.x);
+        let phi = TWO_PI * rBsdf.y;
+        ndir = normalize(t1 * (r * cos(phi)) + t2 * (r * sin(phi)) + ns * sqrt(max(0.0, 1.0 - rBsdf.x)));
+        let sssFront = select(1.0, 1.0 - sh.subsurface * (1.0 / 6.0), U.dims.w < 2u);
+        var diffW = sh.base * kd * ((1.0 - sh.metal) * select(sh.ao, aoFactor, useWalkSss) * sssFront);
+        if (sh.sheen > 0.0) {
+          let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
+          let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
+          let hSheen = normalize(ndir + vS);
+          let nhSheen = max(dot(ns, hSheen), 0.0);
+          let nlSheen = max(dot(ns, ndir), 1e-4);
+          let sv = charlieD(nhSheen, sh.sheenRough) / max(4.0 * (nlSheen + nvDiff - nlSheen * nvDiff), 0.1);
+          diffW = diffW * sheenAtten + sh.sheenColor * (sh.sheen * sv * PI);
+        }
+        bw = diffW * (coatAtten / pDiff);
+        specularBounce = false;
+      }
     }
 
     if (continuePath) {
       coneSpread = min(coneSpread + bounceRough * 0.5, 1.0);
-      lastBsdfPdf = evalBsdfPdf(sh, v, ndir);
+      lastBsdfPdf = select(evalBsdfPdf(sh, vS, ndir), 1.0 * INV_PI, sssReq);
       ro = pt + ng * hitEps;
       rd = ndir;
     }
 
-    if (restirGiOn && isPrimaryHit && curGiState == 0u && trans <= 0.01 && (metal < 0.85 || rough >= 0.15)) {
+    if (restirGiOn && isPrimaryHit && curGiState == 0u && !sssReq && trans <= 0.01 && (metal < 0.85 || rough >= 0.15)) {
       let hasSssGi = sh.subsurface > 0.0;
       let metaPackGi = select(0u, 1u, hasSssGi) | ((instMatIdx & 0xFFFFFFu) << 8u);
       let roughEstGi = clamp(sqrt(max(sh.alphaEff, 1e-4)), 0.04, 1.0);
@@ -1206,6 +1377,24 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   wfPool[pBase] = vec4<f32>(thr, lastBsdfPdf);
   wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
+  if (continuePath && sssReq) {
+    let hBaseW = 2u * C + slotIdx * 2u;
+    let sssRadiusW = max(vec3<f32>(m5.w, m6.x, m6.y), vec3<f32>(0.005));
+    let sssScaleW = max(m6.z, 1e-4);
+    let sssPack = pack4x8unorm(vec4<f32>(
+      clamp(m9.w, -0.85, 0.85) * 0.5 + 0.5,
+      clamp(hitU, 0.0, 1.0),
+      clamp(hitV, 0.0, 1.0),
+      0.0
+    ));
+    wfPool[hBaseW] = vec4<f32>(sssRadiusW, sssScaleW);
+    wfPool[hBaseW + 1u] = vec4<f32>(bitcast<f32>(sssPack), bitcast<f32>(instMatIdx), bitcast<f32>(hitTri), bitcast<f32>(hitInst));
+    wfPool[pBase + 2u] = vec4<f32>(base, coneWidth);
+    let outFlagsSss = (select(0u, 1u, aovDone)) | (select(0u, 8u, nextHasSss)) | 16u | 64u;
+    wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlagsSss), nextShadeNOct);
+    pushNextRay(writeBank, C, slotIdx, pt, tShut, ng, pixelIdx);
+    return;
+  }
   wfPool[pBase + 2u] = vec4<f32>(mediumSigma, coneWidth);
   let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, nextHasSss)) | 16u | (select(0u, 32u, nextHdriHalf));
   wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlags), nextShadeNOct);
@@ -1412,10 +1601,17 @@ export const WAVEFRONT_WGSL_SHADERS = Object.freeze({
   wfPrepIndirect: WF_PREP_INDIRECT_WGSL,
   wfRayGen: WF_RAYGEN_WGSL,
   wfIntersect: WF_INTERSECT_WGSL,
+  wfSssWalk: WF_SSS_WALK_WGSL,
   wfShade: WF_SHADE_WGSL,
   wfShadow: WF_SHADOW_WGSL,
   wfAccum: WF_ACCUM_WGSL,
 });
+
+export async function createWavefrontSssPipeline(device, compileAndCheck, layouts) {
+  const mod = await compileAndCheck('wf_sss_walk', WF_SSS_WALK_WGSL);
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [layouts.intersectBGL, layouts.wfStepBGL] });
+  return device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint: 'wfSssWalkMain' } });
+}
 
 function makeBgl(device, specs) {
   return device.createBindGroupLayout({
@@ -1576,6 +1772,8 @@ export function encodeWavefrontTileChunk({
   hasAnalytic,
   hasEmissive,
   hasHdri,
+  hasSss = false,
+  sssWalkPipe = null,
   giCapturePipe = null,
   giCaptureBG = null,
 }) {
@@ -1661,6 +1859,9 @@ export function encodeWavefrontTileChunk({
     for (let b = 0; b <= mb; b++) {
       const bSlot = sm.bounceSlots[b];
       runIndirect(intersect, intersectBG, bSlot, 0);
+      if (hasSss && b >= 1 && sssWalkPipe) {
+        runIndirect(sssWalkPipe, intersectBG, bSlot, 0);
+      }
       runIndirect(shade, shadeBG, bSlot, 0);
       if (b < mb) {
         if (hasAnalytic || hasEmissive || hasHdri) {

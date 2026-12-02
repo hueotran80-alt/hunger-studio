@@ -476,6 +476,49 @@ const resolveIridescenceThickness = (m) => (
     : (m.iridescenceThickness ?? 400)
 );
 
+/**
+ * Resolves Phase 3C Random-Walk Subsurface Scattering parameters from a Three.js material.
+ * Kept packed inside existing MAT_STRIDE=56 slots without altering Rust WASM layout.
+ */
+export function resolveSubsurfaceMaterialParams(m) {
+  const ud = m?.userData;
+  const rawWeight = Number(ud?.subsurface ?? 0);
+  const subsurface = Number.isFinite(rawWeight) ? Math.max(0, Math.min(1, rawWeight)) : 0;
+
+  let r = 1.0;
+  let g = 0.35;
+  let b = 0.2;
+  const rad = ud?.subsurfaceRadius;
+  if (Array.isArray(rad) && rad.length >= 3) {
+    if (Number.isFinite(Number(rad[0]))) r = Number(rad[0]);
+    if (Number.isFinite(Number(rad[1]))) g = Number(rad[1]);
+    if (Number.isFinite(Number(rad[2]))) b = Number(rad[2]);
+  } else if (rad && typeof rad === 'object') {
+    if (Number.isFinite(Number(rad.r))) r = Number(rad.r);
+    else if (Number.isFinite(Number(rad.x))) r = Number(rad.x);
+    if (Number.isFinite(Number(rad.g))) g = Number(rad.g);
+    else if (Number.isFinite(Number(rad.y))) g = Number(rad.y);
+    if (Number.isFinite(Number(rad.b))) b = Number(rad.b);
+    else if (Number.isFinite(Number(rad.z))) b = Number(rad.z);
+  }
+  const radius = [
+    Math.max(0.005, r),
+    Math.max(0.005, g),
+    Math.max(0.005, b),
+  ];
+
+  const rawScale = Number(ud?.subsurfaceScale);
+  const thick = Number(m?.thickness);
+  const scale = (Number.isFinite(rawScale) && rawScale > 0)
+    ? Math.max(1e-4, rawScale)
+    : ((Number.isFinite(thick) && thick > 0) ? Math.max(1e-4, thick) : 0.05);
+
+  const rawAniso = Number(ud?.subsurfaceAnisotropy ?? 0);
+  const anisotropy = Number.isFinite(rawAniso) ? Math.max(-0.85, Math.min(0.85, rawAniso)) : 0;
+
+  return { subsurface, radius, scale, anisotropy };
+}
+
 function resolveEffectiveGroups(geo, matSrc) {
   const pos = geo.attributes.position;
   const totalCount = geo.index ? geo.index.count : pos.count;
@@ -502,6 +545,7 @@ function resolveEffectiveGroups(geo, matSrc) {
 }
 
 function formatMaterialRefitSig(g, m, sgSig, texSig) {
+  const sss = resolveSubsurfaceMaterialParams(m);
   return [
     g.start, g.count, m.uuid, m.version,
     m.color?.getHex?.() ?? 0,
@@ -516,7 +560,8 @@ function formatMaterialRefitSig(g, m, sgSig, texSig) {
     m.thickness ?? 0,
     m.specularIntensity ?? 1.0, m.specularColor?.getHex?.() ?? 0xffffff,
     m.iridescence ?? 0, m.iridescenceIOR ?? 1.3, resolveIridescenceThickness(m),
-    m.aoMapIntensity ?? 1.0, m.userData?.subsurface ?? 0,
+    m.aoMapIntensity ?? 1.0, sss.subsurface,
+    sss.radius[0], sss.radius[1], sss.radius[2], sss.scale, sss.anisotropy,
     m.normalScale?.x ?? 1, m.normalScale?.y ?? 1,
     m.anisotropy ?? 0, m.vertexColors ? 1 : 0, m.lightMapIntensity ?? 1,
     m.flatShading ? 1 : 0,
@@ -818,12 +863,19 @@ export function packSceneForRust({
     if (m.sheenColor) row.set([m.sheenColor.r, m.sheenColor.g, m.sheenColor.b], 20);
     else row.set([1, 1, 1], 20);
 
-    if (m.attenuationColor) row.set([m.attenuationColor.r, m.attenuationColor.g, m.attenuationColor.b], 23);
-    else row.set([1, 1, 1], 23);
-    row[26] = Number.isFinite(m.attenuationDistance) && m.attenuationDistance > 0 ? m.attenuationDistance : 0;
+    const sss = resolveSubsurfaceMaterialParams(m);
+    const useSssSlots = sss.subsurface > 0 && (m.transmission ?? 0) <= 0.001;
+    if (useSssSlots) {
+      row.set(sss.radius, 23);
+      row[26] = sss.scale;
+    } else {
+      if (m.attenuationColor) row.set([m.attenuationColor.r, m.attenuationColor.g, m.attenuationColor.b], 23);
+      else row.set([1, 1, 1], 23);
+      row[26] = Number.isFinite(m.attenuationDistance) && m.attenuationDistance > 0 ? m.attenuationDistance : 0;
+    }
     row[27] = m.normalScale?.x ?? 1;
     row[28] = m.anisotropy ?? 0;
-    row[29] = m.userData?.subsurface ?? 0;
+    row[29] = sss.subsurface;
     // Per-texture UV transforms (offset, repeat, rotation, center) live in texMeta; row[30]=1 keeps global U repeat 1.
     // row[31] carries alpha_cutoff (glTF MASK alphaTest in [0..1], 0 = disabled).
     row[30] = 1;
@@ -835,7 +887,7 @@ export function packSceneForRust({
     row[36] = m.iridescence ?? 0;
     row[37] = m.iridescenceIOR ?? 1.3;
     row[38] = resolveIridescenceThickness(m);
-    row[39] = m.thickness ?? 0;
+    row[39] = useSssSlots ? sss.anisotropy : (m.thickness ?? 0);
     row[40] = addTexture(m.aoMap, false);
     row[41] = m.aoMapIntensity ?? 1.0;
     row[42] = addTexture(m.transmissionMap, false);

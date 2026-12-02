@@ -2763,6 +2763,188 @@ try {
       };
     }
 
+    // =========================================================================
+    // Test 32: Phase 3C Random-Walk Subsurface Scattering & Cycles X Shadow Terminator Fix
+    // (32a Backlit Wax Slab, 32b Thin Open-Sheet Petal, 32c Low-Poly Sphere Terminator,
+    //  32d Scale Sensitivity + Wavefront/Megakernel Parity, 32e ReSTIR DI+GI+SVGF+Upscale)
+    // =========================================================================
+    let sss3cData = null;
+    {
+      const pt3c = new WebGPUPathTracer();
+      await pt3c.init();
+      const sssCv = document.createElement('canvas');
+      const sssCtx = sssCv.getContext('2d', { willReadFrequently: true });
+      const readMean = async (packed, opts, box) => {
+        pt3c.resetHistory();
+        const out = await pt3c.renderFrame(packed, opts);
+        const W = out.width;
+        const H = out.height;
+        sssCv.width = W;
+        sssCv.height = H;
+        sssCtx.drawImage(out.canvas, 0, 0);
+        const img = sssCtx.getImageData(0, 0, W, H).data;
+        const x0 = Math.max(0, Math.floor(box.x0 * W));
+        const x1 = Math.min(W, Math.ceil(box.x1 * W));
+        const y0 = Math.max(0, Math.floor(box.y0 * H));
+        const y1 = Math.min(H, Math.ceil(box.y1 * H));
+        let sr = 0, sg = 0, sb = 0, cnt = 0, nanCnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * W + x) * 4;
+            const r = img[p], g = img[p + 1], b = img[p + 2];
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) nanCnt++;
+            sr += r; sg += g; sb += b; cnt++;
+          }
+        }
+        return {
+          r: sr / Math.max(1, cnt),
+          g: sg / Math.max(1, cnt),
+          b: sb / Math.max(1, cnt),
+          lum: (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / Math.max(1, cnt),
+          nanCnt,
+          out,
+        };
+      };
+
+      const camSss = new THREE.PerspectiveCamera(40, 1, 0.1, 40);
+      camSss.position.set(0, 0, 3.2);
+      camSss.lookAt(0, 0, 0);
+
+      // 32a: Backlit closed wax slab vs opaque control
+      const mkBacklitSlabScene = (sssVal, scaleVal = 0.28) => {
+        const sc = new THREE.Scene();
+        sc.background = new THREE.Color(0, 0, 0);
+        const m = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.95, 0.85, 0.78), roughness: 0.45 });
+        m.userData = { subsurface: sssVal, subsurfaceRadius: [1.0, 0.25, 0.12], subsurfaceScale: scaleVal, subsurfaceAnisotropy: 0.3 };
+        const slab = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.8, 0.28), m);
+        sc.add(slab);
+        const pl = new THREE.PointLight(0xfff4e0, 22, 0, 2);
+        pl.position.set(0, 0, -0.75);
+        sc.add(pl);
+        return sc;
+      };
+      const slabOpaque = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(0.0), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 401 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const slabSss = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.28), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 401 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 32b: Thin open-sheet flower petal (backlit + frontlit)
+      const mkPetalScene = (sssVal, lightZ) => {
+        const sc = new THREE.Scene();
+        sc.background = new THREE.Color(0, 0, 0);
+        const m = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.96, 0.38, 0.48), roughness: 0.5, side: THREE.DoubleSide });
+        m.userData = { subsurface: sssVal, subsurfaceRadius: [1.0, 0.25, 0.3], subsurfaceScale: 0.08, subsurfaceAnisotropy: 0.2 };
+        sc.add(new THREE.Mesh(new THREE.PlaneGeometry(2.4, 1.8), m));
+        const pl = new THREE.PointLight(0xfff2e6, 18, 0, 2);
+        pl.position.set(0, 0, lightZ);
+        sc.add(pl);
+        return sc;
+      };
+      const petalOpaque = await readMean(
+        packSceneForRust({ scene: mkPetalScene(0.0, -0.9), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 3, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 402 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const petalBacklit = await readMean(
+        packSceneForRust({ scene: mkPetalScene(0.9, -0.9), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 3, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 402 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const petalFrontlit = await readMean(
+        packSceneForRust({ scene: mkPetalScene(0.9, 1.4), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 3, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 403 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 32c: Low-poly curved sphere Shadow Terminator scanline smoothness
+      const scTerm = new THREE.Scene();
+      scTerm.background = new THREE.Color(0.02, 0.02, 0.03);
+      const sphGeo = new THREE.SphereGeometry(1.0, 8, 6);
+      const sphMat = new THREE.MeshStandardMaterial({ color: 0xe6dfd6, roughness: 0.85, metalness: 0.0 });
+      scTerm.add(new THREE.Mesh(sphGeo, sphMat));
+      const dlTerm = new THREE.DirectionalLight(0xffffff, 3.2);
+      dlTerm.position.set(1.0, 0.25, 0.15);
+      scTerm.add(dlTerm);
+      const camTerm = new THREE.PerspectiveCamera(40, 1, 0.1, 30);
+      camTerm.position.set(0, 0, 3.3);
+      camTerm.lookAt(0, 0, 0);
+      pt3c.resetHistory();
+      const outTerm = await pt3c.renderFrame(
+        packSceneForRust({ scene: scTerm, camera: camTerm, width: 128, height: 128 }),
+        { width: 128, height: 128, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 404 }
+      );
+      sssCv.width = 128; sssCv.height = 128;
+      sssCtx.drawImage(outTerm.canvas, 0, 0);
+      const td = sssCtx.getImageData(0, 0, 128, 128).data;
+      let termDrops = 0;
+      let termMaxLit = 0;
+      let termPrev = 0;
+      for (let x = 44; x <= 96; x++) {
+        let sumRow = 0;
+        for (let y = 58; y <= 70; y++) {
+          const p = (y * 128 + x) * 4;
+          sumRow += 0.2126 * td[p] + 0.7152 * td[p + 1] + 0.0722 * td[p + 2];
+        }
+        const rowL = sumRow / 13;
+        termMaxLit = Math.max(termMaxLit, rowL);
+        if (x > 46 && rowL < termPrev - 6.0 && rowL < 40) termDrops++;
+        termPrev = rowL;
+      }
+
+      // 32d: Scale sensitivity + Megakernel parity
+      const slabScaleLo = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.06), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 405 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const slabMega = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.28), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, integrator: 'megakernel', denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 401 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 32e: ReSTIR DI + ReSTIR GI + SVGF 2.0 + Upscaler coexistence on SSS
+      const coex = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.28), camera: camSss, width: 320, height: 180 }),
+        { width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 4, denoise: true, denoisePasses: 4, temporal: true, upscale: 'quality', restirDi: true, restirGi: true, tonemap: 'agx', seed: 406 },
+        { x0: 0.38, x1: 0.62, y0: 0.38, y1: 0.62 }
+      );
+
+      const err3c = pt3c._lastUncapturedError;
+      const devLost3c = pt3c._deviceLost;
+      pt3c.dispose();
+
+      sss3cData = {
+        err: err3c || '',
+        devLost: Boolean(devLost3c),
+        slabOpaqueLum: +slabOpaque.lum.toFixed(2),
+        slabSssR: +slabSss.r.toFixed(2),
+        slabSssG: +slabSss.g.toFixed(2),
+        slabSssB: +slabSss.b.toFixed(2),
+        slabSssLum: +slabSss.lum.toFixed(2),
+        petalOpaqueLum: +petalOpaque.lum.toFixed(2),
+        petalBackR: +petalBacklit.r.toFixed(2),
+        petalBackLum: +petalBacklit.lum.toFixed(2),
+        petalFrontR: +petalFrontlit.r.toFixed(2),
+        termMaxLit: +termMaxLit.toFixed(2),
+        termDrops,
+        scaleLoLum: +slabScaleLo.lum.toFixed(2),
+        megaR: +slabMega.r.toFixed(2),
+        megaB: +slabMega.b.toFixed(2),
+        megaIntegrator: slabMega.out.integrator,
+        coexLum: +coex.lum.toFixed(2),
+        coexR: +coex.r.toFixed(2),
+        coexNans: coex.nanCnt,
+        coexUp: Boolean(coex.out.upscaled),
+      };
+    }
+
     return {
       skip: false,
       adapterInfo,
@@ -2918,6 +3100,7 @@ try {
       },
       svgf3a: svgf3aData,
       upscale3b: upscale3bData,
+      sss3c: sss3cData,
     };
   })()`);
 
@@ -3275,7 +3458,30 @@ try {
   assert.strictEqual(u3b.gi4k, true, '4K 1080p->4K Performance Mode must fit ReSTIR GI in iGPU VRAM');
   console.log(`ok   Phase 3B Upscaler verified (bypassDiff=${u3b.bypassMaxDiff}/mean=${u3b.bypassMeanDiff}, grad=${u3b.edgeGradZero}->${u3b.edgeGradSharp}, temp6Rmse=${u3b.sp1Rmse}->${u3b.t6Rmse}, orbRmse=${u3b.orbRmse}, 4K=${u3b.in4kW}x${u3b.in4kH}->${u3b.out4kW}x${u3b.out4kH} DI=${u3b.di4k} GI=${u3b.gi4k} in ${u3b.ms4k}ms)`);
 
-  console.log('\nALL 31 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
+  // Test 32: Phase 3C Random-Walk Subsurface Scattering & Cycles X Shadow Terminator Fix
+  const s3c = res.sss3c;
+  assert.strictEqual(s3c.err, '', `Unexpected WebGPU error in Phase 3C SSS/Terminator: ${s3c.err}`);
+  assert.strictEqual(s3c.devLost, false, 'WebGPU device lost during Phase 3C SSS/Terminator');
+  assert.ok(s3c.slabOpaqueLum < 2.0, `Expected dark opaque backlit slab control (<2), got ${s3c.slabOpaqueLum}`);
+  assert.ok(s3c.slabSssR > 12 && s3c.slabSssR > s3c.slabSssG && s3c.slabSssG >= s3c.slabSssB,
+    `Expected warm backlit SSS glow R>G>=B and R>12, got RGB=(${s3c.slabSssR}, ${s3c.slabSssG}, ${s3c.slabSssB})`);
+  assert.ok(s3c.petalOpaqueLum < 2.0 && s3c.petalBackLum > 12 && s3c.petalBackR > 15,
+    `Expected thin open-sheet petal backlit glow vs opaque, got opaque=${s3c.petalOpaqueLum}, backLum=${s3c.petalBackLum}, backR=${s3c.petalFrontR ? s3c.petalBackR : s3c.petalBackR}`);
+  assert.ok(s3c.petalFrontR > 25, `Expected bright front-lit thin petal reflectance, got R=${s3c.petalFrontR}`);
+  assert.ok(s3c.termMaxLit > 40 && s3c.termDrops === 0,
+    `Expected smooth monotonic low-poly terminator gradient without dark drops, got max=${s3c.termMaxLit}, drops=${s3c.termDrops}`);
+  assert.ok(s3c.slabSssLum > s3c.scaleLoLum,
+    `Expected larger subsurfaceScale to transmit more light: scaleLo=${s3c.scaleLoLum} vs scaleHi=${s3c.slabSssLum}`);
+  assert.strictEqual(s3c.megaIntegrator, 'wavefront', `SSS scenes must auto-route megakernel to wavefront, got ${s3c.megaIntegrator}`);
+  assert.ok(s3c.megaR > 10 && s3c.megaR > s3c.megaB,
+    `Expected auto-routed SSS warm backlit glow R>B & R>10, got R=${s3c.megaR}, B=${s3c.megaB}`);
+  assert.strictEqual(s3c.coexNans, 0);
+  assert.strictEqual(s3c.coexUp, true);
+  assert.ok(s3c.coexLum > 10 && s3c.coexR > 12,
+    `Expected SSS + ReSTIR DI/GI + SVGF2 + Upscaler coexistence non-black output, got lum=${s3c.coexLum}, R=${s3c.coexR}`);
+  console.log(`ok   Phase 3C SSS & Shadow Terminator verified (slab=${s3c.slabOpaqueLum}->${s3c.slabSssLum} RGB=[${s3c.slabSssR},${s3c.slabSssG},${s3c.slabSssB}], petalBack=${s3c.petalBackLum}/frontR=${s3c.petalFrontR}, termDrops=${s3c.termDrops}, scale=${s3c.scaleLoLum}->${s3c.slabSssLum}, megaR=${s3c.megaR}, coexLum=${s3c.coexLum})`);
+
+  console.log('\nALL 32 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
   process.exitCode = 0;
 } catch (err) {
   console.error(err);

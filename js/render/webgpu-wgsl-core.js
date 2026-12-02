@@ -6,6 +6,62 @@
  * File: js/render/webgpu-wgsl-core.js
  */
 
+/**
+ * Chiang et al. (2016) single-scatter albedo inversion for Random-Walk SSS,
+ * adjusted with Van de Hulst similarity relation for Henyey-Greenstein anisotropy g.
+ */
+export function chiangSssSingleScatterAlbedo(surfaceAlbedo, anisotropy = 0) {
+  const g = Math.max(-0.85, Math.min(0.85, Number(anisotropy) || 0));
+  const solve = (aIn) => {
+    const a = Math.max(0, Math.min(0.9999, Number(aIn) || 0));
+    const disc = Math.max(0, 9.59217 + 41.6808 * a + 17.7126 * a * a);
+    const s = Math.max(0, 4.09712 + 4.20863 * a - Math.sqrt(disc));
+    const alphaIso = Math.max(0, Math.min(0.9999, 1 - s * s));
+    if (Math.abs(g) <= 1e-5) return Math.min(0.9995, alphaIso);
+    const denom = Math.max(1e-4, 1 - g * (1 - alphaIso));
+    return Math.max(0, Math.min(0.9995, alphaIso / denom));
+  };
+  if (Array.isArray(surfaceAlbedo) || ArrayBuffer.isView(surfaceAlbedo)) {
+    return [solve(surfaceAlbedo[0]), solve(surfaceAlbedo[1]), solve(surfaceAlbedo[2])];
+  }
+  return solve(surfaceAlbedo);
+}
+
+/**
+ * Estevez, Lecocq & Stein (2019) smooth C^1 shadow terminator attenuation factor.
+ * Eliminates dark sawtooth artifacts where smooth shading normal diverges from geometric normal.
+ */
+export function evalShadowTerminatorFactor(ng, ns, wi) {
+  const cosNgNs = Math.min(1, Math.max(0, ng[0] * ns[0] + ng[1] * ns[1] + ng[2] * ns[2]));
+  if (cosNgNs >= 0.9999) return 1.0;
+  const cosNgWi = ng[0] * wi[0] + ng[1] * wi[1] + ng[2] * wi[2];
+  const cosNsWi = ns[0] * wi[0] + ns[1] * wi[1] + ns[2] * wi[2];
+  if (cosNgWi <= 0 || cosNsWi <= 0) return 0.0;
+  const d = cosNgWi / Math.max(cosNsWi * cosNgNs, 1e-6);
+  if (d >= 1.0) return 1.0;
+  const t = Math.max(0, Math.min(1, d));
+  return -t * t + 2.0 * t;
+}
+
+/**
+ * Cycles-style convex shadow terminator geometry offset (Phong tangent projection).
+ * Returns [0, 0, 0] for flat or concave geometry, and shifts convex chord midpoints toward limit sphere.
+ */
+export function evalShadowTerminatorOffset(pt, ng, p0, p1, p2, n0, n1, n2, w0, u, v, bias = 0.5) {
+  const d0 = (pt[0] - p0[0]) * n0[0] + (pt[1] - p0[1]) * n0[1] + (pt[2] - p0[2]) * n0[2];
+  const d1 = (pt[0] - p1[0]) * n1[0] + (pt[1] - p1[1]) * n1[1] + (pt[2] - p1[2]) * n1[2];
+  const d2 = (pt[0] - p2[0]) * n2[0] + (pt[1] - p2[1]) * n2[1] + (pt[2] - p2[2]) * n2[2];
+  const c0 = d0 < 0 ? w0 * (-d0) * bias : 0;
+  const c1 = d1 < 0 ? u * (-d1) * bias : 0;
+  const c2 = d2 < 0 ? v * (-d2) * bias : 0;
+  const ox = c0 * n0[0] + c1 * n1[0] + c2 * n2[0];
+  const oy = c0 * n0[1] + c1 * n1[1] + c2 * n2[1];
+  const oz = c0 * n0[2] + c1 * n1[2] + c2 * n2[2];
+  const proj = ox * ng[0] + oy * ng[1] + oz * ng[2];
+  if (proj <= 0) return [0, 0, 0];
+  return [ox, oy, oz];
+}
+
 export const WGSL_CORE_STRUCTS = /* wgsl */ `
 struct Uniforms {
   camOrigin: vec4<f32>,      // xyz, aperture
@@ -1587,5 +1643,196 @@ fn evalEmissiveLightBvhPdf(emEntryIdx: u32, pt: vec3<f32>, n: vec3<f32>, hasSss:
     return (pmf * leafRelPmf) / max(area, 1e-9);
   }
   return 0.0;
+}
+`;
+
+export const WGSL_SHADOW_TERMINATOR_LIB = /* wgsl */ `
+fn shadowTerminatorFactor(ng: vec3<f32>, ns: vec3<f32>, wi: vec3<f32>) -> f32 {
+  let cosNgNs = clamp(dot(ng, ns), 1e-4, 1.0);
+  let cosNgWi = max(dot(ng, wi), 0.0);
+  let cosNsWi = dot(ns, wi);
+  let d = clamp(cosNgWi / max(max(cosNsWi, 1e-6) * cosNgNs, 1e-6), 0.0, 1.0);
+  let g = select(0.0, -d * d + 2.0 * d, cosNsWi > 0.0);
+  return select(g, 1.0, cosNgNs >= 0.9999 && cosNsWi > 0.0 && cosNgWi > 0.0);
+}
+
+fn shadowTerminatorOffset(
+  pt: vec3<f32>, ng: vec3<f32>,
+  p0W: vec3<f32>, p1W: vec3<f32>, p2W: vec3<f32>,
+  n0W: vec3<f32>, n1W: vec3<f32>, n2W: vec3<f32>,
+  w0: f32, u: f32, v: f32
+) -> vec3<f32> {
+  let c0 = max(-dot(pt - p0W, n0W), 0.0) * (w0 * 0.5);
+  let c1 = max(-dot(pt - p1W, n1W), 0.0) * (u * 0.5);
+  let c2 = max(-dot(pt - p2W, n2W), 0.0) * (v * 0.5);
+  let off = n0W * c0 + n1W * c1 + n2W * c2;
+  return select(vec3<f32>(0.0), off, dot(off, ng) > 0.0);
+}
+`;
+
+export const WGSL_SSS_MATH_LIB = /* wgsl */ `
+fn sssBuildBasis(n: vec3<f32>) -> mat2x3<f32> {
+  let signVal = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (signVal + n.z);
+  let b = n.x * n.y * a;
+  let t1 = vec3<f32>(1.0 + signVal * n.x * n.x * a, signVal * b, -signVal * n.x);
+  let t2 = vec3<f32>(b, signVal + n.y * n.y * a, -n.y);
+  return mat2x3<f32>(t1, t2);
+}
+
+fn sssChiangSingleScatter(aIn: f32, g: f32) -> f32 {
+  let a = clamp(aIn, 0.0, 0.9999);
+  let disc = max(0.0, 9.59217 + 41.6808 * a + 17.7126 * a * a);
+  let s = max(0.0, 4.09712 + 4.20863 * a - sqrt(disc));
+  let alphaIso = clamp(1.0 - s * s, 0.0, 0.9999);
+  if (abs(g) <= 1e-5) { return min(0.9995, alphaIso); }
+  let denom = max(1e-4, 1.0 - g * (1.0 - alphaIso));
+  return clamp(alphaIso / denom, 0.0, 0.9995);
+}
+
+fn sssChiangAlbedoVec(base: vec3<f32>, gIn: f32) -> vec3<f32> {
+  let g = clamp(gIn, -0.85, 0.85);
+  return vec3<f32>(
+    sssChiangSingleScatter(base.x, g),
+    sssChiangSingleScatter(base.y, g),
+    sssChiangSingleScatter(base.z, g)
+  );
+}
+
+fn sssSampleHenyeyGreenstein(dirIn: vec3<f32>, gIn: f32, u: vec2<f32>) -> vec3<f32> {
+  let g = clamp(gIn, -0.85, 0.85);
+  var cosTheta: f32 = 0.0;
+  if (abs(g) < 1e-4) {
+    cosTheta = 1.0 - 2.0 * u.x;
+  } else {
+    let sqrTerm = (1.0 - g * g) / max(1.0 - g + 2.0 * g * u.x, 1e-6);
+    cosTheta = (1.0 + g * g - sqrTerm * sqrTerm) / (2.0 * g);
+  }
+  let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+  let phi = TWO_PI * u.y;
+  let b = sssBuildBasis(dirIn);
+  return normalize(b[0] * (sinTheta * cos(phi)) + b[1] * (sinTheta * sin(phi)) + dirIn * cosTheta);
+}
+
+fn sssResolveHitMat(h: HitInfo) -> u32 {
+  var mIdx = triGeom[h.tri].mat;
+  if (U.miscF2.y >= 0.5 && h.inst != 0xFFFFFFFFu) {
+    let iMeta = loadInstTexel(h.inst, 6u);
+    let matOv = bitcast<u32>(iMeta.z);
+    if (matOv != 0xFFFFFFFFu) { mIdx = matOv; }
+  }
+  return mIdx;
+}
+`;
+
+export const WGSL_RANDOM_WALK_SSS_LIB = /* wgsl */ `
+${WGSL_SSS_MATH_LIB}
+
+struct SssWalkResult {
+  throughput: vec3<f32>,
+  hit: HitInfo,
+  prevPt: vec3<f32>,
+  stepDir: vec3<f32>,
+  exitKind: u32, // 0u = absorbed/missed, 1u = closed boundary exit, 2u = thin open sheet exit
+};
+
+fn runRandomWalkSss(
+  entryPt: vec3<f32>, entryNg: vec3<f32>, entryMat: u32,
+  baseAlbedo: vec3<f32>, sssRadius: vec3<f32>, sssScale: f32, sssAniso: f32,
+  tShut: f32, q: ptr<function, QmcSampler>
+) -> SssWalkResult {
+  var out = SssWalkResult(
+    vec3<f32>(0.0),
+    HitInfo(1e20, 0.0, 0.0, 0xFFFFFFFFu, 0xFFFFFFFFu),
+    entryPt, -entryNg, 0u
+  );
+  let maxAbsP = max(abs(entryPt.x), max(abs(entryPt.y), abs(entryPt.z)));
+  let eps = max(max(U.miscF2.x, 1e-5), maxAbsP * 2e-6);
+  let g = clamp(sssAniso, -0.85, 0.85);
+  let scale = max(sssScale, 1e-4);
+  let rad = max(sssRadius * scale, vec3<f32>(1e-4));
+  let alpha = sssChiangAlbedoVec(baseAlbedo, g);
+  let sigmaT = vec3<f32>(1.0) / max(rad * (vec3<f32>(1.0) - g * alpha), vec3<f32>(1e-4));
+  let sigmaS = alpha * sigmaT;
+
+  let inN = -entryNg;
+  let bIn = sssBuildBasis(inN);
+  let uInit = qmc2D(q);
+  let rCos = sqrt(uInit.x);
+  let phi0 = TWO_PI * uInit.y;
+  var dir = normalize(bIn[0] * (rCos * cos(phi0)) + bIn[1] * (rCos * sin(phi0)) + inN * sqrt(max(0.0, 1.0 - uInit.x)));
+  var p = entryPt - entryNg * (eps * 3.0);
+  var thrWalk = vec3<f32>(1.0);
+  let maxWalkSteps = select(24u, 16u, U.dims.w < 3u);
+  var step: u32 = 0u;
+
+  while (step < maxWalkSteps) {
+    let h = intersectBvh(p, dir, 1e20, tShut);
+    if (step == 0u && (h.tri == 0xFFFFFFFFu || sssResolveHitMat(h) != entryMat)) {
+      // O(1) thin open-sheet detection (flower petals, leaves, paper): front backscatter + back thin transmission
+      let pTransmit = clamp(0.5 + 0.35 * g, 0.15, 0.85);
+      if (qmc1D(q) < pTransmit) {
+        let sigmaA = max((vec3<f32>(1.0) - alpha) * sigmaT, vec3<f32>(0.0));
+        out.throughput = clamp(baseAlbedo, vec3<f32>(0.0), vec3<f32>(1.0)) * exp(-sigmaA * 0.005);
+        out.stepDir = inN;
+      } else {
+        out.throughput = clamp(baseAlbedo, vec3<f32>(0.0), vec3<f32>(1.0));
+        out.stepDir = entryNg;
+      }
+      out.prevPt = entryPt;
+      out.exitKind = 2u;
+      return out;
+    }
+    if (h.tri == 0xFFFFFFFFu) {
+      return out;
+    }
+
+    var pChan = max(thrWalk, vec3<f32>(1e-4));
+    pChan = pChan / (pChan.x + pChan.y + pChan.z);
+    let uChan = qmc1D(q);
+    var sigTc = sigmaT.z;
+    if (uChan < pChan.x) { sigTc = sigmaT.x; }
+    else if (uChan < pChan.x + pChan.y) { sigTc = sigmaT.y; }
+
+    let uDist = clamp(qmc1D(q), 0.0, 0.999999);
+    let tVol = -log(max(1.0 - uDist, 1e-7)) / max(sigTc, 1e-4);
+
+    if (h.t <= tVol) {
+      if (sssResolveHitMat(h) != entryMat) {
+        return out;
+      }
+      let tr = exp(-sigmaT * h.t);
+      let pdfExit = max(dot(pChan, tr), 1e-12);
+      thrWalk = min(thrWalk * (tr / pdfExit), vec3<f32>(16.0));
+      if (step == 0u) {
+        thrWalk = thrWalk * clamp(baseAlbedo, vec3<f32>(0.0), vec3<f32>(1.0));
+      }
+      out.throughput = thrWalk;
+      out.hit = h;
+      out.prevPt = p;
+      out.stepDir = dir;
+      out.exitKind = 1u;
+      return out;
+    }
+
+    let tr = exp(-sigmaT * tVol);
+    let pdfScatter = max(dot(pChan, sigmaT * tr), 1e-12);
+    thrWalk = min(thrWalk * ((sigmaS * tr) / pdfScatter), vec3<f32>(16.0));
+    p = p + dir * tVol;
+
+    if (step >= 4u) {
+      let rrProb = clamp(max(thrWalk.x, max(thrWalk.y, thrWalk.z)), 0.05, 0.95);
+      if (qmc1D(q) > rrProb) {
+        return out;
+      }
+      thrWalk = min(thrWalk / rrProb, vec3<f32>(16.0));
+    }
+
+    let uHg = qmc2D(q);
+    dir = sssSampleHenyeyGreenstein(dir, g, uHg);
+    step += 1u;
+  }
+
+  return out;
 }
 `;
