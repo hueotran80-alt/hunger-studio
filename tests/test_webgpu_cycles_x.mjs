@@ -2945,6 +2945,202 @@ try {
       };
     }
 
+    // =========================================================================
+    // Test 33: Phase 3D Native WebGPU Heterogeneous Volumetrics
+    // (33a Homogeneous Fog, 33b God Rays Shadow Shafts, 33c Height+FBM Mist,
+    //  33d Local AABB + Volumetric Emission, 33e SSS + Volume + SVGF2 + Upscale)
+    // =========================================================================
+    let vol3dData = null;
+    {
+      const pt3d = new WebGPUPathTracer();
+      await pt3d.init();
+      const vCv = document.createElement('canvas');
+      const vCtx = vCv.getContext('2d', { willReadFrequently: true });
+      const readRoi = async (packed, opts, box) => {
+        pt3d.resetHistory();
+        const out = await pt3d.renderFrame(packed, opts);
+        const W = out.width;
+        const H = out.height;
+        vCv.width = W;
+        vCv.height = H;
+        vCtx.drawImage(out.canvas, 0, 0);
+        const img = vCtx.getImageData(0, 0, W, H).data;
+        const x0 = Math.max(0, Math.floor(box.x0 * W));
+        const x1 = Math.min(W, Math.ceil(box.x1 * W));
+        const y0 = Math.max(0, Math.floor(box.y0 * H));
+        const y1 = Math.min(H, Math.ceil(box.y1 * H));
+        let sr = 0, sg = 0, sb = 0, cnt = 0, nanCnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * W + x) * 4;
+            const r = img[p], g = img[p + 1], b = img[p + 2];
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) nanCnt++;
+            sr += r; sg += g; sb += b; cnt++;
+          }
+        }
+        return {
+          r: sr / Math.max(1, cnt),
+          g: sg / Math.max(1, cnt),
+          b: sb / Math.max(1, cnt),
+          lum: (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / Math.max(1, cnt),
+          nanCnt,
+          out,
+        };
+      };
+
+      const camVol = new THREE.PerspectiveCamera(45, 1, 0.05, 40);
+      camVol.position.set(0, 0.5, 3.0);
+      camVol.lookAt(0, 0.5, 0);
+
+      // 33a: Homogeneous air scatter vs clear control
+      const mkFogScene = (dens) => {
+        const sc = new THREE.Scene();
+        sc.background = new THREE.Color(0, 0, 0);
+        if (dens > 0) sc.userData.volume = { density: dens, anisotropy: 0.7, albedo: [0.95, 0.9, 0.85], maxDist: 12 };
+        const backStub = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshStandardMaterial({ color: 0x000000 }));
+        backStub.position.set(0, -10, -20);
+        const pl = new THREE.PointLight(0xfff0d0, 18, 0, 2);
+        pl.position.set(0, 0.5, 0.2);
+        sc.add(backStub, pl);
+        return sc;
+      };
+      const fogClear = await readRoi(
+        packSceneForRust({ scene: mkFogScene(0), camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 501 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const fogLit = await readRoi(
+        packSceneForRust({ scene: mkFogScene(0.45), camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 501, integrator: 'megakernel' },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 33b: God Rays shadow contrast (lit gap vs blocked pillar shaft in finite fog volume)
+      const scGod = new THREE.Scene();
+      scGod.background = new THREE.Color(0, 0, 0);
+      scGod.userData.volume = {
+        density: 0.48,
+        anisotropy: 0.72,
+        albedo: [1.0, 0.94, 0.84],
+        maxDist: 14,
+        boundsMin: [-3, -2, -1.8],
+        boundsMax: [3, 3, 2.5],
+      };
+      const blocker = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.5, 0.4), new THREE.MeshStandardMaterial({ color: 0x101010, roughness: 0.9 }));
+      blocker.position.set(-0.7, 0.5, -0.5);
+      scGod.add(blocker);
+      const dirSun = new THREE.DirectionalLight(0xfff2d8, 8.0);
+      dirSun.position.set(0, 0.5, -2.5);
+      scGod.add(dirSun, dirSun.target);
+      const godLeft = await readRoi(
+        packSceneForRust({ scene: scGod, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 502 },
+        { x0: 0.12, x1: 0.32, y0: 0.35, y1: 0.65 }
+      );
+      const godRight = await readRoi(
+        packSceneForRust({ scene: scGod, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 502 },
+        { x0: 0.68, x1: 0.88, y0: 0.35, y1: 0.65 }
+      );
+
+      // 33c: Heterogeneous height falloff mist + 3D FBM noise (bottom > top sky air)
+      const scMist = new THREE.Scene();
+      scMist.background = new THREE.Color(0, 0, 0);
+      scMist.userData.volume = {
+        density: 0.85,
+        anisotropy: 0.4,
+        albedo: [0.88, 0.92, 0.98],
+        maxDist: 12,
+        heightFalloff: 2.2,
+        baseHeight: -0.6,
+        noiseAmount: 0.75,
+        noiseScale: 1.1,
+      };
+      const mistStub = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshStandardMaterial({ color: 0x000000 }));
+      mistStub.position.set(0, -10, -20);
+      const mistLight = new THREE.PointLight(0xffffff, 24, 0, 2);
+      mistLight.position.set(0, 0.5, 0.4);
+      scMist.add(mistStub, mistLight);
+      const mistLow = await readRoi(
+        packSceneForRust({ scene: scMist, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 503 },
+        { x0: 0.3, x1: 0.7, y0: 0.72, y1: 0.95 }
+      );
+      const mistHigh = await readRoi(
+        packSceneForRust({ scene: scMist, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 503 },
+        { x0: 0.3, x1: 0.7, y0: 0.05, y1: 0.25 }
+      );
+
+      // 33d: Local AABB Bounds + Self-Emissive Cloud (0 analytic lights!)
+      const scEmBox = new THREE.Scene();
+      scEmBox.background = new THREE.Color(0, 0, 0);
+      scEmBox.userData.volume = {
+        density: 2.5,
+        anisotropy: 0.1,
+        albedo: [0.8, 0.5, 0.3],
+        emission: [2.6, 0.7, 0.18],
+        maxDist: 15,
+        boundsMin: [-0.45, 0.05, -0.45],
+        boundsMax: [0.45, 0.95, 0.45],
+      };
+      const emStub = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshStandardMaterial({ color: 0x000000 }));
+      emStub.position.set(0, -10, -20);
+      scEmBox.add(emStub);
+      const boxCenter = await readRoi(
+        packSceneForRust({ scene: scEmBox, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 504 },
+        { x0: 0.42, x1: 0.58, y0: 0.42, y1: 0.58 }
+      );
+      const boxOutside = await readRoi(
+        packSceneForRust({ scene: scEmBox, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 504 },
+        { x0: 0.04, x1: 0.14, y0: 0.42, y1: 0.58 }
+      );
+
+      // 33e: SSS + Volume + SVGF2 + Upscale coexistence
+      const scCoexVol = new THREE.Scene();
+      scCoexVol.background = new THREE.Color(0x090b10);
+      scCoexVol.userData.volume = { density: 0.18, anisotropy: 0.6, albedo: [0.95, 0.9, 0.85], maxDist: 10 };
+      const mSssV = new THREE.MeshPhysicalMaterial({ color: 0xf4c4b0, roughness: 0.35 });
+      mSssV.userData = { subsurface: 0.85, subsurfaceRadius: [1.0, 0.35, 0.2], subsurfaceScale: 0.18, subsurfaceAnisotropy: 0.3 };
+      const waxBall = new THREE.Mesh(new THREE.SphereGeometry(0.42, 24, 16), mSssV);
+      waxBall.position.set(0, 0.5, 0);
+      scCoexVol.add(waxBall);
+      const vPl = new THREE.PointLight(0xffe8c8, 22, 0, 2);
+      vPl.position.set(0, 0.7, -0.8);
+      scCoexVol.add(vPl);
+      const coexVol = await readRoi(
+        packSceneForRust({ scene: scCoexVol, camera: camVol, width: 320, height: 180 }),
+        { width: 320, height: 180, samples: 4, samplesPerChunk: 4, maxBounces: 4, denoise: true, denoisePasses: 4, temporal: true, upscale: 'quality', restirDi: true, restirGi: true, tonemap: 'agx', seed: 505 },
+        { x0: 0.4, x1: 0.6, y0: 0.35, y1: 0.65 }
+      );
+
+      const err3d = pt3d._lastUncapturedError;
+      const devLost3d = pt3d._deviceLost;
+      pt3d.dispose();
+
+      vol3dData = {
+        err: err3d || '',
+        devLost: Boolean(devLost3d),
+        clearLum: +fogClear.lum.toFixed(2),
+        fogLum: +fogLit.lum.toFixed(2),
+        fogIntegrator: fogLit.out.integrator,
+        godLeftLum: +godLeft.lum.toFixed(2),
+        godRightLum: +godRight.lum.toFixed(2),
+        mistLowLum: +mistLow.lum.toFixed(2),
+        mistHighLum: +mistHigh.lum.toFixed(2),
+        boxCenterR: +boxCenter.r.toFixed(2),
+        boxCenterB: +boxCenter.b.toFixed(2),
+        boxOutLum: +boxOutside.lum.toFixed(2),
+        coexLum: +coexVol.lum.toFixed(2),
+        coexNans: coexVol.nanCnt,
+        coexUp: Boolean(coexVol.out.upscaled),
+        coexRestirDi: Boolean(coexVol.out.restirDi),
+        coexRestirGi: Boolean(coexVol.out.restirGi),
+      };
+    }
+
     return {
       skip: false,
       adapterInfo,
@@ -3101,6 +3297,7 @@ try {
       svgf3a: svgf3aData,
       upscale3b: upscale3bData,
       sss3c: sss3cData,
+      vol3d: vol3dData,
     };
   })()`);
 
@@ -3481,7 +3678,23 @@ try {
     `Expected SSS + ReSTIR DI/GI + SVGF2 + Upscaler coexistence non-black output, got lum=${s3c.coexLum}, R=${s3c.coexR}`);
   console.log(`ok   Phase 3C SSS & Shadow Terminator verified (slab=${s3c.slabOpaqueLum}->${s3c.slabSssLum} RGB=[${s3c.slabSssR},${s3c.slabSssG},${s3c.slabSssB}], petalBack=${s3c.petalBackLum}/frontR=${s3c.petalFrontR}, termDrops=${s3c.termDrops}, scale=${s3c.scaleLoLum}->${s3c.slabSssLum}, megaR=${s3c.megaR}, coexLum=${s3c.coexLum})`);
 
-  console.log('\nALL 32 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
+  // Test 33: Phase 3D Native WebGPU Heterogeneous Volumetrics (God Rays, Height Mist, 3D FBM, AABB Bounds, Emission)
+  const v3d = res.vol3d;
+  assert.strictEqual(v3d.err, '', `Unexpected WebGPU error in Phase 3D Volumetrics: ${v3d.err}`);
+  assert.strictEqual(v3d.devLost, false, 'WebGPU device lost during Phase 3D Volumetrics');
+  assert.strictEqual(v3d.fogIntegrator, 'wavefront', `Volume scenes must auto-route megakernel to wavefront, got ${v3d.fogIntegrator}`);
+  assert.ok(v3d.clearLum < 1.0 && v3d.fogLum > 8.0, `Expected homogeneous fog scatter vs clear sky: clear=${v3d.clearLum}, fog=${v3d.fogLum}`);
+  assert.ok(v3d.godRightLum > v3d.godLeftLum * 1.4 && v3d.godRightLum > 8.0, `Expected God Rays lit shaft > blocked left: left=${v3d.godLeftLum}, right=${v3d.godRightLum}`);
+  assert.ok(v3d.mistLowLum > v3d.mistHighLum * 1.5 && v3d.mistLowLum > 8.0, `Expected ground height-falloff mist denser below: low=${v3d.mistLowLum}, high=${v3d.mistHighLum}`);
+  assert.ok(v3d.boxCenterR > 25 && v3d.boxCenterR > v3d.boxCenterB && v3d.boxOutLum < 1.0, `Expected localized emissive AABB cloud: centerRGB_R=${v3d.boxCenterR}, B=${v3d.boxCenterB}, outside=${v3d.boxOutLum}`);
+  assert.strictEqual(v3d.coexNans, 0);
+  assert.strictEqual(v3d.coexUp, true);
+  assert.strictEqual(v3d.coexRestirDi, false);
+  assert.strictEqual(v3d.coexRestirGi, false);
+  assert.ok(v3d.coexLum > 8.0, `Expected SSS+Volume+SVGF2+Upscale coexistence non-black output: lum=${v3d.coexLum}`);
+  console.log(`ok   Phase 3D Volumetrics verified (fog=${v3d.clearLum}->${v3d.fogLum}, godRays=${v3d.godLeftLum}/${v3d.godRightLum}, mist=${v3d.mistHighLum}/${v3d.mistLowLum}, emBox=${v3d.boxCenterR}/out=${v3d.boxOutLum}, coex=${v3d.coexLum})`);
+
+  console.log('\nALL 33 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
   process.exitCode = 0;
 } catch (err) {
   console.error(err);

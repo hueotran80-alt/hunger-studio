@@ -2721,6 +2721,29 @@ export class Inspector {
             <span class="prop-color-hex" id="mat-sheen-color-hex">${mat.sheenColor ? '#' + mat.sheenColor.getHexString().toUpperCase() : '#FFFFFF'}</span>
           </div>
         </div>
+
+        <!-- 4. Subsurface Scattering (Cycles X Random-Walk SSS) -->
+        <div class="prop-row" style="margin-top: 6px;">
+          <label class="prop-label" for="mat-sss-weight">SSS Weight</label>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="mat-sss-weight" aria-label="Subsurface Scattering Weight" min="0" max="1" step="0.01" value="${Number(mat.userData?.subsurface || 0)}" />
+            <span class="prop-slider-val" id="mat-sss-weight-val">${Number(mat.userData?.subsurface || 0).toFixed(2)}</span>
+          </div>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label" for="mat-sss-scale">SSS Scale</label>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="mat-sss-scale" aria-label="Subsurface Scattering Scale" min="0.005" max="0.5" step="0.005" value="${Number(mat.userData?.subsurfaceScale ?? 0.05)}" />
+            <span class="prop-slider-val" id="mat-sss-scale-val">${Number(mat.userData?.subsurfaceScale ?? 0.05).toFixed(3)}</span>
+          </div>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label" for="mat-sss-aniso">SSS Anisotropy</label>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="mat-sss-aniso" aria-label="Subsurface Scattering Anisotropy" min="-0.85" max="0.85" step="0.01" value="${Number(mat.userData?.subsurfaceAnisotropy ?? 0)}" />
+            <span class="prop-slider-val" id="mat-sss-aniso-val">${Number(mat.userData?.subsurfaceAnisotropy ?? 0).toFixed(2)}</span>
+          </div>
+        </div>
       </div>
 
       <!-- Real Image Textures Section (PBR Maps Upload) -->
@@ -3394,6 +3417,39 @@ export class Inspector {
       const hex = e.target.value;
       if (sheenColorHex) sheenColorHex.textContent = hex.toUpperCase();
       ensurePhysical({ sheenColor: new THREE.Color(hex) });
+    });
+
+    const sssWeightSlider = card.body.querySelector('#mat-sss-weight');
+    const sssWeightVal = card.body.querySelector('#mat-sss-weight-val');
+    bindUndoableControl(sssWeightSlider, 'SSS Weight', (e) => {
+      const v = Math.max(0, Math.min(1, parseFloat(e.target.value) || 0));
+      if (sssWeightVal) sssWeightVal.textContent = v.toFixed(2);
+      mat.userData = mat.userData || {};
+      mat.userData.subsurface = v;
+      mat.needsUpdate = true;
+      engine.requestRender?.();
+    });
+
+    const sssScaleSlider = card.body.querySelector('#mat-sss-scale');
+    const sssScaleVal = card.body.querySelector('#mat-sss-scale-val');
+    bindUndoableControl(sssScaleSlider, 'SSS Scale', (e) => {
+      const v = Math.max(0.005, Math.min(0.5, parseFloat(e.target.value) || 0.05));
+      if (sssScaleVal) sssScaleVal.textContent = v.toFixed(3);
+      mat.userData = mat.userData || {};
+      mat.userData.subsurfaceScale = v;
+      mat.needsUpdate = true;
+      engine.requestRender?.();
+    });
+
+    const sssAnisoSlider = card.body.querySelector('#mat-sss-aniso');
+    const sssAnisoVal = card.body.querySelector('#mat-sss-aniso-val');
+    bindUndoableControl(sssAnisoSlider, 'SSS Anisotropy', (e) => {
+      const v = Math.max(-0.85, Math.min(0.85, parseFloat(e.target.value) || 0));
+      if (sssAnisoVal) sssAnisoVal.textContent = v.toFixed(2);
+      mat.userData = mat.userData || {};
+      mat.userData.subsurfaceAnisotropy = v;
+      mat.needsUpdate = true;
+      engine.requestRender?.();
     });
 
     // =========================================================================
@@ -6341,6 +6397,27 @@ export class Inspector {
         </div>
       </div>
       <div class="prop-row">
+        <span class="prop-label">Vol Anisotropy</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="world-vol-aniso" aria-label="Volumetric Anisotropy" min="-0.85" max="0.85" step="0.05" value="${Number(scene?.userData?.volume?.anisotropy ?? 0.5).toFixed(2)}" />
+          <span class="prop-slider-val" id="world-vol-aniso-val">${Number(scene?.userData?.volume?.anisotropy ?? 0.5).toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Height Falloff</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="world-vol-falloff" aria-label="Volumetric Height Falloff" min="0" max="3.0" step="0.05" value="${Number(scene?.userData?.volume?.heightFalloff ?? 0).toFixed(2)}" />
+          <span class="prop-slider-val" id="world-vol-falloff-val">${Number(scene?.userData?.volume?.heightFalloff ?? 0).toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">3D Noise</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="world-vol-noise" aria-label="Volumetric 3D Noise" min="0" max="1" step="0.05" value="${Number(scene?.userData?.volume?.noiseAmount ?? 0).toFixed(2)}" />
+          <span class="prop-slider-val" id="world-vol-noise-val">${Number(scene?.userData?.volume?.noiseAmount ?? 0).toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="prop-row">
         <span class="prop-label">Exposure</span>
         <div class="prop-slider-wrap">
           <input type="range" class="prop-slider" id="world-exposure" min="0.2" max="3.0" step="0.05" value="${exposure.toFixed(2)}" />
@@ -6519,9 +6596,34 @@ export class Inspector {
       engine?.requestRender?.();
     });
 
+    const syncWorldVolume = (enabledOverride) => {
+      if (!scene) return;
+      const on = enabledOverride !== undefined ? Boolean(enabledOverride) : Boolean(card.body.querySelector('#world-fog-enable')?.checked);
+      const dens = parseFloat(card.body.querySelector('#world-fog-density')?.value || '0.025') || 0.025;
+      const aniso = parseFloat(card.body.querySelector('#world-vol-aniso')?.value || '0.5') || 0;
+      const falloff = parseFloat(card.body.querySelector('#world-vol-falloff')?.value || '0') || 0;
+      const noise = parseFloat(card.body.querySelector('#world-vol-noise')?.value || '0') || 0;
+      scene.userData = scene.userData || {};
+      if (on) {
+        const prev = scene.userData.volume || {};
+        scene.userData.volume = {
+          ...prev,
+          density: dens,
+          anisotropy: aniso,
+          heightFalloff: falloff,
+          noiseAmount: noise,
+          noiseScale: prev.noiseScale ?? 0.35,
+          albedo: prev.albedo || prev.color || [0.9, 0.9, 0.92],
+        };
+      } else {
+        scene.userData.volume = null;
+      }
+    };
+
     card.body.querySelector('#world-fog-enable')?.addEventListener('change', (e) => {
       const d = parseFloat(card.body.querySelector('#world-fog-density')?.value || '0.025');
       env?.enableFog?.(e.target.checked, { density: d });
+      syncWorldVolume(e.target.checked);
       engine?.requestRender?.();
     });
 
@@ -6531,7 +6633,19 @@ export class Inspector {
         if (!env.fogEnabled) env.enableFog?.(true, { density: d });
         else env.updateFog?.({ density: d });
       }
+      if (card.body.querySelector('#world-fog-enable')) card.body.querySelector('#world-fog-enable').checked = true;
+      syncWorldVolume(true);
       engine?.requestRender?.();
+    });
+
+    ['#world-vol-aniso', '#world-vol-falloff', '#world-vol-noise'].forEach((sel) => {
+      card.body.querySelector(sel)?.addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value);
+        const valEl = card.body.querySelector(`${sel}-val`);
+        if (valEl && Number.isFinite(v)) valEl.textContent = v.toFixed(2);
+        syncWorldVolume();
+        engine?.requestRender?.();
+      });
     });
 
     card.body.querySelector('#world-exposure')?.addEventListener('input', (e) => {

@@ -30,7 +30,9 @@ import {
   WGSL_SHADOW_TRANSMITTANCE_LIB,
   WGSL_PRINCIPLED_BSDF_LIB,
   WGSL_SHADOW_TERMINATOR_LIB,
+  WGSL_SSS_MATH_LIB,
   WGSL_RANDOM_WALK_SSS_LIB,
+  WGSL_VOLUME_LIB,
 } from './webgpu-wgsl-core.js';
 import { WGSL_SHADER_VM_CORE_LIB, WGSL_SHADER_VM_LIB } from './webgpu-shader-vm.js';
 
@@ -171,8 +173,9 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bgMode = u32(round(U.prevUp.w));
 
   if (initPixel) {
-    // Conservative Root-AABB Sky Cull (O(1) fast path matching traceMain)
-    let canSkyCull = aperture <= 0.0 && shutter <= 1e-4 && arrayLength(&bvhNodes) > 0u;
+    // Conservative Root-AABB Sky Cull (O(1) fast path matching traceMain; disabled when volume active)
+    let hasVol = (wfStep.p1.z & 4u) != 0u;
+    let canSkyCull = !hasVol && aperture <= 0.0 && shutter <= 1e-4 && arrayLength(&bvhNodes) > 0u;
     if (canSkyCull) {
       let ndcX = ((f32(gx) + 0.5) / f32(w)) * 2.0 - 1.0;
       let ndcY = 1.0 - ((f32(gy) + 0.5) / f32(h)) * 2.0;
@@ -411,6 +414,268 @@ fn wfSssWalkMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// ─── Stage 3c: Lazy WebGPU Heterogeneous Volumetrics (6 storage buffers, Woodcock Delta Tracking + God Rays NEE) ───
+export const WF_VOLUME_WGSL = /* wgsl */ `
+${WGSL_CORE_STRUCTS}
+${WGSL_WF_STEP_STRUCT}
+
+@group(0) @binding(0) var<uniform> U: Uniforms;
+@group(0) @binding(1) var<storage, read> bvhNodes: array<CwbvhNode>;
+@group(0) @binding(2) var<storage, read> triGeom: array<TriGeom>;
+@group(0) @binding(3) var<storage, read> lights: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> wfRayQueue: array<u32>;
+@group(0) @binding(6) var<storage, read> wfCtrl: array<u32>;
+@group(0) @binding(7) var<uniform> volU: VolumeUniforms;
+@group(0) @binding(8) var emissiveTex: texture_2d<f32>;
+@group(0) @binding(9) var envTex: texture_2d<f32>;
+@group(0) @binding(10) var prevTriTex: texture_2d<f32>;
+@group(0) @binding(11) var instTex: texture_2d<f32>;
+
+@group(1) @binding(0) var<uniform> wfStep: WfStep;
+
+${WGSL_QMC_LIB}
+${WGSL_AABB_HELPER}
+${WGSL_INST_PREV_LIB}
+${WGSL_BVH_TRAVERSAL_LIB}
+${WGSL_ENV_EVAL_LIB}
+${WGSL_LIGHT_BVH_LIB}
+${WGSL_SSS_MATH_LIB}
+${WGSL_VOLUME_LIB}
+
+fn volEvalAnalyticLight(p: vec3<f32>, vDir: vec3<f32>, g: f32, tShut: f32, q: ptr<function, QmcSampler>) -> vec3<f32> {
+  let numL = U.counts.y;
+  if (numL == 0u) { return vec3<f32>(0.0); }
+  var ls = LightBvhSample(0u, 1.0, 0u);
+  if (U.miscF2.w > 0.5) {
+    ls = sampleAnalyticLightBvh(p, vec3<f32>(0.0, 1.0, 0.0), true, qmc1D(q));
+  } else {
+    ls = LightBvhSample(min(u32(qmc1D(q) * f32(numL)), numL - 1u), 1.0 / f32(numL), 1u);
+  }
+  if (ls.valid == 0u || ls.pmf <= 0.0) { return vec3<f32>(0.0); }
+  let lb = ls.idx * 4u;
+  let l0 = lights[lb];
+  let l1 = lights[lb + 1u];
+  let l2 = lights[lb + 2u];
+  let l3 = lights[lb + 3u];
+  let kind = u32(round(l0.x));
+  let lpos = vec3<f32>(l0.y, l0.z, l0.w);
+  let lcol = vec3<f32>(l1.x, l1.y, l1.z);
+  let ldirRaw = vec3<f32>(l1.w, l2.x, l2.y);
+  let lrad = l2.z;
+  let noShadow = (kind != 3u) && (l3.w > 0.5);
+  let r2 = qmc2D(q);
+  var wi = vec3<f32>(0.0);
+  var dist: f32 = 1e20;
+  var lradVal = vec3<f32>(0.0);
+  var valid = false;
+
+  if (kind == 1u) {
+    let baseDir = normalize(ldirRaw);
+    wi = baseDir;
+    if (lrad > 1e-5) {
+      let basisL = sssBuildBasis(baseDir);
+      let r = sqrt(r2.x) * sin(lrad);
+      let phi = TWO_PI * r2.y;
+      wi = normalize(baseDir + basisL[0] * (r * cos(phi)) + basisL[1] * (r * sin(phi)));
+    }
+    lradVal = lcol;
+    valid = true;
+  } else if (kind == 0u || kind == 2u) {
+    var lightPt = lpos;
+    if (lrad > 1e-5) {
+      let z = 1.0 - 2.0 * r2.x;
+      let r = sqrt(max(0.0, 1.0 - z * z));
+      let phi = TWO_PI * r2.y;
+      lightPt = lpos + vec3<f32>(r * cos(phi), r * sin(phi), z) * lrad;
+    }
+    let to = lightPt - p;
+    let d2 = dot(to, to);
+    if (d2 > 1e-8) {
+      dist = sqrt(d2);
+      let rangeMax = l3.y;
+      if (rangeMax <= 0.0 || dist < rangeMax) {
+        wi = to / dist;
+        var rangeWin: f32 = 1.0;
+        if (rangeMax > 0.0) {
+          let rNorm = dist / rangeMax;
+          let r4 = rNorm * rNorm * rNorm * rNorm;
+          let rf = clamp(1.0 - r4, 0.0, 1.0);
+          rangeWin = rf * rf;
+        }
+        let rawDecay = l3.z;
+        var decay: f32 = 2.0;
+        if (rawDecay < 0.0) { decay = 0.0; }
+        else if (rawDecay > 0.0) { decay = rawDecay; }
+        var atten = rangeWin / max(pow(dist, decay), 1e-6);
+        if (kind == 2u) {
+          let cosA = dot(-wi, normalize(ldirRaw));
+          let cosOuter = l2.w;
+          let cosInner = l3.x;
+          if (cosA <= cosOuter) { atten = 0.0; }
+          else if (cosA < cosInner) {
+            let t = clamp((cosA - cosOuter) / max(cosInner - cosOuter, 1e-5), 0.0, 1.0);
+            atten *= t * t * (3.0 - 2.0 * t);
+          }
+        }
+        lradVal = lcol * atten;
+        valid = atten > 0.0;
+      }
+    }
+  } else if (kind == 3u) {
+    let lnorm = normalize(ldirRaw);
+    let hw = l2.w;
+    let hh = l3.x;
+    let uAx = normalize(vec3<f32>(l3.y, l3.z, l3.w));
+    let vAx = cross(lnorm, uAx);
+    let lightPt = lpos + uAx * ((r2.x * 2.0 - 1.0) * hw) + vAx * ((r2.y * 2.0 - 1.0) * hh);
+    let to = lightPt - p;
+    let d2 = dot(to, to);
+    if (d2 > 1e-8) {
+      dist = sqrt(d2);
+      wi = to / dist;
+      let cosL = dot(-wi, lnorm);
+      if (cosL > 1e-4) {
+        let area = 4.0 * hw * hh;
+        lradVal = lcol * (area * cosL / d2);
+        valid = true;
+      }
+    }
+  }
+
+  if (!valid) { return vec3<f32>(0.0); }
+  let tr = select(volShadowTransmittance(p, wi, dist, tShut, q), 1.0, noShadow);
+  if (tr <= 0.0) { return vec3<f32>(0.0); }
+  let phase = volPhaseHG(dot(vDir, wi), g);
+  return lradVal * (phase * tr / ls.pmf);
+}
+
+@compute @workgroup_size(64)
+fn wfVolumeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let activeCount = wfCtrl[0];
+  if (gid.x >= activeCount) { return; }
+  let maj = max(volU.p0.x, 0.0);
+  if (maj <= 1e-6) { return; }
+
+  let sampleIdx = wfStep.p0.x;
+  let bounce = wfStep.p0.y;
+  let maxBounces = max(1u, U.dims.w);
+  if (bounce >= maxBounces) { return; }
+  let C = wfStep.p1.x;
+  let readBank = wfStep.p1.y;
+  let slotIdx = wfRayQueue[readBank * C + gid.x];
+
+  let pBase = 4u * C + slotIdx * 4u;
+  let ps3 = wfPool[pBase + 3u];
+  let flags = bitcast<u32>(ps3.z);
+  if ((flags & (4u | 64u | 128u | 256u | 512u)) != 0u) { return; }
+
+  let rBase = slotIdx * 2u;
+  let r0 = wfPool[rBase];
+  let r1 = wfPool[rBase + 1u];
+  let ro = r0.xyz;
+  let tShut = r0.w;
+  let rd = r1.xyz;
+  let pixelIdx = bitcast<u32>(r1.w);
+
+  let hBase = 2u * C + slotIdx * 2u;
+  let h0 = wfPool[hBase];
+  let h1 = wfPool[hBase + 1u];
+  let hitTri = bitcast<u32>(h1.x);
+  let surfDist = select(h0.x, volU.p0.z, hitTri == 0xFFFFFFFFu);
+
+  let seg = volIntersectDomain(ro, rd, surfDist);
+  if (seg.y <= seg.x + 1e-5) { return; }
+
+  let w = U.dims.x;
+  var q = makeQmc(pixelIdx % w, pixelIdx / w, sampleIdx, U.counts.x);
+  q.dim = bitcast<u32>(ps3.y);
+
+  var t = seg.x;
+  var scattered = false;
+  var step: u32 = 0u;
+  if (volU.p0.w <= 1e-5 && volU.p2.w <= 1e-4) {
+    let dt = -log(max(1.0 - qmc1D(&q), 1e-7)) / maj;
+    t += dt;
+    if (t < seg.y) { scattered = true; }
+  } else {
+    while (step < 64u) {
+      let dt = -log(max(1.0 - qmc1D(&q), 1e-7)) / maj;
+      t += dt;
+      if (t >= seg.y) { break; }
+      let dLoc = volEvalDensity(ro + rd * t);
+      if (qmc1D(&q) < clamp(dLoc / maj, 0.0, 1.0)) {
+        scattered = true;
+        break;
+      }
+      step += 1u;
+    }
+  }
+
+  var aovDone = (flags & 1u) != 0u;
+  if (!aovDone && bounce == 0u && hitTri == 0xFFFFFFFFu) {
+    let aBase = 8u * C + slotIdx * 4u;
+    wfPool[aBase] = vec4<f32>(1.0, 1.0, 1.0, 12.0);
+    wfPool[aBase + 1u] = vec4<f32>(-rd, 1.0);
+    wfPool[aBase + 2u] = vec4<f32>(ro + rd * 12.0, -3.0);
+    wfPool[aBase + 3u] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    aovDone = true;
+  }
+
+  let ps0 = wfPool[pBase];
+  var thr = ps0.xyz;
+  if (!scattered) {
+    if (step >= 64u && t < seg.y) {
+      thr = thr * exp(-maj * (seg.y - t) * 0.5);
+      wfPool[pBase] = vec4<f32>(thr, ps0.w);
+    }
+    let outFlagsMiss = (flags & ~1u) | (select(0u, 1u, aovDone));
+    wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlagsMiss), ps3.w);
+    return;
+  }
+
+  let p = ro + rd * t;
+  let ps1 = wfPool[pBase + 1u];
+  var rad = ps1.xyz;
+  let alpha = ps1.w;
+  let alb = clamp(volU.p1.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+  let emitVol = max(volU.p2.xyz, vec3<f32>(0.0));
+  let g = clamp(volU.p0.y, -0.85, 0.85);
+
+  rad = rad + thr * emitVol;
+  thr = thr * alb;
+
+  if (U.counts.y > 0u) {
+    rad = rad + thr * volEvalAnalyticLight(p, rd, g, tShut, &q);
+  }
+  if ((bounce + 1u) >= maxBounces && U.bgColor.w > 0.0) {
+    let wiEnv = sssSampleHenyeyGreenstein(rd, g, qmc2D(&q));
+    let trEnv = volShadowTransmittance(p, wiEnv, max(volU.p0.z, 0.1), tShut, &q);
+    rad = rad + thr * evalEnv(wiEnv) * trEnv;
+  }
+
+  let newDir = sssSampleHenyeyGreenstein(rd, g, qmc2D(&q));
+  let hgPdf = max(volPhaseHG(dot(rd, newDir), g), 1e-4);
+
+  let stashPrimaryAov = (bounce == 0u) && (hitTri != 0xFFFFFFFFu) && !aovDone;
+  if (stashPrimaryAov) {
+    let aBaseVol = 8u * C + slotIdx * 4u;
+    wfPool[aBaseVol] = vec4<f32>(p, tShut);
+    wfPool[aBaseVol + 1u] = vec4<f32>(newDir, r1.w);
+  } else {
+    let invalidId = U.counts.x * 0u + 0xFFFFFFFFu;
+    wfPool[rBase] = vec4<f32>(p, tShut);
+    wfPool[rBase + 1u] = vec4<f32>(newDir, r1.w);
+    wfPool[hBase] = vec4<f32>(1e20, 0.0, 0.0, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(invalidId), bitcast<f32>(invalidId), 0.0, 0.0);
+  }
+  wfPool[pBase] = vec4<f32>(thr, hgPdf);
+  wfPool[pBase + 1u] = vec4<f32>(rad, select(alpha, 1.0, bounce == 0u));
+  let outFlags = (select(0u, 1u, aovDone)) | 8u | 1024u | (flags & 48u);
+  wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlags), ps3.w);
+}
+`;
+
 // ─── Stage 4: Principled BSDF v2 + Tiered Textures + Direct Light Shadow Emission (8 storage buffers) ───
 export const WF_SHADE_WGSL = /* wgsl */ `
 ${WGSL_CORE_STRUCTS}
@@ -541,6 +806,16 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(savedDim), bitcast<f32>(outFlagsAbs), prevShadeNOct);
       return;
     }
+    if ((flags & 1024u) != 0u) {
+      let outFlagsVol = (select(0u, 1u, aovDone)) | 8u | (flags & 48u);
+      wfPool[pBase] = vec4<f32>(thr, lastBsdfPdf);
+      wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
+      wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(savedDim), bitcast<f32>(outFlagsVol), prevShadeNOct);
+      if ((bounce + 1u) < maxBounces && (thr.x + thr.y + thr.z > 1e-4)) {
+        pushNextRay(writeBank, C, slotIdx, ro, tShut, rd, pixelIdx);
+      }
+      return;
+    }
     if (bounce == 0u) {
       if (bgMode == 1u) { rad = rad + thr * U.bgColor.xyz; }
       else if (bgMode == 2u) { alpha = 0.0; }
@@ -561,7 +836,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       } else {
         rad = rad + thr * envCol * envMis;
       }
-      if (!aovDone) {
+      if (!aovDone && !prevHasSss) {
         let aBaseM = 8u * C + slotIdx * 4u;
         wfPool[aBaseM] = vec4<f32>(clamp(envCol, vec3<f32>(0.0), vec3<f32>(1.0)), 100.0);
         wfPool[aBaseM + 1u] = vec4<f32>(-rd, 1.0);
@@ -830,8 +1105,16 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let ior = max(1.01, m2.y);
 
+  let isVolPrimaryAov = (flags & 1024u) != 0u;
+  let aBaseA = 8u * C + slotIdx * 4u;
+  var volP = ro;
+  var volDir = rd;
+  if (isVolPrimaryAov) {
+    volP = wfPool[aBaseA].xyz;
+    volDir = wfPool[aBaseA + 1u].xyz;
+  }
   let isDeltaForAov = (trans >= 0.5 && rough < 0.15) || (metal > 0.85 && rough < 0.12);
-  if (!aovDone && (!isDeltaForAov || bounce >= maxBounces)) {
+  if (!aovDone && (!isDeltaForAov || isVolPrimaryAov || bounce >= maxBounces)) {
     var prevWorldPt = pt;
     if (instIsIdentity) {
       if (U.extra.z != 0u) {
@@ -845,13 +1128,22 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let prevXf = Affine3x4(p0R, p1R, p2R);
       prevWorldPt = xformPoint(prevXf, tg.p0 + tg.e1 * hitU + tg.e2 * hitV);
     }
-    let aBaseA = 8u * C + slotIdx * 4u;
     let skipA = wfPool[aBaseA + 3u].y;
     wfPool[aBaseA] = vec4<f32>(base, hitT + skipA);
     wfPool[aBaseA + 1u] = vec4<f32>(ns, 1.0);
     wfPool[aBaseA + 2u] = vec4<f32>(prevWorldPt, f32(instMatIdx));
     wfPool[aBaseA + 3u] = vec4<f32>(rough, skipA, 0.0, 0.0);
     aovDone = true;
+  }
+  if (isVolPrimaryAov) {
+    let outFlagsVol = (select(0u, 1u, aovDone)) | 8u | (flags & 48u);
+    wfPool[pBase] = vec4<f32>(thr, lastBsdfPdf);
+    wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
+    wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlagsVol), prevShadeNOct);
+    if ((bounce + 1u) < maxBounces && (thr.x + thr.y + thr.z > 1e-4)) {
+      pushNextRay(writeBank, C, slotIdx, volP, tShut, volDir, pixelIdx);
+    }
+    return;
   }
 
   let isSssExit = (flags & (128u | 256u)) != 0u;
@@ -1602,6 +1894,7 @@ export const WAVEFRONT_WGSL_SHADERS = Object.freeze({
   wfRayGen: WF_RAYGEN_WGSL,
   wfIntersect: WF_INTERSECT_WGSL,
   wfSssWalk: WF_SSS_WALK_WGSL,
+  wfVolume: WF_VOLUME_WGSL,
   wfShade: WF_SHADE_WGSL,
   wfShadow: WF_SHADOW_WGSL,
   wfAccum: WF_ACCUM_WGSL,
@@ -1611,6 +1904,27 @@ export async function createWavefrontSssPipeline(device, compileAndCheck, layout
   const mod = await compileAndCheck('wf_sss_walk', WF_SSS_WALK_WGSL);
   const layout = device.createPipelineLayout({ bindGroupLayouts: [layouts.intersectBGL, layouts.wfStepBGL] });
   return device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint: 'wfSssWalkMain' } });
+}
+
+export async function createWavefrontVolumePipeline(device, compileAndCheck, wfStepBGL) {
+  const volumeBGL = makeBgl(device, [
+    { binding: 0, kind: 'uniform' },
+    { binding: 1, kind: 'ro-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'ro-storage' },
+    { binding: 4, kind: 'rw-storage' },
+    { binding: 5, kind: 'ro-storage' },
+    { binding: 6, kind: 'ro-storage' },
+    { binding: 7, kind: 'uniform' },
+    { binding: 8, kind: 'tex-2d-unfilterable' },
+    { binding: 9, kind: 'tex-2d-unfilterable' },
+    { binding: 10, kind: 'tex-2d-unfilterable' },
+    { binding: 11, kind: 'tex-2d-unfilterable' },
+  ]);
+  const mod = await compileAndCheck('wf_volume', WF_VOLUME_WGSL);
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [volumeBGL, wfStepBGL] });
+  const pipeline = await device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint: 'wfVolumeMain' } });
+  return { volumeBGL, pipeline };
 }
 
 function makeBgl(device, specs) {
@@ -1774,6 +2088,9 @@ export function encodeWavefrontTileChunk({
   hasHdri,
   hasSss = false,
   sssWalkPipe = null,
+  hasVolume = false,
+  volPipe = null,
+  volBG = null,
   giCapturePipe = null,
   giCaptureBG = null,
 }) {
@@ -1810,7 +2127,7 @@ export function encodeWavefrontTileChunk({
   const sampleMeta = [];
   for (let s = sampleStart; s < sampleEnd; s++) {
     const rgSlot = cursor++;
-    const initPixel = (isFirstChunk && s === 0) ? 1 : 0;
+    const initPixel = ((isFirstChunk && s === 0) ? 1 : 0) | (hasVolume ? 4 : 0);
     writeSlot(rgSlot, s, 0, tileStart, tileCount, waveCap, 0, initPixel, 0);
 
     const bounceSlots = [];
@@ -1861,6 +2178,9 @@ export function encodeWavefrontTileChunk({
       runIndirect(intersect, intersectBG, bSlot, 0);
       if (hasSss && b >= 1 && sssWalkPipe) {
         runIndirect(sssWalkPipe, intersectBG, bSlot, 0);
+      }
+      if (hasVolume && b < mb && volPipe && volBG) {
+        runIndirect(volPipe, volBG, bSlot, 0);
       }
       runIndirect(shade, shadeBG, bSlot, 0);
       if (b < mb) {

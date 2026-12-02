@@ -15,6 +15,11 @@ const H264_CANDIDATES = [
   'avc1.4d0028', // Main Profile, Level 4.0
   'avc1.42e01f', // Baseline Profile, Level 3.1
 ];
+const H264_4K_CANDIDATES = [
+  'avc1.640033', // High Profile, Level 5.1 (4K UHD)
+  'avc1.640032', // High Profile, Level 5.0 (4K)
+  ...H264_CANDIDATES,
+];
 
 const WEBM_CANDIDATES = [
   { codec: 'vp09.00.31.08', muxerCodec: 'V_VP9' },
@@ -177,7 +182,8 @@ export class VideoEncoderClient {
     this.audio = activeAudio;
 
     // Probe supported H.264 profile preferring GPU hardware acceleration (NVENC/VCN/VideoToolbox)
-    const mp4Match = await probePreferredVideoConfig(H264_CANDIDATES, {
+    const h264List = (this.width * this.height) > (1920 * 1080) ? H264_4K_CANDIDATES : H264_CANDIDATES;
+    const mp4Match = await probePreferredVideoConfig(h264List, {
       width: this.width,
       height: this.height,
       bitrate: this.bitrate,

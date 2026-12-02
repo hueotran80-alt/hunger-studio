@@ -62,6 +62,95 @@ export function evalShadowTerminatorOffset(pt, ng, p0, p1, p2, n0, n1, n2, w0, u
   return [ox, oy, oz];
 }
 
+/**
+ * Henyey-Greenstein volumetric phase function (clamped |g| <= 0.85 for stability).
+ */
+export function evalHenyeyGreensteinPhase(cosTheta, g = 0) {
+  const gClamped = Math.max(-0.85, Math.min(0.85, Number(g) || 0));
+  const c = Math.max(-1, Math.min(1, Number(cosTheta) || 0));
+  const denom = Math.max(1e-5, 1 + gClamped * gClamped - 2 * gClamped * c);
+  return (1 - gClamped * gClamped) / (4 * Math.PI * Math.pow(denom, 1.5));
+}
+
+function _volHash3(ix, iy, iz) {
+  let h = (Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(iz | 0, 2147483647)) >>> 0;
+  h = Math.imul((h ^ (h >>> 13)) >>> 0, 1274126177) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return (h & 0x00ffffff) / 16777216.0;
+}
+
+function _volNoise3(x, y, z) {
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  const fx = x - ix, fy = y - iy, fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const uz = fz * fz * (3 - 2 * fz);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const n000 = _volHash3(ix, iy, iz), n100 = _volHash3(ix + 1, iy, iz);
+  const n010 = _volHash3(ix, iy + 1, iz), n110 = _volHash3(ix + 1, iy + 1, iz);
+  const n001 = _volHash3(ix, iy, iz + 1), n101 = _volHash3(ix + 1, iy, iz + 1);
+  const n011 = _volHash3(ix, iy + 1, iz + 1), n111 = _volHash3(ix + 1, iy + 1, iz + 1);
+  return lerp(
+    lerp(lerp(n000, n100, ux), lerp(n010, n110, ux), uy),
+    lerp(lerp(n001, n101, ux), lerp(n011, n111, ux), uy),
+    uz
+  );
+}
+
+/**
+ * Evaluates spatial volumetric extinction majorant fraction strictly in [0, vol.density].
+ * Mirrors WGSL `volEvalDensity` for Woodcock Delta Tracking parity.
+ */
+export function evalVolumeDensityAtPoint(p, vol) {
+  const majorant = Math.max(0, Number(vol?.density) || 0);
+  if (majorant <= 0) return 0;
+  if (vol?.hasBounds && vol.boundsMin && vol.boundsMax) {
+    if (
+      p[0] < vol.boundsMin[0] || p[0] > vol.boundsMax[0] ||
+      p[1] < vol.boundsMin[1] || p[1] > vol.boundsMax[1] ||
+      p[2] < vol.boundsMin[2] || p[2] > vol.boundsMax[2]
+    ) {
+      return 0;
+    }
+  }
+  const falloff = Math.max(0, Number(vol?.heightFalloff) || 0);
+  const baseH = Number(vol?.baseHeight) || 0;
+  const hMod = falloff > 0 ? Math.exp(-falloff * Math.max(0, (p[1] || 0) - baseH)) : 1;
+  const noiseAmt = Math.max(0, Math.min(1, Number(vol?.noiseAmount) || 0));
+  let noiseMod = 1;
+  if (noiseAmt > 1e-4) {
+    const sc = Math.max(0.01, Number(vol?.noiseScale) || 0.35);
+    const sx = (p[0] || 0) * sc, sy = (p[1] || 0) * sc, sz = (p[2] || 0) * sc;
+    const fbm =
+      0.55 * _volNoise3(sx, sy, sz) +
+      0.30 * _volNoise3(sx * 2.07 + 13.7, sy * 2.07 - 5.3, sz * 2.07 + 7.1) +
+      0.15 * _volNoise3(sx * 4.19 - 21.1, sy * 4.19 + 11.4, sz * 4.19 - 9.8);
+    const t = Math.max(0, Math.min(1, (fbm - 0.18) / (0.82 - 0.18)));
+    const shaped = t * t * (3 - 2 * t);
+    noiseMod = 1 + (shaped - 1) * noiseAmt;
+  }
+  return Math.max(0, Math.min(majorant, majorant * hMod * noiseMod));
+}
+
+/**
+ * Packs resolved scene volume params into a 112-byte GPU uniform buffer (7 x vec4<f32>).
+ */
+export function packVolumeUniforms(vol) {
+  const buf = new ArrayBuffer(112);
+  if (!vol || !(vol.density > 0)) return buf;
+  const f = new Float32Array(buf);
+  const alb = vol.albedo || vol.color || [0.9, 0.9, 0.9];
+  const em = vol.emission || [0, 0, 0];
+  const bMin = vol.boundsMin || [0, 0, 0];
+  const bMax = vol.boundsMax || [0, 0, 0];
+  f.set([vol.density, Math.max(-0.85, Math.min(0.85, vol.anisotropy || 0)), Math.max(0.1, vol.maxDist || 60), Math.max(0, vol.heightFalloff || 0)], 0);
+  f.set([alb[0] ?? 0.9, alb[1] ?? 0.9, alb[2] ?? 0.9, Number(vol.baseHeight) || 0], 4);
+  f.set([em[0] ?? 0, em[1] ?? 0, em[2] ?? 0, Math.max(0, Math.min(1, vol.noiseAmount || 0))], 8);
+  f.set([bMin[0] || 0, bMin[1] || 0, bMin[2] || 0, Math.max(0.01, vol.noiseScale || 0.35)], 12);
+  f.set([bMax[0] || 0, bMax[1] || 0, bMax[2] || 0, vol.hasBounds ? 1 : 0], 16);
+  return buf;
+}
+
 export const WGSL_CORE_STRUCTS = /* wgsl */ `
 struct Uniforms {
   camOrigin: vec4<f32>,      // xyz, aperture
@@ -1834,5 +1923,126 @@ fn runRandomWalkSss(
   }
 
   return out;
+}
+`;
+
+export const WGSL_VOLUME_LIB = /* wgsl */ `
+struct VolumeUniforms {
+  p0: vec4<f32>, // density, anisotropy, maxDist, heightFalloff
+  p1: vec4<f32>, // albedo.rgb, baseHeight
+  p2: vec4<f32>, // emission.rgb, noiseAmount
+  p3: vec4<f32>, // boundsMin.xyz, noiseScale
+  p4: vec4<f32>, // boundsMax.xyz, hasBounds
+  p5: vec4<f32>,
+  p6: vec4<f32>,
+};
+
+fn volPhaseHG(cosTheta: f32, gIn: f32) -> f32 {
+  let g = clamp(gIn, -0.85, 0.85);
+  let c = clamp(cosTheta, -1.0, 1.0);
+  let denom = max(1e-5, 1.0 + g * g - 2.0 * g * c);
+  return (1.0 - g * g) / (4.0 * PI * denom * sqrt(denom));
+}
+
+fn volHash3(ip: vec3<i32>) -> f32 {
+  var h = u32(ip.x) * 374761393u + u32(ip.y) * 668265263u + u32(ip.z) * 2147483647u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+fn volNoise3(p: vec3<f32>) -> f32 {
+  let pf = floor(p);
+  let ip = vec3<i32>(i32(pf.x), i32(pf.y), i32(pf.z));
+  let f = p - pf;
+  let u = f * f * (vec3<f32>(3.0) - 2.0 * f);
+  let n000 = volHash3(ip);
+  let n100 = volHash3(ip + vec3<i32>(1, 0, 0));
+  let n010 = volHash3(ip + vec3<i32>(0, 1, 0));
+  let n110 = volHash3(ip + vec3<i32>(1, 1, 0));
+  let n001 = volHash3(ip + vec3<i32>(0, 0, 1));
+  let n101 = volHash3(ip + vec3<i32>(1, 0, 1));
+  let n011 = volHash3(ip + vec3<i32>(0, 1, 1));
+  let n111 = volHash3(ip + vec3<i32>(1, 1, 1));
+  let nx00 = mix(n000, n100, u.x);
+  let nx10 = mix(n010, n110, u.x);
+  let nx01 = mix(n001, n101, u.x);
+  let nx11 = mix(n011, n111, u.x);
+  return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn volFbm3(p: vec3<f32>) -> f32 {
+  let n1 = volNoise3(p);
+  let n2 = volNoise3(p * 2.07 + vec3<f32>(13.7, -5.3, 7.1));
+  let n3 = volNoise3(p * 4.19 + vec3<f32>(-21.1, 11.4, -9.8));
+  return 0.55 * n1 + 0.30 * n2 + 0.15 * n3;
+}
+
+fn volEvalDensity(p: vec3<f32>) -> f32 {
+  let maj = max(volU.p0.x, 0.0);
+  if (maj <= 1e-6) { return 0.0; }
+  let falloff = max(volU.p0.w, 0.0);
+  let baseH = volU.p1.w;
+  let hMod = select(1.0, exp(-falloff * max(0.0, p.y - baseH)), falloff > 0.0);
+  let noiseAmt = clamp(volU.p2.w, 0.0, 1.0);
+  var noiseMod: f32 = 1.0;
+  if (noiseAmt > 1e-4) {
+    let sc = max(volU.p3.w, 0.01);
+    let fbm = volFbm3(p * sc);
+    let shaped = smoothstep(0.18, 0.82, fbm);
+    noiseMod = mix(1.0, shaped, noiseAmt);
+  }
+  return clamp(maj * hMod * noiseMod, 0.0, maj);
+}
+
+fn volIntersectDomain(ro: vec3<f32>, rd: vec3<f32>, tMax: f32) -> vec2<f32> {
+  let capT = min(tMax, max(volU.p0.z, 0.1));
+  if (volU.p4.w < 0.5) {
+    return vec2<f32>(0.0, max(0.0, capT));
+  }
+  let safeRd = vec3<f32>(
+    select(rd.x, select(1e-8, -1e-8, rd.x < 0.0), abs(rd.x) < 1e-8),
+    select(rd.y, select(1e-8, -1e-8, rd.y < 0.0), abs(rd.y) < 1e-8),
+    select(rd.z, select(1e-8, -1e-8, rd.z < 0.0), abs(rd.z) < 1e-8)
+  );
+  let invD = 1.0 / safeRd;
+  let t0 = (volU.p3.xyz - ro) * invD;
+  let t1 = (volU.p4.xyz - ro) * invD;
+  let tSm = min(t0, t1);
+  let tBg = max(t0, t1);
+  let tNear = max(0.0, max(tSm.x, max(tSm.y, tSm.z)));
+  let tFar = min(capT, min(tBg.x, min(tBg.y, tBg.z)));
+  return vec2<f32>(tNear, tFar);
+}
+
+fn volShadowTransmittance(o: vec3<f32>, d: vec3<f32>, tLight: f32, tShut: f32, q: ptr<function, QmcSampler>) -> f32 {
+  let tRay = select(tLight * 0.998, 1e19, tLight >= 1e19);
+  let h = intersectBvh(o, d, tRay, tShut);
+  if (h.tri != 0xFFFFFFFFu) {
+    return 0.0;
+  }
+  let seg = volIntersectDomain(o, d, min(tLight, max(volU.p0.z, 0.1)));
+  if (seg.y <= seg.x + 1e-5) { return 1.0; }
+  let maj = max(volU.p0.x, 0.0);
+  if (maj <= 1e-6) { return 1.0; }
+  if (volU.p0.w <= 1e-5 && volU.p2.w <= 1e-4) {
+    return exp(-maj * (seg.y - seg.x));
+  }
+  var t = seg.x;
+  var tr: f32 = 1.0;
+  var st: u32 = 0u;
+  while (st < 32u) {
+    let dt = -log(max(1.0 - qmc1D(q), 1e-7)) / maj;
+    t += dt;
+    if (t >= seg.y) { break; }
+    let dLoc = volEvalDensity(o + d * t);
+    tr *= clamp(1.0 - dLoc / maj, 0.0, 1.0);
+    if (tr < 1e-4) { return 0.0; }
+    st += 1u;
+  }
+  if (t < seg.y) {
+    tr *= exp(-maj * (seg.y - t) * 0.5);
+  }
+  return tr;
 }
 `;

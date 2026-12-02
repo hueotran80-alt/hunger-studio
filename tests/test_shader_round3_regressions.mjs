@@ -30,8 +30,10 @@ import {
 import { SceneManager } from '../js/core/scene-manager.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { textureLeaseRegistry } from '../js/render/texture-lease-registry.js';
-import { packSceneForRust, packSceneGeometryForRefit, resolveSubsurfaceMaterialParams, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
-import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule, UPSCALE_PRESETS, resolveUpscaleConfig, halton1D, halton2D, applyCameraSubpixelJitter, chiangSssSingleScatterAlbedo, evalShadowTerminatorFactor, evalShadowTerminatorOffset } from '../js/render/webgpu-pathtracer.js';
+import { packSceneForRust, packSceneGeometryForRefit, resolveSubsurfaceMaterialParams, resolveSceneVolumeParams, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
+import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule, UPSCALE_PRESETS, resolveUpscaleConfig, halton1D, halton2D, applyCameraSubpixelJitter, chiangSssSingleScatterAlbedo, evalShadowTerminatorFactor, evalShadowTerminatorOffset, evalHenyeyGreensteinPhase, evalVolumeDensityAtPoint, packVolumeUniforms } from '../js/render/webgpu-pathtracer.js';
+import { VideoExportManager, VIDEO_BUDGET } from '../js/render/video-export.js';
+import { computeScaledResolution } from '../js/ui/video-render-dialog.js';
 import { UPSCALE_WGSL, UPSCALE_BLIT_WGSL } from '../js/render/webgpu-upscaler.js';
 import {
   WAVEFRONT_WGSL_SHADERS,
@@ -4436,6 +4438,78 @@ await test('Phase 3C Random-Walk SSS & Shadow Terminator: packing, Chiang albedo
   assert.ok(wfS.includes('shadowTerminatorFactor') && wfS.includes('shadowTerminatorOffset'));
   assert.ok(rsS.includes('shadowTerminatorFactor') && rsS.includes('shadowTerminatorOffset') && rsS.includes('U.dims.w >= 2u'));
   assert.ok(wfS.includes('128u | 256u') && wfS.includes('flags & 512u') && wfS.includes('&& !sssReq'));
+});
+
+await test('Phase 3D Heterogeneous Volumetrics & Stage 3 4K Budget Contracts', () => {
+  // 1. resolveSceneVolumeParams & packVolumeUniforms
+  const emptySc = new THREE.Scene();
+  assert.strictEqual(resolveSceneVolumeParams(emptySc), null);
+  const fogSc = new THREE.Scene();
+  fogSc.fog = new THREE.FogExp2(0x4080c0, 0.25);
+  const vFog = resolveSceneVolumeParams(fogSc);
+  assert.ok(vFog && Math.abs(vFog.density - 0.25) < 1e-6);
+  assert.strictEqual(vFog.hasBounds, false);
+
+  const customSc = new THREE.Scene();
+  customSc.userData.volume = {
+    density: 1.8,
+    anisotropy: 2.5,
+    albedo: [0.8, 0.9, 1.0],
+    maxDist: 45,
+    heightFalloff: 1.4,
+    baseHeight: 0.2,
+    noiseAmount: 0.75,
+    noiseScale: 1.2,
+    emission: [1.5, 0.4, 0.1],
+    boundsMin: [-1, 0, -1],
+    boundsMax: [1, 2, 1],
+  };
+  const vCust = resolveSceneVolumeParams(customSc);
+  assert.strictEqual(vCust.anisotropy, 0.85, 'anisotropy clamped to 0.85');
+  assert.strictEqual(vCust.hasBounds, true);
+  const uArr = new Float32Array(packVolumeUniforms(vCust));
+  assert.strictEqual(uArr.byteLength, 112);
+  assert.ok(Math.abs(uArr[0] - 1.8) < 1e-5 && Math.abs(uArr[1] - 0.85) < 1e-5 && Math.abs(uArr[3] - 1.4) < 1e-5);
+  assert.ok(Math.abs(uArr[8] - 1.5) < 1e-5 && Math.abs(uArr[11] - 0.75) < 1e-5 && Math.abs(uArr[19] - 1.0) < 1e-5);
+
+  // 2. Henyey-Greenstein phase normalization & forward anisotropy monotonicity
+  const hgForward = evalHenyeyGreensteinPhase(1.0, 0.7);
+  const hgBack = evalHenyeyGreensteinPhase(-1.0, 0.7);
+  const hgIso = evalHenyeyGreensteinPhase(0.2, 0.0);
+  assert.ok(hgForward > hgBack * 10, `Expected forward HG > 10x back: fwd=${hgForward}, back=${hgBack}`);
+  assert.ok(Math.abs(hgIso - 1 / (4 * Math.PI)) < 1e-6);
+
+  // 3. evalVolumeDensityAtPoint bounded <= majorant and height falloff / AABB bounds
+  assert.strictEqual(evalVolumeDensityAtPoint([5, 1, 0], vCust), 0, 'outside AABB must evaluate to 0');
+  const dLow = evalVolumeDensityAtPoint([0, 0.2, 0], { density: 2.0, heightFalloff: 1.5, baseHeight: 0.2, noiseAmount: 0 });
+  const dHigh = evalVolumeDensityAtPoint([0, 1.2, 0], { density: 2.0, heightFalloff: 1.5, baseHeight: 0.2, noiseAmount: 0 });
+  assert.ok(Math.abs(dLow - 2.0) < 1e-6 && dHigh < dLow * 0.3);
+  const dNoisy = evalVolumeDensityAtPoint([0.3, 0.5, -0.4], vCust);
+  assert.ok(dNoisy >= 0 && dNoisy <= vCust.density, `Noisy density must obey [0, majorant]: ${dNoisy}`);
+
+  // 4. WebGPU Stage Invariants (WF_VOLUME_WGSL <= 8 storage buffers, Uniforms 240 B preserved, lean shaders untouched)
+  const wfVol = WAVEFRONT_WGSL_SHADERS.wfVolume;
+  const wfI = WAVEFRONT_WGSL_SHADERS.wfIntersect;
+  const wfSh = WAVEFRONT_WGSL_SHADERS.wfShadow;
+  const wfS = WAVEFRONT_WGSL_SHADERS.wfShade;
+  const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
+  assert.ok(wfVol && wfVol.includes('wfVolumeMain') && wfVol.includes('volShadowTransmittance'));
+  assert.strictEqual((wfVol.match(/var<storage,/g) || []).length, 6, 'wfVolume must keep strictly 6 storage buffers');
+  assert.strictEqual(wfI.includes('volEvalDensity'), false, 'wfIntersect must stay free of volume loops');
+  assert.strictEqual(wfSh.includes('volEvalDensity'), false, 'wfShadow must stay free of volume loops');
+  assert.strictEqual(ptSrc.includes('volEvalDensity'), false, 'TRACE_WGSL must stay free of volume loops');
+  assert.ok(wfS.includes('(flags & 1024u) != 0u'), 'wfShade must handle volume continuation flag 1024u');
+  assert.strictEqual(wfVol.includes('bitcast<f32>(0xFFFFFFFFu)'), false, 'wfVolume must not bitcast literal 0xFFFFFFFFu');
+  assert.ok(ptSrc.includes('!sceneHasVolume'), 'Volume scenes must auto-route to wavefront & disable ReSTIR');
+
+  // 5. VideoExportManager & VideoRenderDialog WebGPU 4K gating without breaking default 1080p limit
+  const vm = new VideoExportManager({ renderer: null, scene: emptySc, camera: new THREE.PerspectiveCamera(), timeline: null });
+  assert.throws(() => vm.validateBudget({ width: 3840, height: 2160 }), /exceeds budget maximum/i);
+  const ok4k = vm.validateBudget({ engine: 'webgpu', width: 3840, height: 2160, startFrame: 0, endFrame: 2 });
+  assert.strictEqual(ok4k.width, 3840);
+  assert.strictEqual(ok4k.height, 2160);
+  assert.deepStrictEqual(computeScaledResolution(3840, 2160, 100, 'mp4', 'webgpu'), { width: 3840, height: 2160 });
+  assert.ok(computeScaledResolution(3840, 2160, 100, 'mp4', 'raster').width <= VIDEO_BUDGET.MAX_DIM);
 });
 
 console.log(`\nRound 3 Regression Summary: ${passed} passed, ${failed} failed`);

@@ -42,12 +42,19 @@ import {
   WGSL_SHADOW_TRANSMITTANCE_LEGACY_LIB,
   WGSL_PRINCIPLED_BSDF_LIB,
   WGSL_SHADOW_TERMINATOR_LIB,
+  evalHenyeyGreensteinPhase,
+  evalVolumeDensityAtPoint,
+  packVolumeUniforms,
 } from './webgpu-wgsl-core.js';
 export {
   chiangSssSingleScatterAlbedo,
   evalShadowTerminatorFactor,
   evalShadowTerminatorOffset,
+  evalHenyeyGreensteinPhase,
+  evalVolumeDensityAtPoint,
+  packVolumeUniforms,
 } from './webgpu-wgsl-core.js';
+export { resolveSceneVolumeParams } from './rust-scene-pack.js';
 import {
   MAX_WAVE_PATHS,
   WF_POOL_VEC4_PER_SLOT,
@@ -58,6 +65,7 @@ import {
   createWfStepBgl,
   createWavefrontPipelines,
   createWavefrontSssPipeline,
+  createWavefrontVolumePipeline,
   encodeWavefrontTileChunk,
 } from './webgpu-wavefront.js';
 import {
@@ -2462,6 +2470,9 @@ export class WebGPUPathTracer {
     this._wfLayouts = null;
     this._wfSssPipe = null;
     this._wfSssPipePromise = null;
+    this._wfVolumePipe = null;
+    this._wfVolumeBGL = null;
+    this._wfVolumePipePromise = null;
     this._restirPipelines = null;
     this._restirLayouts = null;
     this._restirGiPipelines = null;
@@ -2556,6 +2567,37 @@ export class WebGPUPathTracer {
     return this._wfSssPipePromise;
   }
 
+  async _ensureWfVolumePipeline() {
+    if (this._wfVolumePipe && this._wfVolumeBGL) {
+      return { pipeline: this._wfVolumePipe, volumeBGL: this._wfVolumeBGL };
+    }
+    if (!this.device || !this._wfLayouts) throw new Error('WebGPUPathTracer: device not initialized');
+    if (!this._wfVolumePipePromise) {
+      this._wfVolumePipePromise = createWavefrontVolumePipeline(
+        this.device,
+        async (label, code) => {
+          const mod = this.device.createShaderModule({ label, code });
+          const info = await mod.getCompilationInfo();
+          const errs = info.messages.filter((m) => m.type === 'error');
+          if (errs.length) {
+            throw new Error(`WGSL compile error:\n${errs.map((e) => `${label}:${e.lineNum}:${e.linePos} ${e.message}`).join('\n')}`);
+          }
+          return mod;
+        },
+        this._wfLayouts.wfStepBGL
+      ).then(({ pipeline, volumeBGL }) => {
+        this._wfVolumePipe = pipeline;
+        this._wfVolumeBGL = volumeBGL;
+        this._ensureBuffer('volumeUniform', 112, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+        return { pipeline, volumeBGL };
+      }).catch((err) => {
+        this._wfVolumePipePromise = null;
+        throw err;
+      });
+    }
+    return this._wfVolumePipePromise;
+  }
+
   async init(wasmBytes = null) {
     if (this.device && !this._deviceLost) return true;
     if (typeof navigator === 'undefined' || !navigator.gpu) return false;
@@ -2646,6 +2688,9 @@ export class WebGPUPathTracer {
     this._wfLayouts = wfBuilt.layouts;
     this._wfSssPipe = null;
     this._wfSssPipePromise = null;
+    this._wfVolumePipe = null;
+    this._wfVolumeBGL = null;
+    this._wfVolumePipePromise = null;
     this._restirPipelines = restirBuilt.pipelines;
     this._restirLayouts = restirBuilt.layouts;
     this._restirGiPipelines = giBuilt.pipelines;
@@ -3763,11 +3808,14 @@ export class WebGPUPathTracer {
         }
       }
     }
-    const integrator = (integratorOpt === 'megakernel' && !this._hasAnyVm && !sceneHasSss) || !this._wfPipelines
+    const sceneHasVolume = Boolean(packed.volume && Number(packed.volume.density) > 0);
+    const integrator = (integratorOpt === 'megakernel' && !this._hasAnyVm && !sceneHasSss && !sceneHasVolume) || !this._wfPipelines
       ? 'megakernel'
       : 'wavefront';
     this._lastIntegrator = integrator;
     const wfSssPipe = (integrator === 'wavefront' && sceneHasSss) ? await this._ensureWfSssPipeline() : null;
+    const wfVolBuilt = (integrator === 'wavefront' && sceneHasVolume) ? await this._ensureWfVolumePipeline() : null;
+    const wfVolumePipe = wfVolBuilt?.pipeline || null;
 
     // Pack Trace Uniforms (240 bytes, including chunk, emissive/prevTri slots & sceneEps)
     const uBuf = new ArrayBuffer(240);
@@ -3806,6 +3854,7 @@ export class WebGPUPathTracer {
 
     let traceBG = null;
     let wfBindGroups = null;
+    let wfVolumeBG = null;
     let restirBindGroups = null;
     let giBindGroups = null;
     let wfWaveCap = 0;
@@ -3819,6 +3868,7 @@ export class WebGPUPathTracer {
     const maxSbb = this.device?.limits?.maxStorageBufferBindingSize || (128 * 1024 * 1024);
     const gpuTier = this.gpuInfo?.tier || '';
     const restirDiActive = Boolean(
+      !sceneHasVolume &&
       this._restirPipelines &&
       shouldEnableRestirDi({
         integrator,
@@ -3833,6 +3883,7 @@ export class WebGPUPathTracer {
       })
     );
     const restirGiActive = Boolean(
+      !sceneHasVolume &&
       this._restirGiPipelines &&
       shouldEnableRestirGi({
         integrator,
@@ -3867,6 +3918,26 @@ export class WebGPUPathTracer {
         giBindGroups = this._createRestirGiBindGroups();
       }
       wfBindGroups = this._createWavefrontBindGroups();
+      if (wfVolBuilt) {
+        this.device.queue.writeBuffer(this._buffers.volumeUniform, 0, packVolumeUniforms(packed.volume));
+        wfVolumeBG = this.device.createBindGroup({
+          layout: wfVolBuilt.volumeBGL,
+          entries: [
+            { binding: 0, resource: { buffer: this._buffers.uniform } },
+            { binding: 1, resource: { buffer: this._buffers.bvhNodes } },
+            { binding: 2, resource: { buffer: this._buffers.triGeom } },
+            { binding: 3, resource: { buffer: this._buffers.lights } },
+            { binding: 4, resource: { buffer: this._buffers.wfPool } },
+            { binding: 5, resource: { buffer: this._buffers.wfRayQueue } },
+            { binding: 6, resource: { buffer: this._buffers.wfCtrl } },
+            { binding: 7, resource: { buffer: this._buffers.volumeUniform } },
+            { binding: 8, resource: this._textures.emissive.createView() },
+            { binding: 9, resource: this._textures.env.createView() },
+            { binding: 10, resource: this._textures.prevTri.createView() },
+            { binding: 11, resource: this._textures.instTex.createView() },
+          ],
+        });
+      }
     } else {
       // Megakernel fallback bind group (lazy-compiled only for legacy non-VM parity paths)
       await this._ensureTracePipeline();
@@ -3985,6 +4056,9 @@ export class WebGPUPathTracer {
               hasHdri: hasHdriLights,
               hasSss: sceneHasSss,
               sssWalkPipe: wfSssPipe,
+              hasVolume: sceneHasVolume,
+              volPipe: wfVolumePipe,
+              volBG: wfVolumeBG,
               giCapturePipe: restirGiActive ? this._restirGiPipelines.wfGiCapture : null,
               giCaptureBG: restirGiActive ? giBindGroups.captureBG : null,
             });
@@ -4054,6 +4128,9 @@ export class WebGPUPathTracer {
             hasHdri: hasHdriLights,
             hasSss: sceneHasSss,
             sssWalkPipe: wfSssPipe,
+            hasVolume: sceneHasVolume,
+            volPipe: wfVolumePipe,
+            volBG: wfVolumeBG,
           });
           this.device.queue.submit([tileEnc.finish()]);
           await this.device.queue.onSubmittedWorkDone();
@@ -4400,6 +4477,9 @@ export class WebGPUPathTracer {
     this._wfLayouts = null;
     this._wfSssPipe = null;
     this._wfSssPipePromise = null;
+    this._wfVolumePipe = null;
+    this._wfVolumeBGL = null;
+    this._wfVolumePipePromise = null;
     this._restirPipelines = null;
     this._restirLayouts = null;
     this._restirGiPipelines = null;

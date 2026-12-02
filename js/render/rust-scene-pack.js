@@ -231,6 +231,85 @@ function packLightNode(node, lights, wpos, quat, scl) {
   }
 }
 
+/**
+ * Resolves Phase 3D volumetric parameters from scene.userData.volume or THREE.FogExp2.
+ * Returns null when no active volume (density <= 0) is present.
+ */
+export function resolveSceneVolumeParams(scene) {
+  const clamp = (v, lo, hi, fb) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fb;
+  };
+  const readRgb = (src, fb, maxVal = 1) => {
+    if (!src) return fb.slice();
+    if (Array.isArray(src) || ArrayBuffer.isView(src)) {
+      return [clamp(src[0], 0, maxVal, fb[0]), clamp(src[1], 0, maxVal, fb[1]), clamp(src[2], 0, maxVal, fb[2])];
+    }
+    if (typeof src === 'object') {
+      return [clamp(src.r, 0, maxVal, fb[0]), clamp(src.g, 0, maxVal, fb[1]), clamp(src.b, 0, maxVal, fb[2])];
+    }
+    return fb.slice();
+  };
+  const vd = scene?.userData?.volume;
+  if (vd && Number(vd.density) > 0) {
+    const density = clamp(vd.density, 0, 100, 0);
+    if (density <= 0) return null;
+    const albedo = readRgb(vd.albedo || vd.color, [0.9, 0.9, 0.9], 1);
+    const emission = readRgb(vd.emission, [0, 0, 0], 1e4);
+    const bMinSrc = vd.boundsMin;
+    const bMaxSrc = vd.boundsMax;
+    let hasBounds = false;
+    let boundsMin = [0, 0, 0];
+    let boundsMax = [0, 0, 0];
+    if ((Array.isArray(bMinSrc) || ArrayBuffer.isView(bMinSrc)) && (Array.isArray(bMaxSrc) || ArrayBuffer.isView(bMaxSrc)) && bMinSrc.length >= 3 && bMaxSrc.length >= 3) {
+      const mn = [Number(bMinSrc[0]), Number(bMinSrc[1]), Number(bMinSrc[2])];
+      const mx = [Number(bMaxSrc[0]), Number(bMaxSrc[1]), Number(bMaxSrc[2])];
+      if (mn.every(Number.isFinite) && mx.every(Number.isFinite) && mx[0] > mn[0] && mx[1] > mn[1] && mx[2] > mn[2]) {
+        hasBounds = true;
+        boundsMin = mn;
+        boundsMax = mx;
+      }
+    }
+    return {
+      density,
+      anisotropy: clamp(vd.anisotropy, -0.85, 0.85, 0),
+      color: albedo,
+      albedo,
+      maxDist: clamp(vd.maxDist, 0.1, 1000, 60),
+      heightFalloff: clamp(vd.heightFalloff, 0, 50, 0),
+      baseHeight: clamp(vd.baseHeight, -1e4, 1e4, 0),
+      noiseAmount: clamp(vd.noiseAmount, 0, 1, 0),
+      noiseScale: clamp(vd.noiseScale, 0.01, 50, 0.35),
+      emission,
+      hasBounds,
+      boundsMin,
+      boundsMax,
+    };
+  }
+  const fg = scene?.fog;
+  if (fg?.isFogExp2 && Number(fg.density) > 0) {
+    const density = clamp(fg.density, 0, 100, 0);
+    if (density <= 0) return null;
+    const albedo = readRgb(fg.color, [0.85, 0.85, 0.88], 1);
+    return {
+      density,
+      anisotropy: 0,
+      color: albedo,
+      albedo,
+      maxDist: 100,
+      heightFalloff: 0,
+      baseHeight: 0,
+      noiseAmount: 0,
+      noiseScale: 0.35,
+      emission: [0, 0, 0],
+      hasBounds: false,
+      boundsMin: [0, 0, 0],
+      boundsMax: [0, 0, 0],
+    };
+  }
+  return null;
+}
+
 function packEnvVolumeCamera({ scene, camera, width, height, transparent = false, shutter = 0, cachedEnv = null }) {
   const env = cachedEnv !== null ? cachedEnv : readEnvironment(scene);
   const intensity = env ? (scene.environmentIntensity ?? scene.userData?.environmentIntensity ?? 1) : 0;
@@ -248,19 +327,7 @@ function packEnvVolumeCamera({ scene, camera, width, height, transparent = false
   envParams[11] = transparent ? 2 : (bg ? 1 : (hasTexBg ? 0 : 2));
   if (bg) envParams.set([bg.r, bg.g, bg.b], 12);
 
-  let volume = null;
-  if (scene.userData?.volume?.density > 0) {
-    const vd = scene.userData.volume;
-    volume = {
-      density: vd.density,
-      anisotropy: vd.anisotropy ?? 0,
-      color: vd.color || [0.9, 0.9, 0.9],
-      maxDist: vd.maxDist ?? 100
-    };
-  } else if (scene.fog?.isFogExp2 && scene.fog.density > 0) {
-    const c = scene.fog.color;
-    volume = { density: scene.fog.density, anisotropy: 0, color: [c.r, c.g, c.b], maxDist: 100 };
-  }
+  const volume = resolveSceneVolumeParams(scene);
 
   const cam = new Float32Array(16);
   const e = camera.matrixWorld.elements;

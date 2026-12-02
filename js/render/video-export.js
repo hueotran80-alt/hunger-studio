@@ -35,6 +35,8 @@ export const VIDEO_BUDGET = {
   MAX_HEIGHT: 1080,
   MAX_DIM: 1920,
   MAX_PIXELS: 1920 * 1080,
+  MAX_WEBGPU_DIM: 3840,
+  MAX_WEBGPU_PIXELS: 3840 * 2160,
   MAX_FRAMES: 1800,
   MAX_BYTES: 256 * 1024 * 1024, // 256 MiB
 };
@@ -104,16 +106,19 @@ export class VideoExportManager {
     const frameStep = Math.max(1, Math.min(60, Math.round(Number(options.frameStep) || 1)));
     const totalFrames = Math.max(1, Math.floor((endFrame - startFrame) / frameStep) + 1);
 
+    const isWebGpu = options.engine === 'webgpu';
+    const maxDim = isWebGpu ? VIDEO_BUDGET.MAX_WEBGPU_DIM : VIDEO_BUDGET.MAX_DIM;
+    const maxPixels = isWebGpu ? VIDEO_BUDGET.MAX_WEBGPU_PIXELS : VIDEO_BUDGET.MAX_PIXELS;
     if (width < 16 || height < 16) {
       throw new Error(`Video resolution ${width}x${height} is below minimum 16x16`);
     }
     if (
-      width > VIDEO_BUDGET.MAX_DIM ||
-      height > VIDEO_BUDGET.MAX_DIM ||
-      (width * height) > VIDEO_BUDGET.MAX_PIXELS
+      width > maxDim ||
+      height > maxDim ||
+      (width * height) > maxPixels
     ) {
       throw new Error(
-        `Video resolution ${width}x${height} exceeds budget maximum ${VIDEO_BUDGET.MAX_WIDTH}x${VIDEO_BUDGET.MAX_HEIGHT}`
+        `Video resolution ${width}x${height} exceeds budget maximum ${isWebGpu ? '3840x2160' : `${VIDEO_BUDGET.MAX_WIDTH}x${VIDEO_BUDGET.MAX_HEIGHT}`}`
       );
     }
     if (totalFrames > VIDEO_BUDGET.MAX_FRAMES) {
