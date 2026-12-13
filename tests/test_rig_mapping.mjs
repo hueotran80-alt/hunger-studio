@@ -10,7 +10,10 @@
  */
 import * as THREE from 'three';
 import { MocapRetargeter } from '../js/animation/mocap-retargeter.js';
-import { buildMocapFrames } from '../js/animation/mocap-filters.js';
+import { buildMocapFrames } from '../js/animation/mocap-math.js';
+import { initMocapKernel } from '../js/animation/mocap-kernel-bridge.js';
+
+await initMocapKernel();
 
 let passed = 0;
 const failures = [];

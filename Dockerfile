@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 
-FROM node:20-slim AS builder
+FROM node:24-slim AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY vite.config.js index.html embed.html ./
+COPY vite.config.js index.html embed.html motion.html robots.txt sitemap.xml manifest.webmanifest LICENSE THIRD_PARTY_LICENSES.md PRIVACY.md TERMS.md ./
 COPY css/ ./css/
 COPY js/ ./js/
 COPY vendor/ ./vendor/
@@ -28,9 +28,9 @@ WORKDIR /app
 RUN pip install --no-cache-dir "websockets>=14.0"
 
 RUN useradd --create-home --shell /bin/sh studio
-COPY server.py ./
-COPY cloud/ ./cloud/
-COPY cloud_config.example.json LICENSE THIRD_PARTY_LICENSES.md PRIVACY.md TERMS.md ./
+COPY server.py blend_converter.py package.json ./
+COPY scripts/blend_to_glb.py ./scripts/blend_to_glb.py
+COPY LICENSE THIRD_PARTY_LICENSES.md PRIVACY.md TERMS.md ./
 COPY --from=builder /app/dist ./dist
 
 RUN mkdir -p /app/cloud_data && chown -R studio:studio /app

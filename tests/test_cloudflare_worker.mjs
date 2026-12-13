@@ -656,7 +656,7 @@ await test('/mcp JSON-RPC 2.0 and CLI REST bridge route through BRIDGE_HUB Durab
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
   }), env);
   const listJson = await listRes.json();
-  assert.equal(listJson.result.tools.length, 8);
+  assert.equal(listJson.result.tools.length, 30);
 
   // 3. MCP tools/call with valid Bearer token
   const sceneRes = await worker.fetch(new Request('https://hunger.example/mcp?session=hg_demo1', {
@@ -835,9 +835,13 @@ await test('Phase 2 Persistent Real-User Telemetry DO: aggregates cross-isolate 
     blockConcurrencyWhile(fn) { return fn(); },
   };
   const hub = new StudioBridgeHub(ctx, {});
-  const env = {
+  const envNoAdminToken = {
     STUDIO_ENV: 'staging',
     BRIDGE_HUB: { getByName: () => hub },
+  };
+  const env = {
+    ...envNoAdminToken,
+    TELEMETRY_ADMIN_TOKEN: 'phase2-telemetry-secret',
   };
 
   // Real user session 1: motion + template + first animation + GLB export + checkout + payment
@@ -877,7 +881,15 @@ await test('Phase 2 Persistent Real-User Telemetry DO: aggregates cross-isolate 
   }), env);
   assert.equal(ingestSmoke.status, 202);
 
-  const sumRes = await worker.fetch(new Request('https://hunger.example/api/telemetry/summary?hours=24'), env);
+  // Fail-closed (AUD-SEC-03): when TELEMETRY_ADMIN_TOKEN is unset, summary & feedback MUST return 401
+  const failClosedSum = await worker.fetch(new Request('https://hunger.example/api/telemetry/summary?hours=24'), envNoAdminToken);
+  assert.equal(failClosedSum.status, 401);
+  const failClosedFb = await worker.fetch(new Request('https://hunger.example/api/telemetry/feedback'), envNoAdminToken);
+  assert.equal(failClosedFb.status, 401);
+
+  const sumRes = await worker.fetch(new Request('https://hunger.example/api/telemetry/summary?hours=24', {
+    headers: { 'X-Telemetry-Admin-Token': 'phase2-telemetry-secret' },
+  }), env);
   assert.equal(sumRes.status, 200);
   const sum = await sumRes.json();
   assert.equal(sum.storage, 'durable-object-sqlite');
@@ -900,7 +912,9 @@ await test('Phase 2 Persistent Real-User Telemetry DO: aggregates cross-isolate 
   assert.equal(sum.networkBreakdown['4g'].medianMs, 1850);
 
   // Including smoke explicitly reveals the synthetic fatal event
-  const sumSmoke = await (await worker.fetch(new Request('https://hunger.example/api/telemetry/summary?hours=24&includeSmoke=1'), env)).json();
+  const sumSmoke = await (await worker.fetch(new Request('https://hunger.example/api/telemetry/summary?hours=24&includeSmoke=1', {
+    headers: { 'X-Telemetry-Admin-Token': 'phase2-telemetry-secret' },
+  }), env)).json();
   assert.equal(sumSmoke.kpi.fatalErrors, 1);
 });
 
@@ -1034,6 +1048,131 @@ await test('Telemetry admin token protects /summary & /feedback GET while POST /
   const sumJson = await authSum.json();
   assert.equal(sumJson.feedbackCount, 1);
   assert.equal(sumJson.funnel.feedbackSubmitted, 1);
+});
+
+await test('Track 0 P0 Security: /api/ai/chat auth gate, DO rate-limit, Login/Logout CSRF, /api/agent/proxy manual redirect SSRF, and prod config', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  // 1. AUD-SEC-01: Anonymous POST /api/ai/chat MUST return 401 when COST_AI_CHAT > 0 and no BYOK key
+  let upstreamCalled = false;
+  await withMockFetch(async () => {
+    upstreamCalled = true;
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'byok-ok' } }] }), { status: 200 });
+  }, async () => {
+    const paidEnv = { ...BASE_CLOUD_ENV, COST_AI_CHAT: '10', GEMINI_API_KEY: 'srv-gemini-secret' };
+    const blocked = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+      body: JSON.stringify({ provider: 'gemini', messages: [{ role: 'user', content: 'hi' }] }),
+    }), paidEnv);
+    assert.equal(blocked.status, 401);
+    assert.equal(upstreamCalled, false, 'Server API key must NOT be called for unauthenticated paid AI chat');
+
+    // BYOK header still allowed with zero credit charge
+    const byokOk = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AI-Provider-Key': 'user-byok', 'cf-connecting-ip': '203.0.113.11' },
+      body: JSON.stringify({ provider: 'gemini', messages: [{ role: 'user', content: 'hi' }] }),
+    }), paidEnv);
+    assert.equal(byokOk.status, 200);
+    assert.equal(upstreamCalled, true);
+  });
+
+  // 1b. AUD-SEC-01: StudioBridgeHub DO enforces distributed rate limit across requests
+  const rlHub = new StudioBridgeHub({ storage: {}, blockConcurrencyWhile: (fn) => fn() }, {});
+  const rlEnv = {
+    ...BASE_CLOUD_ENV,
+    AI_RATE_LIMIT_PER_MIN: '2',
+    GEMINI_API_KEY: 'srv-k',
+    BRIDGE_HUB: { getByName: () => rlHub },
+  };
+  await withMockFetch(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 }), async () => {
+    for (let i = 0; i < 2; i += 1) {
+      const r = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '198.51.100.55' },
+        body: JSON.stringify({ provider: 'gemini', messages: [{ role: 'user', content: 'hi' }] }),
+      }), rlEnv);
+      assert.equal(r.status, 200);
+    }
+    const r3 = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '198.51.100.55' },
+      body: JSON.stringify({ provider: 'gemini', messages: [{ role: 'user', content: 'hi' }] }),
+    }), rlEnv);
+    assert.equal(r3.status, 429);
+  });
+
+  // 2. AUD-SEC-05: Login & Logout CSRF protection
+  const crossLogout = await worker.fetch(new Request('https://hunger.example/api/cloud/logout', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'Content-Type': 'text/plain' },
+    body: 'csrf',
+  }), BASE_CLOUD_ENV);
+  assert.equal(crossLogout.status, 403);
+  assert.equal(crossLogout.headers.get('set-cookie'), null);
+
+  const nonJsonLogout = await worker.fetch(new Request('https://hunger.example/api/cloud/logout', {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'text/plain' },
+    body: 'x',
+  }), BASE_CLOUD_ENV);
+  assert.equal(nonJsonLogout.status, 415);
+
+  const okLogout = await worker.fetch(new Request('https://hunger.example/api/cloud/logout', {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+    body: '{}',
+  }), BASE_CLOUD_ENV);
+  assert.equal(okLogout.status, 200);
+  assert.ok((okLogout.headers.get('set-cookie') || '').includes('Max-Age=0'));
+
+  const crossSession = await worker.fetch(new Request('https://hunger.example/api/cloud/session', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'victim-jwt' }),
+  }), BASE_CLOUD_ENV);
+  assert.equal(crossSession.status, 403);
+
+  const nonJsonSession = await worker.fetch(new Request('https://hunger.example/api/cloud/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: '{"token":"x"}',
+  }), BASE_CLOUD_ENV);
+  assert.equal(nonJsonSession.status, 415);
+
+  // 3. AUD-SEC-06: /api/agent/proxy requires auth/same-origin and blocks SSRF redirect hops BEFORE fetching them
+  const proxyEnv = { STUDIO_BRIDGE_TOKEN: 'bridge-secret-xyz' };
+  const unauthProxy = await worker.fetch(new Request('https://hunger.example/api/agent/proxy?url=https://dl.polyhaven.org/file/a.hdr'), proxyEnv);
+  assert.equal(unauthProxy.status, 403);
+
+  const fetchedUrls = [];
+  await withMockFetch(async (u, init) => {
+    fetchedUrls.push({ url: String(u), redirect: init?.redirect });
+    return new Response(null, {
+      status: 302,
+      headers: { Location: 'https://169.254.169.254/latest/meta-data/' },
+    });
+  }, async () => {
+    const ssrfHop = await worker.fetch(new Request('https://hunger.example/api/agent/proxy?url=https://dl.polyhaven.org/file/redirect.hdr', {
+      headers: { 'Sec-Fetch-Site': 'same-origin', 'cf-connecting-ip': '198.51.100.77' },
+    }), proxyEnv);
+    assert.equal(ssrfHop.status, 403);
+    assert.equal(fetchedUrls.length, 1, 'Disallowed redirect target MUST NOT be fetched');
+    assert.equal(fetchedUrls[0].redirect, 'manual');
+  });
+
+  // 4. AUD-SEC-04: cloudflare.config.ts binds SENTRY_DSN & TELEMETRY_ADMIN_TOKEN in prod and routes SEO files through worker
+  const cfConfigSrc = fs.readFileSync(path.join(ROOT, 'cloudflare.config.ts'), 'utf8');
+  for (const route of ["'/robots.txt'", "'/sitemap.xml'", "'/manifest.webmanifest'"]) {
+    assert.ok(cfConfigSrc.includes(route), `cloudflare.config.ts runWorkerFirst missing ${route}`);
+  }
+  assert.ok(!/isStaging\s*\?\s*\{[^}]*SENTRY_DSN/s.test(cfConfigSrc), 'SENTRY_DSN must be bound in production, not only staging');
+  assert.ok(cfConfigSrc.includes('SENTRY_DSN: bindings.secret()'));
+  assert.ok(cfConfigSrc.includes('TELEMETRY_ADMIN_TOKEN: bindings.secret()'));
 });
 
 console.log(`\nCloudflare Worker: ${passed} passed, ${failed} failed`);

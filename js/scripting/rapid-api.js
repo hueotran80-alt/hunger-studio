@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { prefabLibrary } from './prefab-library.js';
 import * as ModifierStack from '../core/modifier-stack.js';
 import { executeModifier } from '../core/modifiers.js';
@@ -3100,43 +3101,35 @@ export class RapidStudio {
     castShadow = true,
     receiveShadow = true
   } = {}) {
-    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
-    const loader = new GLTFLoader();
     const resolvedUrl = resolveCdnAssetUrl(url);
-    return new Promise((resolve, reject) => {
-      loader.load(
-        resolvedUrl,
-        (gltf) => {
-          const root = gltf.scene || gltf.scenes[0];
-          root.name = name;
-          root.animations = Array.isArray(gltf.animations) ? gltf.animations.slice() : [];
-          root.userData.animations = root.animations;
-          root.position.set(x, y, z);
-          if (typeof scale === 'number') {
-            root.scale.set(scale, scale, scale);
-          } else if (Array.isArray(scale)) {
-            root.scale.set(scale[0], scale[1], scale[2]);
+    try {
+      const gltf = await withGLTFLoader((loader) => loader.loadAsync(resolvedUrl));
+      const { root } = finalizeLoadedGLTF(gltf);
+      root.name = name;
+      root.animations = Array.isArray(gltf.animations) ? gltf.animations.slice() : [];
+      root.userData.animations = root.animations;
+      root.position.set(x, y, z);
+      if (typeof scale === 'number') {
+        root.scale.set(scale, scale, scale);
+      } else if (Array.isArray(scale)) {
+        root.scale.set(scale[0], scale[1], scale[2]);
+      }
+      root.rotation.set(rotationX, rotationY, rotationZ);
+      root.traverse((child) => {
+        if (child.isMesh) {
+          child.castShadow = castShadow;
+          child.receiveShadow = receiveShadow;
+          if (child.material) {
+            child.material.side = this.THREE.DoubleSide;
           }
-          root.rotation.set(rotationX, rotationY, rotationZ);
-          root.traverse((child) => {
-            if (child.isMesh) {
-              child.castShadow = castShadow;
-              child.receiveShadow = receiveShadow;
-              if (child.material) {
-                child.material.side = this.THREE.DoubleSide;
-              }
-            }
-          });
-          this._register(root, name);
-          resolve(root);
-        },
-        undefined,
-        (err) => {
-          console.error('Failed to load GLTF model:', err);
-          reject(err);
         }
-      );
-    });
+      });
+      this._register(root, name);
+      return root;
+    } catch (err) {
+      console.error('Failed to load GLTF model:', err);
+      throw err;
+    }
   }
 
   /**

@@ -17,6 +17,12 @@ self.onmessage = async (event) => {
       self.postMessage({ ok: true });
     } else if (msg.type === 'refit') {
       if (!kernel.refitScene(msg.packed)) kernel.loadScene(msg.packed);
+      else if (msg.packed?.matInvWorlds) {
+        kernel.setMatInvWorlds(msg.packed.matInvWorlds, Math.floor((msg.packed.mats?.length || 0) / 56));
+      }
+      self.postMessage({ ok: true });
+    } else if (msg.type === 'set-mat-inv-worlds') {
+      kernel.setMatInvWorlds(msg.matInvWorlds, msg.matCount || 0);
       self.postMessage({ ok: true });
     } else if (msg.type === 'attach-sab') {
       const s = msg.sab;

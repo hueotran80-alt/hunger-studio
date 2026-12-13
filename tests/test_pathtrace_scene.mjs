@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import * as tracing from '../js/render/pathtrace-scene.js';
-import { PathTracingSceneGenerator } from '../vendor/three-gpu-pathtracer/index.module.js';
+import { StaticGeometryGenerator, MeshBVH, SAH } from '../vendor/three-mesh-bvh/index.module.js';
 
 const failures = [];
 let total = 0;
@@ -1749,9 +1749,28 @@ test('scale rejects anything except numeric 0.5, 1 or 2', () => {
 
 function generate(result, check) {
   result.prepareGeometry();
-  const generator = new PathTracingSceneGenerator(result.scene);
-  try { check(generator.generate()); }
-  finally { generator.geometry.dispose(); }
+  const sg = new StaticGeometryGenerator(result.scene);
+  sg.attributes = ['position', 'normal', 'color'];
+  const geometry = sg.generate();
+  const materials = sg.getMaterials();
+  try {
+    const vertCount = geometry.attributes.position?.count || 0;
+    const matIdx = new Uint32Array(vertCount);
+    const idx = geometry.index;
+    for (const grp of geometry.groups || []) {
+      const mIdx = grp.materialIndex ?? 0;
+      const end = grp.start + grp.count;
+      for (let i = grp.start; i < end; i++) {
+        const vi = idx ? idx.getX(i) : i;
+        matIdx[vi] = mIdx;
+      }
+    }
+    geometry.setAttribute('materialIndex', new THREE.Uint32BufferAttribute(matIdx, 1));
+    const bvh = new MeshBVH(geometry, { strategy: SAH, maxLeafTris: 1, indirect: true });
+    check({ geometry, materials, bvh });
+  } finally {
+    geometry.dispose();
+  }
 }
 
 test('real vendor BVH preserves skinned world vertices, smooth world normals and PBR material groups', () => {

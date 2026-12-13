@@ -9,7 +9,7 @@
   - `Headless Chromium Browser & Production Gate`
 - Cấu hình hiện tại yêu cầu PR nhưng **chưa bắt buộc approving review**. Nếu muốn bật code-owner review/1 approval, phải cập nhật branch protection và ghi lại thay đổi; không được tuyên bố đang bật khi API trả `required_approving_review_count: 0`.
 - Tag hiện tại: `v0.9.0-beta.2` trỏ đúng HEAD `662e5bb`; package manifest và release constants trong source đã đồng bộ beta.2.
-- Staging đang chạy beta.1 cho tới khi deploy beta.2. Auto-deploy hiện bị skip nếu thiếu `CLOUDFLARE_API_TOKEN`.
+- Staging đang chạy beta.1 cho tới khi deploy beta.2. Auto-deploy sẽ fail (`exit 1`) nếu thiếu `CLOUDFLARE_API_TOKEN` để tránh báo xanh giả.
 
 ## 2. Branching, commit và hook
 
@@ -44,7 +44,7 @@ npm run deploy:prod
 - Staging Worker: `hunger-studio-staging`.
 - Production Worker: `hunger-studio`.
 - `SENTRY_DSN` là Worker secret; browser không nhận SDK/secret Sentry.
-- Nếu workflow báo `CLOUDFLARE_API_TOKEN secret not configured`, job vẫn có thể xanh nhưng **không có deploy thật**. Phải kiểm health sau deploy, không suy ra đã live từ màu xanh của workflow.
+- Workflow staging/release sẽ thất bại ngay (`exit 1`) nếu thiếu `CLOUDFLARE_API_TOKEN` và tự kiểm tra `/healthz` trả đúng `release` matching `package.json` + `sentryConfigured: true`. Luôn đối chiếu URL thật sau khi deploy.
 
 ## 5. Release checklist
 
@@ -79,7 +79,8 @@ node scripts/verify_sentry_staging.mjs
 
 ## 7. Vệ sinh tài liệu
 
-- Root chỉ giữ tài liệu chuẩn: `README.md`, `AGENTS.md`, `AUDIT.md`, `roadmap_web_saas.md`, tài liệu pháp lý.
-- Báo cáo/kế hoạch lịch sử đưa vào `audit/reports/`.
-- Không commit `.cloud-attachments/`, `.log`, `.qoder/`, `.freebuff/`, `.DS_Store`, cache hoặc output tạm.
-- Không xoá `audit/`, `recordings/`, `assets/`, `models/`, `docs-box-steps/`, `full_preview.html` hoặc notebook/backend được UI tham chiếu.
+- Root chỉ giữ tài liệu chuẩn: `README.md`, `AGENTS.md`, `AUDIT.md` (nguồn chân lý duy nhất về lỗi & kiểm định), `roadmap_web_saas.md`, tài liệu pháp lý.
+- Sơ đồ kiến trúc, luồng dữ liệu & phân tích code thừa đặt tại `docs/ARCHITECTURE_FLOW.md`; hướng dẫn Rust render đặt tại `docs/RUST_RENDER_HANDOFF.md`.
+- Không tạo thêm báo cáo audit rời rạc gây xung đột với `AUDIT.md`.
+- Không commit `.cloud-attachments/`, `.log`, `.qoder/`, `.freebuff/`, `.DS_Store`, `supabase/.temp/`, cache hoặc output tạm.
+- Không xoá `assets/`, `models/` (khi vẫn còn test tham chiếu), hoặc tài liệu học thuật khi chưa cập nhật phụ thuộc và có xác nhận của chủ dự án.

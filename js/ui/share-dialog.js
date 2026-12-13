@@ -589,13 +589,21 @@ export class ShareDialog {
         download: false,
         filename: 'web-blender-share.glb',
         onlyVisible: true,
-        quiet: true
+        quiet: true,
+        compression: 'quantize_webp'
       });
       this.glbBlob = result.blob;
+      this.compressionStats = result.compressionStats || null;
       const buffer = result.buffer instanceof ArrayBuffer
         ? new Uint8Array(result.buffer)
         : new Uint8Array(await result.blob.arrayBuffer());
-      this._setStatus('Compressing model…');
+      if (result.compressionStats?.savingsPct > 0) {
+        this._setStatus(
+          `Compressed GLB ${formatBytes(result.compressionStats.rawBytes)} -> ${formatBytes(result.compressionStats.compressedBytes)} (-${result.compressionStats.savingsPct.toFixed(1)}%) · Packing link…`
+        );
+      } else {
+        this._setStatus('Compressing model…');
+      }
       this.payload = await encodeSharePayload(buffer);
     } catch (error) {
       this._setStatus(`Failed to export .glb: ${error.message || error}`, 'err');

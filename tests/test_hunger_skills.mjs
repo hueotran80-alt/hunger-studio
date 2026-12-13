@@ -127,15 +127,18 @@ await test('Hunger PBR plugin source has a valid manifest, MCP launcher and secr
   }
 });
 
-await test('Project Profile "hung-nghia-gothic-archviz" cleanly composes the generic skill suite', () => {
-  const file = path.join(SKILLS_DIR, 'hung-nghia-gothic-archviz', 'SKILL.md');
-  assert.ok(fs.existsSync(file), 'Project profile exists');
+await test('Governor skill "hunger-harness-governor" enforces Harness2, Obsidian memory & token discipline', () => {
+  const file = path.join(SKILLS_DIR, 'hunger-harness-governor', 'SKILL.md');
+  assert.ok(fs.existsSync(file), 'Governor skill exists');
   const content = fs.readFileSync(file, 'utf8');
-  assert.ok(content.includes('hunger-orchestrator'), 'References hunger-orchestrator');
-  assert.ok(content.includes('hunger-project-contract'), 'References hunger-project-contract');
-  assert.ok(content.includes('hunger-parametric-cad'), 'References hunger-parametric-cad');
-  assert.ok(content.includes('hunger-multizoom-qa-delivery'), 'References hunger-multizoom-qa-delivery');
-  assert.ok(content.length < 4000, 'Project profile stays concise instead of duplicating engine docs');
+  assert.ok(content.startsWith('---\n'), 'Has YAML frontmatter');
+  assert.ok(content.includes('name: hunger-harness-governor'), 'Declares matching skill name');
+  assert.ok(content.includes('00_MEMORY_ROUTER.md'), 'References Obsidian router');
+  assert.ok(content.includes('npm run check:docs'), 'References mandatory doc sync check');
+  assert.ok(content.length < 4000, 'Governor skill stays concise for low token overhead');
+  for (const pat of FORBIDDEN_PATTERNS) {
+    assert.equal(content.match(pat), null, `Governor skill must not contain forbidden pattern ${pat}`);
+  }
 });
 
 await test('Unseen Fixture A (Product tier): Industrial Flanged Valve passes CAD, budget & GLB export', async () => {

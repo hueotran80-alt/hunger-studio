@@ -28,8 +28,7 @@ def load_module(name, filename):
     return module
 
 
-with patch.dict(sys.modules, {'websockets': types.ModuleType('websockets'),
-                             'mocap_engine': types.ModuleType('mocap_engine')}):
+with patch.dict(sys.modules, {'websockets': types.ModuleType('websockets')}):
     server = load_module('agent_test_server', 'server.py')
 
 

@@ -20,6 +20,7 @@ pub const OP_TEX_IMAGE: u32 = 9;
 pub const OP_BUMP: u32 = 10;
 pub const OP_NORMAL_MAP: u32 = 11;
 pub const OP_SET_OUT: u32 = 12;
+pub const OP_TEX_COORD: u32 = 13;
 
 pub const NO_REG: u32 = 255;
 
@@ -67,6 +68,16 @@ fn hash2i(ix: i32, iy: i32, seed: u32) -> u32 {
 }
 
 #[inline]
+fn hash3i(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    let mut h = (ix as u32).wrapping_mul(374_761_393)
+        ^ (iy as u32).wrapping_mul(668_265_263)
+        ^ (iz as u32).wrapping_mul(1_442_695_041)
+        ^ seed.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+#[inline]
 fn grad2(h: u32, dx: f32, dy: f32) -> f32 {
     match h & 7 {
         0 => dx + dy,
@@ -78,6 +89,20 @@ fn grad2(h: u32, dx: f32, dy: f32) -> f32 {
         6 => dy,
         _ => -dy,
     }
+}
+
+#[inline]
+fn grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let g = h & 15;
+    let u = if g < 8 { x } else { y };
+    let v = if g < 4 {
+        y
+    } else if g == 12 || g == 14 {
+        x
+    } else {
+        z
+    };
+    (if (g & 1) == 0 { u } else { -u }) + (if (g & 2) == 0 { v } else { -v })
 }
 
 fn perlin2(x: f32, y: f32, seed: u32) -> f32 {
@@ -101,7 +126,7 @@ fn perlin2(x: f32, y: f32, seed: u32) -> f32 {
 }
 
 pub fn eval_fbm_noise(u: f32, v: f32, scale: f32, detail: f32, roughness: f32, seed: u32) -> f32 {
-    let octs = detail.clamp(1.0, 8.0) as usize;
+    let octs = (detail.floor() as i32).clamp(1, 8) as usize;
     let rough = roughness.clamp(0.0, 1.0);
     let mut freq = scale;
     let mut amp = 1.0f32;
@@ -109,6 +134,56 @@ pub fn eval_fbm_noise(u: f32, v: f32, scale: f32, detail: f32, roughness: f32, s
     let mut norm = 0.0f32;
     for i in 0..octs {
         sum += perlin2(u * freq, v * freq, seed.wrapping_add(i as u32 * 97)) * amp;
+        norm += amp;
+        freq *= 2.0;
+        amp *= rough;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+pub fn eval_fbm_noise_3d(px: f32, py: f32, pz: f32, scale: f32, detail: f32, roughness: f32, seed: u32) -> f32 {
+    let octs = (detail.floor() as i32).clamp(1, 8) as usize;
+    let rough = roughness.clamp(0.0, 1.0);
+    let mut freq = scale;
+    let mut amp = 1.0f32;
+    let mut sum = 0.0f32;
+    let mut norm = 0.0f32;
+    for i in 0..octs {
+        let x = px * freq;
+        let y = py * freq;
+        let z = pz * freq;
+        let fx_f = x.floor();
+        let fy_f = y.floor();
+        let fz_f = z.floor();
+        let fx = fx_f as i32;
+        let fy = fy_f as i32;
+        let fz = fz_f as i32;
+        let dx = x - fx_f;
+        let dy = y - fy_f;
+        let dz = z - fz_f;
+        let fu = fade(dx);
+        let fv = fade(dy);
+        let fw = fade(dz);
+        let s = seed.wrapping_add((i as u32).wrapping_mul(97));
+        let n000 = grad3(hash3i(fx, fy, fz, s), dx, dy, dz);
+        let n100 = grad3(hash3i(fx + 1, fy, fz, s), dx - 1.0, dy, dz);
+        let n010 = grad3(hash3i(fx, fy + 1, fz, s), dx, dy - 1.0, dz);
+        let n110 = grad3(hash3i(fx + 1, fy + 1, fz, s), dx - 1.0, dy - 1.0, dz);
+        let n001 = grad3(hash3i(fx, fy, fz + 1, s), dx, dy, dz - 1.0);
+        let n101 = grad3(hash3i(fx + 1, fy, fz + 1, s), dx - 1.0, dy, dz - 1.0);
+        let n011 = grad3(hash3i(fx, fy + 1, fz + 1, s), dx, dy - 1.0, dz - 1.0);
+        let n111 = grad3(hash3i(fx + 1, fy + 1, fz + 1, s), dx - 1.0, dy - 1.0, dz - 1.0);
+        let nx00 = n000 + (n100 - n000) * fu;
+        let nx10 = n010 + (n110 - n010) * fu;
+        let nx01 = n001 + (n101 - n001) * fu;
+        let nx11 = n011 + (n111 - n011) * fu;
+        let nxy0 = nx00 + (nx10 - nx00) * fv;
+        let nxy1 = nx01 + (nx11 - nx01) * fv;
+        sum += ((nxy0 + (nxy1 - nxy0) * fw) * 0.5 + 0.5) * amp;
         norm += amp;
         freq *= 2.0;
         amp *= rough;
@@ -157,6 +232,53 @@ pub fn eval_voronoi(u: f32, v: f32, scale: f32, randomness: f32) -> (f32, V3) {
     (min_d2.sqrt().clamp(0.0, 1.0), cell_col)
 }
 
+pub fn eval_voronoi_3d(px_in: f32, py_in: f32, pz_in: f32, scale: f32, randomness: f32) -> (f32, V3) {
+    let px = px_in * scale;
+    let py = py_in * scale;
+    let pz = pz_in * scale;
+    let ix_f = px.floor();
+    let iy_f = py.floor();
+    let iz_f = pz.floor();
+    let ix = ix_f as i32;
+    let iy = iy_f as i32;
+    let iz = iz_f as i32;
+    let fx = px - ix_f;
+    let fy = py - iy_f;
+    let fz = pz - iz_f;
+    let rnd = randomness.clamp(0.0, 1.0);
+
+    let mut min_d2 = f32::INFINITY;
+    let mut cell_col = V3::splat(0.5);
+    let inv32 = 1.0f32 / (u32::MAX as f32);
+    let inv16 = 1.0f32 / 65535.0f32;
+
+    for oz in -1..=1 {
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let cx = ix + ox;
+                let cy = iy + oy;
+                let cz = iz + oz;
+                let h1 = hash3i(cx, cy, cz, 101);
+                let h2 = hash3i(cx, cy, cz, 202);
+                let h3 = hash3i(cx, cy, cz, 303);
+                let dx = (ox as f32) + (h1 as f32) * inv32 * rnd - fx;
+                let dy = (oy as f32) + (h2 as f32) * inv32 * rnd - fy;
+                let dz = (oz as f32) + (h3 as f32) * inv32 * rnd - fz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                    cell_col = v3(
+                        ((h1 & 0xFFFF) as f32) * inv16,
+                        ((h2 & 0xFFFF) as f32) * inv16,
+                        ((h3 & 0xFFFF) as f32) * inv16,
+                    );
+                }
+            }
+        }
+    }
+    (min_d2.sqrt().clamp(0.0, 1.0), cell_col)
+}
+
 #[inline]
 fn dielectic_fresnel(cos_t: f32, ior: f32) -> f32 {
     let r0 = ((1.0 - ior) / (1.0 + ior)).powi(2);
@@ -186,6 +308,46 @@ fn read_reg_or_const1(regs: &[[f32; 4]; MAX_REGS], consts: &[f32], reg_idx: u32,
     }
 }
 
+fn eval_height_at(
+    prog: &ShaderProgram,
+    instr_limit: usize,
+    target_reg: u32,
+    u: f32,
+    v: f32,
+    u1: f32,
+    v1: f32,
+    p_obj: V3,
+    p_world: V3,
+    ns: V3,
+    t1: V3,
+    t2: V3,
+    view_dir: V3,
+    textures: &TexStore,
+) -> f32 {
+    if (target_reg as usize) >= MAX_REGS {
+        return 0.0;
+    }
+    let mut regs = [[0.0f32; 4]; MAX_REGS];
+    eval_prefix(
+        prog,
+        instr_limit,
+        u,
+        v,
+        u1,
+        v1,
+        p_obj,
+        p_world,
+        ns,
+        t1,
+        t2,
+        view_dir,
+        textures,
+        &mut regs,
+        1,
+    );
+    regs[target_reg as usize][0]
+}
+
 fn eval_prefix(
     prog: &ShaderProgram,
     instr_limit: usize,
@@ -193,6 +355,8 @@ fn eval_prefix(
     v: f32,
     u1: f32,
     v1: f32,
+    p_obj: V3,
+    p_world: V3,
     ns: V3,
     t1: V3,
     t2: V3,
@@ -231,7 +395,7 @@ fn eval_prefix(
         let f_off = prog.ops[base_i + 6] as usize;
         let flags = prog.ops[base_i + 7];
 
-        if op != OP_SET_OUT && dst >= MAX_REGS {
+        if op != OP_SET_OUT && op != OP_TEX_COORD && dst >= MAX_REGS {
             continue;
         }
 
@@ -254,22 +418,62 @@ fn eval_prefix(
                     regs[dst] = [su, sv, 0.0, 1.0];
                 }
             }
+            OP_TEX_COORD => {
+                let sx = consts.get(f_off).copied().unwrap_or(1.0);
+                let sy = consts.get(f_off + 1).copied().unwrap_or(1.0);
+                let sz = consts.get(f_off + 2).copied().unwrap_or(1.0);
+                let ox = consts.get(f_off + 3).copied().unwrap_or(0.0);
+                let oy = consts.get(f_off + 4).copied().unwrap_or(0.0);
+                let oz = consts.get(f_off + 5).copied().unwrap_or(0.0);
+                if dst < MAX_REGS {
+                    regs[dst] = [p_obj.x * sx + ox, p_obj.y * sy + oy, p_obj.z * sz + oz, 1.0];
+                }
+                if (arg0 as usize) < MAX_REGS {
+                    regs[arg0 as usize] = [p_world.x * sx + ox, p_world.y * sy + oy, p_world.z * sz + oz, 1.0];
+                }
+                if (arg1 as usize) < MAX_REGS {
+                    regs[arg1 as usize] = [u * sx + ox, v * sy + oy, 0.0, 1.0];
+                }
+                if (arg2 as usize) < MAX_REGS {
+                    regs[arg2 as usize] = [ns.x, ns.y, ns.z, 1.0];
+                }
+            }
             OP_NOISE => {
-                let vec = read_reg_or_const4(regs, consts, arg0, f_off + 4);
-                let (cu, cv) = if (arg0 as usize) < MAX_REGS { (vec[0], vec[1]) } else { (u, v) };
+                let is_3d = (flags & 1) != 0;
+                let vec = if (arg0 as usize) < MAX_REGS {
+                    regs[arg0 as usize]
+                } else if is_3d {
+                    [p_obj.x, p_obj.y, p_obj.z, 1.0]
+                } else {
+                    [u, v, 0.0, 1.0]
+                };
                 let scale = consts.get(f_off).copied().unwrap_or(6.0);
                 let detail = consts.get(f_off + 1).copied().unwrap_or(4.0);
                 let rough = consts.get(f_off + 2).copied().unwrap_or(0.5);
-                let seed = consts.get(f_off + 3).copied().unwrap_or(42.0) as u32;
-                let n = eval_fbm_noise(cu, cv, scale, detail, rough, seed);
+                let seed = consts.get(f_off + 3).copied().unwrap_or(42.0).max(0.0).floor() as u32;
+                let n = if is_3d {
+                    eval_fbm_noise_3d(vec[0], vec[1], vec[2], scale, detail, rough, seed)
+                } else {
+                    eval_fbm_noise(vec[0], vec[1], scale, detail, rough, seed)
+                };
                 regs[dst] = [n, n, n, 1.0];
             }
             OP_VORONOI => {
-                let vec = read_reg_or_const4(regs, consts, arg0, f_off + 2);
-                let (cu, cv) = if (arg0 as usize) < MAX_REGS { (vec[0], vec[1]) } else { (u, v) };
+                let is_3d = (flags & 1) != 0;
+                let vec = if (arg0 as usize) < MAX_REGS {
+                    regs[arg0 as usize]
+                } else if is_3d {
+                    [p_obj.x, p_obj.y, p_obj.z, 1.0]
+                } else {
+                    [u, v, 0.0, 1.0]
+                };
                 let scale = consts.get(f_off).copied().unwrap_or(6.0);
                 let rnd = consts.get(f_off + 1).copied().unwrap_or(1.0);
-                let (dist, col) = eval_voronoi(cu, cv, scale, rnd);
+                let (dist, col) = if is_3d {
+                    eval_voronoi_3d(vec[0], vec[1], vec[2], scale, rnd)
+                } else {
+                    eval_voronoi(vec[0], vec[1], scale, rnd)
+                };
                 regs[dst] = [dist, dist, dist, 1.0];
                 if (arg1 as usize) < MAX_REGS {
                     regs[arg1 as usize] = [col.x, col.y, col.z, 1.0];
@@ -399,12 +603,38 @@ fn eval_prefix(
                 if bump_depth == 0 && (arg0 as usize) < MAX_REGS && strength > 1e-4 {
                     let eps_uv = 0.002f32;
                     let sub_end = (arg2 as usize).min(idx);
-                    let mut regs_dx = [[0.0f32; 4]; MAX_REGS];
-                    let mut regs_dy = [[0.0f32; 4]; MAX_REGS];
-                    eval_prefix(prog, sub_end, u + eps_uv, v, u1 + eps_uv, v1, ns, t1, t2, view_dir, textures, &mut regs_dx, 1);
-                    eval_prefix(prog, sub_end, u, v + eps_uv, u1, v1 + eps_uv, ns, t1, t2, view_dir, textures, &mut regs_dy, 1);
-                    let hx = regs_dx[arg0 as usize][0];
-                    let hy = regs_dy[arg0 as usize][0];
+                    let hx = eval_height_at(
+                        prog,
+                        sub_end,
+                        arg0,
+                        u + eps_uv,
+                        v,
+                        u1 + eps_uv,
+                        v1,
+                        p_obj + t1 * eps_uv,
+                        p_world + t1 * eps_uv,
+                        ns,
+                        t1,
+                        t2,
+                        view_dir,
+                        textures,
+                    );
+                    let hy = eval_height_at(
+                        prog,
+                        sub_end,
+                        arg0,
+                        u,
+                        v + eps_uv,
+                        u1,
+                        v1 + eps_uv,
+                        p_obj + t2 * eps_uv,
+                        p_world + t2 * eps_uv,
+                        ns,
+                        t1,
+                        t2,
+                        view_dir,
+                        textures,
+                    );
                     let dhdu = (hx - h0) / eps_uv;
                     let dhdv = (hy - h0) / eps_uv;
                     let scale = strength * dist * 0.25;
@@ -467,12 +697,14 @@ fn eval_prefix(
     Some(out)
 }
 
-pub fn eval_graph(
+pub fn eval_shader_vm(
     prog: &ShaderProgram,
     u: f32,
     v: f32,
     u1: f32,
     v1: f32,
+    p_obj: V3,
+    p_world: V3,
     ns: V3,
     t1: V3,
     t2: V3,
@@ -490,6 +722,8 @@ pub fn eval_graph(
         v,
         u1,
         v1,
+        p_obj,
+        p_world,
         ns,
         t1,
         t2,
@@ -497,5 +731,33 @@ pub fn eval_graph(
         textures,
         &mut regs,
         0,
+    )
+}
+
+pub fn eval_graph(
+    prog: &ShaderProgram,
+    u: f32,
+    v: f32,
+    u1: f32,
+    v1: f32,
+    ns: V3,
+    t1: V3,
+    t2: V3,
+    view_dir: V3,
+    textures: &TexStore,
+) -> Option<VmOutput> {
+    eval_shader_vm(
+        prog,
+        u,
+        v,
+        u1,
+        v1,
+        v3(u, v, 0.0),
+        v3(u, v, 0.0),
+        ns,
+        t1,
+        t2,
+        view_dir,
+        textures,
     )
 }

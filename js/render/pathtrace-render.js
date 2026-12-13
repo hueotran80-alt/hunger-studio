@@ -2,6 +2,55 @@ import * as THREE from 'three';
 import { buildTracingScene, cloneTracingCamera, getTracingSize } from './pathtrace-scene.js';
 import { runWithRenderSubdiv } from '../core/render-subdiv.js';
 
+export const PATHTRACE_CAPS = Object.freeze({
+  MAX_TRIANGLES: 2000000,
+  MAX_PIXELS: 3840 * 2160,
+  MAX_DIMENSION: 3840,
+  MAX_SAMPLES: 4096,
+  MAX_DURATION_MS: 600000,
+  HERO_FRAME_MAX_SAMPLES: 32,
+});
+
+const VALID_TONEMAPS = new Set(['auto', 'agx', 'aces', 'neutral', 'linear', 'false_color']);
+
+function resolveTonemapOption(tonemap, renderer) {
+  const mode = typeof tonemap === 'string' && tonemap.length > 0 ? tonemap : 'auto';
+  if (!VALID_TONEMAPS.has(mode)) {
+    throw new Error(`Unsupported tonemap "${mode}"; expected auto, agx, aces, neutral, linear, or false_color.`);
+  }
+  if (mode !== 'auto') return mode;
+  if (renderer?.toneMapping === THREE.ACESFilmicToneMapping) return 'aces';
+  if (renderer?.toneMapping === THREE.NoToneMapping) return 'linear';
+  return 'agx';
+}
+
+function resolveTargetDimensions(engine, scale, width, height) {
+  if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    const w = Math.floor(width);
+    const h = Math.floor(height);
+    if (w > PATHTRACE_CAPS.MAX_DIMENSION || h > PATHTRACE_CAPS.MAX_DIMENSION) {
+      throw new Error(`Dimensions ${w}x${h} exceed the maximum dimension of ${PATHTRACE_CAPS.MAX_DIMENSION} px.`);
+    }
+    if (w * h > PATHTRACE_CAPS.MAX_PIXELS) {
+      throw new Error(`Resolution ${w}x${h} (${w * h} px) exceeds the maximum limit of ${PATHTRACE_CAPS.MAX_PIXELS} px.`);
+    }
+    return { width: w, height: h };
+  }
+  const size = engine?.renderer?.getSize ? engine.renderer.getSize(new THREE.Vector2()) : new THREE.Vector2(1280, 720);
+  return getTracingSize(size.x, size.y, scale);
+}
+
+function linkAbortSignal(ac, signal) {
+  if (!signal) return () => {};
+  if (signal.aborted) {
+    ac.abort();
+    return () => {};
+  }
+  const onAbort = () => ac.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  return () => signal.removeEventListener('abort', onAbort);
+}
+
 export class PathTraceRenderManager {
   constructor(app) {
     this.app = app;
@@ -20,190 +69,150 @@ export class PathTraceRenderManager {
     this._webgpuTracer = null;
   }
 
-  async render({ samples = 64, scale = 0.5, denoise = false, onProgress = null, onPreview = null, engine: engineKind = 'gpu', threads = 0, tonemap = 'auto', adaptiveThreshold = 0, camera = null, upscale = 'off', renderScale = null, upscaleSharpness = 0.35 } = {}) {
+  async render({
+    samples = 64,
+    scale = 0.5,
+    width = null,
+    height = null,
+    denoise = false,
+    onProgress = null,
+    onPreview = null,
+    engine: engineKind = 'auto',
+    threads = 0,
+    tonemap = 'auto',
+    adaptiveThreshold = 0,
+    camera = null,
+    upscale = 'off',
+    renderScale = null,
+    upscaleSharpness = 0.35,
+    signal = null,
+  } = {}) {
+    if (engineKind === 'gpu') {
+      throw new Error('Legacy engine "gpu" (three-gpu-pathtracer) was removed in v1.0; use "auto", "webgpu", or "rust".');
+    }
+    if (!Number.isInteger(samples) || samples < 1 || samples > PATHTRACE_CAPS.MAX_SAMPLES) {
+      throw new Error(`Samples must be an integer between 1 and ${PATHTRACE_CAPS.MAX_SAMPLES}.`);
+    }
+    if (typeof denoise !== 'boolean') {
+      throw new Error('Denoise must be true or false.');
+    }
+    if (tonemap !== undefined && tonemap !== null && !VALID_TONEMAPS.has(tonemap)) {
+      throw new Error(`Unsupported tonemap "${tonemap}"; expected auto, agx, aces, neutral, linear, or false_color.`);
+    }
+    if (this.engine?.renderer && !this.busy) {
+      resolveTargetDimensions(this.engine, scale, width, height);
+    }
+    if (signal?.aborted) {
+      return null;
+    }
+    if (!this.busy) {
+      this._cancelled = false;
+    }
+
     if (engineKind === 'auto') {
       if (typeof navigator !== 'undefined' && navigator.gpu) {
         try {
-          const wgpuRes = await this.render({ samples, scale, denoise, onProgress, onPreview, engine: 'webgpu', threads, tonemap, adaptiveThreshold, camera, upscale, renderScale, upscaleSharpness });
-          if (wgpuRes) return wgpuRes;
+          const wgpuRes = await this.render({
+            samples, scale, width, height, denoise, onProgress, onPreview,
+            engine: 'webgpu', threads, tonemap, adaptiveThreshold, camera,
+            upscale, renderScale, upscaleSharpness, signal,
+          });
+          if (wgpuRes || this._cancelled || signal?.aborted) return wgpuRes;
         } catch (wgpuErr) {
-          if (this._cancelled) throw wgpuErr;
-          console.warn('[PathTrace] WebGPU unavailable/failed in auto mode — trying GPU/Rust:', wgpuErr?.message || wgpuErr);
+          if (this._cancelled || signal?.aborted) return null;
+          console.warn('[PathTrace] WebGPU unavailable/failed in auto mode — switching to Rust CPU Path Tracer:', wgpuErr?.message || wgpuErr);
+          onProgress?.(0, 0, 'WebGPU unavailable — switching to Rust CPU Path Tracer…');
         }
       }
-      try {
-        return await this.render({ samples, scale, denoise, onProgress, onPreview, engine: 'gpu', threads, tonemap, adaptiveThreshold, camera });
-      } catch (err) {
-        const msg = String(err?.message || err);
-        const recoverable = /GPU failed to compile|WebGL 2|EXT_color_buffer_float|GPU context lost|exceeds the \d+ triangles limit|Render timed out/i.test(msg);
-        if (!recoverable || this._cancelled) throw err;
-        onProgress?.(0, 0, 'GPU unavailable/limited — switching to Rust CPU Path Tracer…');
-        const res = await this.render({ samples, scale, denoise, onProgress, onPreview, engine: 'rust', threads, tonemap, adaptiveThreshold, camera });
-        if (res) res.fallbackFrom = 'gpu';
-        return res;
-      }
-    }
-    return runWithRenderSubdiv(this.engine?.scene, async () => {
-      if (engineKind === 'webgpu') return this.renderWebGPU({ samples, scale, denoise, onProgress, onPreview, tonemap, adaptiveThreshold, camera, upscale, renderScale, upscaleSharpness });
-      if (engineKind === 'rust') return this.renderRust({ samples, scale, denoise, onProgress, onPreview, threads, tonemap, adaptiveThreshold, camera });
-    if (this.busy) throw new Error('A render job is already running.');
-    if (!Number.isInteger(samples) || samples < 1 || samples > 256) throw new Error('Samples must be an integer between 1 and 256.');
-    if (typeof denoise !== 'boolean') throw new Error('Denoise must be true or false.');
-    const engine = this.engine;
-    if (!engine?.renderer) throw new Error('Renderer is not ready.');
-    const size = engine.renderer.getSize(new THREE.Vector2());
-    const { width, height } = getTracingSize(size.x, size.y, scale);
-    this.busy = true;
-    this._cancelled = false;
-    let snapshot, renderer, tracer, generator, quad, background;
-    const started = performance.now();
-    const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 8));
-    try {
-      onProgress?.(0, 0, 'Loading path tracing engine…');
-      const [{ PathTracingRenderer, PathTracingSceneGenerator, GradientEquirectTexture, PhysicalCamera }, { FullScreenQuad }] = await Promise.all([
-        import('three-gpu-pathtracer'), import('three/addons/postprocessing/Pass.js')
-      ]);
-      if (this._cancelled) return null;
-      snapshot = buildTracingScene({
-        scene: engine.scene, rootContainer: this.app.sceneManager?.rootContainer, lightsGroup: engine.lights?.group
+      const res = await this.render({
+        samples, scale, width, height, denoise, onProgress, onPreview,
+        engine: 'rust', threads, tonemap, adaptiveThreshold, camera, signal,
       });
-      if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
-      const sourceCamera = camera || engine.camera;
-      const tracingCamera = cloneTracingCamera(sourceCamera, width / height, { PhysicalCameraClass: PhysicalCamera });
-      await yieldToUI();
-      if (this._cancelled) return null;
-      renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
-      if (!renderer.capabilities.isWebGL2 || !renderer.extensions.has('EXT_color_buffer_float')) {
-        throw new Error('GPU requires WebGL 2 and EXT_color_buffer_float for Path Tracing.');
-      }
-      let shaderError = false;
-      renderer.debug.onShaderError = () => { shaderError = true; };
-      renderer.setPixelRatio(1);
-      renderer.setSize(width, height, false);
-      renderer.outputColorSpace = engine.renderer.outputColorSpace;
-      renderer.toneMappingExposure = engine.renderer.toneMappingExposure;
-      renderer.toneMapping = THREE.NoToneMapping;
-      onProgress?.(0, 0, 'Building BVH (up to 200,000 triangles)…');
-      snapshot.prepareGeometry();
-      if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
-      generator = new PathTracingSceneGenerator(snapshot.scene);
-      const generated = generator.generate();
-      tracer = new PathTracingRenderer(renderer);
-      const material = tracer.material;
-      // Batch all initial scene/camera/feature define mutations before compiling once,
-      // avoiding 3-4 wasted throwaway uber-shader compilations on WebGL2 / SwiftShader.
-      if (tracer._compileFunction) {
-        material.removeEventListener('recompilation', tracer._compileFunction);
-      }
-      material.bounces = 5;
-      material.transmissiveBounces = 5;
-      material.filterGlossyFactor = 0.5;
-      material.bvh.updateFrom(generated.bvh);
-      const geometry = generated.geometry;
-      material.attributesArray.updateFrom(geometry.attributes.normal, geometry.attributes.tangent, geometry.attributes.uv, geometry.attributes.color);
-      material.materialIndexAttribute.updateFrom(geometry.attributes.materialIndex);
-      material.textures.setTextures(renderer, generated.textures, 512, 512);
-      material.materials.updateFrom(generated.materials, generated.textures);
-      material.lights.updateFrom(generated.lights, generated.iesTextures);
-      material.iesProfiles.setTextures(renderer, generated.iesTextures);
-      material.environmentIntensity = snapshot.scene.environment
-        ? (snapshot.scene.environmentIntensity !== undefined ? snapshot.scene.environmentIntensity : 1)
-        : 0;
-      if (snapshot.scene.environment) {
-        material.envMapInfo.updateFrom(snapshot.scene.environment);
-        if (material.environmentRotation && snapshot.scene.environmentRotation) {
-          material.environmentRotation.makeRotationFromEuler(snapshot.scene.environmentRotation).invert();
-        }
-      }
-      if (snapshot.scene.background) {
-        background = new GradientEquirectTexture(16);
-        background.topColor.copy(snapshot.scene.background);
-        background.bottomColor.copy(snapshot.scene.background);
-        background.update();
-        material.backgroundMap = background;
-        material.backgroundAlpha = 1;
-      } else if (snapshot.scene.environment && snapshot.scene.userData?.showHdriBackground) {
-        material.backgroundMap = null;
-        material.backgroundAlpha = 1;
-      } else {
-        material.backgroundAlpha = 0;
-      }
-      tracer.alpha = material.backgroundAlpha !== 1 || !renderer.extensions.has('EXT_float_blend');
-      tracer.setCamera(tracingCamera);
-      tracer.setSize(width, height);
-      tracer.tiles.set(2, 2);
-      material.onBeforeRender();
-      if (tracer._compileFunction) {
-        material.addEventListener('recompilation', tracer._compileFunction);
-        tracer._compileFunction();
-      }
-      while (tracer.samples < samples) {
-        if (this._cancelled) return null;
-        if (renderer.getContext().isContextLost()) throw new Error('GPU context lost; lower resolution and try again.');
-        if (performance.now() - started > 180000) throw new Error('Render timed out after 3 minutes; reduce Samples or resolution.');
-        if (!tracer.isCompiling) tracer.update();
-        if (shaderError) throw new Error('GPU failed to compile Path Tracing shader.');
-        onProgress?.(tracer.samples / samples, Math.floor(tracer.samples), tracer.isCompiling ? 'Compiling shader…' : null);
-        await yieldToUI();
-      }
-      if (denoise) {
-        onProgress?.(1, Math.floor(tracer.samples), 'Denoising…');
-        await yieldToUI();
-        if (this._cancelled) return null;
-        const { createDenoiseMaterial } = await import('./pathtrace-denoise.js');
-        if (this._cancelled) return null;
-        quad = new FullScreenQuad(createDenoiseMaterial(tracer.target.texture));
-      } else {
-        quad = new FullScreenQuad(new THREE.MeshBasicMaterial({ map: tracer.target.texture, transparent: true, blending: THREE.NoBlending, depthTest: false, depthWrite: false }));
-      }
-      const tonemapMap = {
-        agx: THREE.AgXToneMapping ?? THREE.ACESFilmicToneMapping,
-        aces: THREE.ACESFilmicToneMapping,
-        neutral: THREE['NeutralToneMapping'] ?? THREE.ACESFilmicToneMapping,
-        linear: THREE.LinearToneMapping ?? THREE.NoToneMapping,
-      };
-      renderer.toneMapping = (tonemap && tonemap !== 'auto' && tonemapMap[tonemap] !== undefined)
-        ? tonemapMap[tonemap]
-        : engine.renderer.toneMapping;
-      renderer.setRenderTarget(null);
-      renderer.setScissorTest(false);
-      renderer.setClearColor(0, 0);
-      renderer.clear();
-      quad.render(renderer);
-      if (shaderError) throw new Error('GPU failed to compile PNG output shader.');
-      if (renderer.getContext().isContextLost()) throw new Error('GPU context lost; lower resolution and try again.');
-      return {
-        dataUrl: renderer.domElement.toDataURL('image/png'), width, height, samples: Math.floor(tracer.samples), denoised: denoise,
-        meshCount: snapshot.meshCount, bakedSkinned: snapshot.bakedSkinned, skippedSkinned: snapshot.skippedSkinned,
-        skippedMaterial: snapshot.skippedMaterial, environmentSkipped: snapshot.environmentSkipped
-      };
-    } finally {
-      try {
-        quad?.material.dispose();
-        quad?.dispose();
-        background?.dispose();
-        tracer?.dispose();
-        tracer?.material.dispose();
-        generator?.geometry.dispose();
-        snapshot?.dispose();
-      } finally {
-        // A dedicated context also releases library-owned texture-array targets on every exit path.
-        renderer?.dispose();
-        renderer?.forceContextLoss();
-        this.busy = false;
-      }
+      if (res) res.fallbackFrom = 'webgpu';
+      return res;
     }
+
+    if (engineKind !== 'webgpu' && engineKind !== 'rust') {
+      throw new Error(`Unsupported path-tracing engine "${engineKind}"; use "auto", "webgpu", or "rust".`);
+    }
+
+    return runWithRenderSubdiv(this.engine?.scene, async () => {
+      if (engineKind === 'webgpu') {
+        return this.renderWebGPU({
+          samples, scale, width, height, denoise, onProgress, onPreview,
+          tonemap, adaptiveThreshold, camera, upscale, renderScale, upscaleSharpness, signal,
+        });
+      }
+      return this.renderRust({
+        samples, scale, width, height, denoise, onProgress, onPreview,
+        threads, tonemap, adaptiveThreshold, camera, signal,
+      });
     });
   }
 
-  /** GPU compute path tracer (Cycles X algorithms in WGSL + Rust BVH). */
-  async renderWebGPU({ samples = 64, scale = 0.5, denoise = true, onProgress = null, onPreview = null, tonemap = 'auto', adaptiveThreshold = 0, camera = null, upscale = 'off', renderScale = null, upscaleSharpness = 0.35 } = {}) {
+  /**
+   * Renders a single bounded hero frame (clamped <= 32 spp) on WebGPU Wavefront or Rust CPU fallback.
+   */
+  async renderHeroFrame({
+    frameIndex = 0,
+    samples = 16,
+    scale = 1,
+    width = null,
+    height = null,
+    denoise = true,
+    signal = null,
+    camera = null,
+    timeline = null,
+    engine = 'auto',
+  } = {}) {
+    const clampedSamples = Math.max(1, Math.min(PATHTRACE_CAPS.HERO_FRAME_MAX_SAMPLES, Math.round(Number(samples) || 16)));
+    if (timeline && typeof timeline.seekToFrame === 'function') {
+      timeline.seekToFrame(frameIndex, true);
+    }
+    console.warn(
+      `[PathTrace] Rendering hero frame ${frameIndex} (samples=${clampedSamples}). ` +
+      'Warning: Mixed hero frames inside video sequences may exhibit temporal flicker between frames.'
+    );
+    const res = await this.render({
+      samples: clampedSamples,
+      scale,
+      width,
+      height,
+      denoise: Boolean(denoise),
+      signal,
+      camera,
+      engine,
+    });
+    if (!res) return null;
+    return { ...res, frameIndex };
+  }
+
+  /** GPU compute path tracer (WebGPU 1.0 Core Wavefront + Rust BVH). */
+  async renderWebGPU({
+    samples = 64,
+    scale = 0.5,
+    width: explicitW = null,
+    height: explicitH = null,
+    denoise = true,
+    onProgress = null,
+    onPreview = null,
+    tonemap = 'auto',
+    adaptiveThreshold = 0,
+    camera = null,
+    upscale = 'off',
+    renderScale = null,
+    upscaleSharpness = 0.35,
+    signal = null,
+  } = {}) {
     if (this.busy) throw new Error('A render job is already running.');
-    if (!Number.isInteger(samples) || samples < 1 || samples > 4096) throw new Error('Samples must be an integer between 1 and 4096.');
+    if (!Number.isInteger(samples) || samples < 1 || samples > PATHTRACE_CAPS.MAX_SAMPLES) {
+      throw new Error(`Samples must be an integer between 1 and ${PATHTRACE_CAPS.MAX_SAMPLES}.`);
+    }
     const engine = this.engine;
     if (!engine?.renderer) throw new Error('Renderer is not ready.');
-    const size = engine.renderer.getSize(new THREE.Vector2());
-    const { width, height } = getTracingSize(size.x, size.y, scale);
+    const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH);
+    if (signal?.aborted) return null;
+
     this.busy = true;
     this._cancelled = false;
     let snapshot;
@@ -211,9 +220,10 @@ export class PathTraceRenderManager {
     try {
       onProgress?.(0, 0, 'Initializing WebGPU Cycles X kernel…');
       const [{ packSceneForRust }, { WebGPUPathTracer }] = await Promise.all([
-        import('./rust-scene-pack.js'),
+        import('./scene-abi-adapter.js'),
         import('./webgpu-pathtracer.js'),
       ]);
+      if (this._cancelled || signal?.aborted) return null;
       if (this._webgpuTracer && !this._webgpuTracer._deviceLost && this._webgpuTracer.device) {
         tracer = this._webgpuTracer;
       } else {
@@ -229,20 +239,24 @@ export class PathTraceRenderManager {
         this._webgpuTracer = tracer;
       }
 
-      snapshot = buildTracingScene({ scene: engine.scene, rootContainer: this.app.sceneManager?.rootContainer, lightsGroup: engine.lights?.group, maxTriangles: 2000000, bakeShaderGraphs: false, preserveInstancing: true });
+      snapshot = buildTracingScene({
+        scene: engine.scene,
+        rootContainer: this.app.sceneManager?.rootContainer,
+        lightsGroup: engine.lights?.group,
+        maxTriangles: PATHTRACE_CAPS.MAX_TRIANGLES,
+        bakeShaderGraphs: false,
+        preserveInstancing: true,
+      });
       snapshot.prepareGeometry();
       if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
       const sourceCamera = camera || engine.camera;
       const tracingCamera = cloneTracingCamera(sourceCamera, width / height);
-      const packed = packSceneForRust({ scene: snapshot.scene, camera: tracingCamera, width, height, supportTlas: true });
+      const packed = packSceneForRust({ scene: snapshot.scene, camera: tracingCamera, width, height, supportTlas: true, kernel: tracer.kernel });
 
       const ac = new AbortController();
+      const unlinkAbort = linkAbortSignal(ac, signal);
       const poll = setInterval(() => { if (this._cancelled) ac.abort(); }, 100);
-      const resolvedTonemap = tonemap && tonemap !== 'auto'
-        ? tonemap
-        : (engine.renderer.toneMapping === THREE.ACESFilmicToneMapping
-            ? 'aces'
-            : (engine.renderer.toneMapping === THREE.NoToneMapping ? 'linear' : 'agx'));
+      const resolvedTonemap = resolveTonemapOption(tonemap, engine.renderer);
       const outCanvas = document.createElement('canvas');
       outCanvas.width = width;
       outCanvas.height = height;
@@ -279,19 +293,22 @@ export class PathTraceRenderManager {
           } : null,
         });
       } catch (err) {
-        if (err?.name === 'AbortError' || this._cancelled) return null;
+        if (err?.name === 'AbortError' || this._cancelled || signal?.aborted) return null;
         throw err;
       } finally {
         clearInterval(poll);
+        unlinkAbort();
       }
-      if (!res || this._cancelled) return null;
+      if (!res || this._cancelled || signal?.aborted) return null;
       if (denoise) {
         onProgress?.(1, samples, 'Denoising…');
-        if (this._cancelled) return null;
+        await new Promise((r) => setTimeout(r, 0));
+        if (this._cancelled || signal?.aborted) return null;
       }
       outCtx.drawImage(res.canvas, 0, 0);
       return {
         dataUrl: outCanvas.toDataURL('image/png'),
+        canvas: outCanvas,
         width,
         height,
         samples,
@@ -299,7 +316,7 @@ export class PathTraceRenderManager {
         engine: 'webgpu',
         ms: performance.now() - startedAt,
         meshCount: snapshot.meshCount,
-        triangleCount: packed.triCount,
+        triangleCount: packed.tlas?.effectiveTriCount || packed.abiViews?.gpuTriCount || packed.triCount || 0,
         bakedSkinned: snapshot.bakedSkinned,
         skippedSkinned: snapshot.skippedSkinned,
         skippedMaterial: snapshot.skippedMaterial,
@@ -316,50 +333,106 @@ export class PathTraceRenderManager {
   }
 
   /** CPU path tracer written in Rust (WASM), tiled over Web Workers. No triangle cap, no GPU needed. */
-  async renderRust({ samples = 64, scale = 0.5, denoise = true, onProgress = null, onPreview = null, threads = 0, tonemap = 'auto', adaptiveThreshold = 0, camera = null } = {}) {
+  async renderRust({
+    samples = 64,
+    scale = 0.5,
+    width: explicitW = null,
+    height: explicitH = null,
+    denoise = true,
+    onProgress = null,
+    onPreview = null,
+    threads = 0,
+    tonemap = 'auto',
+    adaptiveThreshold = 0,
+    camera = null,
+    signal = null,
+  } = {}) {
     if (this.busy) throw new Error('A render job is already running.');
-    if (!Number.isInteger(samples) || samples < 1 || samples > 4096) throw new Error('Samples must be an integer between 1 and 4096.');
+    if (!Number.isInteger(samples) || samples < 1 || samples > PATHTRACE_CAPS.MAX_SAMPLES) {
+      throw new Error(`Samples must be an integer between 1 and ${PATHTRACE_CAPS.MAX_SAMPLES}.`);
+    }
     const engine = this.engine;
     if (!engine?.renderer) throw new Error('Renderer is not ready.');
-    const size = engine.renderer.getSize(new THREE.Vector2());
-    const { width, height } = getTracingSize(size.x, size.y, scale);
+    const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH);
+    if (signal?.aborted) return null;
+
     this.busy = true;
     this._cancelled = false;
     let snapshot;
     try {
       onProgress?.(0, 0, 'Packing scene for Rust kernel…');
-      const [{ packSceneForRust }, { renderRust }] = await Promise.all([import('./rust-scene-pack.js'), import('./rust-render-bridge.js')]);
-      snapshot = buildTracingScene({ scene: engine.scene, rootContainer: this.app.sceneManager?.rootContainer, lightsGroup: engine.lights?.group, maxTriangles: 2000000, bakeShaderGraphs: false });
+      const [{ packSceneForRust }, { renderRust }] = await Promise.all([
+        import('./scene-abi-adapter.js'),
+        import('./rust-render-bridge.js'),
+      ]);
+      if (this._cancelled || signal?.aborted) return null;
+      snapshot = buildTracingScene({
+        scene: engine.scene,
+        rootContainer: this.app.sceneManager?.rootContainer,
+        lightsGroup: engine.lights?.group,
+        maxTriangles: PATHTRACE_CAPS.MAX_TRIANGLES,
+        bakeShaderGraphs: false,
+        preserveInstancing: true,
+      });
       snapshot.prepareGeometry();
       if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
       const sourceCamera = camera || engine.camera;
       const tracingCamera = cloneTracingCamera(sourceCamera, width / height);
-      const packed = packSceneForRust({ scene: snapshot.scene, camera: tracingCamera, width, height });
+      const packed = packSceneForRust({ scene: snapshot.scene, camera: tracingCamera, width, height, supportTlas: true });
       const ac = new AbortController();
+      const unlinkAbort = linkAbortSignal(ac, signal);
       const poll = setInterval(() => { if (this._cancelled) ac.abort(); }, 100);
-      const resolvedTonemap = tonemap && tonemap !== 'auto'
-        ? tonemap
-        : (engine.renderer.toneMapping === THREE.ACESFilmicToneMapping ? 'aces' : (engine.renderer.toneMapping === THREE.NoToneMapping ? 'linear' : 'agx'));
+      const resolvedTonemap = resolveTonemapOption(tonemap, engine.renderer);
       const previewCanvas = onPreview ? document.createElement('canvas') : null;
       if (previewCanvas) { previewCanvas.width = width; previewCanvas.height = height; }
       let result;
       try {
         result = await renderRust(packed, {
-          width, height, samples, denoise, threads, adaptiveThreshold, signal: ac.signal,
+          width,
+          height,
+          samples,
+          denoise,
+          threads,
+          adaptiveThreshold,
+          signal: ac.signal,
           exposure: engine.renderer.toneMappingExposure || 1,
           tonemap: resolvedTonemap,
           onProgress: (ratio, done) => onProgress?.(ratio, done, null),
           onPreview: onPreview ? ({ rgba }) => {
             previewCanvas.getContext('2d').putImageData(new ImageData(rgba, width, height), 0, 0);
             onPreview(previewCanvas.toDataURL('image/png'));
-          } : null
+          } : null,
         });
-      } finally { clearInterval(poll); }
-      if (!result) return null;
+      } finally {
+        clearInterval(poll);
+        unlinkAbort();
+      }
+      if (!result || this._cancelled || signal?.aborted) return null;
+      if (denoise) {
+        onProgress?.(1, samples, 'Denoising…');
+        await new Promise((r) => setTimeout(r, 0));
+        if (this._cancelled || signal?.aborted) return null;
+      }
       const canvas = document.createElement('canvas');
-      canvas.width = width; canvas.height = height;
+      canvas.width = width;
+      canvas.height = height;
       canvas.getContext('2d').putImageData(new ImageData(result.rgba, width, height), 0, 0);
-      return { dataUrl: canvas.toDataURL('image/png'), width, height, samples, denoised: denoise, engine: 'rust', ms: result.ms, meshCount: snapshot.meshCount, triangleCount: packed.triCount, bakedSkinned: snapshot.bakedSkinned, skippedSkinned: snapshot.skippedSkinned, skippedMaterial: snapshot.skippedMaterial, environmentSkipped: snapshot.environmentSkipped };
+      return {
+        dataUrl: canvas.toDataURL('image/png'),
+        canvas,
+        width,
+        height,
+        samples,
+        denoised: denoise,
+        engine: 'rust',
+        ms: result.ms,
+        meshCount: snapshot.meshCount,
+        triangleCount: packed.tlas?.effectiveTriCount || packed.abiViews?.gpuTriCount || packed.triCount || 0,
+        bakedSkinned: snapshot.bakedSkinned,
+        skippedSkinned: snapshot.skippedSkinned,
+        skippedMaterial: snapshot.skippedMaterial,
+        environmentSkipped: snapshot.environmentSkipped,
+      };
     } finally {
       snapshot?.dispose();
       this.busy = false;
@@ -424,6 +497,10 @@ export class PathTraceRenderManager {
   openDialog() {
     if (this._backdrop) {
       this._syncCameraOptions();
+      const tmSelect = this._backdrop.querySelector('#pt-tonemap');
+      if (tmSelect && this.app?.preferredPathTraceTonemap) {
+        tmSelect.value = this.app.preferredPathTraceTonemap;
+      }
       this._backdrop.hidden = false;
       this._backdrop.querySelector('#pt-start').focus();
       return;
@@ -436,7 +513,7 @@ export class PathTraceRenderManager {
       <div role="dialog" aria-modal="true" aria-labelledby="pt-title" style="background:#1b1b1b;border:1px solid #3d3d3d;border-radius:10px;padding:18px 20px;width:420px;max-width:92vw;max-height:90vh;overflow:auto;color:#e6e6e6;font:13px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;">
         <div id="pt-title" style="font-weight:600;font-size:14px;margin-bottom:10px;">Path Tracing — Render PNG</div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
-          <label>Engine <select id="pt-engine" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;"><option value="auto" selected>Auto (WebGPU / GPU → Rust fallback)</option><option value="webgpu">WebGPU (Cycles X Compute)</option><option value="gpu">GPU (three-gpu-pathtracer)</option><option value="rust">Rust CPU (WASM, Multi-threaded)</option></select></label>
+          <label>Engine <select id="pt-engine" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;"><option value="auto" selected>Auto (WebGPU → Rust fallback)</option><option value="webgpu">WebGPU (Cycles X Compute)</option><option value="rust">Rust CPU (WASM, Multi-threaded)</option></select></label>
           <label>Samples <select id="pt-samples" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
             <option value="32" selected>32 (fast)</option><option value="64">64</option><option value="128">128</option><option value="256">256</option>
           </select></label>
@@ -447,12 +524,12 @@ export class PathTraceRenderManager {
             <option value="0" selected>Auto</option><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option>
           </select></label>
           <label>Tone Map <select id="pt-tonemap" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
-            <option value="auto" selected>Match Viewport</option><option value="agx">AgX</option><option value="aces">ACES</option><option value="neutral">Khronos Neutral</option><option value="linear">Linear</option>
+            <option value="auto" selected>Match Viewport</option><option value="agx">AgX</option><option value="aces">ACES</option><option value="neutral">Khronos Neutral</option><option value="linear">Linear</option><option value="false_color">AgX False Color (Exposure EV)</option>
           </select></label>
         </div>
-        <label style="display:block;margin-bottom:10px;"><input id="pt-denoise" type="checkbox"> Denoise (edge-preserving bilateral filter)</label>
+        <label style="display:block;margin-bottom:10px;"><input id="pt-denoise" type="checkbox"> Denoise (SVGF / edge-preserving)</label>
         <label style="display:block;margin-bottom:10px;">Camera <select id="pt-camera" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;max-width:100%;"></select></label>
-        <div id="pt-status" role="status" style="color:#b0b6bd;margin-bottom:8px;">PBR still render from current camera and pose; pause timeline to pick a frame. Max 2 MP / 200,000 triangles (GPU) · UV0 textures only. Denoising may soften fine detail.</div>
+        <div id="pt-status" role="status" style="color:#b0b6bd;margin-bottom:8px;">PBR still render (WebGPU Cycles X / Rust CPU WASM). Pause timeline to pick a frame.</div>
         <div style="background:#2a2a2a;height:6px;margin-bottom:12px;"><div id="pt-progress" style="background:#00d2d3;height:6px;width:0%;"></div></div>
         <img id="pt-preview" alt="Path tracing result" style="display:none;width:100%;max-height:35vh;object-fit:contain;border:1px solid #3d3d3d;margin-bottom:10px;" />
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
@@ -464,6 +541,10 @@ export class PathTraceRenderManager {
       </div>`;
     document.body.appendChild(backdrop);
     this._backdrop = backdrop;
+    const tmSelect = backdrop.querySelector('#pt-tonemap');
+    if (tmSelect && this.app?.preferredPathTraceTonemap) {
+      tmSelect.value = this.app.preferredPathTraceTonemap;
+    }
     this._syncCameraOptions();
     const status = backdrop.querySelector('#pt-status');
     const progress = backdrop.querySelector('#pt-progress');
@@ -515,7 +596,7 @@ export class PathTraceRenderManager {
           samples: Number(backdrop.querySelector('#pt-samples').value),
           scale: Number(backdrop.querySelector('#pt-scale').value),
           denoise: denoiseInput.checked,
-          engine: backdrop.querySelector('#pt-engine')?.value || 'gpu',
+          engine: backdrop.querySelector('#pt-engine')?.value || 'auto',
           threads: Number(backdrop.querySelector('#pt-threads')?.value || 0),
           tonemap: backdrop.querySelector('#pt-tonemap')?.value || 'auto',
           camera: selectedCam,

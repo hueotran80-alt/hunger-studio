@@ -11,13 +11,14 @@ import time
 import json
 import base64
 import asyncio
+import tempfile
 import subprocess
 import urllib.request
 import websockets
 
 PORT = 8935
 CDP_PORT = 9355
-SCREENSHOT_DIR = "/Users/trantuan/.gemini/antigravity/brain/4c544e3f-bef4-4be8-972c-671a1a0307bb/screenshots"
+SCREENSHOT_DIR = os.environ.get("STUDIO_SCREENSHOT_DIR") or os.path.join(tempfile.gettempdir(), "wbs_screenshots")
 os.makedirs(SCREENSHOT_DIR, exist_ok=True)
 
 class WebBlenderUserTester:

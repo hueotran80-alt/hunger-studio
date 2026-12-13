@@ -148,8 +148,9 @@ def convert_blend_bytes_to_glb(
         cmd = [
             blender_exe,
             "-b",
-            in_path,
             "--factory-startup",
+            "--disable-autoexec",
+            in_path,
             "--python",
             BLEND_TO_GLB_SCRIPT,
             "--",

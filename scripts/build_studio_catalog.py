@@ -37,6 +37,12 @@ KNOWN_LOCAL_LICENSES = {
         'source': 'https://creativecommons.org/publicdomain/zero/1.0/',
         'commercialSafe': True,
     },
+    'Horse_CC0.glb': {
+        'license': 'CC0-1.0',
+        'author': 'Web Blender Studio',
+        'source': 'https://creativecommons.org/publicdomain/zero/1.0/',
+        'commercialSafe': True,
+    },
     'CesiumMan.glb': {
         'license': 'CC-BY-4.0',
         'author': 'Analytical Graphics, Inc. (Khronos glTF Sample Assets)',
@@ -231,8 +237,8 @@ def build_local_studio_items():
                 thumb=preview,
             )
 
-    # Core flagship models in models/ (CC0 first, CC-BY attributed, legacy dev-only marked)
-    for name in ('Mannequin_CC0.glb', 'Bot_CC0.glb', 'LeePerrySmith.glb', 'Michelle.glb', 'Soldier_Human_Rigged.glb'):
+    # Core flagship commercial-safe models in models/
+    for name in ('Mannequin_CC0.glb', 'Bot_CC0.glb', 'LeePerrySmith.glb'):
         p = ROOT / 'models' / name
         if p.is_file():
             append_item(

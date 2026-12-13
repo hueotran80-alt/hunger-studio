@@ -44,7 +44,13 @@
       "Michelle.glb",
       "Soldier.glb",
       "Soldier_Human_Rigged.glb",
-      "uploaded_mocap.png"
+      "uploaded_mocap.png",
+      "face_mask_blended.jpg",
+      "man_face_portrait.jpg",
+      "woman_face_portrait.jpg",
+      "real_flower_atlas.png",
+      "real_leaf_atlas.png",
+      "studio_demo.mp4"
     ],
     "excludePrefixes": [
       "uploaded_mocap_"
@@ -55,7 +61,6 @@
       "mp4-muxer",
       "rapier",
       "three-bvh-csg",
-      "three-gpu-pathtracer",
       "three-mesh-bvh",
       "wasm",
       "three/addons/animation",

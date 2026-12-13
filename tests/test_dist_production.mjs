@@ -104,6 +104,14 @@ await check('dist/ artifact exists and obeys 25 MB per-file host budget', () => 
   for (const legalDoc of ['LICENSE', 'PRIVACY.md', 'TERMS.md', 'THIRD_PARTY_LICENSES.md']) {
     assert.ok(fs.existsSync(path.join(DIST, legalDoc)), `dist/${legalDoc} missing`);
   }
+  const mapFiles = distFiles.filter((f) => f.path.endsWith('.map'));
+  assert.strictEqual(mapFiles.length, 0, `Source maps leaked into dist/: ${mapFiles.map((f) => f.path).join(', ')}`);
+  const assetDir = path.join(DIST, 'assets');
+  for (const name of fs.readdirSync(assetDir)) {
+    if (!name.endsWith('.js') || /^(?:cad-occt-worker|iges-worker)-/.test(name)) continue;
+    const text = fs.readFileSync(path.join(assetDir, name), 'utf8');
+    assert.equal(/\bocct-wasm\b|opencascade\.full/.test(text), false, `LGPL OCCT leaked into bundle asset: ${name}`);
+  }
   const over25M = distFiles.filter((f) => f.size > 25 * 1024 * 1024);
   assert.strictEqual(over25M.length, 0, `Files > 25 MB: ${over25M.map((f) => f.path).join(', ')}`);
   const totalMB = (distFiles.reduce((s, f) => s + f.size, 0) / (1024 * 1024)).toFixed(1);
@@ -241,6 +249,8 @@ await check('dist/ index.html boots Studio + WebSocket bridge with 0 HTTP/COEP/J
     crossOriginIsolated: window.crossOriginIsolated,
     simReadyOnEmptyBoot: Boolean(window.simulationManager?.ready),
     rapierFetchedOnBoot: performance.getEntriesByType('resource').some((r) => /rapier/i.test(r.name)),
+    occtFetchedOnBoot: performance.getEntriesByType('resource').some((r) => /occt-wasm|cad-occt-worker/i.test(r.name)),
+    igesFetchedOnBoot: performance.getEntriesByType('resource').some((r) => /iges-worker|opencascade\.full/i.test(r.name)),
     hasFilmRoot: Boolean(window.scene?.getObjectByName?.('FILM_ROOT')),
   })`);
   assert.strictEqual(state.app, true, 'window.app missing');
@@ -249,6 +259,8 @@ await check('dist/ index.html boots Studio + WebSocket bridge with 0 HTTP/COEP/J
   assert.strictEqual(state.crossOriginIsolated, true, 'crossOriginIsolated must be true for SharedArrayBuffer');
   assert.strictEqual(state.simReadyOnEmptyBoot, false, 'Rapier simulation must stay lazy until requested');
   assert.strictEqual(state.rapierFetchedOnEmptyBoot ?? state.rapierFetchedOnBoot, false, 'rapier chunk must not load on default empty boot');
+  assert.strictEqual(state.occtFetchedOnBoot, false, 'OCCT LGPL worker/WASM must stay lazy at boot');
+  assert.strictEqual(state.igesFetchedOnBoot, false, 'IGES LGPL worker/WASM must stay lazy at boot');
   assert.strictEqual(state.hasFilmRoot, false, 'FILM_ROOT must not exist after deleting film-project module');
   assert.deepStrictEqual(studioTab.httpErrors, [], `HTTP errors: ${studioTab.httpErrors.join(', ')}`);
   assert.deepStrictEqual(studioTab.blocked, [], `Blocked requests: ${studioTab.blocked.join(', ')}`);
@@ -415,7 +427,7 @@ await check('dist/ agent.exec() CSP Worker & studio.loadHumanWithAnimation() CC0
   return `agent.exec()=6 (fetch blocked) · Bot_CC0 loaded [${res.clips.join(', ')}]`;
 });
 
-await check('dist/ AI Copilot + AgentToolBridge (<think> strip, Stop) & STEM Tutor (Live quiet, pause/resume, cancel race)', async () => {
+await check('dist/ AI Copilot + AgentToolBridge (<think> strip, Stop) & STEM removed cleanly', async () => {
   const res = await studioTab.evalJs(`(async () => {
     const f = String.fromCharCode(96).repeat(3);
     const tool = window.AgentToolBridge.extractToolCall('<think>planning step</think>\\n' + f + 'json\\n{"tool":"scene.tree","args":[{}]}\\n' + f);
@@ -429,77 +441,29 @@ await check('dist/ AI Copilot + AgentToolBridge (<think> strip, Stop) & STEM Tut
     window.aiCopilot._userAborted = false;
     window.aiCopilot._activeAbortController = null;
 
-    // Verify STEM Live toggle/pause state cleanly without speaking immediately on toggle
-    const tutor = window.stemTutor;
-    tutor.setVoiceEnabled(true);
-    tutor.voice.stop();
-    const spokenBefore = tutor.voice.lastSpokenText;
-    // Simulate active direct voice session
-    const fakeRec = { start() {}, abort() {}, stop() {} };
-    tutor.voiceSession.recognitionFactory = () => fakeRec;
-    tutor.voiceSession.recognition = null;
-    tutor.toggleLiveVoice();
-    const spokeOnOpenMic = tutor.voice.isSpeaking;
-    tutor.toggleVoicePause();
-    const pausedMic = Boolean(tutor.voiceSession.isPaused);
-    tutor.toggleVoicePause();
-    const resumedMic = !tutor.voiceSession.isPaused;
-    tutor.voiceCoordinator.stopAll();
-
-    // Verify stale askAICoach cancellation when startLesson supersedes it
-    const origFetch = window.fetch;
-    window.fetch = async (url, opts) => {
-      if (String(url).includes('/api/ai/chat')) {
-        await new Promise((_, reject) => {
-          opts?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
-        });
-      }
-      return origFetch(url, opts);
-    };
-    const stalePromise = tutor.askAICoach('Hướng dẫn tạo cầu thang', { speak: false });
-    tutor.startLesson('lesson-02-materials-lights', { loadStarter: true, speak: false, guided: false });
-    const staleRes = await stalePromise;
-    window.fetch = origFetch;
-
-    // Verify Pause / Resume walkthrough preserves bubble text
-    tutor.startLesson('lesson-01-primitives', { loadStarter: false, speak: false, guided: true, autoAdvance: true });
-    const beforePauseText = tutor.currentBubbleText;
-    tutor.pauseWalkthrough();
-    const afterPauseText = tutor.currentBubbleText;
-    const isPausedWalk = !tutor.isAutoWalking && Boolean(tutor._pausedState);
-    tutor.resumeWalkthrough({ speak: false });
-    const isResumedWalk = Boolean(tutor.isAutoWalking);
-    tutor.stopWalkthrough({ stopVoice: true });
+    const regSnap = window.commandRegistry?.snapshot?.() || null;
 
     return {
       toolName: tool?.tool,
       copilotExp: parsedCopilot?.explanation,
       copilotHasCode: /studio\.addCube/.test(parsedCopilot?.code || ''),
       stopAborted,
-      spokeOnOpenMic,
-      pausedMic,
-      resumedMic,
-      staleCancelled: Boolean(staleRes?.cancelled),
-      activeLessonId: tutor.activeLesson?.id,
-      preservedText: beforePauseText === afterPauseText && beforePauseText.length > 0,
-      isPausedWalk,
-      isResumedWalk,
-      spokenUnchanged: spokenBefore === tutor.voice.lastSpokenText || !spokeOnOpenMic
+      stemRemoved: typeof window.stemTutor === 'undefined' && !document.getElementById('dock-stem'),
+      hunyuanRemoved: typeof window.hunyuan3dUI === 'undefined' && !document.getElementById('dock-hunyuan3d'),
+      regSnap,
     };
   })()`);
   assert.strictEqual(res.toolName, 'scene.tree', `extractToolCall failed: ${res.toolName}`);
   assert.strictEqual(res.copilotExp, 'Xong!', `Copilot <think> strip failed: ${res.copilotExp}`);
   assert.strictEqual(res.copilotHasCode, true, 'Copilot code fence extraction failed');
   assert.strictEqual(res.stopAborted, true, 'stopGeneration did not abort active controller');
-  assert.strictEqual(res.spokeOnOpenMic, false, 'toggleLiveVoice must not speak immediately on mic open');
-  assert.strictEqual(res.pausedMic, true, 'toggleVoicePause did not pause voice session');
-  assert.strictEqual(res.resumedMic, true, 'toggleVoicePause did not resume voice session');
-  assert.strictEqual(res.staleCancelled, true, 'superseded askAICoach did not cancel cleanly');
-  assert.strictEqual(res.activeLessonId, 'lesson-01-primitives', 'lesson switching failed');
-  assert.strictEqual(res.preservedText, true, 'pauseWalkthrough altered/wiped guide text');
-  assert.strictEqual(res.isPausedWalk, true, 'pauseWalkthrough state incorrect');
-  assert.strictEqual(res.isResumedWalk, true, 'resumeWalkthrough did not restart walkthrough');
-  return 'Copilot <think>/Stop + STEM Live quiet/pause/resume + stale cancellation OK';
+  assert.strictEqual(res.stemRemoved, true, 'STEM tutor / dock-stem should be removed from production build');
+  assert.strictEqual(res.hunyuanRemoved, true, 'Orphaned Hunyuan3D UI / dock-hunyuan3d should be removed from production build');
+  assert.ok(res.regSnap && res.regSnap.commands >= 20, `CommandRegistry commands missing: ${JSON.stringify(res.regSnap)}`);
+  assert.ok(res.regSnap.panels >= 10, `CommandRegistry panels missing: ${JSON.stringify(res.regSnap)}`);
+  assert.ok(res.regSnap.exporters >= 8, `CommandRegistry exporters missing: ${JSON.stringify(res.regSnap)}`);
+  assert.ok(res.regSnap.tools >= 50, `CommandRegistry agent tools missing: ${JSON.stringify(res.regSnap)}`);
+  return `Copilot <think>/Stop OK · STEM/Hunyuan removed · Registry(${res.regSnap.commands}c/${res.regSnap.tools}t/${res.regSnap.panels}p/${res.regSnap.exporters}e)`;
 });
 
 await check('dist/ Copilot scene.add -> SceneManager/Outliner sync, empty digest & safe scene.clear()', async () => {
@@ -533,6 +497,8 @@ await check('dist/ Copilot scene.add -> SceneManager/Outliner sync, empty digest
   return 'scene.add -> Outliner/SceneManager synced · scene.clear() safe';
 });
 
+const { verifyTrack2 } = await import('./dist_track2.mjs');
+await verifyTrack2(check, studioTab);
 studioTab.ws.close();
 cleanup();
 

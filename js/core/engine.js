@@ -22,6 +22,7 @@ import { initMeshKernel } from './mesh-kernel-bridge.js';
 import { LODManager } from './lod-manager.js';
 import { ViewportGovernor } from './viewport-governor.js';
 import { InstancingSystem } from './instancing-system.js';
+import { collectVRMRoots, updateVRMRuntime } from '../animation/vrm-adapter.js';
 import { installBVHRaycast } from './bvh-accelerator.js';
 installBVHRaycast();
 
@@ -110,6 +111,7 @@ export class Engine {
     this.renderCallbacks = new Set();
     this._renderCallbackMeta = new Map();
     this._afterRenderCallbacks = new Set();
+    this._vrmUpdatedThisTick = new Set();
     this._needsRender = true;
     this._dampingGrace = 0;
     this._controlMotionState = new WeakMap();
@@ -1472,7 +1474,7 @@ export class Engine {
     }
 
     // Undo / Redo
-    if (isCtrl && key === 'z') {
+    if (isCtrl && !event.altKey && key === 'z') {
       event.preventDefault();
       if (event.shiftKey) {
         if (this.sceneManager) this.sceneManager.redo();
@@ -2381,6 +2383,16 @@ export class Engine {
       }
     });
 
+    // Step active VRM rigs (e.g. MocapRetargeter playback) not already updated by TimelineEngine this tick
+    const vrmRootContainer = this.sceneManager?.rootContainer || this.scene;
+    if (vrmRootContainer) {
+      for (const { root, vrm } of collectVRMRoots(vrmRootContainer)) {
+        if (!this._vrmUpdatedThisTick.has(vrm)) {
+          updateVRMRuntime(root, delta, { resetSpring: false });
+        }
+      }
+    }
+
     const renderT0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
     const activeLodBias = this.viewportGovernor ? this.viewportGovernor.getEffectiveLodBias() : 1.0;
 
@@ -2446,6 +2458,7 @@ export class Engine {
         try { cb(delta); } catch (_) {}
       });
     }
+    this._vrmUpdatedThisTick.clear();
   }
 
   _syncCameraAspect(cam, aspect) {

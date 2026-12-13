@@ -1,6 +1,6 @@
 # Hunger 3D Studio / Hunger Motion
 
-Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt theo phong cách Blender: dựng cảnh, mocap WASM (Pose + Face + Hand + Foot-Lock IK), animation, vật lý, Path Tracing (WebGPU / Rust SIMD128 / Three GPU), xuất GLB/FBX/BVH/USDZ/3MF/MP4 và chia sẻ 1-click. Chạy 100% Serverless trên Cloudflare Workers + R2 + Supabase (server Python chỉ dùng cho dev local / MCP CLI / `.blend` tùy chọn).
+Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt theo phong cách Blender: dựng cảnh, mocap WASM (Pose + Face + Hand + Foot-Lock IK), animation, vật lý, Path Tracing (WebGPU Cycles X / Rust SIMD128), xuất GLB/FBX/BVH/USDZ/3MF/MP4 và chia sẻ 1-click. Chạy 100% Serverless trên Cloudflare Workers + R2 + Supabase (server Python chỉ dùng cho dev local / MCP CLI / `.blend` tùy chọn).
 
 - **GitHub Repository (Protected `main` + CI):** `https://github.com/hueotran80-alt/hunger-studio`
 - **Landing Page Hunger Motion (Staging):** `https://hunger-studio-staging.hunger-studio-vn.workers.dev/motion`
@@ -8,7 +8,9 @@ Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt the
 - **Production Edge:** `https://hunger-studio.hunger-studio-vn.workers.dev`
 - **Release Tag:** `v0.9.0-beta.2`
 
-## Trạng thái mã nguồn và kiểm chứng ngày 28/11/2026 (`v0.9.0-beta.2`)
+## Số liệu lịch sử ngày 28/11/2026 (`v0.9.0-beta.2`)
+
+Trạng thái phát hành và các lỗi còn mở được cập nhật trong [AUDIT.md](AUDIT.md).
 
 | Hạng mục | Số liệu thực đo |
 |---|---|
@@ -18,19 +20,23 @@ Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt the
 | Backend Python | **20** file ngoài test / **10.959** dòng (**29** file / **13.860** dòng gồm test) |
 | Giao diện HTML/CSS | `index.html` (1.264 L) + `motion.html` (357 L) + `embed.html` (118 L) + `css/blender-theme.css` (5.938 L) |
 | Bộ test (`tests/`) | **106** file test · **Fast gate PASS (`exit 0`)**: Python **124/124** (Cloud **49/49**), agent bridge **16/16**, Rust **47/47**, Godot/Blender import PASS, P1 Hardening **15/15**, Beta Motion/Telemetry **8/8**, Cloudflare Worker **14/14**, Copilot Worker **20/20**, `agent.exec` isolation **13/13**, Hunger Skills **16/16**, guard **26/26** · **CI Linux browser gate**: **14/14 suite / 208 kiểm tra**, pathtrace **18/18 trong 443,2 s** trên SwiftShader, 0 blocked, 0 uncaught · **Local pathtrace**: **18/18 trong 38,5 s** · **Production `dist/` gate**: **9/9 PASS** |
-| An toàn & P0/P1 (28/11) | **0 P0 / 0 P1 mở**: transaction/rollback, TextureLeaseRegistry, Inspector abort, Export Cancel, stale-bundle reload, Community categories, Edge AI Rate Limit, Telemetry/Sentry v7; bản vá beta.2 thêm completion signal + WebGL cleanup cho pathtrace CI và loại bounding cache biến động khỏi scene hash để tránh `E_TX_CONFLICT` giả |
 | Build đầy đủ (`npm run build`) | `dist/` **79,7 MB / 134 file**, **0 file > 25 MB**; entry Vite **315,85 kB gzip**; catalog **2.396 item** (6 Studio + 2.390 Poly Haven CC0); build **10,35 s** |
 | Build CDN R2 (`npm run build:cdn`) | `dist/` **14,6 MB / 104 file** (`STUDIO_R2_CDN=1`, giảm **81,7%** — `models/`, `vendor/mediapipe/`, studio GLB phục vụ trực tiếp từ Cloudflare R2 `hunger-assets` kèm Range 206 + ETag 304) |
 | Đo KPI độc lập trên Staging beta.1 (4G, tắt cache) | **Standard 4G (4 Mbps / 100 ms RTT):** Landing `/motion` **852 ms** (8,3 KB), Motion Workspace interactive **2.583 ms** (`__STUDIO_INTERACTIVE_MS__`: 835 ms, 828,7 KB, `advLoaded: false`) · **Slow 4G (1,6 Mbps / 150 ms RTT):** Motion Workspace interactive **4.741 ms** (`__STUDIO_INTERACTIVE_MS__`: 1.543 ms, 827,2 KB, `advLoaded: false`) · **0 HTTP/COEP/JS error** |
 
 > Chi tiết kỹ thuật & quy trình phát hành xem [AUDIT.md](AUDIT.md), [AGENTS.md](AGENTS.md) và [docs/RELEASE_AND_GIT_WORKFLOW.md](docs/RELEASE_AND_GIT_WORKFLOW.md). **Phase 1 đạt GO Phase 2** trên `main` HEAD `662e5bb`, tag `v0.9.0-beta.2`, CI required 3/3 xanh. Staging vẫn khỏe ở beta.1 với Sentry live; beta.2 chưa được deploy vì thiếu `CLOUDFLARE_API_TOKEN`, nên chưa tuyên bố beta.2 đã live. Trước GA thu phí cần SePay/LemonSqueezy live (`freeMode:false`), OAuth/Reset Password và Image-to-3D provider thật.
 
+### Cập nhật Render v1.0, Wave A & Wave B (`v0.9.0-beta.2`)
+- **Render v1.0 GĐ1–GĐ6 (hoàn tất):** WebGPU Cycles X Wavefront (Mega-Buffers `<= 8` storage buffer/stage) + **SHaRC GI** (`sharc-cache.{wgsl,js}`) + **`svgf-decoupled.wgsl`** (`0/8` SB) + **Video 4K Zero-Copy BT.709** (`crates/video_kernel` v3 SIMD128) + **Rust CPU Parity** (`crates/render_kernel`: fBm/Voronoi/Shadow Terminator/Random-Walk SSS).
+- **Wave A (hoàn tất):** UX/UI cá nhân hóa (`js/core/user-preferences.js`), 4 Theme đạt chuẩn tương phản WCAG AA/AAA, bộ Icon SVG chuẩn người (không emoji/gradient AI), dọn Dance Trend khỏi Pose & Rigging, bố cục co giãn `100dvh`/`clamp()`/`@container`, và Technical SEO tại `https://hunger.id.vn`.
+- **Wave B (đang triển khai trên `v0.9.0-beta.2`):** `UnifiedHistoryBus` + `HistoryPanelUI`, nguồn phiên bản hợp nhất (`js/core/version.js` + `scripts/check_version_sync.mjs`), cùng Render P2 CPU TLAS ABI & Look-Dev `AgX False Color` + `Thin-Wall Glass`.
+
 Định vị: **Hunger Motion — 100% Browser Video-to-3D Motion Capture & AI 3D Studio** (workspace `Motion` gọn gàng với 3 template Unity Humanoid, VRM/VTuber, TikTok Dance 9:16; toàn bộ công cụ Blender Pro nằm gọn sau tab **Advanced**).
 
 ## Dùng để làm gì?
 
 1. **Game indie / Roblox / Unity / content creator**: quay video bằng điện thoại → mocap trong trình duyệt → foot-lock IK → sửa keyframe → xuất `.glb` kèm animation.
-2. **EdTech / STEM**: dạy lập trình 3D bằng tiếng Việt qua `studio.*` DSL trên máy yếu/Chromebook.
+2. **Modeling và CAD** — Tạo hình, xử lý UV, nhập STEP, BREP hoặc IGES và xuất STEP cho khối được hỗ trợ.
 3. **E-commerce / product showcase**: nhập GLB → dựng studio, đèn, camera → render ảnh hoặc chia sẻ link/iframe.
 
 ## Tính năng đã có
@@ -55,7 +61,7 @@ Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt the
 ### Animation & Mocap
 - Timeline keyframe object/bone, play/seek, clip đã gắn, Graph Editor.
 - Rig system, pose editor, humanoid armature, articulated mannequin, auto-skin.
-- Mocap MediaPipe chạy trong trình duyệt bằng WASM (không cần GPU server), có fallback server Python.
+- Mocap chạy trong trình duyệt với MediaPipe WASM và `mocap_kernel.wasm`.
 - Bộ lọc 1-Euro, gap-fill, bone-length, foot-lock IK chống trượt chân.
 - Retarget Mixamo, VRM/VRoid (`J_Bip_*`), Character Creator.
 - Xuất GLB kèm nhân vật + skeleton + một hoặc nhiều animation.
@@ -64,20 +70,11 @@ Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt the
 ### AI & tự động hoá
 - AI Copilot offline NLP + tùy chọn Gemini/OpenAI.
 - **Cầu nối tool-calling additive** (`js/ai/agent-tool-bridge.js`): ghép Copilot với **60 tool** của agent API (68 definition, bỏ `exec` và tool chỉ dùng trình duyệt) qua giao thức JSON `{"tool":…,"args":[…]}` — tương thích proxy `/api/ai/chat` hiện tại; executor có `approve()` cho tool phá huỷ, timeout từng tool, giới hạn số bước; `installToolCalling()`/`uninstallToolCalling()` gắn-gỡ **tại runtime, không sửa file dự án**; fallback introspection khi manifest không nạp được. Test: `tests/test_agent_tool_bridge.mjs` (25/25).
-- **Copilot chỉ thao tác cảnh, không sửa dự án** (`js/ai/copilot-runtime.js` + `copilot-exec-worker.js`): code AI-generated và STEM demo chạy trong dedicated module Worker với scene mirror Three.js, CSP hạn chế, capability denial, timeout/cancellation và live-command allowlist; parent kiểm tra URL asset, giới hạn payload, phát hiện xung đột scene/camera, áp diff transaction và gộp mỗi lượt thành một bước undo. `agent.exec` dùng Worker riêng với CSP/global bị chặn. Static guard vẫn được chạy trước Worker nhưng không còn được coi là ranh giới bảo mật chính. Test: guard **26/26**, Copilot Worker **20/20**, `agent.exec` isolation **13/13**, P1 Hardening **15/15**, browser **43/43**, production `dist/` **9/9**. Đây là kiểm soát rủi ro, không phải tuyên bố chống lại mọi exploit arbitrary-code.
-- **Khởi động nhanh hơn**: ShareDialog + `embed-core` (~193 KB gzip) chỉ nạp khi mở Share; server chỉ import MediaPipe/`mocap_engine` ở lần gọi `/api/mocap/*` đầu tiên → import server **2,52 s → 0,65 s**, mocap vẫn khởi tạo đúng (2,6 s) khi cần.
+- **Copilot chỉ thao tác cảnh, không sửa dự án** (`js/ai/copilot-runtime.js` + `copilot-exec-worker.js`): mã do Copilot tạo chạy trong dedicated module Worker với scene mirror Three.js, CSP hạn chế, capability denial, timeout/cancellation và live-command allowlist; parent kiểm tra URL asset, giới hạn payload, phát hiện xung đột scene/camera, áp diff transaction và gộp mỗi lượt thành một bước undo. `agent.exec` dùng Worker riêng với CSP/global bị chặn. Static guard vẫn được chạy trước Worker nhưng không còn được coi là ranh giới bảo mật chính. Test: guard **26/26**, Copilot Worker **20/20**, `agent.exec` isolation **13/13**, P1 Hardening **15/15**, browser **43/43**, production `dist/` **9/9**. Đây là kiểm soát rủi ro, không phải tuyên bố chống lại mọi exploit arbitrary-code.
+- ShareDialog và `embed-core` chỉ nạp khi mở Share.
 - **Live scene digest** (`js/ai/scene-digest.js`): trước mỗi lượt, Copilot nhận bản tóm tắt cảnh thật (hierarchy, số object/mesh/group/light/camera, tổng tam giác/đỉnh, skinned/bones, material, animation clip, selection) trong ngân sách ~1.600 ký tự — thay cho cờ boolean cố định — kèm chỉ dẫn “build ON these objects”; object không tên nhận nhãn ổn định `Mesh#n`/`Group#n`. Test: `tests/test_scene_digest.mjs` (14/14).
 - Prefab library: lắp nhân vật/cảnh GLB thay vì chỉ ghép primitive.
-- Hunyuan3D Image-to-3D, hỗ trợ provider cloud bên cạnh Gradio.
 - Agent/MCP/CLI: `server.py`, `studio_mcp.py`, `studio-cli.py`, `js/agent/*`.
-
-### Giáo trình STEM & Giáo viên AI 1-1 (4.1)
-- Mở: Help → **Giáo trình STEM & Giáo viên 1-1** hoặc dock tab **Giáo trình STEM (1-1)**.
-- 6 bài theo lộ trình Blender: điều hướng khung nhìn → Object Mode (G/R/S, Shift+D) → Edit Mode (Extrude/Inset/Bevel) + PBR → Modifiers/Boolean → Sculpt + ánh sáng studio → Rig/Mocap/Timeline → Physics + xuất GLB.
-- Mỗi bước có `expectedAction`: tutor nhận diện thao tác thật (orbit, add mesh, transform commit, Tab/Edit, extrude, gắn modifier, thêm đèn, keyframe/play, physics) và tự tick ✓ + chuyển bước.
-- Chấm điểm tự động thang 100 dựa trên hình học thật của cảnh (topology, PBR, đèn, modifier, animation, physics) và **chỉ mã đã thực thi**, không chấm chữ gõ dở trong editor; XP lưu localStorage.
-- Con trỏ giáo viên 44px không đè nút mục tiêu và tự né chuột; HUD lời giảng thu gọn được; giọng Việt qua `/api/tts` (prefetch) với fallback Web Speech.
-- **Live voice hands-free** (`js/education/stem-voice-session.js` + nút `#stem-mic-btn`): nghe liên tục bằng Web Speech API, tự gửi câu hỏi sau ~1,1 s ngừng nói, **ngắt lời giáo viên (barge-in)** khi học sinh nói chen, tự khởi động lại phiên khi Chrome kết thúc, có wake word tuỳ chọn (`wakeWord`, ví dụ “thầy ơi”), báo lỗi micro rõ ràng (`E_UNSUPPORTED`, `E_MIC_DENIED`, `E_SUBMIT`). Câu trả lời có **timeout 9 s** rồi tự rơi về coach offline nên phiên không bao giờ treo ở “Đang xử lý…”. Echo guard chặn lệnh điều hướng bị nhận nhầm từ tiếng loa (ví dụ “xem lại” → “quay lại”) nhưng vẫn nhận “khoan đã”/“tiếp tục” thật. Test: `tests/test_stem_voice_session.mjs` (**20/20**).
 
 ### Vật lý
 - Rapier WASM, fixed-step 60 Hz, deterministic.
@@ -113,9 +110,7 @@ Studio 3D/AI và Video-to-3D Motion Capture chạy 100% trên trình duyệt the
 ### Cloud Studio
 - **File → Cloud / Tài khoản…**: đăng nhập, lưu/mở/xoá dự án, xem credit, nạp tiền.
 - BFF same-origin `/api/cloud/*`; service key chỉ ở server.
-- Provider `local` (SQLite + filesystem, dev) hoặc `supabase`.
-- Credit server-authoritative: tặng 100, lưu dự án 1 credit, upload GLB 5 credit.
-- Thanh toán SePay VietQR và LemonSqueezy; webhook xác thực chữ ký và chống ghi trùng.
+- Cloudflare Edge xử lý tài khoản, dự án và thanh toán. Bản beta mặc định tắt thu phí.
 
 ### Năng lực bổ sung (Wave 0–4C, 11/2026)
 - **Lưu trữ Wave 0:** `js/core/blob-store.js` (OPFS/IndexedDB), `data-blocks.js`, autosave cuộn, migration schema lên v5, file dự án **`.wbs` (ZIP)** đóng gói cả texture/asset.
@@ -150,12 +145,11 @@ js/cloud/                   CloudClient
 js/agent/                   agent API/tools/tutorial
 js/render/                  raster renderer, post-processing, video export (WebCodecs),
                             path tracing, Rust render bridge, procedural HDRI/textures
-js/education/               STEM curriculum + tutor UI
 crates/                     Rust WASM kernels: mesh_kernel, video_kernel,
                             render_kernel, mocap_kernel (+ native rk_cli)
 scripts/                    build_studio_catalog.py, blend_to_glb.py, user-journey tests
-cloud/                      BFF: config, auth, store, billing, Supabase
-server.py                   HTTP 8080 + WebSocket 8082 + API/BFF
+cloudflare/                 Edge Worker, auth, store, billing, Supabase
+server.py                   HTTP 8080 + WebSocket 8082 + API cục bộ
 vendor/                     three r160, Rapier WASM, MediaPipe WASM
 tests/                      68 nhóm trong run_all.sh + 14 browser suite
 ```
@@ -164,16 +158,17 @@ tests/                      68 nhóm trong run_all.sh + 14 browser suite
 - **Cảnh đang mở**: bộ nhớ Three.js (`SceneManager`).
 - **Autosave**: IndexedDB key `web-blender-studio/drafts/current`.
 - **File dự án**: JSON schema v5 tải xuống hoặc lưu Cloud; gói `.wbs` có thể chứa thêm texture/asset.
-- **Cloud local**: `cloud_data/` (SQLite + file GLB), đã gitignore.
+- **Cloud** — Supabase và R2 qua Cloudflare Edge.
 - **Chia sẻ tự chứa**: fragment URL `#z=`, không lên server.
 - **Cấu hình vật lý**: `object.userData.physics`.
-- **Cấu hình AI/Cloud**: `ai_config.json`, `cloud_config.json` (không commit).
+- **Cấu hình AI cục bộ** — Giữ `ai_config.json` ngoài Git.
 
 ## Cài đặt
 
-Yêu cầu Python 3.11 cho MediaPipe server (trình duyệt không cần):
+Dùng Python 3.11 cho máy chủ cục bộ và MCP. Dùng Node.js 24 cho build và kiểm thử.
 
 ```bash
+npm ci
 python3.11 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python server.py
@@ -183,22 +178,9 @@ Mở `http://localhost:8080`.
 
 Sau khi cập nhật `server.py`, hãy khởi động lại tiến trình server. Nếu Copilot báo `requires the isolated Worker CSP`, response Worker đang thiếu header bảo mật — thường là vì server đang chạy bản cũ; không nên tắt sandbox để bỏ qua lỗi.
 
-Mocap mặc định dùng WASM trong trình duyệt. Chỉ chọn “Server (Python MediaPipe)” khi cần dùng `mocap_engine.py`.
-
 ### Cloud (tuỳ chọn)
 
-```bash
-cp cloud_config.example.json cloud_config.json
-```
-
-Đặt `session_secret` ≥ 32 byte, sau đó chạy lại server. Các provider và webhook:
-
-- `local`: dev login chỉ chấp nhận loopback; dữ liệu ở `cloud_data/`.
-- `supabase`: điền `url`, `anon_key`, `service_key`, rồi chạy `cloud/supabase_schema.sql`. Schema đã được áp **live trên Supabase `fpkhjitqzieqofcviyqi`**: bucket `shared-models` và `studio-projects` ở chế độ **private**, bật Storage RLS (0 policy client), thu hồi quyền trực tiếp bảng và toàn bộ 8 RPC (gồm `cloud_reserve_asset` nguyên tử) khỏi `anon`/`authenticated`, `supabase db advisors` đạt 0 cảnh báo. Test Cloud cục bộ **49/49**; staging Cloudflare Worker đang kết nối trực tiếp tới project Supabase này (`cloud: true` trên `/healthz`).
-- SePay: `/api/cloud/webhook/sepay`.
-- LemonSqueezy: `/api/cloud/webhook/lemonsqueezy`, redirect `/?cloud=paid&code=…`.
-
-Không có `cloud_config.json` thì Cloud tắt nhưng editor và Share tự chứa vẫn hoạt động.
+`server.py` phục vụ editor, mocap trong trình duyệt và chia sẻ tự chứa. Cloud, đăng nhập và thanh toán chỉ chạy trên Cloudflare Edge. Xem [Worker](cloudflare/worker.js) và [schema Supabase](cloudflare/supabase_schema.sql).
 
 ### Chạy trong LAN
 
@@ -253,10 +235,7 @@ Kết quả đo 27/11/2026: bản đầy đủ `dist/` **79,7 MB / 134 file**, 0
 bash tests/run_all.sh
 ```
 
-**Kết quả gate 28/11/2026 (`v0.9.0-beta.2`):**
-- `bash tests/run_all.sh --fast` thoát mã **0** (Python **124/124**, Cloud **49/49**, agent bridge **16/16**, Rust **47/47**, Godot/Blender import PASS, P1 Hardening **15/15**, Beta Motion/Telemetry **8/8**, Cloudflare Worker **14/14**, Copilot Worker **20/20**, `agent.exec` isolation **13/13**, Hunger Skills **16/16**, guard **26/26**).
-- CI Linux `npm run test:browser` đạt **14/14 suite / 208 kiểm tra**; pathtrace **18/18 trong 443,2 s** trên SwiftShader, 0 blocked, 0 uncaught. Local pathtrace **18/18 trong 38,5 s**.
-- `npm run test:dist` đạt **9/9** (`dist/` 79,7 MB / 134 file).
+Chạy riêng `npm run test:fast`, `npm run test:browser` và `npm run test:dist` để khoanh vùng lỗi. Bộ kiểm tra chung đối chiếu các tệp `tests/test_*.mjs` với danh sách lệnh. Cần Chrome hoặc Chromium cho hai bước cuối. Xem kết quả mới nhất trong [AUDIT.md](AUDIT.md).
 
 **Các nhóm test trọng tâm chạy riêng:**
 
@@ -267,9 +246,11 @@ node --import ./tests/three-resolve-hooks.mjs tests/test_copilot_worker.mjs  # 2
 node tests/test_agent_exec_isolation.mjs                                     # 13/13 — capability denial trong Worker
 node --import ./tests/three-resolve-hooks.mjs tests/test_p1_hardening.mjs    # 15/15 — P1 transaction, addCamera, batchToInstances, lease, export cancel
 node --import ./tests/three-resolve-hooks.mjs tests/test_beta_motion_telemetry.mjs # 8/8 — Telemetry, Sentry v7 forwarder, 3 templates, CDN
-.venv/bin/python -m unittest discover -s tests -p 'test_cloud.py'            # 49/49 — private Storage/signed URL/atomic quota/refund ordering
-node tests/run_browser_suites.mjs                                            # 14/14 suite / 208 kiểm tra
-node tests/test_dist_production.mjs --build                                  # build + 9/9 production checks
+.venv/bin/python -m unittest tests/test_security.py
+node --import ./tests/three-resolve-hooks.mjs tests/test_track2_data_integrity.mjs
+node --import ./tests/three-resolve-hooks.mjs tests/test_cad_roundtrip.mjs
+node tests/run_browser_suites.mjs
+node tests/test_dist_production.mjs --build
 ```
 
 Các test cục bộ bổ trợ nhưng không thay thế nghiệm thu môi trường thật: SePay/LemonSqueezy webhook, OAuth/Reset Password, auto-deploy token và KPI người dùng thật. Sentry staging đã được nghiệm thu riêng; telemetry hiện chưa có session người dùng thật.
@@ -277,14 +258,14 @@ Các test cục bộ bổ trợ nhưng không thay thế nghiệm thu môi trư�
 Browser suite (cần server chạy):
 
 ```text
-http://127.0.0.1:8080/tests/browser-suite.html        43 test
-http://127.0.0.1:8080/tests/interaction-suite.html    50 test
+http://127.0.0.1:8080/tests/browser-suite.html        48 test
+http://127.0.0.1:8080/tests/interaction-suite.html    48 test
 http://127.0.0.1:8080/tests/embed-suite.html           6 test
 http://127.0.0.1:8080/tests/mocap-suite.html          15 test
-http://127.0.0.1:8080/tests/cloud-suite.html          11 test
+http://127.0.0.1:8080/tests/cloud-suite.html           5 test
 http://127.0.0.1:8080/tests/pathtrace-suite.html      18 test GPU/UI
 http://127.0.0.1:8080/tests/webcodecs-suite.html      11 test
-http://127.0.0.1:8080/tests/geometry-worker-suite.html 8 test
+http://127.0.0.1:8080/tests/geometry-worker-suite.html 9 test
 http://127.0.0.1:8080/tests/asset-suite.html          10 test
 http://127.0.0.1:8080/tests/character-suite.html      11 test
 http://127.0.0.1:8080/tests/render-suite.html          5 test
@@ -300,21 +281,20 @@ Browser suite cần tab hiển thị để `requestAnimationFrame` chạy. Khi c
 - **Mã nguồn beta.2 đã GO Phase 2:** `main` HEAD `662e5bb`, tag `v0.9.0-beta.2`, CI required 3/3 xanh; browser 14/14 suite / 208 checks và production `dist/` 9/9.
   - **Staging beta.1 vẫn khỏe:** `https://hunger-studio-staging.hunger-studio-vn.workers.dev` — Cloudflare Workers Edge, R2 CDN (`hunger-assets`, giảm `dist/` từ 79,7 MB xuống 14,6 MB), Supabase production (`fpkhjitqzieqofcviyqi` với private Storage RLS + 8 RPC + 0 advisor), Durable Objects bridge, Edge Telemetry (`/api/telemetry/event` HTTP 202 + `/api/telemetry/summary`), **Sentry error monitoring live** (`sentryConfigured: true`, event `6b15fd458d6ead23dc4e005b4c1931da`), landing `/motion`, workspace Motion lazy-load và 3 template Unity/VRM/TikTok.
   - **GitHub & Protected `main`:** `https://github.com/hueotran80-alt/hunger-studio` — `enforce_admins: true`, `strict: true`, yêu cầu PR và 3 required CI checks, chặn force push & xoá nhánh.
-  - **Beta.2 chưa deploy:** thiếu `CLOUDFLARE_API_TOKEN` nên workflow skip auto-deploy; `/healthz` staging vẫn báo beta.1. Không tuyên bố beta.2 đã live cho tới khi deploy và smoke lại.
+  - **Beta.2 chưa deploy:** cần `CLOUDFLARE_API_TOKEN` để workflow Staging/Release thực thi và xác minh `/healthz` trả đúng `hunger-motion@0.9.0-beta.2` (hiện từ chối báo xanh giả nếu thiếu token); `/healthz` staging vẫn báo beta.1 cho tới khi deploy và smoke lại.
 - **Chưa cấu hình trước GA thu phí (Phase 2+):**
   - **Thanh toán SePay/LemonSqueezy & Auth SaaS:** Edge đang để `freeMode: true` (`billingEnabled: false`), chưa nạp secret webhook thật (còn edge refund external-ID-only), chưa có OAuth Google/GitHub và Reset Password riêng.
-  - **Image-to-3D (Hunyuan3D):** đang ở chế độ bảo trì trên Cloudflare Edge (`mode: "maintenance"`) cho tới khi gắn Cloud 3D provider API trả phí hoặc `API_ORIGIN`.
 - **Hạn chế kỹ thuật còn lại:**
   - Vẫn còn nhiều biến toàn cục `window.*` trong lớp tương thích dev; BVH/CSG mesh lớn (>20.000 tam giác) đã chạy Web Worker, nhưng các thao tác Edit/Sculpt khác vẫn trên một luồng CPU.
   - Joint Fixed/Revolute có motor/giới hạn góc; chưa chỉnh điểm neo sau tạo, chưa có soft body, cloth hoặc weather.
   - Link chia sẻ tự chứa `#z=` giới hạn ~96 KB sau nén; cảnh lớn dùng Cloud Share qua R2/Supabase.
-  - Đã có `LICENSE`, `PRIVACY.md` (đã điền email liên hệ `hueotran80@gmail.com`), `TERMS.md`, `THIRD_PARTY_LICENSES.md` và `Mannequin_CC0.glb`/`Bot_CC0.glb` sạch bản quyền cho `dist/`; một số asset dev cũ ngoài `dist/` (`Michelle.glb`, cathedral, tượng) vẫn bị loại bởi `asset-ship-policy.json` (`requireCommercialSafe: true`).
+  - Phạm vi tài sản phát hành nằm trong [chính sách đóng gói](assets/asset-ship-policy.json) và [danh sách giấy phép](THIRD_PARTY_LICENSES.md).
   - `Dockerfile` đã có sẵn trong repo nhưng chưa chạy `docker build` trên Docker host thật.
 
 ## Còn lại trong roadmap
 
-- **Chuẩn bị GA thu phí (Phase 2+):** bật SePay/LemonSqueezy live (`freeMode: false`), xử lý edge refund external-ID-only, bổ sung Google/GitHub OAuth + Reset Password, mở lại Image-to-3D qua Cloud 3D API.
-- **Tối ưu & mở rộng sản phẩm:** nén GLB export (Meshopt/Draco/KTX2), SSE streaming cho AI Copilot, seed mẫu Community, Teacher Dashboard cloud cho STEM, soft body / cloth / weather, giảm phụ thuộc `window.*`.
+- **Chuẩn bị GA thu phí (Phase 2+):** bật SePay/LemonSqueezy live (`freeMode: false`), xử lý edge refund external-ID-only, bổ sung Google/GitHub OAuth + Reset Password.
+- **Tối ưu & mở rộng sản phẩm:** nén GLB export (Meshopt/Draco/KTX2), SSE streaming cho AI Copilot, seed mẫu Community, soft body / cloth / weather, giảm phụ thuộc `window.*`.
 - Đóng gói desktop Tauri **không thuộc lộ trình thương mại**; không thực hiện trừ khi có yêu cầu riêng.
 
 ## Tài liệu

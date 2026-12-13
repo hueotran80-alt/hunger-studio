@@ -20,19 +20,12 @@ FAKE_HF = "hf_FAKEhuggingfacetoken0123456789abcdef"
 
 
 def load_server():
-    """Import server.py with websockets/mocap/hunyuan stubbed out."""
+    """Import server.py with websockets stubbed out."""
     websockets_stub = types.ModuleType("websockets")
     websockets_stub.serve = lambda *a, **k: None
-    mocap_stub = types.ModuleType("mocap_engine")
-    mocap_stub.MEDIAPIPE_AVAILABLE = False
-    mocap_stub.mocap_engine = None
-    hunyuan_stub = types.ModuleType("hunyuan3d_engine")
-    hunyuan_stub.hunyuan_engine = None
 
     with patch.dict(sys.modules, {
         "websockets": websockets_stub,
-        "mocap_engine": mocap_stub,
-        "hunyuan3d_engine": hunyuan_stub,
     }):
         spec = importlib.util.spec_from_file_location("studio_server_under_test", ROOT / "server.py")
         module = importlib.util.module_from_spec(spec)

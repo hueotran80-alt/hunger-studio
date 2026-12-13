@@ -4,8 +4,8 @@
  *
  * Runs full-body motion capture entirely in the browser: no Python, no
  * GPU-server bill. The heavy post-processing (1-Euro filter, bone lengths,
- * metric root trajectory, foot-lock IK) lives in `mocap-filters.js` and is
- * shared with the server pipeline so both produce the same frame schema.
+ * metric root trajectory, foot-lock IK) runs natively in `mocap_kernel.wasm`
+ * via `mocap-kernel-bridge.js`.
  *
  * The MediaPipe runtime is loaded lazily (only when tracking starts) so the
  * editor keeps working offline-on-localhost with the Python fallback.
@@ -14,7 +14,7 @@
  *   window.MEDIAPIPE_CONFIG = { cdnBase, wasmBase, modelUrl, delegate }
  */
 
-import { processJointSeries, applyFootLock, SKELETON_JOINTS } from './mocap-filters.js';
+import { SKELETON_JOINTS, median as medianOf } from './mocap-math.js';
 import { CameraMotionEstimator } from './camera-motion.js';
 import { openVideoFrameStream, isWebCodecsSupported } from './video-decoder.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
@@ -59,7 +59,7 @@ export const DEFAULT_MEDIAPIPE_CONFIG = Object.freeze({
   localWasmBase: '/vendor/mediapipe/wasm',
   localModel: '/models/pose_landmarker_full.task',
   localModels: Object.freeze({
-    heavy: '/models/pose_landmarker_heavy.task',
+    heavy: null, // Stream heavy tier from CDN to keep repo & dist lightweight
     full: '/models/pose_landmarker_full.task',
     lite: '/models/pose_landmarker_lite.task',
   }),
@@ -1502,63 +1502,51 @@ export class BrowserMocapEngine {
       }
     }
 
-    await initMocapKernel().catch(() => false);
+    if (!Array.isArray(jointSeries) || jointSeries.length === 0) {
+      throw new Error('[BrowserMocap] No pose frames detected in video.');
+    }
 
-    // Always produce immutable unlocked frames first so Re-Apply & Foot-Lock toggles
-    // never double-mutate or permanently lose unlocked motion.
-    let rawMocapFrames = null;
-    let frames = null;
-    let locked = { left: 0, right: 0 };
-    let footLockFlags = null;
+    await initMocapKernel().catch(() => false);
+    if (!isMocapKernelReady()) {
+      throw new Error('[BrowserMocap] WebAssembly mocap_kernel.wasm is required.');
+    }
 
     const camSeriesResolved = Array.isArray(options.cameraMotionSeries)
       ? options.cameraMotionSeries
       : (hasAnyCamMotion ? cameraMotionSeries : null);
 
-    if (isMocapKernelReady()) {
-      const wasmRaw = processJointsWasm(jointSeries, {
-        fps: sampleFps,
-        times,
-        hip2dSeries,
-        visibilities: jointVisSeries,
-        landmarks2D,
-        cameraMotionSeries: camSeriesResolved,
-        videoWidth: vw,
-        videoHeight: vh,
-        aspectRatio,
-        temporalLifting: options.temporalLifting !== false,
-        footLock: false,
-        occlusionStrength: num(options.occlusionStrength, 0.92),
-        sgPasses: Math.max(0, Math.round(num(options.sgPasses, 1))),
-      });
-      if (wasmRaw && Array.isArray(wasmRaw.frames)) {
-        rawMocapFrames = wasmRaw.frames;
-        frames = rawMocapFrames;
-        if (footLock) {
-          const wasmLock = applyFootLockWasm(rawMocapFrames, {
-            fps: sampleFps,
-            visSeries: jointVisSeries,
-          });
-          if (wasmLock) {
-            frames = wasmLock.frames;
-            locked = wasmLock.locked;
-            footLockFlags = wasmLock.flags;
-          }
-        }
-      }
+    const wasmRaw = processJointsWasm(jointSeries, {
+      fps: sampleFps,
+      times,
+      hip2dSeries,
+      visibilities: jointVisSeries,
+      landmarks2D,
+      cameraMotionSeries: camSeriesResolved,
+      videoWidth: vw,
+      videoHeight: vh,
+      aspectRatio,
+      temporalLifting: options.temporalLifting !== false,
+      footLock: false,
+      occlusionStrength: num(options.occlusionStrength, 0.92),
+      sgPasses: Math.max(0, Math.round(num(options.sgPasses, 1))),
+    });
+    if (!wasmRaw || !Array.isArray(wasmRaw.frames)) {
+      throw new Error('[BrowserMocap] mocap_kernel.wasm failed to process joint frames.');
     }
 
-    if (!rawMocapFrames) {
-      rawMocapFrames = processJointSeries(jointSeries, {
+    const rawMocapFrames = wasmRaw.frames;
+    let frames = rawMocapFrames;
+    let locked = { left: 0, right: 0 };
+    let footLockFlags = null;
+    if (footLock) {
+      const wasmLock = applyFootLockWasm(rawMocapFrames, {
         fps: sampleFps,
-        times,
-        hip2dSeries,
+        visSeries: jointVisSeries,
       });
-      frames = rawMocapFrames;
-      if (footLock) {
-        const result = applyFootLock(rawMocapFrames, { fps: sampleFps });
-        frames = result.frames;
-        locked = result.locked;
+      if (wasmLock) {
+        frames = wasmLock.frames;
+        locked = wasmLock.locked;
+        footLockFlags = wasmLock.flags;
       }
     }
 
@@ -1569,7 +1557,7 @@ export class BrowserMocapEngine {
     return {
       success: true,
       engine: 'browser-wasm',
-      kernelEngine: isMocapKernelReady() ? 'rust-wasm' : 'js',
+      kernelEngine: 'rust-wasm',
       modelTier: this._activeModelTier || String(options.modelTier || this.config.modelTier || 'full'),
       fps: Number(sampleFps.toFixed(3)),
       videoFps: fps,

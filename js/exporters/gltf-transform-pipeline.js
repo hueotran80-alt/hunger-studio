@@ -1,0 +1,119 @@
+/**
+ * Production glTF-Transform + meshoptimizer pipeline (zero DOM dependencies).
+ * Provides lossless/quantized deduplication, pruning, meshopt compression,
+ * and optional mesh simplification for GLB exports & project assets.
+ * File: js/exporters/gltf-transform-pipeline.js
+ */
+import { WebIO } from '@gltf-transform/core';
+import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
+import { dedup, prune, quantize, meshopt, simplify } from '@gltf-transform/functions';
+import { MeshoptEncoder } from 'meshoptimizer/encoder';
+import { MeshoptDecoder } from 'meshoptimizer/decoder';
+import { MeshoptSimplifier } from 'meshoptimizer/simplifier';
+
+function _toUint8Array(input) {
+  if (input instanceof Uint8Array) return input;
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  throw new TypeError('optimizeGlbWithTransform expects ArrayBuffer or TypedArray');
+}
+
+/**
+ * Create a browser/Node compatible glTF-Transform WebIO instance
+ * pre-configured with ALL_EXTENSIONS + MeshoptDecoder/MeshoptEncoder.
+ * @returns {Promise<WebIO>}
+ */
+export async function createGlbWebIO() {
+  await Promise.all([
+    MeshoptDecoder.ready,
+    MeshoptEncoder.ready,
+  ]);
+  const io = new WebIO().registerExtensions(ALL_EXTENSIONS);
+  io.registerDependencies({
+    'meshopt.decoder': MeshoptDecoder,
+    'meshopt.encoder': MeshoptEncoder,
+  });
+  return io;
+}
+
+/**
+ * Optimize a binary GLB buffer using @gltf-transform + meshoptimizer.
+ * @param {ArrayBuffer|Uint8Array} arrayBuffer
+ * @param {object} [options]
+ * @param {boolean} [options.dedup=true]
+ * @param {boolean} [options.prune=true]
+ * @param {boolean} [options.quantize=true]
+ * @param {boolean} [options.meshopt=true]
+ * @param {'medium'|'high'} [options.meshoptLevel='medium']
+ * @param {number|null} [options.simplifyRatio=null]
+ * @param {number} [options.simplifyError=0.001]
+ * @param {boolean} [options.keepSparse=false]
+ * @returns {Promise<{ buffer: ArrayBuffer, stats: { rawBytes: number, compressedBytes: number, savingsPct: number, extensionsUsed: string[] } }>}
+ */
+export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
+  const {
+    dedup: doDedup = true,
+    prune: doPrune = true,
+    quantize: doQuantize = true,
+    meshopt: doMeshopt = true,
+    meshoptLevel = 'medium',
+    simplifyRatio = null,
+    simplifyError = 0.001,
+    keepSparse = false,
+  } = options || {};
+
+  const rawView = _toUint8Array(arrayBuffer);
+  const rawBytes = rawView.byteLength;
+  const io = await createGlbWebIO();
+  const doc = await io.readBinary(rawView);
+
+  if (!keepSparse) {
+    for (const acc of doc.getRoot().listAccessors()) {
+      if (acc.getSparse?.()) acc.setSparse(false);
+    }
+  }
+
+  const transforms = [];
+  if (doDedup) transforms.push(dedup());
+  if (doPrune) transforms.push(prune({ keepAttributes: true }));
+
+  if (Number.isFinite(simplifyRatio) && simplifyRatio > 0 && simplifyRatio < 1) {
+    await MeshoptSimplifier.ready;
+    transforms.push(simplify({
+      simplifier: MeshoptSimplifier,
+      ratio: simplifyRatio,
+      error: Math.max(1e-5, Number(simplifyError) || 0.001),
+    }));
+  }
+
+  if (doQuantize) {
+    transforms.push(quantize());
+  }
+
+  if (doMeshopt) {
+    transforms.push(meshopt({
+      encoder: MeshoptEncoder,
+      level: meshoptLevel === 'high' ? 'high' : 'medium',
+    }));
+  }
+
+  if (transforms.length > 0) {
+    await doc.transform(...transforms);
+  }
+
+  const outBytes = await io.writeBinary(doc);
+  const buffer = outBytes.buffer.slice(outBytes.byteOffset, outBytes.byteOffset + outBytes.byteLength);
+  const compressedBytes = buffer.byteLength;
+  const savingsPct = rawBytes > 0 ? ((rawBytes - compressedBytes) / rawBytes) * 100 : 0;
+  const extensionsUsed = doc.getRoot().listExtensionsUsed().map((ext) => ext.extensionName);
+
+  return {
+    buffer,
+    stats: {
+      rawBytes,
+      compressedBytes,
+      savingsPct,
+      extensionsUsed,
+    },
+  };
+}

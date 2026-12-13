@@ -25,6 +25,15 @@ import { serializeScenePaintStacksSync, restoreScenePaintStacksSync } from '../c
 import { hydrateMaterialShaderGraphs } from '../core/shader-compiler-three.js';
 import { getShaderGraphForMaterial, evaluateShaderBytecodeCPU } from '../core/shader-graph.js';
 import { exportSceneToFBX } from '../animation/fbx-exporter.js';
+import {
+  collectVRMRoots,
+  prepareVRMExportMaterials,
+  bakeVRMNormalizedToRawTrack,
+} from '../animation/vrm-adapter.js';
+import {
+  withGLTFLoader,
+  finalizeLoadedGLTF,
+} from '../core/gltf-loader-factory.js';
 import { ThreeMFExporter } from './threemf-exporter.js';
 import { ensureBVH } from '../core/bvh-accelerator.js';
 import { indexGeometry } from '../core/geometry/parametric-cad.js';
@@ -373,11 +382,13 @@ export class StudioExporter {
     const savedLods = lodMgr?.forceLOD0 ? lodMgr.forceLOD0(root) : [];
     const instSys = this._engine?.instancingSystem || (typeof window !== 'undefined' ? window.instancingSystem : null);
     instSys?.prepareForExport?.(root, mode);
+    const restoreVrmMaterials = (mode === 'gltf' || mode === 'fbx') ? prepareVRMExportMaterials(root) : null;
 
     let restored = false;
     return () => {
       if (restored) return;
       restored = true;
+      try { restoreVrmMaterials?.(); } catch (_) {}
       instSys?.restoreAfterExport?.();
       if (savedLods?.length && lodMgr?.restoreLODs) lodMgr.restoreLODs(savedLods);
       for (let i = strippedPreMaps.length - 1; i >= 0; i -= 1) {
@@ -438,22 +449,71 @@ export class StudioExporter {
     }
   }
 
-  _encodeNumbers(values) {
-    const float = values instanceof Float32Array ? values : Float32Array.from(values || []);
-    const bytes = new Uint8Array(float.buffer, float.byteOffset, float.byteLength);
+  _bytesToBase64(bytes) {
     let binary = '';
     const chunk = 0x8000;
     for (let i = 0; i < bytes.length; i += chunk) {
       binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
     }
-    return { __f32: true, count: float.length, data: btoa(binary) };
+    return btoa(binary);
+  }
+
+  _base64ToBytes(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  _encodeNumbers(values) {
+    const float = values instanceof Float32Array ? values : Float32Array.from(values || []);
+    if (float.length >= 64) {
+      let nonZero = 0;
+      for (let i = 0; i < float.length; i += 1) {
+        if (float[i] !== 0) nonZero += 1;
+      }
+      if (nonZero * 2 < float.length) {
+        const idxArr = new Uint32Array(nonZero);
+        const valArr = new Float32Array(nonZero);
+        let w = 0;
+        for (let i = 0; i < float.length; i += 1) {
+          const v = float[i];
+          if (v !== 0) {
+            idxArr[w] = i;
+            valArr[w] = v;
+            w += 1;
+          }
+        }
+        return {
+          __f32: true,
+          sparse: true,
+          count: float.length,
+          idx: this._bytesToBase64(new Uint8Array(idxArr.buffer, idxArr.byteOffset, idxArr.byteLength)),
+          data: this._bytesToBase64(new Uint8Array(valArr.buffer, valArr.byteOffset, valArr.byteLength)),
+        };
+      }
+    }
+    const bytes = new Uint8Array(float.buffer, float.byteOffset, float.byteLength);
+    return { __f32: true, count: float.length, data: this._bytesToBase64(bytes) };
   }
 
   _decodeNumbers(field) {
     if (!field || !field.__f32 || typeof field.data !== 'string') return field;
-    const binary = atob(field.data);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    if (field.sparse === true && typeof field.idx === 'string') {
+      const idxBytes = this._base64ToBytes(field.idx);
+      const valBytes = this._base64ToBytes(field.data);
+      const indices = new Uint32Array(idxBytes.buffer, idxBytes.byteOffset, Math.floor(idxBytes.byteLength / 4));
+      const vals = new Float32Array(valBytes.buffer, valBytes.byteOffset, Math.floor(valBytes.byteLength / 4));
+      const total = Number.isFinite(field.count) ? field.count : 0;
+      const out = new Array(total).fill(0);
+      const len = Math.min(indices.length, vals.length);
+      for (let i = 0; i < len; i += 1) {
+        const pos = indices[i];
+        if (pos < total) out[pos] = vals[i];
+      }
+      return out;
+    }
+    const bytes = this._base64ToBytes(field.data);
     return Array.from(new Float32Array(bytes.buffer));
   }
 
@@ -2129,7 +2189,9 @@ export class StudioExporter {
    * @param {Array<THREE.AnimationClip>} [options.animations] - Explicit animations
    * @param {boolean} [options.embedImages=true] - Embed textures
    * @param {boolean} [options.onlyVisible=true] - Export only visible objects
-   * @returns {Promise<{blob: Blob, buffer?: ArrayBuffer, json?: string, filename: string}>}
+   * @param {'none'|'quantize'|'quantize_webp'} [options.compression='none'] - Client-side GLB compression mode
+   * @param {number} [options.webpQuality=0.85] - WebP quality (0..1) when compression === 'quantize_webp'
+   * @returns {Promise<{blob: Blob, buffer?: ArrayBuffer, json?: string, filename: string, compressionStats?: Object}>}
    */
   async exportGLTF(target = null, options = {}) {
     const binary = options.binary !== false;
@@ -2139,6 +2201,8 @@ export class StudioExporter {
     const embedImages = options.embedImages !== false;
     const onlyVisible = options.onlyVisible !== false;
     const quiet = options.quiet === true;
+    const compression = options.compression || 'none';
+    const webpQuality = Number.isFinite(Number(options.webpQuality)) ? Number(options.webpQuality) : 0.85;
 
     // Load Three.js GLTFExporter
     const { GLTFExporter } = await this._loadAddon('exporters/GLTFExporter.js');
@@ -2223,6 +2287,11 @@ export class StudioExporter {
       };
       collectNodePaths(exportTarget, '', '');
 
+      const vrmRoots = collectVRMRoots(exportTarget);
+      if (vrmRoots.length > 0 && clips.length > 0) {
+        clips = clips.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
+      }
+
       exportableClips = clips
         .map((clip) => {
           const tracks = (clip.tracks || []).filter((track) => {
@@ -2285,22 +2354,56 @@ export class StudioExporter {
       try {
         exporter.parse(
           exportTarget,
-          (result) => {
+          async (result) => {
             clearAbort();
             restoreAll();
             if (aborted || signal?.aborted) return;
 
-            if (binary) {
-              const blob = new Blob([result], { type: 'model/gltf-binary' });
-              if (download) this.triggerDownload(blob, filename);
-              if (!quiet) this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
-              resolve({ blob, buffer: result, filename });
-            } else {
-              const jsonStr = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
-              const blob = new Blob([jsonStr], { type: 'model/gltf+json' });
-              if (download) this.triggerDownload(blob, filename);
-              if (!quiet) this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
-              resolve({ blob, json: jsonStr, filename });
+            try {
+              if (binary) {
+                let finalBuf = result;
+                let compressionStats = null;
+                if (compression && compression !== 'none') {
+                  const { compressGlbBuffer } = await import('./glb-compressor.js');
+                  const compressed = await compressGlbBuffer(result, {
+                    quantize: compression === 'quantize' || compression === 'quantize_webp' || compression === 'meshopt' || compression === 'meshopt_webp',
+                    meshopt: compression === 'meshopt' || compression === 'meshopt_webp',
+                    meshoptLevel: options.meshoptLevel || 'medium',
+                    webp: compression === 'quantize_webp' || compression === 'meshopt_webp',
+                    webpQuality,
+                    lossyDataMaps: options.lossyDataMaps === true,
+                  });
+                  if (aborted || signal?.aborted) return;
+                  if (compressed?.buffer) {
+                    finalBuf = compressed.buffer;
+                    compressionStats = compressed.stats || null;
+                  }
+                }
+                const blob = new Blob([finalBuf], { type: 'model/gltf-binary' });
+                if (download) this.triggerDownload(blob, filename);
+                if (!quiet) {
+                  const pctStr = compressionStats?.savingsPct > 0 ? ` · -${compressionStats.savingsPct.toFixed(0)}%` : '';
+                  this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB${pctStr})`, 'success');
+                }
+                if (compressionStats) {
+                  resolve({ blob, buffer: finalBuf, filename, compressionStats });
+                } else {
+                  resolve({ blob, buffer: finalBuf, filename });
+                }
+              } else {
+                const jsonStr = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+                const blob = new Blob([jsonStr], { type: 'model/gltf+json' });
+                if (download) this.triggerDownload(blob, filename);
+                if (!quiet) this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
+                resolve({ blob, json: jsonStr, filename });
+              }
+            } catch (compErr) {
+              if (aborted || signal?.aborted) return;
+              console.error('[StudioExporter] GLB post-processing failed:', compErr);
+              if (!quiet) this.showToast(`glTF export failed: ${compErr.message || compErr}`, 'error');
+              reject(compErr);
+            } finally {
+              restoreAll();
             }
           },
           (error) => {
@@ -3119,6 +3222,10 @@ export class StudioExporter {
         const extracted = this._extractTimelineClip(timeline, exportTarget);
         if (extracted) animations.push(extracted);
       }
+      const vrmRoots = collectVRMRoots(exportTarget);
+      if (vrmRoots.length > 0 && animations.length > 0) {
+        animations = animations.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
+      }
 
       const res = exportSceneToFBX(exportTarget, { ...options, animations });
       const payload = res.format === 'ascii' && res.fbx != null ? res.fbx : res.bytes;
@@ -3224,85 +3331,51 @@ export class StudioExporter {
    * @param {Object} [options]
    */
   async importGLTF(input, options = {}) {
-    const { GLTFLoader } = await this._loadAddon('loaders/GLTFLoader.js');
-    const loader = new GLTFLoader();
-    let dracoLoader = null;
-    try {
-      const { DRACOLoader } = await this._loadAddon('loaders/DRACOLoader.js');
-      dracoLoader = new DRACOLoader();
-      dracoLoader.setDecoderPath(options.dracoDecoderPath || './vendor/three/addons/libs/draco/gltf/');
-      loader.setDRACOLoader(dracoLoader);
-    } catch (_) {
-      // Headless / minimal environment fallback without Draco worker
-    }
-
     let url = null;
     let name = options.name || 'Imported_GLTF';
+    const isBlobInput = input instanceof File || input instanceof Blob;
+    const isBufferInput = input instanceof ArrayBuffer || input instanceof Uint8Array;
 
-    if (input instanceof File || input instanceof Blob) {
+    if (isBlobInput) {
       name = input.name || name;
       url = URL.createObjectURL(input);
     } else if (typeof input === 'string') {
       url = input;
       name = input.split('/').pop() || name;
-    } else if (input instanceof ArrayBuffer || input instanceof Uint8Array) {
-      const ab = input instanceof Uint8Array
-        ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
-        : input;
-      return new Promise((resolve, reject) => {
-        loader.parse(
-          ab,
-          '',
-          (gltf) => {
-            dracoLoader?.dispose();
-            const loadedScene = gltf.scene || gltf.scenes[0];
-            const vrmExt = gltf.parser?.json?.extensions?.VRM || gltf.parser?.json?.extensions?.VRMC_vrm || null;
-            if (loadedScene && vrmExt) {
-              loadedScene.userData = loadedScene.userData || {};
-              loadedScene.userData.isVRM = true;
-              loadedScene.userData.vrmMetadata = vrmExt.meta || null;
-            }
-            const root = this._integrateImportedObject(loadedScene, name, gltf.animations);
-            resolve(root);
-          },
-          (err) => {
-            dracoLoader?.dispose();
-            reject(err);
-          }
-        );
-      });
     }
 
-    return new Promise((resolve, reject) => {
-      loader.load(
-        url,
-        (gltf) => {
-          dracoLoader?.dispose();
-          if (input instanceof File || input instanceof Blob) {
-            URL.revokeObjectURL(url);
-          }
-          const loadedScene = gltf.scene || gltf.scenes[0];
-          const vrmExt = gltf.parser?.json?.extensions?.VRM || gltf.parser?.json?.extensions?.VRMC_vrm || null;
-          if (loadedScene && vrmExt) {
-            loadedScene.userData = loadedScene.userData || {};
-            loadedScene.userData.isVRM = true;
-            loadedScene.userData.vrmMetadata = vrmExt.meta || null;
-          }
-          const root = this._integrateImportedObject(loadedScene, name, gltf.animations);
-          resolve(root);
-        },
-        undefined,
-        (err) => {
-          dracoLoader?.dispose();
-          if (input instanceof File || input instanceof Blob) {
-            URL.revokeObjectURL(url);
-          }
-          console.error('[StudioExporter] Failed to load GLTF:', err);
-          this.showToast(`Failed to load GLTF: ${err.message || err}`, 'error');
-          reject(err);
+    const integrateGLTF = (gltf) => {
+      const { root: loadedScene } = finalizeLoadedGLTF(gltf);
+      const vrmExt = gltf?.parser?.json?.extensions?.VRM || gltf?.parser?.json?.extensions?.VRMC_vrm || null;
+      if (loadedScene && vrmExt) {
+        loadedScene.userData = loadedScene.userData || {};
+        loadedScene.userData.isVRM = true;
+        loadedScene.userData.vrmMetadata = loadedScene.userData.vrmMetadata || vrmExt.meta || null;
+      }
+      return this._integrateImportedObject(loadedScene, name, gltf?.animations);
+    };
+
+    try {
+      return await withGLTFLoader(async (loader) => {
+        if (isBufferInput) {
+          const ab = input instanceof Uint8Array
+            ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
+            : input;
+          const gltf = await loader.parseAsync(ab, '');
+          return integrateGLTF(gltf);
         }
-      );
-    });
+        const gltf = await loader.loadAsync(url);
+        return integrateGLTF(gltf);
+      }, { dracoDecoderPath: options.dracoDecoderPath });
+    } catch (err) {
+      console.error('[StudioExporter] Failed to load GLTF:', err);
+      this.showToast(`Failed to load GLTF: ${err.message || err}`, 'error');
+      throw err;
+    } finally {
+      if (isBlobInput && url) {
+        URL.revokeObjectURL(url);
+      }
+    }
   }
 
   /**
@@ -3490,6 +3563,100 @@ export class StudioExporter {
 
   async import3DS(input, options = {}) { return await this.importDccFormat(input, '3ds', options); }
   async importVOX(input, options = {}) { return await this.importDccFormat(input, 'vox', options); }
+
+  async _readRawImportPayload(input, fallbackName = 'Imported_Asset') {
+    if (input instanceof File || input instanceof Blob) {
+      const name = (input.name || fallbackName).replace(/\.[^/.]+$/, '');
+      const buf = await input.arrayBuffer();
+      return { name, data: buf, fileName: input.name || fallbackName };
+    }
+    if (ArrayBuffer.isView(input)) {
+      const copy = new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
+      return { name: fallbackName, data: copy.buffer, fileName: fallbackName };
+    }
+    if (input instanceof ArrayBuffer) {
+      return { name: fallbackName, data: input.slice(0), fileName: fallbackName };
+    }
+    if (typeof input === 'string') {
+      if (/^(https?:\/\/|\/|\.\.?\/)/i.test(input)) {
+        const fileName = input.split('/').pop() || fallbackName;
+        const resp = await fetch(input);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${input}`);
+        return { name: fileName.replace(/\.[^/.]+$/, ''), data: await resp.arrayBuffer(), fileName };
+      }
+      return { name: fallbackName, data: input, fileName: fallbackName };
+    }
+    throw new Error('Unsupported import input type');
+  }
+
+  importCADStep(input, options) { return this.importCAD(input, options, 'step'); }
+  importCADBrep(input, options) { return this.importCAD(input, options, 'brep'); }
+
+  async importCAD(input, options = {}, format) {
+    const hint = input?.name || (typeof input === 'string' ? input.slice(0, 512) : options.name);
+    const ext = format || options.format || hint?.match(/\.(step|stp|brep|iges|igs)(?:[?#]|$)/i)?.[1]?.toLowerCase() || 'step';
+    const {name, data} = await this._readRawImportPayload(input, options.name || 'CAD_Part');
+    const cad = await import('../core/cad-occt-client.js');
+    const read = {step:cad.importStepToGeometry, stp:cad.importStepToGeometry,
+      brep:cad.importBrepToGeometry, iges:cad.importIgesToGeometry, igs:cad.importIgesToGeometry}[ext];
+    if (!read) throw new Error('Unsupported CAD format: ' + ext);
+    const geom = await read(data, {...options, includeBrep:options.includeBrep !== false});
+    const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({
+      color:0xcbd5e1, roughness:0.42, metalness:0.18
+    }));
+    mesh.name = name;
+    return this._integrateImportedObject(mesh, name);
+  }
+
+  /**
+   * Export B-Rep solid (from OCCT metadata or parametric primitive) to STEP AP214/AP203 text.
+   */
+  async exportCADStep(target = null, options = {}) {
+    const active = target || this._sceneManager?.getActiveObject?.() || null;
+    let targetMesh = active?.isMesh ? active : null;
+    if (!targetMesh && active?.traverse) {
+      active.traverse((o) => { if (!targetMesh && o.isMesh) targetMesh = o; });
+    }
+    const { stepPayload } = await import('./cad-step.js');
+    const payload = stepPayload(targetMesh, options);
+    const { exportCadToStep } = await import('../core/cad-occt-client.js');
+    const stepText = await exportCadToStep(payload, { signal: options.signal });
+    const baseName = (targetMesh?.name || options.filename || 'cad_part').replace(/\.[^/.]+$/, '');
+    if (options.download !== false && typeof Blob !== 'undefined') {
+      this.triggerDownload(new Blob([stepText], { type: 'application/step;charset=utf-8' }), `${baseName}.step`);
+    }
+    return stepText;
+  }
+
+  /**
+   * Import DCC formats (.lwo, .x, .ifc, .ase, .3ds, .dae, etc.) via lazy AssimpJS Worker -> GLB -> GLTFLoader.
+   */
+  async importViaAssimp(input, extOverride = null, options = {}) {
+    const files = [];
+    let cleanName = options.name || 'Imported_Assimp';
+
+    if (options.vfs?.entries?.length) {
+      for (const e of options.vfs.entries) {
+        const bytes = await options.vfs.getBytes(e);
+        files.push({ name: e.path || e.base, data: bytes });
+      }
+      cleanName = (options.primaryName || files[0]?.name || cleanName).replace(/\.[^/.]+$/, '');
+    } else {
+      const payload = await this._readRawImportPayload(input, cleanName);
+      cleanName = payload.name;
+      const fileName = payload.fileName.includes('.') ? payload.fileName : `${payload.fileName}.${extOverride || 'obj'}`;
+      const data = typeof payload.data === 'string' ? strToU8(payload.data) : payload.data;
+      files.push({ name: fileName, data });
+    }
+
+    const { convertFilesToGlbWithAssimp } = await import('../core/assimp-client.js');
+    const { glbBuffer } = await convertFilesToGlbWithAssimp(files, { targetFormat: 'glb2', signal: options.signal });
+    return await withGLTFLoader(async (loader) => {
+      const gltf = await new Promise((resolve, reject) => loader.parse(glbBuffer, '', resolve, reject));
+      const { root } = finalizeLoadedGLTF(gltf);
+      return this._integrateImportedObject(root, cleanName, gltf.animations);
+    });
+  }
   async importUSD(input, options = {}) {
     const fname = String(input?.name || options.name || '').toLowerCase();
     const ext = fname.endsWith('.usdz') ? 'usdz' : 'usda';
@@ -3681,7 +3848,7 @@ export class StudioExporter {
 
     const primary = vfs.findPrimaryModel();
     if (!primary) {
-      throw new Error('No supported 3D model file (.glb, .gltf, .fbx, .obj, .3ds, .dae, .usda, .vox, .dxf, .stl, .ply, .off) found inside bundle.');
+      throw new Error('No supported 3D model file (.glb, .gltf, .fbx, .obj, .3ds, .dae, .usda, .vox, .step, .brep, .iges, .dxf, .stl, .ply, .off) found inside bundle.');
     }
 
     const modelBaseName = (primary.path.split('/').pop() || archiveName).replace(/\.[^/.]+$/, '');
@@ -3695,7 +3862,6 @@ export class StudioExporter {
 
       // Route `.gltf` / `.glb` / `.vrm` with external `.bin` & texture map VFS URL modifier
       if (primary.ext === 'gltf' || primary.ext === 'glb' || primary.ext === 'vrm') {
-        const { GLTFLoader } = await this._loadAddon('loaders/GLTFLoader.js');
         for (const e of vfs.entries) {
           if (e !== primary) await vfs.getBlobUrl(e);
         }
@@ -3708,22 +3874,12 @@ export class StudioExporter {
           }
           return reqUrl;
         });
-        const loader = new GLTFLoader(manager);
-        let draco = null;
-        try {
-          const { DRACOLoader } = await this._loadAddon('loaders/DRACOLoader.js');
-          draco = new DRACOLoader();
-          draco.setDecoderPath('./vendor/three/addons/libs/draco/gltf/');
-          loader.setDRACOLoader(draco);
-        } catch (_) {}
-        try {
-          const mainUrl = await vfs.getBlobUrl(primary);
+        const mainUrl = await vfs.getBlobUrl(primary);
+        return await withGLTFLoader(async (loader) => {
           const gltf = await loader.loadAsync(mainUrl);
-          const loadedScene = gltf.scene || gltf.scenes?.[0];
+          const { root: loadedScene } = finalizeLoadedGLTF(gltf);
           return this._integrateImportedObject(loadedScene, modelBaseName, gltf.animations);
-        } finally {
-          draco?.dispose?.();
-        }
+        }, { manager });
       }
 
       // Route `.fbx` with external texture map VFS URL modifier (strips stale `C:\...\textures\` paths!)
@@ -3768,7 +3924,16 @@ export class StudioExporter {
     const ext = file.name.split('.').pop().toLowerCase();
     console.log(`[StudioExporter] Universal Import detected extension: .${ext} for file: ${file.name}`);
 
-    switch (ext) {
+    const cleanExt = ext === 'coff' ? 'off' : ext;
+    switch (cleanExt) {
+      case 'step':
+      case 'stp':
+        return await this.importCADStep(file, options);
+      case 'brep':
+        return await this.importCADBrep(file, options);
+      case 'igs':
+      case 'iges':
+        return await this.importCAD(file, options, cleanExt);
       case 'glb':
       case 'gltf':
       case 'vrm':
@@ -3790,8 +3955,21 @@ export class StudioExporter {
       case '3mf':
         return await this.import3MF(file, options);
       case 'off':
-      case 'coff':
         return await this.importOFF(file, options);
+      case 'lwo':
+      case 'lws':
+      case 'x':
+      case 'ifc':
+      case 'ase':
+      case 'ac':
+      case 'b3d':
+      case 'cob':
+      case 'irrmesh':
+      case 'mdl':
+      case 'md2':
+      case 'md3':
+      case 'md5mesh':
+        return await this.importViaAssimp(file, cleanExt, options);
       case 'zip':
         return await this.importBundle(file, options);
       case 'stl':
@@ -3832,7 +4010,7 @@ export class StudioExporter {
           this.showToast(`Added image: ${file.name}`, 'success');
           return mesh;
         }
-        throw new Error(`Unsupported file extension: .${ext}. Supported: .glb, .gltf, .vrm, .fbx, .obj, .stl, .ply, .dae, .blend, .wbs, .blend.json, .hdr, .png, .jpg, .webp`);
+        throw new Error(`Unsupported file extension: .${ext}. Supported: .glb, .gltf, .vrm, .fbx, .obj, .stl, .ply, .dae, .step, .stp, .brep, .igs, .iges, .lwo, .ifc, .blend, .wbs, .blend.json, .hdr, .png, .jpg, .webp`);
     }
   }
 
@@ -3854,7 +4032,7 @@ export class StudioExporter {
       overlay.innerHTML = `
         <div class="drop-icon">📥</div>
         <div class="drop-title">Drop 3D Asset, Folder or .ZIP Pack</div>
-        <div class="drop-subtitle">Supports .zip, .glb, .gltf, .fbx, .obj+.mtl, .3ds, .vox, .usda/.usdz, .dae, .dxf, .3mf, .stl, .ply, .off, .blend, .wbs</div>
+        <div class="drop-subtitle">Supports .zip, .glb, .gltf, .fbx, .obj+.mtl, .step, .stp, .brep, .igs, .iges, .lwo, .ifc, .3ds, .vox, .usda/.usdz, .dae, .dxf, .3mf, .stl, .ply, .off, .blend, .wbs</div>
       `;
       container.appendChild(overlay);
     }

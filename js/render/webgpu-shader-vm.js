@@ -183,7 +183,7 @@ export function packShaderVmTexture(shaderProgs, matCount, matInvWorlds = null) 
  */
 export const WGSL_SHADER_VM_META_LIB = /* wgsl */ `
 fn vmFetch(tid: u32) -> vec4<f32> {
-  return textureLoad(shaderVmTex, vec2<i32>(i32(tid & 255u), i32(tid >> 8u)), 0);
+  return bitcast<vec4<f32>>(sceneAttrBuf[U.megaAttrOff.z + tid]);
 }
 
 fn vmMatFlags(matIdx: u32) -> u32 {

@@ -18,15 +18,17 @@ fn fast_decay(x: f32) -> f32 {
     1.0 / (y2 * y2)
 }
 
-/// Computes inverse squared edge-stopping sigma from sample mean, second luminance moment, and roughness.
+/// Computes inverse squared edge-stopping sigma from demodulated color, raw sample mean, albedo, second luminance moment, and roughness.
 #[inline(always)]
-fn compute_sigma_inv2(dcol: V3, c: V3, l2_sum: f32, rough_sum: f32, inv: f32) -> f32 {
+fn compute_sigma_inv2(dcol: V3, c: V3, a: V3, l2_sum: f32, rough_sum: f32, inv: f32) -> f32 {
     let l_mean = c.lum();
     let l2_mean = l2_sum * inv;
     let v_raw = (l2_mean - l_mean * l_mean).max(0.0) * inv;
+    let alb_scale = (a.lum() + 0.02).max(0.05);
+    let std_dcol = v_raw.sqrt() / alb_scale;
     let rough = (rough_sum * inv).clamp(0.0, 1.0);
     let spec_damp = if rough < 0.06 { 0.35 } else { 1.0 };
-    let sigma = ((0.3 * (0.15 + dcol.lum()) + 12.0 * v_raw.sqrt()) * spec_damp).max(0.08);
+    let sigma = ((0.3 * (0.15 + dcol.lum()) + 12.0 * std_dcol) * spec_damp).max(0.08);
     1.0 / (sigma * sigma)
 }
 
@@ -55,7 +57,7 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
         let nv2 = nv.dot(nv);
         if nv2 > 1e-6 {
             let dcol = v3(c.x / (a.x + 0.02), c.y / (a.y + 0.02), c.z / (a.z + 0.02));
-            sigma_inv2.push(compute_sigma_inv2(dcol, c, aov[ab + 6], aov[ab + 7], inv));
+            sigma_inv2.push(compute_sigma_inv2(dcol, c, a, aov[ab + 6], aov[ab + 7], inv));
             col.push(dcol);
             alb.push(a);
             nrm.push(nv / nv2.sqrt());
@@ -132,7 +134,7 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                 let c0 = col[ci];
                 let n0 = nrm[ci];
                 let a0 = alb[ci];
-                let inv_s2 = sigma_inv2[ci] * pass_scale_inv2;
+                let inv_s2_base = sigma_inv2[ci];
 
                 let mut sum = c0 * K[2];
                 let mut wsum = K[2];
@@ -159,6 +161,7 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                     let dn4 = dn2 * dn2;
                     let dn8 = dn4 * dn4;
                     let dc = c0 - col[qi];
+                    let inv_s2 = inv_s2_base.min(sigma_inv2[qi]) * pass_scale_inv2;
                     let e = da2 * 45.0 + dc.dot(dc) * inv_s2;
                     let kw = K[if ki < 2 { ki } else { ki + 1 }];
                     let wt = kw * dn8 * fast_decay(e);
@@ -182,7 +185,7 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                 let c0 = tmp[ci];
                 let n0 = nrm[ci];
                 let a0 = alb[ci];
-                let inv_s2 = sigma_inv2[ci] * pass_scale_inv2;
+                let inv_s2_base = sigma_inv2[ci];
 
                 let mut sum = c0 * K[2];
                 let mut wsum = K[2];
@@ -208,6 +211,7 @@ pub fn denoise(accum: &[f32], aov: &[f32], out: &mut [f32], w: usize, h: usize, 
                     let dn4 = dn2 * dn2;
                     let dn8 = dn4 * dn4;
                     let dc = c0 - tmp[qi];
+                    let inv_s2 = inv_s2_base.min(sigma_inv2[qi]) * pass_scale_inv2;
                     let e = da2 * 45.0 + dc.dot(dc) * inv_s2;
                     let kw = K[if ki < 2 { ki } else { ki + 1 }];
                     let wt = kw * dn8 * fast_decay(e);
@@ -372,7 +376,53 @@ pub fn neutral(c: V3, exposure: f32) -> V3 {
     color.lerp(V3::splat(new_peak), g)
 }
 
-/// mode low byte: 0 linear, 1 ACES, 2 AgX, 3 Khronos Neutral; high byte `(mode >> 8)`: AgX Look (0..4).
+#[inline]
+fn srgb_to_linear_scalar(s: f32) -> f32 {
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Blender AgX False Color Exposure View (EV stops relative to 18% middle grey).
+/// Returns linear RGB values whose sRGB OETF matches the false-color EV palette stops.
+pub fn false_color(c: V3, exposure: f32) -> V3 {
+    const STOPS: [(f32, [f32; 3]); 8] = [
+        (-10.0, [0.05, 0.00, 0.16]),
+        (-6.5,  [0.06, 0.14, 0.72]),
+        (-4.0,  [0.00, 0.54, 0.88]),
+        (-2.0,  [0.14, 0.74, 0.44]),
+        (0.0,   [0.48, 0.48, 0.48]),
+        (2.0,   [0.95, 0.88, 0.12]),
+        (4.0,   [0.98, 0.46, 0.04]),
+        (6.5,   [0.96, 0.06, 0.06]),
+    ];
+    let exp_safe = exposure.max(1e-6);
+    let luma = ((0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z) * exp_safe).max(1e-6);
+    let ev = (luma / 0.18).log2().clamp(-10.0, 6.5);
+    let mut srgb = STOPS[7].1;
+    for i in 0..7 {
+        let (e0, c0) = STOPS[i];
+        let (e1, c1) = STOPS[i + 1];
+        if ev <= e1 {
+            let t = ((ev - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            srgb = [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+            ];
+            break;
+        }
+    }
+    v3(
+        srgb_to_linear_scalar(srgb[0]),
+        srgb_to_linear_scalar(srgb[1]),
+        srgb_to_linear_scalar(srgb[2]),
+    )
+}
+
+/// mode low byte: 0 linear, 1 ACES, 2 AgX, 3 Khronos Neutral, 4 AgX False Color; high byte `(mode >> 8)`: AgX Look (0..4).
 pub fn tonemap(src: &[f32], out: &mut [u8], exposure: f32, mode: u32) {
     let base_mode = mode & 0xFF;
     let look = (mode >> 8) & 0xFF;
@@ -390,6 +440,7 @@ pub fn tonemap(src: &[f32], out: &mut [u8], exposure: f32, mode: u32) {
             1 => aces(c, exposure),
             2 => agx_with_look(c, exposure, look),
             3 => neutral(c, exposure),
+            4 => false_color(c, exposure),
             _ => c * exposure,
         };
         let px = [
@@ -435,7 +486,7 @@ pub fn denoise_prep_rows(
                 col_out[o4] = dcol.x;
                 col_out[o4 + 1] = dcol.y;
                 col_out[o4 + 2] = dcol.z;
-                col_out[o4 + 3] = compute_sigma_inv2(dcol, c, aov[ab + 6], aov[ab + 7], inv);
+                col_out[o4 + 3] = compute_sigma_inv2(dcol, c, a, aov[ab + 6], aov[ab + 7], inv);
                 alb_out[o4] = a.x;
                 alb_out[o4 + 1] = a.y;
                 alb_out[o4 + 2] = a.z;
@@ -554,8 +605,6 @@ pub fn denoise_step_rows(
             let c0 = v3(col_in[o4], col_in[o4 + 1], col_in[o4 + 2]);
             let n0 = v3(nrm[o4], nrm[o4 + 1], nrm[o4 + 2]);
             let a0 = v3(alb[o4], alb[o4 + 1], alb[o4 + 2]);
-            let inv_s2 = inv_s2_base * pass_scale_inv2;
-
             let mut sum = c0 * K[2];
             let mut wsum = K[2];
             let xi = x as isize;
@@ -584,6 +633,7 @@ pub fn denoise_step_rows(
                 let dcx = c0.x - col_in[q4];
                 let dcy = c0.y - col_in[q4 + 1];
                 let dcz = c0.z - col_in[q4 + 2];
+                let inv_s2 = inv_s2_base.min(col_in[q4 + 3]) * pass_scale_inv2;
                 let e = da2 * 45.0 + (dcx * dcx + dcy * dcy + dcz * dcz) * inv_s2;
                 let kw = K[if ki < 2 { ki } else { ki + 1 }];
                 let wt = kw * dn8 * fast_decay(e);

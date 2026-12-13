@@ -1,5 +1,5 @@
 /**
- * Hunger Motion — Curated Beta Templates (Unity Humanoid, VRM / VTuber, TikTok Dance)
+ * Hunger Motion — Curated Beta Templates (Unity Humanoid, VRM / VTuber, Vertical 9:16)
  * File: js/animation/motion-templates.js
  *
  * Each template bundles a verified commercial-safe CC0/CC-BY character rig,
@@ -81,10 +81,10 @@ export const MOTION_TEMPLATES = Object.freeze({
 
   tiktok_dance: Object.freeze({
     id: 'tiktok_dance',
-    name: 'TikTok Dance 9:16',
+    name: 'Vertical 9:16 (Shorts / Reels)',
     badge: 'Creator · MP4 + Audio',
     icon: '9:16',
-    tagline: 'Fast footwork shuffle dance with anti-slide Foot-Lock IK & 9:16 vertical MP4 export.',
+    tagline: 'Fast footwork choreography with anti-slide Foot-Lock IK & 9:16 vertical MP4 export.',
     characterUrl: 'models/Bot_CC0.glb',
     fallbackCharacterUrl: 'models/Mannequin_CC0.glb',
     characterName: 'Bot_CC0',
@@ -111,7 +111,7 @@ export const MOTION_TEMPLATES = Object.freeze({
       renderFps: 30,
       includeAudio: true,
     }),
-    exportNote: 'Pre-configured for 1080×1920 (9:16) TikTok/Shorts MP4 with original music track & 1-click GLB export.',
+    exportNote: 'Pre-configured for 1080x1920 (9:16) vertical MP4 with original music track & 1-click GLB export.',
   }),
 });
 
@@ -127,6 +127,9 @@ const TEMPLATE_ALIASES = Object.freeze({
   dance: 'tiktok_dance',
   'tiktok-dance': 'tiktok_dance',
   tiktok_dance: 'tiktok_dance',
+  vertical: 'tiktok_dance',
+  vertical_9x16: 'tiktok_dance',
+  shorts: 'tiktok_dance',
 });
 
 export function listMotionTemplates() {

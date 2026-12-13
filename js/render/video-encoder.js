@@ -9,6 +9,13 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { WebMMuxer } from './webm-muxer.js';
 
+export const BT709_VIDEO_COLOR_SPACE = Object.freeze({
+  primaries: 'bt709',
+  transfer: 'bt709',
+  matrix: 'bt709',
+  fullRange: false,
+});
+
 const H264_CANDIDATES = [
   'avc1.64002a', // High Profile, Level 4.2 (1080p60)
   'avc1.640028', // High Profile, Level 4.0 (1080p)
@@ -120,6 +127,9 @@ export class VideoEncoderClient {
     this.format = (options.format || 'mp4').toLowerCase() === 'webm' ? 'webm' : 'mp4';
     this.mimeType = this.format === 'webm' ? 'video/webm' : 'video/mp4';
     this.keyframeInterval = options.keyframeInterval || this.fps;
+    this.maxQueueSize = options.maxQueueSize ?? 2;
+    this.colorSpace = 'bt709';
+    this.backpressureWaits = 0;
     this.audio = options.audio ? {
       codec: options.audio.codec || (this.format === 'webm' ? 'opus' : 'aac'),
       webcodecsCodec: options.audio.webcodecsCodec || (this.format === 'webm' ? 'opus' : 'mp4a.40.2'),
@@ -256,15 +266,26 @@ export class VideoEncoderClient {
       output: (chunk, meta) => {
         this.encodedChunkCount++;
         if (this.muxer) {
+          const muxMeta = meta?.decoderConfig
+            ? (meta.decoderConfig.colorSpace
+                ? meta
+                : {
+                    ...meta,
+                    decoderConfig: {
+                      ...meta.decoderConfig,
+                      colorSpace: BT709_VIDEO_COLOR_SPACE,
+                    },
+                  })
+            : meta;
           if (typeof chunk.duration === 'number' && Number.isFinite(chunk.duration) && chunk.duration >= 0) {
-            this.muxer.addVideoChunk(chunk, meta);
+            this.muxer.addVideoChunk(chunk, muxMeta);
           } else {
             const data = new Uint8Array(chunk.byteLength);
             chunk.copyTo(data);
             const ts = (typeof chunk.timestamp === 'number' && Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0)
               ? chunk.timestamp
               : 0;
-            this.muxer.addVideoChunkRaw(data, chunk.type, ts, fallbackFrameDurationUs, meta);
+            this.muxer.addVideoChunkRaw(data, chunk.type, ts, fallbackFrameDurationUs, muxMeta);
           }
         }
       },
@@ -276,7 +297,7 @@ export class VideoEncoderClient {
 
     try {
       const codecToUse = selectedCodec;
-      this.encoder.configure({
+      this._configureVideoEncoder({
         codec: codecToUse,
         width: this.width,
         height: this.height,
@@ -389,7 +410,7 @@ export class VideoEncoderClient {
     });
 
     try {
-      this.encoder.configure({
+      this._configureVideoEncoder({
         codec: selected.codec,
         width: this.width,
         height: this.height,
@@ -405,42 +426,90 @@ export class VideoEncoderClient {
     }
   }
 
+  _configureVideoEncoder(baseConfig) {
+    try {
+      this.encoder.configure({
+        ...baseConfig,
+        colorSpace: BT709_VIDEO_COLOR_SPACE,
+      });
+    } catch (_) {
+      this.encoder.configure(baseConfig);
+    }
+  }
+
+  async _waitForEncoderQueue() {
+    const enc = this.encoder;
+    while (enc && enc.encodeQueueSize > this.maxQueueSize) {
+      if (this.error) throw this.error;
+      if (enc.state === 'closed') throw new Error('VideoEncoder closed unexpectedly');
+      this.backpressureWaits++;
+      await new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const prevOnDequeue = enc.ondequeue;
+        const hasAddEvent = typeof enc.addEventListener === 'function';
+        const hasRemoveEvent = typeof enc.removeEventListener === 'function';
+        const onDequeue = (...args) => {
+          if (typeof prevOnDequeue === 'function' && prevOnDequeue !== onDequeue) {
+            try { prevOnDequeue.apply(enc, args); } catch (_) {}
+          }
+          finish();
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          if (hasRemoveEvent) {
+            try { enc.removeEventListener('dequeue', finish); } catch (_) {}
+          }
+          if (enc.ondequeue === onDequeue) {
+            enc.ondequeue = prevOnDequeue ?? null;
+          }
+          resolve();
+        };
+        if (hasAddEvent) {
+          enc.addEventListener('dequeue', finish, { once: true });
+        }
+        enc.ondequeue = onDequeue;
+        timer = setTimeout(finish, 8);
+      });
+    }
+  }
+
   /**
-   * Encodes a single frame. Handles backpressure when encodeQueueSize > 4.
+   * Encodes a single frame. Handles backpressure when encodeQueueSize > maxQueueSize (default 2).
    * @param {VideoFrame|CanvasImageSource} frameSource
    * @param {number} frameIndex
    * @param {number} timestampUs Timestamp in microseconds
    */
   async addFrame(frameSource, frameIndex, timestampUs) {
-    if (this.error) throw this.error;
+    const isInputVideoFrame = typeof VideoFrame !== 'undefined' && frameSource instanceof VideoFrame;
+    let videoFrame = isInputVideoFrame ? frameSource : null;
 
-    const isKeyframe = frameIndex % this.keyframeInterval === 0;
-
-    if (this.encoder) {
-      // Manage backpressure: don't flood the encoder queue
-      while (this.encoder.encodeQueueSize > 4) {
-        if (this.error) throw this.error;
-        if (this.encoder.state === 'closed') throw new Error('VideoEncoder closed unexpectedly');
-        await new Promise((resolve) => setTimeout(resolve, 4));
-      }
+    try {
       if (this.error) throw this.error;
 
-      let videoFrame = null;
-      if (typeof VideoFrame !== 'undefined' && frameSource instanceof VideoFrame) {
-        videoFrame = frameSource;
-      } else if (typeof VideoFrame !== 'undefined') {
-        videoFrame = new VideoFrame(frameSource, {
-          timestamp: timestampUs,
-          duration: Math.round(1_000_000 / this.fps),
-        });
-      }
+      const isKeyframe = frameIndex % this.keyframeInterval === 0;
 
-      if (videoFrame) {
-        try {
-          this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
-        } finally {
-          videoFrame.close();
+      if (this.encoder) {
+        // Manage backpressure via dequeue event + short timer fallback so 4K frames never pile up in VRAM
+        await this._waitForEncoderQueue();
+        if (this.error) throw this.error;
+
+        if (!videoFrame && typeof VideoFrame !== 'undefined') {
+          videoFrame = new VideoFrame(frameSource, {
+            timestamp: timestampUs,
+            duration: Math.round(1_000_000 / this.fps),
+          });
         }
+
+        if (videoFrame) {
+          this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
+        }
+      }
+    } finally {
+      if (videoFrame && typeof videoFrame.close === 'function') {
+        try { videoFrame.close(); } catch (_) {}
       }
     }
   }

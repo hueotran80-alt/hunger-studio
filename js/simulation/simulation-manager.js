@@ -51,12 +51,52 @@ const _invMatrix = new THREE.Matrix4();
 const _midpoint = new THREE.Vector3();
 const _axisVec = new THREE.Vector3();
 const _tmpQuat = new THREE.Quaternion();
+const _tmpEuler = new THREE.Euler();
 const _frame1 = new THREE.Quaternion();
 const _frame2 = new THREE.Quaternion();
 const _relativeRotation = new THREE.Quaternion();
+const TWO_PI = Math.PI * 2;
 const MAX_TORQUE = 10000;
 const MAX_SPRING = 10000;
 const MAX_SPEED = 3600;
+
+function shortestAngleDiff(a, b) {
+  let d = (b - a) % TWO_PI;
+  if (d > Math.PI) d -= TWO_PI;
+  if (d < -Math.PI) d += TWO_PI;
+  return d;
+}
+
+function unwrapEulerWithDoubleCover(euler, prevEuler, order = 'XYZ') {
+  if (!prevEuler) {
+    return { x: euler.x, y: euler.y, z: euler.z };
+  }
+  const axes = String(order || 'XYZ').toLowerCase();
+  const a0 = axes[0] || 'x';
+  const a1 = axes[1] || 'y';
+  const a2 = axes[2] || 'z';
+
+  const cand1 = {
+    x: prevEuler.x + shortestAngleDiff(prevEuler.x, euler.x),
+    y: prevEuler.y + shortestAngleDiff(prevEuler.y, euler.y),
+    z: prevEuler.z + shortestAngleDiff(prevEuler.z, euler.z),
+  };
+
+  const flipped = {
+    [a0]: euler[a0] + Math.PI,
+    [a1]: Math.PI - euler[a1],
+    [a2]: euler[a2] + Math.PI,
+  };
+  const cand2 = {
+    x: prevEuler.x + shortestAngleDiff(prevEuler.x, flipped.x),
+    y: prevEuler.y + shortestAngleDiff(prevEuler.y, flipped.y),
+    z: prevEuler.z + shortestAngleDiff(prevEuler.z, flipped.z),
+  };
+
+  const d1 = (cand1.x - prevEuler.x) ** 2 + (cand1.y - prevEuler.y) ** 2 + (cand1.z - prevEuler.z) ** 2;
+  const d2 = (cand2.x - prevEuler.x) ** 2 + (cand2.y - prevEuler.y) ** 2 + (cand2.z - prevEuler.z) ** 2;
+  return d2 < d1 ? cand2 : cand1;
+}
 
 function vector(value, size) {
   return Array.isArray(value) && value.length === size && value.every(Number.isFinite);
@@ -137,7 +177,30 @@ export class SimulationManager {
     this._hasStepped = false;
     this.debugEnabled = false;
     this._debugHelper = null;
+    this._listeners = new Map();
     this._tick = this._tick.bind(this);
+  }
+
+  on(event, fn) {
+    if (typeof fn !== 'function') return;
+    let set = this._listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this._listeners.set(event, set);
+    }
+    set.add(fn);
+  }
+
+  off(event, fn) {
+    this._listeners.get(event)?.delete(fn);
+  }
+
+  _emit(event, payload) {
+    const set = this._listeners.get(event);
+    if (!set || set.size === 0) return;
+    for (const fn of [...set]) {
+      try { fn(payload); } catch (_) { /* listener error isolated */ }
+    }
   }
 
   async init() {
@@ -293,6 +356,7 @@ export class SimulationManager {
     const worldScale = object.getWorldScale(new THREE.Vector3());
 
     let desc;
+    let builtConvexHull = false;
     if (object.geometry) {
       if (!object.geometry.boundingBox) object.geometry.computeBoundingBox();
       _box.copy(object.geometry.boundingBox);
@@ -366,6 +430,7 @@ export class SimulationManager {
           vertices[i * 3 + 2] = vz;
         }
         desc = finite ? RAPIER.ColliderDesc.convexHull(vertices) : null;
+        builtConvexHull = Boolean(desc);
         if (!desc) desc = fallbackCuboid();
       }
     } else {
@@ -376,7 +441,7 @@ export class SimulationManager {
       );
     }
 
-    if (_center.lengthSq() > 1e-10) desc.setTranslation(_center.x, _center.y, _center.z);
+    if (!builtConvexHull && _center.lengthSq() > 1e-10) desc.setTranslation(_center.x, _center.y, _center.z);
     return desc;
   }
 
@@ -481,11 +546,12 @@ export class SimulationManager {
 
   _applyRevoluteConfig(joint, spec, reference = this._jointAngleReference(spec, joint)) {
     if (spec.type !== 'revolute') return;
+    const ref = Math.atan2(Math.sin(reference), Math.cos(reference));
     const config = normalizeRevolute(spec);
     const radLower = config.limitsEnabled ? THREE.MathUtils.degToRad(config.lower) : -Number.MAX_VALUE;
     const radUpper = config.limitsEnabled ? THREE.MathUtils.degToRad(config.upper) : Number.MAX_VALUE;
     if (config.limitsEnabled) {
-      joint.setLimits(reference + radLower, reference + radUpper);
+      joint.setLimits(ref + radLower, ref + radUpper);
     } else {
       joint.setLimits(-Number.MAX_VALUE, Number.MAX_VALUE);
     }
@@ -493,8 +559,8 @@ export class SimulationManager {
     const velocity = ['velocity', 'servo'].includes(config.motorMode)
       ? THREE.MathUtils.degToRad(config.targetVelocity) : 0;
     const target = config.motorMode === 'position' || config.motorMode === 'servo'
-      ? reference + THREE.MathUtils.clamp(THREE.MathUtils.degToRad(config.targetAngle), radLower, radUpper)
-      : revoluteAngle(spec, joint, reference);
+      ? ref + THREE.MathUtils.clamp(THREE.MathUtils.degToRad(config.targetAngle), radLower, radUpper)
+      : ref + revoluteAngle(spec, joint, ref);
     const stiffness = config.motorMode === 'position' || config.motorMode === 'servo' ? config.stiffness : 0;
     joint.configureMotor(target, velocity, stiffness, config.damping);
     joint.setMotorMaxForce(config.motorMode === 'off' ? 0 : config.maxTorque);
@@ -737,6 +803,7 @@ export class SimulationManager {
     } finally {
       this._isStepping = false;
     }
+    this._emit('sync', { bodyCount: this.bodies.size, jointCount: this.jointEntries.length });
   }
 
   setDebugEnabled(enabled) {
@@ -823,6 +890,9 @@ export class SimulationManager {
       this._accumulator -= this.fixedDt;
       steps += 1;
     }
+    if (steps >= 6) {
+      this._accumulator = Math.min(this._accumulator, this.fixedDt);
+    }
     this._syncAll();
     this._raf = requestAnimationFrame(this._tick);
   }
@@ -875,8 +945,49 @@ export class SimulationManager {
     const stepDt = 1 / safeFps;
     let accumulator = 0;
     const prevQuats = new Map();
+    const prevEulers = new Map();
 
     for (let frame = 0; frame <= totalFrames; frame += 1) {
+      // Snapshot dynamic bodies before evaluating timeline so existing keyframes cannot clobber simulation state
+      const dynamicSnapshot = [];
+      for (const entry of this.bodies.values()) {
+        if (entry.config.body === 'dynamic') {
+          const { object } = entry;
+          dynamicSnapshot.push({
+            object,
+            position: object.position.clone(),
+            quaternion: object.quaternion.clone(),
+            rotation: object.rotation.clone(),
+            scale: object.scale.clone(),
+          });
+        }
+      }
+
+      timeline.evaluate?.(baseFrame + frame);
+
+      for (const snap of dynamicSnapshot) {
+        snap.object.position.copy(snap.position);
+        snap.object.quaternion.copy(snap.quaternion);
+        snap.object.rotation.copy(snap.rotation);
+        snap.object.scale.copy(snap.scale);
+        snap.object.updateMatrixWorld(true);
+      }
+
+      for (const entry of this.bodies.values()) {
+        if (entry.config.body === 'kinematic') {
+          const { object, body } = entry;
+          object.updateWorldMatrix(true, false);
+          object.getWorldPosition(_worldPos);
+          object.getWorldQuaternion(_worldQuat);
+          if (frame === 0) {
+            body.setTranslation?.({ x: _worldPos.x, y: _worldPos.y, z: _worldPos.z }, true);
+            body.setRotation?.({ x: _worldQuat.x, y: _worldQuat.y, z: _worldQuat.z, w: _worldQuat.w }, true);
+          }
+          body.setNextKinematicTranslation({ x: _worldPos.x, y: _worldPos.y, z: _worldPos.z });
+          body.setNextKinematicRotation({ x: _worldQuat.x, y: _worldQuat.y, z: _worldQuat.z, w: _worldQuat.w });
+        }
+      }
+
       if (frame > 0) {
         accumulator += stepDt;
         while (accumulator >= this.fixedDt - 1e-9) {
@@ -886,13 +997,18 @@ export class SimulationManager {
         this._syncAll();
       }
       for (const { object } of this.bodies.values()) {
-        // Align quaternion hemisphere with previous frame to prevent 360-deg antipodal flip on GLB export
+        // Align quaternion hemisphere and unwrap Euler angles across ±π spins
         const prev = prevQuats.get(object);
         if (prev && prev.dot(object.quaternion) < 0) {
           object.quaternion.set(-object.quaternion.x, -object.quaternion.y, -object.quaternion.z, -object.quaternion.w);
-          object.rotation.setFromQuaternion(object.quaternion);
         }
         prevQuats.set(object, object.quaternion.clone());
+
+        const order = object.rotation.order || 'XYZ';
+        _tmpEuler.setFromQuaternion(object.quaternion, order);
+        const unwrapped = unwrapEulerWithDoubleCover(_tmpEuler, prevEulers.get(object), order);
+        prevEulers.set(object, unwrapped);
+        object.rotation.set(unwrapped.x, unwrapped.y, unwrapped.z, order);
         timeline.insertKeyframe(object, baseFrame + frame, ['position', 'rotation']);
       }
     }
@@ -924,5 +1040,6 @@ export class SimulationManager {
     this.world = null;
     this.bodies.clear();
     this.jointEntries = [];
+    this._listeners?.clear();
   }
 }

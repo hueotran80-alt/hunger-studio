@@ -31,12 +31,11 @@ import { parseTkhdRotationDeg } from '../js/animation/video-decoder.js';
 import { initMocapKernel, processJointsWasm } from '../js/animation/mocap-kernel-bridge.js';
 import { solveFaceAndExpressionTracks } from '../js/animation/face-solver.js';
 import { exportClipToBVH } from '../js/animation/bvh-exporter.js';
-import { packSceneForRust } from '../js/render/rust-scene-pack.js';
+import { packSceneForRust } from '../js/render/scene-abi-adapter.js';
 import { renderRust } from '../js/render/rust-render-bridge.js';
 import { sanitizeModelUrl, normalizeHexColor } from '../js/embed/embed-core.js';
 import { USDZExporter } from '../js/exporters/usdz-exporter.js';
 import { scanLocalDirectory, createLocalItemsFromFiles } from '../js/ui/asset-library-sources.js';
-import { STEM_LESSONS, gradeStemLesson } from '../js/education/stem-curriculum.js';
 import { SceneManager, CompositeCommand } from '../js/core/scene-manager.js';
 import { RapidStudio } from '../js/scripting/rapid-api.js';
 import { scanGeneratedCode } from '../js/ai/copilot-guard.js';
@@ -316,60 +315,8 @@ await test('scanLocalDirectory scans subdirectories recursively with unique IDs 
 });
 
 // ---------------------------------------------------------------------------
-// 4. Group 19/18/17: STEM grading parity, Batch Undo, Guard, StudioBridge, MCP
+// 4. Group 18/17: Batch Undo, Guard, StudioBridge, MCP
 // ---------------------------------------------------------------------------
-
-await test('STEM starterCode for Lessons 2-6 scores < 70 and solutionCode scores >= 90 (L5 & L6 = 100)', async () => {
-  const runSnippet = async (code, sm, studioInst, simMgr) => {
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const prevWin = globalThis.window;
-    const prevRaf = globalThis.requestAnimationFrame;
-    const prevCaf = globalThis.cancelAnimationFrame;
-    globalThis.requestAnimationFrame = () => 1;
-    globalThis.cancelAnimationFrame = () => {};
-    globalThis.window = { sceneManager: sm, simulationManager: simMgr, dispatchEvent: () => {} };
-    try {
-      const fn = new AsyncFunction('studio', 'bpy', 'print', 'console', code);
-      await fn(studioInst, studioInst.bpy, () => {}, { log() {}, warn() {}, error() {} });
-    } finally {
-      studioInst.stopAnimations();
-      globalThis.window = prevWin;
-      globalThis.requestAnimationFrame = prevRaf;
-      globalThis.cancelAnimationFrame = prevCaf;
-    }
-  };
-
-  for (const lesson of STEM_LESSONS) {
-    const scene = new THREE.Scene();
-    const sm = new SceneManager(scene);
-    const studioInst = new RapidStudio({ scene, sceneManager: sm, THREE });
-    const simMgr = {
-      bodies: new Map(),
-      ensureInit: async () => true,
-      setConfig: (obj, cfg) => {
-        obj.userData.physics = { ...cfg };
-        simMgr.bodies.set(obj.uuid, { config: obj.userData.physics });
-      },
-    };
-    const tl = { tracks: new Map(), clips: new Map() };
-
-    if (lesson.number >= 2) {
-      await runSnippet(lesson.starterCode, sm, studioInst, simMgr);
-      const rStarter = gradeStemLesson(lesson.id, { sceneManager: sm, studio: studioInst, timelineEngine: tl, simulationManager: simMgr, code: lesson.starterCode });
-      assert.ok(rStarter.score < 70, `Lesson ${lesson.number} starterCode must score < 70, got ${rStarter.score}`);
-    }
-
-    const scene2 = new THREE.Scene();
-    const sm2 = new SceneManager(scene2);
-    const studio2 = new RapidStudio({ scene: scene2, sceneManager: sm2, THREE });
-    await runSnippet(lesson.solutionCode, sm2, studio2, simMgr);
-    const rSol = gradeStemLesson(lesson.id, { sceneManager: sm2, studio: studio2, timelineEngine: tl, simulationManager: simMgr, code: lesson.solutionCode });
-    assert.ok(rSol.score >= 90, `Lesson ${lesson.number} solutionCode must score >= 90, got ${rSol.score}`);
-    if (lesson.number >= 5) {
-      assert.equal(rSol.score, 100, `Lesson ${lesson.number} solutionCode must score 100, got ${rSol.score}`);
-    }
-  }
-});
 
 await test('RapidStudio.animate passes (time, delta) argument order', () => {
   const prevRaf = globalThis.requestAnimationFrame;
@@ -496,9 +443,12 @@ except ValueError:
   assert.ok(out.trim().endsWith('OK'));
 });
 
-await test('pathtrace-session.js uses nullish coalescing for baseRenderer.toneMapping', () => {
-  const src = fs.readFileSync(new URL('../js/render/pathtrace-session.js', import.meta.url), 'utf8');
-  assert.ok(src.includes('baseRenderer.toneMapping ?? THREE.ACESFilmicToneMapping'));
+await test('v1.0 Stage 1 removes three-gpu-pathtracer wrappers and defaults pathtrace-render to auto (WebGPU -> Rust)', () => {
+  assert.strictEqual(fs.existsSync(new URL('../js/render/pathtrace-session.js', import.meta.url)), false);
+  assert.strictEqual(fs.existsSync(new URL('../js/render/pathtrace-denoise.js', import.meta.url)), false);
+  const src = fs.readFileSync(new URL('../js/render/pathtrace-render.js', import.meta.url), 'utf8');
+  assert.strictEqual(/import\s*\(?['"][^'"]*three-gpu-pathtracer|from\s+['"][^'"]*three-gpu-pathtracer/.test(src), false);
+  assert.ok(src.includes("engineKind = 'auto'") && src.includes('renderHeroFrame'));
 });
 
 await test('motapis model list preserves all 12 verified models and adds new working models', () => {

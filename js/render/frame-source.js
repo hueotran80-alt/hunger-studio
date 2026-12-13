@@ -167,6 +167,9 @@ export class FrameSource {
       this.canvas.width = w;
       this.canvas.height = h;
       this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    } else if (typeof OffscreenCanvas !== 'undefined') {
+      this.canvas = new OffscreenCanvas(w, h);
+      this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
     }
   }
 
@@ -362,13 +365,17 @@ export class FrameSource {
           codedWidth: w,
           codedHeight: h,
           timestamp: timestampUs,
+          duration: options.durationUs || Math.round(1_000_000 / 30),
         });
       } catch (_) {
         // Fallback: draw ImageData to Canvas then construct VideoFrame
         if (this.ctx) {
           const imgData = new ImageData(new Uint8ClampedArray(this.pixelBuffer.buffer), w, h);
           this.ctx.putImageData(imgData, 0, 0);
-          videoFrame = new VideoFrame(this.canvas, { timestamp: timestampUs });
+          videoFrame = new VideoFrame(this.canvas, {
+            timestamp: timestampUs,
+            duration: options.durationUs || Math.round(1_000_000 / 30),
+          });
         }
       }
       this._lastVideoFrame = videoFrame;

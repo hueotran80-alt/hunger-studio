@@ -213,7 +213,6 @@ await test('ai-copilot quét tĩnh và chuyển thực thi sang Worker cách ly'
   const src = readFileSync(new URL('../js/ai/ai-copilot.js', import.meta.url), 'utf8');
   const runtime = readFileSync(new URL('../js/ai/copilot-runtime.js', import.meta.url), 'utf8');
   const worker = readFileSync(new URL('../js/ai/copilot-exec-worker.js', import.meta.url), 'utf8');
-  const stem = readFileSync(new URL('../js/ui/stem-tutor-ui.js', import.meta.url), 'utf8');
   assert.ok(src.includes("from './copilot-guard.js'"), 'thiếu import guard');
   assert.ok(src.includes('scanGeneratedCode(cleanCode)'), 'thiếu quét tĩnh');
   assert.ok(src.includes("from './copilot-runtime.js'"), 'thiếu runtime Worker');
@@ -222,13 +221,6 @@ await test('ai-copilot quét tĩnh và chuyển thực thi sang Worker cách ly'
   assert.ok(!src.includes('AsyncFunction'), 'vẫn còn AsyncFunction cùng realm');
   assert.ok(runtime.includes("new Worker(new URL('./copilot-exec-worker.js', import.meta.url)"), 'runtime chưa tạo Worker module');
   assert.ok(worker.includes('workerLoaderDocument(initial)'), 'Worker chưa dựng scene mirror từ payload');
-  assert.ok(stem.includes("from '../ai/copilot-runtime.js'"), 'STEM chưa dùng runtime Worker');
-  const demoStart = stem.indexOf('async _runSandboxedDemoCode');
-  const demoEnd = stem.indexOf('\n  setVoiceRate(', demoStart);
-  const demoRunner = stem.slice(demoStart, demoEnd);
-  assert.ok(demoStart >= 0 && demoEnd > demoStart, 'không xác định được demo runner STEM');
-  assert.ok(demoRunner.includes('new CopilotRuntime('), 'demo runner STEM chưa dùng Worker runtime');
-  assert.ok(!demoRunner.includes('AsyncFunction'), 'demo runner STEM vẫn có fallback same-realm');
 });
 
 await test('app.js nạp ShareDialog lazy (không còn import tĩnh)', async () => {

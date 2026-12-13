@@ -13,8 +13,10 @@ import {
   initVideoKernel,
   isVideoKernelReady,
   getVideoKernelVersion,
+  BT709_COLOR_SPACE,
   flipYInPlace,
   rgbaToYuv420p,
+  rgbaToYuv420pBt709,
   computeFrameHash,
   computeFrameDiff,
   applyColorGradeInPlace,
@@ -22,7 +24,7 @@ import {
   downscaleRgbaBox,
 } from '../js/render/video-kernel-bridge.js';
 import { VideoExportManager, VIDEO_BUDGET, formatTimecode, buildExportFilename } from '../js/render/video-export.js';
-import { VideoEncoderClient, probePreferredVideoConfig } from '../js/render/video-encoder.js';
+import { VideoEncoderClient, BT709_VIDEO_COLOR_SPACE, probePreferredVideoConfig } from '../js/render/video-encoder.js';
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4ArrayBufferTarget } from 'mp4-muxer';
 import {
   WebGPUPathTracer,
@@ -34,7 +36,7 @@ import {
 import { WebMMuxer } from '../js/render/webm-muxer.js';
 import { FrameSource } from '../js/render/frame-source.js';
 import { RasterRenderer } from '../js/render/raster-renderer.js';
-import { packSceneForRust, packSceneGeometryForRefit, isRenderExcludedHelper } from '../js/render/rust-scene-pack.js';
+import { packSceneForRust, packSceneGeometryForRefit, isRenderExcludedHelper } from '../js/render/scene-abi-adapter.js';
 import {
   computeScaledResolution,
   computeRecommendedBitrate,
@@ -1008,6 +1010,364 @@ await testAsync('FrameSource: giữ hợp đồng pixelBuffer mặc định và 
   } finally {
     if (savedVF === undefined) delete globalThis.VideoFrame;
     else globalThis.VideoFrame = savedVF;
+  }
+});
+
+// 25. Stage 6: Rust Video Kernel v3 BT.709 SIMD128 accuracy (Black/White/Red/Green/Blue) & 0-diff JS parity
+test('Stage 6 Rust Video Kernel v3: BT.709 studio-swing (Black/White/Red/Green/Blue) & SIMD128 vs JS parity', () => {
+  assert.ok(getVideoKernelVersion() >= 3, `video_kernel version phải >= 3 (thực tế: ${getVideoKernelVersion()})`);
+  assert.deepStrictEqual(BT709_COLOR_SPACE, {
+    primaries: 'bt709',
+    transfer: 'bt709',
+    matrix: 'bt709',
+    fullRange: false,
+  });
+
+  const fillSolid = (w, h, r, g, b) => {
+    const buf = new Uint8Array(w * h * 4);
+    for (let i = 0; i < buf.length; i += 4) {
+      buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = 255;
+    }
+    return buf;
+  };
+
+  // Verify ITU-R BT.709 studio-swing reference values on 16x4 (exercises SIMD128 8-px Y & 4-block UV)
+  const expected = [
+    { name: 'Black', rgb: [0, 0, 0], y: 16, u: 128, v: 128 },
+    { name: 'White', rgb: [255, 255, 255], y: 235, u: 128, v: 128 },
+    { name: 'Red', rgb: [255, 0, 0], y: 63, u: 102, v: 240 },
+    { name: 'Green', rgb: [0, 255, 0], y: 172, u: 42, v: 26 },
+    { name: 'Blue', rgb: [0, 0, 255], y: 32, u: 240, v: 118 },
+  ];
+  for (const c of expected) {
+    const rgba = fillSolid(16, 4, c.rgb[0], c.rgb[1], c.rgb[2]);
+    const out = rgbaToYuv420pBt709(rgba, 16, 4);
+    assert.strictEqual(out.yPlane.length, 64);
+    assert.strictEqual(out.uPlane.length, 16);
+    assert.strictEqual(out.vPlane.length, 16);
+    assert.strictEqual(out.contiguous.length, 96);
+    for (let i = 0; i < out.yPlane.length; i++) {
+      assert.strictEqual(out.yPlane[i], c.y, `BT.709 ${c.name} Y[${i}]=${out.yPlane[i]} != ${c.y}`);
+    }
+    for (let i = 0; i < out.uPlane.length; i++) {
+      assert.strictEqual(out.uPlane[i], c.u, `BT.709 ${c.name} U[${i}]=${out.uPlane[i]} != ${c.u}`);
+      assert.strictEqual(out.vPlane[i], c.v, `BT.709 ${c.name} V[${i}]=${out.vPlane[i]} != ${c.v}`);
+    }
+    const viaOpt = rgbaToYuv420p(rgba, 16, 4, { colorStandard: 'bt709' });
+    assert.deepStrictEqual(viaOpt.contiguous, out.contiguous, `rgbaToYuv420p({colorStandard:'bt709'}) parity failed for ${c.name}`);
+  }
+
+  // Arbitrary unaligned width=22, height=14 (hits both SIMD128 main loop and scalar tail) -> 0-bit diff vs JS reference
+  const pw = 22, ph = 14;
+  const pattern = new Uint8Array(pw * ph * 4);
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const i = (y * pw + x) * 4;
+      pattern[i] = (x * 37 + y * 13) & 255;
+      pattern[i + 1] = (x * 11 + y * 53 + 77) & 255;
+      pattern[i + 2] = (x * 71 + y * 29 + 140) & 255;
+      pattern[i + 3] = 255;
+    }
+  }
+  const reusable = new Uint8Array(pw * ph + 2 * (pw >> 1) * (ph >> 1));
+  const wasmOut = rgbaToYuv420pBt709(pattern, pw, ph, reusable);
+  assert.strictEqual(wasmOut.contiguous.buffer, reusable.buffer, 'outBuffer phải được tái sử dụng không cấp phát lại');
+
+  // Exact JS scalar BT.709 reference
+  const ySize = pw * ph;
+  const halfW = pw >> 1;
+  const halfH = ph >> 1;
+  const jsRef = new Uint8Array(ySize + 2 * halfW * halfH);
+  for (let r = 0; r < ph; r++) {
+    for (let c = 0; c < pw; c++) {
+      const px = (r * pw + c) * 4;
+      const y = ((47 * pattern[px] + 157 * pattern[px + 1] + 16 * pattern[px + 2] + 128) >> 8) + 16;
+      jsRef[r * pw + c] = Math.min(235, Math.max(16, y));
+    }
+  }
+  for (let uvY = 0; uvY < halfH; uvY++) {
+    for (let uvX = 0; uvX < halfW; uvX++) {
+      const p0 = (uvY * 2 * pw + uvX * 2) * 4;
+      const p1 = (uvY * 2 * pw + uvX * 2 + 1) * 4;
+      const p2 = ((uvY * 2 + 1) * pw + uvX * 2) * 4;
+      const p3 = ((uvY * 2 + 1) * pw + uvX * 2 + 1) * 4;
+      const avgR = (pattern[p0] + pattern[p1] + pattern[p2] + pattern[p3]) >> 2;
+      const avgG = (pattern[p0 + 1] + pattern[p1 + 1] + pattern[p2 + 1] + pattern[p3 + 1]) >> 2;
+      const avgB = (pattern[p0 + 2] + pattern[p1 + 2] + pattern[p2 + 2] + pattern[p3 + 2]) >> 2;
+      const uvIdx = uvY * halfW + uvX;
+      const u = ((-26 * avgR - 86 * avgG + 112 * avgB + 128) >> 8) + 128;
+      const v = ((112 * avgR - 102 * avgG - 10 * avgB + 128) >> 8) + 128;
+      jsRef[ySize + uvIdx] = Math.min(240, Math.max(16, u));
+      jsRef[ySize + halfW * halfH + uvIdx] = Math.min(240, Math.max(16, v));
+    }
+  }
+
+  let maxDiff = 0;
+  for (let i = 0; i < jsRef.length; i++) {
+    const d = Math.abs(wasmOut.contiguous[i] - jsRef[i]);
+    if (d > maxDiff) maxDiff = d;
+  }
+  assert.strictEqual(maxDiff, 0, `SIMD128 WASM vs JS scalar BT.709 diff phải bằng 0 (thực tế: ${maxDiff})`);
+});
+
+// 26. Stage 6: VideoEncoderClient encodeQueueSize > 2 backpressure + BT709_VIDEO_COLOR_SPACE config & colr box
+await testAsync('Stage 6 VideoEncoderClient: backpressure encodeQueueSize > 2 và BT.709 colorSpace config', async () => {
+  assert.deepStrictEqual(BT709_VIDEO_COLOR_SPACE, {
+    primaries: 'bt709',
+    transfer: 'bt709',
+    matrix: 'bt709',
+    fullRange: false,
+  });
+
+  const savedVE = globalThis.VideoEncoder;
+  const savedVF = globalThis.VideoFrame;
+  const savedEVC = globalThis.EncodedVideoChunk;
+  const configuredConfigs = [];
+  let createdEncoder = null;
+
+  class FakeEncodedVideoChunk {
+    constructor(init) { Object.assign(this, init); }
+    copyTo(dst) { dst.set(this._bytes); }
+  }
+  globalThis.EncodedVideoChunk = FakeEncodedVideoChunk;
+  globalThis.VideoFrame = class FakeVideoFrame {
+    constructor(src, opts) { this.src = src; this.opts = opts; this.closed = false; }
+    close() { this.closed = true; }
+  };
+  globalThis.VideoEncoder = class FakeVideoEncoder {
+    static async isConfigSupported() { return { supported: true }; }
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this.state = 'configured';
+      this.encodeQueueSize = 0;
+      this.ondequeue = null;
+      this._listeners = new Map();
+      createdEncoder = this;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    configure(cfg) {
+      configuredConfigs.push(cfg);
+    }
+    encode(frame, opts) {
+      const avccDesc = new Uint8Array([1, 0x64, 0x00, 0x2a, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0x00, 0x2a, 1, 0, 2, 0x68, 0xce]);
+      const chunk = new FakeEncodedVideoChunk({
+        type: opts?.keyFrame ? 'key' : 'delta',
+        timestamp: frame.opts?.timestamp || 0,
+        duration: frame.opts?.duration || 33333,
+        byteLength: 6,
+        _bytes: new Uint8Array([0, 0, 0, 2, opts?.keyFrame ? 0x65 : 0x41, 0x88]),
+      });
+      this._output(
+        chunk,
+        opts?.keyFrame ? { decoderConfig: { codec: 'avc1.64002a', description: avccDesc } } : {}
+      );
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  };
+
+  try {
+    const client = new VideoEncoderClient({ width: 64, height: 64, fps: 30, format: 'mp4' });
+    assert.strictEqual(client.maxQueueSize, 2, 'maxQueueSize mặc định phải là 2');
+    assert.strictEqual(client.colorSpace, 'bt709');
+    await client.init();
+    assert.strictEqual(configuredConfigs.length, 1);
+    assert.deepStrictEqual(configuredConfigs[0].colorSpace, BT709_VIDEO_COLOR_SPACE);
+
+    // Queue size <= 2 should NOT trigger backpressure wait
+    createdEncoder.encodeQueueSize = 2;
+    const vf0 = new globalThis.VideoFrame({}, { timestamp: 0, duration: 33333 });
+    await client.addFrame(vf0, 0, 0);
+    assert.strictEqual(client.backpressureWaits, 0, 'encodeQueueSize === 2 không được chờ backpressure');
+    assert.strictEqual(vf0.closed, true, 'VideoFrame phải được đóng sau addFrame');
+
+    // Queue size > 2 (3) MUST trigger backpressure wait until dequeue fires
+    createdEncoder.encodeQueueSize = 3;
+    const vf1 = new globalThis.VideoFrame({}, { timestamp: 33333, duration: 33333 });
+    setTimeout(() => {
+      createdEncoder.encodeQueueSize = 1;
+      createdEncoder.ondequeue?.();
+      for (const fn of createdEncoder._listeners.get('dequeue') || []) fn();
+    }, 2);
+    await client.addFrame(vf1, 1, 33333);
+    assert.ok(client.backpressureWaits >= 1, `encodeQueueSize > 2 phải kích hoạt backpressureWaits >= 1 (thực tế: ${client.backpressureWaits})`);
+    assert.strictEqual(vf1.closed, true, 'VideoFrame sau backpressure phải được đóng');
+
+    const blob = await client.finalize({ requireFrames: true });
+    const mp4Bytes = new Uint8Array(await blob.arrayBuffer());
+    const ascii = Array.from(mp4Bytes).map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
+    assert.ok(ascii.includes('ftyp') && ascii.includes('moov'), 'MP4 finalize phải hoàn tất hợp lệ');
+    assert.ok(ascii.includes('colr'), 'MP4 muxer phải ghi box colr BT.709 từ decoderConfig.colorSpace');
+
+    // Verify fallback when VideoEncoder.configure throws on colorSpace
+    const fallbackConfigs = [];
+    globalThis.VideoEncoder = class RejectColorSpaceEncoder extends globalThis.VideoEncoder {
+      configure(cfg) {
+        fallbackConfigs.push(cfg);
+        if (cfg.colorSpace) throw new TypeError('Unsupported colorSpace');
+      }
+    };
+    const fbClient = new VideoEncoderClient({ width: 64, height: 64, fps: 30, format: 'mp4' });
+    await fbClient.init();
+    assert.strictEqual(fallbackConfigs.length, 2, 'Phải fallback gọi lại configure không có colorSpace');
+    assert.ok(fallbackConfigs[0].colorSpace && !fallbackConfigs[1].colorSpace);
+    fbClient.dispose();
+  } finally {
+    if (savedVE === undefined) delete globalThis.VideoEncoder;
+    else globalThis.VideoEncoder = savedVE;
+    if (savedVF === undefined) delete globalThis.VideoFrame;
+    else globalThis.VideoFrame = savedVF;
+    if (savedEVC === undefined) delete globalThis.EncodedVideoChunk;
+    else globalThis.EncodedVideoChunk = savedEVC;
+  }
+});
+
+// 27. Stage 6: VideoExportManager WebGPU Zero-Copy OffscreenCanvas->VideoFrame & Rust CPU BT.709 I420 paths
+await testAsync('Stage 6 VideoExportManager: WebGPU Zero-Copy OffscreenCanvas->VideoFrame và Rust CPU BT.709 I420', async () => {
+  const savedVE = globalThis.VideoEncoder;
+  const savedVF = globalThis.VideoFrame;
+  const savedEVC = globalThis.EncodedVideoChunk;
+  const savedOffscreen = globalThis.OffscreenCanvas;
+  const origCreate = WebGPUPathTracer.create;
+  const origGpuFrame = VideoExportManager.prototype._renderWebGpuFrame;
+  const origRustFrame = VideoExportManager.prototype._renderRustFrame;
+
+  const constructedFrames = [];
+  let encoderConfigured = null;
+  const createOptsSeen = [];
+
+  class MockOffscreenCanvas {
+    constructor(w, h) { this.width = w; this.height = h; }
+    getContext() { return {}; }
+  }
+  class FakeEncodedVideoChunk {
+    constructor(init) { Object.assign(this, init); }
+    copyTo(dst) { dst.set(this._bytes); }
+  }
+  globalThis.OffscreenCanvas = MockOffscreenCanvas;
+  globalThis.EncodedVideoChunk = FakeEncodedVideoChunk;
+  globalThis.VideoFrame = class FakeVideoFrame {
+    constructor(src, opts) {
+      this.src = src;
+      this.opts = opts;
+      this.closeCount = 0;
+      constructedFrames.push(this);
+    }
+    close() { this.closeCount++; }
+  };
+  globalThis.VideoEncoder = class FakeVideoEncoder {
+    static async isConfigSupported() { return { supported: true }; }
+    constructor({ output }) { this._output = output; this.state = 'configured'; this.encodeQueueSize = 0; }
+    addEventListener() {}
+    removeEventListener() {}
+    configure(cfg) { encoderConfigured = cfg; }
+    encode(frame, opts) {
+      const avccDesc = new Uint8Array([1, 0x64, 0x00, 0x2a, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0x00, 0x2a, 1, 0, 2, 0x68, 0xce]);
+      const chunk = new FakeEncodedVideoChunk({
+        type: opts?.keyFrame ? 'key' : 'delta',
+        timestamp: frame.opts?.timestamp || 0,
+        duration: frame.opts?.duration || 33333,
+        byteLength: 6,
+        _bytes: new Uint8Array([0, 0, 0, 2, opts?.keyFrame ? 0x65 : 0x41, 0x88]),
+      });
+      this._output(
+        chunk,
+        opts?.keyFrame ? { decoderConfig: { codec: 'avc1.64002a', description: avccDesc } } : {}
+      );
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  };
+
+  try {
+    // 27a. WebGPU Zero-Copy OffscreenCanvas -> VideoFrame path
+    const gpuCanvas = new MockOffscreenCanvas(64, 64);
+    WebGPUPathTracer.create = async (opts) => {
+      createOptsSeen.push(opts);
+      return {
+        canvas: gpuCanvas,
+        dispose() {},
+      };
+    };
+    const timeline = { fps: 30, startFrame: 0, endFrame: 2, currentFrame: 0, isPlaying: false, pause() {}, seekToFrame(f) { this.currentFrame = f; } };
+    const mgr = new VideoExportManager({ scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(), timeline });
+    mgr._renderWebGpuFrame = async () => gpuCanvas;
+
+    const gpuRes = await mgr.renderVideo({
+      width: 64,
+      height: 64,
+      fps: 30,
+      startFrame: 0,
+      endFrame: 2,
+      format: 'mp4',
+      engine: 'webgpu',
+      rustSamples: 2,
+    });
+    assert.strictEqual(createOptsSeen[0]?.offscreen, true, 'WebGPUPathTracer.create phải nhận { offscreen: true } khi xuất video');
+    assert.strictEqual(gpuRes.zeroCopyFrames, 3, `WebGPU zeroCopyFrames phải bằng 3 (thực tế: ${gpuRes.zeroCopyFrames})`);
+    assert.strictEqual(gpuRes.colorSpace, 'bt709');
+    assert.deepStrictEqual(encoderConfigured?.colorSpace, BT709_VIDEO_COLOR_SPACE);
+    assert.strictEqual(constructedFrames.length, 3);
+    for (const vf of constructedFrames) {
+      assert.strictEqual(vf.src, gpuCanvas, 'VideoFrame phải nhận trực tiếp OffscreenCanvas zero-copy');
+      assert.strictEqual(vf.closeCount, 1, `VideoFrame phải được đóng đúng 1 lần (không leak, không double-close): ${vf.closeCount}`);
+    }
+
+    // 27b. Rust CPU BT.709 I420 VideoFrame path (no 2D canvas putImageData when onFramePreview is absent)
+    constructedFrames.length = 0;
+    const solidRed = new Uint8Array(64 * 64 * 4);
+    for (let i = 0; i < solidRed.length; i += 4) {
+      solidRed[i] = 255; solidRed[i + 1] = 0; solidRed[i + 2] = 0; solidRed[i + 3] = 255;
+    }
+    const needCanvasFlags = [];
+    mgr._renderRustFrame = async (opts) => {
+      needCanvasFlags.push(opts.needCanvas);
+      return { rgba: solidRed, canvas: null };
+    };
+    const rustRes = await mgr.renderVideo({
+      width: 64,
+      height: 64,
+      fps: 30,
+      startFrame: 0,
+      endFrame: 1,
+      format: 'mp4',
+      engine: 'rust',
+      rustSamples: 2,
+    });
+    assert.strictEqual(rustRes.colorSpace, 'bt709');
+    assert.strictEqual(rustRes.zeroCopyFrames, 0);
+    assert.deepStrictEqual(needCanvasFlags, [false, false], 'Đường Rust CPU I420 không onFramePreview phải đặt needCanvas=false');
+    assert.strictEqual(constructedFrames.length, 2);
+    for (const vf of constructedFrames) {
+      assert.ok(vf.src instanceof Uint8Array, 'Rust CPU phải truyền packed I420 Uint8Array vào VideoFrame');
+      assert.strictEqual(vf.opts?.format, 'I420');
+      assert.strictEqual(vf.opts?.codedWidth, 64);
+      assert.strictEqual(vf.opts?.codedHeight, 64);
+      assert.deepStrictEqual(vf.opts?.colorSpace, BT709_VIDEO_COLOR_SPACE);
+      assert.strictEqual(vf.src[0], 63, 'Y channel đỏ BT.709 phải bằng 63');
+      assert.strictEqual(vf.src[64 * 64], 102, 'U channel đỏ BT.709 phải bằng 102');
+      assert.strictEqual(vf.src[64 * 64 + 32 * 32], 240, 'V channel đỏ BT.709 phải bằng 240');
+      assert.strictEqual(vf.closeCount, 1);
+    }
+  } finally {
+    WebGPUPathTracer.create = origCreate;
+    VideoExportManager.prototype._renderWebGpuFrame = origGpuFrame;
+    VideoExportManager.prototype._renderRustFrame = origRustFrame;
+    if (savedVE === undefined) delete globalThis.VideoEncoder;
+    else globalThis.VideoEncoder = savedVE;
+    if (savedVF === undefined) delete globalThis.VideoFrame;
+    else globalThis.VideoFrame = savedVF;
+    if (savedEVC === undefined) delete globalThis.EncodedVideoChunk;
+    else globalThis.EncodedVideoChunk = savedEVC;
+    if (savedOffscreen === undefined) delete globalThis.OffscreenCanvas;
+    else globalThis.OffscreenCanvas = savedOffscreen;
   }
 });
 

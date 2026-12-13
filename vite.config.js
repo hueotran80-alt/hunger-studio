@@ -85,7 +85,7 @@ function bundleDynamicAddons() {
  */
 function bundleGeometryWorker() {
   const startMarker = "const threeURL = new URL('../../vendor/three/three.module.js', import.meta.url).href;";
-  const endMarker = '  return { MeshBVH, ...csg, modifiers };\n})();';
+  const endMarker = '  return { MeshBVH, ...csg, modifiers, manifoldAdapter, opensubdivAdapter, meshoptAdapter, xatlasAdapter };\n})();';
   return {
     name: 'bundle-geometry-worker',
     apply: 'build',
@@ -103,7 +103,19 @@ function bundleGeometryWorker() {
         "import { MeshBVH as __MeshBVH } from 'three-mesh-bvh';",
         "import * as __csg from 'three-bvh-csg';",
         "import * as __modifiers from './modifiers.js';",
-        'const ready = Promise.resolve({ MeshBVH: __MeshBVH, ...__csg, modifiers: __modifiers });',
+        "import * as __manifoldAdapter from './geometry/manifold-adapter.js';",
+        "import * as __opensubdivAdapter from './geometry/opensubdiv-adapter.js';",
+        "import * as __meshoptAdapter from './geometry/meshopt-adapter.js';",
+        "import * as __xatlasAdapter from './geometry/xatlas-adapter.js';",
+        'const ready = (async () => {',
+        '  await Promise.allSettled([',
+        '    __manifoldAdapter.initManifold(),',
+        '    __opensubdivAdapter.initOpenSubdiv(),',
+        '    __meshoptAdapter.initMeshopt(),',
+        '    __xatlasAdapter.initXatlas(),',
+        '  ]);',
+        '  return { MeshBVH: __MeshBVH, ...__csg, modifiers: __modifiers, manifoldAdapter: __manifoldAdapter, opensubdivAdapter: __opensubdivAdapter, meshoptAdapter: __meshoptAdapter, xatlasAdapter: __xatlasAdapter };',
+        '})();',
       ].join('\n');
       const next = normalized.slice(0, sIdx) + replacement + normalized.slice(eIdx + endMarker.length);
       return { code: next, map: null };
@@ -342,11 +354,19 @@ function shipRuntimeAssets() {
       fs.writeFileSync(path.join(libraryOut, 'studio-catalog.json'), JSON.stringify(payload));
       console.log(`[ship-assets] assets/library: ${localStudio}/${localTotal} studio assets shipped (${mb(shippedBytes)}), catalog items ${items.length}`);
 
-      // Copy public legal & attribution files so /LICENSE, /PRIVACY.md, /TERMS.md, /THIRD_PARTY_LICENSES.md resolve on static/--dist hosts.
-      for (const legalDoc of ['LICENSE', 'PRIVACY.md', 'TERMS.md', 'THIRD_PARTY_LICENSES.md']) {
-        const docSrc = path.resolve(root, legalDoc);
+      // Copy public legal, attribution & SEO/PWA root files so they resolve on static/--dist hosts.
+      for (const rootFile of [
+        'LICENSE',
+        'PRIVACY.md',
+        'TERMS.md',
+        'THIRD_PARTY_LICENSES.md',
+        'robots.txt',
+        'sitemap.xml',
+        'manifest.webmanifest',
+      ]) {
+        const docSrc = path.resolve(root, rootFile);
         if (fs.existsSync(docSrc)) {
-          fs.copyFileSync(docSrc, path.join(outDir, legalDoc));
+          fs.copyFileSync(docSrc, path.join(outDir, rootFile));
         }
       }
 
@@ -401,9 +421,19 @@ export default defineConfig({
       { find: 'three/examples/jsm/', replacement: vendor('three/addons') + '/' },
       { find: 'three-mesh-bvh', replacement: vendor('three-mesh-bvh/index.module.js') },
       { find: 'three-bvh-csg', replacement: vendor('three-bvh-csg/index.module.js') },
-      { find: 'three-gpu-pathtracer', replacement: vendor('three-gpu-pathtracer/index.module.js') },
       { find: 'rapier', replacement: vendor('rapier/rapier.mjs') },
       { find: 'mp4-muxer', replacement: vendor('mp4-muxer/mp4-muxer.mjs') },
+      { find: '@pixiv/three-vrm', replacement: vendor('three-vrm/three-vrm.module.js') },
+      { find: 'manifold-3d', replacement: vendor('manifold-3d/manifold.js') },
+      { find: '@nasedkinpv/opensubdiv-wasm', replacement: vendor('opensubdiv/opensubdiv.mjs') },
+      { find: 'xatlas-wasm', replacement: vendor('xatlas/index.mjs') },
+      { find: 'meshoptimizer/decoder', replacement: vendor('meshoptimizer/meshopt_decoder.mjs') },
+      { find: 'meshoptimizer/encoder', replacement: vendor('meshoptimizer/meshopt_encoder.js') },
+      { find: 'meshoptimizer/simplifier', replacement: vendor('meshoptimizer/meshopt_simplifier.js') },
+      { find: /^meshoptimizer$/, replacement: vendor('meshoptimizer/index.js') },
+      { find: '@gltf-transform/core', replacement: vendor('gltf-transform/core.mjs') },
+      { find: '@gltf-transform/extensions', replacement: vendor('gltf-transform/extensions.mjs') },
+      { find: '@gltf-transform/functions', replacement: vendor('gltf-transform/functions.mjs') },
       { find: /^three$/, replacement: vendor('three/three.module.js') },
     ],
   },
@@ -419,6 +449,7 @@ export default defineConfig({
         environments: {
           client: {
             build: {
+              sourcemap: false,
               rollupOptions: clientRollupOptions,
             },
           },
@@ -428,6 +459,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     target: 'es2022', // geometry-worker.js uses top-level await
+    sourcemap: false, // 0% source maps in commercial production builds
     ...(useCloudflarePlugin ? {} : { rollupOptions: clientRollupOptions }),
     chunkSizeWarningLimit: 5000, // rapier compat chunk is ~4 MB by design
   },

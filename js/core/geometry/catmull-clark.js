@@ -47,7 +47,11 @@ export function subdivideCatmullClark(geometry, params = {}) {
   }
 
   // Convert quad/tri mesh back to THREE.BufferGeometry
-  return buildSubdividedBufferGeometry(currentMesh);
+  const out = buildSubdividedBufferGeometry(currentMesh);
+  // Each input triangle becomes three quads, then four per subsequent level.
+  const factor = 6 * 4 ** (iterCount - 1);
+  for (const g of geometry.groups) out.addGroup(g.start * factor, g.count * factor, g.materialIndex);
+  return out;
 }
 
 /**
@@ -298,7 +302,9 @@ function subdivideIteration(mesh, isSmooth, creaseVal, uvSmooth) {
 
       // Quadrilateral loop: curV -> epNext -> fp -> epPrev
       const qVerts = [curV, epNextIdx, fpIdx, epPrevIdx];
-      const qUVs = [outUVs[curV], outUVs[epNextIdx], outUVs[fpIdx], outUVs[epPrevIdx]];
+      const uv = f.uvs[j];
+      const qUVs = [uv, uv.clone().lerp(f.uvs[(j+1)%k],0.5), faceUVPoints[fi],
+        uv.clone().lerp(f.uvs[(j+k-1)%k],0.5)];
 
       newFaces.push({ verts: qVerts, uvs: qUVs });
     }

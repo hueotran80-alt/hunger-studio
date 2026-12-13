@@ -5,6 +5,7 @@
  */
 
 import { telemetry } from '../core/telemetry.js';
+import { TELEMETRY_RELEASE } from '../core/version.js';
 import { t, applyTranslations, onLangChange } from '../core/i18n.js';
 
 const STYLE_ID = 'hunger-feedback-dialog-style';
@@ -266,7 +267,7 @@ export class FeedbackDialog {
   _getContext() {
     const workspace = String(this.app?.currentWorkspace || telemetry.workspace || 'motion');
     const templateId = String(this.app?.mocapUI?._activeTemplateId || '');
-    const release = String(telemetry.release || 'hunger-motion@0.9.0-beta.2');
+    const release = String(telemetry.release || TELEMETRY_RELEASE);
     const sessionId = String(telemetry.sessionId || '');
     return { workspace, templateId, release, sessionId };
   }

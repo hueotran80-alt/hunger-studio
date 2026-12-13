@@ -1792,10 +1792,12 @@ export class RigSystem {
     const fkMidQ = blendFK ? midBone.quaternion.clone() : null;
     const fkEndQ = blendFK ? endBone.quaternion.clone() : null;
 
-    // Ensure all matrices are up-to-date
+    // Ensure all matrices are up-to-date (including any intermediate twist/roll parent bones)
     upperBone.parent?.updateMatrixWorld(true);
     upperBone.updateMatrixWorld(true);
+    if (midBone.parent && midBone.parent !== upperBone) midBone.parent.updateMatrixWorld(true);
     midBone.updateMatrixWorld(true);
+    if (endBone.parent && endBone.parent !== midBone) endBone.parent.updateMatrixWorld(true);
     endBone.updateMatrixWorld(true);
 
     const posA = new THREE.Vector3().setFromMatrixPosition(upperBone.matrixWorld);
@@ -1920,13 +1922,23 @@ export class RigSystem {
     const qMidAim = safeFromUnitVectors(currMidDir, targMidDir);
     const worldMidQuat = qMidAim.multiply(midBone.getWorldQuaternion(new THREE.Quaternion()));
 
-    const upperWorldQuat = upperBone.getWorldQuaternion(new THREE.Quaternion());
-    midBone.quaternion.copy(upperWorldQuat.clone().invert().multiply(worldMidQuat));
+    if (midBone.parent && midBone.parent !== upperBone) {
+      midBone.parent.updateMatrixWorld(true);
+    }
+    const midParentWorldQuat = midBone.parent
+      ? midBone.parent.getWorldQuaternion(new THREE.Quaternion())
+      : new THREE.Quaternion();
+    midBone.quaternion.copy(midParentWorldQuat.invert().multiply(worldMidQuat));
     midBone.updateMatrixWorld(true);
 
     if (alignEndBone && preservedEndQuat) {
-      const midWorldAfter = midBone.getWorldQuaternion(new THREE.Quaternion());
-      endBone.quaternion.copy(midWorldAfter.invert().multiply(preservedEndQuat));
+      if (endBone.parent && endBone.parent !== midBone) {
+        endBone.parent.updateMatrixWorld(true);
+      }
+      const endParentWorldQuat = endBone.parent
+        ? endBone.parent.getWorldQuaternion(new THREE.Quaternion())
+        : new THREE.Quaternion();
+      endBone.quaternion.copy(endParentWorldQuat.invert().multiply(preservedEndQuat));
     }
 
     if (blendFK) {
@@ -3509,6 +3521,12 @@ export class RigSystem {
     const geom = targetMesh?.geometry;
     const skeleton = targetMesh?.skeleton || this.activeSkeleton;
     const pos = geom?.attributes?.position;
+    // Weight history snapshots are packed. Detach only these two streams from
+    // interleaved imports so undo cannot overwrite unrelated vertex channels.
+    for (const key of ['skinIndex', 'skinWeight']) {
+      const attr = geom?.attributes?.[key];
+      if (attr?.isInterleavedBufferAttribute) geom.setAttribute(key, attr.clone());
+    }
     const skinIdx = geom?.attributes?.skinIndex;
     const skinW = geom?.attributes?.skinWeight;
     if (!pos || !skinIdx || !skinW || !skeleton?.bones?.length) return { mirroredVertices: 0 };
@@ -3522,66 +3540,183 @@ export class RigSystem {
     const oldIdx = recordUndo ? new Uint16Array(skinIdx.array) : null;
     const oldW = recordUndo ? new Float32Array(skinW.array) : null;
 
-    const mirrorBoneTable = skeleton.bones.map((_, idx) => this._findMirrorBoneIndex(skeleton, idx));
+    const mirrorBoneTable = new Int32Array(skeleton.bones.length);
+    for (let idx = 0; idx < skeleton.bones.length; idx++) {
+      mirrorBoneTable[idx] = this._findMirrorBoneIndex(skeleton, idx);
+    }
 
     const srcFromLeft = sourceSide !== 'right';
-    const srcVertices = [];
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      if ((srcFromLeft && x > centerEps) || (!srcFromLeft && x < -centerEps)) {
-        srcVertices.push({ idx: i, x, y: pos.getY(i), z: pos.getZ(i) });
+    const vertCount = pos.count;
+    const posArr = (!pos.isInterleavedBufferAttribute && pos.itemSize === 3 && pos.array) ? pos.array : null;
+    const idxArr = (!skinIdx.isInterleavedBufferAttribute && skinIdx.itemSize === 4 && skinIdx.array) ? skinIdx.array : null;
+    const wArr = (!skinW.isInterleavedBufferAttribute && skinW.itemSize === 4 && skinW.array) ? skinW.array : null;
+
+    const srcIdxArr = new Int32Array(vertCount);
+    let nSrc = 0;
+    if (posArr) {
+      for (let i = 0; i < vertCount; i++) {
+        const x = posArr[i * 3];
+        if ((srcFromLeft && x > centerEps) || (!srcFromLeft && x < -centerEps)) {
+          srcIdxArr[nSrc++] = i;
+        }
       }
+    } else {
+      for (let i = 0; i < vertCount; i++) {
+        const x = pos.getX(i);
+        if ((srcFromLeft && x > centerEps) || (!srcFromLeft && x < -centerEps)) {
+          srcIdxArr[nSrc++] = i;
+        }
+      }
+    }
+    if (nSrc === 0) return { mirroredVertices: 0 };
+
+    // 3D Spatial Hash Grid with 27-neighbor lookup -> O(N) mirror matching
+    const cellSize = Math.max(Math.sqrt(tolSq) * 1.0001, 1e-4);
+    const invCell = 1.0 / cellSize;
+    let tableSize = 64;
+    while (tableSize < nSrc * 2) tableSize <<= 1;
+    const mask = tableSize - 1;
+    const head = new Int32Array(tableSize);
+    head.fill(-1);
+
+    const nextArr = new Int32Array(nSrc);
+    const srcX = posArr ? null : new Float64Array(nSrc);
+    const srcY = posArr ? null : new Float64Array(nSrc);
+    const srcZ = posArr ? null : new Float64Array(nSrc);
+
+    for (let k = 0; k < nSrc; k++) {
+      const vi = srcIdxArr[k];
+      let vx, vy, vz;
+      if (posArr) {
+        const p3 = vi * 3;
+        vx = posArr[p3];
+        vy = posArr[p3 + 1];
+        vz = posArr[p3 + 2];
+      } else {
+        vx = pos.getX(vi);
+        vy = pos.getY(vi);
+        vz = pos.getZ(vi);
+        srcX[k] = vx;
+        srcY[k] = vy;
+        srcZ[k] = vz;
+      }
+      const ix = Math.floor(vx * invCell);
+      const iy = Math.floor(vy * invCell);
+      const iz = Math.floor(vz * invCell);
+      const h = (Math.imul(ix, 73856093) ^ Math.imul(iy, 19349663) ^ Math.imul(iz, 83492791)) & mask;
+      nextArr[k] = head[h];
+      head[h] = k;
     }
 
     let mirroredCount = 0;
-    const newIndices = new Uint16Array(skinIdx.array);
-    const newWeights = new Float32Array(skinW.array);
-
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const isDst = (srcFromLeft && x < -centerEps) || (!srcFromLeft && x > centerEps);
-      if (!isDst) continue;
+    for (let i = 0; i < vertCount; i++) {
+      let x, y, z;
+      if (posArr) {
+        const p3 = i * 3;
+        x = posArr[p3];
+        const isDst = (srcFromLeft && x < -centerEps) || (!srcFromLeft && x > centerEps);
+        if (!isDst) continue;
+        y = posArr[p3 + 1];
+        z = posArr[p3 + 2];
+      } else {
+        x = pos.getX(i);
+        const isDst = (srcFromLeft && x < -centerEps) || (!srcFromLeft && x > centerEps);
+        if (!isDst) continue;
+        y = pos.getY(i);
+        z = pos.getZ(i);
+      }
 
       const wantedX = -x;
-      const y = pos.getY(i);
-      const z = pos.getZ(i);
+      const qx = Math.floor(wantedX * invCell);
+      const qy = Math.floor(y * invCell);
+      const qz = Math.floor(z * invCell);
+
       let bestSrc = -1;
       let bestDistSq = tolSq;
 
-      for (let k = 0; k < srcVertices.length; k++) {
-        const sv = srcVertices[k];
-        const dx = sv.x - wantedX;
-        const dy = sv.y - y;
-        const dz = sv.z - z;
+      const centerH = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
+      for (let k = head[centerH]; k !== -1; k = nextArr[k]) {
+        const si = srcIdxArr[k];
+        let dx, dy, dz;
+        if (posArr) {
+          const s3 = si * 3;
+          dx = posArr[s3] - wantedX;
+          dy = posArr[s3 + 1] - y;
+          dz = posArr[s3 + 2] - z;
+        } else {
+          dx = srcX[k] - wantedX;
+          dy = srcY[k] - y;
+          dz = srcZ[k] - z;
+        }
         const dSq = dx * dx + dy * dy + dz * dz;
         if (dSq <= bestDistSq) {
           bestDistSq = dSq;
-          bestSrc = sv.idx;
+          bestSrc = si;
+        }
+      }
+
+      if (bestDistSq > 1e-12) {
+        for (let ox = -1; ox <= 1; ox++) {
+          const hx = Math.imul(qx + ox, 73856093);
+          for (let oy = -1; oy <= 1; oy++) {
+            const hxy = hx ^ Math.imul(qy + oy, 19349663);
+            for (let oz = -1; oz <= 1; oz++) {
+              if (ox === 0 && oy === 0 && oz === 0) continue;
+              const h = (hxy ^ Math.imul(qz + oz, 83492791)) & mask;
+              for (let k = head[h]; k !== -1; k = nextArr[k]) {
+                const si = srcIdxArr[k];
+                let dx, dy, dz;
+                if (posArr) {
+                  const s3 = si * 3;
+                  dx = posArr[s3] - wantedX;
+                  dy = posArr[s3 + 1] - y;
+                  dz = posArr[s3 + 2] - z;
+                } else {
+                  dx = srcX[k] - wantedX;
+                  dy = srcY[k] - y;
+                  dz = srcZ[k] - z;
+                }
+                const dSq = dx * dx + dy * dy + dz * dz;
+                if (dSq <= bestDistSq) {
+                  bestDistSq = dSq;
+                  bestSrc = si;
+                }
+              }
+            }
+          }
         }
       }
       if (bestSrc === -1) continue;
 
-      let sum = 0;
-      const ws = [0, 0, 0, 0];
-      const idxs = [0, 0, 0, 0];
-      for (let s = 0; s < 4; s++) {
-        const w = skinW.getComponent(bestSrc, s);
-        const bi = skinIdx.getComponent(bestSrc, s);
-        idxs[s] = mirrorBoneTable[bi] ?? bi;
-        ws[s] = w;
-        sum += w;
-      }
-      const inv = sum > 1e-6 ? 1.0 / sum : 1.0;
-      for (let s = 0; s < 4; s++) {
-        newIndices[i * 4 + s] = idxs[s];
-        newWeights[i * 4 + s] = ws[s] * inv;
+      const dst4 = i * 4;
+      if (idxArr && wArr && !skinW.normalized) {
+        const src4 = bestSrc * 4;
+        const w0 = wArr[src4], w1 = wArr[src4 + 1], w2 = wArr[src4 + 2], w3 = wArr[src4 + 3];
+        const sum = w0 + w1 + w2 + w3;
+        const inv = sum > 1e-6 ? 1.0 / sum : 1.0;
+        const b0 = idxArr[src4], b1 = idxArr[src4 + 1], b2 = idxArr[src4 + 2], b3 = idxArr[src4 + 3];
+        idxArr[dst4] = mirrorBoneTable[b0] ?? b0;
+        idxArr[dst4 + 1] = mirrorBoneTable[b1] ?? b1;
+        idxArr[dst4 + 2] = mirrorBoneTable[b2] ?? b2;
+        idxArr[dst4 + 3] = mirrorBoneTable[b3] ?? b3;
+        wArr[dst4] = w0 * inv;
+        wArr[dst4 + 1] = w1 * inv;
+        wArr[dst4 + 2] = w2 * inv;
+        wArr[dst4 + 3] = w3 * inv;
+      } else {
+        let sum = 0;
+        for (let s = 0; s < 4; s++) sum += skinW.getComponent(bestSrc, s);
+        const inv = sum > 1e-6 ? 1.0 / sum : 1.0;
+        for (let s = 0; s < 4; s++) {
+          const bi = skinIdx.getComponent(bestSrc, s);
+          skinIdx.setComponent(i, s, mirrorBoneTable[bi] ?? bi);
+          skinW.setComponent(i, s, skinW.getComponent(bestSrc, s) * inv);
+        }
       }
       mirroredCount++;
     }
 
     if (mirroredCount > 0) {
-      skinIdx.array.set(newIndices);
-      skinW.array.set(newWeights);
       skinIdx.needsUpdate = true;
       skinW.needsUpdate = true;
       syncVertexGroupsFromSkinAttributes(targetMesh);
@@ -4741,13 +4876,15 @@ export class RigSystem {
       t_pose: {
         category: 'basic',
         name: 'T-Pose (Calibration / Rest)',
-        icon: '🧍',
+        poseGlyph: 't_pose',
+        icon: 't_pose',
         rotations: {}
       },
       idle_natural: {
         category: 'basic',
         name: 'Natural Idle (Relaxed Stand)',
-        icon: '🧍‍♂️',
+        poseGlyph: 'idle_natural',
+        icon: 'idle_natural',
         rotations: {
           Spine: { x: 2 },
           Head: { x: -2 },
@@ -4761,7 +4898,8 @@ export class RigSystem {
       a_pose: {
         category: 'basic',
         name: 'A-Pose (Standard Model Rest)',
-        icon: '🚶',
+        poseGlyph: 'a_pose',
+        icon: 'a_pose',
         rotations: {
           ...S('Arm', { z: -45 }),
           ...S('ForeArm', { y: -5 })
@@ -4770,7 +4908,8 @@ export class RigSystem {
       sitting_chair: {
         category: 'basic',
         name: 'Sitting Rest (Chair)',
-        icon: '🪑',
+        poseGlyph: 'sitting_chair',
+        icon: 'sitting_chair',
         rotations: {
           ...S('UpLeg', { x: -88, z: 4 }),
           ...S('Leg', { x: 88 }),
@@ -4783,7 +4922,8 @@ export class RigSystem {
       meditation_cross: {
         category: 'basic',
         name: 'Meditation Lotus',
-        icon: '🧘',
+        poseGlyph: 'meditation_cross',
+        icon: 'meditation_cross',
         rotations: {
           ...S('UpLeg', { x: -80, z: 38 }),
           ...S('Leg', { x: 128 }),
@@ -4798,7 +4938,8 @@ export class RigSystem {
       combat_guard: {
         category: 'action',
         name: 'Fighting Guard',
-        icon: '🥋',
+        poseGlyph: 'combat_guard',
+        icon: 'combat_guard',
         rotations: {
           Spine: { x: 8, y: -20 },
           Head: { x: 3, y: 18 },
@@ -4817,7 +4958,8 @@ export class RigSystem {
       boxing_stance: {
         category: 'action',
         name: 'Boxing Stance',
-        icon: '🥊',
+        poseGlyph: 'boxing_stance',
+        icon: 'boxing_stance',
         rotations: {
           LeftUpLeg: { x: -22, z: 5 },
           LeftLeg: { x: 25 },
@@ -4832,7 +4974,8 @@ export class RigSystem {
       military_salute: {
         category: 'action',
         name: 'Military Salute',
-        icon: '🫡',
+        poseGlyph: 'military_salute',
+        icon: 'military_salute',
         rotations: {
           Spine: { x: -3 },
           Head: { x: -2 },
@@ -4848,7 +4991,8 @@ export class RigSystem {
       prayer_pose: {
         category: 'action',
         name: 'Namaste / Praying',
-        icon: '🙏',
+        poseGlyph: 'prayer_pose',
+        icon: 'prayer_pose',
         rotations: {
           Spine: { x: 5 },
           Head: { x: 14 },
@@ -4865,7 +5009,8 @@ export class RigSystem {
       hero_victory: {
         category: 'action',
         name: 'Heroic Victory Cheer',
-        icon: '🏆',
+        poseGlyph: 'hero_victory',
+        icon: 'hero_victory',
         rotations: {
           Spine: { x: -6, y: -6 },
           Head: { x: -14, y: 8 },
@@ -4882,7 +5027,8 @@ export class RigSystem {
       flying_kick: {
         category: 'action',
         name: 'Flying Kick',
-        icon: '🦵',
+        poseGlyph: 'flying_kick',
+        icon: 'flying_kick',
         rotations: {
           RightUpLeg: { x: -88, z: -4 },
           RightLeg: { x: 4 },
@@ -4899,7 +5045,8 @@ export class RigSystem {
       hero_landing: {
         category: 'action',
         name: 'Superhero Landing',
-        icon: '⚡',
+        poseGlyph: 'hero_landing',
+        icon: 'hero_landing',
         rotations: {
           LeftUpLeg: { x: -95, z: 10 },
           LeftLeg: { x: 105 },
@@ -4918,7 +5065,8 @@ export class RigSystem {
       sprint_run: {
         category: 'locomotion',
         name: 'Dynamic Sprint Run',
-        icon: '🏃',
+        poseGlyph: 'sprint_run',
+        icon: 'sprint_run',
         rotations: {
           Spine: { x: 18, y: 5 },
           Head: { x: -10 },
@@ -4937,7 +5085,8 @@ export class RigSystem {
       walking_stride: {
         category: 'locomotion',
         name: 'Walking Stride',
-        icon: '🚶‍♂️',
+        poseGlyph: 'walking_stride',
+        icon: 'walking_stride',
         rotations: {
           LeftUpLeg: { x: -25 },
           LeftLeg: { x: 10 },
@@ -4955,7 +5104,8 @@ export class RigSystem {
       sneak_crouch: {
         category: 'locomotion',
         name: 'Sneak Crouch',
-        icon: '🕵️',
+        poseGlyph: 'sneak_crouch',
+        icon: 'sneak_crouch',
         rotations: {
           ...S('UpLeg', { x: -62, z: 6 }),
           ...S('Leg', { x: 92 }),
@@ -4969,7 +5119,8 @@ export class RigSystem {
       thinking_pose: {
         category: 'locomotion',
         name: 'Thinking Pose',
-        icon: '🤔',
+        poseGlyph: 'thinking_pose',
+        icon: 'thinking_pose',
         rotations: {
           LeftArm: { x: -10, z: -72 },
           LeftForeArm: { y: -80 },
@@ -5259,7 +5410,8 @@ export class RigSystem {
       category: 'custom',
       space: 'character',
       name: poseName,
-      icon: '⭐',
+      poseGlyph: 'idle_natural',
+      icon: 'idle_natural',
       rotations
     };
 

@@ -7,7 +7,13 @@
   "scripts": {
     "build": "vite build",
     "build:cdn": "STUDIO_R2_CDN=1 vite build",
+    "build:wasm:mocap": "cargo build --manifest-path crates/mocap_kernel/Cargo.toml --release --target wasm32-unknown-unknown && cp crates/mocap_kernel/target/wasm32-unknown-unknown/release/mocap_kernel.wasm vendor/wasm/mocap_kernel.wasm",
+    "build:wasm:mesh": "cargo build --manifest-path crates/mesh_kernel/Cargo.toml --release --target wasm32-unknown-unknown && cp crates/mesh_kernel/target/wasm32-unknown-unknown/release/mesh_kernel.wasm vendor/wasm/mesh_kernel.wasm",
+    "build:wasm:render": "cargo build --manifest-path crates/render_kernel/Cargo.toml --release --target wasm32-unknown-unknown && cp crates/render_kernel/target/wasm32-unknown-unknown/release/render_kernel.wasm vendor/wasm/render_kernel.wasm",
+    "build:wasm:video": "cargo build --manifest-path crates/video_kernel/Cargo.toml --release --target wasm32-unknown-unknown && cp crates/video_kernel/target/wasm32-unknown-unknown/release/video_kernel.wasm vendor/wasm/video_kernel.wasm",
+    "build:wasm": "npm run build:wasm:mesh && npm run build:wasm:mocap && npm run build:wasm:render && npm run build:wasm:video",
     "preview": "vite preview",
+    "check:docs": "node scripts/check_version_sync.mjs && node scripts/check_audit_sync.mjs",
     "r2:upload": "node scripts/upload_assets_to_r2.mjs --bucket hunger-assets",
     "deploy:staging": "STUDIO_R2_CDN=1 HUNGER_ENV=staging cf deploy -m staging",
     "deploy:prod": "STUDIO_R2_CDN=1 HUNGER_ENV=production cf deploy -m production",
@@ -17,8 +23,20 @@
     "test:dist": "node tests/test_dist_production.mjs --build"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^2.0.0-rc.5",
-    "cf": "^1.0.0-rc.6",
+    "@cloudflare/vite-plugin": "2.0.0-rc.5",
+    "cf": "1.0.0-rc.6",
     "vite": "^7.3.8"
+  },
+  "dependencies": {
+    "@gltf-transform/core": "^4.5.1",
+    "@gltf-transform/extensions": "^4.5.1",
+    "@gltf-transform/functions": "^4.5.1",
+    "@nasedkinpv/opensubdiv-wasm": "^0.3.0",
+    "@pixiv/three-vrm": "^3.6.1",
+    "assimpjs": "^0.0.10",
+    "manifold-3d": "^4.0.0",
+    "meshoptimizer": "^1.3.0",
+    "occt-wasm": "^5.27.0",
+    "xatlas-wasm": "^0.2.0"
   }
 }

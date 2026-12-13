@@ -10,6 +10,7 @@
  */
 
 import * as THREE from 'three';
+import { MeshBVH } from 'three-mesh-bvh';
 
 function closestPointOnSegment(px, py, pz, ax, ay, az, bx, by, bz, out) {
   const abx = bx - ax;
@@ -250,7 +251,25 @@ function buildFallbackOcclusionChecker(geom, charScale) {
   const posAttr = geom.attributes.position;
   const idxAttr = geom.index;
   const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
-  if (triCount <= 0 || triCount > 65000) return () => false;
+  if (triCount <= 0) return () => false;
+
+  if (triCount > 4000) {
+    try {
+      const bvh = new MeshBVH(geom, { indirect: true });
+      const _ray = new THREE.Ray();
+      return (ox, oy, oz, tx, ty, tz) => {
+        const dx = tx - ox, dy = ty - oy, dz = tz - oz;
+        const segLen = Math.hypot(dx, dy, dz);
+        if (segLen < 1e-5) return false;
+        const invLen = 1.0 / segLen;
+        _ray.origin.set(ox, oy, oz);
+        _ray.direction.set(dx * invLen, dy * invLen, dz * invLen);
+        return bvh.raycastFirst(_ray, THREE.DoubleSide, segLen * 0.04, segLen * 0.94) !== null;
+      };
+    } catch {
+      // Fallback to lightweight voxel grid checker if indirect BVH fails on partial groups or degenerate geometry
+    }
+  }
 
   const triVerts = new Float32Array(triCount * 9);
   const triGrid = new Map();

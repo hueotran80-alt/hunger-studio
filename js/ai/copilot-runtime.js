@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { LoadingManager } from 'three';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { RapidStudio } from '../scripting/rapid-api.js';
 import { prefabLibrary } from '../scripting/prefab-library.js';
@@ -920,12 +920,11 @@ async function fetchLimitedAsset(url, { signal } = {}) {
 async function loadGLTFAsset(url, name = 'Imported_Model', { signal } = {}) {
   const manager = new LoadingManager();
   manager.setURLModifier((resourceURL) => /^data:image\//i.test(resourceURL) ? resourceURL : validAssetURL(resourceURL));
-  const loader = new GLTFLoader(manager);
   const buffer = await fetchLimitedAsset(url, { signal });
   const resolved = validAssetURL(url);
   const basePath = resolved.slice(0, resolved.lastIndexOf('/') + 1);
-  const gltf = await loader.parseAsync(buffer, basePath);
-  const root = gltf.scene || gltf.scenes?.[0];
+  const gltf = await withGLTFLoader((loader) => loader.parseAsync(buffer, basePath), { manager });
+  const { root } = finalizeLoadedGLTF(gltf);
   if (!root) throw runtimeError('E_ASSET', 'GLTF file contains no scene.');
   root.name = name;
   root.animations = gltf.animations || [];

@@ -78,11 +78,28 @@ export function weldMesh(geometry, params = {}) {
 
   for (let i = 0; i < vertCount; i++) {
     const x = posAttr.getX(i), y = posAttr.getY(i), z = posAttr.getZ(i);
-    const qx = Math.round(x * invTol);
-    const qy = Math.round(y * invTol);
-    const qz = Math.round(z * invTol);
+    const qx = Math.floor(x * invTol);
+    const qy = Math.floor(y * invTol);
+    const qz = Math.floor(z * invTol);
     const key = `${qx}_${qy}_${qz}`;
-    let ni = keyMap.get(key);
+    let ni = undefined;
+    let bestDistSq = dist * dist;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          const cand = keyMap.get(`${qx + dx}_${qy + dy}_${qz + dz}`);
+          if (cand === undefined) continue;
+          const vx = newPos[cand * 3] - x;
+          const vy = newPos[cand * 3 + 1] - y;
+          const vz = newPos[cand * 3 + 2] - z;
+          const d2 = vx * vx + vy * vy + vz * vz;
+          if (d2 <= bestDistSq) {
+            bestDistSq = d2;
+            ni = cand;
+          }
+        }
+      }
+    }
     if (ni === undefined) {
       ni = counts.length;
       keyMap.set(key, ni);
@@ -491,6 +508,11 @@ export function curveDeformMesh(geometry, params = {}) {
     const p = pts[seg].clone().lerp(pts[seg + 1], t);
     const n = nrms[seg].clone().lerp(nrms[seg + 1], t).normalize();
     const b = bins[seg].clone().lerp(bins[seg + 1], t).normalize();
+    const extra = sTarget - s;
+    if (Math.abs(extra) > 1e-6) {
+      const tan = pts[seg + 1].clone().sub(pts[seg]).normalize();
+      p.addScaledVector(tan, extra);
+    }
     return { p, n, b };
   };
 
@@ -773,14 +795,15 @@ export function remeshGeometry(geometry, params = {}) {
     const cx = nx - 1, cy = ny - 1, cz = nz - 1;
     const isSolid = (ix, iy, iz) => {
       if (ix < 0 || iy < 0 || iz < 0 || ix >= cx || iy >= cy || iz >= cz) return false;
-      samplePt.set(minB.x + (ix + 0.5) * step, minB.y + (iy + 0.5) * step, minB.z + (iz + 0.5) * step);
-      let votes = 0;
-      for (let r = 0; r < 3; r++) {
-        raycaster.set(samplePt, dirs[r]);
-        const hits = bvh.raycast(raycaster.ray, THREE.DoubleSide);
-        if (hits && (hits.length % 2 === 1)) votes++;
+      let sum = 0;
+      for (let dz = 0; dz <= 1; dz++) {
+        for (let dy = 0; dy <= 1; dy++) {
+          for (let dx = 0; dx <= 1; dx++) {
+            sum += phi[cornerIdx(ix + dx, iy + dy, iz + dz)];
+          }
+        }
       }
-      return votes >= 2;
+      return sum < 0;
     };
     const emitQuad = (p0, p1, p2, p3) => {
       const b = outVerts.length / 3;

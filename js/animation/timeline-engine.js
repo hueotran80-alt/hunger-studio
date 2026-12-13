@@ -25,6 +25,7 @@ import {
   evaluateNLATracks,
   compileDriverExpression,
 } from './nla-drivers.js';
+import { collectVRMRoots, updateVRMRuntime } from './vrm-adapter.js';
 
 function cloneHandlesMap(handles) {
   if (!handles || typeof handles !== 'object') return undefined;
@@ -189,6 +190,7 @@ export class TimelineEngine extends EventEmitter {
     this.nlaTracks = new Map();
     this._nlaObjectRefs = new Map();
     this.driverManager = new DriverManager({ sceneManager: this.sceneManager });
+    this._lastVrmFrame = null;
   }
 
   /**
@@ -1191,6 +1193,8 @@ export class TimelineEngine extends EventEmitter {
 
     // Đặt ngay về đúng frame đang đứng để nhân vật khớp timeline.
     this.evaluate(this.currentFrame);
+    this._updateSceneVRMs(0, { resetSpring: true });
+    this._lastVrmFrame = this.currentFrame;
 
     this.emit('clipAttached', { object, clip: usableClip });
     this.emit('tracksChanged', { reason: 'clipAttached', object, clip: usableClip });
@@ -1258,6 +1262,26 @@ export class TimelineEngine extends EventEmitter {
   // SCENE EVALUATION & APPLICATION
   // =========================================================================
 
+  _updateSceneVRMs(deltaSec, { resetSpring = false } = {}) {
+    const seen = new Set();
+    const candidates = [];
+    const sceneRoot = this.sceneManager?.rootContainer || this.sceneManager?.scene || this.engine?.scene || null;
+    if (sceneRoot) candidates.push(sceneRoot);
+    for (const entry of this.clips.values()) if (entry?.object) candidates.push(entry.object);
+    for (const tr of this.tracks.values()) if (tr?.object) candidates.push(tr.object);
+    for (const obj of this._nlaObjectRefs.values()) if (obj) candidates.push(obj);
+
+    const updatedSet = this.engine ? (this.engine._vrmUpdatedThisTick || (this.engine._vrmUpdatedThisTick = new Set())) : null;
+    for (const cand of candidates) {
+      for (const { root, vrm } of collectVRMRoots(cand)) {
+        if (seen.has(vrm)) continue;
+        seen.add(vrm);
+        updateVRMRuntime(root, deltaSec, { resetSpring });
+        if (updatedSet) updatedSet.add(vrm);
+      }
+    }
+  }
+
   /**
    * Evaluates all tracks at a given frame and applies transforms to 3D objects
    * @param {number} [frame=this.currentFrame]
@@ -1292,7 +1316,10 @@ export class TimelineEngine extends EventEmitter {
           if (Number.isFinite(nlaPose.position.y)) obj.position.y = nlaPose.position.y;
           if (Number.isFinite(nlaPose.position.z)) obj.position.z = nlaPose.position.z;
         }
-        if (nlaPose.rotation) {
+        const nlaQuat = nlaPose.rotation?.quaternion || nlaPose.quaternion;
+        if (nlaQuat && Number.isFinite(nlaQuat.x) && Number.isFinite(nlaQuat.y) && Number.isFinite(nlaQuat.z) && Number.isFinite(nlaQuat.w)) {
+          obj.quaternion.set(nlaQuat.x, nlaQuat.y, nlaQuat.z, nlaQuat.w);
+        } else if (nlaPose.rotation) {
           if (Number.isFinite(nlaPose.rotation.x)) obj.rotation.x = nlaPose.rotation.x;
           if (Number.isFinite(nlaPose.rotation.y)) obj.rotation.y = nlaPose.rotation.y;
           if (Number.isFinite(nlaPose.rotation.z)) obj.rotation.z = nlaPose.rotation.z;
@@ -1314,7 +1341,11 @@ export class TimelineEngine extends EventEmitter {
               if (Number.isFinite(bPose.position.z)) bone.position.z = bPose.position.z;
               boneDirty = true;
             }
-            if (bPose.rotation) {
+            const bQuat = bPose.rotation?.quaternion || bPose.quaternion;
+            if (bQuat && Number.isFinite(bQuat.x) && Number.isFinite(bQuat.y) && Number.isFinite(bQuat.z) && Number.isFinite(bQuat.w)) {
+              bone.quaternion.set(bQuat.x, bQuat.y, bQuat.z, bQuat.w);
+              boneDirty = true;
+            } else if (bPose.rotation) {
               if (Number.isFinite(bPose.rotation.x)) bone.rotation.x = bPose.rotation.x;
               if (Number.isFinite(bPose.rotation.y)) bone.rotation.y = bPose.rotation.y;
               if (Number.isFinite(bPose.rotation.z)) bone.rotation.z = bPose.rotation.z;
@@ -2184,11 +2215,16 @@ export class TimelineEngine extends EventEmitter {
     } else {
       safeFrame = Number.isFinite(this.currentFrame) ? this.currentFrame : this.startFrame;
     }
+    const prevFrame = this._lastVrmFrame;
     const clamped = Math.max(this.startFrame, Math.min(this.endFrame, safeFrame));
     this.currentFrame = clamped;
 
     if (evaluateNow) {
       this.evaluate(this.currentFrame);
+      const resetSpring = (prevFrame == null || this.currentFrame < prevFrame || (this.currentFrame - prevFrame) > 2);
+      const dt = resetSpring ? 0 : Math.max(0, (this.currentFrame - prevFrame) / Math.max(1, this.fps));
+      this._updateSceneVRMs(dt, { resetSpring });
+      this._lastVrmFrame = this.currentFrame;
       this.engine?.markShadowDirty?.();
       this.engine?.requestRender?.();
     }
@@ -2714,6 +2750,8 @@ export class TimelineEngine extends EventEmitter {
     if (range <= 0) {
       this.currentFrame = this.startFrame;
       this.evaluate(this.currentFrame);
+      this._updateSceneVRMs(delta, { resetSpring: false });
+      this._lastVrmFrame = this.currentFrame;
       if (!this.loop) this.pause();
       return;
     }
@@ -2721,16 +2759,20 @@ export class TimelineEngine extends EventEmitter {
     // Advance frame time based on FPS
     const frameAdvance = delta * this.fps;
     let nextFrame = this.currentFrame + frameAdvance;
+    let wrapped = false;
 
     if (nextFrame >= this.endFrame) {
       if (this.loop) {
         const overflow = nextFrame - this.endFrame;
         nextFrame = this.startFrame + (overflow % range);
+        wrapped = true;
       } else {
         nextFrame = this.endFrame;
         this.currentFrame = nextFrame;
         this.pause();
         this.evaluate(this.currentFrame);
+        this._updateSceneVRMs(delta, { resetSpring: false });
+        this._lastVrmFrame = this.currentFrame;
         this.emit('frameChanged', {
           frame: Math.round(this.currentFrame),
           subframe: this.currentFrame,
@@ -2742,6 +2784,8 @@ export class TimelineEngine extends EventEmitter {
 
     this.currentFrame = Math.max(this.startFrame, Math.min(this.endFrame, nextFrame));
     this.evaluate(this.currentFrame);
+    this._updateSceneVRMs(delta, { resetSpring: wrapped });
+    this._lastVrmFrame = this.currentFrame;
 
     this.emit('frameChanged', {
       frame: Math.round(this.currentFrame),

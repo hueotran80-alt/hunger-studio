@@ -45,6 +45,8 @@ import {
   getCopilotSkillCatalog,
   resolveCopilotSkillId,
 } from './copilot-skills.js';
+import { parseOpenAiSseStream } from './sse-stream-parser.js';
+import { iconSvg } from '../ui/icons.js';
 
 const ALLOWED_COPILOT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
@@ -1038,6 +1040,85 @@ export class AICopilot {
         padding: 12px 14px;
         margin: 8px 0;
         box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+      }
+
+      .copilot-stream-bubble {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        background: var(--surface-1, #23272e);
+        border: 1px solid var(--border-base, #2d323c);
+        color: var(--text-primary, #eceff4);
+      }
+
+      .copilot-stream-status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--text-secondary, #a2abb9);
+        padding-bottom: 6px;
+        border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+      }
+
+      .copilot-stream-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--accent-primary, #d97706);
+        flex-shrink: 0;
+      }
+
+      .copilot-stream-spinner {
+        width: 12px;
+        height: 12px;
+        border: 1.75px solid var(--accent-primary, #d97706);
+        border-top-color: transparent;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+        display: inline-block;
+      }
+
+      .copilot-stream-model {
+        margin-left: auto;
+        font-size: 10.5px;
+        color: var(--text-muted, #96a0b0);
+        font-family: "JetBrains Mono", Consolas, monospace;
+      }
+
+      .copilot-stream-prose {
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: var(--text-primary, #eceff4);
+      }
+
+      .copilot-stream-prose[hidden] {
+        display: none;
+      }
+
+      .copilot-stream-code-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        align-self: flex-start;
+        padding: 4px 9px;
+        border-radius: 5px;
+        background: var(--surface-2, #2b3039);
+        border: 1px solid var(--border-base, #2d323c);
+        color: var(--semantic-info, #38bdf8);
+        font-size: 11.5px;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .copilot-stream-code-badge[hidden] {
+        display: none;
+      }
+
+      .copilot-stream-lines {
+        font-variant-numeric: tabular-nums;
+        font-weight: 600;
       }
 
       .blender-construction-hud {
@@ -2203,6 +2284,148 @@ export class AICopilot {
     }
   }
 
+  _destroyLiveStreamBubble() {
+    if (this._activeStreamController) {
+      try {
+        this._activeStreamController.destroy();
+      } catch (_) {}
+      this._activeStreamController = null;
+    }
+  }
+
+  _createStreamUiController() {
+    this._destroyLiveStreamBubble();
+    let prose = '';
+    let isThinking = false;
+    let inCode = false;
+    let codeLines = 0;
+    let streamModel = '';
+    let el = null;
+    let statusIconEl = null;
+    let statusTextEl = null;
+    let modelEl = null;
+    let proseEl = null;
+    let codeBadgeEl = null;
+    let rafId = null;
+    let destroyed = false;
+
+    const renderNow = () => {
+      rafId = null;
+      if (destroyed || !this.messageList || typeof document === 'undefined') return;
+      if (!el) {
+        this._hideThinking();
+        el = document.createElement('div');
+        el.className = 'copilot-msg bot copilot-stream-msg';
+        el.innerHTML = `
+          <div class="copilot-msg-bubble copilot-stream-bubble">
+            <div class="copilot-stream-status">
+              <span class="copilot-stream-icon"></span>
+              <span class="copilot-stream-status-text"></span>
+              <span class="copilot-stream-model"></span>
+            </div>
+            <div class="copilot-stream-prose" hidden></div>
+            <div class="copilot-stream-code-badge" hidden></div>
+          </div>
+        `;
+        statusIconEl = el.querySelector('.copilot-stream-icon');
+        statusTextEl = el.querySelector('.copilot-stream-status-text');
+        modelEl = el.querySelector('.copilot-stream-model');
+        proseEl = el.querySelector('.copilot-stream-prose');
+        codeBadgeEl = el.querySelector('.copilot-stream-code-badge');
+        this.messageList.appendChild(el);
+      }
+
+      if (inCode) {
+        if (statusIconEl) statusIconEl.innerHTML = iconSvg('layers', { size: 13 });
+        if (statusTextEl) statusTextEl.textContent = 'Đang sinh mã 3D…';
+        if (codeBadgeEl) {
+          codeBadgeEl.hidden = false;
+          codeBadgeEl.innerHTML = `${iconSvg('sliders', { size: 13 })} <span>Đang sinh mã 3D (<span class="copilot-stream-lines">${Number(codeLines) || 0}</span> dòng)…</span>`;
+        }
+      } else if (isThinking) {
+        if (statusIconEl) statusIconEl.innerHTML = '<span class="copilot-stream-spinner" aria-hidden="true"></span>';
+        if (statusTextEl) statusTextEl.textContent = 'Đang phân tích yêu cầu…';
+        if (codeBadgeEl) codeBadgeEl.hidden = true;
+      } else {
+        if (statusIconEl) statusIconEl.innerHTML = iconSvg('sparkles', { size: 13 });
+        if (statusTextEl) statusTextEl.textContent = 'Đang phản hồi…';
+        if (codeBadgeEl && codeLines <= 0) codeBadgeEl.hidden = true;
+      }
+
+      if (modelEl && streamModel) {
+        modelEl.textContent = streamModel;
+      }
+
+      if (proseEl) {
+        if (prose) {
+          proseEl.hidden = false;
+          proseEl.innerHTML = this._formatMarkdown(prose);
+        } else {
+          proseEl.hidden = true;
+        }
+      }
+
+      this._scrollToBottom();
+    };
+
+    const scheduleRender = () => {
+      if (destroyed) return;
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafId === null) {
+          rafId = requestAnimationFrame(renderNow);
+        }
+      } else {
+        renderNow();
+      }
+    };
+
+    const controller = {
+      hooks: {
+        onTextDelta: (delta) => {
+          if (!delta) return;
+          isThinking = false;
+          inCode = false;
+          prose += delta;
+          scheduleRender();
+        },
+        onThinkingState: (thinking) => {
+          isThinking = Boolean(thinking);
+          if (isThinking) {
+            scheduleRender();
+          } else if (el) {
+            scheduleRender();
+          }
+        },
+        onCodeProgress: (lines) => {
+          isThinking = false;
+          inCode = true;
+          codeLines = Math.max(codeLines, Number(lines) || 0);
+          scheduleRender();
+        },
+        onModel: (model) => {
+          if (model) {
+            streamModel = String(model);
+            if (el) scheduleRender();
+          }
+        },
+      },
+      destroy: () => {
+        destroyed = true;
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId);
+        }
+        rafId = null;
+        if (el && el.parentNode) {
+          el.parentNode.removeChild(el);
+        }
+        el = null;
+      },
+    };
+
+    this._activeStreamController = controller;
+    return controller;
+  }
+
   _scrollToBottom() {
     this.messageList.scrollTop = this.messageList.scrollHeight;
   }
@@ -2345,7 +2568,13 @@ export class AICopilot {
     this._showThinking(`📡 <b>Step 1/4</b>: Đang gửi yêu cầu tới ${this._escapeHTML(provName)} (<code>${this._escapeHTML(modelTag)}</code>${this._escapeHTML(skillTag)})...`);
 
     try {
-      let result = await this._callWithFailover(this.settings.provider, effectivePrompt, currentImages);
+      const streamUi = this._createStreamUiController();
+      let result;
+      try {
+        result = await this._callWithFailover(this.settings.provider, effectivePrompt, currentImages, streamUi.hooks);
+      } finally {
+        this._destroyLiveStreamBubble();
+      }
       if (this._userAborted || this._activeAbortController?.signal?.aborted) {
         this._hideThinking();
         return { ok: false, aborted: true, explanation: null, code: null };
@@ -2578,6 +2807,7 @@ export class AICopilot {
       );
       return { ok: false, error: err.message || 'AI request failed', explanation: null, code: null };
     } finally {
+      this._destroyLiveStreamBubble();
       this._activeAbortController = null;
       this.isGenerating = false;
       this.sendBtn.disabled = false;
@@ -2793,14 +3023,18 @@ export class AICopilot {
     this._userAborted = true;
     this._buildAnimToken = (this._buildAnimToken || 0) + 1;
     try { this._activeAbortController?.abort(); } catch (_) {}
+    this._destroyLiveStreamBubble();
     this._hideThinking();
   }
 
-  async _callWithFailover(primaryProvider, userPrompt, images = []) {
+  async _callWithFailover(primaryProvider, userPrompt, images = [], streamHooks = null) {
     const primary = primaryProvider === 'gemini' ? 'gemini' : 'motapis';
     try {
-      return await this._callProxyAPI(primary, userPrompt, images);
+      return await this._callProxyAPI(primary, userPrompt, images, streamHooks);
     } catch (primaryErr) {
+      if (this._userAborted || this._activeAbortController?.signal?.aborted) {
+        throw primaryErr;
+      }
       const caps = this.serverCapabilities || {};
       const alt = primary === 'gemini'
         ? (caps.custom ? 'motapis' : null)
@@ -2808,8 +3042,9 @@ export class AICopilot {
       if (!alt) throw primaryErr;
 
       const altName = alt === 'gemini' ? 'Google Gemini dự phòng' : 'Cloud Multi-Model dự phòng';
+      this._destroyLiveStreamBubble();
       this._updateThinkingStep(`🔄 Nguồn chính tạm bận (${this._escapeHTML(primaryErr.message || '')}). Đang chuyển sang **${this._escapeHTML(altName)}**...`, 45);
-      return await this._callProxyAPI(alt, userPrompt, images);
+      return await this._callProxyAPI(alt, userPrompt, images, streamHooks);
     }
   }
 
@@ -3338,7 +3573,7 @@ ${skillsSection}
    * /api/cloud/ai/chat (supporting credit metering + optional BYOK), while
    * local dev falls back to /api/ai/chat.
    */
-  async _callProxyAPI(provider, userPrompt, images = []) {
+  async _callProxyAPI(provider, userPrompt, images = [], streamHooks = null) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const parentSignal = this._activeAbortController?.signal || null;
     if (parentSignal?.aborted && controller) controller.abort();
@@ -3352,19 +3587,21 @@ ${skillsSection}
     const url = useCloudRoute
       ? (cloudClient.absoluteUrl ? cloudClient.absoluteUrl('/api/cloud/ai/chat') : '/api/cloud/ai/chat')
       : '/api/ai/chat';
-    let resp;
     try {
       if (useCloudRoute && typeof cloudClient._ensureFresh === 'function') {
         await cloudClient._ensureFresh();
       }
-      const headers = { 'Content-Type': 'application/json' };
+      const headers = {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+      };
       if (useCloudRoute && cloudClient?.session?.accessToken) {
         headers.Authorization = `Bearer ${cloudClient.session.accessToken}`;
       }
       if (byokKey) {
         headers['X-AI-Provider-Key'] = byokKey;
       }
-      resp = await fetch(url, {
+      const resp = await fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -3373,9 +3610,49 @@ ${skillsSection}
           messages: this._buildOpenAIMessages(userPrompt, images),
           temperature: 0.35,
           max_tokens: 12288,
+          stream: true,
         }),
         signal: controller ? controller.signal : undefined
       });
+
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        const msg = err?.error?.message || (typeof err?.error === 'string' ? err.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
+        const hint = err?.error?.hint ? ` ${err.error.hint}` : '';
+        throw new Error(`${msg}${hint}`);
+      }
+
+      const respCtype = String(resp.headers?.get?.('content-type') || '').toLowerCase();
+      if (respCtype.includes('text/event-stream') && resp.body) {
+        const streamed = await parseOpenAiSseStream(resp.body, {
+          signal: controller ? controller.signal : parentSignal || undefined,
+          onTextDelta: streamHooks?.onTextDelta,
+          onThinkingState: streamHooks?.onThinkingState,
+          onCodeProgress: streamHooks?.onCodeProgress,
+          onModel: streamHooks?.onModel,
+        });
+        const rawText = String(streamed?.rawText || '');
+        if (!rawText.trim()) {
+          throw new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.');
+        }
+        return {
+          ...this._parseLLMResponse(rawText),
+          _usedModel: streamed?.model || usedModel,
+          _usedProvider: provider,
+          _streamed: true,
+        };
+      }
+
+      const data = await resp.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (!text) {
+        throw new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.');
+      }
+      return {
+        ...this._parseLLMResponse(text),
+        _usedModel: data?.model || usedModel,
+        _usedProvider: provider,
+      };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         if (this._userAborted || parentSignal?.aborted) {
@@ -3391,36 +3668,18 @@ ${skillsSection}
       if (timer) clearTimeout(timer);
       parentSignal?.removeEventListener?.('abort', onParentAbort);
     }
-
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      const msg = err?.error?.message || (typeof err?.error === 'string' ? err.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
-      const hint = err?.error?.hint ? ` ${err.error.hint}` : '';
-      throw new Error(`${msg}${hint}`);
-    }
-
-    const data = await resp.json();
-    const text = data?.choices?.[0]?.message?.content;
-    if (!text) {
-      throw new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.');
-    }
-    return {
-      ...this._parseLLMResponse(text),
-      _usedModel: data?.model || usedModel,
-      _usedProvider: provider,
-    };
   }
 
-  _callMotapisAPI(userPrompt, images = []) {
-    return this._callProxyAPI('motapis', userPrompt, images);
+  _callMotapisAPI(userPrompt, images = [], streamHooks = null) {
+    return this._callProxyAPI('motapis', userPrompt, images, streamHooks);
   }
 
-  _callGeminiAPI(userPrompt, images = []) {
-    return this._callProxyAPI('gemini', userPrompt, images);
+  _callGeminiAPI(userPrompt, images = [], streamHooks = null) {
+    return this._callProxyAPI('gemini', userPrompt, images, streamHooks);
   }
 
-  _callOpenAIAPI(userPrompt, images = []) {
-    return this._callProxyAPI('openai', userPrompt, images);
+  _callOpenAIAPI(userPrompt, images = [], streamHooks = null) {
+    return this._callProxyAPI('openai', userPrompt, images, streamHooks);
   }
 
   _extractExplanationAndCode(rawText) {

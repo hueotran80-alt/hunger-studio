@@ -6,6 +6,9 @@
  * về null khi Worker không khả dụng (Node/SSR/trình duyệt cũ) để caller dùng
  * đường CPU. Không ném lỗi vỡ UI: lỗi worker -> reject, caller quyết định fallback.
  */
+import { encodeGeometry, transferables as encodedTransferables } from './geometry/geometry-codec.js';
+export { encodedTransferables };
+
 let worker = null;
 let nextId = 1;
 const pending = new Map();
@@ -100,12 +103,8 @@ function request(type, payload, transfer = [], { signal, timeoutMs = 60000, onPr
 }
 
 function geometryPayload(geom) {
-  const out = { position: geom.attributes.position.array.slice() };
-  const transfer = [out.position.buffer];
-  if (geom.attributes.normal) { out.normal = geom.attributes.normal.array.slice(); transfer.push(out.normal.buffer); }
-  if (geom.attributes.uv) { out.uv = geom.attributes.uv.array.slice(); transfer.push(out.uv.buffer); }
-  if (geom.index) { out.index = geom.index.array.slice(); transfer.push(out.index.buffer); }
-  return { out, transfer };
+  const out = encodeGeometry(geom);
+  return { out, transfer: encodedTransferables(out) };
 }
 
 export function triangleCount(geom) {
@@ -130,15 +129,6 @@ export async function csgInWorker(geomA, geomB, matrixA, matrixB, op) {
   return out;
 }
 
-/** Danh sách ArrayBuffer transferable của một encoded geometry. */
-export function encodedTransferables(encoded) {
-  const t = [];
-  for (const k of ['position', 'normal', 'uv', 'color', 'index']) {
-    if (encoded?.[k]?.buffer) t.push(encoded[k].buffer);
-  }
-  return t;
-}
-
 /** Evaluate cả modifier stack trong worker (protocol v2, cancel/progress/latest-wins). */
 export function runModifierStack(encoded, descriptors, opts = {}) {
   return request(
@@ -147,6 +137,20 @@ export function runModifierStack(encoded, descriptors, opts = {}) {
     encodedTransferables(encoded),
     opts
   );
+}
+
+/** Auto-unwrap UVs via xatlas-wasm inside the geometry Web Worker. */
+export async function unwrapInWorker(geom, options = {}, reqOpts = {}) {
+  const { out: geometry, transfer } = geometryPayload(geom);
+  const res = await request('unwrap', { geometry, options }, transfer, reqOpts);
+  return res;
+}
+
+/** Meshopt polygon simplification inside the geometry Web Worker. */
+export async function simplifyInWorker(geom, options = {}, reqOpts = {}) {
+  const { out: geometry, transfer } = geometryPayload(geom);
+  const { out } = await request('simplify', { geometry, options }, transfer, reqOpts);
+  return out;
 }
 
 export function disposeGeometryWorker() {

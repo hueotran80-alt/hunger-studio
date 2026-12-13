@@ -8,12 +8,17 @@
  * File: js/render/video-export.js
  */
 
-import { VideoEncoderClient } from './video-encoder.js';
+import { VideoEncoderClient, BT709_VIDEO_COLOR_SPACE } from './video-encoder.js';
 import { FrameSource } from './frame-source.js';
 import { prepareAudioTrackForExport } from './audio-extractor.js';
 import { runWithRenderSubdiv } from '../core/render-subdiv.js';
 import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
-import { applyColorGradeInPlace, burnInMetadataInPlace } from './video-kernel-bridge.js';
+import {
+  initVideoKernel,
+  applyColorGradeInPlace,
+  burnInMetadataInPlace,
+  rgbaToYuv420pBt709,
+} from './video-kernel-bridge.js';
 
 export function formatTimecode(frame, fps = 30) {
   const rawFps = Number(fps);
@@ -196,15 +201,15 @@ export class VideoExportManager {
       typeof heroConfig?.samples === 'number' ? heroConfig.samples : 16,
       32
     );
-    let pathtraceSession = null;
+    let pathtraceManager = null;
 
-    // engine:'webgpu' → Hybrid Rust BVH2 + WebGPU Compute Path Tracer (falls back to 'rust' if WebGPU unavailable).
+    // engine:'webgpu' → Unified WebGPU Compute Wavefront + Rust BVH (falls back to 'rust' if WebGPU unavailable).
     // engine:'rust'   → Rust CPU Path Tracer (cached worker pool + SharedArrayBuffer parallel denoise + O(N) BVH refit).
     let engineKind = options.engine === 'webgpu' ? 'webgpu' : (options.engine === 'rust' ? 'rust' : 'raster');
     const isCycles = engineKind === 'rust' || engineKind === 'webgpu';
     const rustOpts = isCycles
       ? {
-          samples: Math.min(options.rustSamples || 16, 256),
+          samples: Math.max(1, Math.min(256, Math.round(Number(options.rustSamples) || 16))),
           maxBounces: Math.max(1, Math.min(12, Math.round(options.rustMaxBounces ?? 5))),
           denoise: options.rustDenoise !== false,
           adaptiveThreshold: options.rustAdaptive ?? 0.015,
@@ -248,17 +253,26 @@ export class VideoExportManager {
 
     this.isExporting = true;
 
-    const frameSource = new FrameSource({
-      renderer: this.renderer,
-      scene: this.scene,
-      camera: renderCamera,
-      rasterRenderer: this.rasterRenderer,
-      width,
-      height,
-      transparent,
-      postProcess: options.postProcess !== undefined ? options.postProcess : this.postProcess,
-      preset: options.postPreset !== undefined ? options.postPreset : this.postPreset,
-    });
+    // Lazy WebGL FrameSource allocation: avoid ~150 MB 4K RenderTarget + RGBA pixelBuffer
+    // allocations during WebGPU/Rust renders unless Raster capture is actually executed.
+    let frameSource = null;
+    const ensureFrameSource = async () => {
+      if (!frameSource) {
+        frameSource = new FrameSource({
+          renderer: this.renderer,
+          scene: this.scene,
+          camera: renderCamera,
+          rasterRenderer: this.rasterRenderer,
+          width,
+          height,
+          transparent,
+          postProcess: options.postProcess !== undefined ? options.postProcess : this.postProcess,
+          preset: options.postPreset !== undefined ? options.postPreset : this.postPreset,
+        });
+        await frameSource.init();
+      }
+      return frameSource;
+    };
 
     let encoder = null;
     let preparedAudio = null;
@@ -323,10 +337,16 @@ export class VideoExportManager {
 
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const pngArchive = (isPngSequence && !previewOnly) ? {} : null;
+    let zeroCopyFrames = 0;
+    let rustYuvBuffer = null;
 
     return await runWithRenderSubdiv(this.scene, async () => {
       try {
-        await frameSource.init();
+        if (!isCycles) {
+          await ensureFrameSource();
+        } else {
+          await initVideoKernel();
+        }
 
         const prepareAudioForCodec = async (codec) => {
           if (!audioSource || !needEncoder) return null;
@@ -454,145 +474,199 @@ export class VideoExportManager {
           let frameInput = null;
           let previewCanvas = null;
           let frameHash = 0n;
+          let ownedVideoFrame = null;
 
-          if (engineKind === 'webgpu' && rustOpts) {
-            if (!rustCache) rustCache = { pool: null, kernel: null, bytes: null, basePacked: null, refitCount: 0, webgpu: null };
-            if (!webgpuTracer) {
-              try {
-                const { WebGPUPathTracer } = await import('./webgpu-pathtracer.js');
-                const tracer = new WebGPUPathTracer();
-                const ok = await tracer.init();
-                if (ok) {
-                  webgpuTracer = tracer;
-                } else {
-                  console.warn('[VideoExport] WebGPU unavailable — falling back to Rust CPU Path Tracer.');
-                  engineKind = 'rust';
-                }
-              } catch (err) {
-                console.warn('[VideoExport] WebGPU init failed — falling back to Rust CPU Path Tracer:', err?.message || err);
-                engineKind = 'rust';
-              }
-            }
-            if (webgpuTracer) {
-              try {
-                const gpuCanvas = await this._renderWebGpuFrame({
-                  tracer: webgpuTracer,
-                  camera: renderCamera,
-                  width,
-                  height,
-                  transparent,
-                  signal,
-                  frameIdx: i,
-                  totalFrames,
-                  rustCache,
-                  colorGrade,
-                  metadataText,
-                  metadataPosition,
-                  onChunkProgress: onFramePreview
-                    ? ({ samplesDone, samplesTarget }) => {
-                        onFramePreview({
-                          canvas: null,
-                          frame: currentFrame,
-                          frameIndex: i,
-                          totalFrames,
-                          samplesDone,
-                          samplesTarget,
-                          progressive: true,
-                        });
-                      }
-                    : null,
-                  ...rustOpts,
-                });
-                frameInput = gpuCanvas;
-                previewCanvas = gpuCanvas;
-              } catch (err) {
-                if (err?.name === 'WebGPUDeviceLostError') {
-                  console.warn('[VideoExport] WebGPU device lost mid-render — seamlessly switching to Rust CPU Path Tracer:', err.message);
-                  try { webgpuTracer.dispose(); } catch (_) {}
-                  webgpuTracer = null;
-                  if (rustCache) {
-                    rustCache.basePacked = null;
-                    rustCache.refitCount = 0;
+          try {
+            if (engineKind === 'webgpu' && rustOpts) {
+              if (!rustCache) rustCache = { pool: null, kernel: null, bytes: null, basePacked: null, refitCount: 0, webgpu: null };
+              if (!webgpuTracer) {
+                try {
+                  const { WebGPUPathTracer } = await import('./webgpu-pathtracer.js');
+                  const tracer = await WebGPUPathTracer.create({ offscreen: true });
+                  if (tracer) {
+                    webgpuTracer = tracer;
+                  } else {
+                    console.warn('[VideoExport] WebGPU unavailable — falling back to Rust CPU Path Tracer.');
+                    engineKind = 'rust';
                   }
+                } catch (err) {
+                  console.warn('[VideoExport] WebGPU init failed — falling back to Rust CPU Path Tracer:', err?.message || err);
                   engineKind = 'rust';
-                } else {
-                  throw err;
                 }
               }
-            }
-          }
-
-          if (engineKind === 'rust' && rustOpts && !frameInput) {
-            if (!rustCache) rustCache = { pool: null, kernel: null, bytes: null, basePacked: null, refitCount: 0 };
-            const rustCanvas = await this._renderRustFrame({
-              camera: renderCamera,
-              width,
-              height,
-              transparent,
-              signal,
-              frameIdx: i,
-              currentFrame,
-              totalFrames,
-              rustCache,
-              colorGrade,
-              metadataText,
-              metadataPosition,
-              onPassPreview: onFramePreview
-                ? (passCanvas, doneSamples) => {
-                    onFramePreview({
-                      canvas: passCanvas,
-                      frame: currentFrame,
-                      frameIndex: i,
-                      totalFrames,
-                      samplesDone: doneSamples,
-                      samplesTarget: rustOpts.samples,
-                      progressive: true,
+              if (webgpuTracer) {
+                try {
+                  const gpuCanvas = await this._renderWebGpuFrame({
+                    tracer: webgpuTracer,
+                    camera: renderCamera,
+                    width,
+                    height,
+                    transparent,
+                    signal,
+                    frameIdx: i,
+                    totalFrames,
+                    rustCache,
+                    colorGrade,
+                    metadataText,
+                    metadataPosition,
+                    onChunkProgress: onFramePreview
+                      ? ({ samplesDone, samplesTarget }) => {
+                          onFramePreview({
+                            canvas: null,
+                            frame: currentFrame,
+                            frameIndex: i,
+                            totalFrames,
+                            samplesDone,
+                            samplesTarget,
+                            progressive: true,
+                          });
+                        }
+                      : null,
+                    ...rustOpts,
+                  });
+                  previewCanvas = gpuCanvas;
+                  if (!isPngSequence && !previewOnly && !colorGrade && !metadataText && typeof VideoFrame !== 'undefined') {
+                    ownedVideoFrame = new VideoFrame(gpuCanvas, {
+                      timestamp: timestampUs,
+                      duration: frameDurationUs,
                     });
+                    frameInput = ownedVideoFrame;
+                    zeroCopyFrames++;
+                  } else {
+                    frameInput = gpuCanvas;
                   }
-                : null,
-              ...rustOpts,
-            });
-            frameInput = rustCanvas;
-            previewCanvas = rustCanvas;
-          } else if (!frameInput && heroFramesSet.has(currentFrame)) {
-            console.warn(
-              `[VideoExport] Hero frame ${currentFrame} rendered with path-tracing (samples=${heroSamples}). ` +
-              'Warning: Video animation sequences may exhibit temporal flicker between frames.'
-            );
-            if (!pathtraceSession) {
-              const { PathTraceSession } = await import('./pathtrace-session.js');
-              pathtraceSession = new PathTraceSession({
-                scene: this.scene,
-                camera: renderCamera,
-                renderer: this.renderer,
-                timeline: this.timeline,
-                rootContainer: this.engine?.sceneManager?.rootContainer || null,
-                lightsGroup: this.engine?.lights?.group || null,
-              });
+                } catch (err) {
+                  if (err?.name === 'WebGPUDeviceLostError') {
+                    console.warn('[VideoExport] WebGPU device lost mid-render — seamlessly switching to Rust CPU Path Tracer:', err.message);
+                    try { webgpuTracer.dispose(); } catch (_) {}
+                    webgpuTracer = null;
+                    if (rustCache) {
+                      rustCache.basePacked = null;
+                      rustCache.refitCount = 0;
+                    }
+                    engineKind = 'rust';
+                  } else {
+                    throw err;
+                  }
+                }
+              }
             }
-            const ptResult = await pathtraceSession.renderHeroFrame({
-              frameIndex: currentFrame,
-              samples: heroSamples,
-              width,
-              height,
-              denoise: true,
-              signal,
-            });
-            frameInput = ptResult?.canvas || frameSource.canvas;
-            if (frameInput && (colorGrade || metadataText)) {
-              frameInput = this._applyPostGradeToCanvas(frameInput, width, height, {
+
+            if (engineKind === 'rust' && rustOpts && !frameInput) {
+              if (!rustCache) rustCache = { pool: null, kernel: null, bytes: null, basePacked: null, refitCount: 0 };
+              const wantRustI420 = !isPngSequence && !previewOnly && typeof VideoFrame !== 'undefined';
+              const rustOut = await this._renderRustFrame({
+                camera: renderCamera,
+                width,
+                height,
+                transparent,
+                signal,
+                frameIdx: i,
+                currentFrame,
+                totalFrames,
+                rustCache,
                 colorGrade,
                 metadataText,
                 metadataPosition,
+                returnResult: true,
+                needCanvas: isPngSequence || previewOnly || Boolean(onFramePreview) || !wantRustI420,
+                onPassPreview: onFramePreview
+                  ? (passCanvas, doneSamples) => {
+                      onFramePreview({
+                        canvas: passCanvas,
+                        frame: currentFrame,
+                        frameIndex: i,
+                        totalFrames,
+                        samplesDone: doneSamples,
+                        samplesTarget: rustOpts.samples,
+                        progressive: true,
+                      });
+                    }
+                  : null,
+                ...rustOpts,
               });
+              const rustRgba = rustOut?.rgba || null;
+              let rustCanvas = (rustOut && typeof rustOut === 'object' && 'canvas' in rustOut) ? rustOut.canvas : rustOut;
+              previewCanvas = onFramePreview ? rustCanvas : null;
+
+              if (wantRustI420 && rustRgba) {
+                try {
+                  const yuvSize = (width * height) + 2 * (width >> 1) * (height >> 1);
+                  if (!rustYuvBuffer || rustYuvBuffer.length !== yuvSize) {
+                    rustYuvBuffer = new Uint8Array(yuvSize);
+                  }
+                  const yuv = rgbaToYuv420pBt709(rustRgba, width, height, rustYuvBuffer);
+                  ownedVideoFrame = new VideoFrame(yuv.contiguous, {
+                    format: 'I420',
+                    codedWidth: width,
+                    codedHeight: height,
+                    timestamp: timestampUs,
+                    duration: frameDurationUs,
+                    colorSpace: BT709_VIDEO_COLOR_SPACE,
+                  });
+                  frameInput = ownedVideoFrame;
+                } catch (_) {
+                  if (!rustCanvas) {
+                    rustCanvas = this._getTransferCanvas(width, height);
+                    const clamped = rustRgba instanceof Uint8ClampedArray
+                      ? rustRgba
+                      : new Uint8ClampedArray(rustRgba.buffer, rustRgba.byteOffset, rustRgba.byteLength);
+                    rustCanvas.getContext('2d').putImageData(new ImageData(clamped, width, height), 0, 0);
+                  }
+                  if (onFramePreview) previewCanvas = rustCanvas;
+                  frameInput = rustCanvas;
+                }
+              } else {
+                if (isPngSequence || previewOnly) previewCanvas = rustCanvas;
+                frameInput = rustCanvas;
+              }
+            } else if (!frameInput && heroFramesSet.has(currentFrame)) {
+              console.warn(
+                `[VideoExport] Hero frame ${currentFrame} rendered with path-tracing (samples=${heroSamples}). ` +
+                'Warning: Video animation sequences may exhibit temporal flicker between frames.'
+              );
+              if (!pathtraceManager) {
+                const { PathTraceRenderManager } = await import('./pathtrace-render.js');
+                pathtraceManager = new PathTraceRenderManager({
+                  engine: this.engineInstance || {
+                    renderer: this.renderer,
+                    scene: this.scene,
+                    camera: renderCamera,
+                    lights: this.engine?.lights || null,
+                  },
+                  sceneManager: this.engineInstance?.sceneManager || null,
+                });
+              }
+              const ptResult = await pathtraceManager.renderHeroFrame({
+                frameIndex: currentFrame,
+                samples: heroSamples,
+                width,
+                height,
+                denoise: true,
+                signal,
+                camera: renderCamera,
+                timeline: this.timeline,
+              });
+              if (!ptResult?.canvas) {
+                const fsFallback = await ensureFrameSource();
+                frameInput = fsFallback.canvas;
+              } else {
+                frameInput = ptResult.canvas;
+              }
+              if (frameInput && (colorGrade || metadataText)) {
+                frameInput = this._applyPostGradeToCanvas(frameInput, width, height, {
+                  colorGrade,
+                  metadataText,
+                  metadataPosition,
+                });
+              }
+              previewCanvas = frameInput;
             }
-            previewCanvas = frameInput;
-          }
-          let ownedVideoFrame = null;
-          try {
+
             if (!frameInput) {
+              const fs = await ensureFrameSource();
               const needPixels = isPngSequence || Boolean(previewOnly || colorGrade || metadataText || transparent);
-              const captured = frameSource.captureFrame({
+              const captured = fs.captureFrame({
                 timestampUs,
                 durationUs: frameDurationUs,
                 createVideoFrame: needEncoder,
@@ -604,9 +678,10 @@ export class VideoExportManager {
                 metadataPosition,
               });
               frameHash = captured.frameHash;
+              if (captured.zeroCopy) zeroCopyFrames++;
               ownedVideoFrame = captured.videoFrame || null;
-              frameInput = captured.videoFrame || captured.canvas || frameSource.canvas;
-              previewCanvas = captured.canvas || frameSource.canvas;
+              frameInput = captured.videoFrame || captured.canvas || fs.canvas;
+              previewCanvas = captured.canvas || fs.canvas;
             }
 
             if (onFramePreview && previewCanvas) {
@@ -623,11 +698,17 @@ export class VideoExportManager {
 
             if (!previewOnly) {
               if (isPngSequence) {
-                const pngBytes = await frameSource.encodeCanvasToPngBytes(previewCanvas);
+                const pngEncoder = frameSource || FrameSource.prototype;
+                const pngBytes = await pngEncoder.encodeCanvasToPngBytes(previewCanvas);
                 const frameLabel = String(currentFrame).padStart(padWidth, '0');
                 pngArchive[`frame_${frameLabel}.png`] = pngBytes;
               } else {
-                await encoder.addFrame(frameInput, i, timestampUs);
+                const inputForEncoder = frameInput;
+                if (ownedVideoFrame && inputForEncoder === ownedVideoFrame) {
+                  // Clear reference before addFrame because VideoEncoderClient.addFrame closes it in finally.
+                  ownedVideoFrame = null;
+                }
+                await encoder.addFrame(inputForEncoder, i, timestampUs);
               }
             }
           } finally {
@@ -732,6 +813,9 @@ export class VideoExportManager {
           audioCodec,
           engine: engineKind,
           transparent,
+          colorSpace: encoder?.colorSpace || 'bt709',
+          zeroCopyFrames,
+          backpressureWaits: encoder?.backpressureWaits || 0,
           bvhRefits: rustCache?.refitCount || 0,
           renderMs,
           avgFps: renderMs > 0 ? (totalFrames * 1000) / renderMs : 0,
@@ -741,8 +825,9 @@ export class VideoExportManager {
         this.isExporting = false;
         this._transferCanvas = null;
         webgpuTracer?.dispose();
+        pathtraceManager?.dispose?.();
         rustCache?.pool?.dispose();
-        frameSource.dispose();
+        frameSource?.dispose();
         encoder?.dispose();
 
         if (stepPhysics && typeof simManager.reset === 'function') {
@@ -836,7 +921,7 @@ export class VideoExportManager {
     onChunkProgress = null,
   }) {
     if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
-    const { packSceneForRust, packSceneGeometryForRefit } = await import('./rust-scene-pack.js');
+    const { packSceneForRust, packSceneGeometryForRefit } = await import('./scene-abi-adapter.js');
     const activeCam = srcCamera || this.camera;
     if (typeof this.scene?.updateMatrixWorld === 'function') this.scene.updateMatrixWorld(true);
     if (typeof activeCam?.updateMatrixWorld === 'function') activeCam.updateMatrixWorld(true);
@@ -856,12 +941,15 @@ export class VideoExportManager {
     if (rustCache?.basePacked) {
       packed = packSceneGeometryForRefit({
         scene: this.scene, camera, width, height,
-        prevPacked: rustCache.basePacked, transparent, shutter,
+        prevPacked: rustCache.basePacked, transparent, shutter, kernel: tracer?.kernel || null,
       });
-      if (packed) rustCache.refitCount = (rustCache.refitCount || 0) + 1;
+      if (packed) {
+        rustCache.refitCount = (rustCache.refitCount || 0) + 1;
+        rustCache.basePacked = packed;
+      }
     }
     if (!packed) {
-      packed = packSceneForRust({ scene: this.scene, camera, width, height, transparent, shutter, supportTlas: true });
+      packed = packSceneForRust({ scene: this.scene, camera, width, height, transparent, shutter, supportTlas: true, kernel: tracer?.kernel || null });
       if (rustCache) rustCache.basePacked = packed;
     }
 
@@ -922,9 +1010,11 @@ export class VideoExportManager {
     metadataText = null,
     metadataPosition = 'bottom',
     onPassPreview = null,
+    returnResult = false,
+    needCanvas = true,
   }) {
     const [{ packSceneForRust, packSceneGeometryForRefit }, { renderRust, loadKernelBytes, RenderKernel, RenderPool }] = await Promise.all([
-      import('./rust-scene-pack.js'),
+      import('./scene-abi-adapter.js'),
       import('./rust-render-bridge.js')
     ]);
     const activeCam = srcCamera || this.camera;
@@ -945,13 +1035,16 @@ export class VideoExportManager {
     }
     camera.matrixWorld.copy(activeCam.matrixWorld);
 
-    // Fast O(N) BVH refit path for frames 1..N (skips texture extraction & worker texture IPC!)
+    // Fast O(N) BVH + CpuTlas refit path for frames 1..N (skips texture extraction & worker texture IPC!)
+    // Only use refit-only delta payloads once the active worker pool / kernel has already loaded basePacked.
+    const useThreads = threads !== 1 && RenderPool.supported();
+    const canRefitTarget = Boolean(
+      rustCache?.basePacked && (
+        useThreads ? (rustCache.pool?.workers?.length > 0) : Boolean(rustCache.kernel?.sceneLoaded)
+      )
+    );
     let packed = null;
-    if (rustCache?.basePacked?.tlas) {
-      rustCache.basePacked = null;
-      rustCache.refitCount = 0;
-    }
-    if (rustCache?.basePacked) {
+    if (canRefitTarget) {
       packed = packSceneGeometryForRefit({
         scene: this.scene,
         camera,
@@ -966,7 +1059,7 @@ export class VideoExportManager {
       }
     }
     if (!packed) {
-      packed = packSceneForRust({ scene: this.scene, camera, width, height, transparent, shutter });
+      packed = packSceneForRust({ scene: this.scene, camera, width, height, transparent, shutter, supportTlas: true });
       if (rustCache) rustCache.basePacked = packed;
     }
 
@@ -1026,9 +1119,15 @@ export class VideoExportManager {
       burnInMetadataInPlace(result.rgba, width, height, metadataText, { position: metadataPosition });
     }
 
-    const canvas = this._getTransferCanvas(width, height);
-    canvas.getContext('2d').putImageData(new ImageData(result.rgba, width, height), 0, 0);
-    return canvas;
+    let canvas = null;
+    if (needCanvas) {
+      canvas = this._getTransferCanvas(width, height);
+      const clamped = result.rgba instanceof Uint8ClampedArray
+        ? result.rgba
+        : new Uint8ClampedArray(result.rgba.buffer, result.rgba.byteOffset, result.rgba.byteLength);
+      canvas.getContext('2d').putImageData(new ImageData(clamped, width, height), 0, 0);
+    }
+    return returnResult ? { rgba: result.rgba, canvas } : canvas;
   }
 
   /**

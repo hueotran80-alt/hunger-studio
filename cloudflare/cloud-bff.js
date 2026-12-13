@@ -12,6 +12,7 @@
  */
 
 import { getBridgeConnectedCount } from './mcp-endpoint.js';
+import { TELEMETRY_RELEASE } from '../js/core/version.js';
 
 const COMMUNITY_CATEGORIES = Object.freeze([
   'environments', 'vegetation', 'materials', 'architecture', 'characters', 'props', 'scenes',
@@ -19,16 +20,52 @@ const COMMUNITY_CATEGORIES = Object.freeze([
 ]);
 const AI_RATE_BUCKETS = new Map();
 
-function checkEdgeRateLimit(request, env, scope = 'ai', user = null, overrideLimit = null) {
+async function checkEdgeRateLimit(request, env, scope = 'ai', user = null, overrideLimit = null) {
   const limit = overrideLimit !== null
     ? Math.max(1, Number(overrideLimit) || 10)
     : Math.max(1, parseIntEnv(env?.AI_RATE_LIMIT_PER_MIN, 30));
   const windowMs = 60_000;
-  const now = Date.now();
   const ip = request.headers.get('cf-connecting-ip')
     || (request.headers.get('x-forwarded-for') || '').split(',')[0].trim()
     || 'anon';
   const key = `${scope}:${user?.id || ip}`;
+
+  // Prefer globally consistent Durable Object rate limiting when BRIDGE_HUB is bound.
+  const hub = env?.BRIDGE_HUB;
+  if (hub) {
+    try {
+      const stub = typeof hub.getByName === 'function'
+        ? hub.getByName('__ratelimit__')
+        : (typeof hub.idFromName === 'function' ? hub.get(hub.idFromName('__ratelimit__')) : null);
+      if (stub) {
+        const resp = await stub.fetch(new Request('https://bridge.internal/rate-limit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key, limit, windowMs }),
+        }));
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && typeof data.allowed === 'boolean') {
+            if (!data.allowed) {
+              const retryAfterSec = Math.max(1, Number(data.retryAfterSec) || 60);
+              throw new CloudError(
+                'E_RATE_LIMIT',
+                `Bạn đã vượt giới hạn ${limit} lượt/phút. Vui lòng thử lại sau ${retryAfterSec} giây.`,
+                429,
+                `Retry-After: ${retryAfterSec}s`
+              );
+            }
+            return;
+          }
+        }
+      }
+    } catch (e) {
+      if (e instanceof CloudError) throw e;
+      // Fall back to per-isolate bucket if DO mock doesn't support /rate-limit
+    }
+  }
+
+  const now = Date.now();
   let bucket = AI_RATE_BUCKETS.get(key);
   if (!bucket || now - bucket.windowStart >= windowMs) {
     bucket = { windowStart: now, count: 0 };
@@ -575,7 +612,7 @@ function validateAiMessages(messages) {
 }
 
 async function handleAiChat(request, env, cfg, user) {
-  checkEdgeRateLimit(request, env, 'ai', user);
+  await checkEdgeRateLimit(request, env, 'ai', user);
   const { data: body } = await readJsonBody(request, 2 * 1024 * 1024);
   if ('endpoint' in body) {
     throw new CloudError('E_INVALID_ARG', 'Không được ghi đè endpoint từ client.', 400);
@@ -595,6 +632,14 @@ async function handleAiChat(request, env, cfg, user) {
 
   const byokKey = String(request.headers.get('x-ai-provider-key') || '').trim();
   const aiCost = byokKey ? 0 : cfg.costs.ai_chat;
+  if (!user && aiCost > 0) {
+    throw new CloudError(
+      'E_UNAUTHORIZED',
+      'Cần đăng nhập (qua /api/cloud/ai/chat) hoặc cung cấp BYOK key (X-AI-Provider-Key) để dùng AI Chat.',
+      401,
+      'Sign in or supply X-AI-Provider-Key.'
+    );
+  }
   let chargeKey = '';
   if (user && aiCost > 0) {
     chargeKey = `ai:${crypto.randomUUID()}`;
@@ -629,7 +674,14 @@ async function handleAiChat(request, env, cfg, user) {
       throw new CloudError('E_PROVIDER', `Chưa cấu hình API key cho provider "${provider}". Bạn có thể nhập BYOK key trong Cài đặt AI.`, 503);
     }
 
-    const reqPayload = JSON.stringify({ model, messages, temperature, max_tokens: maxTokens });
+    const wantStream = body.stream === true;
+    const reqPayload = JSON.stringify({
+      model,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      ...(wantStream ? { stream: true } : {}),
+    });
     let primaryStatus = null;
     let primaryDetail = '';
     for (const apiKey of keys) {
@@ -638,18 +690,31 @@ async function handleAiChat(request, env, cfg, user) {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            ...(wantStream ? { Accept: 'text/event-stream, application/json' } : {}),
             Authorization: `Bearer ${apiKey}`,
             'User-Agent': 'HungerStudio/2.0',
           },
           body: reqPayload,
         });
-        const text = await upstream.text();
         if (upstream.ok) {
+          const ctype = String(upstream.headers.get('content-type') || '').toLowerCase();
+          if (wantStream && ctype.includes('text/event-stream') && upstream.body) {
+            return new Response(upstream.body, {
+              status: 200,
+              headers: {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache, no-store',
+                'X-Accel-Buffering': 'no',
+              },
+            });
+          }
+          const text = await upstream.text();
           return new Response(text, {
             status: 200,
             headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
           });
         }
+        const text = await upstream.text();
         if (primaryStatus === null) {
           primaryStatus = upstream.status;
           primaryDetail = text.slice(0, 300);
@@ -743,7 +808,20 @@ function sanitizeFeedbackText(raw, maxLen = 1500) {
 
 function authorizeTelemetryAdmin(request, env) {
   const expected = String(env?.TELEMETRY_ADMIN_TOKEN || '').trim();
-  if (!expected) return null;
+  if (!expected) {
+    return jsonResponse(
+      {
+        ok: false,
+        success: false,
+        error: {
+          code: 'E_UNAUTHORIZED',
+          message: 'Telemetry admin access is disabled (TELEMETRY_ADMIN_TOKEN not configured).',
+        },
+      },
+      401,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
   let provided = String(request?.headers?.get('x-telemetry-admin-token') || '').trim();
   if (!provided) {
     const auth = String(request?.headers?.get('authorization') || '').trim();
@@ -885,14 +963,14 @@ async function forwardErrorToSentry(dsnRaw, sentryEvent) {
 }
 
 async function handleTelemetryEvent(request, env) {
-  checkEdgeRateLimit(request, env, 'telemetry', null);
+  await checkEdgeRateLimit(request, env, 'telemetry', null);
   const { data } = await readJsonBody(request, 64 * 1024);
   const events = Array.isArray(data?.events) ? data.events.slice(0, 25) : [];
   if (!events.length) {
     return jsonResponse({ ok: true, accepted: 0, persisted: false }, 202, { 'Cache-Control': 'no-store' });
   }
   const envName = String(env?.STUDIO_ENV || data?.environment || 'production').slice(0, 32);
-  const batchRelease = String(data?.release || 'hunger-motion@0.9.0-beta.2').slice(0, 64);
+  const batchRelease = String(data?.release || TELEMETRY_RELEASE).slice(0, 64);
   let sentryForwarded = 0;
   const normalized = [];
 
@@ -1078,7 +1156,7 @@ async function handleTelemetrySummary(request, env, url) {
 }
 
 async function handleTelemetryFeedbackCreate(request, env) {
-  checkEdgeRateLimit(request, env, 'feedback', null, 5);
+  await checkEdgeRateLimit(request, env, 'feedback', null, 5);
   const { data } = await readJsonBody(request, 16 * 1024);
   const message = sanitizeFeedbackText(data?.message, 1500);
   if (message.length < 3) {
@@ -1093,7 +1171,7 @@ async function handleTelemetryFeedbackCreate(request, env) {
   const record = {
     ts: new Date().toISOString(),
     sessionId: String(data?.sessionId || '').slice(0, 64),
-    release: String(data?.release || 'hunger-motion@0.9.0-beta.2').slice(0, 64),
+    release: String(data?.release || TELEMETRY_RELEASE).slice(0, 64),
     environment: String(env?.STUDIO_ENV || 'production').slice(0, 32),
     workspace: String(data?.workspace || 'unknown').slice(0, 32),
     templateId: String(data?.templateId || '').slice(0, 48),
@@ -1176,7 +1254,7 @@ export async function handleCloudBff(request, env, url) {
         ok: true,
         service: 'hunger-studio',
         environment: String(env?.STUDIO_ENV || 'production'),
-        release: 'hunger-motion@0.9.0-beta.2',
+        release: TELEMETRY_RELEASE,
         runtime: 'cloudflare-worker',
         cloud: cfg.enabled,
         r2: Boolean(env?.HUNGER_ASSETS),
@@ -1388,15 +1466,33 @@ export async function handleCloudBff(request, env, url) {
       return jsonResponse({ success: true, applied: Boolean(res?.applied), reason: res?.reason || '', credits: Number(res?.credits) || 0 });
     }
 
-    // Session cookie endpoints
+    // Session cookie endpoints (strict Login/Logout CSRF protection)
     if (method === 'POST' && path === '/api/cloud/logout') {
+      const ct = (request.headers.get('content-type') || '').toLowerCase();
+      if (!sameOriginCsrfOk(request, url)) {
+        throw new CloudError('E_FORBIDDEN', 'CSRF verification failed for logout.', 403);
+      }
+      if (!ct.includes('application/json')) {
+        throw new CloudError('E_UNSUPPORTED', 'Content-Type: application/json required.', 415);
+      }
       return jsonResponse({ success: true }, 200, { 'Set-Cookie': buildSessionCookie('', 0, secure) });
     }
     if (path === '/api/cloud/session') {
       if (method === 'DELETE') {
+        if (!sameOriginCsrfOk(request, url)) {
+          throw new CloudError('E_FORBIDDEN', 'CSRF verification failed for session clear.', 403);
+        }
         return jsonResponse({ success: true }, 200, { 'Set-Cookie': buildSessionCookie('', 0, secure) });
       }
       if (method === 'POST') {
+        const ct = (request.headers.get('content-type') || '').toLowerCase();
+        const hasOriginOrFetchSite = Boolean(request.headers.get('origin') || request.headers.get('sec-fetch-site'));
+        if (hasOriginOrFetchSite && !sameOriginCsrfOk(request, url)) {
+          throw new CloudError('E_FORBIDDEN', 'CSRF verification failed for session login.', 403);
+        }
+        if (!ct.includes('application/json')) {
+          throw new CloudError('E_UNSUPPORTED', 'Content-Type: application/json required.', 415);
+        }
         const { data } = await readJsonBody(request, 64 * 1024);
         const authHeader = request.headers.get('authorization') || '';
         const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : String(data.token || '').trim();
@@ -1735,7 +1831,7 @@ export async function handleCloudBff(request, env, url) {
       return jsonResponse({ success: true, payment: mapPaymentRow(row), credits });
     }
     if (method === 'POST' && path === '/api/cloud/checkout') {
-      checkEdgeRateLimit(request, env, 'checkout', user, 10);
+      await checkEdgeRateLimit(request, env, 'checkout', user, 10);
       const { data } = await readJsonBody(request, 16 * 1024);
       const plan = cfg.plans.find((p) => p.id === String(data.plan || '').trim().toLowerCase());
       if (!plan) throw new CloudError('E_INVALID_ARG', 'Gói credit không hợp lệ.', 400);

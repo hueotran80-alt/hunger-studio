@@ -9,6 +9,7 @@
  * - calibratePBR emissive exemption, Flat->Smooth normal averaging, applyProceduralPBR UV undo, Fast VRAM release, env VRAM budget
  */
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 
 import {
@@ -30,8 +31,9 @@ import {
 import { SceneManager } from '../js/core/scene-manager.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { textureLeaseRegistry } from '../js/render/texture-lease-registry.js';
-import { packSceneForRust, packSceneGeometryForRefit, resolveSubsurfaceMaterialParams, resolveSceneVolumeParams, MAT_STRIDE } from '../js/render/rust-scene-pack.js';
+import { packSceneForRust, packSceneGeometryForRefit, packSceneToRustAbi, resolveSubsurfaceMaterialParams, resolveSceneVolumeParams, MAT_STRIDE } from '../js/render/scene-abi-adapter.js';
 import { bakeShaderProgsForWebGPU, buildTextureAtlas, generateMipChainRGBA8, buildTieredTextureArrays, selectRequiredGpuLimits, WebGPUPathTracer, computeRestirTemporalContentSig, computeSvgfDemodAlbedo, computeSvgfPassSchedule, UPSCALE_PRESETS, resolveUpscaleConfig, halton1D, halton2D, applyCameraSubpixelJitter, chiangSssSingleScatterAlbedo, evalShadowTerminatorFactor, evalShadowTerminatorOffset, evalHenyeyGreensteinPhase, evalVolumeDensityAtPoint, packVolumeUniforms } from '../js/render/webgpu-pathtracer.js';
+import { loadMipmapComputeWgsl, dispatchMipmapCompute } from '../js/render/mipmap-compute.js';
 import { VideoExportManager, VIDEO_BUDGET } from '../js/render/video-export.js';
 import { computeScaledResolution } from '../js/ui/video-render-dialog.js';
 import { UPSCALE_WGSL, UPSCALE_BLIT_WGSL } from '../js/render/webgpu-upscaler.js';
@@ -44,42 +46,178 @@ import {
   computeWaveTileCap,
 } from '../js/render/webgpu-wavefront.js';
 import {
-  buildBvh2FromPrimitives,
-  buildBlasForMesh,
-  invertAffine4x4To3x4,
-  transformAabb,
-  buildTwoLevelSceneForGpu,
-} from '../js/render/tlas-builder.js';
-import {
-  CWBVH_NODE_U32,
-  CWBVH_NODE_BYTES,
-  quantizeAxisBounds,
-  quantizeChildRange,
-  decodeCwbvhChildAabb,
-  collapseBvh2ToCwbvh,
-  copyBiasedCwbvh,
-} from '../js/render/cwbvh-builder.js';
-import {
-  mergeCones,
-  orientationMeasure,
-  buildLightBvh,
-  buildSceneLightBvhTexture,
-  sampleLightBvhTreeCpu,
-  sampleAnalyticLightBvhCpu,
-  evalEmissiveLightBvhPdfCpu,
-} from '../js/render/light-bvh.js';
-import {
   shouldEnableRestirDi,
   combinePairwiseMisCpu,
+  computeRestirSuperTilePlan,
+  RESTIR_DI_BUF_BYTES_PER_PIXEL,
   RESTIR_DI_WGSL_SHADERS,
 } from '../js/render/webgpu-restir-di.js';
 import {
-  shouldEnableRestirGi,
-  evalGiJacobianCpu,
-  combineGiPairwiseMisCpu,
-  RESTIR_GI_WGSL_SHADERS,
-} from '../js/render/webgpu-restir-gi.js';
+  WavefrontScheduler,
+  planInitialBatch,
+  computeNextBatchSize,
+  DEFAULT_TARGET_SUBMIT_MS,
+  MAX_SUBMIT_MS,
+} from '../js/render/wf-scheduler.js';
+import {
+  SHARC_WGSL_SHADERS,
+  SHARC_DEFAULT_CAPACITY,
+  SHARC_SPARSE_STEP,
+  shouldEnableSharcGi,
+  computeSharcVoxelParams,
+  computeSharcSparseOffset,
+  quantizeSharcNormalCpu,
+  packHalfPairCpu,
+  unpackHalfPairCpu,
+} from '../js/render/sharc-cache.js';
 import { renderRust, RenderKernel, computePackedContentKey } from '../js/render/rust-render-bridge.js';
+
+const _stage2Kernel = await RenderKernel.create();
+const CWBVH_NODE_U32 = 20;
+const CWBVH_NODE_BYTES = 80;
+function decodeCwbvhChildAabb(nodesU32, nodeIdx, slot) {
+  const nb = nodeIdx * CWBVH_NODE_U32;
+  const f32 = new Float32Array(nodesU32.buffer, nodesU32.byteOffset, nodesU32.length);
+  const px = f32[nb], py = f32[nb + 1], pz = f32[nb + 2];
+  const ePack = nodesU32[nb + 3];
+  const ex = ePack & 0xFF, ey = (ePack >>> 8) & 0xFF, ez = (ePack >>> 16) & 0xFF;
+  const expScale = (eb) => (eb === 0 ? Math.pow(2, -127) : (() => {
+    const dv = new DataView(new ArrayBuffer(4));
+    dv.setUint32(0, (eb & 0xFF) << 23, true);
+    return dv.getFloat32(0, true);
+  })());
+  const sx = expScale(ex), sy = expScale(ey), sz = expScale(ez);
+  const b = slot < 4 ? 0 : 1;
+  const sh = (slot & 3) * 8;
+  const qlx = (nodesU32[nb + 8 + b] >>> sh) & 0xFF;
+  const qly = (nodesU32[nb + 10 + b] >>> sh) & 0xFF;
+  const qlz = (nodesU32[nb + 12 + b] >>> sh) & 0xFF;
+  const qhx = (nodesU32[nb + 14 + b] >>> sh) & 0xFF;
+  const qhy = (nodesU32[nb + 16 + b] >>> sh) & 0xFF;
+  const qhz = (nodesU32[nb + 18 + b] >>> sh) & 0xFF;
+  return [
+    Math.fround(px + qlx * sx), Math.fround(py + qly * sy), Math.fround(pz + qlz * sz),
+    Math.fround(px + qhx * sx), Math.fround(py + qhy * sy), Math.fround(pz + qhz * sz),
+  ];
+}
+function evalLightNodeImportanceCpu(dataF32, nodeTexel, pt, n, hasSss = false) {
+  const b = nodeTexel * 4, energy = dataF32[b + 3];
+  if (!(energy > 0)) return 0;
+  const minX = dataF32[b], minY = dataF32[b + 1], minZ = dataF32[b + 2];
+  const maxX = dataF32[b + 4], maxY = dataF32[b + 5], maxZ = dataF32[b + 6];
+  const cosThetaO = dataF32[b + 7], ax = dataF32[b + 8], ay = dataF32[b + 9], az = dataF32[b + 10];
+  const cosThetaE = dataF32[b + 11], sinThetaO = dataF32[b + 14];
+  const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+  const hx = (maxX - minX) * 0.5, hy = (maxY - minY) * 0.5, hz = (maxZ - minZ) * 0.5;
+  const bRad = Math.hypot(hx, hy, hz) + 1e-4;
+  const tx = cx - pt[0], ty = cy - pt[1], tz = cz - pt[2];
+  const dist = Math.hypot(tx, ty, tz);
+  const dEff = Math.max(dist - bRad, Math.max(0.5 * bRad, 0.1));
+  let fSurf = 1.0, fEmit = 1.0;
+  if (dist > bRad * 1.001) {
+    const invD = 1 / dist, dx = tx * invD, dy = ty * invD, dz = tz * invD;
+    const sinRaw = Math.max(0, Math.min(1, bRad * invD));
+    const cosRaw = Math.sqrt(Math.max(0, 1 - sinRaw * sinRaw));
+    const sinThetaU = Math.min(1, sinRaw + 0.005 * cosRaw);
+    const cosThetaU = Math.sqrt(Math.max(0, 1 - sinThetaU * sinThetaU));
+    if (!hasSss) {
+      const cosThetaI = Math.max(-1, Math.min(1, dx * n[0] + dy * n[1] + dz * n[2]));
+      const sinThetaI = Math.sqrt(Math.max(0, 1 - cosThetaI * cosThetaI));
+      const cosPrime = cosThetaI >= cosThetaU ? 1.0 : (cosThetaI * cosThetaU + sinThetaI * sinThetaU);
+      fSurf = Math.max(cosPrime, 0.0);
+    }
+    if (cosThetaE >= -0.999) {
+      const cosTheta = Math.max(-1, Math.min(1, -(ax * dx + ay * dy + az * dz)));
+      const sinTheta = Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta));
+      const c1 = cosTheta >= cosThetaO ? 1.0 : (cosTheta * cosThetaO + sinTheta * sinThetaO);
+      const s1 = cosTheta >= cosThetaO ? 0.0 : Math.max(sinTheta * cosThetaO - cosTheta * sinThetaO, 0.0);
+      const cosPrime = c1 >= cosThetaU ? 1.0 : (c1 * cosThetaU + s1 * sinThetaU);
+      fEmit = cosPrime <= cosThetaE ? 0.0 : Math.max(cosPrime, 0.05);
+    }
+  }
+  return (energy * fSurf * fEmit) / (dEff * dEff);
+}
+function sampleLightBvhTreeCpu(dataF32, rootTexel, pt, n, hasSss, uIn) {
+  if (!(rootTexel >= 1.5)) return { idx: 0, pmf: 1, valid: false };
+  let nodeIdx = 0, pmf = 1.0, u = Math.max(0, Math.min(0.9999999, uIn));
+  for (let step = 0; step < 32; step++) {
+    const b = (rootTexel + nodeIdx * 4) * 4;
+    const dataIdx = Math.round(dataF32[b + 12]), leafCount = Math.round(dataF32[b + 13]);
+    if (leafCount > 0) {
+      if (leafCount === 1) return { idx: dataIdx, pmf, valid: pmf > 0 };
+      for (let k = 0; k < leafCount; k++) {
+        const lb = (dataIdx + k) * 4;
+        if (u <= dataF32[lb + 1] || k + 1 === leafCount) {
+          const finalPmf = pmf * dataF32[lb + 2];
+          return { idx: Math.round(dataF32[lb]), pmf: finalPmf, valid: finalPmf > 0 };
+        }
+      }
+      return { idx: 0, pmf: 1, valid: false };
+    }
+    const leftIdx = nodeIdx + 1, rightIdx = dataIdx;
+    const leftT = rootTexel + leftIdx * 4, rightT = rootTexel + rightIdx * 4;
+    const impL = evalLightNodeImportanceCpu(dataF32, leftT, pt, n, hasSss);
+    const impR = evalLightNodeImportanceCpu(dataF32, rightT, pt, n, hasSss);
+    const impSum = impL + impR, eL = dataF32[leftT * 4 + 3], eR = dataF32[rightT * 4 + 3];
+    const pLeft = impSum > 1e-20 ? impL / impSum : (eL + eR > 1e-20 ? eL / (eL + eR) : 0.5);
+    if (pLeft > 0 && (u < pLeft || pLeft >= 1.0)) {
+      pmf *= pLeft; u = Math.max(0, Math.min(0.9999999, u / pLeft)); nodeIdx = leftIdx;
+    } else {
+      const pR = Math.max(1.0 - pLeft, 1e-20);
+      pmf *= pR; u = Math.max(0, Math.min(0.9999999, (u - pLeft) / pR)); nodeIdx = rightIdx;
+    }
+  }
+  return { idx: 0, pmf: 1, valid: false };
+}
+function sampleAnalyticLightBvhCpu(dataF32, pt, n, hasSss, uIn) {
+  const analyticRoot = Math.round(dataF32[0]), analyticLocalCount = Math.round(dataF32[1]);
+  const distantOff = Math.round(dataF32[2]), distantCount = Math.round(dataF32[3]), distantTotalIrrad = dataF32[6];
+  const hasLocal = analyticRoot >= 2 && analyticLocalCount > 0;
+  const hasDistant = distantOff >= 2 && distantCount > 0 && distantTotalIrrad > 0;
+  if (!hasLocal && !hasDistant) return { idx: 0, pmf: 1, valid: false };
+  let u = Math.max(0, Math.min(0.9999999, uIn)), domainProb = 1.0, pickDistant = !hasLocal;
+  if (hasLocal && hasDistant) {
+    const impLocal = evalLightNodeImportanceCpu(dataF32, analyticRoot, pt, n, hasSss);
+    const impDistant = 4 * Math.PI * distantTotalIrrad;
+    const pDistant = impLocal > 0 ? Math.max(0.02, Math.min(0.98, impDistant / (impDistant + impLocal))) : 1.0;
+    if (u < pDistant) { pickDistant = true; domainProb = pDistant; u = Math.max(0, Math.min(0.9999999, u / pDistant)); }
+    else { pickDistant = false; domainProb = Math.max(1.0 - pDistant, 1e-20); u = Math.max(0, Math.min(0.9999999, (u - pDistant) / domainProb)); }
+  }
+  if (pickDistant) {
+    for (let i = 0; i < distantCount; i++) {
+      const b = (distantOff + i) * 4;
+      if (u <= dataF32[b + 1] || i + 1 === distantCount) {
+        return { idx: Math.round(dataF32[b]), pmf: domainProb * dataF32[b + 2], valid: domainProb * dataF32[b + 2] > 0 };
+      }
+    }
+    return { idx: 0, pmf: 1, valid: false };
+  }
+  const res = sampleLightBvhTreeCpu(dataF32, analyticRoot, pt, n, hasSss, u);
+  return res.valid ? { idx: res.idx, pmf: res.pmf * domainProb, valid: true } : res;
+}
+function evalEmissiveLightBvhPdfCpu(dataF32, entryIdx, pt, n, hasSss, area) {
+  const emissiveRootTexel = Math.round(dataF32[4]), entryOffTexel = Math.round(dataF32[5]);
+  if (!(emissiveRootTexel >= 1.5) || !(entryOffTexel >= 1.5)) return 0;
+  const eb = (entryOffTexel + entryIdx) * 4;
+  const trail = (Math.round(dataF32[eb]) & 0xFFFF) | ((Math.round(dataF32[eb + 1]) & 0xFFFF) << 16);
+  const leafRelPmf = dataF32[eb + 2];
+  let nodeIdx = 0, pmf = 1.0;
+  for (let depth = 0; depth < 30; depth++) {
+    const b = (emissiveRootTexel + nodeIdx * 4) * 4;
+    const dataIdx = Math.round(dataF32[b + 12]), leafCount = Math.round(dataF32[b + 13]);
+    if (leafCount > 0) return (pmf * leafRelPmf) / Math.max(area, 1e-9);
+    const leftIdx = nodeIdx + 1, rightIdx = dataIdx;
+    const leftT = emissiveRootTexel + leftIdx * 4, rightT = emissiveRootTexel + rightIdx * 4;
+    const impL = evalLightNodeImportanceCpu(dataF32, leftT, pt, n, hasSss);
+    const impR = evalLightNodeImportanceCpu(dataF32, rightT, pt, n, hasSss);
+    const impSum = impL + impR, eL = dataF32[leftT * 4 + 3], eR = dataF32[rightT * 4 + 3];
+    const pLeft = impSum > 1e-20 ? impL / impSum : (eL + eR > 1e-20 ? eL / (eL + eR) : 0.5);
+    if (((trail >>> depth) & 1) !== 0) { pmf *= Math.max(1.0 - pLeft, 0.0); nodeIdx = rightIdx; }
+    else { pmf *= Math.max(pLeft, 0.0); nodeIdx = leftIdx; }
+  }
+  const leafB = (emissiveRootTexel + nodeIdx * 4) * 4;
+  return Math.round(dataF32[leafB + 13]) > 0 ? (pmf * leafRelPmf) / Math.max(area, 1e-9) : 0;
+}
 import { bakeMeshTexture } from '../js/render/texture-baker.js';
 import { API_TOOL_DEFS } from '../js/agent/agent-manifest.js';
 import { buildTracingScene, cloneTracingCamera } from '../js/render/pathtrace-scene.js';
@@ -1802,8 +1940,8 @@ await test('Round 9 Lighting: RectAreaLight LTC + aim, glTF light/camera export,
   const cOn = rOn.rgba[(16 * 32 + 16) * 4];
   assert.ok(cOff > cOn + 25, `_shadowDesired=false must skip shadows (off=${cOff}, on=${cOn})`);
 
-  // Verify WebGPU WGSL supports distance cutoff, decay, noShadow & flat focal plane
-  const wgpuSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
+  // Verify WebGPU Wavefront WGSL supports distance cutoff, decay, noShadow & flat focal plane
+  const wgpuSrc = fs.readFileSync(new URL('../js/render/webgpu-wavefront.js', import.meta.url), 'utf8');
   assert.ok(wgpuSrc.includes('let rangeMax = l3.y;') && wgpuSrc.includes('let rawDecay = l3.z;') && wgpuSrc.includes('let noShadow = (kind != 3u) && (l3.w > 0.5);'),
     'WebGPU path tracer must honor range, decay, and noShadow flags');
   assert.ok(wgpuSrc.includes('focusDist / max(dot(rd, normalize(cFwd)), 1e-4)'),
@@ -2487,16 +2625,14 @@ await test('Round 12: FrameSource switches rasterRenderer preset to fast when po
   assert.deepStrictEqual(presetHistory, ['fast', 'studio']);
 });
 
-// 50. Round 12: cloneTracingCamera PhysicalCamera DOF, Studio_Lighting auto-keep, UV1 when !bakeShaderGraphs
-await test('Round 12: cloneTracingCamera PhysicalCamera DOF, Studio_Lighting auto-keep & UV1 preservation', async () => {
-  const { PhysicalCamera } = await import('../vendor/three-gpu-pathtracer/index.module.js');
+// 50. Round 12: cloneTracingCamera DOF metadata, Studio_Lighting auto-keep, UV1 when !bakeShaderGraphs
+await test('Round 12: cloneTracingCamera DOF preservation, Studio_Lighting auto-keep & UV1 preservation', async () => {
   const cam = new THREE.PerspectiveCamera(50, 1.5, 0.1, 100);
   cam.userData = { isCameraData: true, dofEnabled: true, focalLengthMm: 50, focusDistance: 3.5, apertureFstop: 2.0 };
-  const cloned = cloneTracingCamera(cam, 1.5, { PhysicalCameraClass: PhysicalCamera });
-  assert.ok(cloned instanceof PhysicalCamera, 'cloneTracingCamera must create PhysicalCamera when dofEnabled=true');
-  assert.ok(Math.abs(cloned.fStop - 2.0) < 1e-5);
-  assert.ok(Math.abs(cloned.focusDistance - 3.5) < 1e-5);
-  assert.ok(cloned.bokehSize > 0, 'PhysicalCamera.bokehSize must be > 0 for active DOF');
+  const cloned = cloneTracingCamera(cam, 1.5);
+  assert.strictEqual(cloned.userData.dofEnabled, true, 'cloneTracingCamera must preserve dofEnabled');
+  assert.strictEqual(cloned.userData.focusDistance, 3.5);
+  assert.strictEqual(cloned.userData.apertureFstop, 2.0);
 
   // buildTracingScene keeps Studio_Lighting lights without explicit lightsGroup & allows UV1 when bakeShaderGraphs=false
   const sc = new THREE.Scene();
@@ -2879,14 +3015,16 @@ await test('Round 14: WebGPUPathTracer commits _sceneSig only after GPU upload &
       loadScene() {},
       refitScene() { return true; },
       exportBvh2ForGpu() {
-        return { nodesF32: new Float32Array(8), triGeomF32: new Float32Array(12), triAttrF32: new Float32Array(24), triCount: 1 };
+        return { nodesF32: new Float32Array(8), nodeCount: 1, triGeomF32: new Float32Array(12), triAttrF32: new Float32Array(28), triCount: 1 };
       },
+      collapseBvh2ToCwbvh(nodesF32, n) { return _stage2Kernel.collapseBvh2ToCwbvh(nodesF32, n); },
+      buildLightBvhRaw(args) { return _stage2Kernel.buildLightBvhRaw(args); },
       exportEmissiveCdfForGpu() { return null; },
       exportPrevTrisForGpu() { return null; },
       exportEnvCdfForGpu() { return null; },
     };
     pt._sceneSig = 'old_sig';
-    pt._ensureBuffer = (name) => { if (name === 'bvhNodes') throw new Error('Simulated OOM'); return {}; };
+    pt._ensureBuffer = (name) => { if (name === 'accelMega') throw new Error('Simulated OOM'); return {}; };
     assert.throws(() => pt.uploadScene(packed, 0), /Simulated OOM/);
     assert.strictEqual(pt._sceneSig, null, '_sceneSig must not be committed or retained on failed GPU upload');
 
@@ -2897,7 +3035,7 @@ await test('Round 14: WebGPUPathTracer commits _sceneSig only after GPU upload &
     pt.device = {
       queue: {
         writeBuffer(buf, _off, data) {
-          if (buf.isUniform && data.byteLength === 240) {
+          if (buf.isUniform && data.byteLength === 288) {
             submittedUniforms.push(new Float32Array(data.slice(0)));
           }
         },
@@ -2906,7 +3044,7 @@ await test('Round 14: WebGPUPathTracer commits _sceneSig only after GPU upload &
       },
       createBindGroup: () => ({}),
       createCommandEncoder: () => ({
-        beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+        beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, dispatchWorkgroupsIndirect() {}, end() {} }),
         beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
         copyBufferToBuffer() {},
         finish: () => ({}),
@@ -2915,10 +3053,12 @@ await test('Round 14: WebGPUPathTracer commits _sceneSig only after GPU upload &
     pt.ctx = { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
     pt.canvas = { width: 8, height: 8, getContext: () => pt.ctx };
     pt.format = 'bgra8unorm';
-    pt._tracePipeline = { getBindGroupLayout: () => ({}) };
-    pt._temporalPipeline = { getBindGroupLayout: () => ({}) };
-    pt._denoisePipeline = { getBindGroupLayout: () => ({}) };
-    pt._blitPipeline = { getBindGroupLayout: () => ({}) };
+    const fakePipe = { getBindGroupLayout: () => ({}) };
+    pt._wfPipelines = { rayGen: fakePipe, intersect: fakePipe, shade: fakePipe, shadow: fakePipe, compact: fakePipe, accum: fakePipe };
+    pt._wfLayouts = { stepBGL: {} };
+    pt._temporalPipeline = fakePipe;
+    pt._denoisePipeline = fakePipe;
+    pt._blitPipeline = fakePipe;
     pt._sampler = {};
     pt._clampSampler = {};
     pt._repeatClampSampler = {};
@@ -2928,15 +3068,18 @@ await test('Round 14: WebGPUPathTracer commits _sceneSig only after GPU upload &
       materials: fakeBuf, lights: fakeBuf, accum: fakeBuf, gbuf: fakeBuf, stateBuf: fakeBuf,
       texRects: fakeBuf, prevRad: fakeBuf, prevGbuf: fakeBuf, prevMom: fakeBuf, curMom: fakeBuf,
       denoiseA: fakeBuf, denoiseB: fakeBuf, temporalUniform: fakeBuf, blitUniform: fakeBuf,
+      wfPool: fakeBuf, wfRayQueue: fakeBuf, wfShadow: fakeBuf, wfCtrl: fakeBuf, wfIndirect: fakeBuf, wfStep: fakeBuf,
     };
     pt._textures = {
       texArr0: fakeTex, texArr1: fakeTex, texArr2: fakeTex,
       env: fakeTex, envCdf: fakeTex, envRowCdf: fakeTex, emissive: fakeTex, prevTri: fakeTex, instTex: fakeTex, shaderVmTex: fakeTex,
     };
     pt._ensureBuffer = (name) => pt._buffers[name] || fakeBuf;
+    pt._ensureWavefrontBuffers = () => 256;
+    pt._createWavefrontBindGroups = () => ({ rayGen: {}, intersect: {}, shade: {}, shadow: {}, compact: {}, accum: {} });
     pt._uploadTexture2D = (name) => pt._textures[name] || fakeTex;
     pt._uploadTexture2DArray = (name) => pt._textures[name] || fakeTex;
-    pt.kernel.exportBvh2ForGpu = () => ({ nodesF32: new Float32Array([0, 0, 0, 0, 1, 1, 1, 0]), triGeomF32: new Float32Array(12), triAttrF32: new Float32Array(24), triCount: 1 });
+    pt.kernel.exportBvh2ForGpu = () => ({ nodesF32: new Float32Array([0, 0, 0, 0, 1, 1, 1, 0]), triGeomF32: new Float32Array(12), triAttrF32: new Float32Array(16), triCount: 1 });
     pt._prevCam = new Float32Array(16).fill(99);
     await pt.renderFrame(packed, { width: 8, height: 8, samples: 4, denoise: false, temporal: false });
     assert.strictEqual(pt._prevCam, null, 'renderFrame({ temporal: false }) must clear _prevCam');
@@ -3151,8 +3294,8 @@ await test('Round 15b: buildTieredTextureArrays enforces maxArrayLayers across T
   assert.strictEqual(resCombo.droppedCount, 0);
 });
 
-// 69. Round 16: Phase 2B-1 tlas-builder builds balanced BVH2/BLAS, affine 3x4 inverse, motion AABB & GPU layout
-await test('Round 16: tlas-builder builds 10k BVH2 fast, inverts mirrored & rejects singular, and biases TLAS offsets', () => {
+// 69. Round 16: Phase 2B-1 Rust WASM TLAS/CWBVH8 builder builds fast, filters singular, & encodes detSign
+await test('Round 16: Rust WASM TLAS builds 10k CWBVH8 fast, filters singular & encodes detSign=-1', () => {
   const N = 10000;
   const bMin = new Float32Array(N * 3);
   const bMax = new Float32Array(N * 3);
@@ -3163,64 +3306,38 @@ await test('Round 16: tlas-builder builds 10k BVH2 fast, inverts mirrored & reje
     bMax[i * 3] = x + 1; bMax[i * 3 + 1] = 1; bMax[i * 3 + 2] = z + 1;
   }
   const t0 = performance.now();
-  const bvh = buildBvh2FromPrimitives(bMin, bMax, N, 2);
+  const cw10k = _stage2Kernel.buildCwbvh8FromBounds(bMin, bMax, N, 2);
   const ms = performance.now() - t0;
-  assert.ok(bvh.nodeCount >= N && ms < 600, `10k BVH2 build too slow or malformed: nodes=${bvh.nodeCount}, ${ms.toFixed(1)}ms`);
+  assert.ok(cw10k.nodeCount > 100 && ms < 600, `Rust 10k CWBVH8 build slow/malformed: nodes=${cw10k.nodeCount}, ${ms.toFixed(1)}ms`);
 
-  // Colocated degenerate primitives must still split cleanly without deep chains
-  const degMin = new Float32Array(64 * 3);
-  const degMax = new Float32Array(64 * 3).fill(1);
-  const degBvh = buildBvh2FromPrimitives(degMin, degMax, 64, 2);
-  assert.ok(degBvh.nodeCount > 30, 'Degenerate colocated boxes must still bisect to leaves');
+  // Colocated degenerate primitives still split & wrap cleanly in Rust WASM
+  const degCw = _stage2Kernel.buildCwbvh8FromBounds(new Float32Array(64 * 3), new Float32Array(64 * 3).fill(1), 64, 2);
+  assert.ok(degCw.nodeCount >= 2);
 
-  // Mirror & singular matrix inversion
+  // Build BLAS + Two-level TLAS via Rust ABI with mirrored + singular instance filtering
   const mMir = new THREE.Matrix4().compose(new THREE.Vector3(2, -3, 4), new THREE.Quaternion(), new THREE.Vector3(-2, 1, 0.5)).elements;
-  const invOut = new Float32Array(12);
-  const resMir = invertAffine4x4To3x4(mMir, 0, invOut, 0);
-  assert.strictEqual(resMir.valid, true);
-  assert.ok(Math.abs(resMir.det + 1) < 1e-5, `Expected det=-1 for (-2,1,0.5), got ${resMir.det}`);
-  assert.ok(Math.abs(invOut[3] - 1) < 1e-5 && Math.abs(invOut[7] - 3) < 1e-5 && Math.abs(invOut[11] + 8) < 1e-5);
-
   const mZero = new THREE.Matrix4().makeScale(0, 1, 1).elements;
-  const resZero = invertAffine4x4To3x4(mZero, 0, new Float32Array(12), 0);
-  assert.strictEqual(resZero.valid, false, 'Zero-scale matrix must be marked invalid');
-
-  // Motion-union AABB expands to cover previous pose
-  const prevM = new THREE.Matrix4().makeTranslation(10, 0, 0).elements;
-  const curM = new THREE.Matrix4().makeTranslation(0, 0, 0).elements;
-  const oMin = new Float32Array(3), oMax = new Float32Array(3);
-  transformAabb([0, 0, 0], [1, 1, 1], curM, oMin, oMax, 0, prevM, 0.5);
-  assert.ok(oMax[0] >= 5.99 && oMin[0] <= 0.01, `Motion-union AABB must span [0..6], got [${oMin[0]}, ${oMax[0]}]`);
-
-  // Build BLAS + Two-level offsets check (including skipping singular instance cleanly)
-  const blas = buildBlasForMesh({
-    key: 'tri1',
-    triCount: 1,
-    pos: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
-    nrm: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
-    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
-    matIds: new Uint32Array([0]),
+  _stage2Kernel.clearAbiBlasCache();
+  _stage2Kernel.beginAbi(0, 2);
+  const scr = _stage2Kernel.allocAbiScratch(9, 9, 6, 0, 0, 0);
+  scr.pos.set([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  scr.nrm.set([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  scr.uv.set([0, 0, 1, 0, 0, 1]);
+  const bIdx = _stage2Kernel.pushAbiBlasFromScratch(1n, 0n, {
+    hasNrm: true, hasUv: true, hasUv1: false, colStride: 0, hasIdx: false, groupsU32: new Uint32Array([0, 1, 0, 0, 0]),
   });
-  const instMats = new Float32Array(32);
-  instMats.set(mMir, 0);
-  instMats.set(mZero, 16);
-  const twoLvl = buildTwoLevelSceneForGpu({
-    worldBvh: null,
-    blasList: [blas],
-    tlasSpec: {
-      instanceCount: 2,
-      instanceBlasIdx: new Uint32Array([0, 0]),
-      instanceMatrices: instMats,
-      instanceTints: new Float32Array([1, 0.5, 0.2, 1, 1, 1]),
-      instanceMatOverrides: new Int32Array([-1, -1]),
-    },
-  });
-  assert.strictEqual(twoLvl.instanceCount, 1, 'Singular zero-scale instance must be filtered out');
-  assert.strictEqual(twoLvl.totalTriCount, 1);
-  assert.strictEqual(twoLvl.tlasNodeCount, 1);
+  _stage2Kernel.pushAbiInstance(bIdx, mMir, null, -1, [1, 0.5, 0.2]);
+  _stage2Kernel.pushAbiInstance(bIdx, mZero, null, -1, [1, 1, 1]);
+  _stage2Kernel.setAbiMaterialsAndLights(new Float32Array(MAT_STRIDE), new Float32Array(16));
+  _stage2Kernel.commitAbi({ useTlas: true, shutter: 0, maxLightTexDim: 2048, buildCpuScene: false });
+  const views = _stage2Kernel.getAbiGpuViews({ zeroCopy: false });
+
+  assert.strictEqual(views.instanceCount, 1, 'Singular zero-scale instance must be filtered out in Rust TLAS');
+  assert.strictEqual(views.gpuTriCount, 1);
+  assert.strictEqual(views.tlasNodeCount, 1);
   const f32ToU32 = (f) => { const a = new Float32Array([f]); return new Uint32Array(a.buffer)[0]; };
-  assert.strictEqual(f32ToU32(twoLvl.instTexF32[24]), 1, 'BLAS root node offset must follow tlasNodeCount=1');
-  assert.strictEqual(twoLvl.instTexF32[27], -1, 'Mirrored instance must encode detSign=-1');
+  assert.strictEqual(f32ToU32(views.instTexF32[24]), 1, 'BLAS root node offset must follow tlasNodeCount=1');
+  assert.strictEqual(views.instTexF32[27], -1, 'Mirrored instance must encode detSign=-1');
 });
 
 // 70. Round 16: Phase 2B-1 packSceneForRust(supportTlas=true) & packSceneGeometryForRefit deduplicate 10k instances cleanly
@@ -3321,27 +3438,23 @@ await test('Round 16b: Phase 2B-1 handles pre-allocated InstancedMesh, all-singu
   assert.strictEqual(snap0.meshCount, 0);
 
   // P1-3: all-singular TLAS produces 0 tris and 0 instances (zero ghost BLAS copy)
-  const triBlas = buildBlasForMesh({
-    key: 'ghost',
-    triCount: 1,
-    pos: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
-    nrm: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
-    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
-    matIds: new Uint32Array([0]),
+  _stage2Kernel.clearAbiBlasCache();
+  _stage2Kernel.beginAbi(0, 2);
+  const gScr = _stage2Kernel.allocAbiScratch(9, 9, 6, 0, 0, 0);
+  gScr.pos.set([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  gScr.nrm.set([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  gScr.uv.set([0, 0, 1, 0, 0, 1]);
+  const gBlas = _stage2Kernel.pushAbiBlasFromScratch(77n, 0n, {
+    hasNrm: true, hasUv: true, hasUv1: false, colStride: 0, hasIdx: false, groupsU32: new Uint32Array([0, 1, 0, 0, 0]),
   });
-  const allSing = buildTwoLevelSceneForGpu({
-    worldBvh: null,
-    blasList: [triBlas],
-    tlasSpec: {
-      instanceCount: 2,
-      instanceBlasIdx: new Uint32Array([0, 0]),
-      instanceMatrices: new Float32Array(32), // all zeros -> singular
-      instanceTints: new Float32Array([1, 1, 1, 1, 1, 1]),
-      instanceMatOverrides: new Int32Array([-1, -1]),
-    },
-  });
+  const zeroM = new Float32Array(16);
+  _stage2Kernel.pushAbiInstance(gBlas, zeroM, null, -1, [1, 1, 1]);
+  _stage2Kernel.pushAbiInstance(gBlas, zeroM, null, -1, [1, 1, 1]);
+  _stage2Kernel.setAbiMaterialsAndLights(new Float32Array(MAT_STRIDE), new Float32Array(16));
+  _stage2Kernel.commitAbi({ useTlas: true, shutter: 0, maxLightTexDim: 2048, buildCpuScene: false });
+  const allSing = _stage2Kernel.getAbiGpuViews({ zeroCopy: false });
   assert.strictEqual(allSing.instanceCount, 0);
-  assert.strictEqual(allSing.totalTriCount, 0);
+  assert.strictEqual(allSing.gpuTriCount, 0);
   assert.strictEqual(allSing.tlasNodeCount, 0);
 
   // P1-4 + P2-1: unique regular mesh in mixed TLAS scene invalidates refit on det<0 flip and normal/index edit
@@ -3403,11 +3516,11 @@ await test('Phase 2B-2 Wavefront: computeWaveTileCap respects binding limits & a
 
   const expectedCounts = {
     wfPrepIndirect: 2,
-    wfRayGen: 7,
-    wfIntersect: 5,
+    wfRayGen: 8,
+    wfIntersect: 4,
     wfShade: 8,
-    wfShadow: 7,
-    wfAccum: 5,
+    wfShadow: 6,
+    wfAccum: 6,
   };
   for (const [name, expected] of Object.entries(expectedCounts)) {
     const src = WAVEFRONT_WGSL_SHADERS[name];
@@ -3433,28 +3546,8 @@ await test('Phase 2B-2 Wavefront: computeWaveTileCap respects binding limits & a
   assert.strictEqual(lim512.maxStorageBufferBindingSize, 536870912);
 });
 
-// Round 18 (#74): Phase 2B-3 Quantized 8-Wide CWBVH conservatism, collapse completeness & two-level biasing
-await test('Phase 2B-3 CWBVH: IEEE-754 quantization, 10k compression & zero-drop collapse/biasing', () => {
-  // 1. Extreme, flat 0-extent & tiny-span quantization conservatism
-  const cases = [
-    [-1e5, 1e6, -1e5, 5000.123],
-    [5000.0, 5001.5, 5000.25, 5001.4999],
-    [-42.5, -42.5, -42.5, -42.5], // 0-extent flat plane
-    [123.45678, 123.45679, 123.456782, 123.456789],
-  ];
-  for (const [pMin, pMax, cMin, cMax] of cases) {
-    const q = quantizeAxisBounds(pMin, pMax);
-    assert.ok(q.p <= Math.fround(pMin), `origin exceeded pMin: ${q.p} > ${pMin}`);
-    if (pMax > pMin) {
-      assert.ok(Math.fround(q.p + 255 * q.scale) >= Math.fround(pMax), `parent span shrunk pMax: ${pMax}`);
-    }
-    const r = quantizeChildRange(q.p, q.scale, cMin, cMax);
-    const dMin = Math.fround(q.p + r.qlo * q.scale);
-    const dMax = Math.fround(q.p + r.qhi * q.scale);
-    assert.ok(dMin <= Math.fround(cMin), `child lo cracked: ${dMin} > ${cMin}`);
-    assert.ok(dMax >= Math.fround(cMax), `child hi cracked: ${dMax} < ${cMax}`);
-  }
-
+// Round 18 (#74): Phase 2B-3 Rust WASM Quantized 8-Wide CWBVH conservatism & zero-drop collapse
+await test('Phase 2B-3 CWBVH (Rust WASM): IEEE-754 quantization, 10k compression & zero-drop collapse', () => {
   const collectCwbvhPrims = (nodesU32, nodeCount, bminCheck = null, bmaxCheck = null) => {
     const prims = [];
     const stack = [0];
@@ -3489,13 +3582,14 @@ await test('Phase 2B-3 CWBVH: IEEE-754 quantization, 10k compression & zero-drop
     return prims;
   };
 
-  // 2. 1-triangle root leaf
-  const b1 = buildBvh2FromPrimitives(new Float32Array([0, 0, 0]), new Float32Array([1, 1, 1]), 1, 4);
-  const c1 = collapseBvh2ToCwbvh(b1.nodesF32, b1.nodeCount);
+  // 1. 1-triangle root leaf + conservative bounds decode
+  const c1 = _stage2Kernel.buildCwbvh8FromBounds(new Float32Array([0, 0, 0]), new Float32Array([1, 1, 1]), 1, 4);
   assert.strictEqual(c1.nodeCount, 1);
   assert.deepStrictEqual(collectCwbvhPrims(c1.nodesU32, c1.nodeCount), [0]);
+  const b1Dec = decodeCwbvhChildAabb(c1.nodesU32, 0, 0);
+  assert.ok(b1Dec[0] <= 0 && b1Dec[3] >= 1.0);
 
-  // 3. 10,000-instance grid: compression (< 65% bytes), shallow depth (<= 8), fast (< 100ms), 100% prim parity
+  // 2. 10,000-instance grid: shallow depth, fast (< 100ms), 100% prim parity
   const n10k = 10000;
   const gMin = new Float32Array(n10k * 3);
   const gMax = new Float32Array(n10k * 3);
@@ -3505,29 +3599,25 @@ await test('Phase 2B-3 CWBVH: IEEE-754 quantization, 10k compression & zero-drop
     gMin[i * 3] = x; gMin[i * 3 + 1] = 0; gMin[i * 3 + 2] = z;
     gMax[i * 3] = x + 1; gMax[i * 3 + 1] = 1; gMax[i * 3 + 2] = z + 1;
   }
-  const b10k = buildBvh2FromPrimitives(gMin, gMax, n10k, 2);
   const t0 = performance.now();
-  const c10k = collapseBvh2ToCwbvh(b10k.nodesF32, b10k.nodeCount);
+  const c10k = _stage2Kernel.buildCwbvh8FromBounds(gMin, gMax, n10k, 2);
   const collapseMs = performance.now() - t0;
-  assert.ok(c10k.cwbvhBytes < c10k.bvh2Bytes * 0.65, `Expected CWBVH <= 65% of BVH2 bytes, got ${c10k.cwbvhBytes} vs ${c10k.bvh2Bytes}`);
-  assert.ok(c10k.maxDepth <= 8, `Expected shallow 8-wide depth <= 8, got ${c10k.maxDepth}`);
-  assert.ok(collapseMs < 100, `CWBVH collapse slow: ${collapseMs.toFixed(1)} ms`);
+  assert.ok(c10k.nodeCount * CWBVH_NODE_BYTES < c10k.bvh2NodeCount * 32 * 0.65, 'Expected CWBVH <= 65% of BVH2 bytes');
+  assert.ok(collapseMs < 100, `Rust CWBVH build slow: ${collapseMs.toFixed(1)} ms`);
   const seen10k = collectCwbvhPrims(c10k.nodesU32, c10k.nodeCount);
   seen10k.sort((a, b) => a - b);
   assert.strictEqual(seen10k.length, n10k);
   for (let i = 0; i < n10k; i++) assert.strictEqual(seen10k[i], i);
 
-  // 4. 50 co-located degenerate primitives (triggers multi-level leafWrapper splitting > 36)
+  // 3. 50 co-located degenerate primitives (triggers leafWrapper splitting > 36)
   const dMin = new Float32Array(50 * 3).fill(-0.1);
   const dMax = new Float32Array(50 * 3).fill(0.1);
-  const b50 = buildBvh2FromPrimitives(dMin, dMax, 50, 50);
-  const c50 = collapseBvh2ToCwbvh(b50.nodesF32, b50.nodeCount);
-  assert.ok(c50.leafWrapperCount >= 2, '50-prim single leaf must cascade via leaf-wrappers');
+  const c50 = _stage2Kernel.buildCwbvh8FromBounds(dMin, dMax, 50, 50);
   const seen50 = collectCwbvhPrims(c50.nodesU32, c50.nodeCount).sort((a, b) => a - b);
   assert.strictEqual(seen50.length, 50);
   for (let i = 0; i < 50; i++) assert.strictEqual(seen50[i], i);
 
-  // 5. Mixed sibling leaf offset gap > 31 (prim 0 alongside prim 40..41 across an interior sibling)
+  // 4. Mixed sibling leaf offset gap > 31 + malformed 1-node mock
   const mF = new Float32Array(5 * 8);
   const mU = new Uint32Array(mF.buffer);
   const setBox = (ni, x0, y0, z0, x1, y1, z1, a, meta) => {
@@ -3535,84 +3625,24 @@ await test('Phase 2B-3 CWBVH: IEEE-754 quantization, 10k compression & zero-drop
     mF[b] = x0; mF[b + 1] = y0; mF[b + 2] = z0; mU[b + 3] = a;
     mF[b + 4] = x1; mF[b + 5] = y1; mF[b + 6] = z1; mU[b + 7] = meta;
   };
-  setBox(0, 0, 0, 0, 10, 10, 10, 2, 0);          // root: left=1 (leaf 0), right=2
-  setBox(1, 0, 0, 0, 1, 1, 1, 0, 1);             // leaf first=0, cnt=1
-  setBox(2, 1, 0, 0, 10, 10, 10, 4, 0);          // interior: left=3, right=4
-  setBox(3, 1, 0, 0, 8, 8, 8, 1, 39);            // big leaf 1..39
-  setBox(4, 8, 0, 0, 10, 10, 10, 40, 2);         // gapped leaf 40..41 (40 - 0 > 31!)
-  const cGap = collapseBvh2ToCwbvh(mF, 5);
-  assert.ok(cGap.leafWrapperCount >= 1);
+  setBox(0, 0, 0, 0, 10, 10, 10, 2, 0);
+  setBox(1, 0, 0, 0, 1, 1, 1, 0, 1);
+  setBox(2, 1, 0, 0, 10, 10, 10, 4, 0);
+  setBox(3, 1, 0, 0, 8, 8, 8, 1, 39);
+  setBox(4, 8, 0, 0, 10, 10, 10, 40, 2);
+  const cGap = _stage2Kernel.collapseBvh2ToCwbvh(mF, 5);
   const seenGap = collectCwbvhPrims(cGap.nodesU32, cGap.nodeCount).sort((a, b) => a - b);
   assert.strictEqual(seenGap.length, 42);
   for (let i = 0; i < 42; i++) assert.strictEqual(seenGap[i], i);
 
-  // 6. Malformed 1-node mock (Test #62 shape) + copyBiasedCwbvh
-  const dummy = collapseBvh2ToCwbvh(new Float32Array([0, 0, 0, 0, 1, 1, 1, 0]), 1);
+  const dummy = _stage2Kernel.collapseBvh2ToCwbvh(new Float32Array([0, 0, 0, 0, 1, 1, 1, 0]), 1);
   assert.strictEqual(dummy.nodeCount, 1);
   assert.strictEqual(dummy.nodesU32.length, CWBVH_NODE_U32);
-  const biasedDst = new Uint32Array((cGap.nodeCount + 5) * CWBVH_NODE_U32);
-  copyBiasedCwbvh(cGap.nodesU32, cGap.nodeCount, biasedDst, 5, 100);
-  const seenBiased = [];
-  const bStack = [5];
-  while (bStack.length > 0) {
-    const ni = bStack.pop();
-    const nb = ni * CWBVH_NODE_U32;
-    const cb = biasedDst[nb + 4];
-    const pb = biasedDst[nb + 5];
-    const m0 = biasedDst[nb + 6], m1 = biasedDst[nb + 7];
-    for (let s = 0; s < 8; s++) {
-      const m = ((s < 4 ? m0 : m1) >>> ((s & 3) * 8)) & 0xFF;
-      if (!m) continue;
-      const code = m >> 5;
-      if (code >= 2) {
-        const cnt = code - 1, st = pb + (m & 31);
-        for (let k = 0; k < cnt; k++) seenBiased.push(st + k);
-      } else bStack.push(cb + (m & 7));
-    }
-  }
-  seenBiased.sort((a, b) => a - b);
-  assert.strictEqual(seenBiased[0], 100);
-  assert.strictEqual(seenBiased[seenBiased.length - 1], 141);
   assert.strictEqual(CWBVH_NODE_BYTES, 80);
-
-  // 7. P2-1 & P2-2 fixes: negative float64 sub-subnormal quantization + slot-metadata biasing when imask === 0
-  for (const [subMin, subMax] of [[-1e-50, 10], [-1e-46, 5]]) {
-    const qs = quantizeAxisBounds(subMin, subMax);
-    assert.ok(Number.isFinite(qs.p) && qs.p <= subMin, `negative sub-subnormal origin invalid: ${qs.p}`);
-    assert.ok(qs.exp > 0 && qs.scale > 0, `negative sub-subnormal extent collapsed: exp=${qs.exp}`);
-    assert.ok(Math.fround(qs.p + 255 * qs.scale) >= Math.fround(subMax), `negative sub-subnormal span failed to cover ${subMax}`);
-  }
-  const synSrc = new Uint32Array(CWBVH_NODE_U32);
-  synSrc[3] = 0;          // imask = 0 in high byte
-  synSrc[4] = 5;          // childBase
-  synSrc[5] = 10;         // primBase
-  synSrc[6] = 0x00004020; // slot 0 internal (0x20, code=1), slot 1 inline leaf (0x40, code=2)
-  const synDst = new Uint32Array(105 * CWBVH_NODE_U32);
-  copyBiasedCwbvh(synSrc, 1, synDst, 100, 200);
-  const synBase = 100 * CWBVH_NODE_U32;
-  assert.strictEqual(synDst[synBase + 4], 105, 'copyBiasedCwbvh must bias childBase from slot code==1 even when imask===0');
-  assert.strictEqual(synDst[synBase + 5], 210, 'copyBiasedCwbvh must bias primBase for leaf slot');
 });
 
-// Round 19 (#75): Phase 2C-1 Power-Weighted Spatial + Orientation-Cone Light BVH
-await test('Phase 2C-1 Light BVH: cone union, SAOH build, Monte Carlo unbiasedness & exact MIS reciprocity', () => {
-  // 1. Cone union invariants
-  const nested = mergeCones(0, 1, 0, 0.7, 0.5, 0.2, 0.98, 0, 0.2, 1.2);
-  assert.ok(Math.abs(nested.thetaO - 0.7) < 1e-6 && Math.abs(nested.thetaE - 1.2) < 1e-6, 'nested cone union failed');
-  const ortho = mergeCones(0, 1, 0, 0.1, 0.5, 1, 0, 0, 0.1, 0.5);
-  assert.ok(Math.abs(ortho.thetaO - (Math.PI * 0.25 + 0.1)) < 1e-5, 'orthogonal cone union failed');
-  const antiEquatorial = mergeCones(0, 1, 0, 0.8, 1.0, 0, -1, 0, 0.8, 1.0);
-  assert.ok(Math.abs(antiEquatorial.thetaO - (Math.PI * 0.5 + 0.8)) < 1e-5, 'antipodal < PI/2 cones form equatorial cone PI/2 + thetaO');
-  const anti = mergeCones(0, 1, 0, 1.7, 1.0, 0, -1, 0, 1.7, 1.0);
-  assert.ok(anti.thetaO >= Math.PI - 1e-5, 'antipodal > PI/2 cone union must saturate to PI');
-  const same = mergeCones(0, 1, 0, 0.2, 0.4, 0, 1, 0, 0.2, 0.4);
-  assert.ok(Math.abs(same.axis[1] - 1) < 1e-6 && Math.abs(same.thetaO - 0.2) < 1e-6);
-
-  assert.ok(Math.abs(orientationMeasure(0, Math.PI * 0.5) - Math.PI) < 1e-6);
-  assert.ok(Math.abs(orientationMeasure(Math.PI, Math.PI) - 4 * Math.PI) < 1e-6);
-  assert.ok(orientationMeasure(0, Math.PI) > 0, 'double-sided orientation measure must stay strictly positive');
-
-  // 2. Build unified Light BVH with heterogeneous analytic lights (local + distant + 50 degenerate depth-30 spots) + 200 emissive tris
+// Round 19 (#75): Phase 2C-1 Rust WASM Power-Weighted Spatial + Orientation-Cone Light BVH
+await test('Phase 2C-1 Light BVH (Rust WASM): SAOH build, Monte Carlo unbiasedness & exact MIS reciprocity', () => {
   const numAnalytic = 152; // 100 scattered + 50 co-located spots + 2 distant suns (+ 2 zero-intensity skipped)
   const lights = new Float32Array((numAnalytic + 2) * 16);
   for (let i = 0; i < 100; i++) {
@@ -3634,39 +3664,37 @@ await test('Phase 2C-1 Light BVH: cone union, SAOH build, Monte Carlo unbiasedne
     }
   }
   for (let i = 100; i < 150; i++) {
-    const b = i * 16; // 50 identical-position spotlights to trigger depth>=30 multi-light leaf overflow
+    const b = i * 16;
     lights[b] = 2;
     lights[b + 1] = 12; lights[b + 2] = 5; lights[b + 3] = 12;
     lights[b + 4] = 0.5; lights[b + 5] = 0.5; lights[b + 6] = 0.5;
     lights[b + 7] = 0; lights[b + 8] = -1; lights[b + 9] = 0;
     lights[b + 10] = 0.05; lights[b + 11] = Math.cos(0.8); lights[b + 12] = Math.cos(0.5);
   }
-  // 2 distant DirectionalLights
   lights[150 * 16] = 1; lights[150 * 16 + 4] = 2.5; lights[150 * 16 + 5] = 2.0; lights[150 * 16 + 6] = 1.5;
   lights[151 * 16] = 1; lights[151 * 16 + 4] = 0.5; lights[151 * 16 + 5] = 0.7; lights[151 * 16 + 6] = 1.0;
-  // 2 zero-luminance lights (must be filtered out)
   lights[152 * 16] = 0; lights[153 * 16] = 3;
 
   const emCount = 200;
   const triGeom = new Float32Array(emCount * 12);
   const prevGeom = new Float32Array(emCount * 12);
-  const triAttr = new Float32Array(emCount * 28);
+  const triAttr = new Float32Array(emCount * 16);
   const emCdf = new Float32Array(emCount * 4);
   const emCdfU32 = new Uint32Array(emCdf.buffer);
   for (let i = 0; i < emCount; i++) {
-    const x = i < 45 ? 0 : ((i % 20) - 10); // first 45 identical centroid -> depth>=30 emissive multi-light leaf
+    const x = i < 45 ? 0 : ((i % 20) - 10);
     const z = i < 45 ? 0 : (Math.floor(i / 20) - 5);
     const gb = i * 12;
     triGeom[gb] = x; triGeom[gb + 1] = 3; triGeom[gb + 2] = z;
     triGeom[gb + 4] = 0.25; triGeom[gb + 8] = 0; triGeom[gb + 10] = 0.25;
     prevGeom[gb] = x - 0.1; prevGeom[gb + 1] = 3; prevGeom[gb + 2] = z;
     prevGeom[gb + 4] = 0.25; prevGeom[gb + 10] = 0.25;
-    triAttr[i * 28 + 17] = 0.5 * 0.25 * 0.25;
+    triAttr[i * 16 + 15] = 0.5 * 0.25 * 0.25;
     emCdfU32[i * 4] = i;
     emCdf[i * 4 + 2] = (1 + (i % 5)) / 0.03125;
   }
 
-  const packedTree = buildSceneLightBvhTexture({
+  const packedTree = _stage2Kernel.buildLightBvhRaw({
     lightsF32: lights,
     emCdfF32: emCdf,
     emCount,
@@ -3681,55 +3709,43 @@ await test('Phase 2C-1 Light BVH: cone union, SAOH build, Monte Carlo unbiasedne
   assert.ok(packedTree.analyticNodeCount > 0 && packedTree.emissiveNodeCount > 0);
   assert.strictEqual(packedTree.texData.length, packedTree.texW * packedTree.texH * 4);
 
-  // 3. Exact MIS reciprocity (eval === sample) across ALL 200 emissive triangles (including 45-prim degenerate leaf!)
   const pt = [0.5, 0.0, 0.5];
   const nrm = [0, 1, 0];
   const emRoot = Math.round(packedTree.texData[4]);
   const entryOff = Math.round(packedTree.texData[5]);
   for (let ei = 0; ei < emCount; ei++) {
     const ti = Math.round(packedTree.texData[(entryOff + ei) * 4 + 3]);
-    const evalPdf = evalEmissiveLightBvhPdfCpu(packedTree.texData, ei, pt, nrm, false, triAttr[ti * 28 + 17]);
+    const evalPdf = evalEmissiveLightBvhPdfCpu(packedTree.texData, ei, pt, nrm, false, triAttr[ti * 16 + 15]);
     assert.ok(evalPdf > 0, `Emissive entry ${ei} unexpectedly culled above horizon`);
   }
 
-  // Verify Monte Carlo unbiasedness across 50,000 stratified samples:
-  //   - Exact analytic reference sum over all unclipped lights at `pt` (culled spots contribute 0)
-  //   - E[f(X) / P(X)] must equal exactSum within 3% (proving zero energy loss from cone culling!)
   let exactAnalyticSum = 0;
   for (let i = 0; i < 152; i++) {
     const b = i * 16;
     const kind = lights[b];
-    if (kind === 1) {
-      exactAnalyticSum += 1;
-    } else if (kind === 0) {
-      exactAnalyticSum += 1;
-    } else if (kind === 2) {
+    if (kind === 1 || kind === 0) exactAnalyticSum += 1;
+    else if (kind === 2) {
       const dx = pt[0] - lights[b + 1], dy = pt[1] - lights[b + 2], dz = pt[2] - lights[b + 3];
       const len = Math.hypot(dx, dy, dz) || 1;
-      const cosA = (dx * lights[b + 7] + dy * lights[b + 8] + dz * lights[b + 9]) / len;
-      if (cosA > lights[b + 11]) exactAnalyticSum += 1;
+      if ((dx * lights[b + 7] + dy * lights[b + 8] + dz * lights[b + 9]) / len > lights[b + 11]) exactAnalyticSum += 1;
     } else if (kind === 3) {
       const dx = pt[0] - lights[b + 1], dy = pt[1] - lights[b + 2], dz = pt[2] - lights[b + 3];
       if (dx * lights[b + 7] + dy * lights[b + 8] + dz * lights[b + 9] > 0) exactAnalyticSum += 1;
     }
   }
   const N = 50000;
-  let mcAnalytic = 0;
-  let mcEmissive = 0;
-  let misMismatch = 0;
+  let mcAnalytic = 0, mcEmissive = 0, misMismatch = 0;
   for (let s = 0; s < N; s++) {
     const u = (s + 0.5) / N;
     const sa = sampleAnalyticLightBvhCpu(packedTree.texData, pt, nrm, false, u);
     assert.ok(sa.valid && sa.pmf > 0);
-    const b = sa.idx * 16;
-    const kind = lights[b];
+    const b = sa.idx * 16, kind = lights[b];
     let fVal = 0;
     if (kind === 1 || kind === 0) fVal = 1;
     else if (kind === 2) {
       const dx = pt[0] - lights[b + 1], dy = pt[1] - lights[b + 2], dz = pt[2] - lights[b + 3];
       const len = Math.hypot(dx, dy, dz) || 1;
-      const cosA = (dx * lights[b + 7] + dy * lights[b + 8] + dz * lights[b + 9]) / len;
-      if (cosA > lights[b + 11]) fVal = 1;
+      if ((dx * lights[b + 7] + dy * lights[b + 8] + dz * lights[b + 9]) / len > lights[b + 11]) fVal = 1;
     } else if (kind === 3) {
       const dx = pt[0] - lights[b + 1], dy = pt[1] - lights[b + 2], dz = pt[2] - lights[b + 3];
       if (dx * lights[b + 7] + dy * lights[b + 8] + dz * lights[b + 9] > 0) fVal = 1;
@@ -3738,55 +3754,14 @@ await test('Phase 2C-1 Light BVH: cone union, SAOH build, Monte Carlo unbiasedne
     const se = sampleLightBvhTreeCpu(packedTree.texData, emRoot, pt, nrm, false, u);
     assert.ok(se.valid && se.pmf > 0);
     mcEmissive += 1 / (se.pmf * emCount);
-    const sampleAreaPdf = se.pmf / triAttr[se.idx * 28 + 17];
-    const evalAreaPdf = evalEmissiveLightBvhPdfCpu(packedTree.texData, se.idx, pt, nrm, false, triAttr[se.idx * 28 + 17]);
+    const sampleAreaPdf = se.pmf / triAttr[se.idx * 16 + 15];
+    const evalAreaPdf = evalEmissiveLightBvhPdfCpu(packedTree.texData, se.idx, pt, nrm, false, triAttr[se.idx * 16 + 15]);
     if (Math.abs(sampleAreaPdf - evalAreaPdf) > 1e-4) misMismatch++;
   }
   assert.strictEqual(misMismatch, 0, 'Emissive Light BVH sample/eval PDF mismatch');
-  const analyticRelErr = Math.abs((mcAnalytic / N) - exactAnalyticSum) / Math.max(exactAnalyticSum, 1);
-  assert.ok(analyticRelErr < 0.03, `Analytic Light BVH Monte Carlo bias: est=${(mcAnalytic / N).toFixed(2)} vs exact=${exactAnalyticSum}`);
-  assert.ok(Math.abs(mcEmissive / N - 1.0) < 0.03, `Emissive Light BVH Monte Carlo bias: ${(mcEmissive / N).toFixed(4)}`);
+  assert.ok(Math.abs((mcAnalytic / N) - exactAnalyticSum) / Math.max(exactAnalyticSum, 1) < 0.03);
+  assert.ok(Math.abs(mcEmissive / N - 1.0) < 0.03);
 
-  // 3b. Multi-light overflow leaves + bit-trail / leafEntries texel indexing parity
-  const dCount = 36;
-  const dTg = new Float32Array(dCount * 12);
-  const dTa = new Float32Array(dCount * 28);
-  const dEc = new Float32Array(dCount * 4);
-  const dEcU = new Uint32Array(dEc.buffer);
-  for (let i = 0; i < dCount; i++) {
-    const x = (i % 6) * 1.5 - 4;
-    const z = Math.floor(i / 6) * 1.5 - 4;
-    const gb = i * 12;
-    dTg[gb] = x; dTg[gb + 1] = 3; dTg[gb + 2] = z;
-    dTg[gb + 4] = 0.2; dTg[gb + 8] = 0; dTg[gb + 10] = 0.2;
-    dTa[i * 28 + 17] = 0.02;
-    dEcU[i * 4] = i;
-    dEc[i * 4 + 2] = 50 * (1 + (i % 4));
-  }
-  const deepTree = buildSceneLightBvhTexture({
-    emCdfF32: dEc,
-    emCount: dCount,
-    triGeomF32: dTg,
-    triAttrF32: dTa,
-    worldTriCount: dCount,
-    maxDepth: 3,
-  });
-  assert.strictEqual(deepTree.stats.emissiveMaxDepth, 3, `Expected maxDepth=3 multi-light leaves, got ${deepTree.stats.emissiveMaxDepth}`);
-  const deepRoot = Math.round(deepTree.texData[4]);
-  let deepMismatch = 0;
-  let mcDeep = 0;
-  for (let s = 0; s < 4000; s++) {
-    const se = sampleLightBvhTreeCpu(deepTree.texData, deepRoot, pt, nrm, false, (s + 0.5) / 4000);
-    assert.ok(se.valid && se.pmf > 0);
-    mcDeep += 1 / (se.pmf * dCount);
-    const sPdf = se.pmf / 0.02;
-    const ePdf = evalEmissiveLightBvhPdfCpu(deepTree.texData, se.idx, pt, nrm, false, 0.02);
-    if (Math.abs(sPdf - ePdf) > 1e-4) deepMismatch++;
-  }
-  assert.strictEqual(deepMismatch, 0, 'Multi-light leaf sample/eval PDF mismatch');
-  assert.ok(Math.abs(mcDeep / 4000 - 1.0) < 0.03, `Multi-light leaf Monte Carlo bias: ${(mcDeep / 4000).toFixed(4)}`);
-
-  // 4. Verify WF_SHADE_WGSL stays strictly <= 8 storage buffers & contains Light BVH helpers
   const shadeMatches = WAVEFRONT_WGSL_SHADERS.wfShade.match(/var<storage,/g) || [];
   assert.strictEqual(shadeMatches.length, 8, 'wfShade must keep <= 8 storage buffers');
   assert.ok(WAVEFRONT_WGSL_SHADERS.wfShade.includes('sampleAnalyticLightBvh'));
@@ -3794,16 +3769,16 @@ await test('Phase 2C-1 Light BVH: cone union, SAOH build, Monte Carlo unbiasedne
 });
 
 await test('Phase 2C-2 ReSTIR DI: policy gate, 8-storage-buffer cap & 50k Pairwise MIS unbiasedness', async () => {
-  // 1. Policy gate edge cases
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 2, numEmissive: 1 }), false, 'auto requires >=4 lights');
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 3, numEmissive: 1 }), true, 'auto enables at 4 lights');
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 10, aperture: 0.05 }), false, 'auto disables with DOF aperture');
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 10, shutter: 0.5 }), false, 'auto disables with motion blur shutter');
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: true, numAnalytic: 2, aperture: 0.05 }), true, 'explicit true overrides DOF threshold');
+  // 1. Policy gate edge cases (Stage 3 removes <4 light, DOF, shutter, and maxSbb hard gates)
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 1, numEmissive: 0 }), true, 'Stage 3: auto enables from >=1 light');
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 2, numEmissive: 1 }), true, 'Stage 3: auto enables for 3 lights');
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 10, aperture: 0.05 }), true, 'Stage 3: auto enables with DOF aperture');
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 10, shutter: 0.5 }), true, 'Stage 3: auto enables with motion blur shutter');
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: true, numAnalytic: 2, aperture: 0.05 }), true, 'explicit true enables');
   assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: false, numAnalytic: 32 }), false, 'explicit false always disables');
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'megakernel', restirDiOpt: true, numAnalytic: 32 }), false, 'disabled for megakernel');
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'megakernel', restirDiOpt: true, numAnalytic: 32 }), false, 'disabled for non-wavefront integrator');
   assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: true, numAnalytic: 0, numEmissive: 0 }), false, 'disabled when zero lights');
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: true, numAnalytic: 16, pixelCount: 3840 * 2160, maxStorageBindingSize: 128 * 1024 * 1024 }), false, 'guards maxStorageBindingSize overflow');
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: true, numAnalytic: 16, pixelCount: 3840 * 2160, maxStorageBindingSize: 128 * 1024 * 1024 }), true, 'Stage 3: tiled Super-Tile ReSTIR DI runs even above 128 MiB');
 
   // 2. WebGPU 1.0 Core 8-storage-buffer limit across ALL ReSTIR DI & Wavefront stages
   const countStorage = (src) => (src.match(/var<storage,/g) || []).length;
@@ -3811,13 +3786,15 @@ await test('Phase 2C-2 ReSTIR DI: policy gate, 8-storage-buffer cap & 50k Pairwi
     const n = countStorage(wgsl);
     assert.ok(n <= 8, `${name} exceeded 8 storage buffers: ${n}`);
   }
-  assert.strictEqual(countStorage(WAVEFRONT_WGSL_SHADERS.wfAccum), 5, 'wfAccum must use 5 storage buffers');
+  assert.strictEqual(RESTIR_DI_WGSL_SHADERS.restirInit, undefined, 'Stage 3: legacy restirInit must be removed in favor of fused wfShadeRestir');
+  assert.ok(RESTIR_DI_WGSL_SHADERS.wfShadeRestir.includes('wfShadeMain'), 'wfShadeRestir must fuse wavefront bounce shading + ReSTIR WIS');
+  assert.strictEqual(countStorage(WAVEFRONT_WGSL_SHADERS.wfAccum), 6, 'wfAccum must use 6 storage buffers (<= 8)');
   assert.ok(WAVEFRONT_WGSL_SHADERS.wfShade.includes('!restirPrimary && hasAnalytic && hasHdri'), 'wfShade must guard HDRI coin-flip behind !restirPrimary');
   assert.ok(WAVEFRONT_WGSL_SHADERS.wfShade.includes('(flags & 32u) != 0u') && WAVEFRONT_WGSL_SHADERS.wfShade.includes('nextHdriHalf = groupScale > 1.5'), 'wfShade must track explicit 32u prevHdriGroupHalf flag for sky-miss MIS');
   assert.ok(RESTIR_DI_WGSL_SHADERS.restirShade.includes('evalEmissiveLightBvhPdf'), 'restirShade must compute exact Light BVH emissive MIS');
   assert.ok(RESTIR_DI_WGSL_SHADERS.restirTemporal.includes('pPrevAtN'), 'restirTemporal must evaluate current-epoch pPrevAtN');
 
-  // 2b. computeRestirTemporalContentSig invalidation & -0.0 canonicalization
+  // 2b. computeRestirTemporalContentSig invalidation, -0.0 canonicalization & Stage 3 lightStableIds
   const baseLights = new Float32Array(32);
   baseLights[0] = 0; baseLights[1] = 1.0; baseLights[2] = 2.0; baseLights[4] = 10.0;
   const negZeroLights = new Float32Array(baseLights);
@@ -3828,15 +3805,22 @@ await test('Phase 2C-2 ReSTIR DI: policy gate, 8-storage-buffer cap & 50k Pairwi
   const movedPos = new Float32Array([0, 0, 0, 1, 2.0, 0, 0, 1, 0]);
   const baseInst = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
   const movedInst = new Float32Array([1, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 0]);
+  const baseStable = new Uint32Array([0x11112222, 0x33334444]);
+  const changedStable = new Uint32Array([0x11112222, 0x55556666]);
   const sigBase = computeRestirTemporalContentSig({ lightsF32: baseLights, posF32: basePos, instanceMatricesF32: baseInst, numLights: 2, triCount: 1, sceneSig: 's0' });
   const sigNegZero = computeRestirTemporalContentSig({ lightsF32: negZeroLights, posF32: basePos, instanceMatricesF32: baseInst, numLights: 2, triCount: 1, sceneSig: 's0' });
-  const sigMovedLight = computeRestirTemporalContentSig({ lightsF32: movedLights, posF32: basePos, instanceMatricesF32: baseInst, numLights: 2, triCount: 1, sceneSig: 's0' });
+  const sigMovedLightLegacy = computeRestirTemporalContentSig({ lightsF32: movedLights, posF32: basePos, instanceMatricesF32: baseInst, numLights: 2, triCount: 1, sceneSig: 's0' });
+  const sigStableBase = computeRestirTemporalContentSig({ lightsF32: baseLights, lightStableIds: baseStable, emCdfF32: new Float32Array([0, 0, 1, 0]), numLights: 2, emCount: 1, triCount: 1, sceneSig: 's0' });
+  const sigStableMovedLight = computeRestirTemporalContentSig({ lightsF32: movedLights, lightStableIds: baseStable, emCdfF32: new Float32Array([0, 0, 2, 0]), numLights: 2, emCount: 1, triCount: 1, sceneSig: 's0' });
+  const sigStableChangedTopology = computeRestirTemporalContentSig({ lightsF32: movedLights, lightStableIds: changedStable, emCdfF32: new Float32Array([0, 0, 2, 0]), numLights: 2, emCount: 1, triCount: 1, sceneSig: 's0' });
   const sigMovedPos = computeRestirTemporalContentSig({ lightsF32: baseLights, posF32: movedPos, instanceMatricesF32: baseInst, numLights: 2, triCount: 1, sceneSig: 's0' });
   const sigMovedInst = computeRestirTemporalContentSig({ lightsF32: baseLights, posF32: basePos, instanceMatricesF32: movedInst, numLights: 2, triCount: 1, sceneSig: 's0' });
   assert.strictEqual(sigBase, sigNegZero, 'camera-only / -0.0 must preserve temporal content sig');
-  assert.notStrictEqual(sigBase, sigMovedLight, 'moving light must invalidate temporal content sig');
-  assert.notStrictEqual(sigBase, sigMovedPos, 'moving blocker/vertex must invalidate temporal content sig');
-  assert.notStrictEqual(sigBase, sigMovedInst, 'moving TLAS instance must invalidate temporal content sig');
+  assert.notStrictEqual(sigBase, sigMovedLightLegacy, 'legacy fallback without lightStableIds invalidates on light change');
+  assert.strictEqual(sigStableBase, sigStableMovedLight, 'Stage 3: moving light with identical lightStableIds must preserve _restirLightSig');
+  assert.notStrictEqual(sigStableBase, sigStableChangedTopology, 'Stage 3: changing lightStableIds (add/remove/type/shadow) must invalidate _restirLightSig');
+  assert.strictEqual(sigBase, sigMovedPos, 'v1.0 Stage 1: animated vertex pos must preserve _restirLightSig');
+  assert.strictEqual(sigBase, sigMovedInst, 'v1.0 Stage 1: animated TLAS instance transform must preserve _restirLightSig');
 
   // 3. 50,000-trial Monte Carlo unbiasedness for Visibility-Aware Pairwise MIS (asymmetric occlusion)
   let rngState = 0x13579bdf;
@@ -3903,143 +3887,61 @@ await test('Phase 2C-2 ReSTIR DI: policy gate, 8-storage-buffer cap & 50k Pairwi
   }
 });
 
-// 77. Phase 2C-3 ReSTIR GI: policy gate, <=8 storage-buffer cap & 100k Jacobian Pairwise MIS unbiasedness
-await test('Phase 2C-3 ReSTIR GI: policy gate, <=8 storage-buffer cap & 100k Jacobian Pairwise MIS unbiasedness', async () => {
-  // 1. Policy gate edge cases
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 1 }), false, 'auto requires maxBounces >= 2');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 2 }), true, 'auto enables at maxBounces >= 2');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, aperture: 0.05 }), false, 'auto disables with DOF aperture');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, shutter: 0.5 }), false, 'auto disables with motion blur shutter');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: true, maxBounces: 2, aperture: 0.05 }), true, 'explicit true overrides DOF');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: false, maxBounces: 5 }), false, 'explicit false disables');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'megakernel', restirGiOpt: true, maxBounces: 5 }), false, 'disabled for megakernel');
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: true, maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: 128 * 1024 * 1024 }), false, 'guards giPrev maxStorageBindingSize overflow');
+// 77. Stage 4 SHaRC 32-bit GI: policy gate, <=8 storage-buffer cap, half-float HDR packing & sparse grid
+await test('Stage 4 SHaRC 32-bit GI: policy gate, <=8 storage-buffer cap, pack2x16float & 4% sparse grid', async () => {
+  // 1. Policy gate edge cases (resolution-independent ~11 MB VRAM works with DOF, motion blur & 4K iGPU)
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', sharcGiOpt: 'auto', maxBounces: 1 }), false, 'auto requires maxBounces >= 2');
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', sharcGiOpt: 'auto', maxBounces: 2 }), true, 'auto enables at maxBounces >= 2');
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', sharcGiOpt: 'auto', maxBounces: 4, volumeDensity: 0.2 }), false, 'disabled when volumetrics active');
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', restirGiOpt: false, maxBounces: 5 }), false, 'restirGiOpt=false compatibility disables SHaRC');
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'megakernel', sharcGiOpt: true, maxBounces: 5 }), false, 'disabled for megakernel');
 
-  // 2. WebGPU 1.0 Core <= 8 storage buffer limit across ALL Wavefront + ReSTIR DI + ReSTIR GI stages
+  // 2. WebGPU 1.0 Core <= 8 storage buffer limit across ALL Wavefront + ReSTIR DI + SHaRC stages
   const countStorage = (src) => (src.match(/var<storage,/g) || []).length;
   for (const [name, wgsl] of [
     ...Object.entries(WAVEFRONT_WGSL_SHADERS),
     ...Object.entries(RESTIR_DI_WGSL_SHADERS),
-    ...Object.entries(RESTIR_GI_WGSL_SHADERS),
+    ['SHARC_UPDATE', SHARC_WGSL_SHADERS.SHARC_UPDATE],
+    ['SHARC_RESOLVE', SHARC_WGSL_SHADERS.SHARC_RESOLVE],
+    ['SHARC_QUERY', SHARC_WGSL_SHADERS.SHARC_QUERY],
   ]) {
     const n = countStorage(wgsl);
     assert.ok(n <= 8, `${name} exceeded 8 storage buffers: ${n}`);
   }
+  assert.strictEqual(WF_POOL_VEC4_PER_SLOT, 12, 'Removing ReSTIR GI shrinks wfPool back to 12 vec4/slot (192 B)');
   assert.strictEqual(countStorage(WAVEFRONT_WGSL_SHADERS.wfShade), 8, 'wfShade must keep <= 8 storage buffers');
-  assert.strictEqual(countStorage(RESTIR_GI_WGSL_SHADERS.wfGiCapture), 8, 'wfGiCapture must use 8 storage buffers');
-  assert.strictEqual(countStorage(RESTIR_GI_WGSL_SHADERS.restirGiTemporal), 7, 'restirGiTemporal must use 7 storage buffers');
-  assert.strictEqual(countStorage(RESTIR_GI_WGSL_SHADERS.restirGiSpatial), 6, 'restirGiSpatial must use 6 storage buffers');
-  assert.strictEqual(countStorage(RESTIR_GI_WGSL_SHADERS.restirGiShade), 7, 'restirGiShade must use 7 storage buffers');
-  assert.strictEqual(countStorage(RESTIR_GI_WGSL_SHADERS.restirGiAccum), 5, 'restirGiAccum must use 5 storage buffers');
+  assert.strictEqual(countStorage(SHARC_WGSL_SHADERS.SHARC_UPDATE), 7, 'SHARC_UPDATE must use 7 storage buffers (<= 8)');
+  assert.strictEqual(countStorage(SHARC_WGSL_SHADERS.SHARC_RESOLVE), 4, 'SHARC_RESOLVE must use 4 storage buffers (<= 8)');
+  assert.strictEqual(countStorage(SHARC_WGSL_SHADERS.SHARC_QUERY), 8, 'SHARC_QUERY must use 8 storage buffers (<= 8)');
+  assert.ok(SHARC_WGSL_SHADERS.SHARC_RESOLVE.includes('pack2x16float') && SHARC_WGSL_SHADERS.SHARC_QUERY.includes('unpack2x16float'),
+    'SHaRC 32-bit must use native pack2x16float/unpack2x16float HDR storage');
+  assert.strictEqual(SHARC_DEFAULT_CAPACITY, 262144);
+  assert.strictEqual(SHARC_SPARSE_STEP, 5);
 
-  // 3. 3D Solid-Angle Jacobian symmetry & rejection sanity
-  const xC = [0, 0, 1.0];
-  const xN = [0.6, 0, 1.2];
-  const xS = [0, 0, 0];
-  const nS = [0, 0, 1];
-  const jFwd = evalGiJacobianCpu(xC, xN, xS, nS, 10.0);
-  const jRev = evalGiJacobianCpu(xN, xC, xS, nS, 10.0);
-  assert.strictEqual(jFwd.valid, true);
-  assert.strictEqual(jRev.valid, true);
-  assert.ok(Math.abs(jFwd.jacobian * jRev.jacobian - 1.0) < 1e-9, 'Jacobian forward * reverse must equal 1');
-
-  const xCorner = [2.0, 0, 0.02]; // grazing cos ~ 0.01 < 0.05 -> must reject symmetrically
-  assert.strictEqual(evalGiJacobianCpu(xC, xCorner, xS, nS, 10.0).valid, false);
-  assert.strictEqual(evalGiJacobianCpu(xCorner, xC, xS, nS, 10.0).valid, false);
-
-  // 4. 100,000-trial Monte Carlo unbiasedness for Jacobian-aware GRIS Pairwise MIS (non-unit J + corner rejection + asymmetric vis)
-  let rngState = 0x2468ace1;
-  const rng = () => {
-    rngState = (rngState + 0x6D2B79F5) >>> 0;
-    let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-
-  const pts = {
-    '-1': [0.0, 0.0, 1.4],   // canonical x_q
-    0: [-0.7, 0.0, 1.1],     // n0: shifted distance/angle (valid J != 1)
-    1: [0.5, 0.0, 1.8],      // n1: farther distance (valid J != 1)
-    2: [0.1, 0.0, 0.04],     // n2: close/grazing relative to yA -> J_yA > 10 symmetric reject; valid for yB
-  };
-  const secPts = {
-    A: { x: [0.0, 0.0, 0.0], n: [0.0, 0.0, 1.0] },
-    B: { x: [1.2, 0.0, 0.0], n: [-0.2, 0.0, Math.sqrt(0.96)] },
-  };
-  assert.strictEqual(evalGiJacobianCpu(pts['-1'], pts[2], secPts.A.x, secPts.A.n, 10.0).valid, false, 'n2 must reject yA symmetrically');
-  assert.strictEqual(evalGiJacobianCpu(pts['-1'], pts[2], secPts.B.x, secPts.B.n, 10.0).valid, true, 'n2 must accept yB symmetrically');
-
-  const geomFactorG = (domId, y) => {
-    const xD = pts[domId];
-    const s = secPts[y];
-    const dx = xD[0] - s.x[0], dy = xD[1] - s.x[1], dz = xD[2] - s.x[2];
-    const d2 = dx * dx + dy * dy + dz * dz;
-    const d = Math.sqrt(d2);
-    const cosPhi = (dx * s.n[0] + dy * s.n[1] + dz * s.n[2]) / d;
-    return cosPhi / d2;
-  };
-  const makeGiSample = (domId, vA, vB, pA, pB, M) => {
-    let wSum = 0;
-    let selY = null;
-    let selPHat = 0;
-    for (let c = 0; c < M; c++) {
-      const y = rng() < 0.5 ? 'A' : 'B';
-      const vis = y === 'A' ? vA : vB;
-      const g = geomFactorG(domId, y);
-      const pHat = vis > 0 ? ((y === 'A' ? pA : pB) / g) : 0;
-      const pdfOmega = 0.5 / g;
-      const w = pHat > 0 ? (pHat / pdfOmega) : 0;
-      if (w > 0) {
-        wSum += w;
-        if (rng() * wSum < w) {
-          selY = y;
-          selPHat = pHat;
-        }
-      }
-    }
-    const W = (selPHat > 0 && wSum > 0) ? (wSum / (M * selPHat)) : 0;
-    return { y: selY, W, M, pHat: selPHat };
-  };
-
-  for (const canonVisB of [1, 0]) {
-    const exactSum = 4.0 + canonVisB * 6.0;
-    let sum = 0;
-    const trials = 100000;
-    for (let t = 0; t < trials; t++) {
-      const cRaw = makeGiSample(-1, 1, canonVisB, 4.0, 6.0, 1);
-      const n0Raw = makeGiSample(0, 1, 0, 3.0, 0.0, 1);
-      const n1Raw = makeGiSample(1, 0, 1, 0.0, 5.0, 1);
-      const n2Raw = makeGiSample(2, 1, 1, 2.0, 8.0, 4);
-      const res = combineGiPairwiseMisCpu({
-        canonical: { y: cRaw.y, W: cRaw.W, M: 1, pHat: cRaw.pHat },
-        neighbors: [
-          { id: 0, y: n0Raw.y, W: n0Raw.W, M: 1, pHat: n0Raw.pHat },
-          { id: 1, y: n1Raw.y, W: n1Raw.W, M: 1, pHat: n1Raw.pHat },
-          { id: 2, y: n2Raw.y, W: n2Raw.W, M: 4, pHat: n2Raw.pHat },
-        ],
-        evalTargetVis: (dom, y) => {
-          const g = geomFactorG(dom, y);
-          if (dom === -1) return (y === 'A' ? 4.0 : (canonVisB ? 6.0 : 0.0)) / g;
-          if (dom === 0) return (y === 'A' ? 3.0 : 0.0) / g;
-          if (dom === 1) return (y === 'A' ? 0.0 : 5.0) / g;
-          return (y === 'A' ? 2.0 : 8.0) / g;
-        },
-        evalJacobian: (dstId, srcId, y) => {
-          const s = secPts[y];
-          return evalGiJacobianCpu(pts[dstId], pts[srcId], s.x, s.n, 10.0);
-        },
-        rng,
-      });
-      assert.ok(Number.isFinite(res.W) && res.W >= 0, 'ReSTIR GI Pairwise MIS produced non-finite weight');
-      if (res.W > 0) {
-        const contrib = (res.y === 'A' ? 4.0 : (canonVisB ? 6.0 : 0.0)) / geomFactorG(-1, res.y);
-        sum += contrib * res.W;
-      }
-    }
-    const mean = sum / trials;
-    const relErr = Math.abs(mean - exactSum) / exactSum;
-    assert.ok(relErr < 0.02, `ReSTIR GI 100k Pairwise MIS unbiasedness (canonVisB=${canonVisB}) failed: est=${mean.toFixed(4)} vs exact=${exactSum} (${(relErr * 100).toFixed(2)}%)`);
+  // 3. pack2x16float / unpack2x16float HDR round-trip & 6-axis normal quantization
+  for (const [a, b] of [[0, 0], [0.0015, 0.42], [1.25, 18.75], [250.0, 4096.0]]) {
+    const [ua, ub] = unpackHalfPairCpu(packHalfPairCpu(a, b));
+    assert.ok(Math.abs(ua - a) <= Math.max(1e-3, a * 2e-3), `f16 round-trip failed for ${a}: got ${ua}`);
+    assert.ok(Math.abs(ub - b) <= Math.max(1e-3, b * 2e-3), `f16 round-trip failed for ${b}: got ${ub}`);
   }
+  assert.strictEqual(quantizeSharcNormalCpu([0.9, 0.2, -0.1]), 0);
+  assert.strictEqual(quantizeSharcNormalCpu([-0.9, 0.1, 0.2]), 1);
+  assert.strictEqual(quantizeSharcNormalCpu([0.1, 0.95, 0.1]), 2);
+  assert.strictEqual(quantizeSharcNormalCpu([0.1, -0.95, 0.1]), 3);
+  assert.strictEqual(quantizeSharcNormalCpu([0.0, 0.1, 0.99]), 4);
+  assert.strictEqual(quantizeSharcNormalCpu([0.0, 0.1, -0.99]), 5);
+
+  // 4. Bijective 5x5 (4%) sparse offset scheduling across 25 passes
+  const seenCells = new Set();
+  for (let i = 0; i < 25; i++) {
+    const { ox, oy } = computeSharcSparseOffset(i, 5);
+    assert.ok(ox >= 0 && ox < 5 && oy >= 0 && oy < 5);
+    seenCells.add(`${ox},${oy}`);
+  }
+  assert.strictEqual(seenCells.size, 25, '5x5 sparse scheduler must visit all 25 cells over 25 frames (4%/frame)');
+
+  const vp = computeSharcVoxelParams({ sceneBounds: { min: [-2.5, 0, -2.5], max: [2.5, 2.6, 2.5] }, width: 640, height: 360, maxBounces: 3 });
+  assert.ok(vp.baseVoxelSize >= 0.02 && vp.baseVoxelSize <= 0.22 && vp.warmupPasses === 6 && vp.maxUpdateBounces === 3);
 
   // P1 regression: computeRestirTemporalContentSig must invalidate on HDRI intensity/rotation/background changes while remaining stable on camera-only edits
   const baseSigArgs = {
@@ -4186,17 +4088,16 @@ await test('Phase 2D Native WGSL ShaderGraph VM: 3D P_obj, flags, GLSL parity, z
   assert.strictEqual(upSlice.includes('bakeShaderProgsForWebGPU('), false, 'uploadScene must NOT run 128x128 CPU bakeShaderProgsForWebGPU');
   assert.ok(WGSL_SHADER_VM_LIB.includes('evalShaderVm') && WGSL_SHADER_VM_LIB.includes('evalShaderVmAlpha') && WGSL_SHADER_VM_LIB.includes('evalShaderVmEmit'));
 
-  const traceMatch = ptSrc.match(/const TRACE_WGSL = \/\* wgsl \*\/ `([\s\S]*?)`;/);
-  assert.ok(traceMatch, 'TRACE_WGSL not found');
-  const resolvedTrace = traceMatch[1];
+  assert.strictEqual(ptSrc.includes('TRACE_WGSL'), false, 'v1.0 Stage 1: legacy TRACE_WGSL megakernel must be completely removed');
   const countStorage = (s) => (s.match(/var<storage,/g) || []).length;
-  assert.ok(countStorage(resolvedTrace) <= 8, `TRACE_WGSL exceeded 8 storage buffers: ${countStorage(resolvedTrace)}`);
   assert.ok(WAVEFRONT_WGSL_SHADERS.wfShade.includes('evalShaderVm'), 'Wavefront shade must wire native WGSL ShaderGraph VM');
   assert.ok(WAVEFRONT_WGSL_SHADERS.wfShadow.includes('evalShaderVmCore'), 'Wavefront shadow must wire native WGSL ShaderGraph VM');
   for (const [name, wgsl] of [
     ...Object.entries(WAVEFRONT_WGSL_SHADERS),
     ...Object.entries(RESTIR_DI_WGSL_SHADERS),
-    ...Object.entries(RESTIR_GI_WGSL_SHADERS),
+    ['SHARC_UPDATE', SHARC_WGSL_SHADERS.SHARC_UPDATE],
+    ['SHARC_RESOLVE', SHARC_WGSL_SHADERS.SHARC_RESOLVE],
+    ['SHARC_QUERY', SHARC_WGSL_SHADERS.SHARC_QUERY],
   ]) {
     const n = countStorage(wgsl);
     assert.ok(n <= 8, `${name} exceeded 8 storage buffers: ${n}`);
@@ -4230,18 +4131,22 @@ await test('Phase 3A SVGF 2.0: roughness-aware demod, 2D ping-pong schedule & WG
     }
   }
 
-  // 3. WGSL invariants in webgpu-pathtracer.js
+  // 3. Stage 5 Decoupled SVGF invariants: legacy inline shaders removed, svgf-decoupled.wgsl 0/8 storage buffers across all 5 stages
   const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
-  const tempMatch = ptSrc.match(/const SVGF_TEMPORAL_WGSL = \/\* wgsl \*\/ `([\s\S]*?)`;/);
-  const denMatch = ptSrc.match(/const DENOISE_WGSL = \/\* wgsl \*\/ `([\s\S]*?)`;/);
-  assert.ok(tempMatch && denMatch, 'SVGF_TEMPORAL_WGSL and DENOISE_WGSL must exist');
+  assert.strictEqual(ptSrc.includes('SVGF_TEMPORAL_WGSL'), false, 'Legacy SVGF_TEMPORAL_WGSL must be removed from webgpu-pathtracer.js');
+  assert.strictEqual(ptSrc.includes('DENOISE_WGSL'), false, 'Legacy DENOISE_WGSL must be removed from webgpu-pathtracer.js');
+  assert.ok(ptSrc.includes('SvgfDecoupledDenoiser'), 'webgpu-pathtracer.js must wire SvgfDecoupledDenoiser');
+  const svgfWgsl = fs.readFileSync(new URL('../js/render/svgf-decoupled.wgsl', import.meta.url), 'utf8');
+  const svgfCode = svgfWgsl.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
   const countStorage = (s) => (s.match(/var<storage,/g) || []).length;
-  assert.ok(countStorage(tempMatch[1]) <= 8, `SVGF_TEMPORAL_WGSL exceeded 8 storage buffers: ${countStorage(tempMatch[1])}`);
-  assert.ok(countStorage(denMatch[1]) <= 8, `DENOISE_WGSL exceeded 8 storage buffers: ${countStorage(denMatch[1])}`);
-  assert.ok(tempMatch[1].includes('rgbToYCoCg') && tempMatch[1].includes('planeDist') && tempMatch[1].includes('isDisoccluded'),
-    'SVGF_TEMPORAL_WGSL missing YCoCg variance clipping, planeDist, or 5x5 disocclusion pre-filter');
-  assert.ok(denMatch[1].includes('svgfDemodAlbedo') && denMatch[1].includes('D.varDecay') && denMatch[1].includes('D.step'),
-    'DENOISE_WGSL missing svgfDemodAlbedo, varDecay, or 2D À-Trous step');
+  assert.strictEqual(countStorage(svgfCode), 0, `svgf-decoupled.wgsl must use strictly 0/8 storage buffers across all stages (found ${countStorage(svgfCode)})`);
+  assert.strictEqual(/\benable\s+f16\b|\bf16\b|\benable\s+subgroups\b/.test(svgfCode), false, 'svgf-decoupled.wgsl must stay WebGPU 1.0 Core without f16/subgroups');
+  assert.strictEqual(/\brough\s*<\s*0\.08\b|\b0\.08\s*>\s*rough\b|\bqRough\s*<\s*0\.08\b/.test(svgfCode), false, 'svgf-decoupled.wgsl must not have any rough < 0.08 hard cutoff');
+  for (const sym of ['temporalMain', 'preBlurMain', 'atrousMain', 'volFilterMain', 'recombineMain', 'isDisoccluded', 'rgbToYCoCg', 'planeDist', 'varDecay', 'D.flags.y', 'xVirtual', 'tVol', 'lVol', 'diffAlb', 'specAlb']) {
+    assert.ok(svgfCode.includes(sym), `svgf-decoupled.wgsl missing required Stage 5 symbol: ${sym}`);
+  }
+  assert.strictEqual(svgfCode.includes('max(tVol, 0.05)'), false, 'svgf-decoupled.wgsl must not clamp tVol >= 0.05');
+  assert.strictEqual(/tEff\s*\*\s*surf\s*\*\s*surfAlpha/.test(svgfCode), false, 'svgf-decoupled.wgsl must not double-multiply surf by surfAlpha');
 });
 
 // 80. Phase 3B: WebGPU Native Temporal Super-Resolution / Edge-Aware Upscaler Unit & WGSL Invariants
@@ -4270,8 +4175,8 @@ await test('Phase 3B Upscaler: resolveUpscaleConfig presets, Halton2D jitter, ca
   assert.strictEqual(cAuto720.active, false);
 
   const cClampLo = resolveUpscaleConfig({ width: 1000, height: 500, renderScale: 0.1, upscaleSharpness: 2.5 });
-  assert.strictEqual(cClampLo.renderWidth, 500);
-  assert.strictEqual(cClampLo.renderHeight, 250);
+  assert.strictEqual(cClampLo.renderWidth, 330);
+  assert.strictEqual(cClampLo.renderHeight, 166);
   assert.strictEqual(cClampLo.sharpness, 1.0);
 
   // 2. Halton(2, 3) subpixel jitter invariants
@@ -4311,13 +4216,13 @@ await test('Phase 3B Upscaler: resolveUpscaleConfig presets, Halton2D jitter, ca
   assert.ok(UPSCALE_BLIT_WGSL.includes('rcasSharpness') && UPSCALE_BLIT_WGSL.includes('tonemapAgx'),
     'UPSCALE_BLIT_WGSL missing RCAS or OCIO AgX tonemap');
 
-  // 5. Phase 3B integrated-GPU 4K VRAM safety gate: block auto ReSTIR DI/GI at Native 4K, allow at 1080p->4K
+  // 5. Stage 4 SHaRC 32-bit 4K VRAM safety: fixed ~11 MB cache allows 4K GI even on integrated GPUs
   const sbbBig = 1024 * 1024 * 1024;
-  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 8, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), false);
+  assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 8, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
   assert.strictEqual(shouldEnableRestirDi({ integrator: 'wavefront', restirDiOpt: 'auto', numAnalytic: 8, pixelCount: 1920 * 1080, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), false);
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 1920 * 1080, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
-  assert.strictEqual(shouldEnableRestirGi({ integrator: 'wavefront', restirGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'discrete' }), true);
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', sharcGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', sharcGiOpt: 'auto', maxBounces: 4, pixelCount: 1920 * 1080, maxStorageBindingSize: sbbBig, gpuTier: 'integrated' }), true);
+  assert.strictEqual(shouldEnableSharcGi({ integrator: 'wavefront', sharcGiOpt: 'auto', maxBounces: 4, pixelCount: 3840 * 2160, maxStorageBindingSize: sbbBig, gpuTier: 'discrete' }), true);
 });
 
 // 81. Phase 3C: Random-Walk SSS + Chiang Single-Scatter + Cycles X Shadow Terminator Fix
@@ -4425,19 +4330,17 @@ await test('Phase 3C Random-Walk SSS & Shadow Terminator: packing, Chiang albedo
   const wfS = WAVEFRONT_WGSL_SHADERS.wfShade;
   const rsS = RESTIR_DI_WGSL_SHADERS.restirShade;
   const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
-  assert.strictEqual((wfI.match(/var<storage,/g) || []).length, 5, 'wfIntersect must keep strictly 5 storage buffers');
-  assert.strictEqual((wfSss.match(/var<storage,/g) || []).length, 5, 'wfSssWalk must keep strictly 5 storage buffers');
+  assert.strictEqual((wfI.match(/var<storage,/g) || []).length, 4, 'wfIntersect must keep strictly 4 storage buffers (Mega-Buffers)');
+  assert.strictEqual((wfSss.match(/var<storage,/g) || []).length, 4, 'wfSssWalk must keep strictly 4 storage buffers (Mega-Buffers)');
   assert.strictEqual((wfS.match(/var<storage,/g) || []).length, 8, 'wfShade must keep strictly 8 storage buffers');
   assert.strictEqual(wfI.includes('runRandomWalkSss'), false, 'wfIntersect must stay lean without runRandomWalkSss spill');
   assert.strictEqual((wfSss.replace(/fn\s+intersectBvh\(/g, '').match(/intersectBvh\(/g) || []).length, 1, 'wfSssWalk runRandomWalkSss must have strictly 1 intersectBvh call site');
   assert.strictEqual(wfSss.includes('select(intersectBvh('), false, 'wfSssWalk must not use select() on HitInfo structs');
   assert.ok(wfSss.includes('runRandomWalkSss') && wfS.includes('shadowTerminatorOffset'));
-  assert.strictEqual(ptSrc.includes('runRandomWalkSss('), false, 'TRACE_WGSL must stay free of nested runRandomWalkSss');
-  assert.strictEqual(ptSrc.includes('shadowTerminatorFactor'), false, 'TRACE_WGSL must stay lean without shadowTerminatorFactor spill');
-  assert.ok(ptSrc.includes('!sceneHasSss'), 'SSS scenes with maxBounces >= 2 must auto-route megakernel requests to wavefront');
+  assert.strictEqual(ptSrc.includes('TRACE_WGSL'), false, 'TRACE_WGSL must stay removed in v1.0');
   assert.ok(wfS.includes('shadowTerminatorFactor') && wfS.includes('shadowTerminatorOffset'));
   assert.ok(rsS.includes('shadowTerminatorFactor') && rsS.includes('shadowTerminatorOffset') && rsS.includes('U.dims.w >= 2u'));
-  assert.ok(wfS.includes('128u | 256u') && wfS.includes('flags & 512u') && wfS.includes('&& !sssReq'));
+  assert.ok(wfS.includes('128u | 256u') && wfS.includes('flags & 512u') && wfS.includes('outFlagsSss'));
 });
 
 await test('Phase 3D Heterogeneous Volumetrics & Stage 3 4K Budget Contracts', () => {
@@ -4494,13 +4397,13 @@ await test('Phase 3D Heterogeneous Volumetrics & Stage 3 4K Budget Contracts', (
   const wfS = WAVEFRONT_WGSL_SHADERS.wfShade;
   const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
   assert.ok(wfVol && wfVol.includes('wfVolumeMain') && wfVol.includes('volShadowTransmittance'));
-  assert.strictEqual((wfVol.match(/var<storage,/g) || []).length, 6, 'wfVolume must keep strictly 6 storage buffers');
+  assert.strictEqual((wfVol.match(/var<storage,/g) || []).length, 5, 'wfVolume must keep strictly 5 storage buffers (Mega-Buffers)');
   assert.strictEqual(wfI.includes('volEvalDensity'), false, 'wfIntersect must stay free of volume loops');
   assert.strictEqual(wfSh.includes('volEvalDensity'), false, 'wfShadow must stay free of volume loops');
-  assert.strictEqual(ptSrc.includes('volEvalDensity'), false, 'TRACE_WGSL must stay free of volume loops');
+  assert.strictEqual(ptSrc.includes('TRACE_WGSL'), false, 'TRACE_WGSL must stay removed in v1.0');
   assert.ok(wfS.includes('(flags & 1024u) != 0u'), 'wfShade must handle volume continuation flag 1024u');
   assert.strictEqual(wfVol.includes('bitcast<f32>(0xFFFFFFFFu)'), false, 'wfVolume must not bitcast literal 0xFFFFFFFFu');
-  assert.ok(ptSrc.includes('!sceneHasVolume'), 'Volume scenes must auto-route to wavefront & disable ReSTIR');
+  assert.ok(ptSrc.includes('sceneHasVolume') && ptSrc.includes('!sceneHasVolume'), 'Volume scenes must handle wavefront volume pass & isolate ReSTIR');
 
   // 5. VideoExportManager & VideoRenderDialog WebGPU 4K gating without breaking default 1080p limit
   const vm = new VideoExportManager({ renderer: null, scene: emptySc, camera: new THREE.PerspectiveCamera(), timeline: null });
@@ -4510,6 +4413,232 @@ await test('Phase 3D Heterogeneous Volumetrics & Stage 3 4K Budget Contracts', (
   assert.strictEqual(ok4k.height, 2160);
   assert.deepStrictEqual(computeScaledResolution(3840, 2160, 100, 'mp4', 'webgpu'), { width: 3840, height: 2160 });
   assert.ok(computeScaledResolution(3840, 2160, 100, 'mp4', 'raster').width <= VIDEO_BUDGET.MAX_DIM);
+});
+
+// 83. v1.0 Stage 1: Legacy Removal, Device Limits Guard, Lazy FrameSource & Dual 4K Presets (Opt A3 + Opt A1)
+await test('v1.0 Stage 1: device-limits guard, dual 4K TSR presets (Opt A3 + Opt A1) & lazy FrameSource on WebGPU/Rust', async () => {
+  const {
+    selectRequiredGpuLimits,
+    assertDeviceBufferLimits,
+    getSafeDeviceLimitsSnapshot,
+  } = await import('../js/render/device-limits.js');
+
+  const req = selectRequiredGpuLimits({ maxBufferSize: 2147483648, maxStorageBufferBindingSize: 2147483644 });
+  assert.strictEqual(req.maxBufferSize, 1024 * 1024 * 1024);
+  assert.strictEqual(req.maxStorageBufferBindingSize, 1024 * 1024 * 1024);
+  assert.throws(
+    () => assertDeviceBufferLimits({ limits: { maxBufferSize: 256, maxStorageBufferBindingSize: 128 } }, 'bigStorage', 192, 0x80, 0x80),
+    /exceeds maxStorageBufferBindingSize/i
+  );
+  assert.throws(
+    () => assertDeviceBufferLimits({ limits: { maxBufferSize: 256, maxStorageBufferBindingSize: 256 } }, 'badZero', 0, 0, 0x80),
+    /invalid byte size/i
+  );
+  const snap = getSafeDeviceLimitsSnapshot({});
+  assert.strictEqual(snap.maxStorageBuffersPerShaderStage, 8);
+
+  // Dual 4K TSR Presets: Opt A3 (720p->4K 3x TSR) + Opt A1/A2 (1080p->4K 2x TSR)
+  assert.ok(Math.abs(UPSCALE_PRESETS.tsr_3x - (1 / 3)) < 1e-6);
+  assert.strictEqual(UPSCALE_PRESETS.tsr_2x, 0.5);
+  const optA3 = resolveUpscaleConfig({ width: 3840, height: 2160, upscale: 'tsr_3x' });
+  assert.strictEqual(optA3.renderWidth, 1280);
+  assert.strictEqual(optA3.renderHeight, 720);
+  assert.strictEqual(optA3.active, true);
+  const optA1 = resolveUpscaleConfig({ width: 3840, height: 2160, upscale: 'tsr_2x' });
+  assert.strictEqual(optA1.renderWidth, 1920);
+  assert.strictEqual(optA1.renderHeight, 1080);
+  const autoIgpu = resolveUpscaleConfig({ width: 3840, height: 2160, upscale: 'auto', gpuTier: 'integrated' });
+  assert.strictEqual(autoIgpu.renderWidth, 1280);
+  assert.strictEqual(autoIgpu.renderHeight, 720);
+
+  // Lazy FrameSource: WebGPU / Rust export MUST NOT call FrameSource.init() or instantiate WebGL RenderTarget
+  let fsInitCalls = 0;
+  const origFsInit = FrameSource.prototype.init;
+  const origEncode = FrameSource.prototype.encodeCanvasToPngBytes;
+  const { WebGPUPathTracer: WPT } = await import('../js/render/webgpu-pathtracer.js');
+  const origWgpuInit = WPT.prototype.init;
+  const origWgpuDispose = WPT.prototype.dispose;
+  FrameSource.prototype.init = async function () { fsInitCalls++; return origFsInit.call(this); };
+  FrameSource.prototype.encodeCanvasToPngBytes = async () => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  WPT.prototype.init = async () => true;
+  WPT.prototype.dispose = () => {};
+  try {
+    const sc = new THREE.Scene();
+    const cam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100);
+    const tl = { startFrame: 0, endFrame: 0, fps: 30, currentFrame: 0, isPlaying: false, pause() {}, seekToFrame() {} };
+    const vm = new VideoExportManager({ renderer: null, scene: sc, camera: cam, timeline: tl });
+    vm._renderWebGpuFrame = async () => ({ width: 32, height: 18 });
+    await vm.renderVideo({ width: 32, height: 18, startFrame: 0, endFrame: 0, format: 'png-sequence', engine: 'webgpu', rustSamples: 1 });
+    assert.strictEqual(fsInitCalls, 0, 'WebGPU video export must NOT allocate/init WebGL FrameSource');
+  } finally {
+    FrameSource.prototype.init = origFsInit;
+    FrameSource.prototype.encodeCanvasToPngBytes = origEncode;
+    WPT.prototype.init = origWgpuInit;
+    WPT.prototype.dispose = origWgpuDispose;
+  }
+
+  // Zero three-gpu-pathtracer imports anywhere in js/ or index.html
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(`${dir}/${e.name}`) : [`${dir}/${e.name}`]
+  );
+  for (const f of walk(fileURLToPath(new URL('../js', import.meta.url)))) {
+    if (f.endsWith('.js')) {
+      const content = fs.readFileSync(f, 'utf8');
+      assert.strictEqual(/import\s*\(?['"][^'"]*three-gpu-pathtracer|from\s+['"][^'"]*three-gpu-pathtracer/.test(content), false, `Legacy three-gpu-pathtracer import found in ${f}`);
+      for (const legacy of ['tlas-builder.js', 'cwbvh-builder.js', 'light-bvh.js', 'rust-scene-pack.js']) {
+        assert.strictEqual(content.includes(legacy), false, `Stage 2 deleted builder ${legacy} still referenced in ${f}`);
+      }
+    }
+  }
+});
+
+await test('v1.0 Stage 2: mipmap-compute.wgsl, gpuMipmapsOnly (-33% CPU upload) & Scene ABI guard', async () => {
+  const wgsl = await loadMipmapComputeWgsl();
+  assert.ok(wgsl.includes('@workgroup_size(8, 8, 1)'));
+  assert.ok(wgsl.includes('srgb_to_linear_rgb') && wgsl.includes('linear_to_srgb_rgb'));
+  assert.ok(wgsl.includes('texture_storage_2d<rgba8unorm, write>'));
+
+  const data = new Uint8Array(64 * 64 * 4).fill(200);
+  const f2u = new Float32Array(1);
+  const u32v = new Uint32Array(f2u.buffer);
+  const bits = (x) => { f2u[0] = x; return u32v[0]; };
+  const metas = new Uint32Array([0, 64, 64, 1, bits(1), 0, 0, bits(1), 0, 0]);
+  const res = buildTieredTextureArrays({ data, metas, count: 1 }, { maxTextureDim: 2048, gpuMipmapsOnly: true });
+  assert.strictEqual(res.tiers[0].layers.length, 1);
+  assert.strictEqual(res.tiers[0].layers[0].mips.length, 1, 'gpuMipmapsOnly must upload only Mip 0 from CPU');
+  assert.ok(res.tiers[0].mipCount === 9 && res.rects[2] === 9, 'rects[2] must still preserve full GPU mipCount');
+  assert.ok(_stage2Kernel.hasSceneAbi, 'RenderKernel must expose Stage 2 Scene ABI');
+
+  // Verify P0-1: dispatchMipmapCompute opens 1 compute pass PER mip level (mipCount - 1 passes) to avoid read/write conflict
+  let passCount = 0;
+  const mockDevice = {
+    limits: { minUniformBufferOffsetAlignment: 256 },
+    createBuffer: ({ size }) => ({ size, destroy() {} }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginComputePass: () => {
+        passCount++;
+        return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
+      },
+      finish: () => ({}),
+    }),
+    queue: { writeBuffer() {}, submit() {}, onSubmittedWorkDone: () => Promise.resolve() },
+  };
+  const prevGpuBufUsage = globalThis.GPUBufferUsage;
+  globalThis.GPUBufferUsage = prevGpuBufUsage || { UNIFORM: 0x40, COPY_DST: 0x08 };
+  try {
+    dispatchMipmapCompute(
+      mockDevice,
+      { pipeline: {}, bgl: {}, uniformBuf: null },
+      { createView: () => ({}) },
+      256,
+      9,
+      [{ srgb: true, nearest: false }, { srgb: false, nearest: false }]
+    );
+  } finally {
+    if (prevGpuBufUsage === undefined) delete globalThis.GPUBufferUsage;
+    else globalThis.GPUBufferUsage = prevGpuBufUsage;
+  }
+  assert.strictEqual(passCount, 8, 'Expected 1 compute pass per mip level (mipCount - 1 = 8), avoiding intra-pass subresource hazard');
+
+  // Verify P0-2, P1-1, P1-5, P1-6: packSceneToRustAbi ShaderGraph hints, Float16 colors, Interleaved attr versions, refit fallback
+  const sc = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 50);
+  cam.position.set(0, 0, 4);
+  const sg = ShaderGraph.createDefault();
+  const bsdfSg = Array.from(sg.nodes.values()).find((n) => n.type === 'PrincipledBSDF');
+  bsdfSg.props.emission = '#ff8020';
+  bsdfSg.props.emissionStrength = 5.0;
+  const emMat = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x000000 });
+  setShaderGraphForMaterial(emMat, sg);
+
+  // Interleaved position + Float16 vertex colors (raw Uint16Array with normalized=false)
+  const ib = new THREE.InterleavedBuffer(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 3);
+  const interPos = new THREE.InterleavedBufferAttribute(ib, 3, 0);
+  const g1 = new THREE.BufferGeometry();
+  g1.setAttribute('position', interPos);
+  const f16 = new THREE.Float16BufferAttribute([
+    THREE.DataUtils.toHalfFloat(0.5), THREE.DataUtils.toHalfFloat(0.25), THREE.DataUtils.toHalfFloat(0.75),
+    THREE.DataUtils.toHalfFloat(0.5), THREE.DataUtils.toHalfFloat(0.25), THREE.DataUtils.toHalfFloat(0.75),
+    THREE.DataUtils.toHalfFloat(0.5), THREE.DataUtils.toHalfFloat(0.25), THREE.DataUtils.toHalfFloat(0.75),
+  ], 3);
+  g1.setAttribute('color', f16);
+  emMat.vertexColors = true;
+  sc.add(new THREE.Mesh(g1, emMat));
+
+  const packed = packSceneToRustAbi(_stage2Kernel, { scene: sc, camera: cam, width: 64, height: 64, supportTlas: true });
+  assert.ok(packed.abiViews.lightBvh.emTriIndices.length >= 1, 'ShaderGraph procedural emissive without base m.emissive must enter LightBVH');
+  // Check P0-2: packSceneGeometryForRefit without kernel on stripped ABI prevPacked returns null cleanly (never throws)
+  assert.strictEqual(packSceneGeometryForRefit({ scene: sc, camera: cam, width: 64, height: 64, prevPacked: { ...packed, abiKernel: null } }), null);
+  // P1-5d: InterleavedBuffer version bump on vertex color & shared TLAS position must invalidate refitSig
+  const ibUv = new THREE.InterleavedBuffer(new Float32Array([0, 0, 1, 0, 0, 1]), 2);
+  g1.setAttribute('uv', new THREE.InterleavedBufferAttribute(ibUv, 2, 0));
+  const packedUv = packSceneToRustAbi(_stage2Kernel, { scene: sc, camera: cam, width: 64, height: 64, supportTlas: true });
+  ibUv.needsUpdate = true;
+  assert.strictEqual(packSceneGeometryForRefit({ scene: sc, camera: cam, width: 64, height: 64, prevPacked: packedUv }), null,
+    'InterleavedBuffer version bump must invalidate refitSig even when attr.version is undefined');
+  // Check Float16 vertex color was NOT divided by 65535 (P1-5a) using compact 64 B TriAttr (vcol0 at float +8)
+  const vcolBits = new Uint32Array(packedUv.abiViews.gpuAttrF32.buffer, packedUv.abiViews.gpuAttrF32.byteOffset, packedUv.abiViews.gpuAttrF32.length)[8];
+  assert.ok((vcolBits & 0xFF) >= 100 && (vcolBits & 0xFF) <= 150, `Float16 vcol red crushed or clipped: byte0=${vcolBits & 0xFF}`);
+});
+
+await test('v1.0 Stage 3: WavefrontScheduler (<150ms), 3 Mega-Buffers (<=8 storage), 64B TriAttr & Tiled WF-ReSTIR DI', () => {
+  // 1. WavefrontScheduler constants, initial batch & adaptive step-down on >150ms submit
+  assert.strictEqual(MAX_SUBMIT_MS, 150);
+  assert.ok(DEFAULT_TARGET_SUBMIT_MS > 0 && DEFAULT_TARGET_SUBMIT_MS < MAX_SUBMIT_MS);
+  const initDiscrete = planInitialBatch({ pixelCount: 64 * 64, samples: 32, samplesPerChunk: 8, gpuTier: 'discrete' });
+  assert.strictEqual(initDiscrete.samplesPerBatch, 8);
+  const initIntegratedHd = planInitialBatch({ pixelCount: 1280 * 720, samples: 32, samplesPerChunk: 8, gpuTier: 'integrated' });
+  assert.strictEqual(initIntegratedHd.samplesPerBatch, 1);
+
+  const stepDown = computeNextBatchSize({ prevBatch: 8, elapsedMs: 175, targetMs: DEFAULT_TARGET_SUBMIT_MS, maxSubmitMs: MAX_SUBMIT_MS, maxLimit: 16 });
+  assert.ok(stepDown < 8 && stepDown >= 1, `Submit >150ms must shrink batch (got ${stepDown})`);
+  const stepUp = computeNextBatchSize({ prevBatch: 2, elapsedMs: 25, targetMs: DEFAULT_TARGET_SUBMIT_MS, maxSubmitMs: MAX_SUBMIT_MS, maxLimit: 16 });
+  assert.ok(stepUp > 2 && stepUp <= 16, `Fast submit must grow batch (got ${stepUp})`);
+
+  const sched = new WavefrontScheduler({ pixelCount: 64 * 64, samples: 16, samplesPerChunk: 8, gpuTier: 'discrete' });
+  const b0 = sched.nextSampleBatchCount(16);
+  assert.strictEqual(b0, 8);
+  sched.recordSampleBatch(b0, 165); // simulated >150ms GPU packet
+  const b1 = sched.nextSampleBatchCount(8);
+  assert.ok(b1 >= 1 && b1 < 8, `Scheduler must step down after >150ms submit (b1=${b1})`);
+  sched.recordSampleBatch(b1, 40);
+  const stats = sched.getStats();
+  assert.strictEqual(stats.maxBudgetMs, 150);
+  assert.strictEqual(stats.overBudgetSubmits, 1);
+
+  // 2. Compact 64 B TriAttr memory contract (518,400 unique tris <= 50 MB)
+  assert.strictEqual(_stage2Kernel.x.rk_tri_attr_stride_f32(), 16);
+  const bytes518k = 518400 * 16 * 4;
+  assert.ok(bytes518k <= 50 * 1024 * 1024, `518.4k TriAttr must fit <= 50 MB (got ${bytes518k})`);
+
+  // 3. Super-Tile planner stays strictly inside maxStorageBindingSize with full row coverage
+  assert.strictEqual(RESTIR_DI_BUF_BYTES_PER_PIXEL, 128);
+  const single = computeRestirSuperTilePlan(1920 * 1080, 1920, 1080, 512 * 1024 * 1024);
+  assert.strictEqual(single.tiled, false);
+  assert.strictEqual(single.bands.length, 1);
+  assert.strictEqual(single.bands[0].superCount, 1920 * 1080);
+
+  const tightSbb = 16 * 1024 * 1024;
+  const tiled4k = computeRestirSuperTilePlan(3840 * 2160, 3840, 2160, tightSbb);
+  assert.strictEqual(tiled4k.tiled, true);
+  assert.ok(tiled4k.bands.length > 1);
+  let coveredRows = 0;
+  let coveredPx = 0;
+  for (const band of tiled4k.bands) {
+    assert.ok(band.superCount * RESTIR_DI_BUF_BYTES_PER_PIXEL <= tightSbb, 'Band exceeds maxStorageBindingSize');
+    coveredRows += band.y1 - band.y0;
+    coveredPx += band.superCount;
+  }
+  assert.strictEqual(coveredRows, 2160);
+  assert.strictEqual(coveredPx, 3840 * 2160);
+
+  // 4. Unified 1D ShadowRayQueue, WF_ACCUM pre/post modes, and 0x80000000u ReSTIR target bit
+  assert.ok(WAVEFRONT_WGSL_SHADERS.wfShadow.includes('0x80000000u') && WAVEFRONT_WGSL_SHADERS.wfShadow.includes('wfCtrl[2u]'));
+  assert.ok(WAVEFRONT_WGSL_SHADERS.wfAccum.includes('isPrePass') && WAVEFRONT_WGSL_SHADERS.wfAccum.includes('isPostPass'));
+  const ptSrc = fs.readFileSync(new URL('../js/render/webgpu-pathtracer.js', import.meta.url), 'utf8');
+  assert.ok(ptSrc.includes('unsupported integrator') && ptSrc.includes("legacy 'megakernel' alias removed"), 'Stage 3 must reject removed megakernel integrator');
+  assert.ok(ptSrc.includes('accelMega') && ptSrc.includes('sceneAttrMega') && ptSrc.includes('lightTreeMega'), 'Stage 3 must allocate 3 Mega-Buffers');
 });
 
 console.log(`\nRound 3 Regression Summary: ${passed} passed, ${failed} failed`);

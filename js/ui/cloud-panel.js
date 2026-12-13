@@ -3,8 +3,10 @@
  * Talks to app.cloud (CloudClient); never sees the Supabase service key.
  */
 import { CloudApiError } from '../cloud/cloud-client.js';
+import { mergeCommunityItems } from '../cloud/community-seed.js';
 import { telemetry } from '../core/telemetry.js';
 import { applyTranslations, onLangChange } from '../core/i18n.js';
+import { iconSvg } from './icons.js';
 
 const STYLE_ID = 'studio-cloud-styles';
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0']);
@@ -17,6 +19,7 @@ const COMMUNITY_CAT_LABELS = {
   materials: 'Chất liệu (Materials)',
   environments: 'Phong cảnh & Bối cảnh',
   vegetation: 'Cây cỏ & Tự nhiên',
+  nature: 'Thiên nhiên & Động vật',
   architecture: 'Kiến trúc & Công trình',
   characters: 'Nhân vật & Rig',
   props: 'Đồ vật (Props)',
@@ -132,10 +135,50 @@ function injectStyles() {
     .cp-status.err { color: #ff9b90; }
     .cp-busy { opacity: .65; pointer-events: none; }
     .cp-comm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
-    .cp-comm-card { border: 1px solid #343434; border-radius: 8px; background: #212228; overflow: hidden; display: flex; flex-direction: column; }
-    .cp-comm-thumb { width: 100%; aspect-ratio: 16 / 9; background: #14151a; object-fit: cover; display: block; border-bottom: 1px solid #2d2f36; }
-    .cp-comm-thumb-empty { width: 100%; aspect-ratio: 16 / 9; background: #14151a; display: grid; place-items: center; color: #6e7681; font-size: 11px; border-bottom: 1px solid #2d2f36; border: 0; }
+    .cp-comm-card { border: 1px solid var(--border-base, #343434); border-radius: 8px; background: var(--surface-1, #212228); overflow: hidden; display: flex; flex-direction: column; }
+    .cp-comm-thumb { width: 100%; aspect-ratio: 16 / 9; background: var(--surface-input, #14151a); object-fit: cover; display: block; border-bottom: 1px solid var(--border-base, #2d2f36); }
+    .cp-comm-thumb-empty { width: 100%; aspect-ratio: 16 / 9; background: var(--surface-input, #14151a); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: var(--text-muted, #96a0b0); font-size: 11px; border-bottom: 1px solid var(--border-base, #2d2f36); }
     .cp-comm-body { padding: 9px 10px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+    .cp-tabular { font-variant-numeric: tabular-nums; }
+    .cp-comm-sources { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; }
+    .cp-source-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--border-strong, #3e4553);
+      background: var(--surface-2, #2b3039);
+      color: var(--text-secondary, #a2abb9);
+      font: 12px/1.3 inherit; cursor: pointer;
+    }
+    .cp-source-pill:hover { border-color: var(--accent-primary, #d97706); color: var(--text-primary, #eceff4); }
+    .cp-source-pill.active {
+      background: var(--accent-primary, #d97706);
+      border-color: var(--accent-hover, #ea8a1a);
+      color: var(--text-on-accent, #ffffff);
+      font-weight: 600;
+    }
+    .cp-comm-badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+    .cp-comm-pill {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-size: 10px; line-height: 1.2; padding: 2px 6px; border-radius: 999px;
+      border: 1px solid var(--border-strong, #3e4553);
+      background: var(--surface-2, #2b3039);
+      color: var(--text-secondary, #a2abb9);
+    }
+    .cp-comm-pill.featured {
+      border-color: var(--semantic-warn-border, rgba(245, 158, 11, 0.36));
+      background: var(--semantic-warn-bg, rgba(245, 158, 11, 0.14));
+      color: var(--semantic-warn, #f59e0b);
+    }
+    .cp-comm-pill.rigged {
+      border-color: var(--semantic-ok-border, rgba(16, 185, 129, 0.36));
+      background: var(--semantic-ok-bg, rgba(16, 185, 129, 0.14));
+      color: var(--semantic-ok, #10b981);
+    }
+    .cp-comm-pill.license {
+      border-color: var(--semantic-info-border, rgba(56, 189, 248, 0.34));
+      background: var(--semantic-info-bg, rgba(56, 189, 248, 0.12));
+      color: var(--semantic-info, #38bdf8);
+    }
     .cp-row-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .cp-thumb-preview { width: 144px; height: 81px; border-radius: 6px; border: 1px solid #3a3a3a; background: #141414; object-fit: cover; }
     @media (max-width: 560px) {
@@ -158,6 +201,7 @@ export class CloudPanel {
     this.me = null;
     this.projects = [];
     this.communityItems = [];
+    this._commSourceFilter = 'all';
     this.ledger = [];
     this.payments = [];
     this.currentProjectId = '';
@@ -345,6 +389,7 @@ export class CloudPanel {
                   <option value="all">Tất cả phân loại</option>
                   <option value="environments">Phong cảnh & Bối cảnh</option>
                   <option value="vegetation">Cây cỏ & Tự nhiên</option>
+                  <option value="nature">Thiên nhiên & Động vật</option>
                   <option value="materials">Chất liệu</option>
                   <option value="architecture">Kiến trúc</option>
                   <option value="characters">Nhân vật</option>
@@ -354,6 +399,11 @@ export class CloudPanel {
                 <input class="cp-input" id="cp-comm-search" type="search" placeholder="Tìm cộng đồng…" style="width:150px;margin:0;padding:4px 8px">
                 <button class="cp-btn" type="button" id="cp-comm-refresh">↻</button>
               </div>
+            </div>
+            <div class="cp-comm-sources" id="cp-comm-sources" role="group" aria-label="Community source filter">
+              <button class="cp-source-pill active" type="button" data-comm-source="all" aria-pressed="true">${iconSvg('layers', { size: 12 })}<span>All</span></button>
+              <button class="cp-source-pill" type="button" data-comm-source="featured" aria-pressed="false">${iconSvg('sparkles', { size: 12 })}<span>Featured Starters</span></button>
+              <button class="cp-source-pill" type="button" data-comm-source="community" aria-pressed="false">${iconSvg('upload', { size: 12 })}<span>Community Uploads</span></button>
             </div>
             <div class="cp-comm-grid" id="cp-community-list"></div>
           </section>
@@ -441,6 +491,7 @@ export class CloudPanel {
       commFilterCat: overlay.querySelector('#cp-comm-filter-cat'),
       commSearch: overlay.querySelector('#cp-comm-search'),
       commRefresh: overlay.querySelector('#cp-comm-refresh'),
+      commSources: overlay.querySelector('#cp-comm-sources'),
       communityList: overlay.querySelector('#cp-community-list'),
       status: overlay.querySelector('#cp-status')
     };
@@ -503,6 +554,15 @@ export class CloudPanel {
     els.pubBtn.addEventListener('click', () => this._run(() => this._publishToCommunity()));
     els.commFilterCat.addEventListener('change', () => this._run(() => this._loadCommunity()));
     els.commRefresh.addEventListener('click', () => this._run(() => this._loadCommunity()));
+    els.commSources?.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-comm-source]');
+      if (!btn) return;
+      const nextSource = btn.dataset.commSource || 'all';
+      if (this._commSourceFilter === nextSource) return;
+      this._commSourceFilter = nextSource;
+      this._syncCommunitySourceButtons();
+      this._run(() => this._loadCommunity());
+    });
     let commTimer = null;
     els.commSearch.addEventListener('input', () => {
       clearTimeout(commTimer);
@@ -625,6 +685,12 @@ export class CloudPanel {
       this._syncAuthProviderControls();
       if (!status.enabled) {
         this._showSetup(status);
+        this.communityItems = mergeCommunityItems([], {
+          category: this._els?.commFilterCat?.value || 'all',
+          q: (this._els?.commSearch?.value || '').trim(),
+          sourceFilter: this._commSourceFilter,
+        });
+        this._renderCommunity();
         return;
       }
       await this._loadCommunity();
@@ -677,15 +743,11 @@ export class CloudPanel {
     this._els.account.hidden = true;
     this._els.setupError.textContent = status.error || 'Cloud is disabled.';
     this._els.setupSteps.textContent = [
-      '1) cp cloud_config.example.json cloud_config.json',
-      '2) chmod 600 cloud_config.json',
-      '3) Choose a provider:',
-      '   • "local"    — instant start, SQLite + cloud_data/ directory (dev/self-host)',
-      '   • "supabase" — production: fill in supabase.url/anon_key/service_key',
-      '4) Supabase: run cloud/supabase_schema.sql in SQL Editor,',
-      '   create public bucket "shared-models" (included in script)',
-      '5) Configure billing.sepay or billing.lemonsqueezy for credit top-ups',
-      '6) Restart the server',
+      '1) Configure Cloudflare Edge worker & bindings in cloudflare.config.ts',
+      '2) Apply cloudflare/supabase_schema.sql in Supabase SQL Editor',
+      '   (includes public bucket "shared-models" & RLS policies)',
+      '3) Bind server secrets (`SUPABASE_SERVICE_KEY`, `STUDIO_BRIDGE_TOKEN`) via `npx cf secrets`',
+      '4) Deploy Edge Worker: `npm run deploy:staging` (or `npm run deploy:prod`)',
       '',
       'Never expose the service key in client code or browser.'
     ].join('\n');
@@ -891,18 +953,58 @@ export class CloudPanel {
     }
   }
 
+  _syncCommunitySourceButtons() {
+    if (!this._els?.commSources) return;
+    this._els.commSources.querySelectorAll('[data-comm-source]').forEach((btn) => {
+      const active = btn.dataset.commSource === this._commSourceFilter;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  _assetUrl(path) {
+    if (!path) return '';
+    if (/^https?:\/\//i.test(path)) return path;
+    if (/^\.\.?\//.test(path) && typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+      const clean = path.replace(/^\.\//, '/');
+      const clientOrigin = this.client?.origin || '';
+      if (clientOrigin && clientOrigin !== window.location.origin) {
+        return new URL(clean, window.location.origin).toString();
+      }
+    }
+    return this.client?.absoluteUrl ? this.client.absoluteUrl(path) : path;
+  }
+
   async _loadCommunity() {
-    if (!this.client || !this._els?.communityList) return;
-    try {
-      const res = await this.client.listCommunity({
-        category: this._els.commFilterCat?.value || 'all',
-        q: (this._els.commSearch?.value || '').trim(),
-        limit: 48,
-      });
-      this.communityItems = res.items || [];
-    } catch (error) {
-      this.communityItems = [];
-      this._setStatus(`Không tải được thư viện cộng đồng: ${error.message || error}`, 'err');
+    if (!this._els?.communityList) return;
+    const category = this._els.commFilterCat?.value || 'all';
+    const q = (this._els.commSearch?.value || '').trim();
+    let remoteItems = [];
+    let remoteErr = null;
+    if (this.client && this.status?.enabled !== false) {
+      try {
+        const res = await this.client.listCommunity({
+          category,
+          q,
+          limit: 48,
+        });
+        remoteItems = Array.isArray(res?.items) ? res.items : [];
+      } catch (error) {
+        remoteItems = [];
+        remoteErr = error;
+      }
+    }
+    this.communityItems = mergeCommunityItems(remoteItems, {
+      category,
+      q,
+      sourceFilter: this._commSourceFilter,
+    });
+    if (remoteErr) {
+      if (this._commSourceFilter === 'community' || !this.communityItems.length) {
+        this._setStatus(`Không tải được thư viện cộng đồng trực tuyến: ${remoteErr.message || remoteErr}`, 'err');
+      } else {
+        this._setStatus(`Đang hiển thị ${this.communityItems.length} mẫu CC0 có sẵn (thư viện trực tuyến ngoại tuyến).`, 'info');
+      }
     }
     this._renderCommunity();
   }
@@ -915,7 +1017,9 @@ export class CloudPanel {
       const empty = document.createElement('div');
       empty.className = 'cp-empty';
       empty.style.gridColumn = '1 / -1';
-      empty.textContent = 'Chưa có tài sản nào được đăng lên Môi trường Web Blender.';
+      empty.textContent = this._commSourceFilter === 'community'
+        ? 'Chưa có tài sản nào được đăng lên Môi trường Web Blender.'
+        : 'Không tìm thấy tài sản phù hợp trong thư viện.';
       grid.appendChild(empty);
       return;
     }
@@ -925,14 +1029,17 @@ export class CloudPanel {
       if (item.thumbUrl) {
         const img = document.createElement('img');
         img.className = 'cp-comm-thumb';
-        img.src = this.client.absoluteUrl(item.thumbUrl);
+        img.src = this._assetUrl(item.thumbUrl);
         img.alt = item.title || item.name;
         img.loading = 'lazy';
         card.appendChild(img);
       } else {
         const placeholder = document.createElement('div');
         placeholder.className = 'cp-comm-thumb-empty';
-        placeholder.textContent = `3D · ${COMMUNITY_CAT_LABELS[item.category] || item.category || 'GLB'}`;
+        placeholder.innerHTML = iconSvg(item.rigged ? 'layers' : 'sparkles', { size: 18 });
+        const placeholderText = document.createElement('span');
+        placeholderText.textContent = `3D · ${COMMUNITY_CAT_LABELS[item.category] || item.category || 'GLB'}`;
+        placeholder.appendChild(placeholderText);
         card.appendChild(placeholder);
       }
       const body = document.createElement('div');
@@ -940,10 +1047,49 @@ export class CloudPanel {
       const title = document.createElement('div');
       title.className = 'cp-name';
       title.textContent = item.title || item.name;
+      body.appendChild(title);
+
+      if (item.isFeatured || item.license || item.rigged) {
+        const badges = document.createElement('div');
+        badges.className = 'cp-comm-badges';
+        if (item.isFeatured) {
+          const featuredPill = document.createElement('span');
+          featuredPill.className = 'cp-comm-pill featured';
+          featuredPill.innerHTML = iconSvg('sparkles', { size: 10 });
+          const featuredLabel = document.createElement('span');
+          featuredLabel.textContent = 'Featured';
+          featuredPill.appendChild(featuredLabel);
+          badges.appendChild(featuredPill);
+        }
+        if (item.license) {
+          const licensePill = document.createElement('span');
+          licensePill.className = 'cp-comm-pill license';
+          licensePill.textContent = item.license;
+          badges.appendChild(licensePill);
+        }
+        if (item.rigged) {
+          const riggedPill = document.createElement('span');
+          riggedPill.className = 'cp-comm-pill rigged';
+          riggedPill.innerHTML = iconSvg('layers', { size: 10 });
+          const riggedLabel = document.createElement('span');
+          riggedLabel.textContent = 'Rigged';
+          riggedPill.appendChild(riggedLabel);
+          badges.appendChild(riggedPill);
+        }
+        body.appendChild(badges);
+      }
+
       const meta = document.createElement('div');
       meta.className = 'cp-meta';
-      meta.textContent = `${COMMUNITY_CAT_LABELS[item.category] || item.category} · ${item.authorName || 'Creator'} · ${formatBytes(item.sizeBytes)}`;
-      body.append(title, meta);
+      const metaPrefix = document.createTextNode(
+        `${COMMUNITY_CAT_LABELS[item.category] || item.category} · ${item.authorName || 'Creator'} · `
+      );
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'cp-tabular';
+      sizeSpan.textContent = formatBytes(item.sizeBytes);
+      meta.append(metaPrefix, sizeSpan);
+      body.appendChild(meta);
+
       if (item.description) {
         const desc = document.createElement('div');
         desc.className = 'cp-muted';
@@ -964,7 +1110,7 @@ export class CloudPanel {
         const share = document.createElement('button');
         share.className = 'cp-btn';
         share.type = 'button';
-        share.dataset.commShare = this.client.absoluteUrl(item.url);
+        share.dataset.commShare = this._assetUrl(item.url);
         share.textContent = 'Link';
         actions.appendChild(share);
       }
@@ -987,7 +1133,7 @@ export class CloudPanel {
     if (!item || !item.url) throw new Error('Không tìm thấy liên kết GLB công cộng.');
     if (!this.app?.exporter?.importGLTF) throw new Error('Exporter chưa sẵn sàng.');
     this._setStatus(`Đang tải "${item.title || item.name}" vào Viewport…`);
-    const url = this.client.absoluteUrl(item.url);
+    const url = this._assetUrl(item.url);
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
@@ -1015,10 +1161,15 @@ export class CloudPanel {
   }
 
   _copyShareUrl(glbUrl) {
-    const base = new URL('embed.html', window.location.href);
-    base.search = `?glb=${encodeURIComponent(glbUrl)}`;
-    base.hash = '';
-    this._copyText(base.toString());
+    const resolved = this._assetUrl(glbUrl);
+    if (typeof window !== 'undefined' && window.location?.href && /^https?:/i.test(window.location.href)) {
+      const base = new URL('embed.html', window.location.href);
+      base.search = `?glb=${encodeURIComponent(resolved)}`;
+      base.hash = '';
+      this._copyText(base.toString(), 'Share link');
+      return;
+    }
+    this._copyText(`embed.html?glb=${encodeURIComponent(resolved)}`, 'Share link');
   }
 
   _renderCredits() {
@@ -1495,12 +1646,12 @@ export class CloudPanel {
     }
   }
 
-  async _copyText(text) {
+  async _copyText(text, label = 'Transfer reference') {
     try {
       await navigator.clipboard.writeText(text);
-      this._setStatus('Transfer reference copied.', 'ok');
+      this._setStatus(`${label} copied.`, 'ok');
     } catch (_) {
-      this._setStatus(`Reference: ${text}`, '');
+      this._setStatus(`${label}: ${text}`, '');
     }
   }
 }

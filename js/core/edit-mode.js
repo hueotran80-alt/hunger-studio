@@ -1485,6 +1485,7 @@ export class EditMode {
           onRestoreSnapshot: (snap) => this._restoreTopologySnapshot(snap)
         }
       );
+      editCmd.domain = 'edit';
       try {
         this.sceneManager.executeCommand(editCmd);
       } catch (err) {
@@ -2621,22 +2622,30 @@ export class EditMode {
           }
         }
 
+        const negExt = distance < 0;
+        const capUVs = sideUVs && negExt
+          ? [sideUVs[1], sideUVs[0], sideUVs[3], sideUVs[2]]
+          : sideUVs;
         this.faces.push({
           id: this.faces.length,
-          verts: [u, v, vPrime, uPrime],
-          a: u,
-          b: v,
-          c: vPrime,
-          d: uPrime,
-          normal: sideNorm,
+          verts: negExt ? [v, u, uPrime, vPrime] : [u, v, vPrime, uPrime],
+          a: negExt ? v : u,
+          b: negExt ? u : v,
+          c: negExt ? uPrime : vPrime,
+          d: negExt ? vPrime : uPrime,
+          normal: negExt ? sideNorm.negate() : sideNorm,
           centroid: sideCentroid,
-          uvs: sideUVs
+          uvs: capUVs
         });
       }
 
-      // Update selected faces to point to the new extruded vertices
+      // Update selected faces to point to the new extruded vertices (flip cap winding if negative)
       for (const f of selFaces) {
-        f.verts = f.verts.map(v => newVertMap.get(v));
+        const mapped = f.verts.map(v => newVertMap.get(v));
+        f.verts = distance < 0 ? mapped.reverse() : mapped;
+        if (distance < 0 && Array.isArray(f.uvs)) {
+          f.uvs = f.uvs.slice().reverse();
+        }
         f.a = f.verts[0];
         f.b = f.verts[1];
         f.c = f.verts[2];
@@ -2702,7 +2711,7 @@ export class EditMode {
         }
         const eu = getOrCreateExtruded(u);
         const ev = getOrCreateExtruded(v);
-        const quad = [u, v, ev, eu];
+        const quad = distance < 0 ? [v, u, eu, ev] : [u, v, ev, eu];
         this.faces.push(this._createFaceRecord(this.faces.length, quad));
         newEdgePairs.push(`${Math.min(eu, ev)}_${Math.max(eu, ev)}`);
       }
@@ -3806,7 +3815,43 @@ export class EditMode {
       }
     }
 
-    this.faces = [...untouchedFaces, ...newFaces];
+    const updatedUntouched = [];
+    for (const uf of untouchedFaces) {
+      const uvs = uf.verts;
+      if (!uvs || uvs.length < 3) {
+        updatedUntouched.push(uf);
+        continue;
+      }
+      const nextVerts = [];
+      const nextUVs = [];
+      let modified = false;
+      for (let k = 0; k < uvs.length; k++) {
+        const a = uvs[k];
+        const b = uvs[(k + 1) % uvs.length];
+        const cUV = this._cornerUV(uf, k);
+        const nUV = this._cornerUV(uf, (k + 1) % uvs.length);
+        nextVerts.push(a);
+        nextUVs.push(cUV ? cUV.clone() : null);
+        const ek = `${Math.min(a, b)}_${Math.max(a, b)}`;
+        const entry = edgeSplits.get(ek);
+        if (entry?.verts?.length) {
+          const ordered = entry.u === a ? entry.verts : [...entry.verts].reverse();
+          for (let si = 0; si < ordered.length; si++) {
+            nextVerts.push(ordered[si]);
+            const t = tParams[entry.u === a ? si : (ordered.length - 1 - si)];
+            nextUVs.push(cUV && nUV ? new THREE.Vector2().lerpVectors(cUV, nUV, t) : (this.vertexUVs[ordered[si]]?.clone() || null));
+            modified = true;
+          }
+        }
+      }
+      if (modified) {
+        updatedUntouched.push(this._createFaceRecord(0, nextVerts, nextUVs.some(Boolean) ? nextUVs : null));
+      } else {
+        updatedUntouched.push(uf);
+      }
+    }
+
+    this.faces = [...updatedUntouched, ...newFaces];
     for (let i = 0; i < this.faces.length; i++) {
       this.faces[i].id = i;
     }
@@ -4054,37 +4099,39 @@ export class EditMode {
       return;
     }
 
-    const centroid = new THREE.Vector3();
-    for (const vIdx of selVerts) {
-      centroid.add(this.vertices[vIdx]);
-    }
-    centroid.divideScalar(selVerts.length);
-
     const targetIdx = selVerts[0];
-    this.vertices[targetIdx].copy(centroid);
-
     const remap = new Map();
     for (let i = 1; i < selVerts.length; i++) {
       remap.set(selVerts[i], targetIdx);
     }
 
     const survivingFaces = [];
+    const postMergeEdgeFaces = new Map();
+    const origMaxEdgeFaces = Math.max(0, ...(this.edges || []).map(e => e.faces?.length || 0));
+
     for (const f of this.faces) {
       const newVs = f.verts.map(v => remap.has(v) ? remap.get(v) : v);
       const srcUVs = f.uvs || null;
 
       const filteredVs = [];
       const filteredUVs = [];
+      const seenInFace = new Set();
       for (let k = 0; k < newVs.length; k++) {
         const next = newVs[(k + 1) % newVs.length];
-        if (newVs[k] !== next) {
+        if (newVs[k] !== next && !seenInFace.has(newVs[k])) {
+          seenInFace.add(newVs[k]);
           filteredVs.push(newVs[k]);
           filteredUVs.push(srcUVs && srcUVs[k] ? srcUVs[k].clone() : null);
         }
       }
 
-      const uniqueVs = new Set(filteredVs);
-      if (uniqueVs.size >= 3) {
+      if (filteredVs.length >= 3) {
+        for (let k = 0; k < filteredVs.length; k++) {
+          const a = filteredVs[k];
+          const b = filteredVs[(k + 1) % filteredVs.length];
+          const ek = a < b ? `${a}_${b}` : `${b}_${a}`;
+          postMergeEdgeFaces.set(ek, (postMergeEdgeFaces.get(ek) || 0) + 1);
+        }
         survivingFaces.push({
           id: survivingFaces.length,
           verts: filteredVs,
@@ -4099,9 +4146,36 @@ export class EditMode {
       }
     }
 
+    // Bow-tie non-manifold guard: prevent creating >2 incident faces per edge from a manifold mesh
+    if (origMaxEdgeFaces <= 2) {
+      for (const cnt of postMergeEdgeFaces.values()) {
+        if (cnt > 2) {
+          console.warn('[EditMode] Merge aborted: would create non-manifold bow-tie edge.');
+          return false;
+        }
+      }
+    }
+
+    const centroid = new THREE.Vector3();
+    for (const vIdx of selVerts) {
+      centroid.add(this.vertices[vIdx]);
+    }
+    centroid.divideScalar(selVerts.length);
+    this.vertices[targetIdx].copy(centroid);
+
     const usedVerts = new Set();
     for (const f of survivingFaces) {
       for (const v of f.verts) usedVerts.add(v);
+    }
+    const remappedLoose = [];
+    for (const le of (this.looseEdges || [])) {
+      const a = remap.has(le.v0) ? remap.get(le.v0) : le.v0;
+      const b = remap.has(le.v1) ? remap.get(le.v1) : le.v1;
+      if (a !== b) {
+        usedVerts.add(a);
+        usedVerts.add(b);
+        remappedLoose.push([a, b]);
+      }
     }
 
     const newVerts = [];
@@ -4117,6 +4191,18 @@ export class EditMode {
 
     this.vertices = newVerts;
     this.vertexUVs = newUVs;
+    const seenLoose = new Set();
+    this.looseEdges = [];
+    for (const [a, b] of remappedLoose) {
+      const ca = compactMap.get(a);
+      const cb = compactMap.get(b);
+      if (ca === undefined || cb === undefined || ca === cb) continue;
+      const lk = ca < cb ? `${ca}_${cb}` : `${cb}_${ca}`;
+      if (!seenLoose.has(lk)) {
+        seenLoose.add(lk);
+        this.looseEdges.push({ v0: ca, v1: cb });
+      }
+    }
     this.faces = survivingFaces.map((f, newId) => {
       const compactedVs = f.verts.map(v => compactMap.get(v));
       return {
@@ -4161,7 +4247,20 @@ export class EditMode {
       return true;
     }
 
-    const pts = points.map(p => (p instanceof THREE.Vector3 ? p.clone() : new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0)));
+    const snapEpsSq = 1e-6;
+    const pts = points.map((p) => {
+      const raw = p instanceof THREE.Vector3 ? p.clone() : new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0);
+      let bestVi = -1;
+      let bestD2 = snapEpsSq;
+      for (let vi = 0; vi < this.vertices.length; vi++) {
+        const d2 = raw.distanceToSquared(this.vertices[vi]);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestVi = vi;
+        }
+      }
+      return bestVi >= 0 ? this.vertices[bestVi].clone() : raw;
+    });
     const oldGeom = this.targetMesh.geometry.clone();
     const oldSnap = this._captureTopologySnapshot();
     let totalSplits = 0;
@@ -4331,7 +4430,26 @@ export class EditMode {
         const loopA = dedupeLoop(sideA, uvA);
         const loopB = dedupeLoop(sideB, uvB);
 
-        if (loopA.outV.length >= 3 && loopB.outV.length >= 3) {
+        const polyArea2 = (vIndices) => {
+          if (!vIndices || vIndices.length < 3) return 0;
+          const p0 = this.vertices[vIndices[0]];
+          let area = 0;
+          for (let i = 1; i < vIndices.length - 1; i++) {
+            const p1 = this.vertices[vIndices[i]];
+            const p2 = this.vertices[vIndices[i + 1]];
+            const e1 = new THREE.Vector3().subVectors(p1, p0);
+            const e2 = new THREE.Vector3().subVectors(p2, p0);
+            area += e1.cross(e2).length();
+          }
+          return area;
+        };
+
+        if (
+          loopA.outV.length >= 3 &&
+          loopB.outV.length >= 3 &&
+          polyArea2(loopA.outV) > 1e-10 &&
+          polyArea2(loopB.outV) > 1e-10
+        ) {
           newFaces.push(this._createFaceRecord(newFaces.length, loopA.outV, loopA.outUV.some(Boolean) ? loopA.outUV : null));
           newFaces.push(this._createFaceRecord(newFaces.length, loopB.outV, loopB.outUV.some(Boolean) ? loopB.outUV : null));
           totalSplits++;
@@ -5054,23 +5172,44 @@ export class EditMode {
     const oldGeom = this.targetMesh.geometry.clone();
     const oldSnap = this._captureTopologySnapshot();
 
-    // Align chainB orientation to minimize total twist distance to chainA
+    // Align chainB orientation + optimal cyclic rotation shift to prevent 180-deg twists
     const bFwd = [...chainB.verts];
     const bRev = [...chainB.verts].reverse();
-    const scoreOrder = (listB) => {
-      const m = Math.min(chainA.verts.length, listB.length);
+    const scoreOrder = (listB, shift) => {
+      const lenB = listB.length;
+      const m = Math.min(chainA.verts.length, lenB);
       let s = 0;
       for (let i = 0; i < m; i++) {
-        s += this.vertices[chainA.verts[i]].distanceTo(this.vertices[listB[i]]);
+        s += this.vertices[chainA.verts[i]].distanceToSquared(this.vertices[listB[(i + shift) % lenB]]);
       }
       return s;
     };
-    const alignedB = scoreOrder(bRev) < scoreOrder(bFwd) ? bRev : bFwd;
+    let bestList = bFwd;
+    let bestShift = 0;
+    let bestScore = Infinity;
+    const maxShifts = chainB.isClosed ? chainB.verts.length : 1;
+    for (const candidate of [bFwd, bRev]) {
+      for (let sh = 0; sh < maxShifts; sh++) {
+        const sc = scoreOrder(candidate, sh);
+        if (sc < bestScore) {
+          bestScore = sc;
+          bestList = candidate;
+          bestShift = sh;
+        }
+      }
+    }
+    const alignedB = bestShift === 0
+      ? bestList
+      : [...bestList.slice(bestShift), ...bestList.slice(0, bestShift)];
 
     const segCountA = chainA.isClosed ? chainA.verts.length : chainA.verts.length - 1;
     const segCountB = chainB.isClosed ? alignedB.length : alignedB.length - 1;
     const steps = Math.min(segCountA, segCountB);
     if (steps < 1) return false;
+
+    const meshCentroid = new THREE.Vector3();
+    for (const v of this.vertices) meshCentroid.add(v);
+    if (this.vertices.length > 0) meshCentroid.divideScalar(this.vertices.length);
 
     for (let i = 0; i < steps; i++) {
       const a0 = chainA.verts[i % chainA.verts.length];
@@ -5078,7 +5217,18 @@ export class EditMode {
       const b0 = alignedB[i % alignedB.length];
       const b1 = alignedB[(i + 1) % alignedB.length];
       if (new Set([a0, a1, b1, b0]).size < 3) continue;
-      this.faces.push(this._createFaceRecord(this.faces.length, [a0, a1, b1, b0]));
+
+      let quad = [a0, a1, b1, b0];
+      const e1 = new THREE.Vector3().subVectors(this.vertices[a1], this.vertices[a0]);
+      const e2 = new THREE.Vector3().subVectors(this.vertices[b0], this.vertices[a0]);
+      const fn = new THREE.Vector3().crossVectors(e1, e2);
+      const qCenter = new THREE.Vector3()
+        .add(this.vertices[a0]).add(this.vertices[a1]).add(this.vertices[b1]).add(this.vertices[b0])
+        .multiplyScalar(0.25);
+      if (fn.dot(qCenter.sub(meshCentroid)) < 0) {
+        quad = [a1, a0, b0, b1];
+      }
+      this.faces.push(this._createFaceRecord(this.faces.length, quad));
     }
 
     this._commitMeshEdit(oldGeom, 'Bridge Edge Loops', true, oldSnap);
@@ -5667,7 +5817,7 @@ export class EditMode {
 
     // Edit Mode owns undo/redo so a scene-level undo can never delete the mesh
     // while the vertex/edge overlay stays on screen.
-    if (isMod && key === 'z') {
+    if (isMod && !event.altKey && key === 'z') {
       event.preventDefault();
       if (this.sceneManager) {
         if (event.shiftKey) this.sceneManager.redo();

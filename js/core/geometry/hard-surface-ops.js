@@ -9,6 +9,7 @@
 
 import * as THREE from 'three';
 import { buildMeshTopology } from './mesh-topology.js';
+import { simplifyGeometryMeshopt, isMeshoptReady } from './meshopt-adapter.js';
 
 // ---------------------------------------------------------------------------
 // 1. PARAMETRIC BOOLEAN CUTTER BUILDER
@@ -167,6 +168,25 @@ export function decimateMesh(geometry, params = {}) {
   if (rawTriCount <= 4) return geometry.clone();
   if (mode === 'collapse' && ratio >= 0.999) return geometry.clone();
 
+  if (mode === 'collapse' && isMeshoptReady() && rawTriCount >= 12) {
+    const maxErr = params.error !== undefined
+      ? Number(params.error)
+      : THREE.MathUtils.clamp((angleLimitDeg / 90) * 0.25, 0.02, 0.5);
+    const simplified = simplifyGeometryMeshopt(geometry, {
+      ratio,
+      error: maxErr,
+      lockBorder: preserveBoundaries,
+    });
+    if (simplified) return simplified;
+  }
+
+  if (geometry.attributes.skinIndex || geometry.attributes.skinWeight ||
+      Object.values(geometry.morphAttributes).some(list => list.length)) {
+    throw new Error('Rigged decimation requires meshoptimizer in collapse mode.');
+  }
+  const groupIds = new Uint32Array(rawTriCount);
+  for (const g of geometry.groups) groupIds.fill(g.materialIndex, g.start/3, (g.start+g.count)/3);
+
   // Weld coincident positions (1e-4 tolerance) into unique geometric vertices
   const weldMap = new Map();
   const positions = [];
@@ -216,7 +236,7 @@ export function decimateMesh(geometry, params = {}) {
       : null;
     const normal = triangleNormal(positions, v0, v1, v2, new THREE.Vector3());
     if (normal.lengthSq() < 1e-12) continue;
-    tris.push({ v: [v0, v1, v2], uv, color, normal, deleted: false });
+    tris.push({ v: [v0, v1, v2], uv, color, normal, material: groupIds[t], deleted: false });
     vertTris[v0].add(ti);
     vertTris[v1].add(ti);
     vertTris[v2].add(ti);
@@ -449,14 +469,12 @@ export function decimateMesh(geometry, params = {}) {
         const tri = tris[ti];
         if (tri.deleted) continue;
         const a = tri.v[0], b = tri.v[1], c = tri.v[2];
-        if ((a === keep || a === drop) && (b === keep || b === drop || c === keep || c === drop)) {
-          if (
-            ((a === keep || a === drop) ? 1 : 0) +
-            ((b === keep || b === drop) ? 1 : 0) +
-            ((c === keep || c === drop) ? 1 : 0) >= 2
-          ) {
-            continue; // This triangle collapses and will be deleted
-          }
+        const hitCount =
+          ((a === keep || a === drop) ? 1 : 0) +
+          ((b === keep || b === drop) ? 1 : 0) +
+          ((c === keep || c === drop) ? 1 : 0);
+        if (hitCount >= 2) {
+          continue; // This triangle collapses and will be deleted
         }
         triangleNormal(positions, a, b, c, tmpN);
         if (tmpN.lengthSq() < 0.5 || tri.normal.dot(tmpN) < minNormalDot) {
@@ -478,6 +496,27 @@ export function decimateMesh(geometry, params = {}) {
     vertVersion[keep]++;
     vertVersion[drop]++;
 
+    // Compute interpolated midpoint UV/color from shared edge before removing collapsed tris
+    let interpUv = null;
+    let interpCol = null;
+    for (const ti of vertTris[drop]) {
+      const tri = tris[ti];
+      if (tri.deleted || !tri.v.includes(keep)) continue;
+      const iK = tri.v.indexOf(keep);
+      const iD = tri.v.indexOf(drop);
+      if (tri.uv && iK >= 0 && iD >= 0 && !interpUv) {
+        interpUv = useMidpoint
+          ? tri.uv[iK].clone().add(tri.uv[iD]).multiplyScalar(0.5)
+          : tri.uv[iK].clone();
+      }
+      if (tri.color && iK >= 0 && iD >= 0 && !interpCol) {
+        interpCol = useMidpoint
+          ? tri.color[iK].clone().add(tri.color[iD]).multiplyScalar(0.5)
+          : tri.color[iK].clone();
+      }
+      if ((!uvAttr || interpUv) && (!colAttr || interpCol)) break;
+    }
+
     const touchedVerts = new Set([keep]);
     const dropList = Array.from(vertTris[drop]);
     for (const ti of dropList) {
@@ -491,10 +530,12 @@ export function decimateMesh(geometry, params = {}) {
         }
         continue;
       }
-      // Rewrite drop -> keep and interpolate UV if midpoint
+      // Rewrite drop -> keep and interpolate UV/color at collapse target
       for (let k = 0; k < 3; k++) {
         if (tri.v[k] === drop) {
           tri.v[k] = keep;
+          if (tri.uv && interpUv) tri.uv[k].copy(interpUv);
+          if (tri.color && interpCol) tri.color[k].copy(interpCol);
         }
         touchedVerts.add(tri.v[k]);
       }
@@ -502,10 +543,18 @@ export function decimateMesh(geometry, params = {}) {
     }
     vertTris[drop].clear();
 
-    // Update surviving triangle normals around keep
+    // Update surviving triangle normals and midpoint attributes around keep
     for (const ti of vertTris[keep]) {
       const tri = tris[ti];
       if (tri.deleted) continue;
+      if (useMidpoint) {
+        for (let k = 0; k < 3; k++) {
+          if (tri.v[k] === keep) {
+            if (tri.uv && interpUv) tri.uv[k].copy(interpUv);
+            if (tri.color && interpCol) tri.color[k].copy(interpCol);
+          }
+        }
+      }
       triangleNormal(positions, tri.v[0], tri.v[1], tri.v[2], tri.normal);
       for (const tv of tri.v) touchedVerts.add(tv);
     }
@@ -521,8 +570,13 @@ export function decimateMesh(geometry, params = {}) {
   const outPos = [];
   const outUv = uvAttr ? [] : null;
   const outCol = colAttr ? [] : null;
+  const groups = [];
   for (const tri of tris) {
     if (tri.deleted) continue;
+    if (geometry.groups.length) {
+      if (groups.at(-1)?.materialIndex === tri.material) groups.at(-1).count += 3;
+      else groups.push({ start:outPos.length/3, count:3, materialIndex:tri.material });
+    }
     for (let k = 0; k < 3; k++) {
       const p = positions[tri.v[k]];
       outPos.push(p.x, p.y, p.z);
@@ -536,6 +590,7 @@ export function decimateMesh(geometry, params = {}) {
   }
 
   const out = new THREE.BufferGeometry();
+  out.groups = groups;
   out.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
   if (outUv && outUv.length === (outPos.length / 3) * 2) {
     out.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));

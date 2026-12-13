@@ -36,7 +36,7 @@ export const TEXTURE_EXTENSIONS = new Set([
 ]);
 
 export const MODEL_PRIORITY_EXTENSIONS = [
-  'glb', 'gltf', 'vrm', 'fbx', 'obj', '3ds', 'dae', 'usda', 'usd', 'usdz', 'vox', '3mf', 'dxf', 'stl', 'ply', 'off', 'coff', 'blend',
+  'glb', 'gltf', 'vrm', 'fbx', 'obj', '3ds', 'dae', 'usda', 'usd', 'usdz', 'vox', '3mf', 'dxf', 'stl', 'ply', 'off', 'coff', 'step', 'stp', 'brep', 'iges', 'igs', 'blend',
 ];
 
 function getExt(name) {

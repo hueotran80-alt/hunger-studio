@@ -18,6 +18,13 @@ export const UPSCALE_PRESETS = Object.freeze({
   quality: 0.67,
   balanced: 0.58,
   performance: 0.5,
+  tsr_2x: 0.5,
+  '2x': 0.5,
+  opt_a1: 0.5,
+  opt_a2: 0.5,
+  tsr_3x: 1 / 3,
+  '3x': 1 / 3,
+  opt_a3: 1 / 3,
 });
 
 /**
@@ -54,6 +61,7 @@ export function resolveUpscaleConfig({
   renderScale = null,
   upscale = 'off',
   upscaleSharpness = 0.35,
+  gpuTier = '',
 } = {}) {
   const dw = Math.max(1, Math.round(Number(width) || 1));
   const dh = Math.max(1, Math.round(Number(height) || 1));
@@ -61,12 +69,16 @@ export function resolveUpscaleConfig({
 
   let scale = 1.0;
   if (renderScale !== null && renderScale !== undefined && renderScale !== '' && Number.isFinite(Number(renderScale))) {
-    scale = Math.max(0.5, Math.min(1.0, Number(renderScale)));
+    scale = Math.max(0.33, Math.min(1.0, Number(renderScale)));
   } else if (presetKey === 'auto') {
     const pixels = dw * dh;
-    if (pixels >= 3_600_000) scale = 0.5;
-    else if (pixels >= 2_000_000) scale = 0.67;
-    else scale = 1.0;
+    if (pixels >= 3_600_000) {
+      scale = gpuTier === 'integrated' ? (1 / 3) : 0.5;
+    } else if (pixels >= 2_000_000) {
+      scale = 0.67;
+    } else {
+      scale = 1.0;
+    }
   } else if (Object.prototype.hasOwnProperty.call(UPSCALE_PRESETS, presetKey)) {
     scale = UPSCALE_PRESETS[presetKey];
   }

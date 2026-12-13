@@ -9,6 +9,7 @@
  *
  * Giao thức: { id, type: 'bvh' | 'csg', ... } -> { id, ok, ... } (transferable).
  */
+import { encodeGeometry as encode, decodeGeometry as geometryFrom, transferables } from './geometry/geometry-codec.js';
 import * as THREE from '../../vendor/three/three.module.js';
 
 const threeURL = new URL('../../vendor/three/three.module.js', import.meta.url).href;
@@ -53,11 +54,53 @@ const ready = (async () => {
     catmullCode.split("from 'three'").join(`from '${threeURL}'`)
   ], { type: 'text/javascript' }));
 
+  const dataBlocksURL = new URL('./data-blocks.js', import.meta.url).href;
+  const curveObjCode = await (await fetch(new URL('./curve-objects.js', import.meta.url).href)).text();
+  const curveObjURL = URL.createObjectURL(new Blob([
+    curveObjCode
+      .split("from 'three'").join(`from '${threeURL}'`)
+      .split("from './data-blocks.js'").join(`from '${dataBlocksURL}'`)
+  ], { type: 'text/javascript' }));
+
+  const vertexDataURL = new URL('./geometry/vertex-data.js', import.meta.url).href;
+  const manifoldPkgURL = new URL('../../vendor/manifold-3d/manifold.js', import.meta.url).href;
+  const opensubdivPkgURL = new URL('../../vendor/opensubdiv/opensubdiv.mjs', import.meta.url).href;
+  const meshoptSimplifierPkgURL = new URL('../../vendor/meshoptimizer/meshopt_simplifier.js', import.meta.url).href;
+  const xatlasPkgURL = new URL('../../vendor/xatlas/index.mjs', import.meta.url).href;
+
+  const manifoldAdapterURL = URL.createObjectURL(new Blob([
+    (await (await fetch(new URL('./geometry/manifold-adapter.js', import.meta.url).href)).text())
+      .split("from 'three'").join(`from '${threeURL}'`)
+      .split("from 'manifold-3d'").join(`from '${manifoldPkgURL}'`)
+  ], { type: 'text/javascript' }));
+
+  const opensubdivAdapterURL = URL.createObjectURL(new Blob([
+    (await (await fetch(new URL('./geometry/opensubdiv-adapter.js', import.meta.url).href)).text())
+      .split("from './vertex-data.js'").join(`from '${vertexDataURL}'`)
+      .split("from 'three'").join(`from '${threeURL}'`)
+      .split("from '@nasedkinpv/opensubdiv-wasm'").join(`from '${opensubdivPkgURL}'`)
+  ], { type: 'text/javascript' }));
+
+  const meshoptAdapterURL = URL.createObjectURL(new Blob([
+    (await (await fetch(new URL('./geometry/meshopt-adapter.js', import.meta.url).href)).text())
+      .split("from './vertex-data.js'").join(`from '${vertexDataURL}'`)
+      .split("from 'three'").join(`from '${threeURL}'`)
+      .split("from 'meshoptimizer/simplifier'").join(`from '${meshoptSimplifierPkgURL}'`)
+  ], { type: 'text/javascript' }));
+
+  const xatlasAdapterURL = URL.createObjectURL(new Blob([
+    (await (await fetch(new URL('./geometry/xatlas-adapter.js', import.meta.url).href)).text())
+      .split("from './vertex-data.js'").join(`from '${vertexDataURL}'`)
+      .split("from 'three'").join(`from '${threeURL}'`)
+      .split("from 'xatlas-wasm'").join(`from '${xatlasPkgURL}'`)
+  ], { type: 'text/javascript' }));
+
   const hardSurfaceCode = await (await fetch(new URL('./geometry/hard-surface-ops.js', import.meta.url).href)).text();
   const hardSurfaceURL = URL.createObjectURL(new Blob([
     hardSurfaceCode
       .split("from 'three'").join(`from '${threeURL}'`)
       .split("from './mesh-topology.js'").join(`from '${topologyURL}'`)
+      .split("from './meshopt-adapter.js'").join(`from '${meshoptAdapterURL}'`)
   ], { type: 'text/javascript' }));
 
   const proModCode = await (await fetch(new URL('./geometry/pro-modifiers.js', import.meta.url).href)).text();
@@ -65,14 +108,6 @@ const ready = (async () => {
     proModCode
       .split("from 'three'").join(`from '${threeURL}'`)
       .split("from 'three-mesh-bvh'").join(`from '${bvhURL}'`)
-  ], { type: 'text/javascript' }));
-
-  const dataBlocksURL = new URL('./data-blocks.js', import.meta.url).href;
-  const curveObjCode = await (await fetch(new URL('./curve-objects.js', import.meta.url).href)).text();
-  const curveObjURL = URL.createObjectURL(new Blob([
-    curveObjCode
-      .split("from 'three'").join(`from '${threeURL}'`)
-      .split("from './data-blocks.js'").join(`from '${dataBlocksURL}'`)
   ], { type: 'text/javascript' }));
 
   const modifiersURL = new URL('./modifiers.js', import.meta.url).href;
@@ -84,12 +119,28 @@ const ready = (async () => {
       ["from './geometry/deform-ops.js'", `from '${deformOpsURL}'`],
       ["from './geometry/bevel.js'", `from '${bevelURL}'`],
       ["from './geometry/catmull-clark.js'", `from '${catmullURL}'`],
+      ["from './geometry/manifold-adapter.js'", `from '${manifoldAdapterURL}'`],
+      ["from './geometry/opensubdiv-adapter.js'", `from '${opensubdivAdapterURL}'`],
       ["from './geometry/hard-surface-ops.js'", `from '${hardSurfaceURL}'`],
       ["from './geometry/pro-modifiers.js'", `from '${proModURL}'`],
       ["from './curve-objects.js'", `from '${curveObjURL}'`]
     ]
   );
-  return { MeshBVH, ...csg, modifiers };
+
+  const [manifoldAdapter, opensubdivAdapter, meshoptAdapter, xatlasAdapter] = await Promise.all([
+    import(manifoldAdapterURL),
+    import(opensubdivAdapterURL),
+    import(meshoptAdapterURL),
+    import(xatlasAdapterURL),
+  ]);
+  await Promise.allSettled([
+    manifoldAdapter.initManifold(),
+    opensubdivAdapter.initOpenSubdiv(),
+    meshoptAdapter.initMeshopt(),
+    xatlasAdapter.initXatlas(),
+  ]);
+
+  return { MeshBVH, ...csg, modifiers, manifoldAdapter, opensubdivAdapter, meshoptAdapter, xatlasAdapter };
 })();
 
 const OP_MAP = {
@@ -101,33 +152,9 @@ const OP_MAP = {
 };
 const cancelled = new Set();
 
-function geometryFrom(payload) {
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.BufferAttribute(payload.position, 3));
-  if (payload.normal) geom.setAttribute('normal', new THREE.BufferAttribute(payload.normal, 3));
-  if (payload.uv) geom.setAttribute('uv', new THREE.BufferAttribute(payload.uv, 2));
-  if (payload.color) geom.setAttribute('color', new THREE.BufferAttribute(payload.color, payload.colorItemSize || 3));
-  if (payload.index) geom.setIndex(new THREE.BufferAttribute(payload.index, 1));
-  if (Array.isArray(payload.groups)) for (const g of payload.groups) geom.addGroup(g.start, g.count, g.materialIndex);
-  if (payload.drawRange) geom.drawRange = { ...payload.drawRange };
-  return geom;
-}
-
 function encodeGeometry(geom) {
-  const out = {};
-  const transfer = [];
-  for (const key of ['position', 'normal', 'uv', 'color']) {
-    const attr = geom.attributes[key];
-    if (attr) {
-      out[key] = attr.array.slice();
-      transfer.push(out[key].buffer);
-      if (key === 'color') out.colorItemSize = attr.itemSize;
-    }
-  }
-  if (geom.index) { out.index = geom.index.array.slice(); transfer.push(out.index.buffer); }
-  out.groups = (geom.groups || []).map((g) => ({ start: g.start, count: g.count, materialIndex: g.materialIndex }));
-  out.drawRange = { ...geom.drawRange };
-  return { out, transfer };
+  const out = encode(geom);
+  return { out, transfer: transferables(out) };
 }
 
 function buildBVH(payload, MeshBVH) {
@@ -141,12 +168,30 @@ function buildBVH(payload, MeshBVH) {
   return { data, transfer };
 }
 
-function runCSG(payload, csg) {
-  const { Evaluator, Brush } = csg;
+function runCSG(payload, mods) {
+  const { Evaluator, Brush } = mods;
   const geoA = geometryFrom(payload.a);
   const geoB = geometryFrom(payload.b);
   if (!geoA.attributes.normal) geoA.computeVertexNormals();
   if (!geoB.attributes.normal) geoB.computeVertexNormals();
+
+  if (mods.manifoldAdapter?.isManifoldReady?.()) {
+    try {
+      const mA = new THREE.Matrix4().fromArray(payload.matrixA);
+      const mB = new THREE.Matrix4().fromArray(payload.matrixB);
+      const wA = geoA.clone();
+      const wB = geoB.clone();
+      wA.applyMatrix4(mA);
+      wB.applyMatrix4(mB);
+      const manifoldOut = mods.manifoldAdapter.booleanManifold(wA, wB, payload.op || 'difference', {
+        preserveGroups: Boolean(payload.preserveGroups),
+      });
+      wA.dispose();
+      wB.dispose();
+      if (manifoldOut) return encodeGeometry(manifoldOut);
+    } catch (_) { /* fallback to three-bvh-csg for open/non-manifold meshes */ }
+  }
+
   const hasUv = Boolean(geoA.attributes.uv && geoB.attributes.uv);
   const a = new Brush(geoA);
   const b = new Brush(geoB);
@@ -155,7 +200,7 @@ function runCSG(payload, csg) {
   const evaluator = new Evaluator();
   evaluator.useGroups = false;
   evaluator.attributes = hasUv ? ['position', 'normal', 'uv'] : ['position', 'normal'];
-  const result = evaluator.evaluate(a, b, csg[OP_MAP[payload.op] || 'SUBTRACTION']);
+  const result = evaluator.evaluate(a, b, mods[OP_MAP[payload.op] || 'SUBTRACTION']);
   const geom = result.geometry || result.children?.[0]?.geometry;
   if (!geom) return { out: null, transfer: [] };
   return encodeGeometry(geom);
@@ -172,7 +217,7 @@ function runModifierStack(payload, modifiers, id) {
     const desc = descriptors[i];
     const Cls = registry[String(desc.type || '').toLowerCase()];
     if (!Cls || desc.enabled === false) continue;
-    geom = Cls.execute(geom, { ...(desc.params || {}), _renderQuality: renderQuality }) || geom;
+    geom = modifiers.executeModifier(geom, desc.type, { ...(desc.params || {}), _renderQuality: renderQuality }) || geom;
     self.postMessage({ id, progress: { stage: i + 1, total, percent: ((i + 1) / Math.max(1, total)) * 100 } });
   }
   if (cancelled.has(id)) return { cancelled: true };
@@ -194,6 +239,22 @@ self.onmessage = async (event) => {
       const result = runModifierStack(payload, mods.modifiers, id);
       if (result.cancelled) self.postMessage({ id, ok: false, error: 'cancelled', cancelled: true });
       else self.postMessage({ id, ok: true, out: result.out }, result.transfer);
+    } else if (type === 'unwrap') {
+      const geom = geometryFrom(payload.geometry);
+      const res = await mods.xatlasAdapter.unwrapGeometryXatlas(geom, payload.options || {});
+      const { out, transfer } = encodeGeometry(res.geometry);
+      self.postMessage({
+        id,
+        ok: true,
+        out,
+        meta: { chartCount: res.chartCount, utilization: res.utilization, width: res.width, height: res.height },
+      }, transfer);
+    } else if (type === 'simplify') {
+      const geom = geometryFrom(payload.geometry);
+      await mods.meshoptAdapter.initMeshopt();
+      const simplified = mods.meshoptAdapter.simplifyGeometryMeshopt(geom, payload.options || {});
+      const { out, transfer } = encodeGeometry(simplified);
+      self.postMessage({ id, ok: true, out }, transfer);
     } else {
       self.postMessage({ id, ok: false, error: `Unknown worker task: ${type}` });
     }

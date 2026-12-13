@@ -185,7 +185,15 @@ await test('6. Cloudflare Worker routes /motion landing, /api/telemetry/event + 
     }),
   }), fakeEnv);
   assert.equal(telRes.status, 202);
-  const sumRes = await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/telemetry/summary'), fakeEnv);
+  // Fail-closed (AUD-SEC-03): without TELEMETRY_ADMIN_TOKEN, summary MUST return 401
+  const blockedSumRes = await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/telemetry/summary'), fakeEnv);
+  assert.equal(blockedSumRes.status, 401);
+
+  const adminEnv = { ...fakeEnv, TELEMETRY_ADMIN_TOKEN: 'beta-telemetry-secret' };
+  const sumRes = await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/telemetry/summary', {
+    headers: { 'X-Telemetry-Admin-Token': 'beta-telemetry-secret' },
+  }), adminEnv);
+  assert.equal(sumRes.status, 200);
   const sum = await sumRes.json();
   assert.equal(sum.ok, true);
   assert.equal(sum.kpi.crashFreePct, 100);
@@ -252,7 +260,7 @@ await test('8. Cloudflare Edge forwards fatal errors in Sentry Envelope v7 forma
 });
 
 await test('9. Telemetry summary exposes KPI targets and excludes synthetic smoke sessions in fallback mode', async () => {
-  const fakeEnv = { STUDIO_ENV: 'staging' };
+  const fakeEnv = { STUDIO_ENV: 'staging', TELEMETRY_ADMIN_TOKEN: 'beta-smoke-admin-token' };
   await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/telemetry/event', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -261,7 +269,9 @@ await test('9. Telemetry summary exposes KPI targets and excludes synthetic smok
       events: [{ kind: 'error', workspace: 'motion', sentry: buildSentryEventPayload(new Error('Synthetic smoke'), { fatal: true }) }],
     }),
   }), fakeEnv);
-  const sum = await (await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/telemetry/summary'), fakeEnv)).json();
+  const sum = await (await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/telemetry/summary', {
+    headers: { 'X-Telemetry-Admin-Token': 'beta-smoke-admin-token' },
+  }), fakeEnv)).json();
   assert.equal(sum.ok, true);
   assert.equal(sum.targets.crashFreeTargetPct, 99);
   assert.equal(sum.targets.videoToGlbTargetPct, 90);

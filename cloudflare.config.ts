@@ -41,6 +41,9 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
         '/embed',
         '/embed/',
         '/embed.html',
+        '/robots.txt',
+        '/sitemap.xml',
+        '/manifest.webmanifest',
       ],
     },
     exports: {
@@ -64,13 +67,10 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
       MOTAPIS_API_KEYS: bindings.secret(),
       GEMINI_API_KEY: bindings.secret(),
       OPENAI_API_KEY: bindings.secret(),
-      ...(isStaging ? {
-        SENTRY_DSN: bindings.secret(),
-        TELEMETRY_ADMIN_TOKEN: bindings.secret(),
-      } : {}),
-      ...(!isStaging && process.env.TELEMETRY_ADMIN_BIND_SECRET === '1' ? {
-        TELEMETRY_ADMIN_TOKEN: bindings.secret(),
-      } : {}),
+      // Bind SENTRY_DSN & TELEMETRY_ADMIN_TOKEN in both staging and production so
+      // deploys always preserve Sentry forwarding and fail-closed telemetry admin auth.
+      SENTRY_DSN: bindings.secret(),
+      TELEMETRY_ADMIN_TOKEN: bindings.secret(),
       // Public non-secret AI defaults, environment tag & credit pricing
       STUDIO_ENV: bindings.text(isStaging ? 'staging' : 'production'),
       AI_RATE_LIMIT_PER_MIN: bindings.text(isStaging ? '60' : '30'),

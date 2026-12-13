@@ -5,10 +5,9 @@
  * smooth Hermite ease-out Foot-Lock IK) and 20-bone FK + Pole-Vector humanoid retargeting.
  */
 
-import { BONE_CHAINS } from './mocap-filters.js';
-import { median as medianOf } from './mocap-math.js';
+import { BONE_CHAINS, median as medianOf } from './mocap-math.js';
 
-export const BONE_ORDER = Object.freeze([
+const BONE_ORDER = Object.freeze([
   'hips', 'spine', 'spine1', 'spine2', 'neck', 'head',
   'leftShoulder', 'leftArm', 'leftForearm', 'leftHand',
   'rightShoulder', 'rightArm', 'rightForearm', 'rightHand',
@@ -17,9 +16,9 @@ export const BONE_ORDER = Object.freeze([
   'leftToeBase', 'rightToeBase',
 ]);
 
-export const BONE_SLOT_FLOATS = 18;
+const BONE_SLOT_FLOATS = 18;
 
-export const JOINT_ORDER = Object.freeze([
+const JOINT_ORDER = Object.freeze([
   'midHip', 'spine', 'neck', 'head', 'nose', 'leftEar', 'rightEar',
   'leftShoulder', 'leftElbow', 'leftWrist', 'leftHandIndex',
   'rightShoulder', 'rightElbow', 'rightWrist', 'rightHandIndex',
@@ -71,8 +70,9 @@ export async function initMocapKernel() {
       wasmExports = instance.exports;
       return true;
     } catch (err) {
-      console.warn('[MocapKernel] Failed to load Rust WASM kernel; JS fallback remains active:', err?.message || err);
+      console.error('[MocapKernel] Failed to load Rust WASM kernel (mocap_kernel.wasm is required):', err?.message || err);
       wasmExports = null;
+      loadPromise = null;
       return false;
     }
   })();
@@ -272,9 +272,10 @@ function packJointBuffer(frames, visSeries = null) {
   return buf;
 }
 
-function unpackJointBufferToMocapFrames(buf, rootTraj, times, nFrames, origFrames = null) {
+function unpackJointBufferToMocapFrames(buf, rootTraj, times, nFrames, origFrames = null, fps = 30) {
   const nJoints = JOINT_ORDER.length;
   const out = new Array(nFrames);
+  const safeFps = Math.max(1, Number(fps) || 30);
   const r5 = (v) => Math.round(v * 100000) / 100000;
 
   // `rootTraj` is always emitted in 3D world space (+Y up, +Z toward viewer).
@@ -324,7 +325,7 @@ function unpackJointBufferToMocapFrames(buf, rootTraj, times, nFrames, origFrame
 
     const orig = origFrames?.[f];
     out[f] = {
-      time: times ? r5(times[f]) : (orig?.time ?? r5(f / 30)),
+      time: times ? r5(times[f]) : (orig?.time ?? r5(f / safeFps)),
       midHip: withRoot(midHip),
       spine: withRoot(spine),
       neck: withRoot(midSh),
@@ -629,7 +630,7 @@ export function processJointsWasm(jointSeries, options = {}) {
       if (outFlags[f * 2 + 1]) rightLocked++;
     }
 
-    const frames = unpackJointBufferToMocapFrames(outJoints, outRoot, times, nFrames);
+    const frames = unpackJointBufferToMocapFrames(outJoints, outRoot, times, nFrames, null, fps);
     return {
       frames,
       footLockFlags: outFlags,
@@ -697,8 +698,8 @@ export function applyFootLockWasm(frames, options = {}) {
       if (outFlags[f * 2 + 1]) right++;
     }
 
-    const times = frames.map((fr) => fr.time ?? 0);
-    const outFrames = unpackJointBufferToMocapFrames(outJoints, null, times, nFrames, frames);
+    const times = frames.map((fr, idx) => (Number.isFinite(fr.time) ? fr.time : idx / fps));
+    const outFrames = unpackJointBufferToMocapFrames(outJoints, null, times, nFrames, frames, fps);
     return { frames: outFrames, flags: outFlags, locked: { left, right } };
   } finally {
     wasmExports.mk_free(jMem.ptr, jMem.bytes);
@@ -818,7 +819,7 @@ export function retargetHumanoidWasm({
       }
     } else if (key === 'leftToeBase' || key === 'rightToeBase') {
       const footKey = key === 'leftToeBase' ? 'leftFoot' : 'rightFoot';
-      const endBone = bone.children?.find((c) => c.isBone);
+      const endBone = bone.children?.find((c) => c.isBone || c.userData?.isVRMNormalizedBone);
       const p1 = restWorldPositions.get(bone.name);
       const p2 = endBone ? restWorldPositions.get(endBone.name) : null;
       if (p1 && p2) {
@@ -863,21 +864,40 @@ export function retargetHumanoidWasm({
     boneSlotsArr[base + 17] = pole.z;
   }
 
-  // Measure height scale vs rest pose for root translation mapping
+  // Measure height scale vs rest pose across up to 15 evenly spaced high-confidence frames
   let heightScale = 1.0;
-  if (bones.leftUpLeg && bones.leftLeg && bones.leftFoot) {
-    const p1 = restWorldPositions.get(bones.leftUpLeg.name);
-    const p2 = restWorldPositions.get(bones.leftLeg.name);
-    const p3 = restWorldPositions.get(bones.leftFoot.name);
-    const fMid = frames[Math.floor(nFrames / 2)];
-    if (p1 && p2 && p3 && fMid?.leftHip && fMid?.leftKnee && fMid?.leftAnkle) {
-      const charLeg = p1.distanceTo(p2) + p2.distanceTo(p3);
-      const mocapLeg =
-        Math.hypot(fMid.leftHip[0] - fMid.leftKnee[0], fMid.leftHip[1] - fMid.leftKnee[1], fMid.leftHip[2] - fMid.leftKnee[2]) +
-        Math.hypot(fMid.leftKnee[0] - fMid.leftAnkle[0], fMid.leftKnee[1] - fMid.leftAnkle[1], fMid.leftKnee[2] - fMid.leftAnkle[2]);
-      if (mocapLeg > 0.1 && charLeg > 0.1) {
-        heightScale = charLeg / mocapLeg;
+  const visArr = Array.isArray(options.visSeries) ? options.visSeries : null;
+  const measureCharLeg = (up, mid, foot) => {
+    const p1 = up ? restWorldPositions.get(up.name) : null;
+    const p2 = mid ? restWorldPositions.get(mid.name) : null;
+    const p3 = foot ? restWorldPositions.get(foot.name) : null;
+    return (p1 && p2 && p3) ? p1.distanceTo(p2) + p2.distanceTo(p3) : 0;
+  };
+  const charLegL = measureCharLeg(bones.leftUpLeg, bones.leftLeg, bones.leftFoot);
+  const charLegR = measureCharLeg(bones.rightUpLeg, bones.rightLeg, bones.rightFoot);
+  if (charLegL > 0.1 || charLegR > 0.1) {
+    const sampleCount = Math.min(15, nFrames);
+    const legScales = [];
+    const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    const isFinite3 = (p) => Array.isArray(p) && p.length >= 3 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]);
+    for (let s = 0; s < sampleCount; s++) {
+      const fi = sampleCount === 1 ? 0 : Math.round((s * (nFrames - 1)) / (sampleCount - 1));
+      const fr = frames[fi];
+      const vis = visArr?.[fi];
+      const lVisOk = !vis || ((vis.leftHip ?? 1) >= 0.45 && (vis.leftKnee ?? 1) >= 0.45 && (vis.leftAnkle ?? 1) >= 0.45);
+      const rVisOk = !vis || ((vis.rightHip ?? 1) >= 0.45 && (vis.rightKnee ?? 1) >= 0.45 && (vis.rightAnkle ?? 1) >= 0.45);
+      if (charLegL > 0.1 && lVisOk && isFinite3(fr?.leftHip) && isFinite3(fr?.leftKnee) && isFinite3(fr?.leftAnkle)) {
+        const mL = dist3(fr.leftHip, fr.leftKnee) + dist3(fr.leftKnee, fr.leftAnkle);
+        if (mL > 0.1) { legScales.push(charLegL / mL); continue; }
       }
+      if (charLegR > 0.1 && rVisOk && isFinite3(fr?.rightHip) && isFinite3(fr?.rightKnee) && isFinite3(fr?.rightAnkle)) {
+        const mR = dist3(fr.rightHip, fr.rightKnee) + dist3(fr.rightKnee, fr.rightAnkle);
+        if (mR > 0.1) legScales.push(charLegR / mR);
+      }
+    }
+    const medScale = medianOf(legScales);
+    if (medScale !== null && Number.isFinite(medScale) && medScale > 0) {
+      heightScale = Math.min(4.0, Math.max(0.25, medScale));
     }
   }
   const effectiveHeight = 1.72 * heightScale;

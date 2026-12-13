@@ -137,6 +137,8 @@ async function mutate(mesh, fn, { sceneManager, description = 'Modifier stack', 
     // Only roll back if no newer mutate() superseded this evaluation
     if (revisionOf(mesh) === myRev) {
       mesh.userData.modifierStack = cloneDesc(before.descriptors);
+      if (before.baseGeometry) mesh.userData.baseGeometry = before.baseGeometry;
+      else delete mesh.userData.baseGeometry;
       mesh.geometry = before.geometry;
       bumpRevision(mesh);
     }

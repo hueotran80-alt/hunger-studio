@@ -16,13 +16,18 @@
 
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 
 const ROOT_DIR = process.cwd();
-const DEFAULT_SCRATCH = '/Users/trantuan/.gemini/antigravity/brain/3c8a311e-6841-4f96-a342-18d7d91f6c9b/scratch';
+const DEFAULT_SCRATCH = process.env.MOCAP_BENCH_SCRATCH || path.join(os.tmpdir(), 'wbs_mocap_bench');
 const APPLE_VISION_BIN = path.join(DEFAULT_SCRATCH, 'apple_vision_pose3d');
-const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME_BIN = process.env.CHROME_BIN || [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+].find((p) => existsSync(p));
 const BASE_URL = process.env.STUDIO_URL || 'http://127.0.0.1:8080';
 const CDP_PORT = Number(process.env.BENCH_CDP_PORT || 9264);
 
@@ -669,7 +674,7 @@ async function runBrowserVariant(cdp, { videoBytesBase64, mimeType, repoUrl, mod
     // Retarget & inspect 3D character mesh integrity + pop/knee/clip stats
     if (!window.__benchMichelle) {
       const loader = new GLTFLoader();
-      window.__benchMichelle = (await loader.loadAsync('/models/Michelle.glb')).scene;
+      window.__benchMichelle = (await loader.loadAsync('/models/Mannequin_CC0.glb')).scene;
       MocapRetargeter.captureBindPose(window.__benchMichelle);
     }
     const charRoot = window.__benchMichelle;
@@ -685,7 +690,6 @@ async function runBrowserVariant(cdp, { videoBytesBase64, mimeType, repoUrl, mod
       mocapFrames: ${Boolean(useV4Solver)} ? res.mocapFrames : rawWithTimes,
       rawMocapFrames: ${Boolean(useV4Solver)} ? res.rawMocapFrames : rawWithTimes,
     }, {
-      forceJS: ${!useV4Solver},
       footLock: ${Boolean(useV4Solver)},
       trackHands: ${Boolean(trackHands)},
       trackFace: ${Boolean(trackFace)},

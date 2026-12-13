@@ -16,7 +16,7 @@ import { getPaintLayerStack } from '../js/core/paint-layers.js';
 import { bakeMeshTexture } from '../js/render/texture-baker.js';
 import { ShaderGraph, evaluateShaderBytecodeCPU } from '../js/core/shader-graph.js';
 import { compileShaderGraphToGLSL, applyShaderGraphToMaterial, updateShaderGraphUniforms } from '../js/core/shader-compiler-three.js';
-import { packSceneForRust } from '../js/render/rust-scene-pack.js';
+import { packSceneForRust } from '../js/render/scene-abi-adapter.js';
 import { renderRust } from '../js/render/rust-render-bridge.js';
 import { MaterialStudio } from '../js/core/material-studio.js';
 import { MatCapStudio } from '../js/core/matcap-studio.js';

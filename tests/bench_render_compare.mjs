@@ -1,19 +1,24 @@
 /**
  * Headless Chrome real-browser benchmark comparing:
  *   - Raster Look-Dev (WebGL2 + PostProcessing)
- *   - GPU Path Tracer (three-gpu-pathtracer)
+ *   - WebGPU Cycles X Wavefront Path Tracer
  *   - Rust CPU WASM Path Tracer (1, 4, auto=8 Web Workers)
  *   - Video Export (Raster vs Rust cached pool + BVH refit + temporal reprojection)
  * Outputs JSON + formatted table and saves comparison PNGs to BENCH_OUT_DIR.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const PORT = 8941;
 const CDP_PORT = 9361;
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const OUT_DIR = process.env.BENCH_OUT_DIR || '/Users/trantuan/.gemini/antigravity/brain/8f9003f6-2715-4b6c-9584-d48c893a3125/scratch/bench';
+const CHROME = process.env.CHROME_BIN || [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+].find((p) => fs.existsSync(p));
+const OUT_DIR = process.env.BENCH_OUT_DIR || path.join(os.tmpdir(), 'wbs_render_bench');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 class CdpClient {
@@ -140,7 +145,7 @@ try {
   // Helper injected in page to set up benchmark scenes cleanly
   const results = await cdp.evalAsync(`
     const THREE = await import('/vendor/three/three.module.js');
-    const { packSceneForRust } = await import('/js/render/rust-scene-pack.js');
+    const { packSceneForRust } = await import('/js/render/scene-abi-adapter.js');
     const { renderRust } = await import('/js/render/rust-render-bridge.js');
     const { VideoExportManager } = await import('/js/render/video-export.js');
     const app = window.app;
@@ -313,17 +318,16 @@ try {
       }
     }
 
-    // ─── GPU Path Tracer (denoise:true only — MeshBasicMaterial FloatType read fails on ANGLE Metal when denoise:false) ───
-    // Note: pathtrace-render.js calls forceContextLoss() in finally, so we run Scene 1 & Scene 2 on separate fresh page loads if needed.
+    // ─── WebGPU Cycles X Path Tracer benchmark ───
     benchGroup.clear();
     addCornell(benchGroup, 48, 24, false);
     {
       const t0 = performance.now();
       try {
-        const r = await pt.render({ engine: 'gpu', samples: 32, scale: 0.5, denoise: true });
-        out.stills.push({ scene: 'Cornell 4.6k tris', res: r.width + 'x' + r.height, spp: 32, engine: 'GPU PT (denoise)', ms: Math.round(performance.now() - t0), ok: true, dataUrl: r.dataUrl });
+        const r = await pt.render({ engine: 'webgpu', samples: 32, scale: 0.5, denoise: true });
+        out.stills.push({ scene: 'Cornell 4.6k tris', res: r.width + 'x' + r.height, spp: 32, engine: 'WebGPU Cycles X (denoise)', ms: Math.round(performance.now() - t0), ok: true, dataUrl: r.dataUrl });
       } catch (e) {
-        out.stills.push({ scene: 'Cornell 4.6k tris', res: '256x192', spp: 32, engine: 'GPU PT (denoise)', ms: Math.round(performance.now() - t0), ok: false, error: e.message });
+        out.stills.push({ scene: 'Cornell 4.6k tris', res: '256x192', spp: 32, engine: 'WebGPU Cycles X (denoise)', ms: Math.round(performance.now() - t0), ok: false, error: e.message });
       }
     }
     benchGroup.clear();
@@ -331,10 +335,10 @@ try {
     {
       const t0 = performance.now();
       try {
-        const r = await pt.render({ engine: 'gpu', samples: 16, scale: 0.5, denoise: true });
-        out.stills.push({ scene: 'High-Poly >220k tris', res: r.width + 'x' + r.height, spp: 16, engine: 'GPU PT (>200k tris cap)', ms: Math.round(performance.now() - t0), ok: true });
+        const r = await pt.render({ engine: 'webgpu', samples: 16, scale: 0.5, denoise: true });
+        out.stills.push({ scene: 'High-Poly >220k tris', res: r.width + 'x' + r.height, spp: 16, engine: 'WebGPU Cycles X (>220k tris)', ms: Math.round(performance.now() - t0), ok: true });
       } catch (e) {
-        out.stills.push({ scene: 'High-Poly >220k tris', res: '256x192', spp: 16, engine: 'GPU PT (>200k tris cap)', ms: Math.round(performance.now() - t0), ok: false, error: e.message });
+        out.stills.push({ scene: 'High-Poly >220k tris', res: '256x192', spp: 16, engine: 'WebGPU Cycles X (>220k tris)', ms: Math.round(performance.now() - t0), ok: false, error: e.message });
       }
     }
 

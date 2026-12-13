@@ -1165,6 +1165,7 @@ export class SceneManager extends EventEmitter {
    */
   executeCommand(command) {
     if (!command) return;
+    if (!command.timestamp) command.timestamp = Date.now();
     if (Array.isArray(this._batchStack) && this._batchStack.length > 0) {
       this._batchStack[this._batchStack.length - 1].commands.push(command);
       return;
@@ -1186,6 +1187,8 @@ export class SceneManager extends EventEmitter {
     this.emit('historyChanged', {
       action: 'execute',
       command,
+      domain: command.domain || null,
+      timestamp: command.timestamp,
       canUndo: this.canUndo(),
       canRedo: this.canRedo(),
       lastAction: command.description
@@ -1204,7 +1207,9 @@ export class SceneManager extends EventEmitter {
    * Identical bookkeeping/eviction to executeCommand without re-calling execute().
    */
   recordExecutedCommand(command) {
-    if (command) this.executeCommand(command);
+    if (!command) return;
+    if (!command.timestamp) command.timestamp = Date.now();
+    this.executeCommand(command);
   }
 
   _createDisposeContext({ clearingScene = false } = {}) {
@@ -1712,11 +1717,9 @@ export class SceneManager extends EventEmitter {
         }
       }
 
-      if (typeof cmd.dispose === 'function') {
-        try {
-          cmd.dispose(activeCtx);
-        } catch (_) {}
-      }
+      try {
+        cmd?.dispose?.(activeCtx);
+      } catch (_) {}
     }
   }
 
@@ -1794,6 +1797,7 @@ export class SceneManager extends EventEmitter {
     if (dropped.length > 0) {
       this._disposeEvictedCommands(dropped, ctx);
     }
+    this.revision += 1;
     this.emit('historyChanged', { action: 'clear', command: null, canUndo: false, canRedo: false, lastAction: null });
   }
 

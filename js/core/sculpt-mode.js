@@ -35,6 +35,7 @@ export class SculptCommand {
     this.newPositions = new Float32Array(newPositions);
     this.onUpdate = onUpdate;
     this.description = 'Sculpt Stroke';
+    this.domain = 'sculpt';
     this.bytes = this.oldPositions.byteLength + this.newPositions.byteLength;
   }
 
@@ -71,6 +72,7 @@ export class SculptMaskCommand {
     this.newMask = new Float32Array(newMask);
     this.onUpdate = onUpdate;
     this.description = description;
+    this.domain = 'sculpt';
     this.bytes = this.oldMask.byteLength + this.newMask.byteLength;
   }
 
@@ -102,6 +104,7 @@ export class SculptRemeshCommand {
     this.newMask = newMask ? new Float32Array(newMask) : null;
     this.onUpdate = onUpdate;
     this.description = 'Sculpt Voxel Remesh';
+    this.domain = 'sculpt';
     const oldBytes = oldGeometry?.attributes?.position?.array?.byteLength || 0;
     const newBytes = newGeometry?.attributes?.position?.array?.byteLength || 0;
     this.bytes = oldBytes + newBytes + (this.oldMask?.byteLength || 0) + (this.newMask?.byteLength || 0);
@@ -442,6 +445,7 @@ export class SculptMode {
         (m) => this._onHistoryMaskUpdate(m),
         'Clear Sculpt Mask'
       );
+      cmd.domain = 'sculpt';
       this.sceneManager.executeCommand(cmd);
     }
 
@@ -474,6 +478,7 @@ export class SculptMode {
         (m) => this._onHistoryMaskUpdate(m),
         'Invert Sculpt Mask'
       );
+      cmd.domain = 'sculpt';
       this.sceneManager.executeCommand(cmd);
     }
 
@@ -561,6 +566,7 @@ export class SculptMode {
         newMask,
         (m) => this._onHistoryGeometryUpdate(m)
       );
+      cmd.domain = 'sculpt';
       this.sceneManager.executeCommand(cmd);
     }
 
@@ -691,18 +697,18 @@ export class SculptMode {
     if (options.recordUndo && this.sceneManager && (modified > 0 || dyntopoChangedThisStroke)) {
       if (effectiveBrush === 'mask') {
         const afterMask = mesh.userData.sculptMask;
-        this.sceneManager.executeCommand(
-          new SculptMaskCommand(mesh, maskBeforeUndo, afterMask, (m) => this._onHistoryMaskUpdate(m))
-        );
+        const cmd = new SculptMaskCommand(mesh, maskBeforeUndo, afterMask, (m) => this._onHistoryMaskUpdate(m));
+        cmd.domain = 'sculpt';
+        this.sceneManager.executeCommand(cmd);
       } else if (dyntopoChangedThisStroke && geomBeforeDyntopo) {
-        this.sceneManager.executeCommand(
-          new SculptRemeshCommand(mesh, geomBeforeDyntopo, activeGeom, maskBeforeUndo, mesh.userData?.sculptMask, (m) => this._onHistoryGeometryUpdate(m))
-        );
+        const cmd = new SculptRemeshCommand(mesh, geomBeforeDyntopo, activeGeom, maskBeforeUndo, mesh.userData?.sculptMask, (m) => this._onHistoryGeometryUpdate(m));
+        cmd.domain = 'sculpt';
+        this.sceneManager.executeCommand(cmd);
       } else {
         geomBeforeDyntopo?.dispose?.();
-        this.sceneManager.executeCommand(
-          new SculptCommand(mesh, posBeforeUndo, activeGeom.attributes.position.array, (m) => this._onHistoryMeshUpdate(m))
-        );
+        const cmd = new SculptCommand(mesh, posBeforeUndo, activeGeom.attributes.position.array, (m) => this._onHistoryMeshUpdate(m));
+        cmd.domain = 'sculpt';
+        this.sceneManager.executeCommand(cmd);
       }
     } else {
       geomBeforeDyntopo?.dispose?.();
@@ -737,7 +743,8 @@ export class SculptMode {
 
     const rawCandidates = explicitCandidates || this._collectCandidateVertices(geom, center, localRadius);
     let candidates = rawCandidates;
-    let symActive = Boolean(symmetryX);
+    const symRequested = Boolean(symmetryX);
+    let symActive = symRequested;
     let symSign = 0;
 
     if (symActive) {
@@ -760,6 +767,17 @@ export class SculptMode {
         candidates = filt;
       }
     }
+
+    const pinSymmetryPlane = (candList) => {
+      if (!symRequested || !this._symPlaneMask) return;
+      const len = candList ? candList.length : vertCount;
+      for (let i = 0; i < len; i++) {
+        const vi = candList ? candList[i] : i;
+        if (this._symPlaneMask[vi]) {
+          positions[vi * 3] = 0;
+        }
+      }
+    };
 
     let modified = 0;
 
@@ -812,7 +830,8 @@ export class SculptMode {
       }
     } else if (modified > 0) {
       this._syncWeldedPositions(positions, candidates);
-      posAttr.needsUpdate = true;
+      pinSymmetryPlane(candidates);
+      this._markAttrUpdateRange(posAttr, candidates, 3);
       this._updateLocalNormals(geom, candidates);
     }
 
@@ -880,7 +899,8 @@ export class SculptMode {
           this._syncMaskColors(geom, mask, mCandidates);
         } else {
           this._syncWeldedPositions(positions, mCandidates);
-          posAttr.needsUpdate = true;
+          pinSymmetryPlane(mCandidates);
+          this._markAttrUpdateRange(posAttr, mCandidates, 3);
           this._updateLocalNormals(geom, mCandidates);
         }
       }
@@ -975,8 +995,10 @@ export class SculptMode {
     const coordMap = new Map();
     this._weldGroupOf = new Int32Array(vertCount).fill(-1);
     this._weldGroups = [];
+    this._symPlaneMask = new Uint8Array(vertCount);
 
     for (let i = 0; i < vertCount; i++) {
+      if (Math.abs(pos[i * 3]) <= 1e-4) this._symPlaneMask[i] = 1;
       const qx = Math.round(pos[i * 3] * WELD_QUANT_SCALE);
       const qy = Math.round(pos[i * 3 + 1] * WELD_QUANT_SCALE);
       const qz = Math.round(pos[i * 3 + 2] * WELD_QUANT_SCALE);
@@ -1261,7 +1283,24 @@ export class SculptMode {
       }
     }
 
-    if (normAttr) normAttr.needsUpdate = true;
+    if (normAttr) this._markAttrUpdateRange(normAttr, touchedList, 3);
+  }
+
+  _markAttrUpdateRange(attr, indices, itemSize = 3) {
+    if (!attr) return;
+    if (indices && indices.length > 0 && typeof attr.addUpdateRange === 'function') {
+      let minIdx = Infinity;
+      let maxIdx = -1;
+      for (let i = 0; i < indices.length; i++) {
+        const vi = indices[i];
+        if (vi < minIdx) minIdx = vi;
+        if (vi > maxIdx) maxIdx = vi;
+      }
+      if (maxIdx >= minIdx && Number.isFinite(minIdx)) {
+        attr.addUpdateRange(minIdx * itemSize, (maxIdx - minIdx + 1) * itemSize);
+      }
+    }
+    attr.needsUpdate = true;
   }
 
   _syncWeldedPositions(positions, candidates) {
@@ -1580,7 +1619,7 @@ export class SculptMode {
           break;
         }
         case 'smooth': {
-          const t = Math.min(1, Math.max(0, w * strength * 0.4));
+          const t = Math.min(0.85, Math.max(0, w * strength * 0.55));
           positions[b] += (avgX - rx) * t;
           positions[b + 1] += (avgY - ry) * t;
           positions[b + 2] += (avgZ - rz) * t;
@@ -1841,38 +1880,38 @@ export class SculptMode {
       if (effectiveBrush === 'mask') {
         const endMask = this.targetMesh.userData?.sculptMask;
         if (this.sceneManager && this._strokeStartMask && endMask) {
-          this.sceneManager.executeCommand(
-            new SculptMaskCommand(
-              this.targetMesh,
-              this._strokeStartMask,
-              endMask,
-              (m) => this._onHistoryMaskUpdate(m)
-            )
+          const cmd = new SculptMaskCommand(
+            this.targetMesh,
+            this._strokeStartMask,
+            endMask,
+            (m) => this._onHistoryMaskUpdate(m)
           );
+          cmd.domain = 'sculpt';
+          this.sceneManager.executeCommand(cmd);
         }
       } else if (this._dyntopoTopologyChanged && this._strokeStartGeometry && this.sceneManager) {
-        this.sceneManager.executeCommand(
-          new SculptRemeshCommand(
-            this.targetMesh,
-            this._strokeStartGeometry,
-            this.targetMesh.geometry,
-            this._strokeStartMask,
-            this.targetMesh.userData?.sculptMask,
-            (m) => this._onHistoryGeometryUpdate(m)
-          )
+        const cmd = new SculptRemeshCommand(
+          this.targetMesh,
+          this._strokeStartGeometry,
+          this.targetMesh.geometry,
+          this._strokeStartMask,
+          this.targetMesh.userData?.sculptMask,
+          (m) => this._onHistoryGeometryUpdate(m)
         );
+        cmd.domain = 'sculpt';
+        this.sceneManager.executeCommand(cmd);
       } else {
         this._strokeStartGeometry?.dispose?.();
         const endPositions = this.targetMesh.geometry.attributes.position.array;
         if (this.sceneManager && this._strokeStartPositions) {
-          this.sceneManager.executeCommand(
-            new SculptCommand(
-              this.targetMesh,
-              this._strokeStartPositions,
-              endPositions,
-              (m) => this._onHistoryMeshUpdate(m)
-            )
+          const cmd = new SculptCommand(
+            this.targetMesh,
+            this._strokeStartPositions,
+            endPositions,
+            (m) => this._onHistoryMeshUpdate(m)
           );
+          cmd.domain = 'sculpt';
+          this.sceneManager.executeCommand(cmd);
         }
       }
       this._syncMultiresDeltas(this.targetMesh);

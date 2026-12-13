@@ -306,12 +306,36 @@ export function syncVertexGroupsFromSkinAttributes(mesh) {
     : [];
 
   const boneGroups = bones.map((b) => ({ name: b.name, lock: false, entries: {} }));
-  for (let i = 0; i < vertCount; i++) {
-    for (let s = 0; s < 4; s++) {
-      const bi = Math.round(idxAttr.getComponent(i, s));
-      const w = wAttr.getComponent(i, s);
-      if (bi >= 0 && bi < boneGroups.length && w > 1e-5) {
-        boneGroups[bi].entries[i] = Number(w.toFixed(5));
+  const numBones = boneGroups.length;
+  const direct = !wAttr.normalized && !idxAttr.isInterleavedBufferAttribute && !wAttr.isInterleavedBufferAttribute
+    && idxAttr.itemSize === 4 && wAttr.itemSize === 4
+    && idxAttr.array && wAttr.array;
+
+  if (direct) {
+    const idxArr = idxAttr.array;
+    const wArr = wAttr.array;
+    for (let i = 0; i < vertCount; i++) {
+      const base = i * 4;
+      for (let s = 0; s < 4; s++) {
+        const w = wArr[base + s];
+        if (w > 1e-5) {
+          const bi = Math.round(idxArr[base + s]);
+          if (bi >= 0 && bi < numBones) {
+            boneGroups[bi].entries[i] = Math.round(w * 100000) / 100000;
+          }
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < vertCount; i++) {
+      for (let s = 0; s < 4; s++) {
+        const w = wAttr.getComponent(i, s);
+        if (w > 1e-5) {
+          const bi = Math.round(idxAttr.getComponent(i, s));
+          if (bi >= 0 && bi < numBones) {
+            boneGroups[bi].entries[i] = Math.round(w * 100000) / 100000;
+          }
+        }
       }
     }
   }

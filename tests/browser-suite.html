@@ -99,8 +99,6 @@
           modifiers: window.modifiers || window.Modifiers,
           simulationManager: window.simulationManager,
           sculptMode: window.sculptMode,
-          stemTutor: window.stemTutor,
-          setViewportMode: (mode) => window.stemTutor?._switchModeSafely?.(mode) || false,
           setEditSelectionMode: (mode) => window.editMode?.setMode?.(mode) || false,
         });
       })()`);
@@ -1136,15 +1134,15 @@
         },
       },
       {
-        name: 'Project JSON: round-trip nhân vật skinned (Michelle) dưới giới hạn 8 MB',
+        name: 'Project JSON: round-trip nhân vật skinned (Mannequin_CC0) dưới giới hạn 10 MB',
         async run(win) {
           await reset(win);
-          const root = await win.app.exporter.importGLTF('/models/Michelle.glb');
+          const root = await win.app.exporter.importGLTF('/models/Mannequin_CC0.glb');
           await sleep(300);
-          let before = { bones: 0, maps: 0, clips: root.animations?.length || 0 };
-          root.traverse((o) => { if (o.isBone) before.bones += 1; if (o.material?.map) before.maps += 1; });
+          let before = { skinned: 0, bones: 0, maps: 0, clips: root.animations?.length || 0 };
+          root.traverse((o) => { if (o.isSkinnedMesh) before.skinned += 1; if (o.isBone) before.bones += 1; if (o.material?.map) before.maps += 1; });
           const json = win.app.exporter.exportProjectJSON({ download: false });
-          if (json.length > 8 * 1024 * 1024) throw new Error(`JSON ${(json.length / 1048576).toFixed(1)} MB > 8 MB`);
+          if (json.length > 10 * 1024 * 1024) throw new Error(`JSON ${(json.length / 1048576).toFixed(1)} MB > 10 MB`);
           await win.app.exporter.importProjectJSON(json);
           await sleep(300);
           const loaded = win.sceneManager.getAllObjects()[0];
@@ -1155,100 +1153,11 @@
             if (o.material?.map) after.maps += 1;
             if (Array.isArray(o.animations)) after.clips += o.animations.length;
           });
-          if (after.skinned !== 1) throw new Error(`skinned=${after.skinned}`);
+          if (after.skinned < 1 || after.skinned !== before.skinned) throw new Error(`skinned ${before.skinned} → ${after.skinned}`);
           if (after.bones !== before.bones) throw new Error(`bones ${before.bones} → ${after.bones}`);
           if (after.maps < before.maps) throw new Error('texture map bị mất');
           if (after.clips < before.clips) throw new Error(`clips ${before.clips} → ${after.clips}`);
           return `${(json.length / 1048576).toFixed(2)} MB · ${after.bones} xương · map + ${after.clips} clip`;
-        },
-      },
-      {
-        name: 'STEM Tutor 1-1: Con trỏ không chắn UI, Model AI điều khiển (askAICoach / studio.tutor), giọng 1.2x & chấm hình học 100/100',
-        async run(win) {
-          await reset(win);
-          const tutor = win.stemTutor || win.app?.stemTutor;
-          if (!tutor) throw new Error('stemTutor chưa được khởi tạo');
-          const host = win.document.getElementById('stem-avatar-host');
-          if (!host) throw new Error('Thiếu #stem-avatar-host trên DOM');
-
-          tutor.startLesson('lesson-01-primitives', { loadStarter: true, speak: true, guided: true });
-          const step0 = tutor.goToStep(0, { speak: true }); // Bước điều hướng khung nhìn
-          if (!step0 || step0.targetSelector !== '#viewport-canvas-host') throw new Error('Bước 1 phải chỉ vào khung nhìn 3D');
-          if (tutor.avatarPosition.overlapsTarget) throw new Error('Con trỏ Giáo viên bị đè lên khung nhìn');
-          if (host.dataset.pointer !== 'none' && !host.classList.contains('pass-through')) throw new Error('Con trỏ phải bật pass-through (pointer-events: none) khi chỉ vào nút');
-
-          const posMenu = { ...tutor.avatarPosition };
-          tutor.goToStep(3, { speak: true }); // Bay tới #outliner-panel
-          const posOutliner = { ...tutor.avatarPosition };
-          if (posMenu.x === posOutliner.x && posMenu.y === posOutliner.y) {
-            throw new Error('Icon Agent không thay đổi tọa độ khi bay từ #menu-add sang #outliner-panel');
-          }
-
-          // Kiểm tra Model AI / studio.tutor điều khiển trực tiếp giao diện (hỗ trợ cả Cloud AI thật /api/ai/chat lẫn Built-in Coach)
-          win.studio.addCube({ name: 'Khoi_Kiem_Thu_AI', x: 0, y: 1, z: 0 });
-          const aiRes = await tutor.askAICoach('Chỉ tôi cách đùn khối Extrude (#btn-edit-extrude) trong Edit Mode', { speak: false });
-          if (!aiRes || !aiRes.ok || !aiRes.target || aiRes.avatarPosition?.overlapsTarget) {
-            throw new Error(`askAICoach lỗi hoặc đè lên nút: ${JSON.stringify(aiRes)}`);
-          }
-          const directRes = tutor.moveToTarget('#btn-edit-extrude', { openBubble: true, speak: false });
-          if (!directRes || !directRes.found || directRes.overlapsTarget) {
-            throw new Error('studio.tutor.pointAt(#btn-edit-extrude) bị lỗi hoặc đè lên nút');
-          }
-
-          // Kiểm tra làm mẫu Bài 2 (Box Modeling Inset + Extrude thực tế trên BufferGeometry) và chấm điểm 100/100
-          tutor.startLesson('lesson-02-materials-lights', { loadStarter: false, speak: false, guided: false });
-          await tutor.runLessonDemo({ speak: false });
-          const grade = tutor.gradeCurrentLesson({ speak: false });
-          if (!grade || grade.score !== 100 || !grade.passed) {
-            throw new Error(`Điểm chấm tự động Bài 2=${grade?.score}, kỳ vọng 100/100`);
-          }
-          tutor.setBubbleOpen(false);
-          tutor.stopSpeaking();
-          tutor.parkAvatar();
-          return `Zero-overlap (${posMenu.x},${posMenu.y})→(${posOutliner.x},${posOutliner.y}) · AI Coach Extrude OK · Chấm ${grade.score}/100`;
-        },
-      },
-      {
-        name: 'STEM Live Voice: tiếng TTS không chạy prev_step, lệnh thật sau echo guard vẫn hoạt động',
-        async run(win) {
-          return win.eval(`(async () => {
-            const { VoiceWakeCoordinator } = await import('/js/ai/voice-wake-router.js');
-            class FakeRecognition {
-              start() { this.onstart?.(); }
-              abort() { this.onend?.(); }
-              emit(text, isFinal = true) {
-                this.onresult?.({ resultIndex: 0, results: [{ 0: { transcript: text }, isFinal, length: 1 }] });
-              }
-            }
-            const fake = new FakeRecognition();
-            const commands = [];
-            let bargeIns = 0;
-            const coord = new VoiceWakeCoordinator({
-              recognitionFactory: () => fake,
-              silenceMs: 12,
-              onCommand: (decision) => commands.push(decision.command),
-              onBargeIn: () => { bargeIns += 1; }
-            });
-            coord.startDirectMode('stem');
-            coord.session.echoGuardMs = 30;
-            coord.notifyAssistantSpeaking('Bạn đã đi qua trọn bộ 4 bước. Có thể bấm Trước, Tiếp để xem lại từng bước hoặc hỏi thêm câu mới!');
-            fake.emit('quay lại', true);
-            await new Promise(resolve => setTimeout(resolve, 40));
-            const during = { commands: [...commands], bargeIns, state: coord.session.state };
-            coord.notifyAssistantIdle();
-            await new Promise(resolve => setTimeout(resolve, 45));
-            fake.emit('quay lại', true);
-            await new Promise(resolve => setTimeout(resolve, 40));
-            const after = { commands: [...commands], state: coord.session.state };
-            coord.stopAll();
-            if (during.commands.length || during.bargeIns || during.state !== 'speaking') {
-              throw new Error('Tiếng TTS đã điều khiển walkthrough: ' + JSON.stringify(during));
-            }
-            if (after.commands.length !== 1 || after.commands[0] !== 'prev_step') {
-              throw new Error('Lệnh quay lại thật bị chặn: ' + JSON.stringify(after));
-            }
-            return 'TTS echo blocked · barge-in=0 · real prev_step OK';
-          })()`);
         },
       },
       {
@@ -1890,9 +1799,9 @@
           const runtime = await createCopilotRuntime(win);
           try {
             const undoBefore = sm.undoStack.length;
-            const execution = await runtime.execute("studio.loadGLTF('/models/Soldier.glb', { name: 'CopilotSoldier', x: 3, y: 0, z: 0 });");
+            const execution = await runtime.execute("studio.loadGLTF('/assets/characters/CesiumMan.glb', { name: 'CopilotCharacter', x: 3, y: 0, z: 0 });");
             await frames(win, 2);
-            const root = sm.findObjectByName('CopilotSoldier');
+            const root = sm.findObjectByName('CopilotCharacter');
             if (!root || root.position.x !== 3) throw new Error(`Không adopt được root GLB: ${JSON.stringify({ objects: describeTrackedObjects(sm), newObjects: execution.newObjects.map((object) => ({ name: object.name, type: object.type, uuid: object.uuid })) })}`);
             const skinned = [];
             const textures = new Set();
@@ -1904,16 +1813,16 @@
               }
             });
             if (!skinned.length) throw new Error('GLB mất SkinnedMesh/skeleton sau khi qua Worker');
-            if (textures.size < 2) throw new Error(`GLB mất texture (${textures.size})`);
+            if (textures.size < 1) throw new Error(`GLB mất texture (${textures.size})`);
             if (!root.animations?.length) throw new Error('GLB mất AnimationClip');
             if (sm.undoStack.length !== undoBefore + 1) throw new Error('Asset adoption không tạo đúng một bước undo');
             sm.undo();
             await frames(win, 2);
-            if (sm.findObjectByName('CopilotSoldier')) throw new Error('Undo không xoá asset root');
+            if (sm.findObjectByName('CopilotCharacter')) throw new Error('Undo không xoá asset root');
             sm.redo();
             await frames(win, 2);
-            const restored = sm.findObjectByName('CopilotSoldier');
-            if (restored !== root || !root.animations?.length || textures.size < 2) throw new Error('Redo không khôi phục asset nguyên trạng');
+            const restored = sm.findObjectByName('CopilotCharacter');
+            if (restored !== root || !root.animations?.length || textures.size < 1) throw new Error('Redo không khôi phục asset nguyên trạng');
             return `${skinned.length} skinned · ${textures.size} textures · ${root.animations.length} clips · undo/redo OK`;
           } finally {
             runtime.stop();
@@ -2121,11 +2030,17 @@
       return payload;
     }
 
-    window.runBrowserSuite = runSuite;
-    iframe.addEventListener('load', () => {
-      // Give the studio a moment to boot its async subsystems.
+    let suiteStarted = false;
+    const startSuiteOnce = () => {
+      if (suiteStarted) return;
+      suiteStarted = true;
       setTimeout(() => { runSuite(); }, 300);
-    }, { once: false });
+    };
+    window.runBrowserSuite = runSuite;
+    iframe.addEventListener('load', startSuiteOnce, { once: false });
+    if (iframe.contentDocument?.readyState === 'complete' && iframe.contentWindow?.location?.pathname !== 'about:blank') {
+      startSuiteOnce();
+    }
   </script>
 </body>
 </html>

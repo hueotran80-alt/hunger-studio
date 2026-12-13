@@ -9,7 +9,14 @@
       "three": "../vendor/three/three.module.js",
       "three/addons/": "../vendor/three/addons/",
       "three-mesh-bvh": "../vendor/three-mesh-bvh/index.module.js",
-      "three-bvh-csg": "../vendor/three-bvh-csg/index.module.js"
+      "three-bvh-csg": "../vendor/three-bvh-csg/index.module.js",
+      "manifold-3d": "../vendor/manifold-3d/manifold.js",
+      "@nasedkinpv/opensubdiv-wasm": "../vendor/opensubdiv/opensubdiv.mjs",
+      "xatlas-wasm": "../vendor/xatlas/index.mjs",
+      "meshoptimizer": "../vendor/meshoptimizer/index.js",
+      "meshoptimizer/decoder": "../vendor/meshoptimizer/meshopt_decoder.mjs",
+      "meshoptimizer/encoder": "../vendor/meshoptimizer/meshopt_encoder.js",
+      "meshoptimizer/simplifier": "../vendor/meshoptimizer/meshopt_simplifier.js"
     }
   }
   </script>
@@ -34,7 +41,11 @@
     import { MeshBVH } from 'three-mesh-bvh';
     import { ensureBVH, ensureBVHAsync, disposeBVH } from '../js/core/bvh-accelerator.js';
     import { performBoolean, performBooleanAsync } from '../js/core/modifiers.js';
-    import { buildBVHInWorker, geometryWorkerAvailable, disposeGeometryWorker, triangleCount, runModifierStack } from '../js/core/geometry-worker-client.js';
+    import { initManifold } from '../js/core/geometry/manifold-adapter.js';
+    import {
+      buildBVHInWorker, geometryWorkerAvailable, disposeGeometryWorker,
+      triangleCount, runModifierStack, unwrapInWorker, simplifyInWorker
+    } from '../js/core/geometry-worker-client.js';
     import { encodeGeometry } from '../js/core/geometry/geometry-codec.js';
 
     const results = [];
@@ -107,6 +118,7 @@
     });
 
     await test('performBooleanAsync (worker) khớp performBoolean (CPU)', async () => {
+      await initManifold();
       const mk = (x) => { const m = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2, 24, 24, 24), new THREE.MeshBasicMaterial()); m.position.x = x; m.updateMatrixWorld(true); return m; };
       const a = mk(0), b = mk(1);
       const cpu = performBoolean(a, b, 'difference');
@@ -193,6 +205,21 @@
       if (!res2.ok) throw new Error('request 2 thất bại');
       geom1.dispose(); geom2.dispose();
       return 'p1 bị huỷ khi p2 cùng key gửi đi; p2 thành công';
+    });
+
+    await test('unwrapInWorker (xatlas WASM) + simplifyInWorker (meshopt WASM)', async () => {
+      const sphere = new THREE.SphereGeometry(1, 24, 16);
+      const unwrapped = await unwrapInWorker(sphere, { padding: 2 });
+      if (!unwrapped?.ok || !unwrapped.out?.uv || !unwrapped.meta?.chartCount) {
+        throw new Error('unwrapInWorker failed to return chart UVs');
+      }
+      const simplified = await simplifyInWorker(sphere, { targetRatio: 0.4 });
+      if (!simplified?.position || !simplified?.index || simplified.index.length >= sphere.index.count) {
+        throw new Error('simplifyInWorker failed to decimate');
+      }
+      const msg = `xatlas ${unwrapped.meta.chartCount} charts · meshopt ${sphere.index.count / 3}->${simplified.index.length / 3} tris`;
+      sphere.dispose();
+      return msg;
     });
 
     disposeGeometryWorker();

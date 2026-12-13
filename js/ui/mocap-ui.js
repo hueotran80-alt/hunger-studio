@@ -21,6 +21,7 @@ import { closestFrameIndexByTime, POSE_BONE_CONNECTIONS } from '../animation/moc
 import { MocapRetargeter } from '../animation/mocap-retargeter.js';
 import { BrowserMocapEngine } from '../animation/browser-mocap.js';
 import { initMocapKernel } from '../animation/mocap-kernel-bridge.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { shouldBlockViewportShortcut } from '../core/interaction-guard.js';
 import { listMotionTemplates, getMotionTemplate } from '../animation/motion-templates.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
@@ -129,7 +130,7 @@ export class MocapUI {
         <!-- RIGHT: Controls, AI Tracking, Retargeting Parameters -->
         <div class="mocap-controls-panel">
 
-          <!-- Quick Start Templates: Unity Humanoid, VRM / VTuber, TikTok Dance -->
+          <!-- Quick Start Templates: Unity Humanoid, VRM / VTuber, Vertical 9:16 -->
           <div class="mocap-template-bar" id="mocap-template-bar" role="group" aria-label="Hunger Motion Templates">
             ${listMotionTemplates().map((tpl) => `
               <button type="button" class="mocap-tpl-card" data-template="${tpl.id}" title="${tpl.tagline}">
@@ -385,7 +386,7 @@ export class MocapUI {
                     <option value="video">Match Source Aspect Ratio</option>
                     <option value="1280x720" selected>1280 × 720 (HD)</option>
                     <option value="1920x1080">1920 × 1080 (Full HD)</option>
-                    <option value="1080x1920">1080 × 1920 (TikTok 9:16)</option>
+                    <option value="1080x1920">1080 × 1920 (Vertical 9:16)</option>
                   </select>
                 </div>
                 <div>
@@ -458,15 +459,15 @@ export class MocapUI {
               </div>
 
               <div class="mp-row" style="margin-top: 6px; gap: 6px;">
-                <button id="btn-mocap-export-glb" class="mp-btn" style="flex: 1;" title="Export character mesh, armature, and mocap AnimationClip into a single .glb file (Blender, Unity, Godot compatible)">⬇ Export GLB</button>
-                <button id="btn-mocap-export-bvh" class="mp-btn" style="flex: 1;" title="Export skeletal motion hierarchy + unwrapped ZXY Euler keyframes as a standard .bvh file (Blender, Maya, Unreal compatible)">⬇ Export BVH</button>
-                <button id="btn-mocap-export-fbx" class="mp-btn" style="flex: 1;" title="Export skeletal hierarchy + ZYX Euler keyframes as Binary FBX 7.4 (.fbx) for Blender, Unity, Maya, Unreal">⬇ Export FBX</button>
+                <button id="btn-mocap-export-glb" class="mp-btn" style="flex: 1;" title="Export character mesh, armature, and mocap AnimationClip into a single .glb file (Blender, Unity, Godot compatible)">Export GLB</button>
+                <button id="btn-mocap-export-bvh" class="mp-btn" style="flex: 1;" title="Export skeletal motion hierarchy + unwrapped ZXY Euler keyframes as a standard .bvh file (Blender, Maya, Unreal compatible)">Export BVH</button>
+                <button id="btn-mocap-export-fbx" class="mp-btn" style="flex: 1;" title="Export skeletal hierarchy + ZYX Euler keyframes as Binary FBX 7.4 (.fbx) for Blender, Unity, Maya, Unreal">Export FBX</button>
               </div>
               <div id="mocap-export-status" class="mp-hint">Exports self-contained .glb (mesh + skeleton + clip), .bvh, or ASCII FBX 7.4 animation.</div>
 
               <div class="mp-progress"><div id="mocap-render-progress"></div></div>
               <div id="mocap-render-status" class="mp-hint">Not rendered yet. Records the full applied 3D motion clip.</div>
-              <a id="mocap-render-download" class="mp-download" style="display: none;" download>⬇ Download Rendered Video</a>
+              <a id="mocap-render-download" class="mp-download" style="display: none;" download>Download Rendered Video</a>
             </div>
           </div>
 
@@ -701,7 +702,7 @@ export class MocapUI {
     loadMichelleBtn?.addEventListener('click', () => this._loadPresetCharacter('models/Mannequin_CC0.glb', 'Mannequin_CC0'));
     loadSoldierBtn?.addEventListener('click', () => this._loadPresetCharacter('models/Bot_CC0.glb', 'Bot_CC0'));
 
-    // 3 Curated Motion Templates (Unity Humanoid, VRM / VTuber, TikTok Dance 9:16)
+    // 3 Curated Motion Templates (Unity Humanoid, VRM / VTuber, Vertical 9:16)
     this.container?.querySelectorAll('.mocap-tpl-card[data-template]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tplId = btn.getAttribute('data-template');
@@ -1361,7 +1362,7 @@ export class MocapUI {
       if (editor.enabled) {
         editor.enable(false);
         editor.disposeHandles();
-        if (btn) { btn.textContent = '✏️ Enable Bone Edit'; btn.style.background = '#1f6f8b'; }
+        if (btn) { btn.textContent = 'Enable Bone Edit'; btn.style.background = '#1f6f8b'; }
         if (statusEl) { statusEl.textContent = 'Off'; statusEl.style.color = '#666'; }
         this._log('Manual bone editing disabled.', '#888');
         return;
@@ -1386,7 +1387,7 @@ export class MocapUI {
       }
 
       this._fillJointList(editor);
-      if (btn) { btn.textContent = '⏹ Disable Bone Edit'; btn.style.background = '#c0392b'; }
+      if (btn) { btn.textContent = 'Disable Bone Edit'; btn.style.background = '#c0392b'; }
       if (statusEl) { statusEl.textContent = `Editing: ${target.name}`; statusEl.style.color = '#2ecc71'; }
       this._log(`✏️ Enabled manual bone editing for "${target.name}".`, '#00b4ff');
     } catch (err) {
@@ -2167,7 +2168,8 @@ export class MocapUI {
       }
       return true;
     } else {
-      this._log(`❌ Retarget Error: ${result.error}`, '#e74c3c');
+      const errMsg = result?.error || 'mocap_kernel.wasm retargeting failed.';
+      this._log(`❌ Retarget Error: ${errMsg}`, '#e74c3c');
       return false;
     }
   }
@@ -2885,7 +2887,7 @@ export class MocapUI {
       this._isRendering = false;
       if (renderBtn) {
         renderBtn.disabled = false;
-        renderBtn.textContent = '🎬 Render Full 3D Clip';
+        renderBtn.textContent = 'Render Full 3D Clip';
         renderBtn.style.opacity = '1';
       }
     }
@@ -3122,7 +3124,7 @@ export class MocapUI {
       restoreViewport();
       if (renderBtn) {
         renderBtn.disabled = false;
-        renderBtn.textContent = '🎬 Render Full 3D Clip';
+        renderBtn.textContent = 'Render Full 3D Clip';
         renderBtn.style.opacity = '1';
       }
       this._log(`❌ Failed to create capture stream: ${e.message}`, '#e74c3c');
@@ -3158,7 +3160,7 @@ export class MocapUI {
 
         if (renderBtn) {
           renderBtn.disabled = false;
-          renderBtn.textContent = '🎬 Render Full 3D Clip';
+          renderBtn.textContent = 'Render Full 3D Clip';
           renderBtn.style.opacity = '1';
         }
 
@@ -3421,11 +3423,13 @@ export class MocapUI {
         const res = await exporter.importUniversal(file, { select: false });
         imported = res?.object || res?.scene || res || null;
       } else if (ext === 'glb' || ext === 'gltf' || ext === 'vrm') {
-        const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
         const blobUrl = URL.createObjectURL(file);
         try {
-          const gltf = await new GLTFLoader().loadAsync(blobUrl);
-          imported = gltf.scene || gltf.scenes?.[0] || null;
+          const { root } = await withGLTFLoader(async (loader) => {
+            const gltf = await loader.loadAsync(blobUrl);
+            return finalizeLoadedGLTF(gltf);
+          });
+          imported = root;
           if (imported && sm) sm.addObject(imported);
         } finally {
           URL.revokeObjectURL(blobUrl);
@@ -3578,72 +3582,63 @@ export class MocapUI {
     return res;
   }
 
-  _loadPresetCharacter(url, defaultName, { autoApply = true } = {}) {
+  async _loadPresetCharacter(url, defaultName, { autoApply = true } = {}) {
     this._log(`Loading 3D rigged character: ${defaultName} (${url})...`, '#3498db');
     const sm = this.app?.sceneManager || window.sceneManager;
     const engine = this.app?.engine || window.studioEngine;
 
-    return new Promise(async (resolve, reject) => {
-      try {
-        const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
-        const loader = new GLTFLoader();
-        const resolvedUrl = resolveCdnAssetUrl(url);
-        loader.load(resolvedUrl, async (gltf) => {
-          const root = gltf.scene;
-          root.name = defaultName;
-          root.position.set(0, 0, 0);
-          root.scale.set(1, 1, 1);
-
-          // Soldier_Human_Rigged.glb has its internal bind pose facing -Z (away from camera).
-          // Rotate root by 180° around Y so Soldier faces the camera (+Z) like Michelle.
-          if (/soldier/i.test(defaultName) || /soldier/i.test(url)) {
-            root.rotation.set(0, Math.PI, 0);
-          }
-          root.updateMatrixWorld(true);
-          MocapRetargeter.captureBindPose(root);
-
-          this._hideUntouchedDefaultCube();
-          if (sm) {
-            sm.addObject(root);
-            sm.setSelection([root]);
-          }
-          this.refreshTargetList();
-          const select = document.getElementById('mocap-target-character');
-          if (select) select.value = String(root.id);
-          this._updateRigDiagnostics(root);
-
-          // Auto-frame camera cleanly onto loaded character
-          const autoCam = document.getElementById('mocap-auto-camera')?.checked !== false;
-          if (autoCam) {
-            this.frameCameraToVideo({
-              target: root,
-              mode: this.mocapData ? undefined : 'three-quarter',
-              auto: true,
-              silent: true,
-            });
-          } else if (engine && engine.camera) {
-            engine.camera.position.set(0, 1.05, 2.5);
-            engine.camera.lookAt(0, 0.9, 0);
-            if (engine.controls) {
-              engine.controls.target.set(0, 0.9, 0);
-              engine.controls.update();
-            }
-          }
-
-          this._log(`✅ Successfully loaded ${defaultName} into 3D scene!`, '#2ecc71');
-          if (autoApply && this.mocapData) {
-            await this.applyRetargeting();
-          }
-          resolve(root);
-        }, undefined, (err) => {
-          this._log(`❌ Error loading model ${defaultName}: ${err}`, '#e74c3c');
-          reject(err);
-        });
-      } catch (e) {
-        this._log(`❌ Error initializing GLTFLoader: ${e}`, '#e74c3c');
-        reject(e);
+    try {
+      const resolvedUrl = resolveCdnAssetUrl(url);
+      const { root } = await withGLTFLoader(async (loader) => {
+        const gltf = await loader.loadAsync(resolvedUrl);
+        return finalizeLoadedGLTF(gltf);
+      });
+      if (!root) {
+        throw new Error(`No 3D scene found in ${defaultName}`);
       }
-    });
+      root.name = defaultName;
+      root.position.set(0, 0, 0);
+      root.scale.set(1, 1, 1);
+      root.updateMatrixWorld(true);
+      MocapRetargeter.captureBindPose(root);
+
+      this._hideUntouchedDefaultCube();
+      if (sm) {
+        sm.addObject(root);
+        sm.setSelection([root]);
+      }
+      this.refreshTargetList();
+      const select = document.getElementById('mocap-target-character');
+      if (select) select.value = String(root.id);
+      this._updateRigDiagnostics(root);
+
+      // Auto-frame camera cleanly onto loaded character
+      const autoCam = document.getElementById('mocap-auto-camera')?.checked !== false;
+      if (autoCam) {
+        this.frameCameraToVideo({
+          target: root,
+          mode: this.mocapData ? undefined : 'three-quarter',
+          auto: true,
+          silent: true,
+        });
+      } else if (engine && engine.camera) {
+        engine.camera.position.set(0, 1.05, 2.5);
+        engine.camera.lookAt(0, 0.9, 0);
+        if (engine.controls) {
+          engine.controls.target.set(0, 0.9, 0);
+          engine.controls.update();
+        }
+      }
+
+      this._log(`✅ Successfully loaded ${defaultName} into 3D scene!`, '#2ecc71');
+      if (autoApply && this.mocapData) {
+        await this.applyRetargeting();
+      }
+      return root;
+    } catch (err) {
+      this._log(`❌ Error loading model ${defaultName}: ${err}`, '#e74c3c');
+      throw err;
+    }
   }
 
   async _handleFileUpload(event) {

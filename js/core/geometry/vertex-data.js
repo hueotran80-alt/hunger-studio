@@ -1,0 +1,107 @@
+// The module worker has no import map. Use the same Three module as the page.
+import * as THREE from '../../../vendor/three/three.module.js';
+
+// Source indices are exact (xatlas xref or meshoptimizer). Copy storage values,
+// including interleaved offsets, without normalizing integer channels twice.
+export function remapAttribute(attr, sources) {
+  const { array, itemSize, normalized } = attr;
+  const stride = attr.data?.stride ?? itemSize;
+  const dst = new array.constructor(sources.length * itemSize);
+  for (let i = 0; i < sources.length; ++i) {
+    const start = sources[i] * stride + (attr.offset ?? 0);
+    for (let k = 0; k < itemSize; ++k) dst[i * itemSize + k] = array[start + k];
+  }
+  const out = new THREE.BufferAttribute(dst, itemSize, normalized);
+  out.name = attr.name;
+  return out;
+}
+
+export function remapVertexData(src, dst, sources, skipUV = false) {
+  for (const [name, attr] of Object.entries(src.attributes)) {
+    if (!skipUV || name !== 'uv') dst.setAttribute(name, remapAttribute(attr, sources));
+  }
+  for (const [name, list] of Object.entries(src.morphAttributes)) {
+    dst.morphAttributes[name] = list.map(a => remapAttribute(a, sources));
+  }
+  dst.morphTargetsRelative = src.morphTargetsRelative;
+}
+
+// Apply the exact OpenSubdiv stencils to the other channels by reusing the
+// initialized topology. Joint IDs are categorical: refine one scalar per bone,
+// keep the four largest contributions per vertex, then normalize.
+export function refineVertexData(src, dst, subMesh, sources, corners) {
+  const { skinIndex: joints, skinWeight: weights } = src.attributes;
+  const count = subMesh.getVertexCount();
+  const scratch = new Float32Array(sources.length * 3);
+  function refine(read) {
+    scratch.fill(0);
+    for (let i = 0; i < sources.length; i++) read(sources[i], i * 3);
+    subMesh.updatePositions(scratch);
+    return subMesh.getPositions();
+  }
+  const expand = a => corners ? remapAttribute(a, corners) : a;
+  function interpolate(attr) {
+    const out = new THREE.BufferAttribute(new Float32Array(count * attr.itemSize), attr.itemSize);
+    out.name = attr.name;
+    for (let start = 0; start < attr.itemSize; start += 3) {
+      const n = Math.min(3, attr.itemSize - start);
+      const values = refine((v, base) => {
+        for (let k = 0; k < n; ++k) scratch[base + k] = attr.getComponent(v, start + k);
+      });
+      for (let i = 0; i < count; ++i) {
+        for (let k = 0; k < n; ++k) out.array[i * attr.itemSize + start + k] = values[i * 3 + k];
+      }
+    }
+    return expand(out);
+  }
+
+  for (const [key, a] of Object.entries(src.attributes)) {
+    if (!['position', 'normal', 'uv', 'skinIndex', 'skinWeight'].includes(key)) {
+      dst.setAttribute(key, interpolate(a));
+    }
+  }
+  for (const [key, list] of Object.entries(src.morphAttributes)) {
+    dst.morphAttributes[key] = list.map(interpolate);
+  }
+  dst.morphTargetsRelative = src.morphTargetsRelative;
+  if (!joints && !weights) return;
+  if (!joints || !weights || joints.itemSize !== 4 || weights.itemSize !== 4) {
+    throw new Error('Expected four skin joint and weight channels');
+  }
+  const active = new Set();
+  for (const i of sources) {
+    for (let k = 0; k < 4; k++) if (weights.getComponent(i,k) > 0) active.add(joints.getComponent(i,k));
+  }
+  const bones = [...active];
+  const ids = new Uint16Array(count * 4);
+  const w = new Float32Array(count * 4);
+  for (let b = 0; b < bones.length; b += 3) {
+    const slots = new Map(bones.slice(b,b+3).map((id,k) => [id,k]));
+    const refined = refine((i, base) => {
+      for (let k = 0; k < 4; k++) {
+        const slot = slots.get(joints.getComponent(i,k));
+        if (slot !== undefined) scratch[base + slot] += weights.getComponent(i,k);
+      }
+    });
+    for (let i = 0; i < count; i++) {
+      const first = i * 4;
+      for (let slot = 0; slot < slots.size; slot++) {
+        const value = refined[i * 3 + slot];
+        let p = first + 3;
+        if (!(value > w[p])) continue;
+        while (p > first && value > w[p - 1]) {
+          w[p] = w[p-1]; ids[p] = ids[p-1]; --p;
+        }
+        w[p] = value;
+        ids[p] = bones[b + slot];
+      }
+    }
+  }
+  for (let p = 0; p < w.length; p += 4) {
+    const sum = w[p] + w[p+1] + w[p+2] + w[p+3];
+    if (!(sum > 0)) throw new Error('Subdivision generated a vertex without bone weights');
+    for (let k = 0; k < 4; k++) w[p+k] /= sum;
+  }
+  dst.setAttribute('skinIndex', expand(new THREE.BufferAttribute(ids,4)));
+  dst.setAttribute('skinWeight', expand(new THREE.BufferAttribute(w,4)));
+}

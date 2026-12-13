@@ -1153,22 +1153,23 @@ export function buildSurfaceShellGeometry(options = {}, THREE = DEFAULT_THREE) {
       row.map((p, c) => p.clone().addScaledVector(vNorms[r][c], thickness))
     );
     const posThick = thickness > 0;
+    const topInvert = posThick ? flipWinding : !flipWinding;
     for (let r = 0; r < rows - 1; r++) {
       for (let c = 0; c < cols - 1; c++) {
         // Top / extrados surface
-        pushQuad(topPts[r][c], topPts[r + 1][c], topPts[r + 1][c + 1], topPts[r][c + 1], !posThick);
+        pushQuad(topPts[r][c], topPts[r + 1][c], topPts[r + 1][c + 1], topPts[r][c + 1], topInvert);
         // Bottom / intrados ceiling surface (opposite normal!)
-        pushQuad(basePts[r][c], basePts[r + 1][c], basePts[r + 1][c + 1], basePts[r][c + 1], posThick);
+        pushQuad(basePts[r][c], basePts[r + 1][c], basePts[r + 1][c + 1], basePts[r][c + 1], !topInvert);
       }
     }
     // Stitch 4 boundary rims for 100% watertight solid shell
     for (let c = 0; c < cols - 1; c++) {
-      pushQuad(basePts[0][c], topPts[0][c], topPts[0][c + 1], basePts[0][c + 1], !posThick);
-      pushQuad(basePts[rows - 1][c + 1], topPts[rows - 1][c + 1], topPts[rows - 1][c], basePts[rows - 1][c], !posThick);
+      pushQuad(basePts[0][c], topPts[0][c], topPts[0][c + 1], basePts[0][c + 1], topInvert);
+      pushQuad(basePts[rows - 1][c + 1], topPts[rows - 1][c + 1], topPts[rows - 1][c], basePts[rows - 1][c], topInvert);
     }
     for (let r = 0; r < rows - 1; r++) {
-      pushQuad(basePts[r + 1][0], topPts[r + 1][0], topPts[r][0], basePts[r][0], !posThick);
-      pushQuad(basePts[r][cols - 1], topPts[r][cols - 1], topPts[r + 1][cols - 1], basePts[r + 1][cols - 1], !posThick);
+      pushQuad(basePts[r + 1][0], topPts[r + 1][0], topPts[r][0], basePts[r][0], topInvert);
+      pushQuad(basePts[r][cols - 1], topPts[r][cols - 1], topPts[r + 1][cols - 1], basePts[r + 1][cols - 1], topInvert);
     }
   }
 

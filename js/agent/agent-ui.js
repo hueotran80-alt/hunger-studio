@@ -41,7 +41,6 @@ export const PANELS = {
   'graph-editor': { kind: 'dock', pane: 'dock-graph-editor', label: 'Graph Editor (F-Curve)' },
   'uv-editor': { kind: 'dock', pane: 'dock-uv-editor', label: 'UV Editor' },
   'mocap': { kind: 'dock', pane: 'dock-mocap', label: 'Video Mocap (AI)' },
-  'stem': { kind: 'dock', pane: 'dock-stem', label: 'STEM Curriculum & 1-1 Tutor' },
   'menu-file': { kind: 'menu', label: 'File menu' },
   'menu-edit': { kind: 'menu', label: 'Edit menu' },
   'menu-add': { kind: 'menu', label: 'Add menu' },

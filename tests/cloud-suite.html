@@ -33,7 +33,7 @@
   <header>
     <h1>Cloud Auth / Library / Billing — Browser Suite</h1>
     <span id="summary">Đang chạy…</span>
-    <span class="hint">Kết quả: <code>window.__CLOUD_SUITE_RESULTS__</code>. Cần server có <code>cloud_config.json</code> provider local + dev login.</span>
+    <span class="hint">Kết quả: <code>window.__CLOUD_SUITE_RESULTS__</code>. Kiểm chứng Edge-only trên local server hoặc full flow khi bật Cloudflare Edge / dev login.</span>
   </header>
 
   <main>
@@ -158,8 +158,90 @@
       return `${comm.items.length} public items (${status.provider})`;
     });
 
-    if (!status?.enabled) {
-      skip('Cloud tests', status?.error || 'Cloud chưa bật: thiếu cloud_config.json hoặc provider không hợp lệ.');
+    if (!status?.enabled && status?.provider === 'cloudflare-edge') {
+      await test('Local server enforces Edge-only /api/cloud/* contract', async () => {
+        assert(status.enabled === false, `expected enabled=false, got ${status.enabled}`);
+        let devLoginErr = null;
+        try {
+          await clientA.devLogin(emailA);
+        } catch (err) {
+          devLoginErr = err;
+        }
+        assert(devLoginErr && devLoginErr.code === 'E_CLOUD_DISABLED', `unexpected devLogin result: ${devLoginErr?.code}`);
+        const res = await fetch('/api/cloud/projects', { method: 'GET' });
+        assert(res.status === 503, `expected HTTP 503, got ${res.status}`);
+        const body = await res.json();
+        assert(body?.error?.code === 'E_CLOUD_EDGE_ONLY', `unexpected error code: ${body?.error?.code}`);
+        return 'enabled=false · devLogin blocked · 503 E_CLOUD_EDGE_ONLY';
+      });
+
+      await test('CloudPanel renders Edge-disabled setup and featured community cleanly', async () => {
+        const panel = new CloudPanel({
+          cloud: clientA,
+          exporter: { showToast() {} },
+          sceneManager: {},
+          matcapStudio: null,
+        });
+        try {
+          panel.open('account');
+          await waitFor(
+            () => document.querySelector('#cp-setup') && !document.querySelector('#cp-setup').hidden,
+            6000,
+            'edge setup render'
+          );
+          assert(document.querySelector('#cp-provider')?.textContent === 'Not configured', `provider=${document.querySelector('#cp-provider')?.textContent}`);
+          assert(!document.querySelector('#cp-provider')?.classList.contains('on'), 'provider chip should be off');
+          assert(document.querySelector('#cp-auth')?.hidden === true, 'auth form should be hidden when disabled');
+          assert(document.querySelector('#cp-account')?.hidden === true, 'account should be hidden when disabled');
+          const commCards = document.querySelectorAll('#cp-community-list .cp-comm-card').length;
+          assert(commCards >= 1, 'featured community cards missing');
+          return `setup visible · ${commCards} featured community items`;
+        } finally {
+          panel.destroy();
+          assert(!document.querySelector('.cp-backdrop'), 'panel.destroy() left backdrop');
+        }
+      });
+
+      await test('CloudClient memory storage, mock-fetch status, session expiry & logout', async () => {
+        const mockStorage = memoryStorage();
+        let statusCalls = 0;
+        const mockClient = new CloudClient({
+          storage: mockStorage,
+          fetchImpl: async (url) => {
+            if (String(url).endsWith('/api/cloud/status')) {
+              statusCalls += 1;
+              return new Response(JSON.stringify({
+                success: true,
+                enabled: true,
+                provider: 'supabase',
+                devLogin: false,
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            return new Response(JSON.stringify({ error: { code: 'E_MOCK' } }), { status: 404 });
+          },
+        });
+        const s1 = await mockClient.status();
+        const s2 = await mockClient.status();
+        assert(s1.enabled === true && s1.provider === 'supabase', 'mock status failed');
+        assert(statusCalls === 1, `expected cached status (1 call), got ${statusCalls}`);
+        mockClient._saveSession({
+          provider: 'local',
+          accessToken: 'tok_test_123',
+          refreshToken: '',
+          expiresAt: Date.now() + 60_000,
+          user: { id: 'u1', email: emailA },
+        });
+        assert(mockClient.isSignedIn() === true, 'expected signed in');
+        assert(Boolean(mockStorage.getItem('wbs_cloud_session_v1')), 'session missing in storage');
+        mockClient.logout();
+        assert(mockClient.isSignedIn() === false, 'still signed in after logout');
+        assert(mockStorage.getItem('wbs_cloud_session_v1') === null, 'storage not cleared on logout');
+        return 'status cached · session saved & cleared cleanly';
+      });
+
+      updateSummary();
+    } else if (!status?.enabled) {
+      skip('Cloud tests', status?.error || 'Cloud chưa bật.');
       updateSummary();
     } else if (!status.devLogin) {
       skip('Cloud tests', 'Suite cần dev login; đặt allow_dev_login=true với provider local.');

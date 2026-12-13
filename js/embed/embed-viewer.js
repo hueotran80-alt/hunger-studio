@@ -3,19 +3,18 @@
  * Loads only three, GLTFLoader (+Draco), OrbitControls and the share codec.
  *
  * Supported URLs:
- *   embed.html?glb=/models/Michelle.glb&autoplay=1&grid=0
+ *   embed.html?glb=/models/Bot_CC0.glb&autoplay=1&grid=0
  *   embed.html#z=<gzip+base64url glb>
  *   index.html?view=embed&glb=...        (redirects to embed.html)
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { gunzipSync } from 'three/addons/libs/fflate.module.js';
+import { createGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { updateVRMRuntime } from '../animation/vrm-adapter.js';
 import { parseEmbedLocation, decodeSharePayload, pickAnimationClip, normalizeHexColor } from './embed-core.js';
 import { USDZExporter } from '../exporters/usdz-exporter.js';
 
-const DRACO_DECODER_PATH = './vendor/three/addons/libs/draco/gltf/';
 const MAX_PIXEL_RATIO = 2;
 
 /**
@@ -331,6 +330,7 @@ export class EmbedViewer {
       if (this.disposed) return;
       const dt = Math.min(this._clock.getDelta(), 0.1);
       if (this.mixer && this.playing) this.mixer.update(dt);
+      if (this.model?.userData?.vrm) updateVRMRuntime(this.model, this.playing ? dt : 0);
       if (this.controls.enabled) this.controls.update();
       this.renderer.render(this.scene, this.camera);
     });
@@ -349,21 +349,14 @@ export class EmbedViewer {
       return this;
     }
 
-    const loader = new GLTFLoader();
-    const draco = new DRACOLoader();
-    draco.setDecoderPath(DRACO_DECODER_PATH);
-    draco.setDecoderConfig({ type: 'wasm' });
-    loader.setDRACOLoader(draco);
-    if (typeof window !== 'undefined' && window.MeshoptDecoder && typeof loader.setMeshoptDecoder === 'function') {
-      loader.setMeshoptDecoder(window.MeshoptDecoder);
-    }
-    this._draco = draco;
+    const gltfHandle = createGLTFLoader({ draco: true, vrm: true });
+    this._draco = gltfHandle;
 
     try {
       let gltf;
       if (this.src) {
         this._setStatus('Loading model…');
-        gltf = await loader.loadAsync(this.src, (event) => {
+        gltf = await gltfHandle.loader.loadAsync(this.src, (event) => {
           if (event && event.total > 0) {
             const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
             this._setStatus(`Loading model… ${pct}%`);
@@ -373,7 +366,7 @@ export class EmbedViewer {
         this._setStatus('Decompressing model…');
         const bytes = await decodeSharePayload(this.payload, { gunzip: (buffer) => gunzipSync(buffer) });
         const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-        gltf = await loader.parseAsync(buffer, '');
+        gltf = await gltfHandle.loader.parseAsync(buffer, '');
       }
 
       if (this.disposed) return this;
@@ -386,12 +379,13 @@ export class EmbedViewer {
       );
       return this;
     } finally {
-      if (this.disposed && this._draco) this._draco.dispose();
+      gltfHandle.dispose();
+      if (this._draco === gltfHandle) this._draco = null;
     }
   }
 
   _install(gltf) {
-    const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+    const { root } = finalizeLoadedGLTF(gltf);
     if (!root) throw new Error('File does not contain any scene');
 
     this.model = root;
@@ -571,6 +565,7 @@ export class EmbedViewer {
     this.action.time = time;
     this.action.paused = !this.playing;
     this.mixer.update(0);
+    if (this.model?.userData?.vrm) updateVRMRuntime(this.model, 0, { resetSpring: true });
     return true;
   }
 

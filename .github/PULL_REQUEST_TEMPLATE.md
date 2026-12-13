@@ -26,9 +26,10 @@
 - [ ] No new P0/P1 regression in transaction, rollback, Worker CSP, lease or Export Cancel
 - [ ] Telemetry contains no PII/secret and respects DNT/consent
 - [ ] New assets have commercial-safe license/provenance or are excluded from `dist/`
+- [ ] License compliance: `0% GPL/AGPL`; any LGPL WASM (`OpenCASCADE.js`) stays isolated in standalone Worker
 
 ## Docs & Artifacts
-- [ ] `README.md` / `AGENTS.md` / `AUDIT.md` synced when status, metrics or architecture changed
-- [ ] Release/package/health version synced when releasing
-- [ ] No chat transcript, session log, temporary report or cache committed
-- [ ] Historical reports moved to `audit/reports/`; audit evidence, recordings and assets preserved
+- [ ] `npm run check:docs` — version, audit counters & doc links PASS
+- [ ] `README.md` / `AGENTS.md` / `AUDIT.md` / `docs/ARCHITECTURE_FLOW.md` synced when status, bugs, or architecture changed
+- [ ] No chat transcript, session log, duplicate audit report, personal media, or cache committed
+- [ ] Any closed `AUD-*` item in `AUDIT.md` includes date + verification command + observed PASS result
