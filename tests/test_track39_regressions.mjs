@@ -276,10 +276,34 @@ try {
     try { await api.recordDirectorWebM({ duration: 0.15, fps: 12, width: 128, height: 128, fileName: 'empty.webm' }); } catch { rejectedEmpty = true; }
     VideoEncoderClient.prototype.finalize = origFinalize;
 
+    // Verify MocapUI._canRunLiveAudioContext rejects headless no-sink AudioContext (state='running', currentTime=0)
+    const { MocapUI } = await import('/js/ui/mocap-ui.js');
+    const origAudioCtx = window.AudioContext;
+    const origWebkitAudioCtx = window.webkitAudioContext;
+    let frozenRes = null;
+    let tickingRes = null;
+    try {
+      const makeCtx = (advance) => class MockAudioCtx {
+        constructor() { this.state = 'running'; this._t0 = performance.now(); this.destination = {}; }
+        get currentTime() { return advance ? (performance.now() - this._t0) / 1000 : 0; }
+        createGain() { return { gain: { value: 0 }, connect() {}, disconnect() {} }; }
+        async resume() { return undefined; }
+        async close() { this.state = 'closed'; }
+      };
+      window.AudioContext = makeCtx(false); window.webkitAudioCtx = window.AudioContext;
+      frozenRes = await MocapUI.prototype._canRunLiveAudioContext();
+      window.AudioContext = makeCtx(true); window.webkitAudioContext = window.AudioContext;
+      tickingRes = await MocapUI.prototype._canRunLiveAudioContext();
+    } finally {
+      window.AudioContext = origAudioCtx;
+      window.webkitAudioContext = origWebkitAudioCtx;
+    }
+
     return {
       gpuOffMid: gpuOff.mid, gpuOnMid: gpuOn.mid, gridVisibleAfter: grid.visible,
       fastNear: fastBloom.near, studioNear: studioBloom.near, transCornerA: transOut.near[3],
       glMid, ptWidth: ptOut.width, ptHeight: ptOut.height, dirRuns, rejectedEmpty,
+      frozenRes, tickingRes,
     };
   })()`, 180000);
 
@@ -297,6 +321,8 @@ try {
   console.log(`ok   3.9.6 PathTraceRenderManager 4K 1x resolved to ${res.ptWidth}x${res.ptHeight}`);
 
   assert.strictEqual(res.rejectedEmpty, true, 'recordDirectorWebM must throw on 0-byte blob');
+  assert.strictEqual(res.frozenRes, false, 'MocapUI._canRunLiveAudioContext must return false when currentTime stays 0');
+  assert.strictEqual(res.tickingRes, true, 'MocapUI._canRunLiveAudioContext must return true when currentTime advances');
   assert.strictEqual(uploads.length, 4);
   for (let idx = 0; idx < res.dirRuns.length; idx++) {
     const d = res.dirRuns[idx];
@@ -323,7 +349,7 @@ try {
     assert.ok(firstLastDiff > 200, `${d.fileName} first/last frame frozen (diff=${firstLastDiff})`);
   }
   passed++;
-  console.log(`ok   3.9.8 Director WebM 4/4 FFprobe-verified (${res.dirRuns.map((d) => `${d.fileName}:${d.frames}f`).join(', ')}) + motion + bt709 + empty-blob rejection`);
+  console.log(`ok   3.9.8 Director WebM 4/4 FFprobe-verified (${res.dirRuns.map((d) => `${d.fileName}:${d.frames}f`).join(', ')}) + motion + bt709 + empty-blob rejection + MocapUI live-audio clock guard`);
 } finally {
   await browser.close();
   await srv.close();

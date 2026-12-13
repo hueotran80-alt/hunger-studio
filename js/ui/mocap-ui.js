@@ -2633,20 +2633,33 @@ export class MocapUI {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return false;
     let probe = null;
+    let gain = null;
     try {
       probe = new AudioCtx();
-      if (probe.state === 'running') return true;
-      await Promise.race([
-        probe.resume().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 60)),
-      ]);
-      return probe.state === 'running';
+      if (typeof probe.createGain === 'function' && probe.destination) {
+        gain = probe.createGain();
+        if (gain.gain) gain.gain.value = 0;
+        gain.connect(probe.destination);
+      }
+      if (probe.state !== 'running') {
+        await Promise.race([
+          probe.resume().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 60)),
+        ]);
+      }
+      if (probe.state !== 'running') return false;
+      const startTime = Number(probe.currentTime) || 0;
+      const deadline = performance.now() + 180;
+      while (performance.now() < deadline) {
+        if ((Number(probe.currentTime) || 0) > startTime + 0.005) return true;
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      return (Number(probe.currentTime) || 0) > startTime + 0.005;
     } catch (_) {
       return false;
     } finally {
-      try {
-        await probe?.close?.();
-      } catch (_) {}
+      try { gain?.disconnect?.(); } catch (_) {}
+      try { await probe?.close?.(); } catch (_) {}
     }
   }
 
@@ -2937,11 +2950,14 @@ export class MocapUI {
     const liveAudioSource = this._getAudioSource(options);
     let preparedLiveAudio = null;
     let attachAudioTrackToMediaStreamFn = null;
+    let liveAudioAvailable = false;
+    let audioSkippedReason = liveAudioSource ? null : 'disabled-or-no-source';
     if (liveAudioSource) {
-      // MediaRecorder muxing with an opus audio track stalls to 0 bytes if AudioContext stays suspended.
-      const canRunLiveAudio = await this._canRunLiveAudioContext();
-      if (!canRunLiveAudio) {
-        this._log('ℹ️ Live WebM audio skipped (AudioContext suspended without user gesture; click viewport once or use MP4 H.264 for guaranteed AAC audio).', '#9aa5b1');
+      // MediaRecorder muxing with an opus audio track stalls to 0 bytes if AudioContext is suspended or clock stays at 0 (headless Linux CI).
+      liveAudioAvailable = await this._canRunLiveAudioContext();
+      if (!liveAudioAvailable) {
+        audioSkippedReason = 'audiocontext-inactive';
+        this._log('ℹ️ Live WebM audio skipped (AudioContext clock inactive without user gesture/audio sink; use MP4 H.264 for guaranteed AAC audio).', '#9aa5b1');
       } else {
         try {
           const audioMod = await import('../render/audio-extractor.js');
@@ -2951,8 +2967,10 @@ export class MocapUI {
             durationSec: clip.duration,
             skipAacProbe: true,
           });
+          if (!preparedLiveAudio) audioSkippedReason = 'no-audio-track';
         } catch (_) {
           preparedLiveAudio = null;
+          audioSkippedReason = 'audio-decode-failed';
         }
       }
     }
@@ -3139,6 +3157,7 @@ export class MocapUI {
       this.lastRenderDiagnostics = {
         ok: false, stage: 'setup', mimeType, formatVal, outW, outH, fps,
         clipDuration: clip.duration, renderedFrames: 0, chunksCount: 0, totalBytes: 0,
+        liveAudioAvailable, audioSkippedReason,
         error: String(e?.message || e),
       };
       if (renderBtn) {
@@ -3206,6 +3225,8 @@ export class MocapUI {
           elapsedMs: Math.round(performance.now() - startedAt),
           recorderState: recorder.state,
           manualCapture: useManualCapture,
+          liveAudioAvailable,
+          audioSkippedReason,
           error: error ? String(error.message || error) : null,
         };
         if (!ok) {
@@ -3282,8 +3303,12 @@ export class MocapUI {
         this._updateFollowCamera();
         engine.render();
         if (useManualCapture && recCtx) {
+          recCtx.save();
+          recCtx.globalAlpha = 1;
+          recCtx.globalCompositeOperation = 'copy';
           recCtx.clearRect(0, 0, outW, outH);
           recCtx.drawImage(canvas, 0, 0, outW, outH);
+          recCtx.restore();
         }
         if (typeof videoTrack?.requestFrame === 'function') {
           try { videoTrack.requestFrame(); } catch (_) {}
@@ -3305,29 +3330,51 @@ export class MocapUI {
         try {
           const minPlausibleBytes = Math.max(8192, Math.round(clip.duration * 1500));
           const targetFps = Math.min(fps, 30);
-          const totalSteps = preparedLiveAudio
-            ? Math.max(12, Math.round(clip.duration * targetFps))
-            : Math.max(12, Math.min(48, Math.round(clip.duration * Math.min(targetFps, 20))));
-          const stepDelayMs = Math.max(16, Math.round(durationMs / totalSteps));
-
-          for (let i = 0; i <= totalSteps && !aborted; i++) {
-            const t = i === totalSteps ? clip.duration : (clip.duration * i) / totalSteps;
-            pushRenderedFrame(t);
-            if (progressEl) {
-              const pct = Math.min(95, (i / totalSteps) * 95);
-              progressEl.style.width = `${pct.toFixed(1)}%`;
-            }
-            if (preparedLiveAudio) {
+          if (preparedLiveAudio) {
+            const totalSteps = Math.max(12, Math.round(clip.duration * targetFps));
+            for (let i = 0; i <= totalSteps && !aborted; i++) {
+              const t = i === totalSteps ? clip.duration : (clip.duration * i) / totalSteps;
+              pushRenderedFrame(t);
+              if (progressEl) {
+                const pct = Math.min(95, (i / totalSteps) * 95);
+                progressEl.style.width = `${pct.toFixed(1)}%`;
+              }
               const targetWall = startedAt + (t * 1000);
-              const waitMs = Math.max(8, Math.round(targetWall - performance.now()));
+              const waitMs = Math.max(4, Math.round(targetWall - performance.now()));
               await new Promise((r) => setTimeout(r, waitMs));
-            } else {
-              await new Promise((r) => setTimeout(r, stepDelayMs));
+            }
+          } else {
+            // Adaptive wall-clock stepping: guarantee [0..clip.duration] coverage without inflating slow SwiftShader runtimes
+            const minFrames = Math.max(8, Math.min(16, Math.round(clip.duration * 6)));
+            const maxFrames = Math.max(minFrames, Math.min(48, Math.round(clip.duration * Math.min(targetFps, 24))));
+            const maxDt = clip.duration / minFrames;
+            const nominalDt = clip.duration / maxFrames;
+            let t = 0;
+            let prevWall = performance.now();
+            pushRenderedFrame(0);
+            while (t < clip.duration - 1e-4 && !aborted) {
+              const nowWall = performance.now();
+              const wallDeltaSec = Math.max(0, (nowWall - prevWall) / 1000);
+              prevWall = nowWall;
+              const dt = Math.min(maxDt, Math.max(nominalDt, wallDeltaSec));
+              t = Math.min(clip.duration, t + dt);
+              pushRenderedFrame(t);
+              if (progressEl) {
+                const pct = Math.min(95, (t / Math.max(0.05, clip.duration)) * 95);
+                progressEl.style.width = `${pct.toFixed(1)}%`;
+              }
+              const targetWall = startedAt + (t * 1000);
+              const waitMs = targetWall - performance.now();
+              if (waitMs > 4) {
+                await new Promise((r) => setTimeout(r, Math.min(45, Math.round(waitMs))));
+              } else {
+                await new Promise((r) => setTimeout(r, 0));
+              }
             }
           }
 
           // Flush encoded data explicitly so slow/headless CPU never stops with <minPlausibleBytes
-          const flushDeadline = performance.now() + 4000;
+          const flushDeadline = performance.now() + 3000;
           while (!aborted && recorder.state === 'recording' && totalChunkBytes < minPlausibleBytes && performance.now() < flushDeadline) {
             pushRenderedFrame(clip.duration);
             try { recorder.requestData(); } catch (_) {}
