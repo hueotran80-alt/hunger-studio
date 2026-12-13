@@ -18,6 +18,7 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -120,13 +121,36 @@ class CdpClient {
   close() { try { this.ws.close(); } catch (_) {} }
 }
 
-async function waitUrl(url, ms = 12000) {
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitPageTarget(cdpPort, chromeProc, getStderr, ms = 30000) {
+  const url = `http://127.0.0.1:${cdpPort}/json/list`;
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    try { const r = await fetch(url); if (r.ok) return r; } catch (_) {}
-    await new Promise((r) => setTimeout(r, 150));
+    if (chromeProc.exitCode !== null) {
+      throw new Error(`Chrome exited early (${chromeProc.exitCode}): ${getStderr()}`);
+    }
+    try {
+      const r = await fetch(url);
+      if (r.ok) {
+        const targets = await r.json();
+        const page = targets.find((t) => t.type === 'page');
+        if (page) return page;
+      }
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 200));
   }
-  throw new Error('timeout ' + url);
+  throw new Error(`timeout ${url} (stderr: ${getStderr()})`);
 }
 
 const chromeBin = findChrome();
@@ -136,7 +160,7 @@ if (!chromeBin) {
 }
 
 const { server, port } = await startStaticServer();
-const cdpPort = 9400 + Math.floor(Math.random() * 400);
+const cdpPort = await getFreePort();
 const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-webgpu-'));
 const cleanProfile = () => {
   try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
@@ -155,7 +179,11 @@ const chrome = spawn(chromeBin, [
   `--remote-debugging-port=${cdpPort}`,
   '--window-size=1280,720',
   'about:blank',
-], { stdio: ['ignore', 'pipe', 'pipe'] });
+], { stdio: ['ignore', 'ignore', 'pipe'] });
+let chromeStderr = '';
+chrome.stderr?.on('data', (chunk) => {
+  chromeStderr = (chromeStderr + chunk.toString()).slice(-2048);
+});
 
 let cdp = null;
 const watchdog = setTimeout(() => {
@@ -168,9 +196,7 @@ const watchdog = setTimeout(() => {
 }, 480_000);
 watchdog.unref?.();
 try {
-  const targets = await (await waitUrl(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-  const page = targets.find((t) => t.type === 'page');
-  if (!page) throw new Error('No Chrome page target found');
+  const page = await waitPageTarget(cdpPort, chrome, () => chromeStderr.trim(), 30000);
   cdp = new CdpClient(page.webSocketDebuggerUrl);
   await cdp.send('Runtime.enable');
   await cdp.send('Page.enable');
