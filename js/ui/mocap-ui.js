@@ -2672,13 +2672,24 @@ export class MocapUI {
     return options.audioSource || this._uploadedFile || this.videoElement?.currentSrc || this.currentVideoPath || null;
   }
 
-  async _renderVideoDeterministicMP4(engine, clip, options = {}) {
+  _renderVideoDeterministicMP4(engine, clip, options = {}) {
+    return this._renderVideoDeterministic(engine, clip, options);
+  }
+
+  async _renderVideoDeterministic(engine, clip, options = {}) {
     const renderer = engine?.renderer;
     const camera = engine?.camera;
     const canvas = renderer?.domElement;
     if (!engine?.scene || !renderer || !camera || !canvas) return false;
 
     const { VideoExportManager, VIDEO_BUDGET } = await import('../render/video-export.js');
+
+    const requestedFormat = String(options.format || document.getElementById('mocap-render-format')?.value || 'auto');
+    const exportFormat = requestedFormat.startsWith('webm')
+      ? 'webm'
+      : (requestedFormat === 'mp4' ? 'mp4' : 'auto');
+    const allowWebmFallback = exportFormat === 'auto';
+    const initialLabel = exportFormat === 'webm' ? 'WebM' : 'MP4';
 
     const resVal = options.res || document.getElementById('mocap-render-res')?.value || '1280x720';
     let fps = Math.max(12, Math.min(60, parseInt(options.fps || document.getElementById('mocap-render-fps')?.value || '30', 10) || 30));
@@ -2703,7 +2714,7 @@ export class MocapUI {
         outH = Math.min(VIDEO_BUDGET.MAX_HEIGHT, ph);
       }
     }
-    // H.264 YUV420p requires even dimensions
+    // YUV420p requires even dimensions
     outW = outW & ~1;
     outH = outH & ~1;
 
@@ -2715,6 +2726,10 @@ export class MocapUI {
 
     this._isRendering = true;
     this._stopSyncLoop();
+    const prevEngineRunning = Boolean(engine.isRunning);
+    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
+    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
+    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
     const prevPaused = !this.retargeter.isPlaying;
     this.retargeter.pause();
     const prevTime = this.retargeter.action?.time || 0;
@@ -2726,13 +2741,13 @@ export class MocapUI {
     const linkEl = document.getElementById('mocap-render-download');
     if (renderBtn) {
       renderBtn.disabled = true;
-      renderBtn.textContent = '⏳ Rendering MP4...';
+      renderBtn.textContent = `⏳ Rendering ${initialLabel}...`;
       renderBtn.style.opacity = '0.7';
     }
     if (progressEl) progressEl.style.width = '0%';
     if (linkEl) linkEl.style.display = 'none';
     if (statusEl) {
-      statusEl.textContent = `Deterministic MP4 render: 0/${totalFrames} frames...`;
+      statusEl.textContent = `Deterministic ${initialLabel} render: 0/${totalFrames} frames...`;
       statusEl.style.color = '#e67e22';
     }
 
@@ -2747,6 +2762,9 @@ export class MocapUI {
 
     const restoreViewport = () => {
       engine._renderOverrideSize = null;
+      if (engine.viewportGovernor && prevGovEnabled !== null) {
+        engine.viewportGovernor.enabled = prevGovEnabled;
+      }
       if (engine.controls) engine.controls.enabled = prevControlsEnabled;
       renderer.setPixelRatio(prevPixelRatio);
       renderer.setSize(prevW, prevH, false);
@@ -2761,7 +2779,8 @@ export class MocapUI {
       }
       camera.updateProjectionMatrix();
       engine.onResize?.();
-      engine.requestRender?.();
+      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
+      else engine.requestRender?.();
     };
 
     try {
@@ -2820,13 +2839,16 @@ export class MocapUI {
       });
 
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const filename = `mocap_render_${stamp}.mp4`;
+      const initialExt = exportFormat === 'webm' ? 'webm' : 'mp4';
+      const filename = `mocap_render_${stamp}.${initialExt}`;
       const bitrate = Math.min(18_000_000, Math.max(3_000_000, Math.round(outW * outH * fps * 0.14)));
 
-      this._log(`🎬 Starting deterministic H.264 MP4 render (${outW}×${outH} @ ${fps}fps, ${totalFrames} frames)...`, '#e67e22');
+      this._log(`🎬 Starting deterministic ${initialLabel} render (${outW}×${outH} @ ${fps}fps, ${totalFrames} frames)...`, '#e67e22');
 
       const audioSource = this._getAudioSource(options);
       const result = await exporter.renderVideo({
+        format: exportFormat,
+        allowWebmFallback,
         width: outW,
         height: outH,
         fps,
@@ -2848,14 +2870,36 @@ export class MocapUI {
           const pct = Math.min(100, progress * 100);
           if (progressEl) progressEl.style.width = `${pct.toFixed(1)}%`;
           if (statusEl) {
-            statusEl.textContent = `Rendering MP4: ${frame + 1}/${totalFrames} frames (${pct.toFixed(0)}%)`;
+            statusEl.textContent = `Rendering ${initialLabel}: ${frame + 1}/${totalFrames} frames (${pct.toFixed(0)}%)`;
           }
         },
       });
 
+      const resolvedFormat = result?.format === 'webm' ? 'webm' : 'mp4';
+      const resolvedLabel = resolvedFormat.toUpperCase();
       if (!result || !result.blob || result.blob.size < 1024) {
-        throw new Error('Produced empty MP4 output');
+        throw new Error(`Produced empty ${resolvedLabel} output`);
       }
+
+      const finalFilename = result.filename || filename;
+      this.lastRenderDiagnostics = {
+        pipeline: 'webcodecs-deterministic',
+        ok: true,
+        stage: 'done',
+        format: resolvedFormat,
+        mimeType: result.mimeType || (resolvedFormat === 'webm' ? 'video/webm' : 'video/mp4'),
+        videoCodec: result.videoCodec || null,
+        audioCodec: result.audioCodec || null,
+        outW,
+        outH,
+        fps,
+        totalFrames,
+        totalBytes: result.blob.size,
+        hasAudio: Boolean(result.hasAudio),
+        colorSpace: result.colorSpace || 'unknown',
+        renderMs: result.renderMs ?? null,
+        error: null,
+      };
 
       if (this.lastRenderResult?.url) {
         try { URL.revokeObjectURL(this.lastRenderResult.url); } catch (_) {}
@@ -2864,31 +2908,51 @@ export class MocapUI {
       this.lastRenderResult = { ...result, url };
       if (linkEl) {
         linkEl.href = url;
-        linkEl.download = filename;
+        linkEl.download = finalFilename;
         linkEl.style.display = 'block';
       }
       if (options.download !== false) {
         const a = document.createElement('a');
         a.href = url;
-        a.download = filename;
+        a.download = finalFilename;
         document.body.appendChild(a);
         a.click();
         a.remove();
       }
       if (progressEl) progressEl.style.width = '100%';
       const mb = (result.blob.size / 1024 / 1024).toFixed(2);
-      const audioTag = result.hasAudio ? ' + AAC Audio' : '';
+      const audioTag = result.hasAudio
+        ? ` + ${resolvedFormat === 'webm' ? 'Opus' : 'AAC'} Audio`
+        : '';
       if (statusEl) {
-        statusEl.textContent = `Done: ${outW}×${outH} @ ${fps}fps • MP4${audioTag} • ${mb} MB`;
+        statusEl.textContent = `Done: ${outW}×${outH} @ ${fps}fps • ${resolvedLabel}${audioTag} • ${mb} MB`;
         statusEl.style.color = '#6fdc96';
       }
-      this._log(`✅ Deterministic MP4 complete: ${outW}×${outH} @ ${fps}fps, ${totalFrames} frames${result.hasAudio ? ' (+ AAC Audio)' : ''}, ${mb} MB (${filename}).`, '#2ecc71');
+      this._log(`✅ Deterministic ${resolvedLabel} complete: ${outW}×${outH} @ ${fps}fps, ${totalFrames} frames${audioTag}, ${mb} MB (${finalFilename}).`, '#2ecc71');
       return true;
     } catch (err) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'webcodecs-deterministic',
+        ok: false,
+        stage: 'encode',
+        format: exportFormat,
+        mimeType: exportFormat === 'webm' ? 'video/webm' : 'video/mp4',
+        videoCodec: null,
+        audioCodec: null,
+        outW,
+        outH,
+        fps,
+        totalFrames,
+        totalBytes: 0,
+        hasAudio: false,
+        colorSpace: 'unknown',
+        renderMs: null,
+        error: String(err?.message || err),
+      };
       if (err && err.name === 'AbortError') {
-        this._log('⚠️ MP4 render cancelled.', '#e67e22');
+        this._log(`⚠️ ${initialLabel} render cancelled.`, '#e67e22');
       } else {
-        this._log(`❌ Deterministic MP4 render error: ${err?.message || err}`, '#e74c3c');
+        this._log(`❌ Deterministic ${initialLabel} render error: ${err?.message || err}`, '#e74c3c');
       }
       return false;
     } finally {
@@ -2932,13 +2996,15 @@ export class MocapUI {
     const formatVal = options.format || formatSelect?.value || 'auto';
     const hasWebCodecs = typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
 
-    // Route Auto / MP4 through deterministic frame-by-frame WebCodecs H.264 + video_kernel.wasm pipeline
-    if ((formatVal === 'auto' || formatVal === 'mp4') && hasWebCodecs && options.liveStream !== true) {
-      const ok = await this._renderVideoDeterministicMP4(engine, clip, options);
+    // Route Auto / MP4 / WebM through deterministic frame-by-frame WebCodecs + video_kernel.wasm pipeline
+    const isDeterministicFormat =
+      formatVal === 'auto' || formatVal === 'mp4' || formatVal === 'webm-vp9' || formatVal === 'webm-vp8';
+    if (isDeterministicFormat && hasWebCodecs && options.liveStream !== true) {
+      const ok = await this._renderVideoDeterministic(engine, clip, { ...options, format: formatVal });
       if (ok || formatVal === 'mp4') {
         return ok;
       }
-      this._log('⚠️ Deterministic MP4 export unavailable — falling back to live WebM MediaRecorder.', '#e67e22');
+      this._log('⚠️ Deterministic WebCodecs export unavailable — falling back to live MediaRecorder.', '#e67e22');
     }
 
     if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
