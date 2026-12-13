@@ -7,12 +7,13 @@
  *   node scripts/verify_docker_runtime.mjs [--image hunger-studio:track0-verify] [--skip-build]
  */
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findChromeBinary, launchCdpBrowser } from '../tests/helpers/chrome-cdp-harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -182,73 +183,40 @@ await new Promise((res, rej) => {
 });
 
 // 10-13. Headless Chrome CDP verification against container (crossOriginIsolated, lazy LGPL, OCCT + IGES)
-const chromeBin = [
-  process.env.CHROME_BIN,
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-].find((p) => p && fs.existsSync(p));
+const chromeBin = findChromeBinary();
 assert.ok(chromeBin, 'Chrome binary required to verify Studio & OCCT/IGES Workers against Docker container');
 
-const profileDir = fs.mkdtempSync('/tmp/wbs-docker-chrome-');
-const cdpPort = await reservePort();
 const gpuArgs = process.platform === 'darwin'
   ? ['--enable-unsafe-swiftshader', '--use-angle=metal', '--enable-gpu']
-  : ['--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader'];
-chrome = spawn(chromeBin, [
-  '--headless=new',
-  `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profileDir}`,
-  '--no-first-run', '--no-default-browser-check',
-  ...gpuArgs,
-  '--ignore-gpu-blocklist', '--window-size=1440,900', 'about:blank',
-], { stdio: 'ignore' });
+  : ['--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader'];
+let browser = null;
 try {
-  let targets;
-  for (let i = 0; i < 40; i++) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
-      if (r.ok) { targets = await r.json(); if (targets.some((t) => t.type === 'page')) break; }
-    } catch (_) {}
-    await sleep(250);
-  }
-  const page = targets?.find((t) => t.type === 'page');
-  assert.ok(page, 'Chrome page target not ready');
-  const ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-  let msgId = 0;
-  const pending = new Map();
-  const exceptions = [];
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
-    if (m.method === 'Runtime.exceptionThrown') exceptions.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
-  };
-  const call = (method, params = {}) => new Promise((r) => {
-    const id = ++msgId;
-    pending.set(id, r);
-    ws.send(JSON.stringify({ id, method, params }));
+  browser = await launchCdpBrowser({
+    chromeBin,
+    prefix: 'wbs-docker-chrome-',
+    webgpu: false,
+    startupTimeoutMs: 30000,
+    extraArgs: [
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--ignore-gpu-blocklist',
+      '--window-size=1440,900',
+      ...gpuArgs,
+    ],
   });
-  const evalJs = async (expression) => {
-    const res = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, timeout: 60000 });
-    if (res.error) throw new Error(res.error.message || 'CDP error');
-    if (res.result?.exceptionDetails) throw new Error(res.result.exceptionDetails.exception?.description || res.result.exceptionDetails.text);
-    return res.result?.result?.value;
-  };
-  await call('Runtime.enable');
-  await call('Page.enable');
-  await call('Page.navigate', { url: `${base}/index.html` });
+  chrome = browser.child;
+  await browser.navigate(`${base}/index.html`, 0);
   let studioReady = false;
   for (let i = 0; i < 60; i++) {
     try {
-      studioReady = await evalJs('Boolean(window.app?.commandRegistry && window.exporter && window.THREE)');
+      studioReady = await browser.evalAsync('Boolean(window.app?.commandRegistry && window.exporter && window.THREE)', 10000);
       if (studioReady) break;
     } catch (_) {}
     await sleep(250);
   }
   assert.equal(studioReady, true, 'Docker Studio page did not finish booting');
   const igsB64 = fs.readFileSync(path.join(ROOT, 'tests/fixtures/box-10mm.igs'), 'base64');
-  const boot = await evalJs(`(async () => {
+  const boot = await browser.evalAsync(`(async () => {
     const bootRes = performance.getEntriesByType('resource').map(r => r.name);
     const bootOcct = bootRes.some(n => /occt-wasm|cad-occt-worker|iges-worker|opencascade\\.full/.test(n));
     const box = new THREE.Mesh(new THREE.BoxGeometry(2, 3, 4));
@@ -261,17 +229,15 @@ try {
       stepTris: stepPart?.geometry?.userData?.triangleCount || 0,
       igesTris: igesPart?.geometry?.userData?.triangleCount || 0,
     };
-  })()`);
-  ws.close();
+  })()`, 60000);
   assert.equal(boot.isolated, true, 'Docker Studio must run crossOriginIsolated');
   assert.equal(boot.bootOcct, false, 'OCCT/IGES Workers must stay lazy at boot');
   assert.ok(boot.stepTris >= 12, `Docker OCCT STEP Worker failed: ${boot.stepTris}`);
   assert.ok(boot.igesTris >= 12, `Docker IGES Worker failed: ${boot.igesTris}`);
-  assert.deepEqual(exceptions, [], `Uncaught browser exceptions: ${exceptions.join('; ')}`);
+  assert.deepEqual(browser.pageErrors, [], `Uncaught browser exceptions: ${browser.pageErrors.join('; ')}`);
 } finally {
-  try { chrome?.kill('SIGKILL'); } catch (_) {}
-  await sleep(150);
-  try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
+  try { await browser?.close(); } catch (_) {}
+  chrome = null;
 }
 
 // 16. Container restart recovery check
