@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { startStaticTestServer, launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
+import { startStaticTestServer, launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 await import('./three-resolve-hooks.mjs');
 const { VideoExportManager } = await import('../js/render/video-export.js');
@@ -63,8 +63,7 @@ const findBin = (name) => [name, `/usr/local/bin/${name}`, `/opt/homebrew/bin/${
 const ffprobeBin = findBin('ffprobe');
 const ffmpegBin = findBin('ffmpeg');
 if (!chromeBin || !ffprobeBin || !ffmpegBin) {
-  console.log(`SKIP: Chrome=${Boolean(chromeBin)} ffprobe=${Boolean(ffprobeBin)} ffmpeg=${Boolean(ffmpegBin)}`);
-  process.exit(0);
+  handlePrerequisiteMissing(`Video 4K prerequisites missing (Chrome=${Boolean(chromeBin)}, ffprobe=${Boolean(ffprobeBin)}, ffmpeg=${Boolean(ffmpegBin)})`, { offlineCode: 0 });
 }
 
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-vid4k-'));
@@ -92,6 +91,7 @@ const srv = await startStaticTestServer({
 });
 
 const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-vid-chrome-' });
+let skipReason = null;
 try {
   await browser.navigate(`${srv.baseUrl}/index.html`, 1400);
 
@@ -199,9 +199,7 @@ try {
     console.log(`ok   AUD-RND-12 calibration encode+decode ${r.name} (${r.width}x${r.height}@${r.fps} ${r.codec}) — bt709 OK`);
   }
 
-  // Part B (Track 3.9.1 + 3.9.5): Real E2E Scene -> VideoExportManager.renderVideo() -> FFmpeg/FFprobe
-  const { WebGPUPathTracer } = await import('../js/render/webgpu-pathtracer.js'); // unused in Node, check inside browser
-  void WebGPUPathTracer;
+  // Part B (Track 3.9.1 P0 Ghosting + Rec.709 zeroCopy + 128 MiB cap + Fail-closed I420): Real E2E VideoExportManager
   const e2eRes = await browser.evalAsync(`(async () => {
     const { WebGPUPathTracer } = await import('/js/render/webgpu-pathtracer.js');
     const ad = await WebGPUPathTracer.probeAdapter();
@@ -209,58 +207,125 @@ try {
     const THREE = await import('three');
     const { VideoExportManager } = await import('/js/render/video-export.js');
     const runE2E = async (name, cfg) => {
-      const sc = new THREE.Scene(); sc.background = new THREE.Color(0x050505);
+      const sc = new THREE.Scene();
+      sc.background = cfg.nullBg ? null : new THREE.Color(0x050505);
       const cube = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.5, 1.5), new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xff0000, emissiveIntensity: 3.0 }));
       cube.position.set(-1.5, 0, 0); sc.add(cube);
       const cam = new THREE.PerspectiveCamera(45, cfg.width / cfg.height, 0.1, 100); cam.position.set(0, 0, 6);
       const mgr = new VideoExportManager({ scene: sc, camera: cam, renderer: { toneMappingExposure: 1 } });
+      const origCreate = WebGPUPathTracer.create;
+      if (cfg.cap128) {
+        WebGPUPathTracer.create = async (opts) => {
+          const tr = await origCreate(opts);
+          if (tr?.device?.limits) {
+            const origLimits = tr.device.limits;
+            const proxy = new Proxy(origLimits, { get: (t, k) => k === 'maxStorageBufferBindingSize' ? 128 * 1024 * 1024 : (k === 'maxBufferSize' ? 128 * 1024 * 1024 : t[k]) });
+            Object.defineProperty(tr.device, 'limits', { configurable: true, get: () => proxy });
+          }
+          return tr;
+        };
+      }
+      let res;
+      try {
+        res = await mgr.renderVideo({
+          engine: 'webgpu', format: cfg.format || 'mp4', width: cfg.width, height: cfg.height, fps: 24,
+          startFrame: 0, endFrame: 1, upscale: cfg.upscale || 'off', renderScale: cfg.renderScale ?? 1,
+          zeroCopy: Boolean(cfg.zeroCopy), colorGrade: cfg.grade || null, metadataBurnIn: Boolean(cfg.burnIn),
+          rustDenoise: false, rustSamples: 1, rustMaxBounces: 1, includeAudio: false,
+          onBeforeFrame: ({ frameIndex }) => { cube.position.x = frameIndex === 0 ? -1.5 : 1.5; },
+        });
+      } finally { WebGPUPathTracer.create = origCreate; }
+      await fetch('/_upload?name=' + encodeURIComponent(name), { method: 'POST', body: res.blob });
+      return { kind: 'moving', name, engine: res.engine, width: res.width, height: res.height, bytes: res.bytes, colorSpace: res.colorSpace, fallbackReason: res.fallbackReason };
+    };
+    const runBars = async (name, format) => {
+      const sc = new THREE.Scene(); sc.background = new THREE.Color(0x020202);
+      const addBar = (x, col) => { const m = new THREE.Mesh(new THREE.BoxGeometry(1.6, 3.0, 0.2), new THREE.MeshStandardMaterial({ color: 0x000000, emissive: col, emissiveIntensity: 1.0 })); m.position.set(x, 0, 0); sc.add(m); };
+      addBar(-2.2, 0xff0000); addBar(0, 0x00ff00); addBar(2.2, 0x0000ff);
+      const cam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100); cam.position.set(0, 0, 5.5);
+      const mgr = new VideoExportManager({ scene: sc, camera: cam, renderer: { toneMappingExposure: 1 } });
       const res = await mgr.renderVideo({
-        engine: 'webgpu', format: cfg.format || 'mp4', width: cfg.width, height: cfg.height, fps: 24,
-        startFrame: 0, endFrame: 1, upscale: cfg.upscale || 'off', renderScale: 1,
-        rustDenoise: false, rustSamples: 1, rustMaxBounces: 1, includeAudio: false,
-        onBeforeFrame: ({ frameIndex }) => { cube.position.x = frameIndex === 0 ? -1.5 : 1.5; },
+        engine: 'webgpu', format, width: 640, height: 360, fps: 24, zeroCopy: true, tonemap: 'linear',
+        startFrame: 0, endFrame: 1, upscale: 'off', renderScale: 1, rustDenoise: false, rustSamples: 1, rustMaxBounces: 1, includeAudio: false,
       });
       await fetch('/_upload?name=' + encodeURIComponent(name), { method: 'POST', body: res.blob });
-      return { name, engine: res.engine, width: res.width, height: res.height, bytes: res.bytes, colorSpace: res.colorSpace, fallbackReason: res.fallbackReason };
+      return { kind: 'bars', name, engine: res.engine, width: res.width, height: res.height, colorSpace: res.colorSpace, zeroCopyFrames: res.zeroCopyFrames };
     };
+    // Fail-closed test: forced I420 failure must reject rather than downgrade to untagged color
+    const scFail = new THREE.Scene(); scFail.background = new THREE.Color(0x101010);
+    scFail.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0xffffff })));
+    const camFail = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100); camFail.position.set(0, 0, 4);
+    const mgrFail = new VideoExportManager({ scene: scFail, camera: camFail, renderer: { toneMappingExposure: 1 } });
+    mgrFail._rgbaToBt709I420VideoFrame = () => { throw new Error('Simulated I420 failure'); };
+    let i420FailedClosed = false;
+    try {
+      await mgrFail.renderVideo({ engine: 'webgpu', format: 'mp4', width: 320, height: 180, fps: 24, startFrame: 0, endFrame: 0, upscale: 'off', rustSamples: 1, rustMaxBounces: 1, includeAudio: false });
+    } catch { i420FailedClosed = !mgrFail.isExporting; }
     return {
-      skip: false,
+      skip: false, i420FailedClosed,
       runs: [
-        await runE2E('e2e_native_4k.mp4', { width: 3840, height: 2160, upscale: 'off', format: 'mp4' }),
-        await runE2E('e2e_720p.mp4', { width: 1280, height: 720, upscale: 'off', format: 'mp4' }),
-        await runE2E('e2e_1440p.mp4', { width: 2560, height: 1440, upscale: 'off', format: 'mp4' }),
-        await runE2E('e2e_webm_720p.webm', { width: 1280, height: 720, upscale: 'off', format: 'webm' }),
+        await runE2E('e2e_null_bg_720p.mp4', { width: 1280, height: 720, nullBg: true, grade: { exposure: 1.05 }, burnIn: true }),
+        await runE2E('e2e_native_4k_nullbg.mp4', { width: 3840, height: 2160, nullBg: true, upscale: 'off', cap128: true }),
+        await runE2E('e2e_auto_4k_nullbg.mp4', { width: 3840, height: 2160, nullBg: true, upscale: 'balanced' }),
+        await runE2E('e2e_1440p.mp4', { width: 2560, height: 1440, nullBg: false }),
+        await runE2E('e2e_webm_720p.webm', { width: 1280, height: 720, nullBg: true, format: 'webm' }),
+        await runBars('e2e_zerocopy_bars.mp4', 'mp4'),
+        await runBars('e2e_zerocopy_bars.webm', 'webm'),
       ],
     };
-  })()`, 240000);
+  })()`, 300000);
 
   if (e2eRes.skip) {
-    console.log(`SKIP E2E GPU VideoExportManager: ${e2eRes.reason}`);
+    skipReason = `E2E WebGPU VideoExportManager skipped (${e2eRes.reason})`;
   } else {
+    assert.strictEqual(e2eRes.i420FailedClosed, true, 'Forced I420 failure must reject & clear isExporting');
     for (const r of e2eRes.runs) {
       assert.strictEqual(r.engine, 'webgpu', `${r.name} fell back to ${r.engine}: ${r.fallbackReason}`);
+      assert.strictEqual(r.colorSpace, 'bt709', `${r.name} reported colorSpace=${r.colorSpace}`);
       const fp = uploadedFiles.get(r.name);
-      const st = JSON.parse(execFileSync(ffprobeBin, ['-v', 'error', '-show_entries', 'stream=width,height,color_range,color_space,color_transfer,color_primaries', '-of', 'json', fp], { encoding: 'utf8' })).streams[0];
+      const probe = JSON.parse(execFileSync(ffprobeBin, ['-v', 'error', '-show_streams', '-show_frames', '-of', 'json', fp], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
+      const st = probe.streams.find((s) => s.codec_type === 'video');
+      const vFrames = (probe.frames || []).filter((fr) => fr.media_type === 'video');
       assert.strictEqual(st.width, r.width); assert.strictEqual(st.height, r.height);
       assert.strictEqual(st.color_range, 'tv'); assert.strictEqual(st.color_space, 'bt709');
       assert.strictEqual(st.color_transfer, 'bt709'); assert.strictEqual(st.color_primaries, 'bt709');
-      const sig = execFileSync(ffmpegBin, ['-v', 'info', '-i', fp, '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'], { encoding: 'utf8' });
-      const yavgs = [...sig.matchAll(/lavfi\.signalstats\.YAVG=([0-9.]+)/g)].map((m) => Number(m[1]));
-      assert.ok(yavgs.length >= 2 && yavgs.every((y) => y > 16.5), `${r.name} rendered black frame YAVG=${yavgs}`);
-      if (r.name === 'e2e_native_4k.mp4') {
-        const raw = execFileSync(ffmpegBin, ['-v', 'error', '-i', fp, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 64 * 1024 * 1024 });
-        const fb = 3840 * 2160 * 3;
-        const red = (fi, x0, x1) => { let s = 0, c = 0; for (let y = 900; y < 1260; y += 16) for (let x = x0; x < x1; x += 16) { s += raw[fi * fb + (y * 3840 + x) * 3]; c++; } return s / c; };
-        assert.ok(red(0, 400, 1800) > red(0, 2040, 3440) + 10 && red(1, 2040, 3440) > red(1, 400, 1800) + 10, 'Native 4K cube did not move left->right');
+      assert.strictEqual(vFrames.length, 2, `${r.name} decoded frames=${vFrames.length}, expected 2`);
+      const pts0 = Number(vFrames[0].pts_time ?? 0), pts1 = Number(vFrames[1].pts_time ?? 0);
+      assert.ok(pts1 > pts0, `${r.name} non-monotonic PTS: ${pts0} -> ${pts1}`);
+      const raw = execFileSync(ffmpegBin, ['-v', 'error', '-i', fp, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 64 * 1024 * 1024 });
+      const fb = r.width * r.height * 3;
+      const boxMean = (fi, fx0, fx1, fy0 = 0.42, fy1 = 0.58) => {
+        let rS = 0, gS = 0, bS = 0, c = 0;
+        const xStart = Math.floor(r.width * fx0), xEnd = Math.floor(r.width * fx1);
+        const yStart = Math.floor(r.height * fy0), yEnd = Math.floor(r.height * fy1);
+        for (let y = yStart; y < yEnd; y += Math.max(4, Math.floor(r.height / 180))) {
+          for (let x = xStart; x < xEnd; x += Math.max(4, Math.floor(r.width / 320))) {
+            const o = fi * fb + (y * r.width + x) * 3; rS += raw[o]; gS += raw[o + 1]; bS += raw[o + 2]; c++;
+          }
+        }
+        return [+(rS / c).toFixed(1), +(gS / c).toFixed(1), +(bS / c).toFixed(1)];
+      };
+      if (r.kind === 'moving') {
+        const f0L = boxMean(0, 0.14, 0.36)[0], f1OldL = boxMean(1, 0.14, 0.36)[0], f1NewR = boxMean(1, 0.64, 0.86)[0];
+        assert.ok(f0L > 110 && f1OldL < 25 && f1NewR > 110, `${r.name} ghosting check failed: f0L=${f0L}, f1OldL=${f1OldL}, f1NewR=${f1NewR}`);
+        passed++;
+        console.log(`ok   Track 3.9.1 P0 zero-ghosting E2E ${r.name} (${r.width}x${r.height}) — f0L=${f0L} f1OldL=${f1OldL} f1NewR=${f1NewR} bt709 OK`);
+      } else {
+        const redBar = boxMean(0, 0.20, 0.28), grnBar = boxMean(0, 0.46, 0.54), bluBar = boxMean(0, 0.72, 0.80);
+        assert.ok(redBar[0] > 180 && redBar[1] < 40 && grnBar[1] > 180 && grnBar[0] < 40 && bluBar[2] > 180 && bluBar[0] < 40,
+          `${r.name} color bars wrong: R=${redBar} G=${grnBar} B=${bluBar}`);
+        passed++;
+        console.log(`ok   Track 3.9.1 Rec.709 zeroCopy=true chart E2E ${r.name} — R=${redBar[0]} G=${grnBar[1]} B=${bluBar[2]} bt709 OK`);
       }
-      passed++;
-      console.log(`ok   Track 3.9.1/3.9.5 E2E VideoExportManager ${r.name} (${r.width}x${r.height}) — YAVG=[${yavgs.join(',')}], bt709 OK`);
     }
   }
 } finally {
   await browser.close();
   await srv.close();
   fs.rmSync(outDir, { recursive: true, force: true });
+}
+if (skipReason) {
+  handlePrerequisiteMissing(skipReason, { offlineCode: 0 });
 }
 
 console.log(`\nALL ${passed} VIDEO 4K & E2E CHECKS PASSED`);

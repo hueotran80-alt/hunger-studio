@@ -339,6 +339,9 @@ export class VideoExportManager {
     const pngArchive = (isPngSequence && !previewOnly) ? {} : null;
     let zeroCopyFrames = 0;
     const zeroCopyRequested = options.zeroCopy === true;
+    const allowUntaggedZeroCopy = options.allowUntaggedZeroCopy === true;
+    const requireBt709I420 = !isPngSequence && !previewOnly && !transparent && !allowUntaggedZeroCopy && typeof VideoFrame !== 'undefined';
+    const zeroCopyBypassReason = (zeroCopyRequested && requireBt709I420) ? 'bt709-color-contract' : null;
     let fallbackReason = null;
     let rustYuvBuffer = null;
 
@@ -530,30 +533,19 @@ export class VideoExportManager {
                   });
                   previewCanvas = gpuCanvas;
                   if (!isPngSequence && !previewOnly && typeof VideoFrame !== 'undefined') {
-                    if (!transparent && !zeroCopyRequested) {
-                      const i420 = this._canvasToBt709I420VideoFrame(
-                        gpuCanvas,
-                        width,
-                        height,
-                        timestampUs,
-                        frameDurationUs,
-                        rustYuvBuffer
-                      );
-                      if (i420) {
-                        rustYuvBuffer = i420.yuvBuf;
-                        ownedVideoFrame = i420.videoFrame;
-                        frameInput = ownedVideoFrame;
-                      }
-                    }
-                    if (!frameInput && !colorGrade && !metadataText) {
-                      ownedVideoFrame = new VideoFrame(gpuCanvas, {
-                        timestamp: timestampUs,
-                        duration: frameDurationUs,
-                      });
-                      frameInput = ownedVideoFrame;
-                      zeroCopyFrames++;
-                    }
-                    if (!frameInput) frameInput = gpuCanvas;
+                    const encoded = this._encodeCanvasForFrameInput(
+                      gpuCanvas,
+                      width,
+                      height,
+                      timestampUs,
+                      frameDurationUs,
+                      rustYuvBuffer,
+                      { requireBt709I420, allowUntaggedZeroCopy, colorGrade, metadataText }
+                    );
+                    if (encoded.yuvBuf) rustYuvBuffer = encoded.yuvBuf;
+                    ownedVideoFrame = encoded.videoFrame;
+                    frameInput = encoded.frameInput;
+                    if (encoded.zeroCopy) zeroCopyFrames++;
                   } else {
                     frameInput = gpuCanvas;
                   }
@@ -613,29 +605,17 @@ export class VideoExportManager {
               previewCanvas = onFramePreview ? rustCanvas : null;
 
               if (wantRustI420 && rustRgba) {
-                try {
-                  const i420 = this._rgbaToBt709I420VideoFrame(
-                    rustRgba,
-                    width,
-                    height,
-                    timestampUs,
-                    frameDurationUs,
-                    rustYuvBuffer
-                  );
-                  rustYuvBuffer = i420.yuvBuf;
-                  ownedVideoFrame = i420.videoFrame;
-                  frameInput = ownedVideoFrame;
-                } catch (_) {
-                  if (!rustCanvas) {
-                    rustCanvas = this._getTransferCanvas(width, height);
-                    const clamped = rustRgba instanceof Uint8ClampedArray
-                      ? rustRgba
-                      : new Uint8ClampedArray(rustRgba.buffer, rustRgba.byteOffset, rustRgba.byteLength);
-                    rustCanvas.getContext('2d').putImageData(new ImageData(clamped, width, height), 0, 0);
-                  }
-                  if (onFramePreview) previewCanvas = rustCanvas;
-                  frameInput = rustCanvas;
-                }
+                const i420 = this._rgbaToBt709I420VideoFrame(
+                  rustRgba,
+                  width,
+                  height,
+                  timestampUs,
+                  frameDurationUs,
+                  rustYuvBuffer
+                );
+                rustYuvBuffer = i420.yuvBuf;
+                ownedVideoFrame = i420.videoFrame;
+                frameInput = ownedVideoFrame;
               } else {
                 if (isPngSequence || previewOnly) previewCanvas = rustCanvas;
                 frameInput = rustCanvas;
@@ -667,26 +647,44 @@ export class VideoExportManager {
                 camera: renderCamera,
                 timeline: this.timeline,
               });
-              frameInput = ptResult?.canvas || null;
-              if (frameInput && (colorGrade || metadataText)) {
-                frameInput = this._applyPostGradeToCanvas(frameInput, width, height, {
+              const heroCanvas = ptResult?.canvas || null;
+              let gradedHero = heroCanvas;
+              if (gradedHero && (colorGrade || metadataText)) {
+                gradedHero = this._applyPostGradeToCanvas(gradedHero, width, height, {
                   colorGrade,
                   metadataText,
                   metadataPosition,
                 });
               }
-              previewCanvas = frameInput;
+              previewCanvas = gradedHero;
+              if (gradedHero && !isPngSequence && !previewOnly && typeof VideoFrame !== 'undefined') {
+                const encoded = this._encodeCanvasForFrameInput(
+                  gradedHero,
+                  width,
+                  height,
+                  timestampUs,
+                  frameDurationUs,
+                  rustYuvBuffer,
+                  { requireBt709I420, allowUntaggedZeroCopy, colorGrade, metadataText }
+                );
+                if (encoded.yuvBuf) rustYuvBuffer = encoded.yuvBuf;
+                ownedVideoFrame = encoded.videoFrame;
+                frameInput = encoded.frameInput;
+                if (encoded.zeroCopy) zeroCopyFrames++;
+              } else {
+                frameInput = gradedHero;
+              }
             }
 
             if (!frameInput) {
               const fs = await ensureFrameSource();
-              const wantRasterBt709I420 = !isPngSequence && !previewOnly && !transparent && !zeroCopyRequested && typeof VideoFrame !== 'undefined';
+              const wantRasterBt709I420 = requireBt709I420;
               const needPixels = isPngSequence || Boolean(previewOnly || colorGrade || metadataText || transparent || wantRasterBt709I420);
               const capOpts = {
                 timestampUs,
                 durationUs: frameDurationUs,
                 createVideoFrame: needEncoder && !wantRasterBt709I420,
-                zeroCopy: !needPixels,
+                zeroCopy: allowUntaggedZeroCopy && !needPixels,
                 needPixels,
                 drawToCanvas: Boolean(isPngSequence || previewOnly || onFramePreview),
                 colorGrade,
@@ -697,19 +695,20 @@ export class VideoExportManager {
               frameHash = captured.frameHash;
               if (captured.zeroCopy) zeroCopyFrames++;
               ownedVideoFrame = captured.videoFrame || null;
-              if (wantRasterBt709I420 && captured.pixelBuffer) {
-                try {
-                  const i420 = this._rgbaToBt709I420VideoFrame(
-                    captured.pixelBuffer,
-                    width,
-                    height,
-                    timestampUs,
-                    frameDurationUs,
-                    rustYuvBuffer
-                  );
-                  rustYuvBuffer = i420.yuvBuf;
-                  ownedVideoFrame = i420.videoFrame;
-                } catch (_) {}
+              if (wantRasterBt709I420) {
+                if (!captured.pixelBuffer) {
+                  throw new Error('Rec.709 I420 export requires captured RGBA pixelBuffer from FrameSource.');
+                }
+                const i420 = this._rgbaToBt709I420VideoFrame(
+                  captured.pixelBuffer,
+                  width,
+                  height,
+                  timestampUs,
+                  frameDurationUs,
+                  rustYuvBuffer
+                );
+                rustYuvBuffer = i420.yuvBuf;
+                ownedVideoFrame = i420.videoFrame;
               }
               frameInput = ownedVideoFrame || captured.canvas || fs.canvas;
               previewCanvas = captured.canvas || fs.canvas;
@@ -845,9 +844,10 @@ export class VideoExportManager {
           engine: engineKind,
           fallbackReason,
           transparent,
-          colorSpace: encoder?.colorSpace || 'bt709',
-          colorSpaceInfo: encoder?.resolvedColorSpace || BT709_VIDEO_COLOR_SPACE,
+          colorSpace: encoder?.colorSpace || 'unknown',
+          colorSpaceInfo: encoder?.resolvedColorSpace ?? null,
           zeroCopyFrames,
+          zeroCopyBypassReason,
           backpressureWaits: encoder?.backpressureWaits || 0,
           bvhRefits: rustCache?.refitCount || 0,
           renderMs,
@@ -916,18 +916,83 @@ export class VideoExportManager {
     return { videoFrame, yuvBuf: outBuf };
   }
 
-  _canvasToBt709I420VideoFrame(sourceCanvas, width, height, timestampUs, durationUs, reusableBuf = null) {
+  _encodeCanvasForFrameInput(
+    sourceCanvas,
+    width,
+    height,
+    timestampUs,
+    durationUs,
+    reusableBuf = null,
+    { requireBt709I420 = false, allowUntaggedZeroCopy = false, colorGrade = null, metadataText = null } = {}
+  ) {
+    if (requireBt709I420) {
+      const i420 = this._canvasToBt709I420VideoFrame(
+        sourceCanvas,
+        width,
+        height,
+        timestampUs,
+        durationUs,
+        reusableBuf,
+        { failClosed: true }
+      );
+      if (i420) {
+        return {
+          frameInput: i420.videoFrame,
+          videoFrame: i420.videoFrame,
+          yuvBuf: i420.yuvBuf,
+          zeroCopy: false,
+        };
+      }
+      throw new Error('Rec.709 I420 conversion unavailable in this environment.');
+    }
+    if (allowUntaggedZeroCopy && !colorGrade && !metadataText) {
+      const vf = new VideoFrame(sourceCanvas, {
+        timestamp: timestampUs,
+        duration: durationUs,
+      });
+      return { frameInput: vf, videoFrame: vf, yuvBuf: reusableBuf, zeroCopy: true };
+    }
+    return { frameInput: sourceCanvas, videoFrame: null, yuvBuf: reusableBuf, zeroCopy: false };
+  }
+
+  _canvasToBt709I420VideoFrame(
+    sourceCanvas,
+    width,
+    height,
+    timestampUs,
+    durationUs,
+    reusableBuf = null,
+    { failClosed = true } = {}
+  ) {
     if (!sourceCanvas || typeof VideoFrame === 'undefined') return null;
     try {
-      const c2d = this._getTransferCanvas(width, height);
+      const isAliased = sourceCanvas === this._transferCanvas;
+      const c2d = isAliased ? sourceCanvas : this._getTransferCanvas(width, height);
       const ctx = c2d.getContext?.('2d', { willReadFrequently: true });
-      if (!ctx || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') {
+      if (!ctx || typeof ctx.getImageData !== 'function') {
+        if (failClosed) {
+          throw new Error('2D canvas transfer context unavailable for Rec.709 I420 conversion.');
+        }
         return null;
       }
-      ctx.drawImage(sourceCanvas, 0, 0, width, height);
+      if (!isAliased) {
+        if (typeof ctx.drawImage !== 'function') {
+          if (failClosed) throw new Error('2D canvas drawImage unavailable for Rec.709 I420 conversion.');
+          return null;
+        }
+        ctx.save?.();
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'copy';
+        ctx.clearRect?.(0, 0, width, height);
+        ctx.drawImage(sourceCanvas, 0, 0, width, height);
+        ctx.restore?.();
+      }
       const img = ctx.getImageData(0, 0, width, height);
       return this._rgbaToBt709I420VideoFrame(img.data, width, height, timestampUs, durationUs, reusableBuf);
-    } catch (_) {
+    } catch (err) {
+      if (failClosed) {
+        throw (err instanceof Error ? err : new Error(`Rec.709 I420 conversion failed: ${String(err)}`));
+      }
       return null;
     }
   }
@@ -946,9 +1011,17 @@ export class VideoExportManager {
 
   _applyPostGradeToCanvas(sourceCanvas, width, height, { colorGrade, metadataText, metadataPosition = 'bottom' } = {}) {
     if (!sourceCanvas || (!colorGrade && !metadataText)) return sourceCanvas;
-    const c2d = this._getTransferCanvas(width, height);
+    const isAliased = sourceCanvas === this._transferCanvas;
+    const c2d = isAliased ? sourceCanvas : this._getTransferCanvas(width, height);
     const ctx = c2d.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(sourceCanvas, 0, 0, width, height);
+    if (!isAliased) {
+      ctx.save?.();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'copy';
+      ctx.clearRect?.(0, 0, width, height);
+      ctx.drawImage(sourceCanvas, 0, 0, width, height);
+      ctx.restore?.();
+    }
     const img = ctx.getImageData(0, 0, width, height);
     if (colorGrade) applyColorGradeInPlace(img.data, width, height, colorGrade);
     if (metadataText) burnInMetadataInPlace(img.data, width, height, metadataText, { position: metadataPosition });

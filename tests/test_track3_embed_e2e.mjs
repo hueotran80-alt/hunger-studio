@@ -10,12 +10,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
+import { launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 await import('./three-resolve-hooks.mjs');
 const { GLTFExporter } = await import('../vendor/three/addons/exporters/GLTFExporter.js');
@@ -130,12 +128,10 @@ async function buildAnimatedSkinnedMorphGlb() {
   }
 }
 
-const chromeBin = [
-  process.env.CHROME_BIN,
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => p && fs.existsSync(p));
-if (!chromeBin) { console.log('SKIP: Chrome not found'); process.exit(0); }
+const chromeBin = findChromeBinary();
+if (!chromeBin) {
+  handlePrerequisiteMissing('Chrome/Chromium not found for Track 3.7 Embed E2E suite', { offlineCode: 0 });
+}
 
 const animGlb = await buildAnimatedSkinnedMorphGlb();
 const requestedEmbedUrls = [];
@@ -199,59 +195,12 @@ const hostServer = http.createServer((req, res) => {
 const hostPort = await new Promise((r) => hostServer.listen(0, '127.0.0.1', () => r(hostServer.address().port)));
 const hostOrigin = `http://127.0.0.1:${hostPort}`;
 
-const cdpPort = await new Promise((resolve, reject) => {
-  const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close((e) => (e ? reject(e) : resolve(p))); });
-});
-const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-t3-embed-'));
-const cleanProfile = () => { try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {} };
-const chrome = spawn(chromeBin, [
-  '--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu-sandbox',
-  '--no-first-run', '--no-default-browser-check', '--use-gl=angle', '--enable-webgl',
-  `--user-data-dir=${profileDir}`, `--remote-debugging-port=${cdpPort}`, '--window-size=900,600', 'about:blank',
-], { stdio: ['ignore', 'ignore', 'ignore'] });
-const watchdog = setTimeout(() => {
-  console.error('FATAL: test_track3_embed_e2e watchdog timeout (120s)');
-  try { chrome.kill('SIGKILL'); } catch {}
-  try { embedServer.close(); hostServer.close(); } catch {}
-  cleanProfile();
-  process.exit(1);
-}, 120000);
-watchdog.unref();
-
-let ws = null;
+const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-t3-embed-', webgpu: false, extraArgs: ['--use-gl=angle', '--enable-webgl', '--window-size=900,600'] });
 try {
-  let page = null;
-  for (let i = 0; i < 120; i++) {
-    try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/list`); if (r.ok) { page = (await r.json()).find((t) => t.type === 'page'); if (page) break; } } catch (_) {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  assert.ok(page);
-  ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-  let msgId = 0; const pending = new Map();
-  const pageErrors = [];
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
-    if (m.method === 'Runtime.exceptionThrown') pageErrors.push(m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text);
-  };
-  const call = (method, params = {}, timeoutMs = 60000) => Promise.race([
-    new Promise((r) => { const id = ++msgId; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); }),
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`CDP call timeout (${method}, ${timeoutMs}ms)`)), timeoutMs)),
-  ]);
-  const evalAsync = async (expression, contextId, timeoutMs = 60000) => {
-    const params = { expression, awaitPromise: true, returnByValue: true, timeout: timeoutMs };
-    if (contextId) params.contextId = contextId;
-    const res = await call('Runtime.evaluate', params, timeoutMs);
-    if (res.error) throw new Error(res.error.message);
-    if (res.result?.exceptionDetails) throw new Error(res.result.exceptionDetails.exception?.description || res.result.exceptionDetails.text);
-    return res.result?.result?.value;
-  };
-  await call('Runtime.enable'); await call('Page.enable');
-  await call('Page.navigate', { url: `${hostOrigin}/host.html` });
+  await browser.navigate(`${hostOrigin}/host.html`, 400);
 
   // Wait for 2 ready postMessages (from f1 & f2 — fWrongOrigin posts only to https://only-other.example so host won't receive it!)
-  const hostState = await evalAsync(`(async () => {
+  const hostState = await browser.evalAsync(`(async () => {
     const deadline = Date.now() + 25000;
     while (Date.now() < deadline) {
       const readyEvs = window.__events.filter((e) => e.data?.event === 'ready');
@@ -259,18 +208,15 @@ try {
       await new Promise((r) => setTimeout(r, 100));
     }
     const readyEvs = window.__events.filter((e) => e.data?.event === 'ready');
-    // Test cross-origin postMessage commands on f1 (allowedOrigin matches hostOrigin)
     const f1 = document.getElementById('f1').contentWindow;
     const beforeCmds = window.__events.length;
     f1.postMessage({ type: 'studio-embed', action: 'pause' }, '*');
     f1.postMessage({ type: 'studio-embed', action: 'setClip', clip: 'Wave' }, '*');
     f1.postMessage({ type: 'studio-embed', action: 'setCamera', position: [2, 2, 2], target: [0, 0.5, 0] }, '*');
     f1.postMessage({ type: 'studio-embed', action: 'state' }, '*');
-    // Also test wrongOrigin iframe rejects host postMessage (should NOT trigger event)
     document.getElementById('fWrongOrigin').contentWindow.postMessage({ type: 'studio-embed', action: 'play' }, '*');
     await new Promise((r) => setTimeout(r, 350));
     const afterEvs = window.__events.slice(beforeCmds);
-    // Test iframe removal
     document.getElementById('f2').remove();
     return {
       readyCount: readyEvs.length,
@@ -279,7 +225,7 @@ try {
       afterEvs,
       remainingIframes: document.querySelectorAll('iframe').length,
     };
-  })()`, undefined, 45000);
+  })()`, 45000);
 
   await check('Track 3.7 Cross-origin Chrome E2E: dual iframes, SkinnedMesh+Morph GLB, postMessage controls & allowedOrigin', () => {
     assert.equal(hostState.readyCount, 2, `Expected 2 ready embeds (fWrongOrigin blocked by targetOrigin), got ${hostState.readyCount}`);
@@ -292,14 +238,14 @@ try {
     assert.equal(finalStateEv?.data?.playing, false, 'Switching clip while paused must keep playing=false');
     assert.equal(finalStateEv?.data?.clip, 'Wave');
     assert.equal(hostState.remainingIframes, 3);
-    assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join(' | ')}`);
+    assert.equal(browser.pageErrors.length, 0, `Page errors: ${browser.pageErrors.join(' | ')}`);
     return `ready=2 (${embedOrigin}), clips=[Idle,Wave], pause+setClip=ok, wrongOrigin=blocked`;
   });
 
-  // Also test standalone error UI + retry + transparent mobile 375x667 direct navigation on built dist/embed.html
-  await call('Emulation.setDeviceMetricsOverride', { width: 375, height: 667, deviceScaleFactor: 2, mobile: true });
-  await call('Page.navigate', { url: `${embedOrigin}/embed.html?glb=${encodeURIComponent(embedOrigin + '/missing-does-not-exist.glb')}&transparent=1` });
-  const errUi = await evalAsync(`(async () => {
+  // Standalone error UI + retry + transparent mobile 375x667 direct navigation on built dist/embed.html
+  await browser.call('Emulation.setDeviceMetricsOverride', { width: 375, height: 667, deviceScaleFactor: 2, mobile: true });
+  await browser.navigate(`${embedOrigin}/embed.html?glb=${encodeURIComponent(embedOrigin + '/missing-does-not-exist.glb')}&transparent=1`, 400);
+  const errUi = await browser.evalAsync(`(async () => {
     for (let i = 0; i < 80; i++) {
       const box = document.getElementById('embed-error');
       if (box && !box.hidden && document.getElementById('embed-host')?.dataset?.state === 'error') break;
@@ -308,7 +254,6 @@ try {
     const v = window.studioEmbed;
     const ctrlHidden = Boolean(document.getElementById('embed-controls')?.hidden);
     const bodyAlpha = getComputedStyle(document.body).backgroundColor;
-    // Swap src on viewer then click #embed-retry to verify live recovery without full page reload!
     v.src = ${JSON.stringify(embedOrigin + '/fixture-anim.glb')};
     document.getElementById('embed-retry').click();
     for (let i = 0; i < 80; i++) {
@@ -320,7 +265,7 @@ try {
     v?.dispose();
     const afterDispose = document.getElementById('embed-host')?.dataset?.state;
     return { ctrlHidden, bodyAlpha, readyState, canvasW: Math.round(canvasRect?.width || 0), afterDispose, globalCleared: window.studioEmbed === null };
-  })()`, undefined, 45000);
+  })()`, 45000);
 
   await check('Track 3.7 Mobile 375x667, transparent bg, error UI -> retry recovery, dispose & isolation', () => {
     assert.equal(errUi.ctrlHidden, true, 'Controls must stay hidden in error state');
@@ -334,12 +279,13 @@ try {
     return `mobile=375px, retry->ready=ok, dispose=clean, requests=${requestedEmbedUrls.length} (0 heavy chunks)`;
   });
 } finally {
-  clearTimeout(watchdog);
-  if (ws) try { ws.close(); } catch {}
-  try { chrome.kill('SIGKILL'); } catch {}
-  embedServer.close();
-  hostServer.close();
-  cleanProfile();
+  await browser.close();
+  embedServer.closeAllConnections?.();
+  hostServer.closeAllConnections?.();
+  await Promise.all([
+    new Promise((r) => embedServer.close(() => r())),
+    new Promise((r) => hostServer.close(() => r())),
+  ]);
 }
 
 console.log(`\nALL ${passed} TRACK 3.7 EMBED E2E CHECKS PASSED`);

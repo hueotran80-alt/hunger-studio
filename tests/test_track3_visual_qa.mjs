@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { startStaticTestServer, launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
+import { startStaticTestServer, launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const QA_DIR = process.env.TRACK3_QA_DIR || path.join(os.tmpdir(), 'wbs_track3_visual_qa');
@@ -68,20 +68,25 @@ if (process.argv.includes('--offline')) {
 }
 
 const chromeBin = findChromeBinary();
-if (!chromeBin) { console.log('SKIP: Chrome not found'); process.exit(0); }
+if (!chromeBin) {
+  handlePrerequisiteMissing('Chrome/Chromium not found for Track 3 Visual QA', { offlineCode: 0 });
+}
 
 fs.mkdirSync(QA_DIR, { recursive: true });
 const srv = await startStaticTestServer({ rootDir: ROOT });
 const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-t3-vqa-' });
 const W = 256, H = 192;
+let skipReason = null;
 try {
   await browser.navigate(`${srv.baseUrl}/index.html`, 1200);
   const initInfo = await browser.evalAsync(`(async () => {
     const { WebGPUPathTracer } = await import('/js/render/webgpu-pathtracer.js');
+    let adT = null;
     const ad = await Promise.race([
       WebGPUPathTracer.probeAdapter(),
-      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000)),
+      new Promise((r) => { adT = setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000); }),
     ]);
+    if (adT !== null) clearTimeout(adT);
     if (!ad.supported || ad.isFallback) return { skip: true, reason: ad.label };
     for (let i = 0; i < 200 && !window.THREE; i++) await new Promise((r) => setTimeout(r, 100));
     const THREE = await import('three');
@@ -97,7 +102,7 @@ try {
   })()`, 180000);
 
   if (initInfo.skip) {
-    console.log(`SKIP: Chrome WebGPU hardware adapter unavailable (${initInfo.reason})`);
+    skipReason = `Chrome WebGPU hardware adapter unavailable (${initInfo.reason})`;
   } else {
     console.log(`[Visual QA Init] ${initInfo.label} in ${initInfo.initMs}ms`);
     const qaScript = `async (W, H) => {
@@ -334,6 +339,9 @@ try {
 } finally {
   await browser.close();
   await srv.close();
+}
+if (skipReason) {
+  handlePrerequisiteMissing(skipReason, { offlineCode: 0 });
 }
 
 console.log(`\nALL ${passed} TRACK 3 VISUAL QA CHECKS PASSED (${QA_DIR})`);

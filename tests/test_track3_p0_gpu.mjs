@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startStaticTestServer, launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
+import { startStaticTestServer, launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 await import('./three-resolve-hooks.mjs');
 
@@ -230,20 +230,22 @@ if (process.argv.includes('--offline')) process.exit(failedChecks ? 1 : 0);
 
 const chromeBin = findChromeBinary();
 if (!chromeBin) {
-  console.log('SKIP: Chrome/Chromium not found; skipping real WebGPU Track 3 P0 probes');
-  process.exit(failedChecks ? 1 : 0);
+  handlePrerequisiteMissing('Chrome/Chromium not found for real WebGPU Track 3 P0 probes', { offlineCode: failedChecks ? 1 : 0 });
 }
 
 const srv = await startStaticTestServer({ rootDir: ROOT });
 const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-t3-p0-' });
+let skipReason = null;
 try {
   await browser.navigate(`${srv.baseUrl}/index.html`, 1200);
   const gpuRes = await browser.evalAsync(`(async () => {
     const { WebGPUPathTracer, WebGPURenderError } = await import('./js/render/webgpu-pathtracer.js');
+    let adT = null;
     const adapter = await Promise.race([
       WebGPUPathTracer.probeAdapter(),
-      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000)),
+      new Promise((r) => { adT = setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000); }),
     ]);
+    if (adT !== null) clearTimeout(adT);
     if (!adapter.supported || adapter.isFallback) return { skip: true, reason: adapter.label };
     for (let i = 0; i < 200 && !window.THREE; i++) await new Promise((r) => setTimeout(r, 100));
     const THREE = await import('three');
@@ -338,14 +340,44 @@ try {
     await pt.renderFrame(pEdge, { width: 128, height: 128, samples: 1, maxBounces: 2, denoise: true, denoisePasses: 4, restirDi: 'off', temporal: false, seed: 5 });
     const edgeStats = readCanvasStats();
 
-    // Negative test: real WebGPU validation error triggers WebGPURenderError + retry still works!
-    let caughtGpuErr = null;
+    // Negative test (3.9.2): inject REAL WebGPU validation error INSIDE pt.renderFrame() -> catch WebGPURenderError, recover cleanly, AND propagate to VideoExportManager.renderVideo()
+    let caughtRenderErr = null;
+    const origSubmit = pt.device.queue.submit.bind(pt.device.queue);
+    pt.device.queue.submit = (cbs) => {
+      pt.device.queue.submit = origSubmit;
+      pt.device.createBuffer({ size: 64, usage: 0 });
+      return origSubmit(cbs);
+    };
     try {
-      pt.device.pushErrorScope('validation');
-      pt.device.createBuffer({ size: 0, usage: GPUBufferUsage.STORAGE }); // size=0/unaligned validation or over-limit
-      const valErr = await pt.device.popErrorScope();
-      if (valErr) throw new WebGPURenderError(valErr.message, { kind: 'validation' });
-    } catch (e) { caughtGpuErr = e.name + ':' + (e.kind || ''); }
+      await pt.renderFrame(pEdge, { width: 64, height: 64, samples: 1, maxBounces: 1, denoise: false, restirDi: 'off', temporal: false, seed: 9 });
+    } catch (e) { caughtRenderErr = { name: e?.name, kind: e?.kind, msg: String(e?.message || e) }; }
+
+    // Recovery after injected renderFrame GPU error
+    await pt.renderFrame(pEdge, { width: 64, height: 64, samples: 1, maxBounces: 1, denoise: false, restirDi: 'off', temporal: false, seed: 9 });
+    const recoveredRightR = readCanvasStats().right[0];
+
+    // Propagation to VideoExportManager.renderVideo()
+    const { VideoExportManager } = await import('/js/render/video-export.js');
+    const origCreate = WebGPUPathTracer.create;
+    let exportErr = null;
+    WebGPUPathTracer.create = async (opts) => {
+      const tr = await origCreate(opts);
+      const oSub = tr.device.queue.submit.bind(tr.device.queue);
+      tr.device.queue.submit = (cbs) => {
+        tr.device.queue.submit = oSub;
+        tr.device.createBuffer({ size: 64, usage: 0 });
+        return oSub(cbs);
+      };
+      return tr;
+    };
+    const mgr = new VideoExportManager({ scene: scEdge, camera: camE, renderer: { toneMappingExposure: 1 } });
+    try {
+      await mgr.renderVideo({
+        engine: 'webgpu', format: 'mp4', width: 128, height: 128, fps: 24,
+        startFrame: 0, endFrame: 0, upscale: 'off', renderScale: 1, rustSamples: 1, rustMaxBounces: 1, includeAudio: false,
+      });
+    } catch (e) { exportErr = { name: e?.name, kind: e?.kind, isExporting: mgr.isExporting }; }
+    WebGPUPathTracer.create = origCreate;
 
     const uncaptured = pt._lastUncapturedError || '';
     pt.dispose();
@@ -355,12 +387,12 @@ try {
       movLeftR: movStats.left[0], movRightR: movStats.right[0],
       objMotion, camMotion, hasPrevAfterCut,
       edgeRefLeftR: edgeRefStats.seamLeft[0], edgeLeftR: edgeStats.seamLeft[0], edgeRightR: edgeStats.seamRight[0],
-      caughtGpuErr, uncaptured,
+      caughtRenderErr, recoveredRightR, exportErr, uncaptured,
     };
   })()`, 180000);
 
   if (gpuRes.skip) {
-    console.log(`SKIP: ${gpuRes.reason}`);
+    skipReason = `Hardware WebGPU adapter unavailable (${gpuRes.reason})`;
   } else {
     console.log('[Track 3.0 Baseline]', JSON.stringify({ adapter: gpuRes.adapter?.label, initMs: gpuRes.initMs, firstFrameMs: gpuRes.firstFrameMs }));
     check('AUD-RND-01 runtime: Multi-light fixed-seed runs deterministic & restirDi on/off telemetry true', () => {
@@ -394,15 +426,25 @@ try {
       assert.ok(bleedDelta <= 10 && gpuRes.edgeRightR >= 180, `Bleed: refL=${gpuRes.edgeRefLeftR}, L=${gpuRes.edgeLeftR}, R=${gpuRes.edgeRightR}`);
       return `delta=${bleedDelta}`;
     });
-    check('Track 3.9.2 runtime: GPU error scope catches validation & zero unintended uncaptured errors', () => {
+    check('Track 3.9.2 runtime: In-frame GPU validation error -> WebGPURenderError, recovery & VideoExportManager propagation', () => {
+      assert.equal(gpuRes.caughtRenderErr?.name, 'WebGPURenderError', JSON.stringify(gpuRes.caughtRenderErr));
+      assert.equal(gpuRes.caughtRenderErr?.kind, 'validation');
+      assert.ok(gpuRes.recoveredRightR >= 180, `Recovery render failed: R=${gpuRes.recoveredRightR}`);
+      assert.equal(gpuRes.exportErr?.name, 'WebGPURenderError', JSON.stringify(gpuRes.exportErr));
+      assert.equal(gpuRes.exportErr?.kind, 'validation');
+      assert.equal(gpuRes.exportErr?.isExporting, false);
       assert.equal(gpuRes.uncaptured, '', `Uncaptured error: ${gpuRes.uncaptured}`);
       assert.ok(gpuRes.initMs < 180000);
-      return `initMs=${gpuRes.initMs}`;
+      return `initMs=${gpuRes.initMs}, recoveredR=${gpuRes.recoveredRightR}, exportPropagated=WebGPURenderError(validation)`;
     });
   }
 } finally {
   await browser.close();
   await srv.close();
+}
+
+if (skipReason) {
+  handlePrerequisiteMissing(skipReason, { offlineCode: failedChecks ? 1 : 0 });
 }
 
 if (failedChecks > 0) {

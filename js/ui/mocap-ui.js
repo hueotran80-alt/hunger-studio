@@ -3000,7 +3000,10 @@ export class MocapUI {
 
     this._isRendering = true;
     this._stopSyncLoop();
-    if (typeof engine.start === 'function' && !engine.isRunning) engine.start();
+    const prevEngineRunning = Boolean(engine.isRunning);
+    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
+    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
+    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
 
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
@@ -3087,6 +3090,9 @@ export class MocapUI {
 
     const restoreViewport = () => {
       engine._renderOverrideSize = null;
+      if (engine.viewportGovernor && prevGovEnabled !== null) {
+        engine.viewportGovernor.enabled = prevGovEnabled;
+      }
       engine.controls.enabled = prevControlsEnabled;
       if (resVal !== 'viewport') {
         renderer.setPixelRatio(prevPixelRatio);
@@ -3103,15 +3109,23 @@ export class MocapUI {
         camera.updateProjectionMatrix();
       }
       engine.onResize?.();
-      engine.requestRender?.();
+      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
+      else engine.requestRender?.();
     };
 
     const chunks = [];
+    let totalChunkBytes = 0;
+    let renderedFrames = 0;
     const bitrate = Math.min(20000000, Math.max(2500000, Math.round(outW * outH * fps * 0.12)));
+    const recCanvas = document.createElement('canvas');
+    recCanvas.width = outW;
+    recCanvas.height = outH;
+    const recCtx = recCanvas.getContext('2d');
+    const useManualCapture = Boolean(recCtx && typeof recCanvas.captureStream === 'function');
     let stream, recorder;
     let audioController = null;
     try {
-      stream = canvas.captureStream(fps);
+      stream = useManualCapture ? recCanvas.captureStream(0) : canvas.captureStream(fps);
       const mimeSupportsAudio = !mimeType.includes('codecs=') || mimeType.includes('opus') || mimeType.includes('mp4a');
       if (preparedLiveAudio && mimeSupportsAudio && attachAudioTrackToMediaStreamFn) {
         audioController = attachAudioTrackToMediaStreamFn(preparedLiveAudio, stream, { durationSec: clip.duration });
@@ -3122,6 +3136,11 @@ export class MocapUI {
       stream?.getTracks().forEach((track) => track.stop());
       this._isRendering = false;
       restoreViewport();
+      this.lastRenderDiagnostics = {
+        ok: false, stage: 'setup', mimeType, formatVal, outW, outH, fps,
+        clipDuration: clip.duration, renderedFrames: 0, chunksCount: 0, totalBytes: 0,
+        error: String(e?.message || e),
+      };
       if (renderBtn) {
         renderBtn.disabled = false;
         renderBtn.textContent = 'Render Full 3D Clip';
@@ -3131,25 +3150,27 @@ export class MocapUI {
       return Promise.resolve(false);
     }
 
+    const videoTrack = stream.getVideoTracks?.()[0] || null;
     recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
+      if (e.data && e.data.size > 0) {
+        chunks.push(e.data);
+        totalChunkBytes += e.data.size;
+      }
     };
 
     const durationMs = Math.max(300, Math.round(clip.duration * 1000));
     const startedAt = performance.now();
-    const progressTimer = setInterval(() => {
-      const pct = Math.min(100, ((performance.now() - startedAt) / durationMs) * 100);
-      if (progressEl) progressEl.style.width = `${pct.toFixed(1)}%`;
-    }, 100);
 
     return new Promise((resolve) => {
+      let aborted = false;
+      let settled = false;
       let stopTimer = null;
-      let followRafId = null;
 
       const finalize = (blob, error) => {
-        clearInterval(progressTimer);
+        if (settled) return;
+        settled = true;
+        aborted = true;
         if (stopTimer) clearTimeout(stopTimer);
-        if (followRafId) cancelAnimationFrame(followRafId);
         restoreViewport();
         this.retargeter.setLoopRepeat();
         this.retargeter.seek(0);
@@ -3167,7 +3188,27 @@ export class MocapUI {
         const actualType = recorder.mimeType || mimeType || '';
         const mp4Requested = formatVal === 'mp4' || actualType.includes('mp4');
         const minPlausibleBytes = Math.max(8192, Math.round(clip.duration * 1500));
-        if (error || !blob || blob.size < minPlausibleBytes) {
+        const totalBytes = blob?.size || 0;
+        const ok = !error && Boolean(blob) && totalBytes >= minPlausibleBytes;
+        this.lastRenderDiagnostics = {
+          ok,
+          stage: error ? 'record' : (ok ? 'done' : 'validate'),
+          mimeType: actualType,
+          formatVal,
+          outW,
+          outH,
+          fps,
+          clipDuration: clip.duration,
+          renderedFrames,
+          chunksCount: chunks.length,
+          totalBytes,
+          minPlausibleBytes,
+          elapsedMs: Math.round(performance.now() - startedAt),
+          recorderState: recorder.state,
+          manualCapture: useManualCapture,
+          error: error ? String(error.message || error) : null,
+        };
+        if (!ok) {
           if (progressEl) progressEl.style.width = '0%';
           if (mp4Requested) {
             const opt = formatSelect?.querySelector('option[value="mp4"]');
@@ -3186,13 +3227,16 @@ export class MocapUI {
               statusEl.textContent = `${formatLabel} render failed. Retry or choose WebM VP9.`;
               statusEl.style.color = '#e74c3c';
             }
-            this._log(`❌ Video render failed${error ? `: ${error.message || error}` : ''}.`, '#e74c3c');
+            this._log(
+              `❌ Video render failed (${renderedFrames}f, chunks=${chunks.length}, bytes=${totalBytes}/${minPlausibleBytes}, state=${recorder.state})${error ? `: ${error.message || error}` : ''}.`,
+              '#e74c3c'
+            );
           }
           resolve(false);
           return;
         }
 
-        const ext = (recorder.mimeType || mimeType).includes('mp4') ? 'mp4' : 'webm';
+        const ext = actualType.includes('mp4') ? 'mp4' : 'webm';
         const hasLiveAudio = Boolean(audioController);
         if (this.lastRenderResult?.url) {
           try { URL.revokeObjectURL(this.lastRenderResult.url); } catch (_) {}
@@ -3233,14 +3277,22 @@ export class MocapUI {
       };
       recorder.onerror = (event) => finalize(null, event.error || new Error('MediaRecorder error'));
 
+      const pushRenderedFrame = (timeSec) => {
+        this.retargeter.seek(timeSec);
+        this._updateFollowCamera();
+        engine.render();
+        if (useManualCapture && recCtx) {
+          recCtx.clearRect(0, 0, outW, outH);
+          recCtx.drawImage(canvas, 0, 0, outW, outH);
+        }
+        if (typeof videoTrack?.requestFrame === 'function') {
+          try { videoTrack.requestFrame(); } catch (_) {}
+        }
+        renderedFrames += 1;
+      };
+
       this.retargeter.playOnceFromStart();
       audioController?.start?.();
-      const tickRenderFollow = () => {
-        if (!this._isRendering) return;
-        this._updateFollowCamera();
-        followRafId = requestAnimationFrame(tickRenderFollow);
-      };
-      followRafId = requestAnimationFrame(tickRenderFollow);
 
       try {
         recorder.start(200);
@@ -3249,11 +3301,52 @@ export class MocapUI {
         return;
       }
 
-      stopTimer = setTimeout(() => {
+      const pumpFrames = async () => {
         try {
-          if (recorder.state !== 'inactive') recorder.stop();
-        } catch (_) { /* ignore */ }
-      }, durationMs + 250);
+          const minPlausibleBytes = Math.max(8192, Math.round(clip.duration * 1500));
+          const targetFps = Math.min(fps, 30);
+          const totalSteps = preparedLiveAudio
+            ? Math.max(12, Math.round(clip.duration * targetFps))
+            : Math.max(12, Math.min(48, Math.round(clip.duration * Math.min(targetFps, 20))));
+          const stepDelayMs = Math.max(16, Math.round(durationMs / totalSteps));
+
+          for (let i = 0; i <= totalSteps && !aborted; i++) {
+            const t = i === totalSteps ? clip.duration : (clip.duration * i) / totalSteps;
+            pushRenderedFrame(t);
+            if (progressEl) {
+              const pct = Math.min(95, (i / totalSteps) * 95);
+              progressEl.style.width = `${pct.toFixed(1)}%`;
+            }
+            if (preparedLiveAudio) {
+              const targetWall = startedAt + (t * 1000);
+              const waitMs = Math.max(8, Math.round(targetWall - performance.now()));
+              await new Promise((r) => setTimeout(r, waitMs));
+            } else {
+              await new Promise((r) => setTimeout(r, stepDelayMs));
+            }
+          }
+
+          // Flush encoded data explicitly so slow/headless CPU never stops with <minPlausibleBytes
+          const flushDeadline = performance.now() + 4000;
+          while (!aborted && recorder.state === 'recording' && totalChunkBytes < minPlausibleBytes && performance.now() < flushDeadline) {
+            pushRenderedFrame(clip.duration);
+            try { recorder.requestData(); } catch (_) {}
+            await new Promise((r) => setTimeout(r, 120));
+          }
+
+          if (!aborted && recorder.state !== 'inactive') {
+            try { recorder.requestData(); } catch (_) {}
+            stopTimer = setTimeout(() => {
+              if (!settled) finalize(null, new Error('MediaRecorder stop timed out'));
+            }, 5000);
+            recorder.stop();
+          }
+        } catch (pumpErr) {
+          finalize(null, pumpErr);
+        }
+      };
+
+      pumpFrames();
     });
   }
 

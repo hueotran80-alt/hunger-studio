@@ -20,6 +20,15 @@ const VALID_PRIMARIES = new Set(['bt709', 'bt470bg', 'smpte170m']);
 const VALID_TRANSFERS = new Set(['bt709', 'smpte170m', 'iec61966-2-1']);
 const VALID_MATRICES = new Set(['rgb', 'bt709', 'bt470bg', 'smpte170m']);
 
+export function hasCompleteVideoColorSpace(rawCs) {
+  if (!rawCs || typeof rawCs !== 'object') return false;
+  return (
+    VALID_PRIMARIES.has(rawCs.primaries) &&
+    VALID_TRANSFERS.has(rawCs.transfer) &&
+    VALID_MATRICES.has(rawCs.matrix)
+  );
+}
+
 /**
  * Ensures muxed video color metadata contains complete non-null primaries/transfer/matrix/fullRange
  * entries so `mp4-muxer` (`colr`/`nclx`) and `WebMMuxer` (`Colour`) never emit `unknown` (0) fields.
@@ -150,8 +159,10 @@ export class VideoEncoderClient {
     this.mimeType = this.format === 'webm' ? 'video/webm' : 'video/mp4';
     this.keyframeInterval = options.keyframeInterval || this.fps;
     this.maxQueueSize = options.maxQueueSize ?? 2;
-    this.colorSpace = 'bt709';
-    this.resolvedColorSpace = { ...BT709_VIDEO_COLOR_SPACE };
+    this.colorSpace = 'unknown';
+    this.resolvedColorSpace = null;
+    this._sawUntaggedFrame = false;
+    this._hasCompleteEncoderColorSpace = false;
     this.backpressureWaits = 0;
     this.audio = options.audio ? {
       codec: options.audio.codec || (this.format === 'webm' ? 'opus' : 'aac'),
@@ -291,16 +302,24 @@ export class VideoEncoderClient {
         if (this.muxer) {
           let muxMeta = meta;
           if (meta?.decoderConfig) {
-            const normalizedCs = normalizeVideoColorSpace(meta.decoderConfig.colorSpace, BT709_VIDEO_COLOR_SPACE);
-            this.resolvedColorSpace = normalizedCs;
-            this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
-            muxMeta = {
-              ...meta,
-              decoderConfig: {
-                ...meta.decoderConfig,
-                colorSpace: normalizedCs,
-              },
-            };
+            const rawCs = meta.decoderConfig.colorSpace;
+            if (!this._sawUntaggedFrame || hasCompleteVideoColorSpace(rawCs)) {
+              const normalizedCs = normalizeVideoColorSpace(rawCs, BT709_VIDEO_COLOR_SPACE);
+              this._hasCompleteEncoderColorSpace = true;
+              this.resolvedColorSpace = normalizedCs;
+              this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
+              muxMeta = {
+                ...meta,
+                decoderConfig: {
+                  ...meta.decoderConfig,
+                  colorSpace: normalizedCs,
+                },
+              };
+            } else {
+              this._hasCompleteEncoderColorSpace = false;
+              this.resolvedColorSpace = null;
+              this.colorSpace = 'unknown';
+            }
           }
           if (typeof chunk.duration === 'number' && Number.isFinite(chunk.duration) && chunk.duration >= 0) {
             this.muxer.addVideoChunk(chunk, muxMeta);
@@ -386,7 +405,7 @@ export class VideoEncoderClient {
         width: this.width,
         height: this.height,
         fps: this.fps,
-        colorSpace: BT709_VIDEO_COLOR_SPACE,
+        colorSpace: null,
       },
       audio: activeAudio ? {
         sampleRate: activeAudio.sampleRate,
@@ -421,10 +440,24 @@ export class VideoEncoderClient {
       output: (chunk, meta) => {
         this.encodedChunkCount++;
         if (meta?.decoderConfig?.colorSpace && this.muxer?.video) {
-          const normalizedCs = normalizeVideoColorSpace(meta.decoderConfig.colorSpace, BT709_VIDEO_COLOR_SPACE);
-          this.resolvedColorSpace = normalizedCs;
-          this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
-          this.muxer.video.colorSpace = normalizedCs;
+          const rawCs = meta.decoderConfig.colorSpace;
+          if (!this._sawUntaggedFrame || hasCompleteVideoColorSpace(rawCs)) {
+            const normalizedCs = normalizeVideoColorSpace(rawCs, BT709_VIDEO_COLOR_SPACE);
+            this._hasCompleteEncoderColorSpace = true;
+            this.resolvedColorSpace = normalizedCs;
+            this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
+            this.muxer.video.colorSpace = normalizedCs;
+          } else {
+            this._hasCompleteEncoderColorSpace = false;
+            this.resolvedColorSpace = null;
+            this.colorSpace = 'unknown';
+            this.muxer.video.colorSpace = null;
+          }
+        } else if (this.muxer?.video && !this._sawUntaggedFrame) {
+          this._hasCompleteEncoderColorSpace = true;
+          this.resolvedColorSpace = { ...BT709_VIDEO_COLOR_SPACE };
+          this.colorSpace = 'bt709';
+          this.muxer.video.colorSpace = { ...BT709_VIDEO_COLOR_SPACE };
         }
         if (this.muxer) {
           this.muxer.addVideoChunk(
@@ -536,6 +569,18 @@ export class VideoEncoderClient {
         }
 
         if (videoFrame) {
+          const vfCs = videoFrame.colorSpace;
+          const isRec709I420 = (
+            videoFrame.format === 'I420' &&
+            vfCs?.primaries === 'bt709' &&
+            vfCs?.transfer === 'bt709' &&
+            vfCs?.matrix === 'bt709'
+          );
+          if (!isRec709I420) {
+            this._sawUntaggedFrame = true;
+          } else if (!this._sawUntaggedFrame && this.muxer?.video && !this.muxer.video.colorSpace) {
+            this.muxer.video.colorSpace = { ...BT709_VIDEO_COLOR_SPACE };
+          }
           this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
         }
       }
@@ -678,6 +723,11 @@ export class VideoEncoderClient {
         this.audioEncoder.close();
       } catch (_) {}
       this.audioEncoder = null;
+    }
+
+    if (this._sawUntaggedFrame && !this._hasCompleteEncoderColorSpace) {
+      this.colorSpace = 'unknown';
+      this.resolvedColorSpace = null;
     }
 
     if (this.muxer && this.encodedChunkCount > 0) {

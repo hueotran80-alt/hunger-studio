@@ -4,13 +4,10 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
-import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
+import { startStaticTestServer, launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 await import('./three-resolve-hooks.mjs');
 const { RenderKernel, RenderPool, loadKernelBytes, renderRust } = await import('../js/render/rust-render-bridge.js');
@@ -175,103 +172,33 @@ if (process.argv.includes('--offline')) {
   process.exit(0);
 }
 
-const chromeBin = [
-  process.env.CHROME_BIN,
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium',
-].find((p) => p && fs.existsSync(p));
-if (!chromeBin) { console.log('SKIP: Chrome not found'); process.exit(0); }
+const chromeBin = findChromeBinary();
+if (!chromeBin) {
+  handlePrerequisiteMissing('Chrome/Chromium not found for Track 3.6 WebGPU lifetime suite', { offlineCode: 0 });
+}
 
-const server = http.createServer((req, res) => {
-  const cleanUrl = (req.url || '/').split('?')[0];
-  const rel = cleanUrl === '/' ? 'index.html' : cleanUrl.replace(/^\/+/, '');
-  const full = path.resolve(ROOT, rel);
-  if (!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) { res.writeHead(404); res.end(); return; }
-  res.writeHead(200, {
-    'Content-Type': MIME[path.extname(full).toLowerCase()] || 'application/octet-stream',
-    'Cross-Origin-Opener-Policy': 'same-origin',
-    'Cross-Origin-Embedder-Policy': 'credentialless',
-    'Cache-Control': 'no-store',
-  });
-  fs.createReadStream(full).pipe(res);
-});
-const port = await new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port)));
-const cdpPort = await new Promise((resolve, reject) => {
-  const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close((e) => (e ? reject(e) : resolve(p))); });
-});
-const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-t3-life-'));
-const cleanProfile = () => { try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {} };
-const chrome = spawn(chromeBin, [
-  '--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu-sandbox',
-  '--no-first-run', '--no-default-browser-check', '--use-gl=angle', '--enable-webgl', '--enable-unsafe-webgpu',
-  `--user-data-dir=${profileDir}`, `--remote-debugging-port=${cdpPort}`, '--window-size=640,480', 'about:blank',
-], { stdio: ['ignore', 'ignore', 'ignore'] });
-const watchdog = setTimeout(() => {
-  console.error('FATAL: test_track3_lifetime_scale watchdog timeout (240s)');
-  try { chrome.kill('SIGKILL'); } catch {}
-  try { server.close(); } catch {}
-  cleanProfile();
-  process.exit(1);
-}, 240000);
-watchdog.unref();
-
-let ws = null;
+const srv = await startStaticTestServer({ rootDir: ROOT });
+const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-t3-life-' });
+let skipReason = null;
 try {
-  let page = null;
-  for (let i = 0; i < 120; i++) {
-    try { const r = await fetch(`http://127.0.0.1:${cdpPort}/json/list`); if (r.ok) { page = (await r.json()).find((t) => t.type === 'page'); if (page) break; } } catch (_) {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  assert.ok(page, 'Chrome CDP target missing');
-  ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-  let msgId = 0; const pending = new Map();
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
-    if (m.method === 'Runtime.consoleAPICalled' && m.params?.args?.[0]?.value === '[t3life]') {
-      console.log(' ', ...m.params.args.map((a) => a.value ?? a.description ?? ''));
-    } else if (m.method === 'Runtime.exceptionThrown') {
-      console.error('  [chrome-exc]', m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text);
-    }
-  };
-  const call = (method, params = {}, timeoutMs = 90000) => Promise.race([
-    new Promise((r) => { const id = ++msgId; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); }),
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`CDP call timeout (${method}, ${timeoutMs}ms)`)), timeoutMs)),
-  ]);
-  const evalAsync = async (expression, timeoutMs = 90000) => {
-    const res = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, timeout: timeoutMs }, timeoutMs);
-    if (res.error) throw new Error(res.error.message);
-    if (res.result?.exceptionDetails) throw new Error(res.result.exceptionDetails.exception?.description || res.result.exceptionDetails.text);
-    return res.result?.result?.value;
-  };
-  await call('Runtime.enable'); await call('Page.enable');
-  await call('Page.navigate', { url: `http://127.0.0.1:${port}/index.html` });
-  for (let i = 0; i < 100; i++) {
-    try { if (await evalAsync(`Boolean(location.href.includes('/index.html') && document.readyState !== 'loading')`, 10000)) break; } catch (_) {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
+  await browser.navigate(`${srv.baseUrl}/index.html`, 1400);
 
-  const initRes = await evalAsync(`(async () => {
-    console.log('[t3life]', 'step1: importing webgpu-pathtracer');
+  const initRes = await browser.evalAsync(`(async () => {
     const { WebGPUPathTracer } = await import('/js/render/webgpu-pathtracer.js');
-    console.log('[t3life]', 'step2: probing adapter');
+    let adT = null;
     const adapter = await Promise.race([
       WebGPUPathTracer.probeAdapter(),
-      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000)),
+      new Promise((r) => { adT = setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000); }),
     ]);
-    console.log('[t3life]', 'step3: adapter =', adapter.label, adapter.supported, adapter.isFallback);
+    if (adT !== null) clearTimeout(adT);
     if (!adapter.supported || adapter.isFallback) return { skip: true, reason: adapter.label };
     for (let i = 0; i < 200 && !window.THREE; i++) await new Promise((r) => setTimeout(r, 100));
-    console.log('[t3life]', 'step4: THREE ready =', Boolean(window.THREE));
     const THREE = await import('three');
     const { packSceneToRustAbi } = await import('/js/render/scene-abi-adapter.js');
 
     const t0 = performance.now();
-    console.log('[t3life]', 'step5: calling pt.init()');
     const pt = new WebGPUPathTracer({ preferOffscreen: true });
     await pt.init();
-    console.log('[t3life]', 'step6: pt.init() done in', +(performance.now() - t0).toFixed(1));
     const initMs = +(performance.now() - t0).toFixed(1);
     const errs = [];
     pt.device.addEventListener('uncapturederror', (e) => errs.push(e.error?.message || String(e)));
@@ -290,10 +217,10 @@ try {
   })()`, 180000);
 
   if (initRes.skip) {
-    console.log(`SKIP: Chrome WebGPU hardware adapter unavailable (${initRes.reason})`);
+    skipReason = `Chrome WebGPU hardware adapter unavailable (${initRes.reason})`;
   } else {
     console.log(`[Track 3.6 WebGPU Init] ${initRes.label} in ${initRes.initMs}ms`);
-    const fcRes = await evalAsync(`(async () => {
+    const fcRes = await browser.evalAsync(`(async () => {
       const { THREE, packSceneToRustAbi, pt, readRGBA, sampleCenter } = window.__t3life;
       const sc1 = new THREE.Scene(); sc1.background = new THREE.Color(0.2, 0.2, 0.2);
       sc1.add(new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 })));
@@ -310,7 +237,7 @@ try {
     })()`, 60000);
     console.log(`[Track 3.6 FalseColor] fcMs=${fcRes.fcMs}ms nat=${fcRes.fcNative} up=${fcRes.fcUpscaled}`);
 
-    const stressRes = await evalAsync(`(async () => {
+    const stressRes = await browser.evalAsync(`(async () => {
       const { THREE, packSceneToRustAbi, pt, errs, readRGBA, sampleCenter } = window.__t3life;
       const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
       cam.position.set(0, 0, 4.5); cam.lookAt(0, 0, 0); cam.updateMatrixWorld(true);
@@ -371,12 +298,12 @@ try {
     });
   }
 } finally {
-  clearTimeout(watchdog);
-  if (ws) try { ws.close(); } catch {}
-  try { chrome.kill('SIGKILL'); } catch {}
-  server.closeAllConnections?.();
-  server.close();
-  cleanProfile();
+  await browser.close();
+  await srv.close();
+}
+
+if (skipReason) {
+  handlePrerequisiteMissing(skipReason, { offlineCode: 0 });
 }
 
 console.log(`\nALL ${passed} TRACK 3.6 LIFETIME & SCALABILITY CHECKS PASSED`);

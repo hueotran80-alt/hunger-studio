@@ -123,6 +123,8 @@ check('AUD-RND-09 TSL Wind, TSL SkyDome & VRM MToonNodeMaterial registration', (
 if (process.argv.includes('--offline')) process.exit(failedChecks ? 1 : 0);
 
 // --- Part 2: Live Chrome WebGPURenderer + WebGL2 Fallback Parity ---
+import { handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
+
 const chromeBin = [
   process.env.CHROME_BIN,
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -130,7 +132,9 @@ const chromeBin = [
   '/usr/bin/google-chrome',
   '/usr/bin/chromium',
 ].find((p) => p && fs.existsSync(p));
-if (!chromeBin) { console.log('SKIP: Chrome not found'); process.exit(failedChecks ? 1 : 0); }
+if (!chromeBin) handlePrerequisiteMissing('Chrome/Chromium not found for Track 3.3 WebGPU/TSL probes', { offlineCode: failedChecks ? 1 : 0 });
+
+let skipReason = null;
 
 const server = http.createServer((req, res) => {
   const cleanUrl = (req.url || '/').split('?')[0];
@@ -215,7 +219,7 @@ try {
   });
 
   if (!appBoot.hasGpuBackend) {
-    console.log('SKIP: Chrome WebGPU hardware adapter unavailable; WebGL2 fallback active');
+    skipReason = 'Chrome WebGPU hardware adapter unavailable; WebGL2 fallback active';
   } else {
     const pbrAndShader = await evalAsync(`(async () => {
       const THREE = await import('three');
@@ -351,6 +355,8 @@ try {
   await new Promise((r) => setTimeout(r, 150));
   try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
 }
+
+if (skipReason) handlePrerequisiteMissing(skipReason, { offlineCode: failedChecks ? 1 : 0 });
 
 if (failedChecks > 0) { console.error(`\n${failedChecks} TRACK 3.3 WEBGPU/TSL CHECK(S) FAILED`); process.exit(1); }
 console.log('\nALL TRACK 3.3 WEBGPU/TSL CHECKS PASSED');

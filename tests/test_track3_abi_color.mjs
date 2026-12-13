@@ -240,10 +240,13 @@ const chromeBin = [
   '/usr/bin/chromium',
 ].find((p) => p && fs.existsSync(p));
 
+import { handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
+
 if (!chromeBin) {
-  console.log('SKIP: Chrome/Chromium not found; skipping real WebGPU Track 3.4 probes');
-  process.exit(failedChecks ? 1 : 0);
+  handlePrerequisiteMissing('Chrome/Chromium not found for real WebGPU Track 3.4 probes', { offlineCode: failedChecks ? 1 : 0 });
 }
+
+let skipReason = null;
 
 const server = http.createServer((req, res) => {
   const cleanUrl = (req.url || '/').split('?')[0];
@@ -301,10 +304,12 @@ try {
 
   const initRes = await evalAsync(`(async () => {
     const { WebGPUPathTracer } = await import('./js/render/webgpu-pathtracer.js');
+    let adT = null;
     const adapter = await Promise.race([
       WebGPUPathTracer.probeAdapter(),
-      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000)),
+      new Promise((r) => { adT = setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000); }),
     ]);
+    if (adT !== null) clearTimeout(adT);
     if (!adapter.supported || adapter.isFallback) return { skip: true, reason: adapter.label };
     for (let i = 0; i < 200 && !window.THREE; i++) await new Promise((r) => setTimeout(r, 100));
     const THREE = await import('three');
@@ -331,7 +336,7 @@ try {
   })()`);
 
   if (initRes.skip) {
-    console.log(`SKIP: ${initRes.reason}`);
+    skipReason = `Hardware WebGPU adapter unavailable (${initRes.reason})`;
   } else {
     console.log(`[Track 3.4 WebGPU Init] ${initRes.label} in ${initRes.initMs}ms`);
     const vmCenter = await evalAsync(`(async () => {
@@ -436,6 +441,10 @@ try {
   try { server.closeAllConnections?.(); server.close(); } catch (_) {}
   await new Promise((r) => setTimeout(r, 150));
   cleanProfile();
+}
+
+if (skipReason) {
+  handlePrerequisiteMissing(skipReason, { offlineCode: failedChecks ? 1 : 0 });
 }
 
 if (failedChecks > 0) {

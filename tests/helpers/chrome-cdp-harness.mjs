@@ -242,17 +242,47 @@ export async function launchCdpBrowser({
         try { if (ws && ws.readyState === WebSocket.OPEN) ws.close(); } catch (_) {}
         if (child.exitCode === null) {
           try { child.kill('SIGKILL'); } catch (_) {}
+          let killTimer = null;
           await Promise.race([
             new Promise((resolve) => child.once('exit', resolve)),
-            new Promise((resolve) => setTimeout(resolve, 2000)),
+            new Promise((resolve) => { killTimer = setTimeout(resolve, 2000); }),
           ]);
+          if (killTimer !== null) clearTimeout(killTimer);
         }
-        try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 }); } catch (_) {}
+        try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
       },
     };
   } catch (err) {
     if (child.exitCode === null) try { child.kill('SIGKILL'); } catch (_) {}
-    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 }); } catch (_) {}
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
     throw err;
   }
+}
+
+export function handlePrerequisiteMissing(reason, { offlineCode = 0 } = {}) {
+  const strict = (
+    process.env.REQUIRE_HARDWARE_GPU === '1' ||
+    (process.env.REQUIRE_NO_SKIPS === '1' && !process.argv.includes('--offline'))
+  );
+  if (strict) {
+    console.error(`BLOCKED: ${reason}`);
+    process.exit(2);
+  }
+  console.log(`SKIP: ${reason}`);
+  process.exit(offlineCode);
+}
+
+export async function probeWebGpuAdapterInPage(browser, timeoutMs = 15000) {
+  return browser.evalAsync(`(async () => {
+    const { WebGPUPathTracer } = await import('/js/render/webgpu-pathtracer.js');
+    let t = null;
+    try {
+      return await Promise.race([
+        WebGPUPathTracer.probeAdapter(),
+        new Promise((r) => { t = setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), ${Number(timeoutMs)}); }),
+      ]);
+    } finally {
+      if (t !== null) clearTimeout(t);
+    }
+  })()`, Number(timeoutMs) + 5000);
 }

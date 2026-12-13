@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startStaticTestServer, launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
+import { startStaticTestServer, launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 await import('./three-resolve-hooks.mjs');
 const THREE = await import('three');
@@ -131,22 +131,24 @@ if (process.argv.includes('--offline')) {
 const chromeBin = findChromeBinary();
 
 if (!chromeBin) {
-  console.log('SKIP: Chrome/Chromium not found; skipping real WebGPU Track 3.2 PBR probes');
-  process.exit(failedChecks ? 1 : 0);
+  handlePrerequisiteMissing('Chrome/Chromium not found for real WebGPU Track 3.2 PBR probes', { offlineCode: failedChecks ? 1 : 0 });
 }
 
 const srv = await startStaticTestServer({ rootDir: ROOT });
 const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-t3-pbr-' });
+let skipReason = null;
 try {
   await browser.navigate(`${srv.baseUrl}/index.html`, 1200);
   const evalAsync = (expr) => browser.evalAsync(expr, 180000);
 
   const initRes = await evalAsync(`(async () => {
     const { WebGPUPathTracer } = await import('./js/render/webgpu-pathtracer.js');
+    let adT = null;
     const adapter = await Promise.race([
       WebGPUPathTracer.probeAdapter(),
-      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000)),
+      new Promise((r) => { adT = setTimeout(() => r({ supported: false, isFallback: true, label: 'timeout' }), 15000); }),
     ]);
+    if (adT !== null) clearTimeout(adT);
     if (!adapter.supported || adapter.isFallback) return { skip: true, reason: adapter.label };
     for (let i = 0; i < 200 && !window.THREE; i++) await new Promise((r) => setTimeout(r, 100));
     const THREE = await import('three');
@@ -178,7 +180,7 @@ try {
   })()`);
 
   if (initRes.skip) {
-    console.log(`SKIP: ${initRes.reason}`);
+    skipReason = `Hardware WebGPU adapter unavailable (${initRes.reason})`;
   } else {
     console.log(`[Track 3.2 WebGPU Init] ${initRes.label} in ${initRes.initMs}ms`);
     const r04 = await evalAsync(`(async () => {
@@ -354,6 +356,10 @@ try {
 } finally {
   await browser.close();
   await srv.close();
+}
+
+if (skipReason) {
+  handlePrerequisiteMissing(skipReason, { offlineCode: failedChecks ? 1 : 0 });
 }
 
 if (failedChecks > 0) {

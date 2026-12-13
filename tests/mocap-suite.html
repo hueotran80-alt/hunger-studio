@@ -484,11 +484,8 @@
             format.value = 'webm-vp9';
             resolution.value = '1280x720';
             win.HTMLAnchorElement.prototype.click = function () {};
-            // Headless encoder can starve right after a heavy suite; one retry
-            // tolerates that, two failures still surface a real regression.
-            let success = await ui.renderVideo();
-            if (!success) { await sleep(500); success = await ui.renderVideo(); }
-            if (!success) throw new Error('render mocap không trả video hợp lệ');
+            const success = await ui.renderVideo();
+            if (!success) throw new Error(`render mocap không trả video hợp lệ (${JSON.stringify(ui.lastRenderDiagnostics || {})})`);
             if (engine.camera !== camera || !engine.controls.enabled || ui._isRendering) throw new Error('render không trả controls/camera');
             if (JSON.stringify([camera.left, camera.right]) !== JSON.stringify(bounds)) throw new Error('render không trả frustum');
             const link = win.document.getElementById('mocap-render-download');

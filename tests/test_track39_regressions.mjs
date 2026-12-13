@@ -10,9 +10,11 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { startStaticTestServer, launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
+import { startStaticTestServer, launchCdpBrowser, findChromeBinary, handlePrerequisiteMissing } from './helpers/chrome-cdp-harness.mjs';
 
 await import('./three-resolve-hooks.mjs');
 const THREE = await import('three');
@@ -137,11 +139,16 @@ if (process.argv.includes('--offline')) {
 }
 
 const chromeBin = findChromeBinary();
-if (!chromeBin) {
-  console.log('SKIP: Chrome not found; skipping browser Track 3.9.4/3.9.6/3.9.8 checks');
-  process.exit(0);
+const findBin = (name) => [name, `/usr/local/bin/${name}`, `/opt/homebrew/bin/${name}`].find((p) => {
+  try { execFileSync(p, ['-version'], { stdio: 'ignore' }); return true; } catch { return false; }
+});
+const ffprobeBin = findBin('ffprobe');
+const ffmpegBin = findBin('ffmpeg');
+if (!chromeBin || !ffprobeBin || !ffmpegBin) {
+  handlePrerequisiteMissing(`Track 3.9 browser/FFmpeg prerequisites missing (Chrome=${Boolean(chromeBin)}, ffprobe=${Boolean(ffprobeBin)}, ffmpeg=${Boolean(ffmpegBin)})`);
 }
 
+const dirOut = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-t39-dir-'));
 const uploads = [];
 const srv = await startStaticTestServer({
   rootDir: ROOT,
@@ -151,7 +158,10 @@ const srv = await startStaticTestServer({
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        uploads.push({ fileName: parsed.fileName, bytes: Buffer.from(parsed.fileData || '', 'base64').length });
+        const bytes = Buffer.from(parsed.fileData || '', 'base64');
+        const dst = path.join(dirOut, path.basename(parsed.fileName || 'dir.webm'));
+        fs.writeFileSync(dst, bytes);
+        uploads.push({ fileName: parsed.fileName, bytes: bytes.length, filePath: dst });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, fileName: parsed.fileName }));
       });
@@ -230,37 +240,41 @@ try {
     const ptOut = await ptMgr.render({ engine: 'webgpu', scale: 1, samples: 1, denoise: false });
     ptMgr.dispose();
 
-    // 3.9.8 Director WebM repeated stress (portrait, landscape, orthographic)
+    // 3.9.8 Director WebM repeated stress (cold portrait, warm landscape, orthographic, short & long) with animated moving target
     const app = window.app;
     const api = window.studio || new RapidStudio();
+    const movBox = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.4, 1.4), new THREE.MeshBasicMaterial({ color: 0xff3030 }));
+    app.engine.scene.add(movBox);
     const dirRuns = [];
     for (const cfg of [
-      { fileName: 'dir_short_portrait.webm', duration: 0.12, width: 180, height: 320, ortho: false },
-      { fileName: 'dir_landscape.webm', duration: 0.12, width: 320, height: 180, ortho: false },
-      { fileName: 'dir_ortho.webm', duration: 0.12, width: 180, height: 320, ortho: true },
+      { fileName: 'dir_cold_portrait.webm', duration: 0.25, fps: 12, width: 240, height: 320, ortho: false },
+      { fileName: 'dir_warm_landscape.webm', duration: 0.25, fps: 12, width: 320, height: 240, ortho: false },
+      { fileName: 'dir_ortho_portrait.webm', duration: 0.25, fps: 12, width: 240, height: 320, ortho: true },
+      { fileName: 'dir_long_landscape.webm', duration: 1.0, fps: 15, width: 320, height: 240, ortho: false },
     ]) {
       const prevCam = app.engine.camera;
-      if (cfg.ortho) {
-        const oc = new THREE.OrthographicCamera(-2, 2, 2, -2, 0.1, 100); oc.position.set(0, 0, 5);
-        app.engine.camera = oc;
-      }
-      const r = await api.recordDirectorWebM({ duration: cfg.duration, fps: 24, width: cfg.width, height: cfg.height, fileName: cfg.fileName });
-      const orthoRestored = cfg.ortho ? (Math.abs(app.engine.camera.right - app.engine.camera.left - 4 * (cfg.width / cfg.height)) > 0.01) : true;
-      if (cfg.ortho) app.engine.camera = prevCam;
+      const testCam = cfg.ortho
+        ? new THREE.OrthographicCamera(-2, 2, 2, -2, 0.1, 100)
+        : new THREE.PerspectiveCamera(45, cfg.width / cfg.height, 0.1, 100);
+      testCam.position.set(0, 0, 5); testCam.lookAt(0, 0, 0);
+      app.engine.camera = testCam;
+      const r = await api.recordDirectorWebM({
+        duration: cfg.duration, fps: cfg.fps, width: cfg.width, height: cfg.height, fileName: cfg.fileName,
+        onFrame: (t) => { movBox.position.set(-1.5 + (3.0 * t) / cfg.duration, 0, 0); },
+      });
+      const orthoRestored = cfg.ortho ? (Math.abs(testCam.right - testCam.left - 4 * (cfg.width / cfg.height)) > 0.01) : true;
+      app.engine.camera = prevCam;
       dirRuns.push({ ...cfg, ok: r.ok, size: r.size, frames: r.frames, orthoRestored });
     }
-    // Verify recordDirectorWebM rejects if MediaRecorder produces 0-byte blob (never ok:true on empty blob)
-    const origMR = window.MediaRecorder;
+    app.engine.scene.remove(movBox); movBox.geometry.dispose(); movBox.material.dispose();
+
+    // Verify recordDirectorWebM rejects if encoder produces 0-byte blob (never ok:true on empty blob)
+    const { VideoEncoderClient } = await import('/js/render/video-encoder.js');
+    const origFinalize = VideoEncoderClient.prototype.finalize;
+    VideoEncoderClient.prototype.finalize = async () => new Blob([], { type: 'video/webm' });
     let rejectedEmpty = false;
-    window.MediaRecorder = class EmptyMR {
-      constructor() { this.state = 'inactive'; this.mimeType = 'video/webm'; }
-      static isTypeSupported() { return true; }
-      start() { this.state = 'recording'; }
-      requestData() {}
-      stop() { this.state = 'inactive'; this.onstop?.(); }
-    };
-    try { await api.recordDirectorWebM({ duration: 0.05, width: 120, height: 120, fileName: 'empty.webm' }); } catch { rejectedEmpty = true; }
-    window.MediaRecorder = origMR;
+    try { await api.recordDirectorWebM({ duration: 0.15, fps: 12, width: 128, height: 128, fileName: 'empty.webm' }); } catch { rejectedEmpty = true; }
+    VideoEncoderClient.prototype.finalize = origFinalize;
 
     return {
       gpuOffMid: gpuOff.mid, gpuOnMid: gpuOn.mid, gridVisibleAfter: grid.visible,
@@ -282,16 +296,38 @@ try {
   passed++;
   console.log(`ok   3.9.6 PathTraceRenderManager 4K 1x resolved to ${res.ptWidth}x${res.ptHeight}`);
 
-  for (const d of res.dirRuns) {
-    assert.ok(d.ok && d.size > 0 && d.frames >= 3 && d.orthoRestored, `Director WebM failed: ${JSON.stringify(d)}`);
-  }
   assert.strictEqual(res.rejectedEmpty, true, 'recordDirectorWebM must throw on 0-byte blob');
-  assert.strictEqual(uploads.length, 3);
+  assert.strictEqual(uploads.length, 4);
+  for (let idx = 0; idx < res.dirRuns.length; idx++) {
+    const d = res.dirRuns[idx];
+    const up = uploads[idx];
+    assert.ok(d.ok && d.size > 0 && d.frames === Math.round(d.duration * d.fps) && d.orthoRestored, `Director WebM failed: ${JSON.stringify(d)}`);
+    const probe = JSON.parse(execFileSync(ffprobeBin, ['-v', 'error', '-show_streams', '-show_frames', '-of', 'json', up.filePath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
+    const st = probe.streams.find((s) => s.codec_type === 'video');
+    const vFrames = (probe.frames || []).filter((fr) => fr.media_type === 'video');
+    assert.strictEqual(st.width, d.width); assert.strictEqual(st.height, d.height);
+    assert.strictEqual(st.color_space, 'bt709'); assert.strictEqual(st.color_transfer, 'bt709'); assert.strictEqual(st.color_primaries, 'bt709');
+    assert.strictEqual(vFrames.length, d.frames, `${d.fileName} FFprobe decoded ${vFrames.length} != reported ${d.frames}`);
+    let prevPts = -1;
+    for (const fr of vFrames) {
+      const pts = Number(fr.pts_time ?? 0);
+      assert.ok(Number.isFinite(pts) && pts > prevPts, `${d.fileName} non-monotonic PTS: ${pts} <= ${prevPts}`);
+      prevPts = pts;
+    }
+    const raw = execFileSync(ffmpegBin, ['-v', 'error', '-i', up.filePath, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 64 * 1024 * 1024 });
+    const fb = d.width * d.height * 3;
+    let firstLastDiff = 0;
+    const step = Math.max(4, Math.floor(fb / 4000)) * 3;
+    const lastBase = (vFrames.length - 1) * fb;
+    for (let o = 0; o < fb; o += step) firstLastDiff += Math.abs(raw[o] - raw[lastBase + o]);
+    assert.ok(firstLastDiff > 200, `${d.fileName} first/last frame frozen (diff=${firstLastDiff})`);
+  }
   passed++;
-  console.log(`ok   3.9.8 Director WebM 3/3 non-empty (${uploads.map((u) => `${u.fileName}:${u.bytes}B`).join(', ')}) + empty-blob rejection`);
+  console.log(`ok   3.9.8 Director WebM 4/4 FFprobe-verified (${res.dirRuns.map((d) => `${d.fileName}:${d.frames}f`).join(', ')}) + motion + bt709 + empty-blob rejection`);
 } finally {
   await browser.close();
   await srv.close();
+  fs.rmSync(dirOut, { recursive: true, force: true });
 }
 
 console.log(`\nALL ${passed} TRACK 3.9 REGRESSION CHECKS PASSED`);

@@ -1136,7 +1136,11 @@ await testAsync('Stage 6 VideoEncoderClient: backpressure encodeQueueSize > 2 v�
   }
   globalThis.EncodedVideoChunk = FakeEncodedVideoChunk;
   globalThis.VideoFrame = class FakeVideoFrame {
-    constructor(src, opts) { this.src = src; this.opts = opts; this.closed = false; }
+    constructor(src, opts) {
+      this.src = src; this.opts = opts; this.closed = false;
+      this.format = opts?.format || 'RGBA';
+      this.colorSpace = opts?.colorSpace || null;
+    }
     close() { this.closed = true; }
   };
   globalThis.VideoEncoder = class FakeVideoEncoder {
@@ -1181,21 +1185,21 @@ await testAsync('Stage 6 VideoEncoderClient: backpressure encodeQueueSize > 2 v�
   try {
     const client = new VideoEncoderClient({ width: 64, height: 64, fps: 30, format: 'mp4' });
     assert.strictEqual(client.maxQueueSize, 2, 'maxQueueSize mặc định phải là 2');
-    assert.strictEqual(client.colorSpace, 'bt709');
+    assert.strictEqual(client.colorSpace, 'unknown', 'Initial colorSpace before encoding must be unknown');
     await client.init();
     assert.strictEqual(configuredConfigs.length, 1);
     assert.deepStrictEqual(configuredConfigs[0].colorSpace, BT709_VIDEO_COLOR_SPACE);
 
     // Queue size <= 2 should NOT trigger backpressure wait
     createdEncoder.encodeQueueSize = 2;
-    const vf0 = new globalThis.VideoFrame({}, { timestamp: 0, duration: 33333 });
+    const vf0 = new globalThis.VideoFrame({}, { format: 'I420', timestamp: 0, duration: 33333, colorSpace: BT709_VIDEO_COLOR_SPACE });
     await client.addFrame(vf0, 0, 0);
     assert.strictEqual(client.backpressureWaits, 0, 'encodeQueueSize === 2 không được chờ backpressure');
     assert.strictEqual(vf0.closed, true, 'VideoFrame phải được đóng sau addFrame');
 
     // Queue size > 2 (3) MUST trigger backpressure wait until dequeue fires
     createdEncoder.encodeQueueSize = 3;
-    const vf1 = new globalThis.VideoFrame({}, { timestamp: 33333, duration: 33333 });
+    const vf1 = new globalThis.VideoFrame({}, { format: 'I420', timestamp: 33333, duration: 33333, colorSpace: BT709_VIDEO_COLOR_SPACE });
     setTimeout(() => {
       createdEncoder.encodeQueueSize = 1;
       createdEncoder.ondequeue?.();
@@ -1206,6 +1210,7 @@ await testAsync('Stage 6 VideoEncoderClient: backpressure encodeQueueSize > 2 v�
     assert.strictEqual(vf1.closed, true, 'VideoFrame sau backpressure phải được đóng');
 
     const blob = await client.finalize({ requireFrames: true });
+    assert.strictEqual(client.colorSpace, 'bt709');
     const mp4Bytes = new Uint8Array(await blob.arrayBuffer());
     const ascii = Array.from(mp4Bytes).map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
     assert.ok(ascii.includes('ftyp') && ascii.includes('moov'), 'MP4 finalize phải hoàn tất hợp lệ');
@@ -1262,6 +1267,8 @@ await testAsync('Stage 6 VideoExportManager: WebGPU Zero-Copy OffscreenCanvas->V
     constructor(src, opts) {
       this.src = src;
       this.opts = opts;
+      this.format = opts?.format || 'RGBA';
+      this.colorSpace = opts?.colorSpace || null;
       this.closeCount = 0;
       constructedFrames.push(this);
     }
@@ -1292,7 +1299,8 @@ await testAsync('Stage 6 VideoExportManager: WebGPU Zero-Copy OffscreenCanvas->V
   };
 
   try {
-    // 27a. WebGPU Zero-Copy OffscreenCanvas -> VideoFrame path
+    // 27a. Explicit allowUntaggedZeroCopy: true keeps honest 'unknown' colorSpace when mock encoder omits color metadata;
+    //      zeroCopy: true WITHOUT allowUntaggedZeroCopy fails closed when 2D Rec.709 canvas context is unavailable.
     const gpuCanvas = new MockOffscreenCanvas(64, 64);
     WebGPUPathTracer.create = async (opts) => {
       createOptsSeen.push(opts);
@@ -1314,16 +1322,50 @@ await testAsync('Stage 6 VideoExportManager: WebGPU Zero-Copy OffscreenCanvas->V
       format: 'mp4',
       engine: 'webgpu',
       rustSamples: 2,
+      zeroCopy: true,
+      allowUntaggedZeroCopy: true,
     });
     assert.strictEqual(createOptsSeen[0]?.offscreen, true, 'WebGPUPathTracer.create phải nhận { offscreen: true } khi xuất video');
-    assert.strictEqual(gpuRes.zeroCopyFrames, 3, `WebGPU zeroCopyFrames phải bằng 3 (thực tế: ${gpuRes.zeroCopyFrames})`);
-    assert.strictEqual(gpuRes.colorSpace, 'bt709');
+    assert.strictEqual(gpuRes.zeroCopyFrames, 3, `WebGPU allowUntaggedZeroCopy zeroCopyFrames phải bằng 3 (thực tế: ${gpuRes.zeroCopyFrames})`);
+    assert.strictEqual(gpuRes.colorSpace, 'unknown', 'Untagged canvas without encoder decoderConfig.colorSpace MUST report unknown, never fabricate bt709');
+    assert.strictEqual(gpuRes.colorSpaceInfo, null);
     assert.deepStrictEqual(encoderConfigured?.colorSpace, BT709_VIDEO_COLOR_SPACE);
     assert.strictEqual(constructedFrames.length, 3);
     for (const vf of constructedFrames) {
       assert.strictEqual(vf.src, gpuCanvas, 'VideoFrame phải nhận trực tiếp OffscreenCanvas zero-copy');
       assert.strictEqual(vf.closeCount, 1, `VideoFrame phải được đóng đúng 1 lần (không leak, không double-close): ${vf.closeCount}`);
     }
+
+    // Fail-closed: default zeroCopy (without allowUntaggedZeroCopy) throws instead of falling back to untagged unknown color
+    let failedClosed = false;
+    try {
+      await mgr.renderVideo({
+        width: 64, height: 64, fps: 30, startFrame: 0, endFrame: 0,
+        format: 'mp4', engine: 'webgpu', rustSamples: 1, zeroCopy: true,
+      });
+    } catch (e) {
+      failedClosed = /2D canvas|Rec\.709 I420/i.test(String(e?.message || e));
+    }
+    assert.strictEqual(failedClosed, true, 'Default Rec.709 I420 conversion must fail closed rather than silently falling back to untagged VideoFrame');
+
+    // Transfer canvas clearing + self-aliasing guard unit check
+    let clears = 0;
+    const ops = [];
+    const fakeCtx = {
+      globalAlpha: 0.5,
+      globalCompositeOperation: 'source-over',
+      save() {}, restore() {},
+      clearRect() { clears++; ops.push(`clear:${this.globalCompositeOperation}:${this.globalAlpha}`); },
+      drawImage() { ops.push('draw'); },
+      getImageData() { return { data: new Uint8ClampedArray(64 * 64 * 4) }; },
+      putImageData() { ops.push('put'); },
+    };
+    mgr._transferCanvas = { width: 64, height: 64, getContext: () => fakeCtx };
+    mgr._canvasToBt709I420VideoFrame(gpuCanvas, 64, 64, 0, 33333)?.videoFrame?.close?.();
+    assert.ok(clears >= 1 && ops[0] === 'clear:copy:1' && ops[1] === 'draw', `Transfer canvas must clear in copy mode before drawImage: ${ops}`);
+    const beforeClears = clears;
+    mgr._applyPostGradeToCanvas(mgr._transferCanvas, 64, 64, { colorGrade: { exposure: 1 } });
+    assert.strictEqual(clears, beforeClears, 'Self-aliased _transferCanvas must NOT clear before reading back');
 
     // 27b. Rust CPU BT.709 I420 VideoFrame path (no 2D canvas putImageData when onFramePreview is absent)
     constructedFrames.length = 0;
