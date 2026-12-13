@@ -489,6 +489,7 @@ export class MatCapStudio {
         cur.userData?.isLightHelper ||
         cur.userData?.isCameraPart ||
         cur.isTransformControls ||
+        cur.isTransformControlsRoot ||
         cur.isTransformControlsGizmo ||
         cur.isTransformControlsPlane ||
         cur.name === 'Studio_Cyclorama_Backdrop'

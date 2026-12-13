@@ -270,13 +270,12 @@ pub fn bake_rows(
                                         .or_else(|| scene.bvh.intersect(eval_p - eval_n * probe, eval_n, probe * 4.0))
                                         .map(|h| (h.tri as usize, h.u, h.v))
                                 });
-                                let (mut mat, shade_n, shade_n_cc, st1, st2) = if let Some((ti, hu, hv)) = resolved_hit {
+                                let (mat, shade_n, shade_n_cc, st1, st2) = if let Some((ti, hu, hv)) = resolved_hit {
                                     let ha = &scene.bvh.attrs[ti];
                                     scene.eval_material_hit(ti, ha, hu, hv, eval_n, eval_n, eval_n)
                                 } else {
                                     (scene.mats.first().copied().unwrap_or_default(), eval_n, eval_n, t1, t2)
                                 };
-                                mat.metal = mat.metal.min(0.95);
                                 let sh = Shade::new(&mat, shade_n, st1, st2, shade_n_cc, shade_n);
                                 let origin = eval_p + eval_n * scene.eps;
                                 let (eb1, eb2) = basis(shade_n);
@@ -293,11 +292,13 @@ pub fn bake_rows(
                                     let mut rng = Sampler::new(gx as u32, gy as u32, s, 0x517C_C1B7);
                                     // Direct illumination + emissive (includes lightMap indirect irradiance)
                                     let mut li = mat.emit + scene.direct(eval_p, eval_n, &sh, shade_n, &mut rng);
-                                    // 1-bounce indirect sky / scene radiance
+                                    // 1-bounce indirect sky / scene radiance (skip first-bounce HDRI/emissive already in scene.direct)
                                     let (u1, u2) = rng.f2();
                                     let indir = cosine_hemisphere(eb1, eb2, shade_n, u1, u2);
-                                    let smp = scene.trace(origin, indir, &mut rng, &p_params);
-                                    li = li + mat.base.mulv(smp.rad) * mat.ao_factor;
+                                    let b_pdf = sh.pdf(indir, shade_n);
+                                    let smp = scene.trace_indirect_bake(origin, indir, &mut rng, &p_params, b_pdf);
+                                    let kd = (V3::ONE - crate::schlick(sh.f0, 1.0)) * (1.0 - mat.metal);
+                                    li = li + mat.base.mulv(kd).mulv(smp.rad) * mat.ao_factor;
                                     sum_rad = sum_rad + li;
                                 }
                                 let avg = sum_rad / spp as f32;

@@ -8,7 +8,7 @@ Web Blender Studio incorporates the following open-source libraries and permissi
 
 | Package / Component | Path | License | Notes / Attribution |
 | --- | --- | --- | --- |
-| Three.js (r160) | `vendor/three/` | MIT | Copyright 2010–2023 Three.js Authors (`vendor/three/LICENSE`) |
+| Three.js (0.187.0 / r187) | `vendor/three/` | MIT | Copyright 2010–2026 Three.js Authors (`vendor/three/LICENSE`) |
 | Draco 3D Data Compression (Google LLC) | `vendor/three/addons/libs/draco/` | Apache-2.0 | Mesh/attribute decoding WASM bundled with Three.js addons |
 | fflate | `vendor/three/addons/libs/fflate.module.js` | MIT | High-performance ZIP/DEFLATE compression/decompression (Arjun Barrett) |
 | VRM for Three.js (`@pixiv/three-vrm` 3.6.1) | `vendor/three-vrm/` | MIT | Copyright (c) 2019–2026 pixiv Inc. (`vendor/three-vrm/LICENSE`) |

@@ -97,7 +97,7 @@ const BT601_SPEC: YuvSpec = YuvSpec {
     y_min: 0,
     y_max: 255,
     ur: -43,
-    ug: -84,
+    ug: -85,
     ub: 128,
     vr: 128,
     vg: -107,
@@ -169,16 +169,16 @@ fn rgba_to_yuv420p_scalar(
         }
     }
 
-    let half_w = width / 2;
-    let half_h = height / 2;
+    let half_w = width.div_ceil(2);
+    let half_h = height.div_ceil(2);
     for uv_y in 0..half_h {
         let y_top = uv_y * 2;
-        let y_bot = y_top + 1;
+        let y_bot = (y_top + 1).min(height - 1);
         let uv_row = uv_y * half_w;
 
         for uv_x in 0..half_w {
             let x_left = uv_x * 2;
-            let x_right = x_left + 1;
+            let x_right = (x_left + 1).min(width - 1);
 
             let p0 = (y_top * width + x_left) * 4;
             let p1 = (y_top * width + x_right) * 4;
@@ -277,8 +277,10 @@ unsafe fn rgba_to_yuv420p_simd128(
         }
     }
 
-    let half_w = width / 2;
-    let half_h = height / 2;
+    let half_w = width.div_ceil(2);
+    let half_h = height.div_ceil(2);
+    let even_uv_w = width / 2;
+    let even_uv_h = height / 2;
     let u_coeff = i16x8(spec.ur, spec.ug, spec.ub, 0, spec.ur, spec.ug, spec.ub, 0);
     let v_coeff = i16x8(spec.vr, spec.vg, spec.vb, 0, spec.vr, spec.vg, spec.vb, 0);
     let uv_bias_v = i32x4_splat(spec.uv_bias);
@@ -288,11 +290,12 @@ unsafe fn rgba_to_yuv420p_simd128(
 
     for uv_y in 0..half_h {
         let y_top = uv_y * 2;
-        let y_bot = y_top + 1;
+        let y_bot = (y_top + 1).min(height - 1);
         let uv_row = uv_y * half_w;
         let mut uv_x = 0;
 
-        while uv_x + 4 <= half_w {
+        if uv_y < even_uv_h {
+            while uv_x + 4 <= even_uv_w {
             let x_left = uv_x * 2;
             let top_px = (y_top * width + x_left) * 4;
             let bot_px = (y_bot * width + x_left) * 4;
@@ -352,12 +355,13 @@ unsafe fn rgba_to_yuv420p_simd128(
             v128_store32_lane::<0>(uv8, u_plane.as_mut_ptr().add(uv_idx) as *mut u32);
             v128_store32_lane::<1>(uv8, v_plane.as_mut_ptr().add(uv_idx) as *mut u32);
 
-            uv_x += 4;
+                uv_x += 4;
+            }
         }
 
         while uv_x < half_w {
             let x_left = uv_x * 2;
-            let x_right = x_left + 1;
+            let x_right = (x_left + 1).min(width - 1);
 
             let p0 = (y_top * width + x_left) * 4;
             let p1 = (y_top * width + x_right) * 4;
@@ -395,8 +399,8 @@ fn rgba_to_yuv420p_with_spec(
     }
     let rgba = unsafe { std::slice::from_raw_parts(rgba_ptr, width * height * 4) };
     let y_plane = unsafe { std::slice::from_raw_parts_mut(y_ptr, width * height) };
-    let half_w = width / 2;
-    let half_h = height / 2;
+    let half_w = width.div_ceil(2);
+    let half_h = height.div_ceil(2);
     let u_plane = unsafe { std::slice::from_raw_parts_mut(u_ptr, half_w * half_h) };
     let v_plane = unsafe { std::slice::from_raw_parts_mut(v_ptr, half_w * half_h) };
 
@@ -507,12 +511,41 @@ pub extern "C" fn compute_frame_diff(ptr_a: *const u8, ptr_b: *const u8, len: us
 }
 
 /// In-place vignette filter using fixed-point math for subtle cinema focus edge darkening.
+const MID_GRAY_LIN: f32 = 0.21404114;
+
+fn build_srgb_decode_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let s = i as f32 * (1.0 / 255.0);
+        lut[i] = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+        i += 1;
+    }
+    lut
+}
+
+#[inline(always)]
+fn linear_to_srgb_u8(l: f32) -> u8 {
+    let c = l.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
 #[no_mangle]
 pub extern "C" fn apply_vignette_inplace(ptr: *mut u8, width: usize, height: usize, strength_fp: u32) {
     if ptr.is_null() || width == 0 || height == 0 || strength_fp == 0 {
         return;
     }
     let data = unsafe { std::slice::from_raw_parts_mut(ptr, width * height * 4) };
+    let lut = build_srgb_decode_lut();
     let cx = (width as f32) * 0.5;
     let cy = (height as f32) * 0.5;
     let max_dist_sq = (cx * cx + cy * cy).max(1.0);
@@ -529,15 +562,16 @@ pub extern "C" fn apply_vignette_inplace(ptr: *mut u8, width: usize, height: usi
             let f = (1.0 - (dist_sq / max_dist_sq) * strength).clamp(0.0, 1.0);
 
             let idx = row_offset + x * 4;
-            data[idx] = ((data[idx] as f32) * f) as u8;
-            data[idx + 1] = ((data[idx + 1] as f32) * f) as u8;
-            data[idx + 2] = ((data[idx + 2] as f32) * f) as u8;
+            data[idx] = linear_to_srgb_u8(lut[data[idx] as usize] * f);
+            data[idx + 1] = linear_to_srgb_u8(lut[data[idx + 1] as usize] * f);
+            data[idx + 2] = linear_to_srgb_u8(lut[data[idx + 2] as usize] * f);
         }
     }
 }
 
-/// Fast in-place Blender-like color grading: exposure multiplier, contrast (1.0=neutral),
-/// saturation (1.0=neutral), and radial vignette (0.0..1.0). Preserves alpha.
+/// Fast in-place Blender-like linear-light color grading: decodes sRGB -> linear, applies
+/// exposure multiplier, contrast (1.0=neutral around 18% linear mid-gray), Rec.709 saturation
+/// (1.0=neutral), radial vignette (0.0..1.0), and re-encodes sRGB. Preserves alpha.
 #[no_mangle]
 pub extern "C" fn apply_color_grade_inplace(
     ptr: *mut u8,
@@ -559,9 +593,12 @@ pub extern "C" fn apply_color_grade_inplace(
         return;
     }
     let data = unsafe { std::slice::from_raw_parts_mut(ptr, width * height * 4) };
+    let lut = build_srgb_decode_lut();
     let cx = width as f32 * 0.5;
     let cy = height as f32 * 0.5;
     let inv_max_r2 = 1.0 / (cx * cx + cy * cy).max(1.0);
+    let do_con = (con - 1.0).abs() >= 1e-4;
+    let do_sat = (sat - 1.0).abs() >= 1e-4;
 
     for y in 0..height {
         let dy = y as f32 - cy;
@@ -569,20 +606,20 @@ pub extern "C" fn apply_color_grade_inplace(
         let row = y * width * 4;
         for x in 0..width {
             let i = row + x * 4;
-            let mut r = data[i] as f32 * (1.0 / 255.0) * exp;
-            let mut g = data[i + 1] as f32 * (1.0 / 255.0) * exp;
-            let mut b = data[i + 2] as f32 * (1.0 / 255.0) * exp;
+            let mut r = lut[data[i] as usize] * exp;
+            let mut g = lut[data[i + 1] as usize] * exp;
+            let mut b = lut[data[i + 2] as usize] * exp;
 
-            if (con - 1.0).abs() >= 1e-4 {
-                r = (r - 0.5) * con + 0.5;
-                g = (g - 0.5) * con + 0.5;
-                b = (b - 0.5) * con + 0.5;
+            if do_con {
+                r = ((r - MID_GRAY_LIN) * con + MID_GRAY_LIN).max(0.0);
+                g = ((g - MID_GRAY_LIN) * con + MID_GRAY_LIN).max(0.0);
+                b = ((b - MID_GRAY_LIN) * con + MID_GRAY_LIN).max(0.0);
             }
-            if (sat - 1.0).abs() >= 1e-4 {
+            if do_sat {
                 let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = lum + (r - lum) * sat;
-                g = lum + (g - lum) * sat;
-                b = lum + (b - lum) * sat;
+                r = (lum + (r - lum) * sat).max(0.0);
+                g = (lum + (g - lum) * sat).max(0.0);
+                b = (lum + (b - lum) * sat).max(0.0);
             }
             if vig >= 1e-4 {
                 let dx = x as f32 - cx;
@@ -591,9 +628,9 @@ pub extern "C" fn apply_color_grade_inplace(
                 g *= vf;
                 b *= vf;
             }
-            data[i] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            data[i + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            data[i + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            data[i] = linear_to_srgb_u8(r);
+            data[i + 1] = linear_to_srgb_u8(g);
+            data[i + 2] = linear_to_srgb_u8(b);
         }
     }
 }
@@ -868,6 +905,34 @@ mod tests {
         let mut flat = [20u8, 240, 100, 255];
         apply_color_grade_inplace(flat.as_mut_ptr(), 1, 1, 1.0, 0.0, 1.0, 0.0);
         assert!((flat[0] as i32 - 128).abs() <= 1 && (flat[1] as i32 - 128).abs() <= 1 && flat[3] == 255);
+
+        // Linear-light exposure: sRGB 100 (~0.1274 lin) * 1.5 = ~0.1912 lin -> ~121 sRGB
+        let mut exp_px = [100u8, 100, 100, 255];
+        apply_color_grade_inplace(exp_px.as_mut_ptr(), 1, 1, 1.5, 1.0, 1.0, 0.0);
+        assert!((119..=123).contains(&exp_px[0]), "expected linear 1.5x exposure ~121, got {}", exp_px[0]);
+    }
+
+    #[test]
+    fn bt601_grayscale_ramp_has_neutral_uv() {
+        let w = 256usize;
+        let h = 2usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for r in 0..h {
+            for x in 0..w {
+                let i = (r * w + x) * 4;
+                let v = x as u8;
+                rgba[i] = v;
+                rgba[i + 1] = v;
+                rgba[i + 2] = v;
+                rgba[i + 3] = 255;
+            }
+        }
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; (w.div_ceil(2)) * (h.div_ceil(2))];
+        let mut v = vec![0u8; (w.div_ceil(2)) * (h.div_ceil(2))];
+        rgba_to_yuv420p(rgba.as_ptr(), w, h, y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr());
+        assert!(u.iter().all(|&val| val == 128), "BT.601 neutral gray must produce U=128 everywhere");
+        assert!(v.iter().all(|&val| val == 128), "BT.601 neutral gray must produce V=128 everywhere");
     }
 
     #[test]
@@ -893,8 +958,8 @@ mod tests {
                 chunk.copy_from_slice(&px);
             }
             let mut y = vec![0u8; w * h];
-            let mut u = vec![0u8; (w / 2) * (h / 2)];
-            let mut v = vec![0u8; (w / 2) * (h / 2)];
+            let mut u = vec![0u8; w.div_ceil(2) * h.div_ceil(2)];
+            let mut v = vec![0u8; w.div_ceil(2) * h.div_ceil(2)];
             rgba_to_yuv420p_bt709(rgba.as_ptr(), w, h, y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr());
 
             assert!(y.iter().all(|&val| val == exp_y), "{name} Y mismatch: got {:?}, expected {exp_y}", y[0]);
@@ -917,8 +982,8 @@ mod tests {
                 rgba[i * 4 + 2] = ((i * 193 + 7) % 256) as u8;
                 rgba[i * 4 + 3] = 255;
             }
-            let half_w = w / 2;
-            let half_h = h / 2;
+            let half_w = w.div_ceil(2);
+            let half_h = h.div_ceil(2);
 
             let mut y709 = vec![0u8; w * h];
             let mut u709 = vec![0u8; half_w * half_h];

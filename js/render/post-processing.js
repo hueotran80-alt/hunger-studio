@@ -13,6 +13,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { TSLPostPipeline } from './post-processing-tsl.js';
 import { CameraManager } from '../core/camera-manager.js';
 
 export const POST_PRESETS = {
@@ -76,17 +77,42 @@ export class PostProcessingManager {
     this.bokehPass = null;
     this.outputPass = null;
     this._suppressDof = false;
+    this._tslPipeline = null;
 
     if (this.enabled && this.renderer && this.scene && this.camera) {
       this.initComposer();
     }
   }
 
+  _isWebGPU() {
+    return Boolean(this.renderer?.isWebGPURenderer);
+  }
+
+  _ensureTslPipeline() {
+    if (!this._isWebGPU() || !this.renderer?._initialized || !this.scene || !this.camera) return null;
+    if (!this._tslPipeline) {
+      this._tslPipeline = new TSLPostPipeline({
+        renderer: this.renderer,
+        scene: this.scene,
+        camera: this.camera,
+        settings: this.settings,
+        suppressDof: this._suppressDof,
+        excludeFn: (fn) => this._withDepthOnlyExclusions(fn, { keepSkyDome: true }),
+      });
+    }
+    return this._tslPipeline;
+  }
+
   /**
-   * Initializes or re-initializes the EffectComposer and passes.
+   * Initializes or re-initializes the RenderPipeline (WebGPU) or EffectComposer (WebGL).
    */
   initComposer() {
     this.dispose();
+
+    if (this._isWebGPU()) {
+      this._ensureTslPipeline()?.syncGraph(this.currentPreset === POST_PRESETS.CINEMATIC ? 16 : 8);
+      return;
+    }
 
     const w = Math.max(1, Math.floor(this.width));
     const h = Math.max(1, Math.floor(this.height));
@@ -135,9 +161,12 @@ export class PostProcessingManager {
         scale: this.settings.ao.scale,
         samples: this.currentPreset === POST_PRESETS.CINEMATIC ? 16 : 8,
       });
-      if (typeof this.gtaoPass.renderOverride === 'function') {
-        const origRenderOverride = this.gtaoPass.renderOverride.bind(this.gtaoPass);
-        this.gtaoPass.renderOverride = (...args) => this._withDepthOnlyExclusions(() => origRenderOverride(...args));
+      const overrideKey = typeof this.gtaoPass._renderOverride === 'function'
+        ? '_renderOverride'
+        : (typeof this.gtaoPass.renderOverride === 'function' ? 'renderOverride' : null);
+      if (overrideKey) {
+        const origRenderOverride = this.gtaoPass[overrideKey].bind(this.gtaoPass);
+        this.gtaoPass[overrideKey] = (...args) => this._withDepthOnlyExclusions(() => origRenderOverride(...args));
       }
       this.composer.addPass(this.gtaoPass);
     } catch (err) {
@@ -200,7 +229,7 @@ export class PostProcessingManager {
     this.applyPreset(this.currentPreset);
   }
 
-  _withDepthOnlyExclusions(fn) {
+  _withDepthOnlyExclusions(fn, { keepSkyDome = false } = {}) {
     const hidden = [];
     const sc = this.scene;
     if (sc && typeof sc.traverse === 'function') {
@@ -215,10 +244,11 @@ export class PostProcessingManager {
           ud.isLightHelper ||
           ud.isCameraPart ||
           obj.isTransformControls ||
+          obj.isTransformControlsRoot ||
           obj.type === 'TransformControlsGizmo' ||
           obj.type === 'TransformControlsPlane' ||
           /Helper$/.test(obj.type || '') ||
-          obj.name === 'Procedural_Sky_Dome';
+          (!keepSkyDome && obj.name === 'Procedural_Sky_Dome');
         if (exclude) {
           obj.visible = false;
           hidden.push(obj);
@@ -236,11 +266,13 @@ export class PostProcessingManager {
 
   setDofSuppressed(suppressed) {
     this._suppressDof = Boolean(suppressed);
+    if (this._tslPipeline) this._tslPipeline.suppressDof = this._suppressDof;
     if (this._suppressDof && this.bokehPass) {
       this.bokehPass.enabled = false;
     } else if (!this._suppressDof) {
       this._syncDofWithCamera();
     }
+    this._tslPipeline?.syncGraph();
   }
 
   _syncDofWithCamera(camera = this.camera) {
@@ -293,6 +325,17 @@ export class PostProcessingManager {
 
       case POST_PRESETS.CINEMATIC:
         this.enabled = true;
+        if (this._isWebGPU()) {
+          this.settings.ao.enabled = true;
+          this.settings.ao.scale = 1.35;
+          this.settings.bloom.enabled = true;
+          this.settings.bloom.strength = 0.55;
+          this.settings.bloom.radius = 0.5;
+          this.settings.bloom.threshold = 0.8;
+          this._syncDofWithCamera(this.camera);
+          this._ensureTslPipeline()?.syncGraph(16);
+          return;
+        }
         if (!this.composer && this.renderer && this.scene && this.camera) {
           this.initComposer();
           return;
@@ -327,6 +370,17 @@ export class PostProcessingManager {
       case POST_PRESETS.STUDIO:
       default:
         this.enabled = true;
+        if (this._isWebGPU()) {
+          this.settings.ao.enabled = true;
+          this.settings.ao.scale = 1.0;
+          this.settings.bloom.enabled = true;
+          this.settings.bloom.strength = 0.35;
+          this.settings.bloom.radius = 0.4;
+          this.settings.bloom.threshold = 0.85;
+          this._syncDofWithCamera(this.camera);
+          this._ensureTslPipeline()?.syncGraph(8);
+          return;
+        }
         if (!this.composer && this.renderer && this.scene && this.camera) {
           this.initComposer();
           return;
@@ -368,6 +422,13 @@ export class PostProcessingManager {
   updateCameraAndScene(camera, scene) {
     this.camera = camera;
     if (scene) this.scene = scene;
+    if (this._tslPipeline) {
+      this._tslPipeline.camera = camera;
+      if (scene) this._tslPipeline.scene = scene;
+      this._syncDofWithCamera(camera);
+      this._tslPipeline.syncGraph();
+      return;
+    }
 
     if (this.renderPass) {
       this.renderPass.camera = camera;
@@ -473,12 +534,27 @@ export class PostProcessingManager {
         }
       }
     }
+    this._tslPipeline?.syncGraph(options.ao?.samples);
   }
 
   /**
    * Renders post-processing into a specific viewport/scissor rect without reallocating composer targets.
    */
   renderToViewport(vx, vy, vw, vh, deltaTime = 0.016) {
+    if (this._isWebGPU()) {
+      const pipe = this.enabled ? this._ensureTslPipeline() : null;
+      if (pipe) {
+        pipe.renderToViewport(vx, vy, vw, vh);
+      } else if (this.renderer?._initialized) {
+        this.renderer.setRenderTarget(null);
+        this.renderer.setViewport(vx, vy, vw, vh);
+        this.renderer.setScissor(vx, vy, vw, vh);
+        this.renderer.setScissorTest(true);
+        this.renderer.clear(true, true, true);
+        this.renderer.render(this.scene, this.camera);
+      }
+      return;
+    }
     if (!this.enabled || !this.composer) {
       this.renderer.setRenderTarget(null);
       this.renderer.setViewport(vx, vy, vw, vh);
@@ -552,6 +628,13 @@ export class PostProcessingManager {
    * @param {number} [deltaTime=0.016]
    */
   render(deltaTime = 0.016) {
+    if (this._isWebGPU()) {
+      if (!this.renderer?._initialized) return;
+      const pipe = this.enabled ? this._ensureTslPipeline() : null;
+      if (pipe) pipe.render();
+      else this.renderer.render(this.scene, this.camera);
+      return;
+    }
     if (!this.enabled || !this.composer) {
       this.renderer.render(this.scene, this.camera);
       return;
@@ -567,6 +650,10 @@ export class PostProcessingManager {
    * Frees GPU resources and render targets.
    */
   dispose() {
+    if (this._tslPipeline) {
+      this._tslPipeline.dispose();
+      this._tslPipeline = null;
+    }
     if (this._blitQuad?.geometry?.dispose) this._blitQuad.geometry.dispose();
     if (this._blitMat?.dispose) this._blitMat.dispose();
     this._blitQuad = null;

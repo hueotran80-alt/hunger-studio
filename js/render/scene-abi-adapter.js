@@ -32,6 +32,7 @@ export function isRenderExcludedHelper(node) {
   if (node.name === 'Procedural_Sky_Dome') return true;
   if (
     node.isTransformControls ||
+    node.isTransformControlsRoot ||
     node.type === 'TransformControlsGizmo' ||
     node.type === 'TransformControlsPlane' ||
     /Helper$/.test(node.type || '')
@@ -98,7 +99,13 @@ function floatToU32Bits(x) {
   return _fbU32[0];
 }
 
-function extractTexturePixels(tex) {
+function linearToSrgb8(c) {
+  const x = Math.max(0, Math.min(1, Number(c) || 0));
+  const s = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
+  return Math.max(0, Math.min(255, Math.round(s * 255)));
+}
+
+function extractTexturePixels(tex, encodeLinearToSrgb = false) {
   const img = tex?.image;
   if (!img) return null;
   let w = img.width || img.videoWidth || 0;
@@ -120,23 +127,28 @@ function extractTexturePixels(tex) {
       for (let x = 0; x < w; x++) {
         const si = (sy * w + x) * stride;
         const di = (y * w + x) * 4;
-        const read = (c) => {
+        const read = (c, isColorCh) => {
           const val = raw[si + c];
-          if (isFloat) return Math.max(0, Math.min(255, Math.round(val * 255)));
-          if (isHalf) return Math.max(0, Math.min(255, Math.round(halfToFloat(val) * 255)));
+          if (isFloat) {
+            return (encodeLinearToSrgb && isColorCh) ? linearToSrgb8(val) : Math.max(0, Math.min(255, Math.round(val * 255)));
+          }
+          if (isHalf) {
+            const f = halfToFloat(val);
+            return (encodeLinearToSrgb && isColorCh) ? linearToSrgb8(f) : Math.max(0, Math.min(255, Math.round(f * 255)));
+          }
           return val;
         };
         if (stride === 1) {
-          const v = read(0);
+          const v = read(0, true);
           rgba[di] = v; rgba[di + 1] = v; rgba[di + 2] = v; rgba[di + 3] = 255;
         } else if (stride === 2) {
-          const v = read(0);
-          rgba[di] = v; rgba[di + 1] = v; rgba[di + 2] = v; rgba[di + 3] = read(1);
+          const v = read(0, true);
+          rgba[di] = v; rgba[di + 1] = v; rgba[di + 2] = v; rgba[di + 3] = read(1, false);
         } else {
-          rgba[di] = read(0);
-          rgba[di + 1] = read(1);
-          rgba[di + 2] = read(2);
-          rgba[di + 3] = stride >= 4 ? read(3) : 255;
+          rgba[di] = read(0, true);
+          rgba[di + 1] = read(1, true);
+          rgba[di + 2] = read(2, true);
+          rgba[di + 3] = stride >= 4 ? read(3, false) : 255;
         }
       }
     }
@@ -498,12 +510,70 @@ function getColorDenormScale(colAttr) {
   return 1;
 }
 
-function syncSkinnedMeshBindMatrices(node) {
-  if ((node.bindMode === THREE.AttachedBindMode || node.bindMode === 'attached') && node.bindMatrix && node.bindMatrixInverse) {
-    node.bindMatrix.copy(node.matrixWorld);
-    node.bindMatrixInverse.copy(node.bindMatrix).invert();
-  }
+function prepareSkinnedMeshContext(node) {
   node.skeleton.update();
+  const isDetached = node.bindMode === THREE.DetachedBindMode || node.bindMode === 'detached';
+  if (isDetached && node.bindMatrix) {
+    _skinDetachedBindInv.copy(node.bindMatrix).invert();
+  }
+  return isDetached;
+}
+
+const _identMat4 = new THREE.Matrix4();
+const _skinIdxVec = new THREE.Vector4();
+const _skinWtVec = new THREE.Vector4();
+const _skinBlendM = new THREE.Matrix4();
+const _skinBoneM = new THREE.Matrix4();
+const _skinDetachedBindInv = new THREE.Matrix4();
+const _skinMat = new THREE.Matrix4();
+const _skinNrmMat = new THREE.Matrix3();
+
+/**
+ * Computes the complete local-vertex -> world-space transform matrix for a skinned vertex
+ * matching Three.js r187 `SkinnedMesh.getVertexPosition()` + `node.matrixWorld` semantics,
+ * without mutating `node.bindMatrix`, `node.bindMatrixInverse`, or `skeleton.boneInverses`.
+ */
+function computeVertexWorldSkinMatrix(node, vi, outMat = _skinMat, isDetached = false) {
+  const skeleton = node.skeleton;
+  const geo = node.geometry;
+  const skinIndex = geo.attributes.skinIndex;
+  const skinWeight = geo.attributes.skinWeight;
+  _skinIdxVec.fromBufferAttribute(skinIndex, vi);
+  _skinWtVec.fromBufferAttribute(skinWeight, vi);
+  const blend = _skinBlendM.elements;
+  blend.fill(0);
+  const bm = skeleton.boneMatrices;
+  for (let j = 0; j < 4; j++) {
+    const w = _skinWtVec.getComponent(j);
+    if (w === 0) continue;
+    const bi = _skinIdxVec.getComponent(j);
+    if (bm && bm.length >= (bi + 1) * 16) {
+      const off = bi * 16;
+      for (let k = 0; k < 16; k++) blend[k] += w * bm[off + k];
+    } else if (skeleton.bones?.[bi] && skeleton.boneInverses?.[bi]) {
+      _skinBoneM.multiplyMatrices(skeleton.bones[bi].matrixWorld, skeleton.boneInverses[bi]);
+      const be = _skinBoneM.elements;
+      for (let k = 0; k < 16; k++) blend[k] += w * be[k];
+    }
+  }
+  outMat.multiplyMatrices(_skinBlendM, node.bindMatrix || _identMat4);
+  if (isDetached) {
+    outMat.premultiply(_skinDetachedBindInv);
+    outMat.premultiply(node.matrixWorld);
+  }
+  return outMat;
+}
+
+function applyMatrix4Normal(m4, normalVec) {
+  if (Math.abs(m4.determinant()) > 1e-12) _skinNrmMat.getNormalMatrix(m4);
+  else _skinNrmMat.setFromMatrix4(m4);
+  normalVec.applyMatrix3(_skinNrmMat);
+}
+
+function getTriSkinNegDet(node, geo, triStart, isDetached = false) {
+  const vi0 = geo.index ? geo.index.getX(triStart) : triStart;
+  const sm = computeVertexWorldSkinMatrix(node, vi0, _skinMat, isDetached);
+  return sm.determinant() < 0;
 }
 
 function getMatSgSummary(m) {
@@ -684,10 +754,29 @@ function buildSceneMaterialAndTextureRegistry() {
 
   const encodeWrap = (w) => (w === THREE.ClampToEdgeWrapping ? 1 : (w === THREE.MirroredRepeatWrapping ? 2 : 0));
 
-  const addTexture = (tex, srgb) => {
+  const addTexture = (tex, srgbHint) => {
     if (!tex) return -1;
     if (tex.matrixAutoUpdate !== false && typeof tex.updateMatrix === 'function') {
       tex.updateMatrix();
+    }
+    const rawData = tex.image?.data;
+    const isFloatOrHalf = Boolean(rawData && (rawData instanceof Float32Array || rawData instanceof Uint16Array));
+    const texCS = tex.colorSpace || '';
+    const srgbColorSpace = THREE.SRGBColorSpace || 'srgb';
+    const linearColorSpace = THREE.LinearSRGBColorSpace || 'srgb-linear';
+    let effectiveSrgb = Boolean(srgbHint);
+    let encodeLinearToSrgb = false;
+    if (isFloatOrHalf) {
+      if (srgbHint && texCS !== srgbColorSpace) {
+        encodeLinearToSrgb = true;
+        effectiveSrgb = true;
+      } else if (!srgbHint) {
+        effectiveSrgb = false;
+      }
+    } else if (texCS === linearColorSpace) {
+      effectiveSrgb = false;
+    } else if (texCS === srgbColorSpace) {
+      effectiveSrgb = true;
     }
     const ch = Math.max(0, Math.min(7, Number(tex.channel) || 0));
     const ws = encodeWrap(tex.wrapS);
@@ -700,14 +789,14 @@ function buildSceneMaterialAndTextureRegistry() {
     const e4 = me ? me[4] : 1;
     const e6 = me ? me[6] : 0;
     const e7 = me ? me[7] : 0;
-    const key = `${tex.uuid}:${srgb ? 1 : 0}:${ch}:${ws}:${wt}:${nearest}:${e0.toFixed(4)},${e1.toFixed(4)},${e3.toFixed(4)},${e4.toFixed(4)},${e6.toFixed(4)},${e7.toFixed(4)}`;
+    const key = `${tex.uuid}:${effectiveSrgb ? 1 : 0}:${encodeLinearToSrgb ? 1 : 0}:${ch}:${ws}:${wt}:${nearest}:${e0.toFixed(4)},${e1.toFixed(4)},${e3.toFixed(4)},${e4.toFixed(4)},${e6.toFixed(4)},${e7.toFixed(4)}`;
     if (texMap.has(key)) return texMap.get(key);
-    const extracted = extractTexturePixels(tex);
+    const extracted = extractTexturePixels(tex, encodeLinearToSrgb);
     if (!extracted) return -1;
     const id = texMetaRows.length;
     texMap.set(key, id);
     texChunks.push(extracted.rgba);
-    const flags = (srgb ? 1 : 0) | (ch << 1) | (ws << 4) | (wt << 6) | (nearest << 8);
+    const flags = (effectiveSrgb ? 1 : 0) | (ch << 1) | (ws << 4) | (wt << 6) | (nearest << 8);
     texMetaRows.push([
       texPixelOffset,
       extracted.w,
@@ -762,10 +851,10 @@ function buildSceneMaterialAndTextureRegistry() {
       else row.set([1, 1, 1], 23);
       row[26] = Number.isFinite(m.attenuationDistance) && m.attenuationDistance > 0 ? m.attenuationDistance : 0;
     }
-    row[27] = m.normalScale?.x ?? 1;
+    row[27] = Number.isFinite(m.normalScale?.x) ? m.normalScale.x : 1;
     row[28] = m.anisotropy ?? 0;
     row[29] = sss.subsurface;
-    row[30] = 1;
+    row[30] = Number.isFinite(m.normalScale?.y) ? m.normalScale.y : (Number.isFinite(m.normalScale?.x) ? m.normalScale.x : 1);
     row[31] = (Number(m.alphaTest) > 0) ? Math.max(0, Math.min(1, Number(m.alphaTest))) : 0;
     row[32] = m.specularIntensity ?? 1.0;
     if (m.specularColor) row.set([m.specularColor.r, m.specularColor.g, m.specularColor.b], 33);
@@ -844,7 +933,9 @@ function buildSceneMaterialAndTextureRegistry() {
               : (slot === 'emissive' ? mat.emissiveMap
                 : (slot === 'ao' ? mat.aoMap
                   : (slot === 'alpha' ? mat.alphaMap : mat.map)))));
-        return addTexture(tex, snode.props?.srgb !== false);
+        const linearCS = THREE.LinearSRGBColorSpace || 'srgb-linear';
+        const sgSrgb = tex?.colorSpace === linearCS ? false : (snode.props?.srgb !== false);
+        return addTexture(tex, sgSrgb);
       });
       shaderProgs[mIdx] = { ops: prog.ops, consts: prog.consts };
     } else {
@@ -973,7 +1064,7 @@ function pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, ma
   const isSkinned = Boolean(
     node.isSkinnedMesh && node.skeleton && geo.attributes.skinIndex && geo.attributes.skinWeight && typeof node.applyBoneTransform === 'function'
   );
-  if (isSkinned) syncSkinnedMeshBindMatrices(node);
+  const skinDetached = isSkinned ? prepareSkinnedMeshContext(node) : false;
 
   const influences = node.morphTargetInfluences;
   const morphPosAttrs = geo.morphAttributes?.position;
@@ -1001,8 +1092,9 @@ function pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, ma
   const v2 = new THREE.Vector3();
 
   for (let t = 0; t < count; t++) {
+    const triFlip = isSkinned ? getTriSkinNegDet(node, geo, g.start + t * 3, skinDetached) : flipWinding;
     for (let k = 0; k < 3; k++) {
-      const srcK = flipWinding ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
+      const srcK = triFlip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
       const vi = geo.index ? geo.index.getX(g.start + t * 3 + srcK) : g.start + t * 3 + srcK;
       const di = t * 3 + k;
       v.fromBufferAttribute(pos, vi);
@@ -1013,14 +1105,13 @@ function pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, ma
           else { v.x += (attr.getX(vi) - bx) * w; v.y += (attr.getY(vi) - by) * w; v.z += (attr.getZ(vi) - bz) * w; }
         }
       }
-      const preSkinX = v.x, preSkinY = v.y, preSkinZ = v.z;
-      if (isSkinned && !(useSmooth && scr.nrm)) {
-        node.applyBoneTransform(vi, v);
-      }
-      if (!isSkinned) {
+      if (isSkinned) {
+        const wmSkin = computeVertexWorldSkinMatrix(node, vi, _skinMat, skinDetached);
+        v.applyMatrix4(wmSkin);
+      } else {
         v.applyMatrix4(node.matrixWorld);
-        scr.pos[di * 3] = v.x; scr.pos[di * 3 + 1] = v.y; scr.pos[di * 3 + 2] = v.z;
       }
+      scr.pos[di * 3] = v.x; scr.pos[di * 3 + 1] = v.y; scr.pos[di * 3 + 2] = v.z;
 
       if (useSmooth && scr.nrm) {
         v2.fromBufferAttribute(norm, vi);
@@ -1032,22 +1123,10 @@ function pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, ma
           }
           if (v2.lengthSq() > 1e-12) v2.normalize();
         }
-        if (isSkinned) {
-          v.set(preSkinX, preSkinY, preSkinZ);
-          v2.multiplyScalar(0.01).add(v);
-          node.applyBoneTransform(vi, v);
-          node.applyBoneTransform(vi, v2);
-          v2.sub(v).applyMatrix3(nm);
-          v.applyMatrix4(node.matrixWorld);
-          scr.pos[di * 3] = v.x; scr.pos[di * 3 + 1] = v.y; scr.pos[di * 3 + 2] = v.z;
-        } else {
-          v2.applyMatrix3(nm);
-        }
+        if (isSkinned) applyMatrix4Normal(_skinMat, v2);
+        else v2.applyMatrix3(nm);
         const nl = v2.length() || 1;
         scr.nrm[di * 3] = v2.x / nl; scr.nrm[di * 3 + 1] = v2.y / nl; scr.nrm[di * 3 + 2] = v2.z / nl;
-      } else if (isSkinned) {
-        v.applyMatrix4(node.matrixWorld);
-        scr.pos[di * 3] = v.x; scr.pos[di * 3 + 1] = v.y; scr.pos[di * 3 + 2] = v.z;
       }
       if (uvAttr && scr.uv) {
         scr.uv[di * 2] = uvAttr.getX(vi); scr.uv[di * 2 + 1] = uvAttr.getY(vi);
@@ -1642,10 +1721,11 @@ export function packSceneForRust(opts) {
         if (uvAttr) uO.set([uvAttr.getX(i0), uvAttr.getY(i0), uvAttr.getX(i1), uvAttr.getY(i1), uvAttr.getX(i2), uvAttr.getY(i2)], (c + t) * 6);
         if (u1O) u1O.set([uv1Attr.getX(i0), uv1Attr.getY(i0), uv1Attr.getX(i1), uv1Attr.getY(i1), uv1Attr.getX(i2), uv1Attr.getY(i2)], (c + t) * 6);
         if (colAttr) {
+          const invC = getColorDenormScale(colAttr);
           const co = (c + t) * 3;
-          vcO[co] = packVcol(colAttr.getX(i0), colAttr.getY(i0), colAttr.getZ(i0));
-          vcO[co + 1] = packVcol(colAttr.getX(i1), colAttr.getY(i1), colAttr.getZ(i1));
-          vcO[co + 2] = packVcol(colAttr.getX(i2), colAttr.getY(i2), colAttr.getZ(i2));
+          vcO[co] = packVcol(colAttr.getX(i0) * invC, colAttr.getY(i0) * invC, colAttr.getZ(i0) * invC);
+          vcO[co + 1] = packVcol(colAttr.getX(i1) * invC, colAttr.getY(i1) * invC, colAttr.getZ(i1) * invC);
+          vcO[co + 2] = packVcol(colAttr.getX(i2) * invC, colAttr.getY(i2) * invC, colAttr.getZ(i2) * invC);
         }
       }
       mO.fill(matId >>> 0, c, c + count);
@@ -1688,36 +1768,37 @@ export function packSceneForRust(opts) {
     const colAttr = VC ? geo.attributes.color : null;
     const mw = wm || node.matrixWorld;
     const isSkinned = Boolean(node.isSkinnedMesh && node.skeleton && geo.attributes.skinIndex && geo.attributes.skinWeight && typeof node.applyBoneTransform === 'function');
-    if (isSkinned) syncSkinnedMeshBindMatrices(node);
+    const skinDetached = isSkinned ? prepareSkinnedMeshContext(node) : false;
     const morphs = collectActiveMorphs(node, geo, Boolean(N && norm));
     nm.getNormalMatrix(mw);
     const flip = mw.determinant() < 0;
     for (let t = 0; t < count; t++) {
+      const triFlip = isSkinned ? getTriSkinNegDet(node, geo, g.start + t * 3, skinDetached) : flip;
       for (let k = 0; k < 3; k++) {
-        const srcK = flip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
+        const srcK = triFlip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
         const vi = geo.index ? geo.index.getX(g.start + t * 3 + srcK) : g.start + t * 3 + srcK;
         v.fromBufferAttribute(pos, vi);
         if (morphs.pos) applyMorphVec(v, vi, morphs.pos, morphs.rel);
-        const px = v.x, py = v.y, pz = v.z;
-        if (N && norm) {
-          v2.fromBufferAttribute(norm, vi);
-          if (morphs.nrm) { applyMorphVec(v2, vi, morphs.nrm, morphs.rel); if (v2.lengthSq() > 1e-12) v2.normalize(); }
-          if (isSkinned) {
-            v.set(px, py, pz);
-            v2.multiplyScalar(0.01).add(v);
-            node.applyBoneTransform(vi, v);
-            node.applyBoneTransform(vi, v2);
-            v2.sub(v).applyMatrix3(nm);
-            v.applyMatrix4(mw);
-          } else {
-            v.applyMatrix4(mw);
-            v2.applyMatrix3(nm);
+        if (isSkinned) {
+          const wmSkin = computeVertexWorldSkinMatrix(node, vi, _skinMat, skinDetached);
+          v.applyMatrix4(wmSkin);
+          if (N && norm) {
+            v2.fromBufferAttribute(norm, vi);
+            if (morphs.nrm) { applyMorphVec(v2, vi, morphs.nrm, morphs.rel); if (v2.lengthSq() > 1e-12) v2.normalize(); }
+            applyMatrix4Normal(wmSkin, v2);
+            if (v2.lengthSq() > 1e-12) v2.normalize();
+            const o = (t * 3 + k) * 3;
+            N[o] = v2.x; N[o + 1] = v2.y; N[o + 2] = v2.z;
           }
-          if (v2.lengthSq() > 1e-12) v2.normalize();
-          const o = (t * 3 + k) * 3;
-          N[o] = v2.x; N[o + 1] = v2.y; N[o + 2] = v2.z;
         } else {
-          if (isSkinned) node.applyBoneTransform(vi, v);
+          if (N && norm) {
+            v2.fromBufferAttribute(norm, vi);
+            if (morphs.nrm) { applyMorphVec(v2, vi, morphs.nrm, morphs.rel); if (v2.lengthSq() > 1e-12) v2.normalize(); }
+            v2.applyMatrix3(nm);
+            if (v2.lengthSq() > 1e-12) v2.normalize();
+            const o = (t * 3 + k) * 3;
+            N[o] = v2.x; N[o + 1] = v2.y; N[o + 2] = v2.z;
+          }
           v.applyMatrix4(mw);
         }
         const o = (t * 3 + k) * 3;
@@ -1929,7 +2010,7 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
         const flip = mw.determinant() < 0;
         const norm = geo.attributes.normal;
         const isSkinned = Boolean(node.isSkinnedMesh && node.skeleton && geo.attributes.skinIndex && geo.attributes.skinWeight && typeof node.applyBoneTransform === 'function');
-        if (isSkinned) syncSkinnedMeshBindMatrices(node);
+        const skinDetached = isSkinned ? prepareSkinnedMeshContext(node) : false;
         const inf = node.morphTargetInfluences;
         const mp = geo.morphAttributes?.position;
         const mn = (norm && !m.flatShading) ? geo.morphAttributes?.normal : null;
@@ -1941,8 +2022,9 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
           if (mn?.length) for (let mi = 0; mi < mn.length && mi < inf.length; mi++) if (inf[mi]) mNrm.push([mn[mi], inf[mi]]);
         }
         for (let t = 0; t < count; t++) {
+          const triFlip = isSkinned ? getTriSkinNegDet(node, geo, g.start + t * 3, skinDetached) : flip;
           for (let k = 0; k < 3; k++) {
-            const srcK = flip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
+            const srcK = triFlip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
             const vi = geo.index ? geo.index.getX(g.start + t * 3 + srcK) : g.start + t * 3 + srcK;
             v.fromBufferAttribute(pos, vi);
             if (mPos.length) {
@@ -1953,34 +2035,41 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
                 else { v.x += (attr.getX(vi) - bx) * w; v.y += (attr.getY(vi) - by) * w; v.z += (attr.getZ(vi) - bz) * w; }
               }
             }
-            const px = v.x, py = v.y, pz = v.z;
             const o = triCursor * 9 + (t * 3 + k) * 3;
-            if (norm && !m.flatShading) {
-              v2.fromBufferAttribute(norm, vi);
-              if (mNrm.length) {
-                const bnx = v2.x, bny = v2.y, bnz = v2.z;
-                for (let mi = 0; mi < mNrm.length; mi++) {
-                  const [attr, w] = mNrm[mi];
-                  if (morphRel) { v2.x += attr.getX(vi) * w; v2.y += attr.getY(vi) * w; v2.z += attr.getZ(vi) * w; }
-                  else { v2.x += (attr.getX(vi) - bnx) * w; v2.y += (attr.getY(vi) - bny) * w; v2.z += (attr.getZ(vi) - bnz) * w; }
+            if (isSkinned) {
+              const wmSkin = computeVertexWorldSkinMatrix(node, vi, _skinMat, skinDetached);
+              v.applyMatrix4(wmSkin);
+              if (norm && !m.flatShading) {
+                v2.fromBufferAttribute(norm, vi);
+                if (mNrm.length) {
+                  const bnx = v2.x, bny = v2.y, bnz = v2.z;
+                  for (let mi = 0; mi < mNrm.length; mi++) {
+                    const [attr, w] = mNrm[mi];
+                    if (morphRel) { v2.x += attr.getX(vi) * w; v2.y += attr.getY(vi) * w; v2.z += attr.getZ(vi) * w; }
+                    else { v2.x += (attr.getX(vi) - bnx) * w; v2.y += (attr.getY(vi) - bny) * w; v2.z += (attr.getZ(vi) - bnz) * w; }
+                  }
+                  if (v2.lengthSq() > 1e-12) v2.normalize();
                 }
+                applyMatrix4Normal(wmSkin, v2);
                 if (v2.lengthSq() > 1e-12) v2.normalize();
+                nrmOut[o] = v2.x; nrmOut[o + 1] = v2.y; nrmOut[o + 2] = v2.z;
               }
-              if (isSkinned) {
-                v.set(px, py, pz);
-                v2.multiplyScalar(0.01).add(v);
-                node.applyBoneTransform(vi, v);
-                node.applyBoneTransform(vi, v2);
-                v2.sub(v).applyMatrix3(nm);
-                v.applyMatrix4(mw);
-              } else {
-                v.applyMatrix4(mw);
-                v2.applyMatrix3(nm);
-              }
-              if (v2.lengthSq() > 1e-12) v2.normalize();
-              nrmOut[o] = v2.x; nrmOut[o + 1] = v2.y; nrmOut[o + 2] = v2.z;
             } else {
-              if (isSkinned) node.applyBoneTransform(vi, v);
+              if (norm && !m.flatShading) {
+                v2.fromBufferAttribute(norm, vi);
+                if (mNrm.length) {
+                  const bnx = v2.x, bny = v2.y, bnz = v2.z;
+                  for (let mi = 0; mi < mNrm.length; mi++) {
+                    const [attr, w] = mNrm[mi];
+                    if (morphRel) { v2.x += attr.getX(vi) * w; v2.y += attr.getY(vi) * w; v2.z += attr.getZ(vi) * w; }
+                    else { v2.x += (attr.getX(vi) - bnx) * w; v2.y += (attr.getY(vi) - bny) * w; v2.z += (attr.getZ(vi) - bnz) * w; }
+                  }
+                  if (v2.lengthSq() > 1e-12) v2.normalize();
+                }
+                v2.applyMatrix3(nm);
+                if (v2.lengthSq() > 1e-12) v2.normalize();
+                nrmOut[o] = v2.x; nrmOut[o + 1] = v2.y; nrmOut[o + 2] = v2.z;
+              }
               v.applyMatrix4(mw);
             }
             posOut[o] = v.x; posOut[o + 1] = v.y; posOut[o + 2] = v.z;

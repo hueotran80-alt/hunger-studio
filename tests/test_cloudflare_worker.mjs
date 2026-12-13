@@ -1173,6 +1173,74 @@ await test('Track 0 P0 Security: /api/ai/chat auth gate, DO rate-limit, Login/Lo
   assert.ok(!/isStaging\s*\?\s*\{[^}]*SENTRY_DSN/s.test(cfConfigSrc), 'SENTRY_DSN must be bound in production, not only staging');
   assert.ok(cfConfigSrc.includes('SENTRY_DSN: bindings.secret()'));
   assert.ok(cfConfigSrc.includes('TELEMETRY_ADMIN_TOKEN: bindings.secret()'));
+
+  // 5. AUD-SEC-09: Fail-closed Staging / Production isolation in cloudflare.config.ts, cloud-bff.js & deploy-staging.yml
+  const { stripTypeScriptTypes } = await import('node:module');
+  const stripped = stripTypeScriptTypes(cfConfigSrc)
+    .replace(/import\s+\{[^}]+\}\s+from\s+['"]cf\/config['"];?/, 'const defineConfig = (fn) => fn;')
+    .replace(/export\s+default\s+defineConfig\s*\(/, 'return defineConfig(');
+  const stubBindings = {
+    assets: () => ({ kind: 'assets' }),
+    durableObject: (x) => ({ kind: 'do', ...x }),
+    r2: (x) => ({ kind: 'r2', ...x }),
+    text: (v) => ({ kind: 'text', value: v }),
+    secret: () => ({ kind: 'secret' }),
+  };
+  const stubExports = { durableObject: (x) => ({ kind: 'export_do', ...x }) };
+  const evalCfConfig = new Function('bindings', 'cfExports', stripped)(stubBindings, stubExports);
+
+  const savedEnv = { ...process.env };
+  try {
+    // 5a. Staging with missing vars must throw fail-closed
+    delete process.env.STAGING_SUPABASE_URL;
+    delete process.env.STAGING_SUPABASE_ANON_KEY;
+    delete process.env.STAGING_R2_BUCKET;
+    assert.throws(() => evalCfConfig({ mode: 'staging' }), /STAGING_SUPABASE_URL/);
+
+    // 5b. Staging pointing at production Supabase ref must throw fail-closed
+    process.env.STAGING_SUPABASE_URL = 'https://fpkhjitqzieqofcviyqi.supabase.co';
+    process.env.STAGING_SUPABASE_ANON_KEY = 'staging-anon-distinct-key';
+    assert.throws(() => evalCfConfig({ mode: 'staging' }), /production Supabase/);
+
+    // 5c. Staging pointing at production R2 bucket must throw fail-closed
+    process.env.STAGING_SUPABASE_URL = 'https://staging-project-ref.supabase.co';
+    process.env.STAGING_R2_BUCKET = 'hunger-assets';
+    assert.throws(() => evalCfConfig({ mode: 'staging' }), /production R2 bucket/);
+
+    // 5d. Valid isolated staging binds staging resources cleanly without touching prod
+    process.env.STAGING_R2_BUCKET = 'hunger-assets-staging';
+    const stgCfg = evalCfConfig({ mode: 'staging' });
+    const prodCfg = evalCfConfig({ mode: 'production' });
+    assert.equal(stgCfg.worker.name, 'hunger-studio-staging');
+    assert.equal(stgCfg.worker.env.HUNGER_ASSETS.name, 'hunger-assets-staging');
+    assert.equal(stgCfg.worker.env.SUPABASE_URL.value, 'https://staging-project-ref.supabase.co');
+    assert.equal(prodCfg.worker.name, 'hunger-studio');
+    assert.equal(prodCfg.worker.env.HUNGER_ASSETS.name, 'hunger-assets');
+    assert.notEqual(stgCfg.worker.env.HUNGER_ASSETS.name, prodCfg.worker.env.HUNGER_ASSETS.name);
+    assert.notEqual(stgCfg.worker.env.SUPABASE_URL.value, prodCfg.worker.env.SUPABASE_URL.value);
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in savedEnv)) delete process.env[k];
+    Object.assign(process.env, savedEnv);
+  }
+
+  // 5e. Runtime guard in cloud-bff.js refuses prod Supabase URL when STUDIO_ENV=staging
+  const misconfStgRes = await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/config'), {
+    STUDIO_ENV: 'staging',
+    SUPABASE_URL: 'https://fpkhjitqzieqofcviyqi.supabase.co',
+    SUPABASE_ANON_KEY: 'x',
+  });
+  assert.equal(misconfStgRes.status, 503);
+  const misconfCloudRes = await worker.fetch(new Request('https://hunger-studio-staging.workers.dev/api/cloud/projects'), {
+    STUDIO_ENV: 'staging',
+    SUPABASE_URL: 'https://fpkhjitqzieqofcviyqi.supabase.co',
+    SUPABASE_ANON_KEY: 'x',
+    SUPABASE_SERVICE_KEY: 'y',
+  });
+  assert.equal(misconfCloudRes.status, 503);
+
+  // 5f. deploy-staging.yml blocks empty/prod staging variables before deploy
+  const stgYml = fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-staging.yml'), 'utf8');
+  assert.ok(stgYml.includes('STAGING_SUPABASE_URL') && stgYml.includes('fpkhjitqzieqofcviyqi') && stgYml.includes('hunger-assets-staging'));
 });
 
 console.log(`\nCloudflare Worker: ${passed} passed, ${failed} failed`);

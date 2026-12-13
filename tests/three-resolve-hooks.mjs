@@ -16,6 +16,12 @@ registerHooks({
     if (specifier === 'three') {
       return { url: new URL('three.module.js', vendorRoot).href, shortCircuit: true };
     }
+    if (specifier === 'three/webgpu') {
+      return { url: new URL('three.webgpu.js', vendorRoot).href, shortCircuit: true };
+    }
+    if (specifier === 'three/tsl') {
+      return { url: new URL('three.tsl.js', vendorRoot).href, shortCircuit: true };
+    }
     if (specifier === 'three-mesh-bvh') {
       return { url: new URL('../three-mesh-bvh/index.module.js', vendorRoot).href, shortCircuit: true };
     }
@@ -27,6 +33,9 @@ registerHooks({
     }
     if (specifier === 'mp4-muxer') {
       return { url: new URL('../mp4-muxer/mp4-muxer.mjs', vendorRoot).href, shortCircuit: true };
+    }
+    if (specifier === '@pixiv/three-vrm/nodes') {
+      return { url: new URL('../three-vrm/three-vrm-nodes.module.js', vendorRoot).href, shortCircuit: true };
     }
     if (specifier === '@pixiv/three-vrm') {
       return { url: new URL('../three-vrm/three-vrm.module.js', vendorRoot).href, shortCircuit: true };

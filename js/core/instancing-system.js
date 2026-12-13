@@ -14,6 +14,7 @@
  */
 
 import * as THREE from 'three';
+import { Fn, uniform, float, vec3, positionGeometry, positionLocal, max, sin, cos } from 'three/tsl';
 import { Command, AddObjectCommand } from './scene-manager.js';
 import {
   initMeshKernel,
@@ -506,6 +507,7 @@ export class InstancingSystem {
     this.lodManager = options.lodManager || null;
     this.groups = new Set();
     this._windUniforms = { uWindTime: { value: 0 } };
+    this._windTimeNode = uniform(0);
     this._exportSnapshots = null;
 
     // Interactive Foliage Paint / Erase Brush state
@@ -712,7 +714,7 @@ export class InstancingSystem {
   }
 
   /**
-   * Injects zero-CPU GPU vertex shader wind sway onto a material.
+   * Injects zero-CPU GPU vertex TSL wind sway onto a material.
    */
   applyWindShader(material, enabled = true) {
     if (!material) return;
@@ -720,25 +722,18 @@ export class InstancingSystem {
     material.userData = material.userData || {};
     material.userData.windSway = Boolean(enabled);
     if (enabled) {
-      const windUniforms = this._windUniforms;
+      const windTimeNode = this._windTimeNode;
       material.customProgramCacheKey = () => 'wbs-foliage-wind-v1';
-      material.onBeforeCompile = (shader) => {
-        shader.uniforms.uWindTime = windUniforms.uWindTime;
-        shader.vertexShader = `uniform float uWindTime;\n${shader.vertexShader}`.replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-          #ifdef USE_INSTANCING
-            float wbsH = max(0.0, transformed.y);
-            float wbsPhase = uWindTime * 2.25 + instanceMatrix[3][0] * 0.73 + instanceMatrix[3][2] * 0.61;
-            float wbsAmp = wbsH * wbsH * 0.055 + wbsH * 0.035;
-            transformed.x += sin(wbsPhase) * wbsAmp;
-            transformed.z += cos(wbsPhase * 0.84) * wbsAmp * 0.65;
-          #endif`
-        );
-      };
+      material.positionNode = Fn(() => {
+        const p = positionLocal.toVar();
+        const h = max(float(0.0), positionGeometry.y);
+        const phase = windTimeNode.mul(2.25).add(p.x.mul(0.73)).add(p.z.mul(0.61));
+        const amp = h.mul(h).mul(0.055).add(h.mul(0.035));
+        return p.add(vec3(sin(phase).mul(amp), float(0.0), cos(phase.mul(0.84)).mul(amp).mul(0.65)));
+      })();
     } else {
       material.customProgramCacheKey = () => 'wbs-foliage-static-v1';
-      material.onBeforeCompile = () => {};
+      material.positionNode = null;
     }
     material.needsUpdate = true;
   }
@@ -1373,6 +1368,7 @@ export class InstancingSystem {
 
     if (anyWindActive) {
       this._windUniforms.uWindTime.value += Math.min(0.05, Math.max(0.001, delta));
+      this._windTimeNode.value = this._windUniforms.uWindTime.value;
       // Thermal optimization: only spin continuous 60Hz wind loop while Timeline or Physics is playing
       const isPlaying = typeof window !== 'undefined' && Boolean(
         window.timelineEngine?.isPlaying || window.simulationManager?.playing

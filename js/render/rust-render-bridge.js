@@ -413,8 +413,24 @@ export class RenderKernel {
     this._with([packed.env.params, packed.env.rgb], ([pp, rp]) => {
       this.x.rk_set_env(pp, rp, packed.env.w || 0, packed.env.h || 0);
     });
-    if (packed.volume && packed.volume.density > 0) {
-      const v = packed.volume;
+    const v = packed.volume;
+    if (typeof this.x.rk_set_volume_ext === 'function') {
+      const volArr = new Float32Array(20);
+      if (v && v.density > 0) {
+        const col = v.albedo || v.color || [0.9, 0.9, 0.9];
+        const em = v.emission || [0, 0, 0];
+        const bMin = v.boundsMin || [0, 0, 0];
+        const bMax = v.boundsMax || [0, 0, 0];
+        volArr.set([
+          v.density, v.anisotropy || 0, v.maxDist || 60, v.heightFalloff || 0,
+          col[0] ?? 0.9, col[1] ?? 0.9, col[2] ?? 0.9, Number(v.baseHeight) || 0,
+          em[0] || 0, em[1] || 0, em[2] || 0, v.noiseAmount || 0,
+          bMin[0] || 0, bMin[1] || 0, bMin[2] || 0, v.noiseScale || 0.35,
+          bMax[0] || 0, bMax[1] || 0, bMax[2] || 0, v.hasBounds ? 1 : 0,
+        ]);
+      }
+      this._with([volArr], ([vp]) => this.x.rk_set_volume_ext(vp));
+    } else if (v && v.density > 0) {
       this.x.rk_set_volume(v.density, v.anisotropy || 0, v.color[0], v.color[1], v.color[2], v.maxDist || 100);
     } else {
       this.x.rk_set_volume(0, 0, 0, 0, 0, 100);
@@ -1115,6 +1131,17 @@ export class RenderKernel {
       totalTexels: sumView[14] | 0,
     };
   }
+
+  dispose() {
+    this.sceneLoaded = false;
+    this.triCount = 0;
+    this._sceneContentKey = null;
+    this._refitSig = null;
+    this._tlasActive = false;
+    this._tlasInstCount = 0;
+    this.x = null;
+    this.instance = null;
+  }
 }
 
 /** Splits [0,height) into `count` chunks of whole rows. */
@@ -1168,30 +1195,73 @@ export class RenderPool {
     return sab;
   }
 
-  async _createWorker(wasmBytes, packed) {
+  async _createWorker(wasmBytes, packed, opts = {}) {
+    const { timeoutMs = 30000, signal = null } = opts;
     const copy = (b) => (b instanceof ArrayBuffer ? b.slice(0) : b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Render worker init cancelled', 'AbortError'));
+        return;
+      }
       const w = new Worker(new URL('./rust-render-worker.js', import.meta.url), { type: 'module' });
       let settled = false;
+      let timer = null;
+      const cleanup = () => {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        if (signal) signal.removeEventListener('abort', onAbort);
+        w.onmessage = null;
+        w.onerror = null;
+        w.onmessageerror = null;
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { w.terminate(); } catch (_) {}
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      const onAbort = () => fail(new DOMException('Render worker init cancelled', 'AbortError'));
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => fail(new Error(`Render worker init timed out (${timeoutMs}ms)`)), timeoutMs);
+      }
       w.onmessage = (e) => {
         if (settled) return;
-        settled = true;
-        w.onerror = null;
-        if (e.data?.ok) resolve(w);
-        else reject(new Error(e.data?.error || 'Render worker init failed'));
+        if (e.data?.ok) {
+          settled = true;
+          cleanup();
+          resolve(w);
+        } else {
+          fail(new Error(e.data?.error || 'Render worker init failed'));
+        }
       };
-      w.onerror = (e) => {
-        if (settled) return;
-        settled = true;
-        try { w.terminate(); } catch (_) {}
-        reject(new Error(e.message || 'Render worker error'));
-      };
+      w.onerror = (e) => fail(new Error(e.message || 'Render worker error'));
+      w.onmessageerror = () => fail(new Error('Render worker init message deserialization error'));
       w.postMessage({ type: 'init', wasm: copy(wasmBytes), packed });
     });
   }
 
-  async init(wasmBytes, packed) {
-    this.workers = await Promise.all(Array.from({ length: this.size }, () => this._createWorker(wasmBytes, packed)));
+  async init(wasmBytes, packed, opts = {}) {
+    const results = await Promise.allSettled(
+      Array.from({ length: this.size }, () => this._createWorker(wasmBytes, packed, opts))
+    );
+    const created = [];
+    let firstErr = null;
+    for (const r of results) {
+      if (r.status === 'fulfilled') created.push(r.value);
+      else if (!firstErr) firstErr = r.reason;
+    }
+    if (firstErr) {
+      for (const w of created) {
+        try { w.terminate(); } catch (_) {}
+      }
+      this.workers = [];
+      this._lastSignature = null;
+      this._lastRefitSig = null;
+      this._lastTriCount = 0;
+      throw firstErr;
+    }
+    this.workers = created;
     this._lastSignature = computePackedContentKey(packed);
     this._lastRefitSig = typeof packed.refitSig === 'string' ? packed.refitSig : null;
     this._lastTriCount = packed.triCount;
@@ -1200,11 +1270,13 @@ export class RenderPool {
   async updateScene(packed) {
     let canRefit = false;
     if (packed.refitOnly) {
+      const nextRefitSig = typeof packed.refitSig === 'string' ? packed.refitSig : null;
       canRefit = Boolean(
         this._lastSignature &&
         packed.triCount === this._lastTriCount &&
-        (!this._lastRefitSig || packed.refitSig === this._lastRefitSig)
+        this._lastRefitSig === nextRefitSig
       );
+      if (!canRefit) return false;
     } else {
       const sig = computePackedContentKey(packed);
       canRefit = this._lastSignature === sig;
@@ -1221,19 +1293,40 @@ export class RenderPool {
       w.onmessageerror = () => fail(new Error('Render worker message deserialization error'));
       w.postMessage({ type: msgType, packed });
     })));
+    return true;
   }
 
-  run(tasks, msgType = 'rows') {
+  run(tasks, msgType = 'rows', signal = null) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        this.dispose();
+        reject(new DOMException('Render cancelled by user', 'AbortError'));
+        return;
+      }
       if (!tasks.length) { resolve([]); return; }
       if (!this.workers.length) { reject(new Error('No render workers initialized')); return; }
       const results = new Array(tasks.length);
       let next = 0, done = 0, settled = false;
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        for (const w of this.workers) {
+          w.onmessage = null; w.onerror = null; w.onmessageerror = null;
+        }
+      };
       const failOnce = (err) => {
         if (settled) return;
         settled = true;
+        cleanup();
         reject(err instanceof Error ? err : new Error(String(err)));
       };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.dispose();
+        reject(new DOMException('Render cancelled by user', 'AbortError'));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
       const feed = (worker) => {
         if (settled || next >= tasks.length) return;
         const idx = next++;
@@ -1243,6 +1336,7 @@ export class RenderPool {
           results[idx] = e.data.result;
           if (++done === tasks.length) {
             settled = true;
+            cleanup();
             resolve(results);
           } else {
             feed(worker);
@@ -1257,9 +1351,10 @@ export class RenderPool {
   }
 
   dispose() {
-    this.workers.forEach((w) => w.terminate());
+    this.workers.forEach((w) => { try { w.terminate(); } catch (_) {} });
     this.workers = [];
     this._lastSignature = null;
+    this._lastRefitSig = null;
     this._lastTriCount = 0;
     this._sab = null;
   }
@@ -1279,24 +1374,40 @@ export async function renderRust(packed, opts = {}) {
     pool: externalPool = null, kernel: externalKernel = null
   } = opts;
   if (!(width > 0 && height > 0)) throw new Error('Invalid render dimensions.');
+  if (signal?.aborted) return null;
   const started = Date.now();
-  const bytes = externalKernel ? null : await loadKernelBytes(wasmSource);
-  const main = externalKernel || await RenderKernel.create(bytes);
+  let bytes = externalKernel ? null : await loadKernelBytes(wasmSource);
+  let ownedKernel = null;
+  let main = externalKernel || null;
   let ownedPool = null;
   const useThreads = threads !== 1 && RenderPool.supported();
   let activePool = externalPool;
+  const runPool = (tasks, msgType = 'rows') => activePool.run(tasks, msgType, signal);
+  const isAbortErr = (err) => err?.name === 'AbortError' || signal?.aborted;
+
   if (useThreads) {
     if (activePool && activePool.workers.length > 0) {
-      await activePool.updateScene(packed);
+      const updated = await activePool.updateScene(packed);
+      if (!updated) {
+        throw new Error('REFIT_FALLBACK_REQUIRED: Worker pool cannot refit delta payload; repack full scene.');
+      }
+    } else if (packed.refitOnly) {
+      throw new Error('REFIT_FALLBACK_REQUIRED: Cannot initialize RenderPool from a refitOnly delta payload.');
     } else if (activePool) {
-      await activePool.init(bytes || await loadKernelBytes(wasmSource), packed);
+      await activePool.init(bytes || (bytes = await loadKernelBytes(wasmSource)), packed, { signal });
     } else {
       ownedPool = new RenderPool(threads > 0 ? threads : undefined);
-      await ownedPool.init(bytes, packed);
+      await ownedPool.init(bytes, packed, { signal });
       activePool = ownedPool;
     }
   } else {
-    if (!main.refitScene(packed)) main.loadScene(packed);
+    if (!main) main = ownedKernel = await RenderKernel.create(bytes || (bytes = await loadKernelBytes(wasmSource)));
+    if (!main.refitScene(packed)) {
+      if (packed.refitOnly) {
+        throw new Error('REFIT_FALLBACK_REQUIRED: Kernel cannot refit delta payload; repack full scene.');
+      }
+      main.loadScene(packed);
+    }
   }
 
   // Ensure adaptive sampling (requires pass spp >= 8) activates whenever total samples >= 16
@@ -1318,16 +1429,16 @@ export async function renderRust(packed, opts = {}) {
           width, height, y0, y1, spp, seed: seedOffset + 1, sampleOffset: done, maxBounces, clamp, adaptiveThreshold,
           clearFirst: pass === 0,
         }));
-        await activePool.run(tasks, 'rows-sab');
+        await runPool(tasks, 'rows-sab');
         done += spp;
         pass++;
         onProgress?.(done / samples, done);
         if (onPreview && done < samples && !signal?.aborted) {
-          await activePool.run(
+          await runPool(
             bands.map(([y0, y1]) => ({ width, height, y0, y1, spp: done, denoise: false, curMeanSlot })),
             'denoise-remod-sab'
           );
-          await activePool.run(
+          await runPool(
             bands.map(([y0, y1]) => ({
               width, height, y0, y1, spp: done, prevSpp: done,
               useTemporal: false, hasPrev: false, blend: 0,
@@ -1344,19 +1455,19 @@ export async function renderRust(packed, opts = {}) {
 
       if (signal?.aborted) return null;
       if (denoise) {
-        await activePool.run(bands.map(([y0, y1]) => ({ width, height, y0, y1, spp: samples })), 'denoise-prep-sab');
+        await runPool(bands.map(([y0, y1]) => ({ width, height, y0, y1, spp: samples })), 'denoise-prep-sab');
         if (samples < 2.5) {
-          await activePool.run(bands.map(([y0, y1]) => ({ width, height, y0, y1 })), 'denoise-variance-boost-sab');
+          await runPool(bands.map(([y0, y1]) => ({ width, height, y0, y1 })), 'denoise-variance-boost-sab');
           new Float32Array(sab.col).set(new Float32Array(sab.tmp));
         }
         let scaleInv2 = 1.0;
         for (let p = 0; p < Math.min(4, denoisePasses); p++) {
           const step = 1 << p;
-          await activePool.run(
+          await runPool(
             bands.map(([y0, y1]) => ({ width, height, y0, y1, step, passScaleInv2: scaleInv2, vertical: false })),
             'denoise-step-sab'
           );
-          await activePool.run(
+          await runPool(
             bands.map(([y0, y1]) => ({ width, height, y0, y1, step, passScaleInv2: scaleInv2, vertical: true })),
             'denoise-step-sab'
           );
@@ -1372,11 +1483,11 @@ export async function renderRust(packed, opts = {}) {
       );
       const prevSpp = hasPrev ? (temporal._sabPrevSpp || samples) : samples;
 
-      await activePool.run(
+      await runPool(
         bands.map(([y0, y1]) => ({ width, height, y0, y1, spp: samples, denoise, curMeanSlot })),
         'denoise-remod-sab'
       );
-      await activePool.run(
+      await runPool(
         bands.map(([y0, y1]) => ({
           width, height, y0, y1, spp: samples, prevSpp,
           useTemporal, hasPrev, blend: temporal?.blend ?? 0.75,
@@ -1385,7 +1496,7 @@ export async function renderRust(packed, opts = {}) {
         'finalize-sab'
       );
       if (useTemporal) {
-        await activePool.run(
+        await runPool(
           bands.map(([y0, y1]) => ({ width, y0, y1, hasPrev, curMeanSlot })),
           'commit-temporal-sab'
         );
@@ -1398,14 +1509,24 @@ export async function renderRust(packed, opts = {}) {
       }
       const rgba = new Uint8ClampedArray(sab.rgba).slice();
       return { rgba, width, height, samples, ms: Date.now() - started, sabParallel: true };
+    } catch (err) {
+      if (isAbortErr(err)) return null;
+      throw err;
     } finally {
       ownedPool?.dispose();
     }
   }
 
-  // Standard fallback path (non-COOP hosts, Node tests, or progressive preview)
+  // Standard fallback path (non-COOP hosts, Node tests, or progressive preview) — lazy-init main kernel only here
+  if (!main) {
+    main = ownedKernel = await RenderKernel.create(bytes || (bytes = await loadKernelBytes(wasmSource)));
+  }
+  let resolveTemporal = temporal;
   if (useThreads && temporal) {
-    if (!main.refitScene(packed)) main.loadScene(packed);
+    if (!main.refitScene(packed)) {
+      if (packed.refitOnly) resolveTemporal = null;
+      else main.loadScene(packed);
+    }
   }
   const accum = new Float32Array(width * height * 4);
   const aov = new Float32Array(width * height * AOV_STRIDE);
@@ -1418,7 +1539,7 @@ export async function renderRust(packed, opts = {}) {
       const tasks = chunks.map(([y0, y1]) => ({
         width, height, y0, y1, spp, seed: seedOffset + 1, sampleOffset: done, maxBounces, clamp, adaptiveThreshold
       }));
-      const parts = activePool ? await activePool.run(tasks) : tasks.map((t) => main.renderRows(t));
+      const parts = activePool ? await runPool(tasks) : tasks.map((t) => main.renderRows(t));
       for (const p of parts) {
         const ao = p.y0 * width * 4, go = p.y0 * width * AOV_STRIDE;
         for (let i = 0; i < p.accum.length; i++) accum[ao + i] += p.accum[i];
@@ -1433,9 +1554,13 @@ export async function renderRust(packed, opts = {}) {
       }
       if (!activePool) await new Promise((r) => setTimeout(r, 0));
     }
-    const rgba = main.resolve({ accum, aov, width, height, spp: samples, denoise, denoisePasses, exposure, tonemap, tonemapLook, temporal });
+    const rgba = main.resolve({ accum, aov, width, height, spp: samples, denoise, denoisePasses, exposure, tonemap, tonemapLook, temporal: resolveTemporal });
     return { rgba, width, height, samples, ms: Date.now() - started, sabParallel: false };
+  } catch (err) {
+    if (isAbortErr(err)) return null;
+    throw err;
   } finally {
     ownedPool?.dispose();
+    ownedKernel?.dispose();
   }
 }

@@ -758,7 +758,7 @@ for (const relative of [false, true]) {
   });
 }
 
-test('skin preserves authored smooth normals and transforms normal/tangent directions like the shader, not inverse transpose', () => {
+test('skin preserves authored smooth normals and transforms normals by inverse transpose and tangents covariantly', () => {
   const g = skinGeometry();
   g.setAttribute('normal', new THREE.Float32BufferAttribute([0, 0.6, 0.8, 0.6, 0, 0.8, 0.6, 0.8, 0], 3));
   setTangents(g, [Math.SQRT1_2, Math.SQRT1_2, 0], [1, -1, -1]);
@@ -767,10 +767,10 @@ test('skin preserves authored smooth normals and transforms normal/tangent direc
   bone.scale.set(2, 3, 0.5);
   bone.position.set(7, 8, 9);
   const copy = onlyMesh(snapshot({ scene: sceneWith(object) }));
-  const normals = [[-9 / Math.sqrt(85), 0, 2 / Math.sqrt(85)],
-    [0, 3 / Math.sqrt(10), 1 / Math.sqrt(10)], [-2 / Math.sqrt(5), 1 / Math.sqrt(5), 0]];
+  const normals = [[-1 / Math.sqrt(65), 0, 8 / Math.sqrt(65)],
+    [0, 3 / Math.sqrt(265), 16 / Math.sqrt(265)], [-8 / Math.sqrt(145), 9 / Math.sqrt(145), 0]];
   for (let i = 0; i < 3; i++) {
-    arrayClose(attributeVector(copy.geometry, 'normal', i), normals[i], 'authored smooth shader normal');
+    arrayClose(attributeVector(copy.geometry, 'normal', i), normals[i], 'authored smooth inverse-transpose normal');
     arrayClose(attributeVector(copy.geometry, 'tangent', i),
       [-3 / Math.sqrt(13), 2 / Math.sqrt(13), 0, i === 0 ? 1 : -1], 'normalized tangent and original handedness');
   }
@@ -783,9 +783,9 @@ for (const fixture of [
   { weights: [0.25, 0.75, 0, 0], positions: [0.5, 3, 0, 0.75, 3.75, 0, -0.25, 3.25, 0],
     normal: [0, 0, 1], tangent: [1 / Math.sqrt(10), 3 / Math.sqrt(10), 0] },
   { weights: [0.25, 0.25, 0.5, 0], positions: [0.5, 1, 3, 1.25, 1.25, 3, 0.25, 1.25, 3.5],
-    normal: [0, -Math.SQRT1_2, Math.SQRT1_2], tangent: [3 / Math.sqrt(10), 1 / Math.sqrt(10), 0] },
+    normal: [1 / Math.sqrt(14), -3 / Math.sqrt(14), 2 / Math.sqrt(14)], tangent: [3 / Math.sqrt(10), 1 / Math.sqrt(10), 0] },
   { weights: [0.125, 0.25, 0.375, 0.25], positions: [-0.75, 1.5, 2.25, -0.25, 1.75, 2, -1, 1.875, 2.625],
-    normal: [2 / Math.sqrt(22), -3 / Math.sqrt(22), 3 / Math.sqrt(22)],
+    normal: [3 / Math.sqrt(29), -2 / Math.sqrt(29), 4 / Math.sqrt(29)],
     tangent: [2 / Math.sqrt(6), 1 / Math.sqrt(6), -1 / Math.sqrt(6)] }
 ]) {
   test(`${fixture.weights.filter((weight) => weight !== 0).length} weighted bone slots match independent shader position and direction values`, () => {

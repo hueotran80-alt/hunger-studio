@@ -43,6 +43,8 @@ struct SharcKey {
   voxelSize: f32,
 };
 
+const SHARC_TAG_LOCKED: u32 = 0xFFFFFFFFu;
+
 fn sharcBuildKey(p: vec3<f32>, n: vec3<f32>, u: SharcUniforms) -> SharcKey {
   let vl = sharcVoxelSizeAt(p, u);
   let vs = vl.x;
@@ -57,8 +59,9 @@ fn sharcBuildKey(p: vec3<f32>, n: vec3<f32>, u: SharcUniforms) -> SharcKey {
   let kHi = ((uy >> 14u) & 0xFu) | ((uz & 0x3FFFFu) << 4u) | ((lvl & 0xFu) << 22u) | ((nrmId & 0x7u) << 26u) | 0x80000000u;
   let h0 = sharcPcg(kLo ^ sharcPcg(kHi));
   let slotHash = h0 & u.u0.x;
-  // Reserve 0u = empty and 1u = tombstone so probe chains never break on eviction.
-  let tag = max(sharcPcg(h0 ^ 0x9e3779b1u) | 2u, 3u);
+  // Reserve 0u = empty, 1u = tombstone, 0xFFFFFFFFu = insert-lock.
+  var tag = max(sharcPcg(h0 ^ 0x9e3779b1u) | 2u, 3u);
+  if (tag == SHARC_TAG_LOCKED) { tag = 3u; }
   return SharcKey(slotHash, tag, vec2<u32>(kLo, kHi), vs);
 }
 
@@ -72,7 +75,7 @@ fn sharcBuildKey(p: vec3<f32>, n: vec3<f32>, u: SharcUniforms) -> SharcKey {
 @group(0) @binding(2) var<storage, read> sceneAttrBuf: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> lightTreeBuf: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> sharcHashKeys: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> sharcHashAux: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> sharcHashAux: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> sharcAccum: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read> sharcResolved: array<vec4<u32>>;
 @group(0) @binding(9) var<uniform> texAtlas: TexAtlasUniforms;
@@ -96,7 +99,7 @@ fn sharcBuildKey(p: vec3<f32>, n: vec3<f32>, u: SharcUniforms) -> SharcKey {
 // @include WGSL_INST_PREV_LIB
 // @include WGSL_SCENE_ATTR_LIB
 // @include WGSL_BVH_TRAVERSAL_LIB
-// @include WGSL_SHADER_VM_LIB
+// @include WGSL_SHADER_VM_CORE_LIB
 // @include WGSL_LIGHT_BVH_LIB
 // @include WGSL_SHADOW_TRANSMITTANCE_LIB
 // @include WGSL_PRINCIPLED_BSDF_LIB
@@ -115,6 +118,17 @@ struct SharcVert {
   pad2: f32,
 };
 
+fn sharcHashAuxEqual(slot: u32, aux: vec2<u32>) -> bool {
+  return atomicLoad(&sharcHashAux[slot * 2u]) == aux.x && atomicLoad(&sharcHashAux[slot * 2u + 1u]) == aux.y;
+}
+
+fn sharcWriteAux(slot: u32, aux: vec2<u32>, tag: u32) -> u32 {
+  atomicStore(&sharcHashAux[slot * 2u], aux.x);
+  atomicStore(&sharcHashAux[slot * 2u + 1u], aux.y);
+  atomicStore(&sharcHashKeys[slot], tag);
+  return slot;
+}
+
 fn sharcLookupResolvedInUpdate(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
   let k = sharcBuildKey(p, n, sharcU);
   let mask = sharcU.u0.x;
@@ -125,8 +139,7 @@ fn sharcLookupResolvedInUpdate(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
       return vec4<f32>(0.0);
     }
     if (cur == k.tag) {
-      let aux = sharcHashAux[slot];
-      if (aux.x == k.aux.x && aux.y == k.aux.y) {
+      if (sharcHashAuxEqual(slot, k.aux)) {
         let rv = sharcResolved[slot];
         if (rv.z > 0u) {
           let rg = unpack2x16float(rv.x);
@@ -140,42 +153,41 @@ fn sharcLookupResolvedInUpdate(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
   return vec4<f32>(0.0);
 }
 
+fn sharcTryClaimSlot(slot: u32, expected: u32, k: SharcKey) -> u32 {
+  let res = atomicCompareExchangeWeak(&sharcHashKeys[slot], expected, SHARC_TAG_LOCKED);
+  if (res.exchanged) {
+    return sharcWriteAux(slot, k.aux, k.tag);
+  }
+  if (res.old_value == k.tag && sharcHashAuxEqual(slot, k.aux)) {
+    return slot;
+  }
+  return 0xFFFFFFFFu;
+}
+
 fn sharcFindOrInsertSlot(k: SharcKey) -> u32 {
   let mask = sharcU.u0.x;
   var firstTomb: u32 = 0xFFFFFFFFu;
   for (var probe: u32 = 0u; probe < 16u; probe += 1u) {
     let slot = (k.slotHash + probe) & mask;
     let cur = atomicLoad(&sharcHashKeys[slot]);
+    if (cur == SHARC_TAG_LOCKED) {
+      continue;
+    }
     if (cur == k.tag) {
-      let aux = sharcHashAux[slot];
-      if ((aux.x == k.aux.x && aux.y == k.aux.y) || (aux.x == 0u && aux.y == 0u)) {
+      if (sharcHashAuxEqual(slot, k.aux)) {
         return slot;
       }
     } else if (cur == 0u) {
       let dstSlot = select(firstTomb, slot, firstTomb == 0xFFFFFFFFu);
       let expected = select(1u, 0u, firstTomb == 0xFFFFFFFFu);
-      let res = atomicCompareExchangeWeak(&sharcHashKeys[dstSlot], expected, k.tag);
-      if (res.exchanged) {
-        sharcHashAux[dstSlot] = k.aux;
-        return dstSlot;
-      }
-      if (res.old_value == k.tag) {
-        let aux = sharcHashAux[dstSlot];
-        if ((aux.x == k.aux.x && aux.y == k.aux.y) || (aux.x == 0u && aux.y == 0u)) {
-          return dstSlot;
-        }
+      let claimed = sharcTryClaimSlot(dstSlot, expected, k);
+      if (claimed != 0xFFFFFFFFu) {
+        return claimed;
       }
       if (dstSlot != slot) {
-        let res2 = atomicCompareExchangeWeak(&sharcHashKeys[slot], 0u, k.tag);
-        if (res2.exchanged) {
-          sharcHashAux[slot] = k.aux;
-          return slot;
-        }
-        if (res2.old_value == k.tag) {
-          let aux2 = sharcHashAux[slot];
-          if ((aux2.x == k.aux.x && aux2.y == k.aux.y) || (aux2.x == 0u && aux2.y == 0u)) {
-            return slot;
-          }
+        let claimed2 = sharcTryClaimSlot(slot, 0u, k);
+        if (claimed2 != 0xFFFFFFFFu) {
+          return claimed2;
         }
       }
     } else if (cur == 1u && firstTomb == 0xFFFFFFFFu) {
@@ -183,17 +195,7 @@ fn sharcFindOrInsertSlot(k: SharcKey) -> u32 {
     }
   }
   if (firstTomb != 0xFFFFFFFFu) {
-    let resT = atomicCompareExchangeWeak(&sharcHashKeys[firstTomb], 1u, k.tag);
-    if (resT.exchanged) {
-      sharcHashAux[firstTomb] = k.aux;
-      return firstTomb;
-    }
-    if (resT.old_value == k.tag) {
-      let auxT = sharcHashAux[firstTomb];
-      if ((auxT.x == k.aux.x && auxT.y == k.aux.y) || (auxT.x == 0u && auxT.y == 0u)) {
-        return firstTomb;
-      }
-    }
+    return sharcTryClaimSlot(firstTomb, 1u, k);
   }
   return 0xFFFFFFFFu;
 }
@@ -205,6 +207,8 @@ fn sharcDeposit(p: vec3<f32>, n: vec3<f32>, irradOverPi: vec3<f32>) {
   let scale = max(sharcU.p1.w, 64.0);
   let c = clamp(irradOverPi, vec3<f32>(0.0), vec3<f32>(256.0));
   let base = slot * 4u;
+  // Cap per-frame sample count so sumR/G/B * scale never wraps 32-bit atomic unsigned ints
+  if (atomicLoad(&sharcAccum[base + 3u]) >= 4096u) { return; }
   atomicAdd(&sharcAccum[base], u32(round(c.x * scale)));
   atomicAdd(&sharcAccum[base + 1u], u32(round(c.y * scale)));
   atomicAdd(&sharcAccum[base + 2u], u32(round(c.z * scale)));
@@ -433,7 +437,7 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sceneEps = max(U.miscF2.x, 1e-5);
   let hasAnalytic = U.counts.y > 0u;
   let hasEmissive = (U.extra.x > 0u) && ((U.chunk.z & 4u) != 0u);
-  let hasHdri = (u32(round(U.prevUp.w)) == 0u) && (U.miscF.z > 0.5) && (U.bgColor.w > 0.0);
+  let hasHdri = (U.miscF.z > 0.5) && (U.bgColor.w > 0.0);
   let bgMode = u32(round(U.prevUp.w));
   let maxVerts = clamp(sharcU.u1.z, 1u, 4u);
   let hasResolvedHist = sharcU.u1.y != 0u;
@@ -485,7 +489,7 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
             skyMis = powerHeuristic(lastBsdfPdf, envPdf(rd));
           }
           if (bgMode == 1u) { terminalRad = U.bgColor.xyz * skyMis; }
-          else if (bgMode == 0u) { terminalRad = evalEnv(rd) * skyMis; }
+          else { terminalRad = evalEnv(rd) * skyMis; }
         }
         break;
       }
@@ -503,6 +507,7 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       var instMatIdx = tg.mat;
       var instTint = vec3<f32>(1.0);
+      var instEmBase: f32 = 0.0;
       var instFlags: u32 = 0u;
       var instIsIdentity = true;
       var instFwd = Affine3x4(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0));
@@ -513,7 +518,9 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         instIsIdentity = (instFlags & 1u) != 0u;
         let matOv = bitcast<u32>(iMeta.z);
         if (matOv != 0xFFFFFFFFu) { instMatIdx = matOv; }
-        instTint = loadInstTexel(h.inst, 7u).rgb;
+        let instT7 = loadInstTexel(h.inst, 7u);
+        instTint = instT7.rgb;
+        instEmBase = instT7.w;
         if (!instIsIdentity) {
           let xf = getInstanceXforms(h.inst, instFlags, tShut > 1e-4, tShut);
           instFwd = xf.fwd;
@@ -581,8 +588,16 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       sssW = clamp(m7.y, 0.0, 1.0);
       attCol = clamp(vec3<f32>(m5.w, m6.x, m6.y), vec3<f32>(1e-4), vec3<f32>(1.0));
       attDist = m6.z;
-      emAreaPdf = ta.emAreaPdf;
-      triArea = ta.area;
+      if (instIsIdentity) {
+        emAreaPdf = ta.emAreaPdf;
+        triArea = ta.area;
+      } else if (instEmBase > 0.5 && ta.emAreaPdf > 0.5) {
+        emAreaPdf = f32((u32(round(instEmBase)) - 1u) + (u32(round(ta.emAreaPdf)) - 1u) + 1u);
+        triArea = max(0.5 * length(cross(xformDir(instFwd, tg.e1), xformDir(instFwd, tg.e2))), 1e-9);
+      } else {
+        emAreaPdf = 0.0;
+        triArea = ta.area;
+      }
 
       let vmFlags = vmMatFlags(instMatIdx);
       let basis = buildBasis(ns);
@@ -592,7 +607,7 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pLocal = tg.p0 + tg.e1 * h.u + tg.e2 * h.v;
         let pObj = vmResolveObjPos(instMatIdx, pt, pLocal, instIsIdentity);
         let cosNV = clamp(abs(dot(ns, -rd)), 0.0, 1.0);
-        let vmOut = evalShaderVm(instMatIdx, uv, uv1, uvFp, pObj, pt, ns, t1, t2, cosNV, (vmFlags & 4u) != 0u);
+        let vmOut = evalShaderVmCore(instMatIdx, uv, uv1, uvFp, pObj, pt, ns, cosNV);
         base = vmOut.base * vcol * instTint;
         metal = vmOut.metal;
         rough = vmOut.rough;
@@ -696,7 +711,7 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fNv = schlick(f0, nv);
     let rEff = clamp(rough, 0.04, 1.0);
     let dfg = envBrdfApprox2(rEff, nv);
-    let ess = clamp(1.0 / (1.0 + rEff * rEff * (1.35 + 0.85 * pow(max(0.0, 1.0 - nv), 1.5))), 0.28, 1.0);
+    let ess = ggxSingleScatterAlbedo(nv, rEff * rEff);
     let msComp = vec3<f32>(1.0) + f0 * ((1.0 / ess) - 1.0);
     let coatAtten = 1.0 - clearcoat * schlickScalar(0.04, nv);
     let diffRefl = base * (1.0 - metal) * (vec3<f32>(1.0) - fNv) * aoFactor * coatAtten;
@@ -709,14 +724,62 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       cacheBoost = sharcLookupResolvedInUpdate(pt, ns);
     }
 
+    var vDirect = directOverPi;
+    var vRefl = totalRefl;
+    var vGlossySplit: f32 = 0.0;
+    var nextRo = origin;
+    var nextRd = rd;
+    var stopBounce = b + 1u >= maxVerts;
+    var nextBsdfPdf = lastBsdfPdf;
+    var nextDelta = prevWasDelta;
+
+    if (!stopBounce) {
+      if (isDiffuseStorable) {
+        let rC = qmc2D(&q);
+        let phi = TWO_PI * rC.x;
+        let sinT = sqrt(clamp(rC.y, 0.0, 1.0));
+        let cosT = sqrt(max(0.0, 1.0 - rC.y));
+        let lDir = normalize(t1 * (cos(phi) * sinT) + t2 * (sin(phi) * sinT) + ns * cosT);
+        if (dot(lDir, ng) <= 0.0) {
+          stopBounce = true;
+        } else {
+          nextBsdfPdf = max(cosT * INV_PI, 1e-6);
+          nextDelta = false;
+          nextRd = lDir;
+        }
+      } else {
+        let rG = qmc2D(&q);
+        let alphaR = rEff * rEff;
+        let vl = vec3<f32>(dot(v, t1), dot(v, t2), nv);
+        let hl = sampleGgxVndf(vl, alphaR, rG.x, rG.y);
+        let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
+        let lDir = reflect(-v, hVec);
+        let nlS = dot(ns, lDir);
+        if (dot(lDir, ng) <= 0.0 || nlS <= 0.0) {
+          stopBounce = true;
+        } else {
+          let dVal = ggxDAniso(hl, alphaR, alphaR);
+          let gVal = smithG1Aniso(vl, alphaR, alphaR);
+          nextBsdfPdf = max((dVal * gVal) / (4.0 * nv), 1e-6);
+          nextDelta = rough < 0.12;
+          let llS = vec3<f32>(dot(lDir, t1), dot(lDir, t2), nlS);
+          let vhS = max(dot(v, hVec), 0.0);
+          vRefl = schlick(f0, vhS) * msComp * (smithG1Aniso(llS, alphaR, alphaR) * coatAtten) * beerAbs;
+          vDirect = diffRefl * directOverPi * beerAbs;
+          vGlossySplit = 1.0;
+          nextRd = lDir;
+        }
+      }
+    }
+
     verts[vertCount] = SharcVert(
       pt,
       select(0u, 1u, isDiffuseStorable && (maxVerts < 3u || b + 1u < maxVerts)),
       ns,
       select(0u, 1u, cacheBoost.w > 0.5),
-      directOverPi,
-      0.0,
-      totalRefl,
+      vDirect,
+      vGlossySplit,
+      vRefl,
       0.0,
       emitTerm * beerAbs,
       0.0
@@ -725,41 +788,13 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       terminalRad = cacheBoost.rgb;
     }
     vertCount += 1u;
-
-    if (b + 1u >= maxVerts) { break; }
-
-    // Importance sample cosine hemisphere for diffuse indirect or GGX for glossy surfaces.
-    if (isDiffuseStorable) {
-      let rC = qmc2D(&q);
-      let phi = TWO_PI * rC.x;
-      let sinT = sqrt(clamp(rC.y, 0.0, 1.0));
-      let cosT = sqrt(max(0.0, 1.0 - rC.y));
-      let lDir = normalize(t1 * (cos(phi) * sinT) + t2 * (sin(phi) * sinT) + ns * cosT);
-      if (dot(lDir, ng) <= 0.0) { break; }
-      lastBsdfPdf = max(cosT * INV_PI, 1e-6);
-      prevWasDelta = false;
-      prevOrigin = origin;
-      prevShadeN = ns;
-      ro = origin;
-      rd = lDir;
-    } else {
-      let rG = qmc2D(&q);
-      let alphaR = rEff * rEff;
-      let vl = vec3<f32>(dot(v, t1), dot(v, t2), nv);
-      let hl = sampleGgxVndf(vl, alphaR, rG.x, rG.y);
-      let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
-      let lDir = reflect(-v, hVec);
-      if (dot(lDir, ng) <= 0.0 || dot(lDir, ns) <= 0.0) { break; }
-      let nh = max(dot(ns, hVec), 1e-4);
-      let dVal = ggxDAniso(hl, alphaR, alphaR);
-      let gVal = smithG1Aniso(vl, alphaR, alphaR);
-      lastBsdfPdf = max((dVal * gVal) / (4.0 * nv), 1e-6);
-      prevWasDelta = rough < 0.12;
-      prevOrigin = origin;
-      prevShadeN = ns;
-      ro = origin;
-      rd = lDir;
-    }
+    if (stopBounce) { break; }
+    lastBsdfPdf = nextBsdfPdf;
+    prevWasDelta = nextDelta;
+    prevOrigin = origin;
+    prevShadeN = ns;
+    ro = nextRo;
+    rd = nextRd;
   }
 
   // Propagate radiosity backwards from last vertex to primary vertex and deposit (E_in / PI).
@@ -768,14 +803,18 @@ fn sharcUpdateMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   while (ri > 0u) {
     ri -= 1u;
     let vt = verts[ri];
-    var totalInOverPi = vt.directOverPi + runningOut;
-    if (vt.hasCacheVal != 0u && ri + 1u == vertCount) {
-      totalInOverPi = terminalRad;
+    if (vt.pad0 > 0.5) {
+      runningOut = vt.emit + vt.directOverPi + vt.refl * runningOut;
+    } else {
+      var totalInOverPi = vt.directOverPi + runningOut;
+      if (vt.hasCacheVal != 0u && ri + 1u == vertCount) {
+        totalInOverPi = terminalRad;
+      }
+      if (vt.store != 0u) {
+        sharcDeposit(vt.pt, vt.ns, totalInOverPi);
+      }
+      runningOut = vt.emit + vt.refl * totalInOverPi;
     }
-    if (vt.store != 0u) {
-      sharcDeposit(vt.pt, vt.ns, totalInOverPi);
-    }
-    runningOut = vt.emit + vt.refl * totalInOverPi;
   }
 }
 
@@ -808,6 +847,11 @@ fn sharcResolveMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   sharcAccum[aBase + 3u] = 0u;
 
   let key = sharcHashKeys[idx];
+  if (key == 0xFFFFFFFFu) {
+    sharcHashKeys[idx] = 0u;
+    sharcResolved[idx] = vec4<u32>(0u);
+    return;
+  }
   if (key <= 1u) {
     sharcResolved[idx] = vec4<u32>(0u);
     return;
@@ -1075,7 +1119,7 @@ fn sharcQueryMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let f0 = mix(f0Spec, base, metal);
   let fNv = schlick(f0, nv);
   let dfg = envBrdfApprox2(rough, nv);
-  let ess = clamp(1.0 / (1.0 + rough * rough * (1.35 + 0.85 * pow(max(0.0, 1.0 - nv), 1.5))), 0.28, 1.0);
+  let ess = ggxSingleScatterAlbedo(nv, rough * rough);
   let msComp = vec3<f32>(1.0) + f0 * ((1.0 / ess) - 1.0);
   let coatAtten = 1.0 - clearcoat * schlickScalar(0.04, nv);
   let specAlb = clamp((f0 * dfg.x + vec3<f32>(dfg.y)) * msComp, vec3<f32>(0.0), vec3<f32>(1.0));

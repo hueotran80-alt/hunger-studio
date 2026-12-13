@@ -7,6 +7,7 @@
  */
 
 import * as THREE from 'three';
+import { WebGPURenderer } from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { ViewHelper } from 'three/addons/helpers/ViewHelper.js';
@@ -22,7 +23,7 @@ import { initMeshKernel } from './mesh-kernel-bridge.js';
 import { LODManager } from './lod-manager.js';
 import { ViewportGovernor } from './viewport-governor.js';
 import { InstancingSystem } from './instancing-system.js';
-import { collectVRMRoots, updateVRMRuntime } from '../animation/vrm-adapter.js';
+import { collectVRMRoots, updateVRMRuntime, setVRMNodeMaterialClass } from '../animation/vrm-adapter.js';
 import { installBVHRaycast } from './bvh-accelerator.js';
 installBVHRaycast();
 
@@ -480,6 +481,7 @@ export class Engine {
         obj.userData?.isHelper ||
         obj.userData?.isGizmo ||
         obj.isTransformControls ||
+        obj.isTransformControlsRoot ||
         obj.name === 'Floor_Grid' ||
         obj.name === 'Procedural_Sky_Dome' ||
         obj.name === 'Studio_Cyclorama_Backdrop'
@@ -600,11 +602,11 @@ export class Engine {
   }
 
   _initRenderer() {
-    this.renderer = new THREE.WebGLRenderer({
+    this.renderer = new WebGPURenderer({
       antialias: true,
       alpha: true,
-      preserveDrawingBuffer: false,
-      powerPreference: 'high-performance'
+      powerPreference: 'high-performance',
+      forceWebGL: Boolean(this.options?.forceWebGL),
     });
 
     const width = this.container.clientWidth || window.innerWidth;
@@ -614,21 +616,47 @@ export class Engine {
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(pixelRatio);
 
-    // Initialize RectAreaLight LTC lookup textures so Area lights actually illuminate WebGL raster materials
-    if (!THREE.UniformsLib?.LTC_FLOAT_1) {
+    if (!this.renderer.isWebGPURenderer && !THREE.UniformsLib?.LTC_FLOAT_1) {
       RectAreaLightUniformsLib.init();
     }
 
-    // Shadow setup (on-demand shadow map updates — skips expensive shadow pass while orbiting)
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
 
-    // Tone mapping (ACESFilmic for realistic render quality)
-    // Tone mapping: AgX (Blender 4.0+ modern standard for high dynamic range without color clipping)
     this.renderer.toneMapping = THREE.AgXToneMapping !== undefined ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.0;
+
+    if (!this.renderer.capabilities) {
+      const engineRef = this;
+      this.renderer.capabilities = {
+        get maxTextureSize() {
+          const b = engineRef.renderer?.backend;
+          const glMax = b?.gl?.getParameter?.(b.gl.MAX_TEXTURE_SIZE);
+          return b?.device?.limits?.maxTextureDimension2D || glMax || 8192;
+        },
+        get isWebGL2() { return Boolean(engineRef.renderer?.backend?.isWebGLBackend); },
+        get isWebGPU() { return !Boolean(engineRef.renderer?.backend?.isWebGLBackend); },
+        getMaxAnisotropy: () => engineRef.renderer?.getMaxAnisotropy?.() || 16,
+      };
+    }
+
+    this._rendererReady = !this.renderer.isWebGPURenderer;
+    this.rendererReadyPromise = (async () => {
+      try {
+        const vrmNodes = await import('@pixiv/three-vrm/nodes').catch(() => null);
+        if (vrmNodes?.MToonNodeMaterial) setVRMNodeMaterialClass(vrmNodes.MToonNodeMaterial);
+        if (typeof this.renderer.init === 'function') {
+          await this.renderer.init();
+        }
+        this._rendererReady = true;
+        this.environmentStudio?.onRendererReady?.();
+        this.requestRender();
+      } catch (err) {
+        console.error('[Engine] WebGPURenderer.init() failed:', err);
+      }
+    })();
 
     // Canvas element
     this.domElement = this.renderer.domElement;
@@ -937,13 +965,25 @@ export class Engine {
       }
     });
 
-    // Internal gizmo object and all its internal helper/picker/plane meshes
-    // shouldn't be picked, saved, or mutated by MatCap/wireframe/asset drops.
-    this.transformControls.traverse((node) => {
+    // Internal gizmo object (r187 uses getHelper() returning TransformControlsRoot)
+    const tcHelper = typeof this.transformControls.getHelper === 'function'
+      ? this.transformControls.getHelper()
+      : this.transformControls;
+    tcHelper.isTransformControls = true;
+    tcHelper.traverse((node) => {
       node.userData.isSystemObject = true;
       node.userData.selectable = false;
     });
-    this.scene.add(this.transformControls);
+    if (tcHelper !== this.transformControls) {
+      Object.defineProperty(this.transformControls, 'visible', {
+        get: () => tcHelper.visible,
+        set: (v) => { tcHelper.visible = Boolean(v); },
+        configurable: true,
+      });
+      this.transformControls.traverse = (fn) => tcHelper.traverse(fn);
+      this.transformControls.updateMatrixWorld = (force) => tcHelper.updateMatrixWorld(force);
+    }
+    this.scene.add(tcHelper);
   }
 
   _initLighting() {
@@ -2327,6 +2367,10 @@ export class Engine {
 
   _render() {
     if (!this.renderer || !this.scene || !this.camera) return;
+    if (this.renderer.isWebGPURenderer && !this._rendererReady) {
+      this._needsRender = true;
+      return;
+    }
     // Clamp delta on wake-up from idle pause so animations/damping never jump
     const delta = Math.min(this.clock ? this.clock.getDelta() : 0.016, 0.1);
 
@@ -2411,6 +2455,9 @@ export class Engine {
       }
       if (!cw) cw = this.container?.clientWidth || this.domElement?.clientWidth || window.innerWidth;
       if (!ch) ch = this.container?.clientHeight || this.domElement?.clientHeight || window.innerHeight;
+      if (this.renderer.isWebGPURenderer && this.renderer.info?.autoReset && typeof this.renderer.info.reset === 'function') {
+        this.renderer.info.reset();
+      }
       this.renderer.setScissorTest(false);
       this.renderer.setViewport(0, 0, Math.max(1, cw), Math.max(1, ch));
       this.renderer.autoClear = false;
@@ -2508,6 +2555,7 @@ export class Engine {
 
   _renderMultiAreas(delta, activeLodBias = 1.0) {
     if (!this.renderer || !this.domElement) return;
+    if (this.renderer.isWebGPURenderer && !this._rendererReady) return;
     const canvasRect = this.domElement.getBoundingClientRect();
     if (!canvasRect.width || !canvasRect.height) return;
 
@@ -2622,6 +2670,9 @@ export class Engine {
       this.lodManager?.update?.(this.camera, activeLodBias);
       this.instancingSystem?.update?.(this.camera, activeLodBias, 0);
       this.environmentStudio?.updateBackdropVisibility?.(this.camera);
+      if (this.renderer.isWebGPURenderer && this.renderer.info?.autoReset && typeof this.renderer.info.reset === 'function') {
+        this.renderer.info.reset();
+      }
       this.renderer.setScissorTest(false);
       if (this.grid && prevGridVis !== undefined) this.grid.visible = prevGridVis;
       if (this.transformControls) {

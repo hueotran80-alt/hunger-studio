@@ -11,6 +11,7 @@
  */
 
 import { assembleWgslSections } from './wf-shade-restir.js';
+import { assertDispatchWorkgroups } from './device-limits.js';
 
 export const SHARC_DEFAULT_CAPACITY = 262144; // 2^18 entries (~11 MB total VRAM regardless of resolution)
 export const SHARC_UNIFORM_BYTES = 64; // 4 x vec4<f32|u32>
@@ -428,6 +429,8 @@ export function encodeSharcUpdateAndResolve({
   const updWgX = Math.max(1, Math.ceil(sparseW / 8));
   const updWgY = Math.max(1, Math.ceil(sparseH / 8));
   const resWgX = Math.max(1, Math.ceil((capacity | 0) / 64));
+  assertDispatchWorkgroups(device, 'sharcUpdate', updWgX, updWgY, 1);
+  assertDispatchWorkgroups(device, 'sharcResolve', resWgX, 1, 1);
 
   for (let p = 0; p < passCount; p++) {
     const dynOff = p * strideBytes;

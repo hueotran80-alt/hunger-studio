@@ -712,6 +712,15 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track2_topology_regressions.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track2_data_integrity.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_cad_roundtrip.mjs || status=1
+  node tests/test_track3_p0_gpu.mjs --offline || status=1
+  node tests/test_track3_pbr.mjs --offline || status=1
+  node tests/test_track3_abi_color.mjs --offline || status=1
+  node tests/test_track3_webgpu_tsl.mjs --offline || status=1
+  node tests/test_track3_video_4k.mjs --offline || status=1
+  node tests/test_track3_lifetime_scale.mjs --offline || status=1
+  node tests/test_track3_embed_e2e.mjs --offline || status=1
+  node tests/test_track3_visual_qa.mjs --offline || status=1
+  node tests/test_track39_regressions.mjs --offline || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"
@@ -728,21 +737,37 @@ if [ "$FAST_MODE" != "1" ]; then
   node tests/test_dist_production.mjs --build || status=1
 else
   echo
-  echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled"
+  echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled (Tier 2 browser & dist deferred)"
   SKIPPED_GROUPS+=("67/68 Browser suites (--fast)" "68/68 Production dist (--fast)")
 fi
 
+if [ "${STUDIO_TRACK3_GPU:-0}" = "1" ]; then
+  echo
+  echo "== Tier 3  Hardware WebGPU, Video 4K FFmpeg & Deep Visual QA Runtime Suites =="
+  npm run test:track3:gpu || status=1
+else
+  echo
+  echo "SKIP Tier 3 Hardware GPU runtime suites (run 'npm run test:track3:gpu' on a WebGPU GPU host; offline contracts ran above)"
+  SKIPPED_GROUPS+=("Tier 3 Track 3 Hardware GPU runtime (STUDIO_TRACK3_GPU=0)")
+fi
+
 echo
-echo "=== RUNNER SUMMARY (MODE: FAST_MODE=$FAST_MODE | REQUIRE_NO_SKIPS=$REQUIRE_NO_SKIPS) ==="
+echo "=== RUNNER SUMMARY (MODE: FAST_MODE=$FAST_MODE | REQUIRE_NO_SKIPS=$REQUIRE_NO_SKIPS | STUDIO_TRACK3_GPU=${STUDIO_TRACK3_GPU:-0}) ==="
 if [ "${#SKIPPED_GROUPS[@]}" -gt 0 ]; then
   echo "SKIPPED GROUPS (${#SKIPPED_GROUPS[@]}): ${SKIPPED_GROUPS[*]}"
-  if [ "$REQUIRE_NO_SKIPS" = "1" ] && [ "$FAST_MODE" != "1" ]; then
-    echo "FAIL: skips disallowed under REQUIRE_NO_SKIPS=1"
-    status=1
-  elif [ "$REQUIRE_NO_SKIPS" = "1" ]; then
+  if [ "$REQUIRE_NO_SKIPS" = "1" ]; then
     for grp in "${SKIPPED_GROUPS[@]}"; do
       case "$grp" in
-        67/*|68/*) ;;
+        67/*|68/*)
+          if [ "$FAST_MODE" != "1" ]; then
+            echo "FAIL: browser/dist skip disallowed when FAST_MODE=0 ($grp)"; status=1
+          fi
+          ;;
+        "Tier 3"*)
+          if [ "${STUDIO_TRACK3_GPU:-0}" = "1" ]; then
+            echo "FAIL: Tier 3 GPU skip disallowed when STUDIO_TRACK3_GPU=1 ($grp)"; status=1
+          fi
+          ;;
         *) echo "FAIL: environment skip disallowed under REQUIRE_NO_SKIPS=1 ($grp)"; status=1 ;;
       esac
     done

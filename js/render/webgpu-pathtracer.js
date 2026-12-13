@@ -27,6 +27,7 @@ import { RenderKernel, loadKernelBytes, TONEMAP, AGX_LOOK, encodeTonemapMode, MA
 import { evaluateShaderBytecodeCPU } from '../core/shader-graph.js';
 import { packShaderVmTexture } from './webgpu-shader-vm.js';
 import { ensureMipmapPipeline, dispatchMipmapCompute } from './mipmap-compute.js';
+import { WGSL_TONEMAP_LIB } from './wgsl-tonemap.js';
 import {
   WGSL_CORE_STRUCTS,
   WGSL_QMC_LIB,
@@ -45,6 +46,7 @@ import {
 } from './webgpu-wgsl-core.js';
 import {
   TARGET_GPU_BUFFER_LIMIT,
+  DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
   selectRequiredGpuLimits,
   assertDeviceBufferLimits,
   getSafeDeviceLimitsSnapshot,
@@ -132,7 +134,8 @@ export {
   SvgfDecoupledDenoiser,
 };
 
-const MAX_ATLAS_TEXTURES = 256;
+const MAX_ATLAS_TEXTURES = 1024;
+const DEFAULT_ATLAS_LAYERS = 256;
 const MAX_ATLAS_DIM = 4096;
 const DEFAULT_SAMPLES_PER_CHUNK = 8;
 
@@ -370,6 +373,17 @@ export class WebGPUDeviceLostError extends Error {
   constructor(message = 'WebGPU device lost during rendering') {
     super(message);
     this.name = 'WebGPUDeviceLostError';
+    this.kind = 'device-lost';
+  }
+}
+
+export class WebGPURenderError extends Error {
+  constructor(message = 'WebGPU rendering failed', { kind = 'validation', stage = 'renderFrame', errors = [] } = {}) {
+    super(message);
+    this.name = 'WebGPURenderError';
+    this.kind = kind;
+    this.stage = stage;
+    this.errors = errors;
   }
 }
 
@@ -505,133 +519,7 @@ fn vsMain(@builtin(vertex_index) vid: u32) -> VsOut {
   return out;
 }
 
-fn agxContrast(x: vec3<f32>) -> vec3<f32> {
-  let x2 = x * x;
-  let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
-}
-
-fn agxApplyLook(v: vec3<f32>, look: u32) -> vec3<f32> {
-  if (look == 0u) { return v; }
-  var slope: f32 = 1.0;
-  var power: f32 = 1.0;
-  var sat: f32 = 1.0;
-  if (look == 1u) { slope = 1.0; power = 1.35; sat = 1.40; }
-  else if (look == 2u) { slope = 1.04; power = 1.40; sat = 1.15; }
-  else if (look == 3u) { slope = 1.0; power = 1.18; sat = 1.10; }
-  else if (look == 4u) { slope = 1.0; power = 0.85; sat = 0.92; }
-  let s = max(v * slope, vec3<f32>(0.0));
-  let p = pow(s, vec3<f32>(power));
-  let luma = dot(p, vec3<f32>(0.2126, 0.7152, 0.0722));
-  return max(vec3<f32>(luma) + (p - vec3<f32>(luma)) * sat, vec3<f32>(0.0));
-}
-
-// Blender 4.x / Troy Sobotka Rec.2020 AgX + OCIO Looks (0=Base, 1=Punchy, 2=High, 3=MedHigh, 4=Low)
-fn tonemapAgx(c: vec3<f32>, expVal: f32, look: u32) -> vec3<f32> {
-  // WGSL mat3x3 is column-major — construct from exact row vectors transposed
-  let to2020 = transpose(mat3x3<f32>(
-    vec3<f32>(0.6274039, 0.3292830, 0.0433131),
-    vec3<f32>(0.0690973, 0.9195404, 0.0113623),
-    vec3<f32>(0.0163914, 0.0880133, 0.8955953)
-  ));
-  let to709 = transpose(mat3x3<f32>(
-    vec3<f32>( 1.6604910, -0.5876411, -0.0728499),
-    vec3<f32>(-0.1245505,  1.1328999, -0.0083494),
-    vec3<f32>(-0.0181508, -0.1005789,  1.1187297)
-  ));
-  let inset = transpose(mat3x3<f32>(
-    vec3<f32>(0.856627153315983, 0.0951212405381588, 0.0482516061458583),
-    vec3<f32>(0.137318972929847, 0.761241990602591,  0.101439036467562),
-    vec3<f32>(0.11189821299995,  0.0767994186031903, 0.811302368396859)
-  ));
-  let outset = transpose(mat3x3<f32>(
-    vec3<f32>( 1.1271005818144368, -0.11060664309660323, -0.016493938717834573),
-    vec3<f32>(-0.1413297634984383,  1.157823702216272,   -0.016493938717834257),
-    vec3<f32>(-0.14132976349843826,-0.11060664309660294,  1.2519364065950405)
-  ));
-  var v = inset * (to2020 * max(c * expVal, vec3<f32>(0.0)));
-  v = log2(max(v, vec3<f32>(1e-10)));
-  v = clamp((v - vec3<f32>(-12.47393)) / (4.026069 - (-12.47393)), vec3<f32>(0.0), vec3<f32>(1.0));
-  v = outset * agxContrast(v);
-  v = agxApplyLook(v, look);
-  v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2));
-  return to709 * v;
-}
-
-fn tonemapAces(c: vec3<f32>, expVal: f32) -> vec3<f32> {
-  let m1 = mat3x3<f32>(
-    vec3<f32>(0.59719, 0.07600, 0.02840),
-    vec3<f32>(0.35458, 0.90834, 0.13383),
-    vec3<f32>(0.04823, 0.01566, 0.83777)
-  );
-  let m2 = mat3x3<f32>(
-    vec3<f32>(1.60475, -0.10208, -0.00327),
-    vec3<f32>(-0.53108, 1.10813, -0.07276),
-    vec3<f32>(-0.07367, -0.00605, 1.07602)
-  );
-  let v = m1 * max(c * (expVal / 0.6), vec3<f32>(0.0));
-  let a = v * (v + 0.0245786) - 0.000090537;
-  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
-  return m2 * (a / b);
-}
-
-// Khronos PBR Neutral (exact Blender 4.2+ Khronos PBR Neutral)
-fn tonemapNeutral(c: vec3<f32>, expVal: f32) -> vec3<f32> {
-  let startComp = 0.76;
-  let desat = 0.15;
-  var color = max(c * expVal, vec3<f32>(0.0));
-  let x = min(color.x, min(color.y, color.z));
-  let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-  color = color - vec3<f32>(offset);
-  let peak = max(color.x, max(color.y, color.z));
-  if (peak < startComp) { return color; }
-  let d = 1.0 - startComp;
-  let newPeak = 1.0 - d * d / (peak + d - startComp);
-  color = color * (newPeak / peak);
-  let g = 1.0 - 1.0 / (desat * (peak - newPeak) + 1.0);
-  return mix(color, vec3<f32>(newPeak), g);
-}
-
-fn srgbToLinearScalar(s: f32) -> f32 {
-  return select(pow((s + 0.055) / 1.055, 2.4), s / 12.92, s <= 0.04045);
-}
-
-// Blender AgX False Color Exposure View (EV stops relative to 18% middle grey)
-fn tonemapFalseColor(c: vec3<f32>, expVal: f32) -> vec3<f32> {
-  let luma = max(1e-6, (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z) * max(1e-6, expVal));
-  let ev = clamp(log2(luma / 0.18), -10.0, 6.5);
-  var srgb = vec3<f32>(0.96, 0.06, 0.06);
-  if (ev <= -6.5) {
-    let t = clamp((ev + 10.0) / 3.5, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.05, 0.00, 0.16), vec3<f32>(0.06, 0.14, 0.72), t);
-  } else if (ev <= -4.0) {
-    let t = clamp((ev + 6.5) / 2.5, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.06, 0.14, 0.72), vec3<f32>(0.00, 0.54, 0.88), t);
-  } else if (ev <= -2.0) {
-    let t = clamp((ev + 4.0) / 2.0, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.00, 0.54, 0.88), vec3<f32>(0.14, 0.74, 0.44), t);
-  } else if (ev <= 0.0) {
-    let t = clamp((ev + 2.0) / 2.0, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.14, 0.74, 0.44), vec3<f32>(0.48, 0.48, 0.48), t);
-  } else if (ev <= 2.0) {
-    let t = clamp(ev / 2.0, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.48, 0.48, 0.48), vec3<f32>(0.95, 0.88, 0.12), t);
-  } else if (ev <= 4.0) {
-    let t = clamp((ev - 2.0) / 2.0, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.95, 0.88, 0.12), vec3<f32>(0.98, 0.46, 0.04), t);
-  } else {
-    let t = clamp((ev - 4.0) / 2.5, 0.0, 1.0);
-    srgb = mix(vec3<f32>(0.98, 0.46, 0.04), vec3<f32>(0.96, 0.06, 0.06), t);
-  }
-  return vec3<f32>(srgbToLinearScalar(srgb.x), srgbToLinearScalar(srgb.y), srgbToLinearScalar(srgb.z));
-}
-
-fn oetf(x: vec3<f32>) -> vec3<f32> {
-  let c = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
-  let lo = 12.92 * c;
-  let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
-  return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
+${WGSL_TONEMAP_LIB}
 
 @fragment
 fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -655,14 +543,7 @@ fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
   }
   let a = clamp(s.a, 0.0, 1.0);
   let c = select(vec3<f32>(0.0), s.rgb / a, a > 1e-4);
-  let baseMode = B.tonemapMode & 0xFFu;
-  let agxLook = (B.tonemapMode >> 8u) & 0xFFu;
-  var t = c * B.exposure;
-  if (baseMode == 1u) { t = tonemapAces(c, B.exposure); }
-  else if (baseMode == 2u) { t = tonemapAgx(c, B.exposure, agxLook); }
-  else if (baseMode == 3u) { t = tonemapNeutral(c, B.exposure); }
-  else if (baseMode == 4u) { t = tonemapFalseColor(c, B.exposure); }
-  return vec4<f32>(oetf(t) * a, a);
+  return applyTonemapAndOetf(c, B.exposure, B.tonemapMode, a);
 }
 `;
 
@@ -1009,9 +890,9 @@ function resampleTextureSquareRGBA8(src, offset, sw, sh, dim, ws, wt, nearest, s
  */
 export function buildTieredTextureArrays(textures, opts = {}) {
   const maxTexDim = Math.max(256, Math.min(MAX_ATLAS_DIM, Number(opts.maxTextureDim) || 2048));
-  const maxArrayLayers = Math.max(1, Math.min(MAX_ATLAS_TEXTURES, Number(opts.maxArrayLayers) || MAX_ATLAS_TEXTURES));
+  const maxArrayLayers = Math.max(1, Math.min(MAX_ATLAS_TEXTURES, Number(opts.maxArrayLayers) || DEFAULT_ATLAS_LAYERS));
   const maxVramBytes = Math.max(1024 * 1024, Number(opts.maxVramBytes) || 256 * 1024 * 1024);
-  const tier2Dim = maxTexDim >= 1024 ? 1024 : 512;
+  const tier2Dim = maxTexDim >= 4096 ? 2048 : (maxTexDim >= 1024 ? 1024 : 512);
   const tierDims = [256, 512, tier2Dim];
   const mipBytesForDim = (d) => Math.ceil(d * d * 4 * 1.334);
 
@@ -1022,10 +903,10 @@ export function buildTieredTextureArrays(textures, opts = {}) {
   const { items } = parseTextureAtlasInputs(textures, uniformData);
   const tiers = tierDims.map((dim) => ({ dim, mipCount: Math.floor(Math.log2(dim)) + 1, layers: [] }));
   if (items.length === 0) {
-    return { tiers, uniformData, rects, count: 0, droppedCount: 0 };
+    return { tiers, uniformData, rects, count: 0, droppedCount: 0, demotedCount: 0 };
   }
 
-  const maxTotalLayers = maxArrayLayers * 3;
+  const maxTotalLayers = Math.min(MAX_ATLAS_TEXTURES, maxArrayLayers * 3);
   const activeItems = items.length > maxTotalLayers ? items.slice(0, maxTotalLayers) : items;
   const droppedCount = items.length - activeItems.length;
   if (droppedCount > 0) {
@@ -1034,7 +915,8 @@ export function buildTieredTextureArrays(textures, opts = {}) {
 
   for (const it of activeItems) {
     const m = Math.max(it.sw, it.sh);
-    it.tierIdx = m <= 256 ? 0 : (m <= 512 ? 1 : 2);
+    it.initialTier = m <= 256 ? 0 : (m <= 512 ? 1 : 2);
+    it.tierIdx = it.initialTier;
   }
 
   const countInTier = (ti) => activeItems.filter((it) => it.tierIdx === ti).length;
@@ -1085,7 +967,9 @@ export function buildTieredTextureArrays(textures, opts = {}) {
 
   const src = textures.data;
   const gpuMipmapsOnly = Boolean(opts.gpuMipmapsOnly);
+  let demotedCount = 0;
   for (const it of activeItems) {
+    if (it.tierIdx < it.initialTier) demotedCount++;
     const t = tiers[it.tierIdx];
     const layerIdx = t.layers.length;
     const mip0 = resampleTextureSquareRGBA8(src, it.offset, it.sw, it.sh, t.dim, it.ws, it.wt, it.nearest, it.srgb);
@@ -1104,7 +988,10 @@ export function buildTieredTextureArrays(textures, opts = {}) {
     rects[rb + 3] = t.dim;
   }
 
-  return { tiers, uniformData, rects, count: activeItems.length, droppedCount };
+  if (demotedCount > 0) {
+    console.warn(`WebGPUPathTracer: stepped down ${demotedCount} high-res texture(s) to fit ${(maxVramBytes / 1048576).toFixed(0)} MiB GPU budget.`);
+  }
+  return { tiers, uniformData, rects, count: activeItems.length, droppedCount, demotedCount };
 }
 
 function computeEnvSignature(env) {
@@ -1227,6 +1114,12 @@ export class WebGPUPathTracer {
     this._blitPipeline = null;
     this._buffers = {};
     this._textures = {};
+    this._bufferBytes?.clear?.();
+    this._textureBytes?.clear?.();
+    this._bufferBytes = new Map();
+    this._textureBytes = new Map();
+    this._peakGpuBytes = 0;
+    this._restirTemporalDisabledByLimit = false;
     this._sampler = null;
     this._prevCam = null;
     this._prevUnjitteredCam = null;
@@ -1263,6 +1156,8 @@ export class WebGPUPathTracer {
     this._sceneSig = null;
     this._shaderVmSig = null;
     this._hasAnyVm = false;
+    this._lastUncapturedError = '';
+    this._frameUncapturedErrors = [];
   }
 
   async _ensureWfSssPipeline() {
@@ -1350,8 +1245,20 @@ export class WebGPUPathTracer {
     this._deviceLost = false;
     this._deviceLostReason = '';
     this._lastUncapturedError = '';
+    this._frameUncapturedErrors = [];
     this.device.addEventListener?.('uncapturederror', (ev) => {
-      this._lastUncapturedError = String(ev?.error?.message || ev?.error || 'WebGPU uncaptured error');
+      const errObj = ev?.error || null;
+      const ctor = errObj?.constructor?.name || '';
+      const kind = ctor.includes('OutOfMemory')
+        ? 'out-of-memory'
+        : (ctor.includes('Internal') ? 'internal' : 'validation');
+      const message = String(errObj?.message || errObj || 'WebGPU uncaptured error');
+      if (!this._lastUncapturedError) {
+        this._lastUncapturedError = message;
+      }
+      if (Array.isArray(this._frameUncapturedErrors) && this._frameUncapturedErrors.length < 16) {
+        this._frameUncapturedErrors.push({ kind, message });
+      }
     });
     this.device.lost.then((lostInfo) => {
       this._deviceLost = true;
@@ -1568,6 +1475,75 @@ export class WebGPUPathTracer {
     return tex;
   }
 
+  _destroyBuffer(key) {
+    const existing = this._buffers[key];
+    if (existing) {
+      try { existing.destroy?.(); } catch (_) {}
+      delete this._buffers[key];
+    }
+    this._bufferBytes?.delete(key);
+  }
+
+  _destroyTexture(key) {
+    const existing = this._textures[key];
+    if (existing) {
+      try { existing.destroy?.(); } catch (_) {}
+      delete this._textures[key];
+    }
+    this._textureBytes?.delete(key);
+  }
+
+  getGpuMemoryStats() {
+    const buffers = {};
+    let bufferBytes = 0;
+    let maxBufferBytes = 0;
+    for (const [k, buf] of Object.entries(this._buffers || {})) {
+      const sz = Number(this._bufferBytes?.get(k) ?? buf?.size ?? 0);
+      if (sz > 0) {
+        buffers[k] = sz;
+        bufferBytes += sz;
+        if (sz > maxBufferBytes) maxBufferBytes = sz;
+      }
+    }
+    const textures = {};
+    let textureBytes = 0;
+    for (const [k, bytes] of (this._textureBytes?.entries?.() || [])) {
+      if (this._textures?.[k] && bytes > 0) {
+        textures[k] = bytes;
+        textureBytes += bytes;
+      }
+    }
+    const svgfStats = this._svgfDecoupled?.getEstimatedMemoryStats?.() || { estimatedBytes: 0, mode: 'none', textureCount: 0 };
+    const svgfTextureBytes = svgfStats.estimatedBytes || 0;
+    const totalBytes = bufferBytes + textureBytes + svgfTextureBytes;
+    if (totalBytes > this._peakGpuBytes) this._peakGpuBytes = totalBytes;
+    const limits = this.device?.limits;
+    return {
+      estimated: true,
+      bufferBytes,
+      textureBytes,
+      svgfTextureBytes,
+      svgfMode: svgfStats.mode,
+      totalBytes,
+      peakBytes: this._peakGpuBytes,
+      maxBufferBytes,
+      limitStorageBinding: limits?.maxStorageBufferBindingSize ?? null,
+      limitBufferSize: limits?.maxBufferSize ?? null,
+      restirTemporalDisabledByLimit: Boolean(this._restirTemporalDisabledByLimit),
+      buffers,
+      textures,
+    };
+  }
+
+  _updatePeakGpuBytes() {
+    let total = this._svgfDecoupled?.getEstimatedMemoryStats?.()?.estimatedBytes || 0;
+    for (const v of (this._bufferBytes?.values?.() || [])) total += v;
+    for (const [k, v] of (this._textureBytes?.entries?.() || [])) {
+      if (this._textures?.[k]) total += v;
+    }
+    if (total > this._peakGpuBytes) this._peakGpuBytes = total;
+  }
+
   _ensureBuffer(key, byteLength, usage) {
     const minSize = Math.max(16, Math.ceil(byteLength / 16) * 16);
     assertDeviceBufferLimits(
@@ -1579,11 +1555,15 @@ export class WebGPUPathTracer {
     );
     const existing = this._buffers[key];
     if (existing && existing.size >= minSize && existing.size <= Math.max(minSize * 2, 1024 * 1024)) {
+      this._bufferBytes?.set(key, existing.size);
+      this._updatePeakGpuBytes();
       return existing;
     }
-    existing?.destroy();
+    existing?.destroy?.();
     const buf = this.device.createBuffer({ size: minSize, usage });
     this._buffers[key] = buf;
+    this._bufferBytes?.set(key, minSize);
+    this._updatePeakGpuBytes();
     return buf;
   }
 
@@ -1663,17 +1643,16 @@ export class WebGPUPathTracer {
 
     const n = renderW * renderH;
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    this._destroyBuffer('gbuf');
+    this._destroyBuffer('prevGbuf');
     this._ensureBuffer('accum', n * 16, rw);
-    this._ensureBuffer('gbuf', n * 64, rw);
+    this._ensureBuffer('gbufStats', n * 16, rw);
     this._ensureBuffer('stateBuf', n * 16, rw);
-    if (upscaleActive) {
-      this._ensureBuffer('prevGbuf', n * 64, rw);
-    }
     this._ensureBuffer('denoiseA', n * 16, rw);
 
     if (upscaleActive) {
-      this._textures.upscaleCur?.destroy?.();
-      this._textures.upscalePrev?.destroy?.();
+      this._destroyTexture('upscaleCur');
+      this._destroyTexture('upscalePrev');
       const texUsage = (
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.STORAGE_BINDING |
@@ -1690,11 +1669,11 @@ export class WebGPUPathTracer {
         format: 'rgba16float',
         usage: texUsage,
       });
+      this._textureBytes?.set('upscaleCur', displayW * displayH * 8);
+      this._textureBytes?.set('upscalePrev', displayW * displayH * 8);
     } else {
-      this._textures.upscaleCur?.destroy?.();
-      this._textures.upscalePrev?.destroy?.();
-      delete this._textures.upscaleCur;
-      delete this._textures.upscalePrev;
+      this._destroyTexture('upscaleCur');
+      this._destroyTexture('upscalePrev');
     }
 
     this._prevCam = null;
@@ -2225,13 +2204,15 @@ export class WebGPUPathTracer {
     this._megaAttrOff = attrOff;
 
     if (!packed.refitOnly && !refitted) {
-      // Upload Tiered Texture2DArrays (256, 512, 1024): CPU uploads Mip 0 only when GPU mipmap-compute.wgsl is ready
+      // Upload Tiered Texture2DArrays (256, 512, 1024/2048): step down cleanly under device VRAM limits
       const maxDim = Math.min(MAX_ATLAS_DIM, this.device?.limits?.maxTextureDimension2D || MAX_ATLAS_DIM);
-      const maxArrayLayers = Math.min(MAX_ATLAS_TEXTURES, this.device?.limits?.maxTextureArrayLayers || MAX_ATLAS_TEXTURES);
+      const maxArrayLayers = Math.min(MAX_ATLAS_TEXTURES, this.device?.limits?.maxTextureArrayLayers || DEFAULT_ATLAS_LAYERS);
+      const maxVramBytes = Math.min(512 * 1024 * 1024, Math.max(64 * 1024 * 1024, Math.floor((this.device?.limits?.maxBufferSize || 256 * 1024 * 1024) * 0.5)));
       const useGpuMipmapsOnly = Boolean(this._mipmapPipeline && this._mipmapBgl && typeof this.device?.createCommandEncoder === 'function');
       const tiered = buildTieredTextureArrays(effectiveTextures, {
         maxTextureDim: maxDim,
         maxArrayLayers,
+        maxVramBytes,
         gpuMipmapsOnly: useGpuMipmapsOnly,
       });
       this._uploadTexture2DArray('texArr0', tiered.tiers[0]);
@@ -2349,7 +2330,7 @@ export class WebGPUPathTracer {
   _ensureWavefrontBuffers(waveCap, batchSpp, maxBounces) {
     const rw = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
     this._ensureBuffer('wfPool', waveCap * WF_POOL_VEC4_PER_SLOT * 16, rw);
-    this._ensureBuffer('wfRayQueue', 2 * waveCap * 4, rw);
+    this._ensureBuffer('wfRayQueue', 3 * waveCap * 4, rw);
     this._ensureBuffer('wfShadowBuf', 3 * waveCap * WF_SHADOW_VEC4_PER_RAY * 16, rw);
     this._ensureBuffer('wfCtrl', WF_CTRL_BYTES, rw);
     this._ensureBuffer('wfIndirect', WF_INDIRECT_BYTES, rw | GPUBufferUsage.INDIRECT);
@@ -2499,7 +2480,7 @@ export class WebGPUPathTracer {
           { binding: 0, resource: { buffer: B.uniform } },
           { binding: 1, resource: { buffer: B.accelMega } },
           { binding: 2, resource: { buffer: B.accum } },
-          { binding: 3, resource: { buffer: B.gbuf } },
+          { binding: 3, resource: { buffer: B.gbufStats } },
           { binding: 4, resource: { buffer: B.stateBuf } },
           { binding: 5, resource: { buffer: B.wfPool } },
           { binding: 6, resource: { buffer: B.wfRayQueue } },
@@ -2561,12 +2542,21 @@ export class WebGPUPathTracer {
           { binding: 14, resource: this._clampRepeatSampler },
         ],
       }),
+      shadowReduceBG: L.shadowReduceBGL ? this.device.createBindGroup({
+        layout: L.shadowReduceBGL,
+        entries: [
+          { binding: 0, resource: { buffer: B.wfPool } },
+          { binding: 1, resource: { buffer: B.wfRayQueue } },
+          { binding: 2, resource: { buffer: B.wfShadowBuf } },
+          { binding: 3, resource: { buffer: diBuf } },
+        ],
+      }) : null,
     };
     const texSet = aovTextures || this._svgfDecoupled?.getDummyAovTextures?.();
     const baseAccumEntries = [
       { binding: 0, resource: { buffer: B.uniform } },
       { binding: 1, resource: { buffer: B.accum } },
-      { binding: 2, resource: { buffer: B.gbuf } },
+      { binding: 2, resource: { buffer: B.gbufStats } },
       { binding: 3, resource: { buffer: B.stateBuf } },
       { binding: 4, resource: { buffer: B.wfPool } },
       { binding: 5, resource: { buffer: diBuf } },
@@ -2604,7 +2594,7 @@ export class WebGPUPathTracer {
           layout: L.accumGbufBGL,
           entries: [
             { binding: 0, resource: { buffer: B.uniform } },
-            { binding: 1, resource: { buffer: B.gbuf } },
+            { binding: 1, resource: { buffer: B.gbufStats } },
             { binding: 2, resource: { buffer: B.stateBuf } },
             { binding: 3, resource: { buffer: B.wfPool } },
             { binding: 4, resource: { buffer: diBuf } },
@@ -2621,7 +2611,79 @@ export class WebGPUPathTracer {
       });
       groups.accumGbufBG = groups.accumGbufBGs[0];
     }
+    if (L.accumMotionBGL && texSet?.curMotionTex) {
+      groups.accumMotionBGs = [0, 1].map((ping) => {
+        const dst = ping ^ 1;
+        return this.device.createBindGroup({
+          layout: L.accumMotionBGL,
+          entries: [
+            { binding: 0, resource: { buffer: B.uniform } },
+            { binding: 1, resource: { buffer: B.gbufStats } },
+            { binding: 2, resource: { buffer: B.stateBuf } },
+            { binding: 3, resource: { buffer: B.wfPool } },
+            { binding: 4, resource: texSet.curMotionTex[ping].createView() },
+            { binding: 5, resource: texSet.curMotionTex[dst].createView() },
+            { binding: 6, resource: texSet.curGbuf2Tex[ping].createView() },
+          ],
+        });
+      });
+      groups.accumMotionBG = groups.accumMotionBGs[0];
+    }
     return groups;
+  }
+
+  _invalidateTemporalHistory() {
+    this._prevCam = null;
+    this._prevUnjitteredCam = null;
+    this._prevJitter = [0, 0];
+    this._hasPrevHistory = false;
+    this._hasUpscaleHistory = false;
+    this._upscaleFrameIdx = 0;
+    this._hasPrevRestir = false;
+    this._sharcReady = false;
+    this._svgfDecoupled?.resetHistory?.();
+  }
+
+  _pushFrameErrorScopes() {
+    if (typeof this.device?.pushErrorScope !== 'function') return [];
+    const pushed = [];
+    for (const filter of ['internal', 'out-of-memory', 'validation']) {
+      try {
+        this.device.pushErrorScope(filter);
+        pushed.push(filter);
+      } catch (_) {
+        break;
+      }
+    }
+    return pushed;
+  }
+
+  async _popAndCollectFrameErrors(pushed) {
+    const errors = [];
+    if (Array.isArray(pushed) && pushed.length > 0 && typeof this.device?.popErrorScope === 'function') {
+      const popPromises = [];
+      for (let i = pushed.length - 1; i >= 0; i--) {
+        const filter = pushed[i];
+        popPromises.push(
+          Promise.resolve(this.device.popErrorScope()).then((err) => ({ filter, err }))
+        );
+      }
+      const settled = await Promise.allSettled(popPromises);
+      for (const s of settled) {
+        if (s.status === 'fulfilled' && s.value?.err) {
+          const message = String(s.value.err?.message || s.value.err || `WebGPU ${s.value.filter} error`);
+          errors.push({ kind: s.value.filter, message });
+        }
+      }
+    }
+    if (Array.isArray(this._frameUncapturedErrors)) {
+      for (const u of this._frameUncapturedErrors) {
+        if (u?.message && !errors.some((e) => e.message === u.message)) {
+          errors.push(u);
+        }
+      }
+    }
+    return errors;
   }
 
   /**
@@ -2633,6 +2695,20 @@ export class WebGPUPathTracer {
     if (this._deviceLost || !this.device) {
       throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device is not active');
     }
+    this._lastUncapturedError = '';
+    this._frameUncapturedErrors = [];
+    const pushedScopes = this._pushFrameErrorScopes();
+    try {
+      return await this._renderFrameScoped(packed, opts, pushedScopes);
+    } finally {
+      if (pushedScopes.length > 0) {
+        await this._popAndCollectFrameErrors(pushedScopes).catch(() => {});
+        pushedScopes.length = 0;
+      }
+    }
+  }
+
+  async _renderFrameScoped(packed, opts = {}, pushedScopes = []) {
     const {
       width,
       height,
@@ -2765,7 +2841,16 @@ export class WebGPUPathTracer {
     const hasAnalyticLights = numAnalyticLights > 0;
     const hasEmissiveLights = this._emissiveCount > 0;
     const hasHdriLights = Boolean(this._hasEnvCdf && (ep?.[0] || 0) > 0);
-    const maxSbb = this.device?.limits?.maxStorageBufferBindingSize || (128 * 1024 * 1024);
+    const rawMaxSbb = this.device?.limits?.maxStorageBufferBindingSize || (128 * 1024 * 1024);
+    const rawMaxBuf = this.device?.limits?.maxBufferSize || rawMaxSbb;
+    const maxSbb = Math.min(rawMaxSbb, rawMaxBuf);
+    const maxWgDim = Math.max(
+      1,
+      Math.floor(
+        Number(this.device?.limits?.maxComputeWorkgroupsPerDimension) ||
+          DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+      )
+    );
     const gpuTier = this.gpuInfo?.tier || '';
     const restirDiActive = Boolean(
       this._restirPipelines &&
@@ -2789,13 +2874,16 @@ export class WebGPUPathTracer {
     );
 
     const useDenoise = Boolean(denoise);
-    wfWaveCap = computeWaveTileCap(nPix, maxSbb, _waveCapOverride);
+    wfWaveCap = computeWaveTileCap(nPix, maxSbb, _waveCapOverride, maxWgDim);
     const svgfReserveBytes = useDenoise ? (5 * wfWaveCap * 16) : 0;
     const superPlan = restirDiActive
-      ? computeRestirSuperTilePlan(nPix, rw, rh, maxSbb, svgfReserveBytes)
+      ? computeRestirSuperTilePlan(nPix, rw, rh, maxSbb, svgfReserveBytes, maxWgDim)
       : { tiled: false, maxSuperCount: 1, bands: [{ superStart: 0, superCount: nPix, y0: 0, y1: rh }] };
     const svgfSlotBase = restirDiActive ? (superPlan.maxSuperCount * 8) : 0;
-    const enableTemporalRestir = Boolean(restirDiActive && !superPlan.tiled && temporal && this._hasPrevRestir && usePrevCam);
+    const restirPrevBytesNeeded = nPix * RESTIR_PREV_BYTES_PER_PIXEL;
+    const restirTemporalAllowed = Boolean(restirDiActive && temporal && !superPlan.tiled && restirPrevBytesNeeded <= maxSbb);
+    this._restirTemporalDisabledByLimit = Boolean(restirDiActive && temporal && !superPlan.tiled && !restirTemporalAllowed);
+    const enableTemporalRestir = Boolean(restirTemporalAllowed && this._hasPrevRestir && usePrevCam);
     const clampedRestirSpatial = Math.max(0, Math.min(2, Math.round(Number(restirSpatialPasses) || 0)));
     const clampedCandidates = Math.max(4, Math.min(8, Math.round(Number(restirCandidates) || 6)));
 
@@ -2817,21 +2905,38 @@ export class WebGPUPathTracer {
         nPix,
         wfWaveCap,
         clampedRestirSpatial,
-        Boolean(temporal && !superPlan.tiled),
+        restirTemporalAllowed,
         svgfReserveBytes
       );
+      if (!restirTemporalAllowed) {
+        this._destroyBuffer('restirPrev');
+      }
       restirBindGroups = this._createRestirBindGroups();
-    } else if (useDenoise) {
-      const rwUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-      this._ensureBuffer('restirDiBuf', Math.max(128, svgfReserveBytes), rwUsage);
+    } else {
+      this._destroyBuffer('restirPrev');
+      if (useDenoise) {
+        const rwUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+        this._ensureBuffer('restirDiBuf', Math.max(128, svgfReserveBytes), rwUsage);
+      } else {
+        this._destroyBuffer('restirDiBuf');
+      }
     }
     if (sharcActive) {
       sharcAlign = this._ensureSharcBuffers(SHARC_DEFAULT_CAPACITY);
       sharcBindGroups = this._createSharcBindGroups();
     }
-    const aovTextures = (useDenoise && this._svgfDecoupled)
-      ? this._svgfDecoupled.ensureTextures(rw, rh)
-      : null;
+    const writeGbufTex = Boolean(useDenoise || upCfg.active);
+    let aovTextures = null;
+    if (this._svgfDecoupled) {
+      if (useDenoise) {
+        aovTextures = this._svgfDecoupled.ensureTextures(rw, rh);
+      } else if (upCfg.active) {
+        aovTextures = this._svgfDecoupled.ensureGbufTextures(rw, rh);
+      } else {
+        this._svgfDecoupled.releaseAllTextures();
+      }
+    }
+    this._updatePeakGpuBytes();
     wfBindGroups = this._createWavefrontBindGroups(aovTextures, restirDiActive || useDenoise);
     if (wfVolBuilt) {
       this.device.queue.writeBuffer(this._buffers.volumeUniform, 0, packVolumeUniforms(packed.volume));
@@ -3002,6 +3107,7 @@ export class WebGPUPathTracer {
               sharcUniformBG: sharcActive ? sharcBindGroups.sharcUniformBG : null,
               sharcUniformOffset,
               decoupledSvgf: useDenoise,
+              writeGbufTex,
               svgfSlotBase,
             });
             const dtA = await submitAndTime(tileEnc);
@@ -3108,6 +3214,7 @@ export class WebGPUPathTracer {
             sharcUniformBG: sharcActive ? sharcBindGroups.sharcUniformBG : null,
             sharcUniformOffset,
             decoupledSvgf: useDenoise,
+            writeGbufTex,
             svgfSlotBase,
           });
           const dt = await submitAndTime(tileEnc);
@@ -3171,10 +3278,10 @@ export class WebGPUPathTracer {
 
     const enc = this.device.createCommandEncoder();
     let finalBuf = this._buffers.accum;
+    const finalGbufIndex = samples & 1;
 
     if (useDenoise && this._svgfDecoupled && this._texToBufPipeline && this._texToBufBgl) {
       const finalAovIndex = restirDiActive ? 0 : (samples & 1);
-      const finalGbufIndex = samples & 1;
       const outFinalTex = this._svgfDecoupled.dispatch(enc, {
         width: rw,
         height: rh,
@@ -3186,6 +3293,7 @@ export class WebGPUPathTracer {
         temporal,
         hasVolume: sceneHasVolume,
         denoisePasses,
+        deferGbufCopy: Boolean(upCfg.active),
       });
       this.device.queue.writeBuffer(this._buffers.texToBufUniform, 0, new Uint32Array([rw, rh, 0, 0]));
       const ttbBG = this.device.createBindGroup({
@@ -3231,16 +3339,21 @@ export class WebGPUPathTracer {
       upF32.set([prevUnj[9], prevUnj[10], prevUnj[11], pfLen2], 40);
       this.device.queue.writeBuffer(this._buffers.upscaleUniform, 0, upU);
 
+      const svgfViews = this._svgfDecoupled?._views;
       const upBG = this.device.createBindGroup({
         layout: this._upscalePipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: this._buffers.upscaleUniform } },
           { binding: 1, resource: { buffer: finalBuf } },
-          { binding: 2, resource: { buffer: this._buffers.gbuf } },
-          { binding: 3, resource: { buffer: this._buffers.prevGbuf } },
-          { binding: 4, resource: this._textures.upscalePrev.createView() },
-          { binding: 5, resource: this._clampSampler },
-          { binding: 6, resource: this._textures.upscaleCur.createView() },
+          { binding: 2, resource: svgfViews.curGbuf0[finalGbufIndex] },
+          { binding: 3, resource: svgfViews.curGbuf1[finalGbufIndex] },
+          { binding: 4, resource: svgfViews.curGbuf2[finalGbufIndex] },
+          { binding: 5, resource: svgfViews.prevGbuf1 },
+          { binding: 6, resource: svgfViews.prevGbuf2 },
+          { binding: 7, resource: svgfViews.curMotion[finalGbufIndex] },
+          { binding: 8, resource: this._textures.upscalePrev.createView() },
+          { binding: 9, resource: this._clampSampler },
+          { binding: 10, resource: this._textures.upscaleCur.createView() },
         ],
       });
       const upPass = enc.beginComputePass();
@@ -3249,8 +3362,11 @@ export class WebGPUPathTracer {
       upPass.dispatchWorkgroups(Math.ceil(dw / 8), Math.ceil(dh / 8));
       upPass.end();
 
-      // Copy gbuf -> prevGbuf AFTER upscaler finishes reading true prevGbuf
-      enc.copyBufferToBuffer(this._buffers.gbuf, 0, this._buffers.prevGbuf, 0, nPix * 64);
+      // Copy G-buffers -> prevGbuf AFTER upscaler finishes reading frame t-1 prevGbuf
+      if (this._svgfDecoupled) {
+        this._svgfDecoupled.copyGbufToPrev(enc, finalGbufIndex);
+        this._svgfDecoupled._hasValidPrevGbuf = true;
+      }
       if (temporal) {
         enc.copyTextureToTexture(
           { texture: this._textures.upscaleCur },
@@ -3315,6 +3431,23 @@ export class WebGPUPathTracer {
     this.device.queue.submit([enc.finish()]);
     await this.device.queue.onSubmittedWorkDone();
 
+    const frameGpuErrors = await this._popAndCollectFrameErrors(pushedScopes);
+    pushedScopes.length = 0;
+    if (this._deviceLost) {
+      this._invalidateTemporalHistory();
+      throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device lost after submit');
+    }
+    if (frameGpuErrors.length > 0) {
+      this._invalidateTemporalHistory();
+      const firstErr = frameGpuErrors[0];
+      if (!this._lastUncapturedError) this._lastUncapturedError = firstErr.message;
+      throw new WebGPURenderError(firstErr.message, {
+        kind: firstErr.kind || 'validation',
+        stage: 'renderFrame',
+        errors: frameGpuErrors,
+      });
+    }
+
     if (temporal) {
       this._prevCam = new Float32Array(traceCam);
       this._prevUnjitteredCam = new Float32Array(cam);
@@ -3322,19 +3455,12 @@ export class WebGPUPathTracer {
       this._hasPrevHistory = true;
       this._hasUpscaleHistory = upCfg.active;
       this._upscaleFrameIdx = upCfg.active ? ((this._upscaleFrameIdx + 1) >>> 0) : 0;
-    this._hasPrevRestir = Boolean(restirDiActive && !superPlan.tiled && temporal);
+      this._hasPrevRestir = Boolean(restirTemporalAllowed);
     } else {
-      this._prevCam = null;
-      this._prevUnjitteredCam = null;
-      this._prevJitter = [0, 0];
-      this._hasPrevHistory = false;
-      this._hasUpscaleHistory = false;
-      this._upscaleFrameIdx = 0;
-      this._hasPrevRestir = false;
-      this._sharcReady = false;
-      this._svgfDecoupled?.resetHistory?.();
+      this._invalidateTemporalHistory();
     }
     this._frameCounter += 1;
+    this._lastGbufIndex = finalGbufIndex;
     this._lastSchedulerStats = scheduler.getStats();
 
     return {
@@ -3354,6 +3480,129 @@ export class WebGPUPathTracer {
     };
   }
 
+  /**
+   * Diagnostic float-buffer readback BEFORE uint8 quantization/tonemapping.
+   * Scans up to `maxVec4Count` vec4<f32> entries for NaN/Inf/luminance range and
+   * destroys the temporary MAP_READ staging buffer immediately in `finally`.
+   */
+  async inspectFloatBuffer(bufKey = 'accum', maxVec4Count = 4096) {
+    const src = this._buffers?.[bufKey];
+    if (!this.device || !src) return null;
+    const totalVec4 = Math.floor((src.size || 0) / 16);
+    const vec4Count = Math.max(1, Math.min(totalVec4, Math.floor(maxVec4Count || 4096)));
+    const copyBytes = vec4Count * 16;
+    const staging = this.device.createBuffer({
+      size: copyBytes,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(src, 0, staging, 0, copyBytes);
+      this.device.queue.submit([enc.finish()]);
+      await this.device.queue.onSubmittedWorkDone();
+      await staging.mapAsync(GPUMapMode.READ);
+      const f32 = new Float32Array(staging.getMappedRange(0, copyBytes));
+      let nanCount = 0;
+      let infCount = 0;
+      let finiteCount = 0;
+      let minLum = Infinity;
+      let maxLum = -Infinity;
+      let sumLum = 0;
+      for (let i = 0; i < f32.length; i += 4) {
+        const r = f32[i], g = f32[i + 1], b = f32[i + 2];
+        if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
+          nanCount++;
+        } else if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+          infCount++;
+        } else {
+          finiteCount++;
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          if (lum < minLum) minLum = lum;
+          if (lum > maxLum) maxLum = lum;
+          sumLum += lum;
+        }
+      }
+      staging.unmap();
+      return {
+        bufKey,
+        vec4Count,
+        nanCount,
+        infCount,
+        finiteCount,
+        minLum: finiteCount ? minLum : 0,
+        maxLum: finiteCount ? maxLum : 0,
+        meanLum: finiteCount ? (sumLum / finiteCount) : 0,
+      };
+    } finally {
+      try { staging.destroy(); } catch (_) {}
+    }
+  }
+
+  /**
+   * Diagnostic float16 readback of `curMotionTex` for runtime SVGF motion vector verification.
+   */
+  async inspectSvgfMotion(gbufIndex = this._lastGbufIndex ?? 0) {
+    const tex = this._svgfDecoupled?._tex?.curMotionTex?.[gbufIndex & 1];
+    const w = this._renderWidth | 0;
+    const h = this._renderHeight | 0;
+    if (!this.device || !tex || w <= 0 || h <= 0) return null;
+    const bytesPerRow = Math.ceil((w * 8) / 256) * 256;
+    const totalBytes = bytesPerRow * h;
+    const staging = this.device.createBuffer({
+      size: totalBytes,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const f16 = (u) => {
+      const s = (u & 0x8000) ? -1 : 1;
+      const e = (u >> 10) & 0x1f;
+      const f = u & 0x3ff;
+      if (e === 0) return s * Math.pow(2, -14) * (f / 1024);
+      if (e === 31) return f ? NaN : s * Infinity;
+      return s * Math.pow(2, e - 15) * (1 + f / 1024);
+    };
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: staging, bytesPerRow }, { width: w, height: h, depthOrArrayLayers: 1 });
+      this.device.queue.submit([enc.finish()]);
+      await this.device.queue.onSubmittedWorkDone();
+      await staging.mapAsync(GPUMapMode.READ);
+      const u16 = new Uint16Array(staging.getMappedRange(0, totalBytes));
+      const rowStrideU16 = bytesPerRow >> 1;
+      let nonZeroCount = 0, nanCount = 0, sumDx = 0, sumDy = 0, maxMag = 0;
+      for (let y = 0; y < h; y++) {
+        const base = y * rowStrideU16;
+        for (let x = 0; x < w; x++) {
+          const dx = f16(u16[base + x * 4]);
+          const dy = f16(u16[base + x * 4 + 1]);
+          if (!Number.isFinite(dx) || !Number.isFinite(dy)) { nanCount++; continue; }
+          const mag = Math.hypot(dx, dy);
+          if (mag > 1e-4) {
+            nonZeroCount++;
+            sumDx += dx;
+            sumDy += dy;
+            if (mag > maxMag) maxMag = mag;
+          }
+        }
+      }
+      const cy = h >> 1, cx = w >> 1;
+      const cb = cy * rowStrideU16 + cx * 4;
+      const centerPixel = [f16(u16[cb]), f16(u16[cb + 1]), f16(u16[cb + 2]), f16(u16[cb + 3])];
+      staging.unmap();
+      return {
+        width: w,
+        height: h,
+        nonZeroCount,
+        nanCount,
+        meanDx: nonZeroCount ? +(sumDx / nonZeroCount).toFixed(4) : 0,
+        meanDy: nonZeroCount ? +(sumDy / nonZeroCount).toFixed(4) : 0,
+        maxMag: +maxMag.toFixed(4),
+        centerPixel,
+      };
+    } finally {
+      try { staging.destroy(); } catch (_) {}
+    }
+  }
+
   dispose() {
     try { this._svgfDecoupled?.dispose?.(); } catch (_) {}
     this._svgfDecoupled = null;
@@ -3367,6 +3616,8 @@ export class WebGPUPathTracer {
     }
     this._buffers = {};
     this._textures = {};
+    this._bufferBytes?.clear?.();
+    this._textureBytes?.clear?.();
     this._sampler = null;
     this._clampSampler = null;
     this._repeatClampSampler = null;
@@ -3395,6 +3646,10 @@ export class WebGPUPathTracer {
     this._sceneSig = null;
     this._shaderVmSig = null;
     this._hasAnyVm = false;
+    this._deviceLost = false;
+    this._deviceLostReason = '';
+    this._lastUncapturedError = '';
+    this._frameUncapturedErrors = [];
     this._upscalePipeline = null;
     this._upscaleBlitPipeline = null;
     this._upscalePipelinesPromise = null;

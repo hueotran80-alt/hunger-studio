@@ -1528,7 +1528,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         self.send_header('Accept-Ranges', 'bytes')
         raw_path = getattr(self, 'path', '') or ''
         req_path, _, req_query = raw_path.partition('?')
-        if req_path == '/embed.html':
+        if req_path in ('/embed.html', '/embed', '/embed/'):
             # Allow embedding embed.html inside both COEP-isolated parents (Studio Share preview,
             # test suites) and external third-party websites without COOP popup/opener conflicts.
             self.send_header('Cross-Origin-Embedder-Policy', 'credentialless')
@@ -1544,7 +1544,8 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         skip_csp = getattr(self, '_skip_default_csp', False)
         self._skip_default_csp = False
         if not skip_csp and not req_path.startswith('/api/'):
-            is_html = req_path in ('', '/') or req_path.endswith(('.html', '.htm'))
+            is_embed = req_path in ('/embed.html', '/embed', '/embed/')
+            is_html = req_path in ('', '/') or is_embed or req_path.endswith(('.html', '.htm'))
             if is_html:
                 sb_origin = ''
                 sb_env = (os.environ.get('SUPABASE_URL') or '').strip().rstrip('/')
@@ -1553,7 +1554,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 r2_cdn = (os.environ.get('STUDIO_R2_PUBLIC_URL') or '').strip().rstrip('/')
                 if r2_cdn and re.match(r'^https://[A-Za-z0-9.-]+(?::\d+)?$', r2_cdn):
                     sb_origin += ' ' + r2_cdn
-                if req_path == '/embed.html':
+                if is_embed:
                     csp = (
                         "default-src 'self'; "
                         "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "

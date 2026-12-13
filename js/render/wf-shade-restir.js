@@ -20,8 +20,9 @@ import {
   WGSL_PRINCIPLED_BSDF_LIB,
   WGSL_SHADOW_TERMINATOR_LIB,
   WGSL_LIGHT_BVH_LIB,
+  WGSL_AOV_PACK_LIB,
 } from './webgpu-wgsl-core.js';
-import { WGSL_SHADER_VM_LIB, WGSL_SHADER_VM_META_LIB } from './webgpu-shader-vm.js';
+import { WGSL_SHADER_VM_LIB, WGSL_SHADER_VM_META_LIB, WGSL_SHADER_VM_CORE_LIB } from './webgpu-shader-vm.js';
 
 let _rawPromise = null;
 let _rawCache = null;
@@ -75,11 +76,13 @@ export function assembleWgslSections(raw, extraIncludes = {}) {
     WGSL_BVH_TRAVERSAL_LIB,
     WGSL_SHADER_VM_LIB,
     WGSL_SHADER_VM_META_LIB,
+    WGSL_SHADER_VM_CORE_LIB,
     WGSL_SHADOW_TRANSMITTANCE_LIB,
     WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB,
     WGSL_PRINCIPLED_BSDF_LIB,
     WGSL_SHADOW_TERMINATOR_LIB,
     WGSL_LIGHT_BVH_LIB,
+    WGSL_AOV_PACK_LIB,
     ...extraIncludes,
   };
 

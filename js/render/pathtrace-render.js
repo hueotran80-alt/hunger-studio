@@ -20,11 +20,12 @@ function resolveTonemapOption(tonemap, renderer) {
   }
   if (mode !== 'auto') return mode;
   if (renderer?.toneMapping === THREE.ACESFilmicToneMapping) return 'aces';
-  if (renderer?.toneMapping === THREE.NoToneMapping) return 'linear';
+  if (renderer?.toneMapping === THREE.NeutralToneMapping) return 'neutral';
+  if (renderer?.toneMapping === THREE.NoToneMapping || renderer?.toneMapping === THREE.LinearToneMapping) return 'linear';
   return 'agx';
 }
 
-function resolveTargetDimensions(engine, scale, width, height) {
+function resolveTargetDimensions(engine, scale, width, height, limits = null) {
   if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
     const w = Math.floor(width);
     const h = Math.floor(height);
@@ -37,7 +38,7 @@ function resolveTargetDimensions(engine, scale, width, height) {
     return { width: w, height: h };
   }
   const size = engine?.renderer?.getSize ? engine.renderer.getSize(new THREE.Vector2()) : new THREE.Vector2(1280, 720);
-  return getTracingSize(size.x, size.y, scale);
+  return getTracingSize(size.x, size.y, scale, limits);
 }
 
 function linkAbortSignal(ac, signal) {
@@ -100,7 +101,7 @@ export class PathTraceRenderManager {
       throw new Error(`Unsupported tonemap "${tonemap}"; expected auto, agx, aces, neutral, linear, or false_color.`);
     }
     if (this.engine?.renderer && !this.busy) {
-      resolveTargetDimensions(this.engine, scale, width, height);
+      resolveTargetDimensions(this.engine, scale, width, height, this._webgpuTracer?.device?.limits || null);
     }
     if (signal?.aborted) {
       return null;
@@ -210,7 +211,9 @@ export class PathTraceRenderManager {
     }
     const engine = this.engine;
     if (!engine?.renderer) throw new Error('Renderer is not ready.');
-    const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH);
+    if (explicitW !== null && explicitH !== null) {
+      resolveTargetDimensions(engine, scale, explicitW, explicitH, null);
+    }
     if (signal?.aborted) return null;
 
     this.busy = true;
@@ -238,6 +241,7 @@ export class PathTraceRenderManager {
         }
         this._webgpuTracer = tracer;
       }
+      const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH, tracer.device?.limits || null);
 
       snapshot = buildTracingScene({
         scene: engine.scene,
@@ -311,6 +315,10 @@ export class PathTraceRenderManager {
         canvas: outCanvas,
         width,
         height,
+        renderWidth: res.renderWidth ?? width,
+        renderHeight: res.renderHeight ?? height,
+        upscaled: Boolean(res.upscaled),
+        renderScale: res.renderScale ?? 1,
         samples,
         denoised: denoise,
         engine: 'webgpu',
@@ -353,7 +361,7 @@ export class PathTraceRenderManager {
     }
     const engine = this.engine;
     if (!engine?.renderer) throw new Error('Renderer is not ready.');
-    const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH);
+    const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH, null);
     if (signal?.aborted) return null;
 
     this.busy = true;
@@ -422,6 +430,10 @@ export class PathTraceRenderManager {
         canvas,
         width,
         height,
+        renderWidth: width,
+        renderHeight: height,
+        upscaled: false,
+        renderScale: 1,
         samples,
         denoised: denoise,
         engine: 'rust',

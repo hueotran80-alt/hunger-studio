@@ -90,10 +90,13 @@ export class EmbedViewer {
     this.mixer = null;
     this.action = null;
     this.clips = [];
+    this.currentClip = null;
     this.playing = false;
     this.ready = false;
     this.disposed = false;
+    this.allowedOrigin = this.options.origin || '';
     this._userMoved = false;
+    this._uiAbort = null;
     this._clock = new THREE.Clock();
     this._envTarget = null;
     this._draco = null;
@@ -279,6 +282,9 @@ export class EmbedViewer {
   }
 
   _bindUI() {
+    this._uiAbort?.abort();
+    this._uiAbort = new AbortController();
+    const { signal } = this._uiAbort;
     const { controls, play, reset, ar, fullscreen, retry, badge } = this._els;
     if (!this.options.ui) {
       if (controls) controls.hidden = true;
@@ -287,21 +293,29 @@ export class EmbedViewer {
       badge.hidden = true;
     }
 
-    play?.addEventListener('click', () => this.togglePlay());
-    reset?.addEventListener('click', () => this.resetView());
+    play?.addEventListener('click', () => this.togglePlay(), { signal });
+    reset?.addEventListener('click', () => this.resetView(), { signal });
     ar?.addEventListener('click', () => {
       this.viewInAR().catch((err) => {
         console.warn('[Embed] AR launch failed:', err);
       });
-    });
+    }, { signal });
     fullscreen?.addEventListener('click', () => {
       if (document.fullscreenElement) {
         document.exitFullscreen?.().catch(() => {});
       } else if (this.host.requestFullscreen) {
         this.host.requestFullscreen().catch(() => {});
       }
-    });
-    retry?.addEventListener('click', () => window.location.reload());
+    }, { signal });
+    retry?.addEventListener('click', () => {
+      if (this.disposed) return;
+      if (this._els.error) this._els.error.hidden = true;
+      if (this._els.loading) this._els.loading.hidden = false;
+      this.host.dataset.state = 'loading';
+      this.load().then(() => {
+        if (this.ready) this._emit('ready', this.getState());
+      });
+    }, { signal });
   }
 
   _observeResize() {
@@ -521,9 +535,12 @@ export class EmbedViewer {
     action.enabled = true;
     action.setLoop(this.options.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
     action.clampWhenFinished = !this.options.loop;
+    const shouldPlay = this.currentClip === null
+      ? Boolean(this.options.autoplay)
+      : Boolean(this.playing);
     this.action = action;
     this.currentClip = clip;
-    this.playing = this.options.autoplay;
+    this.playing = shouldPlay;
     if (this.playing) action.play();
     this._syncPlayButton();
     this._emit('clipchange', { clip: clip.name });
@@ -596,6 +613,7 @@ export class EmbedViewer {
     const data = event && event.data;
     if (!data || data.type !== 'studio-embed') return;
     if (event.source && event.source !== window.parent && event.source !== window) return;
+    if (this.allowedOrigin && event.origin && event.origin !== this.allowedOrigin) return;
     const action = String(data.action || '').toLowerCase();
     let handled = true;
     if (action === 'play') this.play();
@@ -603,7 +621,17 @@ export class EmbedViewer {
     else if (action === 'toggle') this.togglePlay();
     else if (action === 'seek') this.seek(data.time);
     else if (action === 'setclip') this.setClip(String(data.clip || ''));
-    else if (action === 'reset') this.resetView();
+    else if (action === 'setcamera' && this.camera && this.controls) {
+      if (Array.isArray(data.position) && data.position.length >= 3 && data.position.every(Number.isFinite)) {
+        this.camera.position.set(data.position[0], data.position[1], data.position[2]);
+      }
+      if (Array.isArray(data.target) && data.target.length >= 3 && data.target.every(Number.isFinite)) {
+        this.controls.target.set(data.target[0], data.target[1], data.target[2]);
+      }
+      this.camera.lookAt(this.controls.target);
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+    } else if (action === 'reset') this.resetView();
     else if (action === 'state') { /* reply below */ }
     else handled = false;
     if (handled) this._emit('state', this.getState());
@@ -638,8 +666,9 @@ export class EmbedViewer {
 
   _emit(eventName, detail = {}) {
     const message = { type: 'studio-embed', event: eventName, ...detail };
+    const targetOrigin = this.allowedOrigin || '*';
     try {
-      if (window.parent && window.parent !== window) window.parent.postMessage(message, '*');
+      if (window.parent && window.parent !== window) window.parent.postMessage(message, targetOrigin);
     } catch (_) { /* cross-origin parent may be unreachable */ }
     window.dispatchEvent(new CustomEvent(`studio-embed:${eventName}`, { detail: message }));
   }
@@ -683,6 +712,7 @@ export class EmbedViewer {
 
   showError(title, detail) {
     if (this._els.loading) this._els.loading.hidden = true;
+    if (this._els.controls) this._els.controls.hidden = true;
     if (this._els.error) this._els.error.hidden = false;
     if (this._els.errorDetail) {
       this._els.errorDetail.textContent = detail || title || 'Unknown error';
@@ -695,6 +725,8 @@ export class EmbedViewer {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this._uiAbort?.abort();
+    this._uiAbort = null;
     window.removeEventListener('message', this._onMessage);
     window.removeEventListener('resize', this._resizeHandler);
     this._resizeObserver?.disconnect();
@@ -736,6 +768,7 @@ export class EmbedViewer {
       this.renderer.domElement.remove();
       this.renderer = null;
     }
+    if (typeof window !== 'undefined' && window.studioEmbed === this) window.studioEmbed = null;
     this.host.dataset.state = 'disposed';
   }
 }

@@ -26,12 +26,30 @@ import {
 } from './webgpu-wgsl-core.js';
 import { WGSL_SHADER_VM_META_LIB, WGSL_SHADER_VM_LIB } from './webgpu-shader-vm.js';
 import { loadWfShadeRestirShaders, assembleWfShadeRestirShadersSync } from './wf-shade-restir.js';
+import {
+  DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
+  assertDispatchWorkgroups,
+} from './device-limits.js';
 
 export const RESTIR_SURF_BYTES_PER_PIXEL = 64; // 4 x vec4<u32>
 export const RESTIR_RES_BYTES_PER_PIXEL = 32;  // 2 x vec4<u32> (ping-pong allocates 2 banks = 64 B/px)
 export const RESTIR_DI_BUF_BYTES_PER_PIXEL = 128; // 8 x vec4<u32> (surf + resBank0 + resBank1)
 export const RESTIR_PREV_BYTES_PER_PIXEL = 80; // 5 x vec4<f32> (sf0, sf1, sf2, res.r0, res.r1)
 export const RESTIR_PARAM_BYTES = 128;         // 8 x vec4
+
+/**
+ * Normalizes `restirDi` configuration options across API callers and tests.
+ * Accepts booleans (`true`/`false`), `'on'`/`'off'`, `'auto'`, `undefined`, or `null` (defaults to `'auto'`).
+ * Rejects unrecognized values with a RangeError so misconfiguration never fails silently.
+ */
+export function normalizeRestirDiOption(restirDiOpt = 'auto') {
+  if (restirDiOpt === undefined || restirDiOpt === null || restirDiOpt === 'auto') return 'auto';
+  if (restirDiOpt === true || restirDiOpt === 'on') return 'on';
+  if (restirDiOpt === false || restirDiOpt === 'off') return 'off';
+  throw new RangeError(
+    `Invalid restirDi option "${String(restirDiOpt)}"; expected 'auto', 'on', 'off', true, or false.`
+  );
+}
 
 /**
  * Policy gate determining whether WF-ReSTIR DI should run for the current frame.
@@ -44,49 +62,71 @@ export function shouldEnableRestirDi({
   numAnalytic = 0,
   numEmissive = 0,
 } = {}) {
-  if (integrator !== 'wavefront' || restirDiOpt === false) return false;
+  const mode = normalizeRestirDiOption(restirDiOpt);
+  if (integrator !== 'wavefront' || mode === 'off') return false;
   const totalLights = (Number(numAnalytic) || 0) + (Number(numEmissive) || 0);
   if (totalLights <= 0) return false;
-  return restirDiOpt === true || restirDiOpt === 'auto';
+  return mode === 'on' || mode === 'auto';
 }
 
 /**
- * Computes super-tile row bands so `restirDiBuf` (128 B/px) stays strictly inside `maxStorageBindingSize`.
- * When the entire frame fits in a single super-tile (`tiled === false`), cross-tile spatial reuse covers
- * the full image with zero tile boundary seams.
+ * Computes super-tile row bands (or contiguous horizontal spans if width exceeds dispatch limit)
+ * so `restirDiBuf` (128 B/px) stays strictly inside `maxStorageBindingSize` AND every 1D compute
+ * dispatch (`ceil(superCount / workgroupSize)`) stays strictly inside `maxComputeWorkgroupsPerDimension`.
  */
 export function computeRestirSuperTilePlan(
   pixelCount,
   width,
   height,
   maxStorageBindingSize = 128 * 1024 * 1024,
-  reserveBytes = 0
+  reserveBytes = 0,
+  maxComputeWorkgroupsPerDimension = DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
+  workgroupSize = 64
 ) {
   const w = Math.max(1, width | 0);
   const h = Math.max(1, height | 0);
   const nPix = Math.max(0, pixelCount | 0) || (w * h);
+  const wgSize = Math.max(1, workgroupSize | 0);
+  const maxWg = Math.max(1, Math.floor(Number(maxComputeWorkgroupsPerDimension) || DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION));
   const rawMaxSbb = Math.max(1024 * 1024, Number(maxStorageBindingSize) || (128 * 1024 * 1024));
   const reserve = Math.max(0, Number(reserveBytes) || 0);
   const maxSbb = reserve > 0
-    ? Math.max(RESTIR_DI_BUF_BYTES_PER_PIXEL * w, rawMaxSbb - reserve)
+    ? Math.max(RESTIR_DI_BUF_BYTES_PER_PIXEL, rawMaxSbb - reserve)
     : rawMaxSbb;
-  if (nPix * RESTIR_DI_BUF_BYTES_PER_PIXEL <= maxSbb) {
+
+  const maxPxByBinding = Math.max(1, Math.floor(maxSbb / RESTIR_DI_BUF_BYTES_PER_PIXEL));
+  const maxPxByDispatch = Math.max(1, maxWg * wgSize);
+  const maxPx = Math.min(maxPxByBinding, maxPxByDispatch);
+
+  if (nPix <= maxPx) {
     return {
       tiled: false,
       maxSuperCount: nPix,
       bands: [{ superStart: 0, superCount: nPix, y0: 0, y1: h }],
     };
   }
-  const maxPx = Math.max(w, Math.floor(maxSbb / RESTIR_DI_BUF_BYTES_PER_PIXEL));
-  const maxRows = Math.max(1, Math.floor(maxPx / w));
+
   const bands = [];
   let maxSuperCount = 0;
-  for (let y0 = 0; y0 < h; y0 += maxRows) {
-    const y1 = Math.min(h, y0 + maxRows);
-    const superStart = y0 * w;
-    const superCount = (y1 - y0) * w;
-    if (superCount > maxSuperCount) maxSuperCount = superCount;
-    bands.push({ superStart, superCount, y0, y1 });
+  if (maxPx >= w) {
+    const maxRows = Math.max(1, Math.floor(maxPx / w));
+    for (let y0 = 0; y0 < h; y0 += maxRows) {
+      const y1 = Math.min(h, y0 + maxRows);
+      const superStart = y0 * w;
+      const superCount = (y1 - y0) * w;
+      if (superCount > maxSuperCount) maxSuperCount = superCount;
+      bands.push({ superStart, superCount, y0, y1 });
+    }
+  } else {
+    for (let y = 0; y < h; y++) {
+      for (let x0 = 0; x0 < w; x0 += maxPx) {
+        const x1 = Math.min(w, x0 + maxPx);
+        const superStart = y * w + x0;
+        const superCount = x1 - x0;
+        if (superCount > maxSuperCount) maxSuperCount = superCount;
+        bands.push({ superStart, superCount, y0: y, y1: y + 1 });
+      }
+    }
   }
   return { tiled: bands.length > 1, maxSuperCount, bands };
 }
@@ -518,6 +558,43 @@ fn evalRestirLight(kind: u32, idx: u32, u: f32, v: f32, origin: vec3<f32>, tShut
   return out;
 }
 
+fn evalRestirTermOrigin(surf: RestirSurf, ng: vec3<f32>, pt: vec3<f32>, tShut: f32) -> vec3<f32> {
+  let triIdx = bitcast<u32>(surf.sf3.x);
+  if (triIdx >= U.extra.w) { return pt; }
+  let tg = loadTriGeom(triIdx);
+  let ta = loadTriAttr(triIdx);
+  let hu = surf.sf3.z;
+  let hv = surf.sf3.w;
+  let w0 = 1.0 - hu - hv;
+  let hitInst = bitcast<u32>(surf.sf3.y);
+  var isId = true;
+  var rFwd = Affine3x4(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0));
+  var rInv = rFwd;
+  if (U.miscF2.y >= 0.5 && hitInst != 0xFFFFFFFFu) {
+    let im = loadInstTexel(hitInst, 6u);
+    let ifl = bitcast<u32>(im.y);
+    isId = (ifl & 1u) != 0u;
+    if (!isId) {
+      let xf = getInstanceXforms(hitInst, ifl, tShut > 1e-4, tShut);
+      rFwd = xf.fwd;
+      rInv = xf.inv;
+    }
+  }
+  let p0W = select(xformPoint(rFwd, tg.p0), tg.p0, isId);
+  let p1W = select(xformPoint(rFwd, tg.p0 + tg.e1), tg.p0 + tg.e1, isId);
+  let p2W = select(xformPoint(rFwd, tg.p0 + tg.e2), tg.p0 + tg.e2, isId);
+  let n0Raw = select(xformNormal(rInv, ta.n0), ta.n0, isId);
+  let n1Raw = select(xformNormal(rInv, ta.n1), ta.n1, isId);
+  let n2Raw = select(xformNormal(rInv, ta.n2), ta.n2, isId);
+  let n0B = select(ng, normalize(n0Raw), dot(n0Raw, n0Raw) > 1e-8);
+  let n1B = select(ng, normalize(n1Raw), dot(n1Raw, n1Raw) > 1e-8);
+  let n2B = select(ng, normalize(n2Raw), dot(n2Raw, n2Raw) > 1e-8);
+  let n0W = select(n0B, -n0B, dot(n0B, ng) < 0.0);
+  let n1W = select(n1B, -n1B, dot(n1B, ng) < 0.0);
+  let n2W = select(n2B, -n2B, dot(n2B, ng) < 0.0);
+  return pt + shadowTerminatorOffset(pt, ng, p0W, p1W, p2W, n0W, n1W, n2W, w0, hu, hv);
+}
+
 fn evalRestirTargetPdf(surf: RestirSurf, kind: u32, idx: u32, u: f32, v: f32, tShut: f32) -> f32 {
   if (surf.sf0.w <= 0.0 || kind == 0u) { return 0.0; }
   let pt = surf.sf0.xyz;
@@ -527,7 +604,8 @@ fn evalRestirTargetPdf(surf: RestirSurf, kind: u32, idx: u32, u: f32, v: f32, tS
   let ng = decodeOctNormalF32(surf.sf2.z);
 
   let hitEps = rayOriginEps(pt, max(U.miscF2.x, 1e-5));
-  let origin = pt + ng * hitEps;
+  let ptTerm = evalRestirTermOrigin(surf, ng, pt, tShut);
+  let origin = ptTerm + ng * hitEps;
   let ev = evalRestirLight(kind, idx, u, v, origin, tShut);
   if (ev.valid == 0u) { return 0.0; }
 
@@ -537,9 +615,10 @@ fn evalRestirTargetPdf(surf: RestirSurf, kind: u32, idx: u32, u: f32, v: f32, tS
 
   let bsdfVal = evalApproxBsdfFromSurf(surf, ev.wi);
   let effCos = select(1.0, cosS, cosS > 0.0);
+  let termW = select(1.0, shadowTerminatorFactor(ng, shN, ev.wi), cosS > 0.0);
   let radLum = max(dot(ev.radVal, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
-  let contrib = bsdfVal * ev.radVal * effCos;
-  let p = max(dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722)), radLum * effCos * 1e-5);
+  let contrib = bsdfVal * ev.radVal * (effCos * termW);
+  let p = max(dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722)), radLum * effCos * termW * 1e-5);
   return select(0.0, p, p > 0.0 && p < 1e20);
 }
 
@@ -551,7 +630,8 @@ fn evalRestirVis(surf: RestirSurf, kind: u32, idx: u32, u: f32, v: f32, tShut: f
   let hasSss = (sfMeta & 1u) != 0u;
   let ng = decodeOctNormalF32(surf.sf2.z);
   let hitEps = rayOriginEps(pt, max(U.miscF2.x, 1e-5));
-  let origin = pt + ng * hitEps;
+  let ptTerm = evalRestirTermOrigin(surf, ng, pt, tShut);
+  let origin = ptTerm + ng * hitEps;
   let ev = evalRestirLight(kind, idx, u, v, origin, tShut);
   if (ev.valid == 0u) { return 0.0; }
   let cosS = dot(shN, ev.wi);
@@ -559,7 +639,7 @@ fn evalRestirVis(surf: RestirSurf, kind: u32, idx: u32, u: f32, v: f32, tShut: f
   if (cosS <= minCos) { return 0.0; }
   if (ev.noShadow != 0u) { return 1.0; }
 
-  let originBack = pt - ng * hitEps;
+  let originBack = ptTerm - ng * hitEps;
   let shOrg = select(originBack, origin, cosS > 0.0);
   let tmax = select(select(ev.dist * 0.996, ev.dist * 0.998, kind == 1u), 1e20, ev.dist >= 1e19);
   let trSh = shadowTransmittance(shOrg, ev.wi, tmax, tShut);
@@ -722,14 +802,17 @@ fn buildExactHitShade(hitTri: u32, hitInst: u32, hitU: f32, hitV: f32, pt: vec3<
   let nsBase = ns;
   let t1Base = t1;
   let t2Base = t2;
-  let nScale = m6.w;
+  let nScaleX = m6.w;
+  let nScaleY = m7.z;
   var usedVmNormal = false;
   let pLocal = tg.p0 + tg.e1 * hitU + tg.e2 * hitV;
   let pObj = vmResolveObjPos(instMatIdx, pt, pLocal, instIsIdentity);
   let cosNV = clamp(abs(dot(nsBase, -rd)), 0.0, 1.0);
   let vmFlags = vmMatFlags(instMatIdx);
   if ((vmFlags & 32u) != 0u) {
-    let vmOut = evalShaderVm(instMatIdx, uv, uv1, uvFp, pObj, pt, nsBase, t1Base, t2Base, cosNV, (vmFlags & 4u) != 0u);
+    let t1Obj = select(xformDir(instInv, t1Base), vmResolveObjDir(instMatIdx, t1Base), instIsIdentity);
+    let t2Obj = select(xformDir(instInv, t2Base), vmResolveObjDir(instMatIdx, t2Base), instIsIdentity);
+    let vmOut = evalShaderVm(instMatIdx, uv, uv1, uvFp, pObj, pt, nsBase, t1Base, t2Base, t1Obj, t2Obj, cosNV, (vmFlags & 4u) != 0u);
     base = vmOut.base * vcol * instTint;
     metal = vmOut.metal;
     rough = vmOut.rough;
@@ -757,7 +840,7 @@ fn buildExactHitShade(hitTri: u32, hitInst: u32, hitU: f32, hitV: f32, pt: vec3<
   if (!usedVmNormal) {
     let texNorm = sampleAtlas(m3.x, uv, uv1, uvFp);
     if (texNorm.x >= 0.0) {
-      let tn = vec3<f32>((texNorm.x * 2.0 - 1.0) * nScale, (texNorm.y * 2.0 - 1.0) * nScale, max(0.05, texNorm.z * 2.0 - 1.0));
+      let tn = vec3<f32>((texNorm.x * 2.0 - 1.0) * nScaleX, (texNorm.y * 2.0 - 1.0) * nScaleY, max(0.05, texNorm.z * 2.0 - 1.0));
       let nMap = normalize(t1 * tn.x + t2 * tn.y + ns * tn.z);
       ns = select(normalize(nMap + ng * 0.25), nMap, dot(nMap, ng) > 0.05);
       if (hasGeoTan) {
@@ -780,7 +863,7 @@ fn buildExactHitShade(hitTri: u32, hitInst: u32, hitU: f32, hitV: f32, pt: vec3<
   var nCc = ns;
   let texCcNorm = sampleAtlas(m11.w, uv, uv1, uvFp);
   if (texCcNorm.x >= 0.0) {
-    let ctn = vec3<f32>((texCcNorm.x * 2.0 - 1.0) * nScale, (texCcNorm.y * 2.0 - 1.0) * nScale, max(0.05, texCcNorm.z * 2.0 - 1.0));
+    let ctn = vec3<f32>((texCcNorm.x * 2.0 - 1.0) * nScaleX, (texCcNorm.y * 2.0 - 1.0) * nScaleY, max(0.05, texCcNorm.z * 2.0 - 1.0));
     let cnMap = normalize(t1Base * ctn.x + t2Base * ctn.y + nsBase * ctn.z);
     if (dot(cnMap, ng) > 0.0) { nCc = cnMap; }
   }
@@ -954,7 +1037,14 @@ export function encodeRestirDiSample({
   const nPix = Math.max(1, (superCount | 0) || ((width | 0) * (height | 0)));
   const sStart = Math.max(0, superStart | 0);
   const clampedSpatial = Math.max(0, Math.min(2, Math.round(Number(spatialPasses) || 0)));
-  const chunkCap = Math.max(64, 3 * Math.max(1, waveCap | 0));
+  const maxWg = Math.max(
+    1,
+    Math.floor(
+      Number(device?.limits?.maxComputeWorkgroupsPerDimension) ||
+        DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+    )
+  );
+  const chunkCap = Math.max(64, Math.min(3 * Math.max(1, waveCap | 0), maxWg * 64));
   const numShadeChunks = Math.max(1, Math.ceil(nPix / chunkCap));
   const totalSlots = (enableTemporal ? 1 : 0) + clampedSpatial + numShadeChunks;
   const strideF32 = paramAlign >> 2;
@@ -1017,20 +1107,22 @@ export function encodeRestirDiSample({
 
   device.queue.writeBuffer(paramUniformBuf, 0, buf);
 
-  const run1D = (pipe, bg, sl, count) => {
+  const run1D = (pipe, bg, sl, count, label = 'restir1D') => {
+    const wgX = Math.ceil(count / 64);
+    assertDispatchWorkgroups(device, label, wgX, 1, 1);
     const pass = enc.beginComputePass();
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
     pass.setBindGroup(1, bindGroups.restirParamBG, [sl * paramAlign]);
-    pass.dispatchWorkgroups(Math.ceil(count / 64), 1, 1);
+    pass.dispatchWorkgroups(wgX, 1, 1);
     pass.end();
   };
 
   if (tempSlot >= 0) {
-    run1D(pipelines.temporal, bindGroups.temporalBG, tempSlot, nPix);
+    run1D(pipelines.temporal, bindGroups.temporalBG, tempSlot, nPix, 'restirTemporal');
   }
   for (let i = 0; i < spatialSlots.length; i++) {
-    run1D(pipelines.spatial, bindGroups.spatialBG, spatialSlots[i], nPix);
+    run1D(pipelines.spatial, bindGroups.spatialBG, spatialSlots[i], nPix, `restirSpatial#${i}`);
   }
 
   // Write WfStep static shadow slots when unified wfShadow executes ReSTIR direct shadow rays
@@ -1077,13 +1169,13 @@ export function encodeRestirDiSample({
     for (let ci = 0; ci < shadeChunks.length; ci++) {
       const ch = shadeChunks[ci];
       runWf(wfPipelines.prepIndirect, wfBindGroups.prepBG, 1, 1);
-      run1D(pipelines.shade, bindGroups.shadeBG, ch.slot, ch.count);
+      run1D(pipelines.shade, bindGroups.shadeBG, ch.slot, ch.count, 'restirShade');
       runWf(wfPipelines.prepIndirect, wfBindGroups.prepBG, 3, 1);
       runWfInd(wfPipelines.shadow, wfBindGroups.shadowBG, 5, 12);
     }
   } else {
     for (let ci = 0; ci < shadeChunks.length; ci++) {
-      run1D(pipelines.shade, bindGroups.shadeBG, shadeChunks[ci].slot, shadeChunks[ci].count);
+      run1D(pipelines.shade, bindGroups.shadeBG, shadeChunks[ci].slot, shadeChunks[ci].count, 'restirShade');
     }
   }
 

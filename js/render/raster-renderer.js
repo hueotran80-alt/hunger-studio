@@ -9,6 +9,84 @@ import * as THREE from 'three';
 import { PostProcessingManager, POST_PRESETS } from './post-processing.js';
 import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
 
+export const VIEWPORT_OVERLAY_NAMES = new Set([
+  'Floor_Grid', 'Selection_Helpers', 'ModalTransform_Helpers',
+  'Blender_3D_Cursor', 'Blender_Measure_Helper', 'EditMode_GizmoProxy',
+  'Camera.Frustum',
+]);
+
+/**
+ * Collects viewport overlay/helper/gizmo objects that must be excluded from off-screen
+ * stills and video frames while keeping renderable stage/backdrop/sky domes intact.
+ * @param {THREE.Object3D} scene
+ * @param {Array<THREE.Object3D>} [extraHelpers=[]]
+ * @returns {Array<THREE.Object3D>}
+ */
+export function collectViewportHelpersToHide(scene, extraHelpers = []) {
+  const collected = [];
+  if (Array.isArray(extraHelpers)) {
+    for (let i = 0; i < extraHelpers.length; i++) {
+      if (extraHelpers[i]) collected.push(extraHelpers[i]);
+    }
+  }
+  if (!scene) return collected;
+
+  const checkAndCollect = (child) => {
+    if (!child || !child.visible) return;
+    const isStage = Boolean(child.userData?.isRenderableStage) ||
+      child.name === 'Studio_Cyclorama_Backdrop' ||
+      child.name === 'Procedural_Sky_Dome';
+    const isOverlay =
+      VIEWPORT_OVERLAY_NAMES.has(child.name) ||
+      child.isTransformControls ||
+      child.isTransformControlsRoot ||
+      child.type === 'TransformControlsGizmo' ||
+      child.type === 'TransformControlsPlane' ||
+      /Helper$/.test(child.type || '') ||
+      (!isStage &&
+        child.name !== 'Scene_Collection' &&
+        child.userData &&
+        (child.userData.isHelper ||
+          child.userData.isGizmo ||
+          child.userData.isCameraPart ||
+          child.userData.isLightHelper ||
+          (child.userData.isSystemObject && (!child.children || child.children.length === 0))));
+    if (isOverlay) {
+      collected.push(child);
+    }
+  };
+
+  if (typeof scene.traverse === 'function') {
+    scene.traverse(checkAndCollect);
+  } else if (Array.isArray(scene.children)) {
+    for (const child of scene.children) checkAndCollect(child);
+  }
+  return collected;
+}
+
+/**
+ * Temporarily hides viewport overlays around a synchronous render callback and guarantees
+ * exact `.visible` restoration even if rendering throws.
+ */
+export function withHiddenViewportHelpers(scene, extraHelpers, fn) {
+  const toHide = collectViewportHelpersToHide(scene, extraHelpers);
+  const prevVisibilities = new Map();
+  for (let i = 0; i < toHide.length; i++) {
+    const obj = toHide[i];
+    if (obj && !prevVisibilities.has(obj)) {
+      prevVisibilities.set(obj, obj.visible);
+      obj.visible = false;
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    prevVisibilities.forEach((vis, obj) => {
+      obj.visible = vis;
+    });
+  }
+}
+
 export class RasterRenderer {
   /**
    * @param {Object} options
@@ -166,55 +244,18 @@ export class RasterRenderer {
     const target = options.target || null;
     const delta = options.delta !== undefined ? options.delta : 0.016;
     const hideHelpers = !!options.hideHelpers;
-    const helpersToHide = [...(options.helpersToHide || [])];
-
-    if (!this.renderer || !sc || !cam) return;
-
-    // Exports (video frames, stills) must not contain viewport overlays: grid, gizmo, cursor, camera bodies…
-    if (hideHelpers) {
-      const overlayNames = new Set([
-        'Floor_Grid', 'Selection_Helpers', 'ModalTransform_Helpers',
-        'Blender_3D_Cursor', 'Blender_Measure_Helper', 'EditMode_GizmoProxy',
-        'Camera.Frustum',
-      ]);
-      const checkAndCollect = (child) => {
-        if (!child || !child.visible) return;
-        const isStage = Boolean(child.userData?.isRenderableStage) ||
-          child.name === 'Studio_Cyclorama_Backdrop' ||
-          child.name === 'Procedural_Sky_Dome';
-        const isOverlay =
-          overlayNames.has(child.name) ||
-          child.isTransformControls ||
-          child.type === 'TransformControlsGizmo' ||
-          child.type === 'TransformControlsPlane' ||
-          /Helper$/.test(child.type || '') ||
-          (!isStage &&
-            child.name !== 'Scene_Collection' &&
-            child.userData &&
-            (child.userData.isHelper ||
-              child.userData.isCameraPart ||
-              child.userData.isLightHelper ||
-              (child.userData.isSystemObject && (!child.children || child.children.length === 0))));
-        if (isOverlay) {
-          helpersToHide.push(child);
-        }
-      };
-      if (typeof sc.traverse === 'function') {
-        sc.traverse(checkAndCollect);
-      } else if (Array.isArray(sc.children)) {
-        for (const child of sc.children) checkAndCollect(child);
-      }
-    }
+    const helpersToHide = hideHelpers
+      ? collectViewportHelpersToHide(sc, options.helpersToHide || [])
+      : [...(options.helpersToHide || [])];
 
     // Helper visibility toggle
     const prevVisibilities = new Map();
-    if (helpersToHide.length > 0) {
-      helpersToHide.forEach((obj) => {
-        if (obj) {
-          prevVisibilities.set(obj, obj.visible);
-          obj.visible = false;
-        }
-      });
+    for (let i = 0; i < helpersToHide.length; i++) {
+      const obj = helpersToHide[i];
+      if (obj && !prevVisibilities.has(obj)) {
+        prevVisibilities.set(obj, obj.visible);
+        obj.visible = false;
+      }
     }
 
     const prevRenderTarget = this.renderer.getRenderTarget();
@@ -231,8 +272,14 @@ export class RasterRenderer {
     try {
       if (target) {
         this.renderer.setRenderTarget(target);
-        this.renderer.clear();
-        this.renderer.render(sc, cam);
+        if (this.renderer.isWebGPURenderer) {
+          const prevAutoClear = this.renderer.autoClear;
+          this.renderer.autoClear = true;
+          try { this.renderer.render(sc, cam); } finally { this.renderer.autoClear = prevAutoClear; }
+        } else {
+          this.renderer.clear();
+          this.renderer.render(sc, cam);
+        }
       } else if (this.postProcessing && this.postProcessing.enabled && this.preset !== POST_PRESETS.FAST) {
         if (postSwapped) {
           this.postProcessing.updateCameraAndScene(cam, sc);

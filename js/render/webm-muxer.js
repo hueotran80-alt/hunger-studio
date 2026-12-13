@@ -158,6 +158,7 @@ export class WebMMuxer {
       width: Math.max(2, Math.round(v.width || 1280)),
       height: Math.max(2, Math.round(v.height || 720)),
       fps: Math.max(1, Number(v.fps) || 30),
+      colorSpace: v.colorSpace || { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
     };
 
     this.audio = options.audio ? {
@@ -267,6 +268,17 @@ export class WebMMuxer {
 
     // 3. Tracks
     const trackEntries = [];
+    const cs = this.video.colorSpace || {};
+    const matrixId = cs.matrix === 'rgb' ? 0 : (cs.matrix === 'smpte170m' ? 6 : (cs.matrix === 'bt470bg' ? 5 : 1));
+    const transferId = cs.transfer === 'iec61966-2-1' ? 13 : (cs.transfer === 'smpte170m' ? 6 : 1);
+    const primariesId = cs.primaries === 'smpte170m' ? 6 : (cs.primaries === 'bt470bg' ? 5 : 1);
+    const colourElement = ebmlElement(0x55b0, [
+      ebmlUint(0x55b1, matrixId), // MatrixCoefficients: 1=BT.709, 5=BT.470BG, 6=BT.601
+      ebmlUint(0x55b2, 8), // BitsPerChannel
+      ebmlUint(0x55b9, cs.fullRange ? 2 : 1), // Range: 1=limited, 2=full
+      ebmlUint(0x55ba, transferId), // TransferCharacteristics: 1=BT.709, 6=SMPTE170M, 13=sRGB
+      ebmlUint(0x55bb, primariesId), // Primaries: 1=BT.709, 5=BT.470BG, 6=SMPTE170M
+    ]);
     const videoTrack = ebmlElement(0xae, [
       ebmlUint(0xd7, 1), // TrackNumber
       ebmlUint(0x73c5, 1), // TrackUID
@@ -276,6 +288,7 @@ export class WebMMuxer {
       ebmlElement(0xe0, [
         ebmlUint(0xb0, this.video.width), // PixelWidth
         ebmlUint(0xba, this.video.height), // PixelHeight
+        colourElement,
       ]),
     ]);
     trackEntries.push(videoTrack);

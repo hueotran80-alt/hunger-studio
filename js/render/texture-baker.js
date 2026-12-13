@@ -162,7 +162,8 @@ export async function bakeMeshTexture({
   let activePool = externalPool;
 
   const bytes = externalKernel ? null : await loadKernelBytes(wasmSource);
-  const main = externalKernel || await RenderKernel.create(bytes);
+  let ownedMain = null;
+  let main = externalKernel || (!useThreads ? (ownedMain = await RenderKernel.create(bytes)) : null);
   // Note: bake.rs queries scene.bvh directly (not CpuTlas), so keep supportTlas: false;
   // route single-threaded ABI-capable runs through zero-copy ABI buildCpuScene.
   const useAbiBake = !useThreads && Boolean(main?.hasSceneAbi);
@@ -175,7 +176,9 @@ export async function bakeMeshTexture({
     kernel: useAbiBake ? main : null,
     buildCpuScene: useAbiBake,
   });
-  main.loadScene(packedScene);
+  if (!useThreads) {
+    main.loadScene(packedScene);
+  }
 
   try {
     if (useThreads) {
@@ -217,6 +220,7 @@ export async function bakeMeshTexture({
     }
 
     if (margin > 0) {
+      if (!main) main = ownedMain = await RenderKernel.create(bytes || await loadKernelBytes(wasmSource));
       main.dilateBakeMargin(rgba, cov, w, h, margin);
     }
 
@@ -251,6 +255,8 @@ export async function bakeMeshTexture({
     };
   } finally {
     ownedPool?.dispose();
+    ownedMain?.dispose();
+    if (bvhScene !== scene) bvhScene.clear?.();
   }
 }
 

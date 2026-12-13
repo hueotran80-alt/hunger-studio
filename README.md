@@ -150,7 +150,7 @@ crates/                     Rust WASM kernels: mesh_kernel, video_kernel,
 scripts/                    build_studio_catalog.py, blend_to_glb.py, user-journey tests
 cloudflare/                 Edge Worker, auth, store, billing, Supabase
 server.py                   HTTP 8080 + WebSocket 8082 + API cục bộ
-vendor/                     three r160, Rapier WASM, MediaPipe WASM
+vendor/                     three r187 (WebGPU + TSL), Rapier WASM, MediaPipe WASM
 tests/                      68 nhóm trong run_all.sh + 14 browser suite
 ```
 

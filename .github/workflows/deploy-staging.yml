@@ -21,11 +21,28 @@ jobs:
       - name: Verify credentials, docs & deploy Cloudflare Staging Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          STAGING_SUPABASE_URL: ${{ vars.STAGING_SUPABASE_URL }}
+          STAGING_SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          STAGING_R2_BUCKET: ${{ vars.STAGING_R2_BUCKET || 'hunger-assets-staging' }}
           STUDIO_R2_CDN: "1"
           HUNGER_ENV: "staging"
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "::error::CLOUDFLARE_API_TOKEN secret is not configured on GitHub; refusing fake-green staging deploy." >&2
+            exit 1
+          fi
+          if [ -z "$STAGING_SUPABASE_URL" ] || [ -z "$STAGING_SUPABASE_ANON_KEY" ]; then
+            echo "::error::STAGING_SUPABASE_URL and STAGING_SUPABASE_ANON_KEY must be configured for isolated staging." >&2
+            exit 1
+          fi
+          case "$STAGING_SUPABASE_URL" in
+            *fpkhjitqzieqofcviyqi*)
+              echo "::error::STAGING_SUPABASE_URL points to production Supabase project; refusing deploy." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$STAGING_R2_BUCKET" = "hunger-assets" ] || [ -z "$STAGING_R2_BUCKET" ]; then
+            echo "::error::STAGING_R2_BUCKET cannot use production bucket hunger-assets." >&2
             exit 1
           fi
           npm ci

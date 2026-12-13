@@ -10,6 +10,7 @@ export const TARGET_GPU_BUFFER_LIMIT = 1024 * 1024 * 1024; // 1 GiB safe cap
 export const DEFAULT_GPU_MAX_BUFFER_SIZE = 256 * 1024 * 1024; // 256 MiB WebGPU 1.0 Core spec minimum
 export const DEFAULT_GPU_MAX_STORAGE_BINDING_SIZE = 128 * 1024 * 1024; // 128 MiB WebGPU 1.0 Core spec minimum
 export const WEBGPU_CORE_MAX_STORAGE_BUFFERS_PER_STAGE = 8;
+export const DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
 
 /**
  * Selects safe elevated WebGPU device limits clamped to the user's actual GPU adapter capabilities.
@@ -73,9 +74,31 @@ export function assertDeviceBufferLimits(
 }
 
 /**
+ * Validates that compute dispatch workgroup counts stay within `maxComputeWorkgroupsPerDimension`.
+ * Prevents silent invalid command buffers when high-res renders exceed 65,535 workgroups in X/Y/Z.
+ */
+export function assertDispatchWorkgroups(device, label, x, y = 1, z = 1) {
+  const maxDim = Math.max(
+    1,
+    Number.isFinite(device?.limits?.maxComputeWorkgroupsPerDimension)
+      ? device.limits.maxComputeWorkgroupsPerDimension
+      : DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+  );
+  if (
+    !Number.isInteger(x) || x < 0 || x > maxDim ||
+    !Number.isInteger(y) || y < 0 || y > maxDim ||
+    !Number.isInteger(z) || z < 0 || z > maxDim
+  ) {
+    throw new Error(
+      `WebGPU dispatch "${label}" workgroups (${x}, ${y}, ${z}) exceed maxComputeWorkgroupsPerDimension (${maxDim}).`
+    );
+  }
+}
+
+/**
  * Returns a normalized snapshot of key WebGPU limits for diagnostics and budget gates.
  * @param {GPUAdapter|GPUDevice|Object} target
- * @returns {{ maxBufferSize: number, maxStorageBufferBindingSize: number, maxStorageBuffersPerShaderStage: number }}
+ * @returns {{ maxBufferSize: number, maxStorageBufferBindingSize: number, maxStorageBuffersPerShaderStage: number, maxComputeWorkgroupsPerDimension: number }}
  */
 export function getSafeDeviceLimitsSnapshot(target) {
   const lim = target?.limits || {};
@@ -87,5 +110,8 @@ export function getSafeDeviceLimitsSnapshot(target) {
     maxStorageBuffersPerShaderStage: Number.isFinite(lim.maxStorageBuffersPerShaderStage)
       ? lim.maxStorageBuffersPerShaderStage
       : WEBGPU_CORE_MAX_STORAGE_BUFFERS_PER_STAGE,
+    maxComputeWorkgroupsPerDimension: Number.isFinite(lim.maxComputeWorkgroupsPerDimension)
+      ? lim.maxComputeWorkgroupsPerDimension
+      : DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
   };
 }

@@ -90,10 +90,11 @@ fn projectRelToNdc(
 @group(0) @binding(10) var prevMomTex: texture_2d<f32>;
 @group(0) @binding(11) var prevGbuf1Tex: texture_2d<f32>;
 @group(0) @binding(12) var prevGbuf2Tex: texture_2d<f32>;
-@group(0) @binding(13) var outDiffTex: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(14) var outSpecTex: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(15) var outCleanTex: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(16) var outMomTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(13) var curMotionTex: texture_2d<f32>;
+@group(0) @binding(14) var outDiffTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(15) var outSpecTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(16) var outCleanTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(17) var outMomTex: texture_storage_2d<rgba16float, write>;
 
 @group(1) @binding(0) var<uniform> D: SvgfDecoupledUniforms;
 
@@ -151,7 +152,9 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let rough = clamp(g1.w, 0.04, 1.0);
   let ns = g1.xyz;
   let zCur = max(g0.w, 0.05);
-  let prevWorldPt = g2.xyz;
+  let curWorldPt = g2.xyz;
+  let objDelta = textureLoad(curMotionTex, coord, 0).xyz;
+  let prevWorldPt = curWorldPt + objDelta;
   let matId = g2.w;
   let effTspec = max(cSpec.a, 0.0);
 
@@ -685,6 +688,7 @@ fn atrousMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n0 = g1.xyz;
   let rough = clamp(g1.w, 0.04, 1.0);
   let p0 = g2.xyz;
+  let mId0 = g2.w;
 
   let wi = i32(w);
   let hi = i32(h);
@@ -703,12 +707,15 @@ fn atrousMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let qc = vec2<i32>(xx, yy);
       let qg1v = textureLoad(curGbuf1Tex, qc, 0);
       let qg2v = textureLoad(curGbuf2Tex, qc, 0);
-      if (qg1v.w >= 0.0 && qg2v.w >= -0.5) {
-        let qm = textureLoad(inMomTex, qc, 0);
-        let wv = gW[dy + 1] * gW[dx + 1];
-        varSumD += max(qm.y, 0.0) * wv;
-        varSumS += max(qm.w, 0.0) * wv;
-        varW += wv;
+      if (qg1v.w >= 0.0 && qg2v.w >= -0.5 && dot(n0, qg1v.xyz) >= 0.78 && abs(qg2v.w - mId0) < 0.5) {
+        let planeDistV = abs(dot(qg2v.xyz - p0, n0));
+        if (planeDistV / (z0 * 0.035 + 0.004) <= 4.0) {
+          let qm = textureLoad(inMomTex, qc, 0);
+          let wv = gW[dy + 1] * gW[dx + 1];
+          varSumD += max(qm.y, 0.0) * wv;
+          varSumS += max(qm.w, 0.0) * wv;
+          varW += wv;
+        }
       }
     }
   }
@@ -746,7 +753,7 @@ fn atrousMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let qc = vec2<i32>(xx, yy);
       let qg1 = textureLoad(curGbuf1Tex, qc, 0);
       let qg2 = textureLoad(curGbuf2Tex, qc, 0);
-      if (qg1.w < 0.0 || qg2.w < -0.5) { continue; }
+      if (qg1.w < 0.0 || qg2.w < -0.5 || abs(qg2.w - mId0) >= 0.5) { continue; }
       let dn = max(dot(n0, qg1.xyz), 0.0);
       if (dn < 0.78) { continue; }
 

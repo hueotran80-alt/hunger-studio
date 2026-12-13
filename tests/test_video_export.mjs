@@ -23,6 +23,11 @@ import {
   burnInMetadataInPlace,
   downscaleRgbaBox,
 } from '../js/render/video-kernel-bridge.js';
+import {
+  applyColorGradeJs,
+  burnInMetadataJs,
+  downscaleRgbaBoxJs,
+} from '../js/render/video-kernel-fallback.js';
 import { VideoExportManager, VIDEO_BUDGET, formatTimecode, buildExportFilename } from '../js/render/video-export.js';
 import { VideoEncoderClient, BT709_VIDEO_COLOR_SPACE, probePreferredVideoConfig } from '../js/render/video-encoder.js';
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4ArrayBufferTarget } from 'mp4-muxer';
@@ -539,13 +544,13 @@ test('Rust Video Kernel v2: Metadata Burn-In, Color Grade (Exposure/Contrast/Sat
   const diffAfterStamp = computeFrameDiff(bufA, bufB);
   assert.ok(diffAfterStamp > 0.01, `Burn-in metadata phải làm thay đổi pixel thanh đáy (diff=${diffAfterStamp})`);
 
-  // Exposure 1.5x, Exposure=0 (fade-to-black), Exposure=10 clamp, Contrast=0 (flat mid-gray 128)
+  // Linear-light 1.5x exposure on sRGB 100 (~0.1274 lin * 1.5 = ~0.1912 lin -> ~121 sRGB)
   const gradeBuf = new Uint8Array(16 * 16 * 4);
   for (let i = 0; i < gradeBuf.length; i += 4) {
     gradeBuf[i] = 100; gradeBuf[i + 1] = 100; gradeBuf[i + 2] = 100; gradeBuf[i + 3] = 255;
   }
   applyColorGradeInPlace(gradeBuf, 16, 16, { exposure: 1.5, contrast: 1.0, saturation: 1.0, vignette: 0.0 });
-  assert.ok(gradeBuf[0] >= 145 && gradeBuf[0] <= 155, `Exposure 1.5x từ 100 phải ~150 (thực tế: ${gradeBuf[0]})`);
+  assert.ok(gradeBuf[0] >= 119 && gradeBuf[0] <= 123, `Exposure 1.5x tuyến tính từ sRGB 100 phải ~121 (thực tế: ${gradeBuf[0]})`);
 
   const darkBuf = new Uint8Array([150, 100, 50, 255, 150, 100, 50, 255, 150, 100, 50, 255, 150, 100, 50, 255]);
   applyColorGradeInPlace(darkBuf, 2, 2, { exposure: 0.0, contrast: 1.0, saturation: 1.0, vignette: 0.0 });
@@ -1368,6 +1373,84 @@ await testAsync('Stage 6 VideoExportManager: WebGPU Zero-Copy OffscreenCanvas->V
     else globalThis.EncodedVideoChunk = savedEVC;
     if (savedOffscreen === undefined) delete globalThis.OffscreenCanvas;
     else globalThis.OffscreenCanvas = savedOffscreen;
+  }
+});
+
+// 28. AUD-RND-12: Odd dimensions I420 ceil(w/2), BT.601 neutral gray ramp U=128 & JS fallback parity
+test('AUD-RND-12: Kích thước lẻ ceil(w/2), BT.601 dải xám U=128 & JS fallback parity (no WASM)', () => {
+  for (const [w, h] of [[1, 1], [3, 5], [17, 11]]) {
+    const rgba = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = (i * 53 + 17) & 255;
+      rgba[i * 4 + 1] = (i * 97 + 41) & 255;
+      rgba[i * 4 + 2] = (i * 193 + 7) & 255;
+      rgba[i * 4 + 3] = 255;
+    }
+    const yuv = rgbaToYuv420pBt709(rgba, w, h);
+    const hw = Math.ceil(w / 2);
+    const hh = Math.ceil(h / 2);
+    assert.strictEqual(yuv.uPlane.length, hw * hh, `Odd ${w}x${h} U plane must use ceil`);
+    assert.strictEqual(yuv.contiguous.length, w * h + 2 * hw * hh);
+  }
+  const gray = new Uint8Array(256 * 2 * 4);
+  for (let r = 0; r < 2; r++) {
+    for (let x = 0; x < 256; x++) {
+      const i = (r * 256 + x) * 4;
+      gray[i] = x; gray[i + 1] = x; gray[i + 2] = x; gray[i + 3] = 255;
+    }
+  }
+  const bt601 = rgbaToYuv420p(gray, 256, 2);
+  assert.ok(bt601.uPlane.every((v) => v === 128), 'BT.601 neutral gray ramp must keep U=128');
+  assert.ok(bt601.vPlane.every((v) => v === 128), 'BT.601 neutral gray ramp must keep V=128');
+
+  const wasmPx = new Uint8Array([100, 140, 200, 255, 80, 120, 60, 255, 100, 140, 200, 255, 80, 120, 60, 255]);
+  const jsPx = wasmPx.slice();
+  applyColorGradeInPlace(wasmPx, 2, 2, { exposure: 1.5, contrast: 1.2, saturation: 0.7, vignette: 0.3 });
+  applyColorGradeJs(jsPx, 2, 2, 1.5, 1.2, 0.7, 0.3);
+  for (let i = 0; i < wasmPx.length; i++) {
+    assert.ok(Math.abs(wasmPx[i] - jsPx[i]) <= 1, `JS grade fallback idx ${i} diverged: ${wasmPx[i]} vs ${jsPx[i]}`);
+  }
+  const stamp = new Uint8Array(64 * 32 * 4).fill(120);
+  burnInMetadataJs(stamp, 64, 32, 'F:01', 0, 1);
+  assert.ok(computeFrameDiff(stamp, new Uint8Array(64 * 32 * 4).fill(120)) > 0.01);
+  const srcDown = new Uint8Array(4 * 4 * 4);
+  for (let i = 0; i < 16; i++) { srcDown[i * 4] = 180; srcDown[i * 4 + 1] = 90; srcDown[i * 4 + 2] = 40; srcDown[i * 4 + 3] = 255; }
+  const jsDown = downscaleRgbaBoxJs(srcDown, 4, 4, 2, 2, new Uint8ClampedArray(2 * 2 * 4));
+  assert.deepStrictEqual(Array.from(jsDown.slice(0, 4)), [180, 90, 40, 255]);
+});
+
+// 29. AUD-RND-12: FrameSource lazy alloc, WebMMuxer Colour EBML 0x55b0 & 4K probeCapabilities
+await testAsync('AUD-RND-12: Lazy FrameSource (0 buffer at new), WebM Colour 0x55b0 & 4K codec probe', async () => {
+  const lazyFs = new FrameSource({ renderer: { isWebGPURenderer: true }, scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(), width: 3840, height: 2160 });
+  assert.strictEqual(lazyFs.renderTarget, null, 'FrameSource must NOT allocate 4K renderTarget in constructor');
+  assert.strictEqual(lazyFs.pixelBuffer, null, 'FrameSource must NOT allocate 33MB pixelBuffer in constructor');
+  assert.strictEqual(lazyFs.canvas, null, 'FrameSource must NOT allocate 4K 2D canvas in constructor');
+  lazyFs.dispose();
+
+  const wm = new WebMMuxer({ video: { codec: 'V_VP9', width: 3840, height: 2160, fps: 60 } });
+  wm.addVideoChunk(new Uint8Array([0x82, 0x00]), 0, 16667, true);
+  const bytes = new Uint8Array(wm.finalize());
+  const hex = Array.from(bytes.slice(0, 512), (b) => b.toString(16).padStart(2, '0')).join('');
+  assert.ok(hex.includes('55b0'), 'WebMMuxer header must contain EBML Colour element 0x55b0');
+
+  const seenCodecs = [];
+  const savedVE = globalThis.VideoEncoder;
+  const savedVF = globalThis.VideoFrame;
+  globalThis.VideoFrame = function DummyVF() {};
+  globalThis.VideoEncoder = {
+    async isConfigSupported(cfg) {
+      seenCodecs.push(`${cfg.width}x${cfg.height}:${cfg.codec}`);
+      return { supported: cfg.codec === 'avc1.640033' || cfg.codec === 'vp09.00.51.08' };
+    },
+  };
+  try {
+    const caps = await VideoEncoderClient.probeCapabilities(3840, 2160, 60);
+    assert.strictEqual(caps.mp4Codec, 'avc1.640033', '4K probe must select Level 5.1 avc1.640033');
+    assert.strictEqual(caps.webmCodec, 'vp09.00.51.08', '4K probe must select Level 5.1 vp09.00.51.08');
+    assert.ok(seenCodecs.some((s) => s.includes('avc1.640033')));
+  } finally {
+    if (savedVE === undefined) delete globalThis.VideoEncoder; else globalThis.VideoEncoder = savedVE;
+    if (savedVF === undefined) delete globalThis.VideoFrame; else globalThis.VideoFrame = savedVF;
   }
 });
 

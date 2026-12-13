@@ -36,10 +36,15 @@ import {
   WGSL_SSS_MATH_LIB,
   WGSL_RANDOM_WALK_SSS_LIB,
   WGSL_VOLUME_LIB,
+  WGSL_AOV_PACK_LIB,
 } from './webgpu-wgsl-core.js';
 import { WGSL_SHADER_VM_CORE_LIB } from './webgpu-shader-vm.js';
 import { getRestirDiIncludes } from './webgpu-restir-di.js';
 import { loadWfShadeRestirShaders, assembleWfShadeRestirShadersSync } from './wf-shade-restir.js';
+import {
+  DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
+  assertDispatchWorkgroups,
+} from './device-limits.js';
 
 export const MAX_WAVE_PATHS = 131072; // 128K concurrent paths/tile
 export const WF_POOL_VEC4_PER_SLOT = 12; // 192 B/slot across 4 SoA regions (Ray, Hit, PathState, SampleAov)
@@ -48,13 +53,23 @@ export const WF_CTRL_BYTES = 32; // 8 x u32 (active, next, shadowCnt, reserved, 
 export const WF_INDIRECT_BYTES = 48; // 4 x 3 x u32 indirect dispatch args (separated for WebGPU sync scope)
 
 /**
- * Computes a safe per-tile active path capacity that fits comfortably inside `maxStorageBufferBindingSize`
- * and `MAX_WAVE_PATHS` so 1080p/4K renders tile automatically without exceeding GPU binding limits.
+ * Computes a safe per-tile active path capacity that fits comfortably inside `maxStorageBufferBindingSize`,
+ * `maxComputeWorkgroupsPerDimension` (including up to 3 shadow rays/path), and `MAX_WAVE_PATHS`.
  */
-export function computeWaveTileCap(pixelCount, maxStorageBindingSize = 128 * 1024 * 1024, overrideCap = 0) {
+export function computeWaveTileCap(
+  pixelCount,
+  maxStorageBindingSize = 128 * 1024 * 1024,
+  overrideCap = 0,
+  maxComputeWorkgroupsPerDimension = DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+) {
   const nPix = Math.max(1, pixelCount | 0);
   const maxByBinding = Math.max(1, Math.floor((Number(maxStorageBindingSize) || (128 * 1024 * 1024)) / 256));
-  const hardMax = Math.min(MAX_WAVE_PATHS, maxByBinding);
+  const maxWg = Math.max(
+    1,
+    Math.floor(Number(maxComputeWorkgroupsPerDimension) || DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION)
+  );
+  const maxByWorkgroups = Math.max(1, Math.floor((maxWg * 64) / 3));
+  const hardMax = Math.min(MAX_WAVE_PATHS, maxByBinding, maxByWorkgroups);
   const ov = Number(overrideCap) | 0;
   if (ov > 0) {
     return Math.max(1, Math.min(nPix, hardMax, ov));
@@ -127,7 +142,7 @@ ${WGSL_WF_STEP_STRUCT}
 @group(0) @binding(0) var<uniform> U: Uniforms;
 @group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> accumBuf: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> gbuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> gbufStats: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> stateBuf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> wfPool: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> wfRayQueue: array<u32>;
@@ -181,7 +196,8 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let gx = pixelIdx % w;
   let gy = pixelIdx / w;
-  let gb = pixelIdx * 4u;
+  let C = wfStep.p1.x;
+  wfRayQueue[2u * C + slotIdx] = 0u;
   let sampleIdx = wfStep.p0.x;
   let initPixel = (wfStep.p1.z & 1u) != 0u;
   let isOrtho = U.camRight.w > 0.5;
@@ -191,9 +207,10 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bgMode = u32(round(U.prevUp.w));
 
   if (initPixel) {
-    // Conservative Root-AABB Sky Cull (O(1) fast path matching traceMain; disabled when volume active)
+    // Conservative Frustum-Padded Root-AABB Sky Cull (matches Rust CPU; skips HDRI & scales pad by pixel footprint)
     let hasVol = (wfStep.p1.z & 4u) != 0u;
-    let canSkyCull = !hasVol && aperture <= 0.0 && shutter <= 1e-4 && U.extra.y > 0u;
+    let hasHdriBg = bgMode == 0u && U.miscF.z > 0.5;
+    let canSkyCull = !hasVol && !hasHdriBg && aperture <= 0.0 && shutter <= 1e-4 && U.extra.y > 0u;
     if (canSkyCull) {
       let ndcX = ((f32(gx) + 0.5) / f32(w)) * 2.0 - 1.0;
       let ndcY = 1.0 - ((f32(gy) + 0.5) / f32(h)) * 2.0;
@@ -205,8 +222,11 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       let nb = U.megaAccelOff.x;
       let rb = cwbvhRootBounds(CwbvhNode(accelBuf[nb], accelBuf[nb + 1u], accelBuf[nb + 2u], accelBuf[nb + 3u], accelBuf[nb + 4u]));
-      let rootMin = rb[0] - vec3<f32>(0.08);
-      let rootMax = rb[1] + vec3<f32>(0.08);
+      let maxD = max(max(length(rb[0] - U.camOrigin.xyz), length(rb[1] - U.camOrigin.xyz)), 1.0);
+      let pxStep = length(U.camRight.xyz) * (2.0 / f32(max(1u, w))) + length(U.camUp.xyz) * (2.0 / f32(max(1u, h)));
+      let pad = select(pxStep * maxD * 1.5 + 0.02, pxStep * 1.5 + 0.02, isOrtho);
+      let rootMin = rb[0] - vec3<f32>(pad);
+      let rootMax = rb[1] + vec3<f32>(pad);
       if (U.miscF2.y < -0.5 || hitAabb(rootMin, rootMax, roC, safeInvDir(rdC), 1e20) >= 1e29) {
         var bgRad = vec3<f32>(0.0);
         var bgA = 1.0;
@@ -215,20 +235,14 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         else { bgRad = evalEnv(rdC); }
         let lum = dot(bgRad, vec3<f32>(0.2126, 0.7152, 0.0722));
         accumBuf[pixelIdx] = vec4<f32>(bgRad, bgA);
-        gbuf[gb] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        gbuf[gb + 1u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        gbuf[gb + 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-        gbuf[gb + 3u] = vec4<f32>(lum, lum * lum, 1.0, 1.0);
+        gbufStats[pixelIdx] = vec4<f32>(lum, lum * lum, 1.0, 1.0);
         stateBuf[pixelIdx] = vec4<f32>(0.0, 0.0, 1.0, 2.0);
         clearRestirSlot(pixelIdx);
         return;
       }
     }
     accumBuf[pixelIdx] = vec4<f32>(0.0);
-    gbuf[gb] = vec4<f32>(0.0);
-    gbuf[gb + 1u] = vec4<f32>(0.0);
-    gbuf[gb + 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    gbuf[gb + 3u] = vec4<f32>(0.0);
+    gbufStats[pixelIdx] = vec4<f32>(0.0);
     stateBuf[pixelIdx] = vec4<f32>(0.0);
   } else {
     let prevSt = stateBuf[pixelIdx];
@@ -280,7 +294,6 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let coneWidth = select(0.0, pxSpread, isOrtho);
   let coneSpread = select(pxSpread, 0.0, isOrtho);
 
-  let C = wfStep.p1.x;
   let rBase = slotIdx * 2u;
   wfPool[rBase] = vec4<f32>(ro, tShut);
   wfPool[rBase + 1u] = vec4<f32>(rd, bitcast<f32>(pixelIdx));
@@ -447,6 +460,7 @@ ${WGSL_WF_STEP_STRUCT}
 
 ${WGSL_QMC_LIB}
 ${WGSL_AABB_HELPER}
+${WGSL_AOV_PACK_LIB}
 ${WGSL_INST_PREV_LIB}
 ${WGSL_BVH_TRAVERSAL_LIB}
 ${WGSL_ENV_EVAL_LIB}
@@ -609,7 +623,7 @@ fn wfVolumeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!aovDone && hitTri == 0xFFFFFFFFu) {
       let aBase = 8u * C + slotIdx * 4u;
       wfPool[aBase] = vec4<f32>(1.0, 1.0, 1.0, 12.0);
-      wfPool[aBase + 1u] = vec4<f32>(-rd, 1.0);
+      wfPool[aBase + 1u] = packAovNormalMotion(-rd, vec3<f32>(0.0));
       wfPool[aBase + 2u] = vec4<f32>(ro + rd * 12.0, -3.0);
       wfPool[aBase + 3u].x = 1.0;
       wfPool[aBase + 3u].y = 0.0;
@@ -775,7 +789,7 @@ fn wfVolumeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!aovDone && bounce == 0u && hitTri == 0xFFFFFFFFu) {
     let aBase = 8u * C + slotIdx * 4u;
     wfPool[aBase] = vec4<f32>(1.0, 1.0, 1.0, 12.0);
-    wfPool[aBase + 1u] = vec4<f32>(-rd, 1.0);
+    wfPool[aBase + 1u] = packAovNormalMotion(-rd, vec3<f32>(0.0));
     wfPool[aBase + 2u] = vec4<f32>(ro + rd * 12.0, -3.0);
     wfPool[aBase + 3u] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     aovDone = true;
@@ -843,7 +857,7 @@ ${WGSL_WF_STEP_STRUCT}
 @group(0) @binding(0) var<uniform> U: Uniforms;
 @group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read> sceneAttrBuf: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> wfShadowBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> wfShadowBuf: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> wfPool: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> wfCtrl: array<u32>;
 @group(0) @binding(6) var<storage, read_write> restirDiBuf: array<vec4<u32>>;
@@ -878,14 +892,16 @@ fn wfShadowMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let s2 = wfShadowBuf[sBase + 2u];
   let s3 = wfShadowBuf[sBase + 3u];
   let rawTarget = bitcast<u32>(s2.w);
+  if (rawTarget == 0x40000000u) { return; }
 
   let trSh = shadowTransmittance(s0.xyz, s1.xyz, s0.w, s1.w);
-  if (trSh.x + trSh.y + trSh.z > 0.0) {
-    let visContrib = s2.xyz * trSh;
-    let sf = clamp(s3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
-    let cDiff = visContrib * (vec3<f32>(1.0) - sf);
-    let cSpec = visContrib * sf;
-    if ((rawTarget & 0x80000000u) != 0u) {
+  let hasVis = (trSh.x + trSh.y + trSh.z) > 0.0;
+  let visContrib = select(vec3<f32>(0.0), s2.xyz * trSh, hasVis);
+  if ((rawTarget & 0x80000000u) != 0u) {
+    if (hasVis) {
+      let sf = clamp(s3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+      let cDiff = visContrib * (vec3<f32>(1.0) - sf);
+      let cSpec = visContrib * sf;
       let localIdx = rawTarget & 0x7FFFFFFFu;
       let superCount = max(1u, wfStep.p2.y);
       let directBank = wfStep.p2.z & 1u;
@@ -894,17 +910,69 @@ fn wfShadowMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let cur1 = bitcast<vec4<f32>>(restirDiBuf[outOff + 1u]);
       restirDiBuf[outOff] = bitcast<vec4<u32>>(vec4<f32>(cur0.rgb + cDiff, 1.0));
       restirDiBuf[outOff + 1u] = bitcast<vec4<u32>>(vec4<f32>(cur1.rgb + cSpec, 1.0));
-    } else if ((wfStep.p1.z & 32u) != 0u && s3.w > 0.5) {
-      let svBase = wfStep.p2.w + rawTarget * 5u;
-      let curD = bitcast<vec4<f32>>(restirDiBuf[svBase]);
-      let curS = bitcast<vec4<f32>>(restirDiBuf[svBase + 1u]);
-      restirDiBuf[svBase] = bitcast<vec4<u32>>(vec4<f32>(curD.rgb + cDiff, curD.w));
-      restirDiBuf[svBase + 1u] = bitcast<vec4<u32>>(vec4<f32>(curS.rgb + cSpec, curS.w));
-    } else {
-      let pBase = 4u * C + rawTarget * 4u;
-      let cur = wfPool[pBase + 1u];
-      wfPool[pBase + 1u] = vec4<f32>(cur.xyz + visContrib, cur.w);
     }
+  } else {
+    wfShadowBuf[sBase + 2u] = vec4<f32>(visContrib, s2.w);
+  }
+}
+`;
+
+// ─── Stage 6b: Deterministic Per-Slot Shadow Reduction (4 storage buffers, zero race) ───
+export const WF_SHADOW_REDUCE_WGSL = /* wgsl */ `
+${WGSL_WF_STEP_STRUCT}
+
+@group(0) @binding(0) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> wfRayQueue: array<u32>;
+@group(0) @binding(2) var<storage, read> wfShadowBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> restirDiBuf: array<vec4<u32>>;
+
+@group(1) @binding(0) var<uniform> wfStep: WfStep;
+
+@compute @workgroup_size(64)
+fn wfShadowReduceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let slotIdx = gid.x;
+  let tileCount = wfStep.p0.w;
+  if (slotIdx >= tileCount) { return; }
+
+  let C = wfStep.p1.x;
+  let packedRange = wfRayQueue[2u * C + slotIdx];
+  if (packedRange == 0u) { return; }
+  wfRayQueue[2u * C + slotIdx] = 0u;
+
+  let shCnt = min(packedRange & 3u, 3u);
+  let shStart = packedRange >> 2u;
+  let isDecoupled = (wfStep.p1.z & 32u) != 0u;
+
+  var nonPrimaryRad = vec3<f32>(0.0);
+  var primaryDiff = vec3<f32>(0.0);
+  var primarySpec = vec3<f32>(0.0);
+  var hasPrimary = false;
+
+  for (var k = 0u; k < shCnt; k = k + 1u) {
+    let sBase = (shStart + k) * 4u;
+    let visContrib = wfShadowBuf[sBase + 2u].xyz;
+    let s3 = wfShadowBuf[sBase + 3u];
+    if (isDecoupled && s3.w > 0.5) {
+      let sf = clamp(s3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+      primaryDiff = primaryDiff + visContrib * (vec3<f32>(1.0) - sf);
+      primarySpec = primarySpec + visContrib * sf;
+      hasPrimary = true;
+    } else {
+      nonPrimaryRad = nonPrimaryRad + visContrib;
+    }
+  }
+
+  if (hasPrimary) {
+    let svBase = wfStep.p2.w + slotIdx * 5u;
+    let curD = bitcast<vec4<f32>>(restirDiBuf[svBase]);
+    let curS = bitcast<vec4<f32>>(restirDiBuf[svBase + 1u]);
+    restirDiBuf[svBase] = bitcast<vec4<u32>>(vec4<f32>(curD.rgb + primaryDiff, curD.w));
+    restirDiBuf[svBase + 1u] = bitcast<vec4<u32>>(vec4<f32>(curS.rgb + primarySpec, curS.w));
+  }
+  if (nonPrimaryRad.x + nonPrimaryRad.y + nonPrimaryRad.z > 0.0) {
+    let pBase = 4u * C + slotIdx * 4u;
+    let cur = wfPool[pBase + 1u];
+    wfPool[pBase + 1u] = vec4<f32>(cur.xyz + nonPrimaryRad, cur.w);
   }
 }
 `;
@@ -918,8 +986,10 @@ export const WAVEFRONT_WGSL_SHADERS = Object.freeze({
   wfVolume: WF_VOLUME_WGSL,
   wfShade: _syncWfSections.WF_SHADE_RESTIR || '',
   wfShadow: WF_SHADOW_WGSL,
+  wfShadowReduce: WF_SHADOW_REDUCE_WGSL,
   wfAccum: _syncWfSections.WF_ACCUM || '',
   wfAccumGbuf: _syncWfSections.WF_ACCUM_GBUF || '',
+  wfAccumMotion: _syncWfSections.WF_ACCUM_MOTION || '',
 });
 
 export async function createWavefrontSssPipeline(device, compileAndCheck, layouts) {
@@ -1032,7 +1102,7 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     { binding: 0, kind: 'uniform' },
     { binding: 1, kind: 'ro-storage' },
     { binding: 2, kind: 'ro-storage' },
-    { binding: 3, kind: 'ro-storage' },
+    { binding: 3, kind: 'rw-storage' },
     { binding: 4, kind: 'rw-storage' },
     { binding: 5, kind: 'ro-storage' },
     { binding: 6, kind: 'rw-storage' },
@@ -1079,8 +1149,25 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     { binding: 11, kind: 'storage-tex-rgba32f' },
     { binding: 12, kind: 'storage-tex-rgba16f' },
   ]);
+  // 4 storage buffers (wfPool, wfRayQueue, wfShadowBuf, restirDiBuf)
+  const shadowReduceBGL = makeBgl(device, [
+    { binding: 0, kind: 'rw-storage' },
+    { binding: 1, kind: 'rw-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'rw-storage' },
+  ]);
+  // 3 storage buffers (gbufStats, stateBuf, wfPool) + 2 sampled + 1 storage write texture (rgba16f)
+  const accumMotionBGL = makeBgl(device, [
+    { binding: 0, kind: 'uniform' },
+    { binding: 1, kind: 'ro-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'ro-storage' },
+    { binding: 4, kind: 'tex-2d-unfilterable' },
+    { binding: 5, kind: 'storage-tex-rgba16f' },
+    { binding: 6, kind: 'tex-2d-unfilterable' },
+  ]);
 
-  const layouts = { wfStepBGL, prepBGL, rayGenBGL, intersectBGL, shadeBGL, shadowBGL, accumBGL, accumGbufBGL };
+  const layouts = { wfStepBGL, prepBGL, rayGenBGL, intersectBGL, shadeBGL, shadowBGL, shadowReduceBGL, accumBGL, accumGbufBGL, accumMotionBGL };
 
   const makePipe = async (label, code, entryPoint, bgl) => {
     const mod = await compileAndCheck(label, code);
@@ -1088,19 +1175,21 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     return device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint } });
   };
 
-  const [prepIndirect, rayGen, intersect, shade, shadow, accum, accumGbuf] = await Promise.all([
+  const [prepIndirect, rayGen, intersect, shade, shadow, shadowReduce, accum, accumGbuf, accumMotion] = await Promise.all([
     makePipe('wf_prep_indirect', WF_PREP_INDIRECT_WGSL, 'wfPrepIndirectMain', prepBGL),
     makePipe('wf_raygen', WF_RAYGEN_WGSL, 'wfRayGenMain', rayGenBGL),
     makePipe('wf_intersect', WF_INTERSECT_WGSL, 'wfIntersectMain', intersectBGL),
     makePipe('wf_shade', sections.WF_SHADE_RESTIR, 'wfShadeMain', shadeBGL),
     makePipe('wf_shadow', WF_SHADOW_WGSL, 'wfShadowMain', shadowBGL),
+    makePipe('wf_shadow_reduce', WF_SHADOW_REDUCE_WGSL, 'wfShadowReduceMain', shadowReduceBGL),
     makePipe('wf_accum', sections.WF_ACCUM, 'wfAccumMain', accumBGL),
     makePipe('wf_accum_gbuf', sections.WF_ACCUM_GBUF, 'wfAccumGbufMain', accumGbufBGL),
+    makePipe('wf_accum_motion', sections.WF_ACCUM_MOTION, 'wfAccumMotionMain', accumMotionBGL),
   ]);
 
   return {
     layouts,
-    pipelines: { prepIndirect, rayGen, intersect, shade, shadow, accum, accumGbuf },
+    pipelines: { prepIndirect, rayGen, intersect, shade, shadow, shadowReduce, accum, accumGbuf, accumMotion },
   };
 }
 
@@ -1140,6 +1229,7 @@ export function encodeWavefrontTileChunk({
   sharcUniformBG = null,
   sharcUniformOffset = 0,
   decoupledSvgf = false,
+  writeGbufTex = false,
   svgfSlotBase = 0,
 }) {
   const mb = Math.max(1, Math.round(Number(maxBounces) || 1));
@@ -1200,11 +1290,12 @@ export function encodeWavefrontTileChunk({
 
   device.queue.writeBuffer(stepUniformBuf, 0, stepData);
 
-  const { prepIndirect, rayGen, intersect, shade, shadow, accum, accumGbuf } = pipelines;
-  const { prepBG, rayGenBG, intersectBG, shadeBG, shadowBG, accumBG, accumBGs, accumGbufBG, accumGbufBGs, wfStepBG } = bindGroups;
+  const { prepIndirect, rayGen, intersect, shade, shadow, shadowReduce, accum, accumGbuf, accumMotion } = pipelines;
+  const { prepBG, rayGenBG, intersectBG, shadeBG, shadowBG, shadowReduceBG, accumBG, accumBGs, accumGbufBG, accumGbufBGs, accumMotionBG, accumMotionBGs, wfStepBG } = bindGroups;
   const tileWg = Math.ceil(tileCount / 64);
 
-  const runCompute = (pipe, bg, slot, wgX) => {
+  const runCompute = (pipe, bg, slot, wgX, label = 'wfCompute') => {
+    assertDispatchWorkgroups(device, label, wgX, 1, 1);
     const pass = enc.beginComputePass();
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
@@ -1247,21 +1338,30 @@ export function encodeWavefrontTileChunk({
         qPass.end();
       }
       runIndirect(shade, shadeBG, bSlot, 0);
-      if (b < mb) {
-        if (hasAnalytic || hasEmissive || hasHdri) {
-          runCompute(prepIndirect, prepBG, 3, 1);
-          runIndirect(shadow, shadowBG, 5, 12);
+      if ((b < mb || hasSss) && (hasAnalytic || hasEmissive || hasHdri)) {
+        runCompute(prepIndirect, prepBG, 3, 1);
+        runIndirect(shadow, shadowBG, 5, 12);
+        if (shadowReduce && shadowReduceBG) {
+          runCompute(shadowReduce, shadowReduceBG, 5, tileWg);
         }
+      }
+      if (b < mb) {
         runCompute(prepIndirect, prepBG, 4, 1);
       }
     }
 
-    if (decoupledSvgf) {
+    if (writeGbufTex || decoupledSvgf) {
       const gbufPing = sm.sampleIdx & 1;
       const gbufBg = accumGbufBGs ? accumGbufBGs[gbufPing] : accumGbufBG;
       if (accumGbuf && gbufBg) {
         runCompute(accumGbuf, gbufBg, sm.accSlot, tileWg);
       }
+      const motionBg = accumMotionBGs ? accumMotionBGs[gbufPing] : accumMotionBG;
+      if (accumMotion && motionBg) {
+        runCompute(accumMotion, motionBg, sm.accSlot, tileWg);
+      }
+    }
+    if (decoupledSvgf) {
       const aovPing = preAccum ? 0 : (sm.sampleIdx & 1);
       const aovBg = accumBGs ? accumBGs[aovPing] : accumBG;
       runCompute(accum, aovBg, sm.accSlot, tileWg);
@@ -1308,10 +1408,12 @@ export function encodeWavefrontPostAccum({
   stepData[11] = decoupledSvgf ? (svgfSlotBase >>> 0) : 0;
   device.queue.writeBuffer(stepUniformBuf, 0, stepData);
 
+  const postWgX = Math.ceil(superCount / 64);
+  assertDispatchWorkgroups(device, 'wfPostAccum', postWgX, 1, 1);
   const pass = enc.beginComputePass();
   pass.setPipeline(accumPipe);
   pass.setBindGroup(0, accumBG);
   pass.setBindGroup(1, wfStepBG, [0]);
-  pass.dispatchWorkgroups(Math.ceil(superCount / 64), 1, 1);
+  pass.dispatchWorkgroups(postWgX, 1, 1);
   pass.end();
 }

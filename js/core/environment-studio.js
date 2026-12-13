@@ -17,6 +17,8 @@
  */
 
 import * as THREE from 'three';
+import { PMREMGenerator as WebGPUPMREMGenerator, MeshBasicNodeMaterial } from 'three/webgpu';
+import { Fn, uniform, float, vec3, positionWorld, normalize, dot, max, pow, mix, smoothstep, clamp } from 'three/tsl';
 import { createProceduralHdriTexture } from '../render/procedural-hdri.js';
 
 const FOG_VISIBILITY_CONSTANT = 3.912;
@@ -218,14 +220,45 @@ export class EnvironmentStudio {
    * Internal helper to retrieve or lazily create PMREMGenerator
    * @private
    */
+  _isRendererReady(rend) {
+    return Boolean(rend && (!rend.isWebGPURenderer || rend._initialized));
+  }
+
+  onRendererReady() {
+    if (this.pmremGenerator) {
+      try { this.pmremGenerator.dispose(); } catch (_) {}
+      this.pmremGenerator = null;
+    }
+    if (this.customHdrSource && !this.customHdrPmremTarget) {
+      const pmrem = this._getPMREMGenerator();
+      if (pmrem) {
+        const rt = pmrem.fromEquirectangular(this.customHdrSource);
+        this.customHdrPmremTarget = rt;
+        this.customHdrTexture = rt.texture;
+        this._activeBaseEnvMap = rt.texture;
+        this._activeEnvMap = rt.texture;
+        if (this.hdriEnabled) this._applyEnvironmentMap(rt.texture);
+      }
+    } else if (this.hdriEnabled) {
+      const preset = this._pendingHdriPreset || this.currentHdriPreset;
+      this._pendingHdriPreset = null;
+      this.setHdriPreset(preset, true);
+    }
+    this._requestEngineRender(true);
+  }
+
   _getPMREMGenerator() {
     if (!this.pmremGenerator) {
       const rend = this.renderer ||
         (typeof window !== 'undefined' && (window.engine?.renderer || window.app?.engine?.renderer));
-      if (rend) {
+      if (this._isRendererReady(rend)) {
         this.renderer = rend;
-        this.pmremGenerator = new THREE.PMREMGenerator(rend);
-        this.pmremGenerator.compileEquirectangularShader();
+        if (rend.isWebGPURenderer) {
+          this.pmremGenerator = new WebGPUPMREMGenerator(rend);
+        } else {
+          this.pmremGenerator = new THREE.PMREMGenerator(rend);
+          this.pmremGenerator.compileEquirectangularShader?.();
+        }
       }
     }
     return this.pmremGenerator;
@@ -298,17 +331,17 @@ export class EnvironmentStudio {
         const mod = await import('three/addons/loaders/EXRLoader.js');
         LoaderClass = mod.EXRLoader;
       } else {
-        const mod = await import('three/addons/loaders/RGBELoader.js');
-        LoaderClass = mod.RGBELoader;
+        const mod = await import('three/addons/loaders/HDRLoader.js');
+        LoaderClass = mod.HDRLoader;
       }
     } catch (e) {
       if (typeof window !== 'undefined') {
-        LoaderClass = isExr ? window.EXRLoader : window.RGBELoader;
+        LoaderClass = isExr ? window.EXRLoader : (window.HDRLoader || window.RGBELoader);
       }
     }
 
     if (!LoaderClass) {
-      console.warn(`[EnvironmentStudio] ${isExr ? 'EXRLoader' : 'RGBELoader'} not found, using procedural HDRI fallback`);
+      console.warn(`[EnvironmentStudio] ${isExr ? 'EXRLoader' : 'HDRLoader'} not found, using procedural HDRI fallback`);
       return this.setHdriPreset('studio-softbox');
     }
 
@@ -451,12 +484,12 @@ export class EnvironmentStudio {
           this._envMapCache.set(normKey, envMap);
         } catch (err) {
           console.warn('[EnvironmentStudio] PMREMGenerator error, using raw texture fallback:', err);
+          this._pendingHdriPreset = normKey;
           envMap = sourceTex;
-          this._envMapCache.set(normKey, envMap);
         }
       } else {
+        this._pendingHdriPreset = normKey;
         envMap = sourceTex;
-        this._envMapCache.set(normKey, envMap);
       }
     }
 
@@ -606,6 +639,7 @@ export class EnvironmentStudio {
    * @private
    */
   _bakeRotatedPmrem(rawTex, rad) {
+    if (this.renderer?.isWebGPURenderer) return null;
     const pmrem = this._getPMREMGenerator();
     const renderer = this.renderer;
     if (!pmrem || !renderer || !rawTex) return null;
@@ -1283,85 +1317,64 @@ export class EnvironmentStudio {
   }
 
   /**
-   * Builds procedural Sky Dome mesh with high quality atmospheric gradient shader
+   * Builds procedural Sky Dome mesh with TSL atmospheric gradient node material.
    * @private
    */
   _createSkyDomeMesh() {
-    const vertexShader = `
-      varying vec3 vWorldPosition;
-      void main() {
-        vec4 worldPosition = modelMatrix * vec4(position, 1.0);
-        vWorldPosition = worldPosition.xyz;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `;
-
-    const fragmentShader = `
-      uniform vec3 sunPosition;
-      uniform float turbidity;
-      uniform float rayleigh;
-      uniform float mieCoefficient;
-      uniform float mieDirectionalG;
-      varying vec3 vWorldPosition;
-
-      void main() {
-        vec3 point = normalize(vWorldPosition);
-        vec3 sunDir = normalize(sunPosition);
-
-        float cosTheta = max(0.0, point.y);
-        float sunY = max(-0.1, sunDir.y);
-
-        float turbFactor = clamp((turbidity - 2.0) / 14.0, 0.0, 1.0);
-        float rayleighFactor = clamp(rayleigh / 3.0, 0.25, 1.5);
-
-        vec3 zenithColor = mix(
-          vec3(0.05, 0.12, 0.35),
-          vec3(0.18, 0.42, 0.82) * rayleighFactor,
-          clamp(sunY * 1.5, 0.1, 1.0)
-        );
-        vec3 horizonColor = mix(
-          vec3(0.85, 0.35, 0.15),
-          mix(vec3(0.72, 0.82, 0.95), vec3(0.82, 0.78, 0.72), turbFactor),
-          clamp(sunY * 2.5, 0.0, 1.0)
-        );
-
-        float horizonFactor = pow(1.0 - cosTheta, mix(3.5, 2.2, turbFactor));
-        vec3 skyColor = mix(zenithColor, horizonColor, horizonFactor);
-
-        float sunDot = max(0.0, dot(point, sunDir));
-        float g = clamp(mieDirectionalG, -0.95, 0.95);
-        float g2 = g * g;
-        float miePhase = (1.0 - g2) / max(0.02, 4.0 * 3.14159265 * pow(max(0.001, 1.0 + g2 - 2.0 * g * sunDot), 1.5));
-        float sunDisc = smoothstep(0.9992, 0.9998, sunDot);
-        float sunGlow = pow(sunDot, 64.0) * 0.6 + pow(sunDot, 8.0) * 0.2 + miePhase * clamp(mieCoefficient * 40.0, 0.0, 1.5);
-
-        vec3 sunColor = mix(vec3(1.0, 0.45, 0.1), vec3(1.0, 0.98, 0.9), clamp(sunY * 2.0, 0.1, 1.0));
-
-        vec3 finalColor = skyColor + sunColor * (sunDisc * 3.5 + sunGlow * 0.9);
-        gl_FragColor = vec4(finalColor, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }
-    `;
-
     const uniforms = {
-      sunPosition: { value: new THREE.Vector3(0, 1, 0) },
-      turbidity: { value: this.skyParams.turbidity },
-      rayleigh: { value: this.skyParams.rayleigh },
-      mieCoefficient: { value: this.skyParams.mieCoefficient },
-      mieDirectionalG: { value: this.skyParams.mieDirectionalG }
+      sunPosition: uniform(new THREE.Vector3(0, 1, 0)),
+      turbidity: uniform(this.skyParams.turbidity),
+      rayleigh: uniform(this.skyParams.rayleigh),
+      mieCoefficient: uniform(this.skyParams.mieCoefficient),
+      mieDirectionalG: uniform(this.skyParams.mieDirectionalG),
     };
 
+    const skyColorNode = Fn(() => {
+      const point = normalize(positionWorld);
+      const sunDir = normalize(uniforms.sunPosition);
+      const cosTheta = max(0.0, point.y);
+      const sunY = max(-0.1, sunDir.y);
+
+      const turbFactor = clamp(uniforms.turbidity.sub(2.0).div(14.0), 0.0, 1.0);
+      const rayleighFactor = clamp(uniforms.rayleigh.div(3.0), 0.25, 1.5);
+
+      const zenithColor = mix(
+        vec3(0.05, 0.12, 0.35),
+        vec3(0.18, 0.42, 0.82).mul(rayleighFactor),
+        clamp(sunY.mul(1.5), 0.1, 1.0),
+      );
+      const horizonColor = mix(
+        vec3(0.85, 0.35, 0.15),
+        mix(vec3(0.72, 0.82, 0.95), vec3(0.82, 0.78, 0.72), turbFactor),
+        clamp(sunY.mul(2.5), 0.0, 1.0),
+      );
+
+      const horizonFactor = pow(max(0.0, float(1.0).sub(cosTheta)), mix(3.5, 2.2, turbFactor));
+      const skyColor = mix(zenithColor, horizonColor, horizonFactor);
+
+      const sunDot = max(0.0, dot(point, sunDir));
+      const g = clamp(uniforms.mieDirectionalG, -0.95, 0.95);
+      const g2 = g.mul(g);
+      const denom = max(0.02, pow(max(0.001, g2.add(1.0).sub(g.mul(2.0).mul(sunDot))), 1.5).mul(4.0 * 3.14159265));
+      const miePhase = g2.oneMinus().div(denom);
+      const sunDisc = smoothstep(0.9992, 0.9998, sunDot);
+      const sunGlow = pow(sunDot, 64.0).mul(0.6).add(pow(sunDot, 8.0).mul(0.2))
+        .add(miePhase.mul(clamp(uniforms.mieCoefficient.mul(40.0), 0.0, 1.5)));
+      const sunColor = mix(vec3(1.0, 0.45, 0.1), vec3(1.0, 0.98, 0.9), clamp(sunY.mul(2.0), 0.1, 1.0));
+
+      return skyColor.add(sunColor.mul(sunDisc.mul(3.5).add(sunGlow.mul(0.9))));
+    })();
+
     const geometry = new THREE.SphereGeometry(800, 32, 16);
-    const material = new THREE.ShaderMaterial({
+    const material = new MeshBasicNodeMaterial({
       name: 'Procedural_Sky_Dome_Material',
-      vertexShader,
-      fragmentShader,
-      uniforms,
       side: THREE.BackSide,
       depthWrite: false,
+      fog: false,
       toneMapped: true,
     });
+    material.colorNode = skyColorNode;
+    material.uniforms = uniforms;
 
     this.skyMesh = new THREE.Mesh(geometry, material);
     this.skyMesh.name = 'Procedural_Sky_Dome';

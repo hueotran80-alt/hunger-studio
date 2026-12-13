@@ -275,6 +275,7 @@ pub struct TwoLevelGpuScene {
     pub root_max: [f32; 3],
     pub blas_node_offsets: Vec<usize>,
     pub blas_tri_offsets: Vec<usize>,
+    pub inst_ordered_slots: Vec<i32>,
 }
 
 /// Inverts a column-major 4x4 affine matrix `m16` into a row-major 3x4 matrix + determinant.
@@ -741,7 +742,7 @@ fn write_instance_texels(
     inst_tex[ib + 28] = spec.tint[0];
     inst_tex[ib + 29] = spec.tint[1];
     inst_tex[ib + 30] = spec.tint[2];
-    inst_tex[ib + 31] = 1.0;
+    inst_tex[ib + 31] = 0.0;
 
     let pm = if has_prev { &spec.prev_matrix } else { m };
     if is_identity_world {
@@ -773,11 +774,12 @@ pub fn assemble_two_level_gpu(
     shutter: f32,
 ) -> TwoLevelGpuScene {
     let has_world = world_blas.map_or(false, |w| w.tri_count > 0 && w.cwbvh_node_count > 0);
-    let mut active_specs: Vec<(&InstanceSpec, ([f32; 12], f32), [f32; 3], [f32; 3])> =
+    let mut active_specs: Vec<(usize, &InstanceSpec, ([f32; 12], f32), [f32; 3], [f32; 3])> =
         Vec::with_capacity(instances.len());
     let mut blas_used = vec![false; blas_list.len()];
+    let mut inst_ordered_slots = vec![-1i32; instances.len()];
 
-    for spec in instances {
+    for (orig_inst_idx, spec) in instances.iter().enumerate() {
         let Some(blas) = blas_list.get(spec.blas_idx) else { continue };
         if blas.tri_count == 0 || blas.cwbvh_node_count == 0 {
             continue;
@@ -786,7 +788,7 @@ pub fn assemble_two_level_gpu(
         let prev = if spec.has_prev_matrix { Some(spec.prev_matrix.as_slice()) } else { None };
         let (wmin, wmax) = transform_aabb(blas.local_min, blas.local_max, &spec.matrix, prev, shutter);
         blas_used[spec.blas_idx] = true;
-        active_specs.push((spec, inv_res, wmin, wmax));
+        active_specs.push((orig_inst_idx, spec, inv_res, wmin, wmax));
     }
 
     let inst_base = if has_world { 1usize } else { 0usize };
@@ -810,6 +812,7 @@ pub fn assemble_two_level_gpu(
             root_max: [0.0; 3],
             blas_node_offsets: vec![0; blas_list.len()],
             blas_tri_offsets: vec![0; blas_list.len()],
+            inst_ordered_slots,
         };
     }
 
@@ -828,7 +831,7 @@ pub fn assemble_two_level_gpu(
         tlas_max[2] = wb.local_max[2];
     }
 
-    for (i, (_spec, _inv_res, wmin, wmax)) in active_specs.iter().enumerate() {
+    for (i, (_orig_i, _spec, _inv_res, wmin, wmax)) in active_specs.iter().enumerate() {
         let d = (inst_base + i) * 3;
         tlas_min[d..d + 3].copy_from_slice(wmin);
         tlas_max[d..d + 3].copy_from_slice(wmax);
@@ -914,7 +917,8 @@ pub fn assemble_two_level_gpu(
         if has_world && orig_i == 0 {
             write_instance_texels(&mut inst_tex, ordered_slot, &id_spec, world_node_off, true);
         } else {
-            let spec = active_specs[orig_i - inst_base].0;
+            let (orig_inst_idx, spec, _, _, _) = active_specs[orig_i - inst_base];
+            inst_ordered_slots[orig_inst_idx] = ordered_slot as i32;
             write_instance_texels(
                 &mut inst_tex,
                 ordered_slot,
@@ -946,6 +950,7 @@ pub fn assemble_two_level_gpu(
         root_max: tlas_cw.root_max,
         blas_node_offsets,
         blas_tri_offsets,
+        inst_ordered_slots,
     }
 }
 

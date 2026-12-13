@@ -16,6 +16,25 @@ export const BT709_VIDEO_COLOR_SPACE = Object.freeze({
   fullRange: false,
 });
 
+const VALID_PRIMARIES = new Set(['bt709', 'bt470bg', 'smpte170m']);
+const VALID_TRANSFERS = new Set(['bt709', 'smpte170m', 'iec61966-2-1']);
+const VALID_MATRICES = new Set(['rgb', 'bt709', 'bt470bg', 'smpte170m']);
+
+/**
+ * Ensures muxed video color metadata contains complete non-null primaries/transfer/matrix/fullRange
+ * entries so `mp4-muxer` (`colr`/`nclx`) and `WebMMuxer` (`Colour`) never emit `unknown` (0) fields.
+ */
+export function normalizeVideoColorSpace(rawCs, fallback = BT709_VIDEO_COLOR_SPACE) {
+  const cs = rawCs && typeof rawCs === 'object' ? rawCs : {};
+  const fb = fallback || BT709_VIDEO_COLOR_SPACE;
+  return {
+    primaries: VALID_PRIMARIES.has(cs.primaries) ? cs.primaries : fb.primaries,
+    transfer: VALID_TRANSFERS.has(cs.transfer) ? cs.transfer : fb.transfer,
+    matrix: VALID_MATRICES.has(cs.matrix) ? cs.matrix : fb.matrix,
+    fullRange: typeof cs.fullRange === 'boolean' ? cs.fullRange : fb.fullRange,
+  };
+}
+
 const H264_CANDIDATES = [
   'avc1.64002a', // High Profile, Level 4.2 (1080p60)
   'avc1.640028', // High Profile, Level 4.0 (1080p)
@@ -29,6 +48,8 @@ const H264_4K_CANDIDATES = [
 ];
 
 const WEBM_CANDIDATES = [
+  { codec: 'vp09.00.51.08', muxerCodec: 'V_VP9' }, // Level 5.1 (4K60)
+  { codec: 'vp09.00.41.08', muxerCodec: 'V_VP9' }, // Level 4.1 (1080p60)
   { codec: 'vp09.00.31.08', muxerCodec: 'V_VP9' },
   { codec: 'vp09.00.20.08', muxerCodec: 'V_VP9' },
   { codec: 'vp09.00.10.08', muxerCodec: 'V_VP9' },
@@ -91,7 +112,8 @@ export class VideoEncoderClient {
     }
     const w = Math.max(16, width & ~1);
     const h = Math.max(16, height & ~1);
-    const mp4Match = await probePreferredVideoConfig(H264_CANDIDATES, {
+    const h264List = (w * h) > (1920 * 1080) ? H264_4K_CANDIDATES : H264_CANDIDATES;
+    const mp4Match = await probePreferredVideoConfig(h264List, {
       width: w, height: h, bitrate: 4_000_000, framerate: fps, avc: { format: 'avc' },
     });
     if (mp4Match) {
@@ -129,6 +151,7 @@ export class VideoEncoderClient {
     this.keyframeInterval = options.keyframeInterval || this.fps;
     this.maxQueueSize = options.maxQueueSize ?? 2;
     this.colorSpace = 'bt709';
+    this.resolvedColorSpace = { ...BT709_VIDEO_COLOR_SPACE };
     this.backpressureWaits = 0;
     this.audio = options.audio ? {
       codec: options.audio.codec || (this.format === 'webm' ? 'opus' : 'aac'),
@@ -266,17 +289,19 @@ export class VideoEncoderClient {
       output: (chunk, meta) => {
         this.encodedChunkCount++;
         if (this.muxer) {
-          const muxMeta = meta?.decoderConfig
-            ? (meta.decoderConfig.colorSpace
-                ? meta
-                : {
-                    ...meta,
-                    decoderConfig: {
-                      ...meta.decoderConfig,
-                      colorSpace: BT709_VIDEO_COLOR_SPACE,
-                    },
-                  })
-            : meta;
+          let muxMeta = meta;
+          if (meta?.decoderConfig) {
+            const normalizedCs = normalizeVideoColorSpace(meta.decoderConfig.colorSpace, BT709_VIDEO_COLOR_SPACE);
+            this.resolvedColorSpace = normalizedCs;
+            this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
+            muxMeta = {
+              ...meta,
+              decoderConfig: {
+                ...meta.decoderConfig,
+                colorSpace: normalizedCs,
+              },
+            };
+          }
           if (typeof chunk.duration === 'number' && Number.isFinite(chunk.duration) && chunk.duration >= 0) {
             this.muxer.addVideoChunk(chunk, muxMeta);
           } else {
@@ -361,6 +386,7 @@ export class VideoEncoderClient {
         width: this.width,
         height: this.height,
         fps: this.fps,
+        colorSpace: BT709_VIDEO_COLOR_SPACE,
       },
       audio: activeAudio ? {
         sampleRate: activeAudio.sampleRate,
@@ -392,8 +418,14 @@ export class VideoEncoderClient {
 
     const fallbackDurUs = Math.max(1, Math.round(1_000_000 / Math.max(1, this.fps)));
     this.encoder = new VideoEncoder({
-      output: (chunk) => {
+      output: (chunk, meta) => {
         this.encodedChunkCount++;
+        if (meta?.decoderConfig?.colorSpace && this.muxer?.video) {
+          const normalizedCs = normalizeVideoColorSpace(meta.decoderConfig.colorSpace, BT709_VIDEO_COLOR_SPACE);
+          this.resolvedColorSpace = normalizedCs;
+          this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
+          this.muxer.video.colorSpace = normalizedCs;
+        }
         if (this.muxer) {
           this.muxer.addVideoChunk(
             chunk,
@@ -623,9 +655,17 @@ export class VideoEncoderClient {
     this.isFinalized = true;
 
     if (this.encoder) {
-      await this.encoder.flush();
-      this.encoder.close();
-      this.encoder = null;
+      try {
+        await this.encoder.flush();
+      } finally {
+        try { this.encoder.close(); } catch (_) {}
+        this.encoder = null;
+      }
+    }
+
+    if (this.error) {
+      this.dispose();
+      throw (this.error instanceof Error ? this.error : new Error(String(this.error)));
     }
 
     if (this.audioEncoder) {

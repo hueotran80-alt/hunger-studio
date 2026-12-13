@@ -404,7 +404,8 @@ const clientRollupOptions = {
   },
   output: {
     manualChunks(id) {
-      if (id.includes('/vendor/three/three.module.js')) return 'three-core';
+      if (id.includes('/vendor/three/three.core.js') || id.includes('/vendor/three/three.module.js')) return 'three-core';
+      if (id.includes('/vendor/three/three.webgpu.js') || id.includes('/vendor/three/three.tsl.js')) return 'three-webgpu';
       return undefined;
     },
   },
@@ -417,12 +418,15 @@ export default defineConfig({
   resolve: {
     // Mirrors the browser import map in index.html (order matters).
     alias: [
+      { find: 'three/webgpu', replacement: vendor('three/three.webgpu.js') },
+      { find: 'three/tsl', replacement: vendor('three/three.tsl.js') },
       { find: 'three/addons/', replacement: vendor('three/addons') + '/' },
       { find: 'three/examples/jsm/', replacement: vendor('three/addons') + '/' },
       { find: 'three-mesh-bvh', replacement: vendor('three-mesh-bvh/index.module.js') },
       { find: 'three-bvh-csg', replacement: vendor('three-bvh-csg/index.module.js') },
       { find: 'rapier', replacement: vendor('rapier/rapier.mjs') },
       { find: 'mp4-muxer', replacement: vendor('mp4-muxer/mp4-muxer.mjs') },
+      { find: '@pixiv/three-vrm/nodes', replacement: vendor('three-vrm/three-vrm-nodes.module.js') },
       { find: '@pixiv/three-vrm', replacement: vendor('three-vrm/three-vrm.module.js') },
       { find: 'manifold-3d', replacement: vendor('manifold-3d/manifold.js') },
       { find: '@nasedkinpv/opensubdiv-wasm', replacement: vendor('opensubdiv/opensubdiv.mjs') },

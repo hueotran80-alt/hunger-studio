@@ -68,9 +68,9 @@ export function createAssetTools(ctx) {
     const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url);
     let texture;
     if (type === 'hdr' || type === 'exr') {
-      const { RGBELoader } = type === 'hdr' ? await import('three/addons/loaders/RGBELoader.js') : {};
+      const { HDRLoader } = type === 'hdr' ? await import('three/addons/loaders/HDRLoader.js') : {};
       const { EXRLoader } = type === 'exr' ? await import('three/addons/loaders/EXRLoader.js') : {};
-      const loader = type === 'hdr' ? new RGBELoader() : new EXRLoader();
+      const loader = type === 'hdr' ? new HDRLoader() : new EXRLoader();
       const data = loader.parse(buffer);
       texture = new THREE.DataTexture(data.data, data.width, data.height, data.format || THREE.RGBAFormat, data.type || THREE.HalfFloatType);
       texture.mapping = THREE.EquirectangularReflectionMapping;
@@ -84,7 +84,9 @@ export function createAssetTools(ctx) {
       texture.colorSpace = opts.colorSpace === 'linear' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
     }
     const image = texture.image;
-    const max = ctx.engine.renderer.capabilities.maxTextureSize;
+    const max = ctx.engine.renderer.capabilities?.maxTextureSize
+      || ctx.engine.renderer.backend?.device?.limits?.maxTextureDimension2D
+      || 8192;
     if (image.width > max || image.height > max) { texture.dispose(); throw new AgentError('E_TOO_LARGE', `Texture exceeds GPU maximum ${max}px.`); }
     const protocol = new URL(url, local).protocol;
     const derived = ['data:', 'blob:'].includes(protocol) ? `${type === 'texture' ? 'image' : type}.bin` : new URL(url, local).pathname.split('/').pop();

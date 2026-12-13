@@ -209,7 +209,7 @@ export async function createSvgfDecoupledPipelines(device, compileAndCheck = nul
   });
 
   // Strict 0/8 storage buffers on all 5 SVGF stages; all texture_2d use unfilterable-float for rgba16float + rgba32float
-  const temporalBGL = makeTexStageBgl(device, 'svgf_temporal_bgl', 13, 4);
+  const temporalBGL = makeTexStageBgl(device, 'svgf_temporal_bgl', 14, 4);
   const preBlurBGL = makeTexStageBgl(device, 'svgf_preblur_bgl', 7, 4);
   const atrousBGL = makeTexStageBgl(device, 'svgf_atrous_bgl', 6, 3);
   const volFilterBGL = makeTexStageBgl(device, 'svgf_vol_filter_bgl', 4, 1);
@@ -265,6 +265,9 @@ export class SvgfDecoupledDenoiser {
     this.pipelines = null;
     this.width = 0;
     this.height = 0;
+    this._mode = 'none';
+    this._estimatedBytes = 0;
+    this._ownedTextures = [];
     this._histIdx = 0;
     this._hasValidPrevGbuf = false;
     this._uniformAlign = 256;
@@ -324,25 +327,44 @@ export class SvgfDecoupledDenoiser {
       curGbuf1Tex: [mk('svgf_dummy_g1_0', 'rgba16float'), mk('svgf_dummy_g1_1', 'rgba16float')],
       curGbuf2Tex: [mk('svgf_dummy_g2_0', 'rgba32float'), mk('svgf_dummy_g2_1', 'rgba32float')],
       curSpecAlbTex: [mk('svgf_dummy_sa_0', 'rgba16float'), mk('svgf_dummy_sa_1', 'rgba16float')],
+      curMotionTex: [mk('svgf_dummy_mot_0', 'rgba16float'), mk('svgf_dummy_mot_1', 'rgba16float')],
     };
     return this._dummyAov;
   }
 
   _destroyFullTextures() {
-    if (!this._tex) return;
-    const destroyEntry = (v) => {
-      if (Array.isArray(v)) v.forEach((t) => { try { t?.destroy?.(); } catch (_) {} });
-      else if (v && typeof v.destroy === 'function') { try { v.destroy(); } catch (_) {} }
-    };
-    Object.values(this._tex).forEach(destroyEntry);
+    for (const t of this._ownedTextures) {
+      try { t?.destroy?.(); } catch (_) {}
+    }
+    this._ownedTextures = [];
+    this._estimatedBytes = 0;
     this._tex = null;
     this._views = null;
+    this._mode = 'none';
+    this._hasValidPrevGbuf = false;
   }
 
-  ensureTextures(width, height) {
+  releaseAllTextures() {
+    this._destroyFullTextures();
+    this.width = 0;
+    this.height = 0;
+    this._histIdx = 0;
+  }
+
+  getEstimatedMemoryStats() {
+    return {
+      mode: this._mode,
+      width: this.width,
+      height: this.height,
+      textureCount: this._ownedTextures.length,
+      estimatedBytes: this._estimatedBytes,
+    };
+  }
+
+  _allocTexSet(width, height, mode) {
     const w = Math.max(1, width | 0);
     const h = Math.max(1, height | 0);
-    if (this._tex && this.width === w && this.height === h) {
+    if (this._tex && this.width === w && this.height === h && this._mode === mode) {
       return this._tex.aov;
     }
     this._destroyFullTextures();
@@ -350,6 +372,7 @@ export class SvgfDecoupledDenoiser {
     this.height = h;
     this._histIdx = 0;
     this._hasValidPrevGbuf = false;
+    this._mode = mode;
 
     const rwTexUsage = (
       GPUTextureUsage.TEXTURE_BINDING |
@@ -357,34 +380,74 @@ export class SvgfDecoupledDenoiser {
       GPUTextureUsage.COPY_SRC |
       GPUTextureUsage.COPY_DST
     );
-    const mkTex = (label, format = 'rgba16float') => this.device.createTexture({
-      label,
-      size: { width: w, height: h, depthOrArrayLayers: 1 },
-      format,
-      usage: rwTexUsage,
-    });
+    const owned = [];
+    let bytes = 0;
+    const mkTex = (label, format = 'rgba16float') => {
+      const t = this.device.createTexture({
+        label,
+        size: { width: w, height: h, depthOrArrayLayers: 1 },
+        format,
+        usage: rwTexUsage,
+      });
+      owned.push(t);
+      bytes += w * h * (format === 'rgba32float' ? 16 : 8);
+      return t;
+    };
     const mkPair = (label, format = 'rgba16float') => [
       mkTex(`${label}_0`, format),
       mkTex(`${label}_1`, format),
     ];
+
+    const viewOf = (t) => t.createView();
+    const pairView = (p) => [p[0].createView(), p[1].createView()];
+    const gbufAov = {
+      curGbuf0Tex: mkPair('svgf_curGbuf0', 'rgba16float'),
+      curGbuf1Tex: mkPair('svgf_curGbuf1', 'rgba16float'),
+      curGbuf2Tex: mkPair('svgf_curGbuf2', 'rgba32float'),
+      curSpecAlbTex: mkPair('svgf_curSpecAlb', 'rgba16float'),
+      curMotionTex: mkPair('svgf_curMotion', 'rgba16float'),
+    };
+    const prevGbuf1Tex = mkTex('svgf_prevGbuf1', 'rgba16float');
+    const prevGbuf2Tex = mkTex('svgf_prevGbuf2', 'rgba32float');
+
+    if (mode === 'gbuf') {
+      const dummy = this.getDummyAovTextures();
+      const aov = {
+        curDiffTex: dummy.curDiffTex,
+        curSpecTex: dummy.curSpecTex,
+        curCleanTex: dummy.curCleanTex,
+        curVolTex: dummy.curVolTex,
+        ...gbufAov,
+      };
+      this._ownedTextures = owned;
+      this._estimatedBytes = bytes;
+      this._tex = { ...gbufAov, prevGbuf1Tex, prevGbuf2Tex, aov };
+      this._views = {
+        curGbuf0: pairView(gbufAov.curGbuf0Tex),
+        curGbuf1: pairView(gbufAov.curGbuf1Tex),
+        curGbuf2: pairView(gbufAov.curGbuf2Tex),
+        curSpecAlb: pairView(gbufAov.curSpecAlbTex),
+        curMotion: pairView(gbufAov.curMotionTex),
+        prevGbuf1: viewOf(prevGbuf1Tex),
+        prevGbuf2: viewOf(prevGbuf2Tex),
+      };
+      return aov;
+    }
 
     const aov = {
       curDiffTex: mkPair('svgf_curDiff', 'rgba16float'),
       curSpecTex: mkPair('svgf_curSpec', 'rgba16float'),
       curCleanTex: mkPair('svgf_curClean', 'rgba16float'),
       curVolTex: mkPair('svgf_curVol', 'rgba16float'),
-      curGbuf0Tex: mkPair('svgf_curGbuf0', 'rgba16float'),
-      curGbuf1Tex: mkPair('svgf_curGbuf1', 'rgba16float'),
-      curGbuf2Tex: mkPair('svgf_curGbuf2', 'rgba32float'),
-      curSpecAlbTex: mkPair('svgf_curSpecAlb', 'rgba16float'),
+      ...gbufAov,
     };
     const hist = {
       histDiffTex: mkPair('svgf_histDiff', 'rgba16float'),
       histSpecTex: mkPair('svgf_histSpec', 'rgba16float'),
       histCleanTex: mkPair('svgf_histClean', 'rgba16float'),
       histMomTex: mkPair('svgf_histMom', 'rgba16float'),
-      prevGbuf1Tex: mkTex('svgf_prevGbuf1', 'rgba16float'),
-      prevGbuf2Tex: mkTex('svgf_prevGbuf2', 'rgba32float'),
+      prevGbuf1Tex,
+      prevGbuf2Tex,
     };
     const scratch = {
       atDiffTex: mkPair('svgf_atDiff', 'rgba16float'),
@@ -394,10 +457,10 @@ export class SvgfDecoupledDenoiser {
       volFilteredTex: mkTex('svgf_volFiltered', 'rgba16float'),
       outFinalTex: mkTex('svgf_outFinal', 'rgba16float'),
     };
+    this._ownedTextures = owned;
+    this._estimatedBytes = bytes;
     this._tex = { ...aov, ...hist, ...scratch, aov };
 
-    const viewOf = (t) => t.createView();
-    const pairView = (p) => [p[0].createView(), p[1].createView()];
     this._views = {
       curDiff: pairView(aov.curDiffTex),
       curSpec: pairView(aov.curSpecTex),
@@ -407,6 +470,7 @@ export class SvgfDecoupledDenoiser {
       curGbuf1: pairView(aov.curGbuf1Tex),
       curGbuf2: pairView(aov.curGbuf2Tex),
       curSpecAlb: pairView(aov.curSpecAlbTex),
+      curMotion: pairView(aov.curMotionTex),
       histDiff: pairView(hist.histDiffTex),
       histSpec: pairView(hist.histSpecTex),
       histClean: pairView(hist.histCleanTex),
@@ -421,6 +485,31 @@ export class SvgfDecoupledDenoiser {
       outFinal: viewOf(scratch.outFinalTex),
     };
     return aov;
+  }
+
+  ensureTextures(width, height) {
+    return this._allocTexSet(width, height, 'full');
+  }
+
+  ensureGbufTextures(width, height) {
+    return this._allocTexSet(width, height, 'gbuf');
+  }
+
+  copyGbufToPrev(enc, gIdx, srcG1Tex = null, srcG2Tex = null) {
+    if (!this._tex) return;
+    const i = gIdx & 1;
+    const g1 = srcG1Tex || this._tex.curGbuf1Tex[i];
+    const g2 = srcG2Tex || this._tex.curGbuf2Tex[i];
+    enc.copyTextureToTexture(
+      { texture: g1 },
+      { texture: this._tex.prevGbuf1Tex },
+      { width: this.width, height: this.height, depthOrArrayLayers: 1 }
+    );
+    enc.copyTextureToTexture(
+      { texture: g2 },
+      { texture: this._tex.prevGbuf2Tex },
+      { width: this.width, height: this.height, depthOrArrayLayers: 1 }
+    );
   }
 
   resetHistory() {
@@ -453,6 +542,8 @@ export class SvgfDecoupledDenoiser {
       curGbuf1Tex = null,
       curGbuf2Tex = null,
       curSpecAlbTex = null,
+      curMotionTex = null,
+      deferGbufCopy = false,
     } = opts;
 
     this.ensureTextures(width, height);
@@ -510,6 +601,7 @@ export class SvgfDecoupledDenoiser {
     const cG1V = curGbuf1Tex ? curGbuf1Tex.createView() : V.curGbuf1[gIdx];
     const cG2V = curGbuf2Tex ? curGbuf2Tex.createView() : V.curGbuf2[gIdx];
     const cSAV = curSpecAlbTex ? curSpecAlbTex.createView() : V.curSpecAlb[gIdx];
+    const cMotV = curMotionTex ? curMotionTex.createView() : V.curMotion[gIdx];
     const srcG1Tex = curGbuf1Tex || this._tex.curGbuf1Tex[gIdx];
     const srcG2Tex = curGbuf2Tex || this._tex.curGbuf2Tex[gIdx];
 
@@ -542,6 +634,7 @@ export class SvgfDecoupledDenoiser {
       V.histMom[histRead],
       V.prevGbuf1,
       V.prevGbuf2,
+      cMotV,
       V.histDiff[histWrite],
       V.histSpec[histWrite],
       V.histClean[histWrite],
@@ -606,19 +699,11 @@ export class SvgfDecoupledDenoiser {
       V.outFinal,
     ], 8);
 
-    // 6. Always copy current G-buffers -> prevGbuf so next frame has valid history
-    enc.copyTextureToTexture(
-      { texture: srcG1Tex },
-      { texture: this._tex.prevGbuf1Tex },
-      { width: w, height: h, depthOrArrayLayers: 1 }
-    );
-    enc.copyTextureToTexture(
-      { texture: srcG2Tex },
-      { texture: this._tex.prevGbuf2Tex },
-      { width: w, height: h, depthOrArrayLayers: 1 }
-    );
-
-    this._hasValidPrevGbuf = true;
+    // 6. Copy current G-buffers -> prevGbuf (deferred when upscaler still needs frame t-1 G-buffers)
+    if (!deferGbufCopy) {
+      this.copyGbufToPrev(enc, gIdx, srcG1Tex, srcG2Tex);
+      this._hasValidPrevGbuf = true;
+    }
     this._histIdx = histWrite;
     return this._tex.outFinalTex;
   }

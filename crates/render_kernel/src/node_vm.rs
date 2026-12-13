@@ -321,6 +321,8 @@ fn eval_height_at(
     ns: V3,
     t1: V3,
     t2: V3,
+    t1_obj: V3,
+    t2_obj: V3,
     view_dir: V3,
     textures: &TexStore,
 ) -> f32 {
@@ -340,6 +342,8 @@ fn eval_height_at(
         ns,
         t1,
         t2,
+        t1_obj,
+        t2_obj,
         view_dir,
         textures,
         &mut regs,
@@ -360,6 +364,8 @@ fn eval_prefix(
     ns: V3,
     t1: V3,
     t2: V3,
+    t1_obj: V3,
+    t2_obj: V3,
     view_dir: V3,
     textures: &TexStore,
     regs: &mut [[f32; 4]; MAX_REGS],
@@ -548,7 +554,7 @@ fn eval_prefix(
                     1 => a - b,
                     2 => a * b,
                     3 => if b.abs() > 1e-6 { a / b } else { 0.0 },
-                    4 => a.max(0.0).powf(b),
+                    4 => if a <= 0.0 && b <= 0.0 { if b < 0.0 { 0.0 } else { 1.0 } } else { a.max(0.0).powf(b) },
                     5 => a.sin(),
                     6 => a.min(b),
                     7 => a.max(b),
@@ -611,11 +617,13 @@ fn eval_prefix(
                         v,
                         u1 + eps_uv,
                         v1,
-                        p_obj + t1 * eps_uv,
+                        p_obj + t1_obj * eps_uv,
                         p_world + t1 * eps_uv,
                         ns,
                         t1,
                         t2,
+                        t1_obj,
+                        t2_obj,
                         view_dir,
                         textures,
                     );
@@ -627,11 +635,13 @@ fn eval_prefix(
                         v + eps_uv,
                         u1,
                         v1 + eps_uv,
-                        p_obj + t2 * eps_uv,
+                        p_obj + t2_obj * eps_uv,
                         p_world + t2 * eps_uv,
                         ns,
                         t1,
                         t2,
+                        t1_obj,
+                        t2_obj,
                         view_dir,
                         textures,
                     );
@@ -697,7 +707,7 @@ fn eval_prefix(
     Some(out)
 }
 
-pub fn eval_shader_vm(
+pub fn eval_shader_vm_obj(
     prog: &ShaderProgram,
     u: f32,
     v: f32,
@@ -708,6 +718,8 @@ pub fn eval_shader_vm(
     ns: V3,
     t1: V3,
     t2: V3,
+    t1_obj: V3,
+    t2_obj: V3,
     view_dir: V3,
     textures: &TexStore,
 ) -> Option<VmOutput> {
@@ -727,11 +739,30 @@ pub fn eval_shader_vm(
         ns,
         t1,
         t2,
+        t1_obj,
+        t2_obj,
         view_dir,
         textures,
         &mut regs,
         0,
     )
+}
+
+pub fn eval_shader_vm(
+    prog: &ShaderProgram,
+    u: f32,
+    v: f32,
+    u1: f32,
+    v1: f32,
+    p_obj: V3,
+    p_world: V3,
+    ns: V3,
+    t1: V3,
+    t2: V3,
+    view_dir: V3,
+    textures: &TexStore,
+) -> Option<VmOutput> {
+    eval_shader_vm_obj(prog, u, v, u1, v1, p_obj, p_world, ns, t1, t2, t1, t2, view_dir, textures)
 }
 
 pub fn eval_graph(

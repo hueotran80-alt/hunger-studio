@@ -3,9 +3,15 @@
  * File: js/animation/vrm-adapter.js
  */
 import * as THREE from 'three';
-import { VRMLoaderPlugin, VRMUtils, VRMHumanBoneName, VRMExpressionPresetName } from '@pixiv/three-vrm';
+import { VRMLoaderPlugin, MToonMaterialLoaderPlugin, VRMUtils, VRMHumanBoneName, VRMExpressionPresetName } from '@pixiv/three-vrm';
 
 const _registeredLoaders = new WeakSet();
+let _defaultMToonNodeClass = null;
+
+/** Registers MToonNodeMaterial (loaded lazily by Studio) without coupling WebGL embeds to TSL/WebGPU. */
+export function setVRMNodeMaterialClass(cls) {
+  _defaultMToonNodeClass = cls || null;
+}
 const clamp01 = (v) => (v > 0 ? (v < 1 ? v : 1) : 0);
 
 const CORE_VRM_BONES = [
@@ -29,10 +35,15 @@ const FINGER_SPECS = [
   ['Pinky', ['LittleProximal', 'LittleIntermediate', 'LittleDistal']],
 ];
 
-export function registerVRMLoader(gltfLoader) {
+export function registerVRMLoader(gltfLoader, options = {}) {
   if (!gltfLoader || typeof gltfLoader.register !== 'function' || _registeredLoaders.has(gltfLoader)) return false;
   _registeredLoaders.add(gltfLoader);
-  gltfLoader.register((parser) => new VRMLoaderPlugin(parser));
+  const nodeMatCls = options.useNodeMaterial === false ? null : (options.mtoonMaterialType || _defaultMToonNodeClass);
+  gltfLoader.register((parser) => (
+    nodeMatCls
+      ? new VRMLoaderPlugin(parser, { mtoonMaterialPlugin: new MToonMaterialLoaderPlugin(parser, { materialType: nodeMatCls }) })
+      : new VRMLoaderPlugin(parser)
+  ));
   return true;
 }
 
@@ -176,7 +187,7 @@ export function prepareVRMExportMaterials(target) {
   const saved = [];
   const tempMats = [];
   const convertMat = (mat) => {
-    const isMToon = Boolean(mat && (mat.isMToonMaterial || mat.type === 'MToonMaterial' || mat.userData?.vrmMaterialProperties));
+    const isMToon = Boolean(mat && (mat.isMToonMaterial || mat.isMToonNodeMaterial || mat.type === 'MToonMaterial' || mat.type === 'MToonNodeMaterial' || mat.userData?.vrmMaterialProperties));
     if (!isMToon) return mat;
     const u = mat.uniforms || {};
     const std = new THREE.MeshStandardMaterial({

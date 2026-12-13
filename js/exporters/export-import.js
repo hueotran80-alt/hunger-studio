@@ -2166,10 +2166,10 @@ export class StudioExporter {
     } catch (e1) {
       console.warn(`[StudioExporter] Failed to load addon from three/addons/${subpath}, trying jsdelivr CDN...`, e1);
       try {
-        return await import(`https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/${subpath}`);
+        return await import(`https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/${subpath}`);
       } catch (e2) {
         console.warn(`[StudioExporter] jsdelivr failed, trying esm.sh...`, e2);
-        return await import(`https://esm.sh/three@0.160.0/examples/jsm/${subpath}`);
+        return await import(`https://esm.sh/three@0.187.0/examples/jsm/${subpath}`);
       }
     }
   }

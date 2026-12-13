@@ -1382,6 +1382,7 @@ export class MaterialStudio {
         cur.userData?.isLightHelper ||
         cur.userData?.selectable === false ||
         cur.isTransformControls ||
+        cur.isTransformControlsRoot ||
         cur.isTransformControlsGizmo ||
         cur.isTransformControlsPlane
       ) {

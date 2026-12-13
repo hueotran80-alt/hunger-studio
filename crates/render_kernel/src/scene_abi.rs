@@ -256,10 +256,6 @@ pub unsafe extern "C" fn rk_abi_pin(min_bytes: usize) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn rk_abi_begin(ntri_world_hint: usize, ninst_hint: usize) -> i32 {
     let st = abi();
-    // Evict BLAS cache ONLY between frames before any instances reference its indices
-    if st.blas_cache.len() > 256 {
-        st.blas_cache.clear();
-    }
     st.world_pos.clear();
     st.world_nrm.clear();
     st.world_uv.clear();
@@ -915,10 +911,13 @@ fn append_instanced_emissive_samples(
     gpu_geom: &mut Vec<f32>,
     gpu_attr: &mut Vec<f32>,
     entries: &mut Vec<(u32, f32, f32)>,
-) -> usize {
+    inst_ordered_slots: &[i32],
+    blas_tri_offsets: &[usize],
+    inst_tex: &mut [f32],
+) -> (usize, Vec<(usize, f32)>) {
     const MAX_INST_EM_SAMPLES: usize = 4096;
     if active_instances.is_empty() || active_blas.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     let mut blas_em_tris: Vec<Vec<usize>> = Vec::with_capacity(active_blas.len());
@@ -955,15 +954,36 @@ fn append_instanced_emissive_samples(
     }
 
     if total_inst_em == 0 {
-        return 0;
+        return (0, Vec::new());
     }
 
-    let stride = if total_inst_em <= MAX_INST_EM_SAMPLES {
+    let can_map_exact = total_inst_em <= MAX_INST_EM_SAMPLES;
+    let mut blas_mode = vec![0u8; active_blas.len()]; // 1=em_list, 2=override_all, 3=mixed
+    if can_map_exact {
+        for (ii, inst) in active_instances.iter().enumerate() {
+            if !valid_inst[ii] { continue; }
+            let bi = inst.blas_idx;
+            let ov = inst.mat_override;
+            let m_flag = if ov >= 0 {
+                if mat_emit_luminance(mats, ov as usize) > 1e-4 { 2u8 } else { 0u8 }
+            } else if !blas_em_tris[bi].is_empty() {
+                1u8
+            } else {
+                0u8
+            };
+            if m_flag != 0 {
+                if blas_mode[bi] == 0 { blas_mode[bi] = m_flag; }
+                else if blas_mode[bi] != m_flag { blas_mode[bi] = 3; }
+            }
+        }
+    }
+
+    let stride = if can_map_exact {
         1.0f64
     } else {
         total_inst_em as f64 / MAX_INST_EM_SAMPLES as f64
     };
-    let area_scale = if total_inst_em <= MAX_INST_EM_SAMPLES {
+    let area_scale = if can_map_exact {
         1.0f32
     } else {
         total_inst_em as f32 / MAX_INST_EM_SAMPLES as f32
@@ -973,6 +993,7 @@ fn append_instanced_emissive_samples(
     let mut picked: usize = 0;
     let mut next_pick: usize = 0;
     let mut added: usize = 0;
+    let mut inst_em_bases: Vec<(usize, usize)> = Vec::new();
 
     'outer: for (ii, inst) in active_instances.iter().enumerate() {
         if !valid_inst[ii] {
@@ -991,6 +1012,8 @@ fn append_instanced_emissive_samples(
         }
         let m = &inst.matrix;
         let (nm, flip) = compute_normal_matrix3(m);
+        let inst_entry_start = entries.len();
+        let mut inst_added_count = 0usize;
 
         for k in 0..iter_len {
             let cur = seen;
@@ -1080,6 +1103,7 @@ fn append_instanced_emissive_samples(
                     );
                     entries.push((proxy_ti, e_lum * eff_area, eff_area));
                     added += 1;
+                    inst_added_count += 1;
                 }
             }
 
@@ -1089,9 +1113,38 @@ fn append_instanced_emissive_samples(
             }
             next_pick = (picked as f64 * stride).floor() as usize;
         }
+
+        if can_map_exact && inst_added_count == iter_len && blas_mode[inst.blas_idx] != 3 {
+            let ord_slot = inst_ordered_slots.get(ii).copied().unwrap_or(-1);
+            if ord_slot >= 0 {
+                inst_em_bases.push((ord_slot as usize, inst_entry_start));
+            }
+        }
     }
 
-    added
+    for (ord_slot, em_base) in inst_em_bases {
+        let idx = ord_slot * INST_FLOATS_PER_INSTANCE + 31;
+        if idx < inst_tex.len() {
+            inst_tex[idx] = (em_base + 1) as f32;
+        }
+    }
+    let mut blas_attr_backfill: Vec<(usize, f32)> = Vec::new();
+    if can_map_exact {
+        for (bi, blas) in active_blas.iter().enumerate() {
+            let Some(&tri_off) = blas_tri_offsets.get(bi) else { continue; };
+            if blas_mode[bi] == 1 {
+                for (ord, &local_ti) in blas_em_tris[bi].iter().enumerate() {
+                    blas_attr_backfill.push((tri_off + local_ti, (ord + 1) as f32));
+                }
+            } else if blas_mode[bi] == 2 {
+                for local_ti in 0..blas.tri_count {
+                    blas_attr_backfill.push((tri_off + local_ti, (local_ti + 1) as f32));
+                }
+            }
+        }
+    }
+
+    (added, blas_attr_backfill)
 }
 
 /// Builds final CWBVH8, TLAS, `instTex`, `LightBVH`, backfills `triAttr[ti*28+18] = ei + 1`,
@@ -1158,6 +1211,8 @@ pub unsafe extern "C" fn rk_abi_commit(
     let use_two_level = use_tlas != 0 && !st.instances.is_empty();
     let mut active_blas_opt: Option<Vec<BlasEntry>> = None;
     let mut active_inst_opt: Option<Vec<InstanceSpec>> = None;
+    let mut tlas_inst_slots: Vec<i32> = Vec::new();
+    let mut tlas_blas_tri_offsets: Vec<usize> = Vec::new();
 
     if use_two_level {
         // Map only active BLAS entries referenced by instances so unused cache entries add 0 bytes!
@@ -1195,6 +1250,8 @@ pub unsafe extern "C" fn rk_abi_commit(
         st.root_min = gpu.root_min;
         st.root_max = gpu.root_max;
         st.has_tlas = gpu.instance_count > 0;
+        tlas_inst_slots = gpu.inst_ordered_slots;
+        tlas_blas_tri_offsets = gpu.blas_tri_offsets;
         active_blas_opt = Some(active_blas);
         active_inst_opt = Some(active_instances);
     } else if let Some(wb) = world_blas {
@@ -1241,7 +1298,7 @@ pub unsafe extern "C" fn rk_abi_commit(
         world_ntri,
         &mats,
     );
-    let inst_em_added = if let (Some(ab), Some(ai)) = (active_blas_opt.as_ref(), active_inst_opt.as_ref()) {
+    let (inst_em_added, blas_attr_backfill) = if let (Some(ab), Some(ai)) = (active_blas_opt.as_ref(), active_inst_opt.as_ref()) {
         append_instanced_emissive_samples(
             ab,
             ai,
@@ -1249,9 +1306,12 @@ pub unsafe extern "C" fn rk_abi_commit(
             &mut st.gpu_geom_f32,
             &mut st.gpu_attr_f32,
             &mut em_entries,
+            &tlas_inst_slots,
+            &tlas_blas_tri_offsets,
+            &mut st.inst_tex_f32,
         )
     } else {
-        0
+        (0, Vec::new())
     };
     if inst_em_added > 0 {
         st.gpu_tri_count = st.gpu_geom_f32.len() / TRI_GEOM_F32;
@@ -1309,6 +1369,11 @@ pub unsafe extern "C" fn rk_abi_commit(
         let ti = ti_u32 as usize;
         if ti < attr_tris {
             st.gpu_attr_f32[ti * TRI_ATTR_F32 + 11] = (ei + 1) as f32;
+        }
+    }
+    for (ti, local_ord) in blas_attr_backfill {
+        if ti < attr_tris {
+            st.gpu_attr_f32[ti * TRI_ATTR_F32 + 11] = local_ord;
         }
     }
 
@@ -1374,6 +1439,23 @@ pub unsafe extern "C" fn rk_abi_commit(
         total_light_texels as f32,
         linear_bytes as f32,
     ];
+    if st.blas_cache.len() > 256 {
+        let mut active = vec![false; st.blas_cache.len()];
+        for inst in &st.instances {
+            if inst.blas_idx < active.len() {
+                active[inst.blas_idx] = true;
+            }
+        }
+        let mut idx = 0usize;
+        st.blas_cache.retain(|_| {
+            let keep = active[idx];
+            idx += 1;
+            keep
+        });
+        if st.blas_cache.len() > 4096 {
+            st.blas_cache.truncate(4096);
+        }
+    }
     st.gpu_node_count as i32
 }
 
@@ -1808,9 +1890,10 @@ mod tests {
             assert!(nodes > 0);
             assert_eq!(rk_abi_instance_count(), 270);
 
-            // Next frame evicts oversized BLAS cache safely before new instances are pushed
+            // Next frame preserves the 270 cached BLAS entries on begin (AUD-RND-14 zero thrashing),
+            // then evicts unreferenced entries cleanly once committed with 0 instances
             rk_abi_begin(2, 0);
-            assert_eq!(abi().blas_cache.len(), 0);
+            assert_eq!(abi().blas_cache.len(), 270);
             rk_abi_alloc_scratch(18, 0, 0, 0, 0, 0);
             abi().scratch_pos.copy_from_slice(&[
                 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
@@ -1820,6 +1903,7 @@ mod tests {
             rk_abi_set_materials(mat.as_ptr(), 1);
             rk_abi_set_lights(light.as_ptr(), 1);
             rk_abi_commit(0, 0.5, 2048, 0);
+            assert_eq!(abi().blas_cache.len(), 0);
             assert_eq!(rk_abi_prev_tris_len(), 0);
 
             // Frame 2 swaps triangle centroids across X=0..10 and sets shutter=0.8 -> motion-union + aligned prev_tris
@@ -1958,6 +2042,101 @@ mod tests {
             assert_eq!(tlas.blases[0].uv1s[0][0], [0.2f32, 0.3f32].map(|v| f32::from(crate::tlas::f16_to_f32(crate::tlas::f32_to_f16(v)))));
 
             // Cleanup
+            rk_abi_clear_blas_cache();
+            rk_abi_begin(0, 0);
+            rk_abi_commit(0, 0.0, 2048, 0);
+        }
+    }
+
+    #[test]
+    fn aud_rnd_04_gpu_abi_instanced_emissive_meta() {
+        let _guard = ABI_TEST_LOCK.lock().unwrap();
+        unsafe {
+            rk_abi_clear_blas_cache();
+            rk_abi_pin(16 * 1024 * 1024);
+            rk_abi_begin(0, 4);
+            rk_abi_alloc_scratch(18, 18, 12, 0, 0, 0);
+            abi().scratch_pos[..18].copy_from_slice(&[
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+            ]);
+            abi().scratch_nrm[..18].copy_from_slice(&[0.0, 0.0, 1.0].repeat(6));
+            abi().scratch_uv[..12].copy_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+            let grp = [0u32, 2u32, 0u32, 0u32, 0u32];
+            let blas_idx = rk_abi_push_blas_from_scratch(0xE111, 1, 1, 1, 0, 0, 0, grp.as_ptr(), 1);
+            assert!(blas_idx >= 0);
+            let m0 = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0];
+            let m1 = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 4.0,0.0,0.0,1.0];
+            rk_abi_push_instance(blas_idx as usize, m0.as_ptr(), m0.as_ptr(), 0, -1, 1.0, 1.0, 1.0);
+            rk_abi_push_instance(blas_idx as usize, m1.as_ptr(), m1.as_ptr(), 0, -1, 1.0, 1.0, 1.0);
+
+            let mut mat = [0.0f32; MAT_STRIDE];
+            mat[5] = 4.0; mat[6] = 2.0; mat[7] = 1.0; mat[10] = 1.0;
+            mat[11..16].copy_from_slice(&[-1.0; 5]);
+            rk_abi_set_materials(mat.as_ptr(), 1);
+            rk_abi_set_lights(std::ptr::null(), 0);
+            let nodes = rk_abi_commit(1, 0.0, 2048, 0);
+            assert!(nodes > 0);
+            assert_eq!(rk_abi_em_count(), 4);
+
+            let inst_tex = std::slice::from_raw_parts(rk_abi_inst_tex_ptr(), rk_abi_inst_tex_len());
+            let attrs = std::slice::from_raw_parts(rk_abi_gpu_attr_ptr(), rk_abi_gpu_attr_len());
+            let em_bases: Vec<f32> = (0..2).map(|i| inst_tex[i * 48 + 31]).collect();
+            assert!(em_bases.iter().all(|&b| b >= 1.0), "inst_tex[* + 31] must hold 1-based emissive base, got {:?}", em_bases);
+            assert!(attrs[11] >= 1.0 && attrs[TRI_ATTR_F32 + 11] >= 1.0,
+                "BLAS triangles must carry 1-based local emissive ordinals, got [{}, {}]", attrs[11], attrs[TRI_ATTR_F32 + 11]);
+
+            rk_abi_clear_blas_cache();
+            rk_abi_begin(0, 0);
+            rk_abi_commit(0, 0.0, 2048, 0);
+        }
+    }
+
+    #[test]
+    fn blas_cache_retains_active_entries_over_256_and_evicts_unused() {
+        let _guard = ABI_TEST_LOCK.lock().unwrap();
+        unsafe {
+            rk_abi_clear_blas_cache();
+            let ident = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0];
+            let mut mat = [0.0f32; MAT_STRIDE];
+            mat[0] = 0.8; mat[1] = 0.8; mat[2] = 0.8; mat[10] = 1.0;
+            mat[11..16].copy_from_slice(&[-1.0; 5]);
+            let pos = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let nrm = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+            let uv = [0.0f32; 6];
+            let grp = [0u32, 1u32, 0u32, 0u32, 0u32];
+
+            // Frame 1: 300 unique meshes > 256 threshold
+            rk_abi_begin(0, 300);
+            for k in 0..300u64 {
+                rk_abi_alloc_scratch(9, 9, 6, 0, 0, 0);
+                abi().scratch_pos[..9].copy_from_slice(&pos);
+                abi().scratch_nrm[..9].copy_from_slice(&nrm);
+                abi().scratch_uv[..6].copy_from_slice(&uv);
+                let bi = rk_abi_push_blas_from_scratch(0xA000 + k, 1, 1, 1, 0, 0, 0, grp.as_ptr(), 1);
+                assert!(bi >= 0);
+                rk_abi_push_instance(bi as usize, ident.as_ptr(), ident.as_ptr(), 0, -1, 1.0, 1.0, 1.0);
+            }
+            rk_abi_set_materials(mat.as_ptr(), 1);
+            rk_abi_set_lights(std::ptr::null(), 0);
+            assert!(rk_abi_commit(1, 0.0, 2048, 0) > 0);
+            assert_eq!(abi().blas_cache.len(), 300, "All 300 active BLAS entries must be retained");
+
+            // Frame 2: next rk_abi_begin must NOT wipe the 300 cached entries
+            rk_abi_begin(0, 300);
+            assert_eq!(rk_abi_find_blas(0xA000 + 299, 1), 299, "300th BLAS must still hit cache on next frame");
+
+            // Switch to 2 meshes: commit must evict the 298 unreferenced BLAS entries
+            for k in 0..2u64 {
+                let bi = rk_abi_find_blas(0xA000 + k, 1);
+                assert!(bi >= 0);
+                rk_abi_push_instance(bi as usize, ident.as_ptr(), ident.as_ptr(), 0, -1, 1.0, 1.0, 1.0);
+            }
+            rk_abi_set_materials(mat.as_ptr(), 1);
+            rk_abi_set_lights(std::ptr::null(), 0);
+            assert!(rk_abi_commit(1, 0.0, 2048, 0) > 0);
+            assert_eq!(abi().blas_cache.len(), 2, "Unreferenced BLAS entries must be evicted on commit");
+
             rk_abi_clear_blas_cache();
             rk_abi_begin(0, 0);
             rk_abi_commit(0, 0.0, 2048, 0);

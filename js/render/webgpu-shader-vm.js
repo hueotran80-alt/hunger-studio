@@ -215,10 +215,18 @@ fn vmResolveObjPos(matIdx: u32, pWorld: vec3<f32>, pLocal: vec3<f32>, useWorldIn
     dot(r2.xyz, pWorld) + r2.w
   );
 }
+fn vmResolveObjDir(matIdx: u32, dirW: vec3<f32>) -> vec3<f32> {
+  let flags = vmMatFlags(matIdx);
+  if ((flags & 8u) == 0u) { return dirW; }
+  let mb = 1u + matIdx * 5u;
+  let r0 = vmFetch(mb + 1u);
+  let r1 = vmFetch(mb + 2u);
+  let r2 = vmFetch(mb + 3u);
+  return vec3<f32>(dot(r0.xyz, dirW), dot(r1.xyz, dirW), dot(r2.xyz, dirW));
+}
 `;
-
 /**
- * Core ShaderGraph Bytecode VM without OP_BUMP finite-difference height evaluation.
+ * Core Shader VM library: evaluates per-hit surface channels.
  * Used by shadow transmittance & primary hit alpha/metal checks without pulling evalVmHeightAt.
  */
 const WGSL_SHADER_VM_CORE_LIB_HEAD = /* wgsl */ `
@@ -497,7 +505,13 @@ fn vmEvalMath(cBase: u32, fOff: u32, flagsU: u32, a: f32, bVal: f32, cVal: f32) 
   else if (m == 1u) { val = a - bVal; }
   else if (m == 2u) { val = a * bVal; }
   else if (m == 3u) { val = select(0.0, a / bVal, abs(bVal) > 1e-6); }
-  else if (m == 4u) { val = select(pow(max(0.0, a), bVal), select(1.0, 0.0, bVal < 0.0), a <= 0.0 && bVal <= 0.0); }
+  else if (m == 4u) {
+    if (a <= 0.0 && bVal <= 0.0) {
+      val = select(1.0, 0.0, bVal < 0.0);
+    } else {
+      val = pow(max(0.0, a), bVal);
+    }
+  }
   else if (m == 5u) { val = sin(a); }
   else if (m == 6u) { val = min(a, bVal); }
   else if (m == 7u) { val = max(a, bVal); }
@@ -635,12 +649,12 @@ function buildVmLoopOpsWGSL(mode) {
           let hDx = evalVmHeightAt(
             opBase, subEnd, cBase, rA0,
             uv0 + vec2<f32>(eps, 0.0), uv1 + vec2<f32>(eps, 0.0), uvFp,
-            pObj + t1In * eps, pWorld + t1In * eps, nsIn, cosNV
+            pObj + t1Obj * eps, pWorld + t1In * eps, nsIn, cosNV
           );
           let hDy = evalVmHeightAt(
             opBase, subEnd, cBase, rA0,
             uv0 + vec2<f32>(0.0, eps), uv1 + vec2<f32>(0.0, eps), uvFp,
-            pObj + t2In * eps, pWorld + t2In * eps, nsIn, cosNV
+            pObj + t2Obj * eps, pWorld + t2In * eps, nsIn, cosNV
           );
           let dhdu = (hDx - h0) / eps;
           let dhdv = (hDy - h0) / eps;
@@ -757,6 +771,7 @@ fn evalShaderVmBump(
   uv0: vec2<f32>, uv1: vec2<f32>, uvFp: vec2<f32>,
   pObj: vec3<f32>, pWorld: vec3<f32>,
   nsIn: vec3<f32>, t1In: vec3<f32>, t2In: vec3<f32>,
+  t1Obj: vec3<f32>, t2Obj: vec3<f32>,
   cosNVIn: f32
 ) -> ShaderVmOut {
   var out = ShaderVmOut(vec3<f32>(0.8), 0.0, 0.5, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), false, 1.0);
@@ -793,12 +808,13 @@ fn evalShaderVm(
   uv0: vec2<f32>, uv1: vec2<f32>, uvFp: vec2<f32>,
   pObj: vec3<f32>, pWorld: vec3<f32>,
   nsIn: vec3<f32>, t1In: vec3<f32>, t2In: vec3<f32>,
+  t1Obj: vec3<f32>, t2Obj: vec3<f32>,
   cosNVIn: f32,
   doBump: bool
 ) -> ShaderVmOut {
   if (!doBump) {
     return evalShaderVmCore(matIdx, uv0, uv1, uvFp, pObj, pWorld, nsIn, cosNVIn);
   }
-  return evalShaderVmBump(matIdx, uv0, uv1, uvFp, pObj, pWorld, nsIn, t1In, t2In, cosNVIn);
+  return evalShaderVmBump(matIdx, uv0, uv1, uvFp, pObj, pWorld, nsIn, t1In, t2In, t1Obj, t2Obj, cosNVIn);
 }
 `;

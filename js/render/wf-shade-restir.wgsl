@@ -42,6 +42,7 @@
 // @include WGSL_PRINCIPLED_BSDF_LIB
 // @include WGSL_SHADOW_TERMINATOR_LIB
 // @include WGSL_RESTIR_EVAL_CORE_META_LIB
+// @include WGSL_AOV_PACK_LIB
 
 const SVGF_LOBE_DIFFUSE: u32 = 1u << 12u;
 const SVGF_LOBE_SPECULAR: u32 = 2u << 12u;
@@ -97,8 +98,7 @@ fn writeInvalidRestirLocal(localIdx: u32, superCount: u32) {
   restirDiBuf[rb + 1u] = vec4<u32>(0u);
 }
 
-fn pushShadowRay1D(targetId: u32, shOrg: vec3<f32>, tMax: f32, wi: vec3<f32>, tShut: f32, contrib: vec3<f32>, specFrac: vec3<f32>, isPrimary: f32) {
-  let pos = atomicAdd(&wfCtrl[2], 1u);
+fn writeShadowRay1D(pos: u32, targetId: u32, shOrg: vec3<f32>, tMax: f32, wi: vec3<f32>, tShut: f32, contrib: vec3<f32>, specFrac: vec3<f32>, isPrimary: f32) {
   let sBase = pos * 4u;
   wfShadowBuf[sBase] = vec4<f32>(shOrg, tMax);
   wfShadowBuf[sBase + 1u] = vec4<f32>(wi, tShut);
@@ -127,6 +127,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let superStart = wfStep.p2.x;
   let superCount = max(1u, wfStep.p2.y);
   let slotIdx = wfRayQueue[readBank * C + gid.x];
+  wfRayQueue[2u * C + slotIdx] = 0u;
 
   let rBase = slotIdx * 2u;
   let r0 = wfPool[rBase];
@@ -243,7 +244,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (!aovDone && !prevHasSss) {
         let aBaseM = 8u * C + slotIdx * 4u;
         wfPool[aBaseM] = vec4<f32>(clamp(envCol, vec3<f32>(0.0), vec3<f32>(1.0)), 100.0);
-        wfPool[aBaseM + 1u] = vec4<f32>(-rd, 1.0);
+        wfPool[aBaseM + 1u] = packAovNormalMotion(-rd, vec3<f32>(0.0));
         wfPool[aBaseM + 2u] = vec4<f32>(ro, -2.0);
         wfPool[aBaseM + 3u].x = 0.1;
         wfPool[aBaseM + 3u].y = 0.0;
@@ -268,6 +269,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var instMatIdx = tg.mat;
   var instTint = vec3<f32>(1.0);
+  var instEmBase: f32 = 0.0;
   var instFlags: u32 = 0u;
   var instDetSign: f32 = 1.0;
   var instIsIdentity = true;
@@ -281,7 +283,9 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     let matOv = bitcast<u32>(iMeta.z);
     if (matOv != 0xFFFFFFFFu) { instMatIdx = matOv; }
     instDetSign = iMeta.w;
-    instTint = loadInstTexel(hitInst, 7u).rgb;
+    let instT7 = loadInstTexel(hitInst, 7u);
+    instTint = instT7.rgb;
+    instEmBase = instT7.w;
     if (!instIsIdentity) {
       let xf = getInstanceXforms(hitInst, instFlags, tShut > 1e-4, tShut);
       instFwd = xf.fwd;
@@ -406,14 +410,17 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nsBase = ns;
   let t1Base = t1;
   let t2Base = t2;
-  let nScale = m6.w;
+  let nScaleX = m6.w;
+  let nScaleY = m7.z;
   var usedVmNormal = false;
   let pLocal = tg.p0 + tg.e1 * hitU + tg.e2 * hitV;
   let pObj = vmResolveObjPos(instMatIdx, pt, pLocal, instIsIdentity);
   let cosNV = clamp(abs(dot(nsBase, -rd)), 0.0, 1.0);
   let vmFlags = vmMatFlags(instMatIdx);
   if ((vmFlags & 32u) != 0u) {
-    let vmOut = evalShaderVm(instMatIdx, uv, uv1, uvFp, pObj, pt, nsBase, t1Base, t2Base, cosNV, (vmFlags & 4u) != 0u);
+    let t1Obj = select(xformDir(instInv, t1Base), vmResolveObjDir(instMatIdx, t1Base), instIsIdentity);
+    let t2Obj = select(xformDir(instInv, t2Base), vmResolveObjDir(instMatIdx, t2Base), instIsIdentity);
+    let vmOut = evalShaderVm(instMatIdx, uv, uv1, uvFp, pObj, pt, nsBase, t1Base, t2Base, t1Obj, t2Obj, cosNV, (vmFlags & 4u) != 0u);
     base = vmOut.base * vcol * instTint;
     metal = vmOut.metal;
     rough = vmOut.rough;
@@ -443,7 +450,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!usedVmNormal) {
     let texNorm = sampleAtlas(m3.x, uv, uv1, uvFp);
     if (texNorm.x >= 0.0) {
-      let tn = vec3<f32>((texNorm.x * 2.0 - 1.0) * nScale, (texNorm.y * 2.0 - 1.0) * nScale, max(0.05, texNorm.z * 2.0 - 1.0));
+      let tn = vec3<f32>((texNorm.x * 2.0 - 1.0) * nScaleX, (texNorm.y * 2.0 - 1.0) * nScaleY, max(0.05, texNorm.z * 2.0 - 1.0));
       let nMap = normalize(t1 * tn.x + t2 * tn.y + ns * tn.z);
       ns = select(normalize(nMap + ng * 0.25), nMap, dot(nMap, ng) > 0.05);
       if (hasGeoTan) {
@@ -466,7 +473,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   var nCc = ns;
   let texCcNorm = sampleAtlas(m11.w, uv, uv1, uvFp);
   if (texCcNorm.x >= 0.0) {
-    let ctn = vec3<f32>((texCcNorm.x * 2.0 - 1.0) * nScale, (texCcNorm.y * 2.0 - 1.0) * nScale, max(0.05, texCcNorm.z * 2.0 - 1.0));
+    let ctn = vec3<f32>((texCcNorm.x * 2.0 - 1.0) * nScaleX, (texCcNorm.y * 2.0 - 1.0) * nScaleY, max(0.05, texCcNorm.z * 2.0 - 1.0));
     let cnMap = normalize(t1Base * ctn.x + t2Base * ctn.y + nsBase * ctn.z);
     if (dot(cnMap, ng) > 0.0) { nCc = cnMap; }
   }
@@ -559,9 +566,10 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let prevXf = Affine3x4(p0R, p1R, p2R);
       prevWorldPt = xformPoint(prevXf, tg.p0 + tg.e1 * hitU + tg.e2 * hitV);
     }
+    let objDelta = prevWorldPt - pt;
     wfPool[aBaseA] = vec4<f32>(base, accumHitDist);
-    wfPool[aBaseA + 1u] = vec4<f32>(ns, 1.0);
-    wfPool[aBaseA + 2u] = vec4<f32>(prevWorldPt, f32(instMatIdx));
+    wfPool[aBaseA + 1u] = packAovNormalMotion(ns, objDelta);
+    wfPool[aBaseA + 2u] = vec4<f32>(pt, f32(instMatIdx));
     wfPool[aBaseA + 3u].x = rough;
     wfPool[aBaseA + 3u].y = skipA;
     aovDone = true;
@@ -583,13 +591,23 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let isSssExit = (flags & (128u | 256u)) != 0u;
   if (!isSssExit && dot(emit, emit) > 1e-6) {
     var emMis: f32 = 1.0;
-    if (bounce > 0u && !specularBounce && U.extra.x > 0u && ta.emAreaPdf > 0.5) {
-      let emEntryIdx = u32(round(ta.emAreaPdf)) - 1u;
+    let hasEmEntry = select(instEmBase > 0.5 && ta.emAreaPdf > 0.5, ta.emAreaPdf > 0.5, instIsIdentity);
+    if (bounce > 0u && !specularBounce && U.extra.x > 0u && hasEmEntry) {
+      let emEntryIdx = select(
+        (u32(round(instEmBase)) - 1u) + (u32(round(ta.emAreaPdf)) - 1u),
+        u32(round(ta.emAreaPdf)) - 1u,
+        instIsIdentity
+      );
+      let emArea = select(
+        max(0.5 * length(cross(xformDir(instFwd, tg.e1), xformDir(instFwd, tg.e2))), 1e-9),
+        ta.area,
+        instIsIdentity
+      );
       let prevN = decodeOctNormalF32(prevShadeNOct);
       let skipE = wfPool[8u * C + slotIdx * 4u + 3u].y;
       let prevShadeOrg = ro - rd * skipE;
       let effHitT = hitT + skipE;
-      let areaPdf = evalEmissiveLightBvhPdf(emEntryIdx, prevShadeOrg, prevN, prevHasSss, ta.area);
+      let areaPdf = evalEmissiveLightBvhPdf(emEntryIdx, prevShadeOrg, prevN, prevHasSss, emArea);
       if (areaPdf > 1e-10) {
         let cosL = max(abs(dot(-rd, ng)), 1e-4);
         let solidPdf = areaPdf * (effHitT * effHitT) / cosL;
@@ -710,7 +728,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         let aBaseN = 8u * C + slotIdx * 4u;
         let skipN = wfPool[aBaseN + 3u].y;
         wfPool[aBaseN] = vec4<f32>(base, hitT + skipN);
-        wfPool[aBaseN + 1u] = vec4<f32>(ns, 1.0);
+        wfPool[aBaseN + 1u] = packAovNormalMotion(ns, vec3<f32>(0.0));
         wfPool[aBaseN + 2u] = vec4<f32>(pt, f32(instMatIdx));
         wfPool[aBaseN + 3u].x = rough;
         wfPool[aBaseN + 3u].y = 0.0;
@@ -730,7 +748,8 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vS = select(v, ns, isSssExit);
     let sssWeight = select(clamp(m7.y, 0.0, 1.0), 0.0, isSssExit);
     let useWalkSss = (U.dims.w >= 2u) && (sssWeight > 0.0);
-    let sh = buildShade(
+    let walkSssProb = select(0.0, sssWeight, useWalkSss && (bounce + 1u) < maxBounces);
+    var sh = buildShade(
       ns, t1, t2, select(nCc, ns, isSssExit), vS,
       select(base, vec3<f32>(1.0), isSssExit),
       select(metal, 0.0, isSssExit),
@@ -744,10 +763,11 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       select(specColor, vec3<f32>(0.0), isSssExit),
       select(irid, 0.0, isSssExit),
       m9.y, iridThick,
-      select(select(aoFactor, aoFactor * (1.0 - sssWeight), useWalkSss), 1.0, isSssExit),
+      select(select(aoFactor, aoFactor * (1.0 - walkSssProb), walkSssProb > 0.0), 1.0, isSssExit),
       select(m7.x, 0.0, isSssExit),
       select(sssWeight, 0.0, useWalkSss)
     );
+    sh.walkSssProb = walkSssProb;
 
     let p0W = select(xformPoint(instFwd, tg.p0), tg.p0, instIsIdentity);
     let p1W = select(xformPoint(instFwd, tg.p0 + tg.e1), tg.p0 + tg.e1, instIsIdentity);
@@ -794,7 +814,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let effAlphaR = select(sh.alphaEff, max(rough * rough, 1e-4), useWalkSss);
       let roughEst = clamp(sqrt(max(effAlphaR, 1e-4)), 0.04, 1.0);
       let iorNorm = clamp((ior - 1.0) * 0.25, 0.0, 1.0);
-      let baseAo = clamp(sh.base * select(aoFactor, aoFactor * (1.0 - sssWeight), useWalkSss), vec3<f32>(0.0), vec3<f32>(1.0));
+      let baseAo = clamp(sh.base * select(aoFactor, aoFactor * (1.0 - walkSssProb), walkSssProb > 0.0), vec3<f32>(0.0), vec3<f32>(1.0));
       let p0Pack = pack4x8unorm(vec4<f32>(baseAo, roughEst));
       let p1Pack = pack4x8unorm(vec4<f32>(metal, sssWeight, iorNorm, clearcoat));
 
@@ -891,6 +911,13 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
     nextHdriHalf = groupScale > 1.5;
+
+    let maxSh = select(0u, 1u, doAnalytic) + select(0u, 1u, doEmissive) + select(0u, 1u, doHdri);
+    var shStart: u32 = 0u;
+    var shCnt: u32 = 0u;
+    if (maxSh > 0u) {
+      shStart = atomicAdd(&wfCtrl[2], maxSh);
+    }
 
     if (doAnalytic) {
       let rLight = qmc1D(&q);
@@ -1007,7 +1034,8 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
               let shOrg = select(originBack, origin, cosS > 0.0);
               let tmax = select(dist * 0.998, 1e20, kind == 1u);
-              pushShadowRay1D(slotIdx, shOrg, tmax, wi, tShut, contrib, specFracA, select(0.0, 1.0, isPrimaryHit));
+              writeShadowRay1D(shStart + shCnt, slotIdx, shOrg, tmax, wi, tShut, contrib, specFracA, select(0.0, 1.0, isPrimaryHit));
+              shCnt += 1u;
             }
           }
         }
@@ -1074,7 +1102,8 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
               let specFracE = clamp(bsE.spec / max(bsTotE, vec3<f32>(1e-12)), vec3<f32>(0.0), vec3<f32>(1.0));
               let contrib = thr * bsTotE * emCol * (effCos * termW * misW / solidPdf);
               let shOrg = select(originBack, origin, cosS > 0.0);
-              pushShadowRay1D(slotIdx, shOrg, dist * 0.996, wi, tShut, contrib, specFracE, select(0.0, 1.0, isPrimaryHit));
+              writeShadowRay1D(shStart + shCnt, slotIdx, shOrg, dist * 0.996, wi, tShut, contrib, specFracE, select(0.0, 1.0, isPrimaryHit));
+              shCnt += 1u;
             }
           }
         }
@@ -1098,9 +1127,17 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
           let specFracH = clamp(bsH.spec / max(bsTotH, vec3<f32>(1e-12)), vec3<f32>(0.0), vec3<f32>(1.0));
           let contrib = thr * bsTotH * es.rad * (effCos * termW * misW * gScaleH / es.pdf);
           let shOrg = select(originBack, origin, cosS > 0.0);
-          pushShadowRay1D(slotIdx, shOrg, 1e20, es.dir, tShut, contrib, specFracH, select(0.0, 1.0, isPrimaryHit));
+          writeShadowRay1D(shStart + shCnt, slotIdx, shOrg, 1e20, es.dir, tShut, contrib, specFracH, select(0.0, 1.0, isPrimaryHit));
+          shCnt += 1u;
         }
       }
+    }
+
+    if (shCnt > 0u) {
+      wfRayQueue[2u * C + slotIdx] = (shStart << 2u) | shCnt;
+    }
+    for (var sk = shCnt; sk < maxSh; sk = sk + 1u) {
+      wfShadowBuf[(shStart + sk) * 4u + 2u] = vec4<f32>(0.0, 0.0, 0.0, bitcast<f32>(0x40000000u));
     }
 
     if (isSssExit && (wfStep.p0.y >= max(1u, U.dims.w))) {
@@ -1136,23 +1173,23 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         bounceRough = ccRough;
         if (isPrimaryHit) { nextSvgLobeBits = SVGF_LOBE_SPECULAR | SVGF_NEED_TSPEC; }
       }
-    } else if (rLobe < sh.pCc + sh.ps) {
-      let vl = vec3<f32>(dot(v, t1), dot(v, t2), nv);
+    } else if (sh.ps > 1e-5 && rLobe < sh.pCc + sh.ps) {
+      let vl = vec3<f32>(dot(vS, t1), dot(vS, t2), nvDiff);
       let hl = sampleVndfAniso(vl, sh.ax, sh.ay, rBsdf.x, rBsdf.y);
       let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
-      ndir = reflect(-v, hVec);
+      ndir = reflect(-vS, hVec);
       let nlS = dot(ns, ndir);
       if (nlS <= 1e-4) {
         continuePath = false;
       } else {
         let ll = vec3<f32>(dot(ndir, t1), dot(ndir, t2), nlS);
-        let vhSpec = max(dot(v, hVec), 0.0);
+        let vhSpec = max(dot(vS, hVec), 0.0);
         var f = schlick(sh.f0, vhSpec);
         if (sh.irid > 0.0) {
           let iridCol = evalIridescence(vhSpec, sh.iridIor, sh.iridThick);
           f = mix(f, max(f, iridCol), sh.irid);
         }
-        let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, v), 1e-4));
+        let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, vS), 1e-4));
         bw = f * sh.msComp * (coatAtten * smithG1Aniso(ll, sh.ax, sh.ay) / sh.ps);
         specularBounce = false;
         bounceRough = rough;
@@ -1163,8 +1200,8 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, vS), 1e-4));
       let pDiff = max(1.0 - sh.ps - sh.pCc, 1e-4);
       var takeSss = false;
-      if (useWalkSss && (bounce + 1u) < maxBounces) {
-        takeSss = qmc1D(&q) < sssWeight;
+      if (walkSssProb > 0.0) {
+        takeSss = qmc1D(&q) < walkSssProb;
       }
       if (takeSss) {
         sssReq = true;
@@ -1183,7 +1220,8 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         let phi = TWO_PI * rBsdf.y;
         ndir = normalize(t1 * (r * cos(phi)) + t2 * (r * sin(phi)) + ns * sqrt(max(0.0, 1.0 - rBsdf.x)));
         let sssFront = select(1.0, 1.0 - sh.subsurface * (1.0 / 6.0), U.dims.w < 2u);
-        var diffW = sh.base * kd * ((1.0 - sh.metal) * select(sh.ao, aoFactor, useWalkSss) * sssFront);
+        let pNotSss = max(1.0 - walkSssProb, 1e-4);
+        var diffW = sh.base * kd * ((1.0 - sh.metal) * sh.ao * sssFront);
         if (sh.sheen > 0.0) {
           let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
           let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
@@ -1193,7 +1231,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
           let sv = charlieD(nhSheen, sh.sheenRough) / max(4.0 * (nlSheen + nvDiff - nlSheen * nvDiff), 0.1);
           diffW = diffW * sheenAtten + sh.sheenColor * (sh.sheen * sv * PI);
         }
-        bw = diffW * (coatAtten / pDiff);
+        bw = diffW * (coatAtten / (pDiff * pNotSss));
         specularBounce = false;
         if (isPrimaryHit) { nextSvgLobeBits = SVGF_LOBE_DIFFUSE; }
       }
@@ -1275,8 +1313,9 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 // @include WGSL_INST_PREV_LIB
 // @include WGSL_SCENE_ATTR_LIB
 // @include WGSL_BVH_TRAVERSAL_LIB
-// @include WGSL_SHADER_VM_META_LIB
-// @include WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB
+// @include WGSL_SHADER_VM_CORE_LIB
+// @include WGSL_SHADOW_TERMINATOR_LIB
+// @include WGSL_SHADOW_TRANSMITTANCE_LIB
 // @include WGSL_PRINCIPLED_BSDF_LIB
 // @include WGSL_RESTIR_EVAL_CORE_META_LIB
 // @include WGSL_RESTIR_BUF_HELPER_LIB
@@ -1392,7 +1431,7 @@ fn restirTemporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let prevSurf = RestirSurf(ps0, ps1, ps2, vec4<f32>(0.0));
+  let prevSurf = RestirSurf(ps0, ps1, ps2, vec4<f32>(bitcast<f32>(0x40000000u), 0.0, 0.0, 0.0));
   let mc = max(c1.x, 0.0);
   let maxM = max(1.0, R.p2.z) * max(mc, 1.0);
   let mi = clamp(pr1.x, 0.0, maxM);
@@ -1507,8 +1546,9 @@ fn restirTemporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 // @include WGSL_INST_PREV_LIB
 // @include WGSL_SCENE_ATTR_LIB
 // @include WGSL_BVH_TRAVERSAL_LIB
-// @include WGSL_SHADER_VM_META_LIB
-// @include WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB
+// @include WGSL_SHADER_VM_CORE_LIB
+// @include WGSL_SHADOW_TERMINATOR_LIB
+// @include WGSL_SHADOW_TRANSMITTANCE_LIB
 // @include WGSL_PRINCIPLED_BSDF_LIB
 // @include WGSL_RESTIR_EVAL_CORE_META_LIB
 // @include WGSL_RESTIR_BUF_HELPER_LIB
@@ -1713,8 +1753,8 @@ fn restirSpatialMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 // @include WGSL_INST_PREV_LIB
 // @include WGSL_SCENE_ATTR_LIB
 // @include WGSL_BVH_TRAVERSAL_LIB
-// @include WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB
 // @include WGSL_SHADER_VM_LIB
+// @include WGSL_SHADOW_TRANSMITTANCE_LIB
 // @include WGSL_PRINCIPLED_BSDF_LIB
 // @include WGSL_SHADOW_TERMINATOR_LIB
 // @include WGSL_LIGHT_BVH_LIB
@@ -1814,9 +1854,12 @@ fn restirShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rn0Raw = select(xformNormal(rInv, taR.n0), taR.n0, rIsId);
     let rn1Raw = select(xformNormal(rInv, taR.n1), taR.n1, rIsId);
     let rn2Raw = select(xformNormal(rInv, taR.n2), taR.n2, rIsId);
-    let rn0W = select(shRes.ng, normalize(rn0Raw), dot(rn0Raw, rn0Raw) > 1e-8);
-    let rn1W = select(shRes.ng, normalize(rn1Raw), dot(rn1Raw, rn1Raw) > 1e-8);
-    let rn2W = select(shRes.ng, normalize(rn2Raw), dot(rn2Raw, rn2Raw) > 1e-8);
+    let rn0B = select(shRes.ng, normalize(rn0Raw), dot(rn0Raw, rn0Raw) > 1e-8);
+    let rn1B = select(shRes.ng, normalize(rn1Raw), dot(rn1Raw, rn1Raw) > 1e-8);
+    let rn2B = select(shRes.ng, normalize(rn2Raw), dot(rn2Raw, rn2Raw) > 1e-8);
+    let rn0W = select(rn0B, -rn0B, dot(rn0B, shRes.ng) < 0.0);
+    let rn1W = select(rn1B, -rn1B, dot(rn1B, shRes.ng) < 0.0);
+    let rn2W = select(rn2B, -rn2B, dot(rn2B, shRes.ng) < 0.0);
     rTermOff = shadowTerminatorOffset(shRes.pt, shRes.ng, rp0W, rp1W, rp2W, rn0W, rn1W, rn2W, rw0, hitU, hitV);
   }
   let origin = shRes.pt + rTermOff + shRes.ng * shRes.hitEps;
@@ -1894,7 +1937,7 @@ fn restirShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
 @group(0) @binding(1) var<storage, read_write> accumBuf: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> gbuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> gbufStats: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> stateBuf: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> wfPool: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> restirDiBuf: array<vec4<u32>>;
@@ -1949,7 +1992,6 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let gb = pixelIdx * 4u;
   let superStart = wfStep.p2.x;
   let superCount = max(1u, wfStep.p2.y);
   let localIdx = select(0u, pixelIdx - superStart, pixelIdx >= superStart);
@@ -2008,18 +2050,11 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let aBase = 8u * C + slotIdx * 4u;
     let a1 = wfPool[aBase + 1u];
-    if (a1.w > 0.5) {
-      let pg0 = gbuf[gb];
-      let pg1 = gbuf[gb + 1u];
-      let pg2 = gbuf[gb + 2u];
-      let pg3 = gbuf[gb + 3u];
-      let a0 = wfPool[aBase];
-      let a2 = wfPool[aBase + 2u];
+    let a2 = wfPool[aBase + 2u];
+    if ((a1.w > 0.5) && (a2.w >= -0.5)) {
+      let pgSt = gbufStats[pixelIdx];
       let a3 = wfPool[aBase + 3u];
-      gbuf[gb] = vec4<f32>(pg0.rgb + a0.rgb, pg0.w + a0.w);
-      gbuf[gb + 1u] = vec4<f32>(pg1.rgb + a1.rgb, pg1.w + 1.0);
-      gbuf[gb + 2u] = vec4<f32>(pg2.xyz + a2.xyz, select(pg2.w, a2.w, a2.w >= -1.5));
-      gbuf[gb + 3u] = vec4<f32>(pg3.x, pg3.y, pg3.z, pg3.w + a3.x);
+      gbufStats[pixelIdx] = vec4<f32>(pgSt.x, pgSt.y, pgSt.z + 1.0, pgSt.w + a3.x);
     }
     return;
   }
@@ -2032,19 +2067,11 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let prevAcc = accumBuf[pixelIdx];
   var accRad = prevAcc.rgb;
   var accAlpha = prevAcc.a;
-  let pg0 = gbuf[gb];
-  let pg1 = gbuf[gb + 1u];
-  let pg2 = gbuf[gb + 2u];
-  let pg3 = gbuf[gb + 3u];
-  var accAlb = pg0.rgb;
-  var accHitDist = pg0.w;
-  var accNrm = pg1.rgb;
-  var hitCount = pg1.w;
-  var accHitPos = pg2.xyz;
-  var primaryMatId = pg2.w;
-  var lumSum = pg3.x;
-  var lumSqSum = pg3.y;
-  var accRough = pg3.w;
+  let pgSt = gbufStats[pixelIdx];
+  var lumSum = pgSt.x;
+  var lumSqSum = pgSt.y;
+  var hitCount = pgSt.z;
+  var accRough = pgSt.w;
   var evenLum = prevSt.x;
   var oddLum = prevSt.y;
   var actualSpp = u32(round(prevSt.z));
@@ -2072,7 +2099,8 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       let dOff = (4u + dirBank * 2u) * superCount + localIdx * 2u;
       directDiff = bitcast<vec4<f32>>(restirDiBuf[dOff]).rgb;
       directSpec = bitcast<vec4<f32>>(restirDiBuf[dOff + 1u]).rgb;
-      rad = rad + directDiff + directSpec;
+      let postTVol = select(1.0, clamp(curV.a / f32(max(1u, sampleIdx + 1u)), 0.0, 1.0), isDecoupled && isPostPass);
+      rad = rad + postTVol * (directDiff + directSpec);
     }
 
     var alpha = ps1.a;
@@ -2131,15 +2159,9 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!isPostPass) {
       let aBase = 8u * C + slotIdx * 4u;
       let a1 = wfPool[aBase + 1u];
-      if (a1.w > 0.5) {
-        let a0 = wfPool[aBase];
-        let a2 = wfPool[aBase + 2u];
+      let a2 = wfPool[aBase + 2u];
+      if ((a1.w > 0.5) && (a2.w >= -0.5)) {
         let a3 = wfPool[aBase + 3u];
-        accAlb = accAlb + a0.rgb;
-        accHitDist += a0.w;
-        accNrm = accNrm + a1.rgb;
-        accHitPos = accHitPos + a2.xyz;
-        if (a2.w >= -1.5) { primaryMatId = a2.w; }
         accRough += a3.x;
         hitCount += 1.0;
       }
@@ -2169,10 +2191,7 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
       textureStore(dstVolTex, coord, curV);
     }
     accumBuf[pixelIdx] = vec4<f32>(accRad, accAlpha);
-    gbuf[gb] = vec4<f32>(accAlb, accHitDist);
-    gbuf[gb + 1u] = vec4<f32>(accNrm, hitCount);
-    gbuf[gb + 2u] = vec4<f32>(accHitPos, primaryMatId);
-    gbuf[gb + 3u] = vec4<f32>(lumSum, lumSqSum, f32(actualSpp), accRough);
+    gbufStats[pixelIdx] = vec4<f32>(lumSum, lumSqSum, hitCount, accRough);
     stateBuf[pixelIdx] = vec4<f32>(evenLum, oddLum, f32(actualSpp), convergedFlag);
     return;
   }
@@ -2189,17 +2208,9 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   accumBuf[pixelIdx] = vec4<f32>(accRad * invS, accAlpha * invS);
   if (hitCount > 0.5) {
     let invH = 1.0 / hitCount;
-    let nAvg = accNrm * invH;
-    let nLen = length(nAvg);
-    gbuf[gb] = vec4<f32>(accAlb * invH, accHitDist * invH);
-    gbuf[gb + 1u] = vec4<f32>(select(vec3<f32>(0.0, 1.0, 0.0), nAvg / nLen, nLen > 1e-5), 1.0);
-    gbuf[gb + 2u] = vec4<f32>(accHitPos * invH, primaryMatId);
-    gbuf[gb + 3u] = vec4<f32>(lumSum * invS, lumSqSum * invS, f32(actualSpp), accRough * invH);
+    gbufStats[pixelIdx] = vec4<f32>(lumSum * invS, lumSqSum * invS, 1.0, accRough * invH);
   } else {
-    gbuf[gb] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    gbuf[gb + 1u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    gbuf[gb + 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    gbuf[gb + 3u] = vec4<f32>(lumSum * invS, lumSqSum * invS, f32(actualSpp), 1.0);
+    gbufStats[pixelIdx] = vec4<f32>(lumSum * invS, lumSqSum * invS, 0.0, 1.0);
   }
   stateBuf[pixelIdx] = vec4<f32>(evenLum, oddLum, f32(actualSpp), 2.0);
 }
@@ -2207,9 +2218,10 @@ fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 // === SECTION: WF_ACCUM_GBUF ===
 // @include WGSL_CORE_STRUCTS
 // @include WGSL_WF_STEP_STRUCT
+// @include WGSL_AOV_PACK_LIB
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read> gbuf: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> gbufStats: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> stateBuf: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> wfPool: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> restirDiBuf: array<vec4<u32>>;
@@ -2267,7 +2279,7 @@ fn wfAccumGbufMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let a1 = wfPool[aBase + 1u];
   let a2 = wfPool[aBase + 2u];
   let hasSurf = (a1.w > 0.5) && (a2.w >= -0.5);
-  let prevHitCount = select(gbuf[pixelIdx * 4u + 1u].w, 0.0, sampleIdx == 0u);
+  let prevHitCount = select(gbufStats[pixelIdx].z, 0.0, sampleIdx == 0u);
 
   if (!hasSurf) {
     if (prevHitCount > 0.5 && sampleIdx > 0u) {
@@ -2287,25 +2299,31 @@ fn wfAccumGbufMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let a0 = wfPool[aBase];
   let a3 = wfPool[aBase + 3u];
-  let svBase = wfStep.p2.w + slotIdx * 5u;
-  let sv1 = bitcast<vec4<f32>>(restirDiBuf[svBase + 1u]);
-  let sv4 = restirDiBuf[svBase + 4u];
-  let p01 = unpack2x16float(sv4.x);
-  let p23 = unpack2x16float(sv4.y);
-  let p45 = unpack2x16float(sv4.z);
-  let curDiffAlb = clamp(vec3<f32>(p01.x, p01.y, p23.x), vec3<f32>(0.0), vec3<f32>(1.0));
-  let curSpecAlb = clamp(vec3<f32>(p23.y, p45.x, p45.y), vec3<f32>(0.0), vec3<f32>(1.0));
-  let curCc = clamp(sv1.w, 0.0, 1.0);
+  let isDecoupled = (wfStep.p1.z & 32u) != 0u;
+  var curDiffAlb = clamp(a0.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  var curSpecAlb = vec3<f32>(0.04);
+  var curCc: f32 = 0.0;
+  if (isDecoupled) {
+    let svBase = wfStep.p2.w + slotIdx * 5u;
+    let sv1 = bitcast<vec4<f32>>(restirDiBuf[svBase + 1u]);
+    let sv4 = restirDiBuf[svBase + 4u];
+    let p01 = unpack2x16float(sv4.x);
+    let p23 = unpack2x16float(sv4.y);
+    let p45 = unpack2x16float(sv4.z);
+    curDiffAlb = clamp(vec3<f32>(p01.x, p01.y, p23.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    curSpecAlb = clamp(vec3<f32>(p23.y, p45.x, p45.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    curCc = clamp(sv1.w, 0.0, 1.0);
+  }
   let curZ = max(a0.w, 0.05);
-  let curN = a1.xyz;
+  let curN = unpackAovNormal(a1);
   let curRough = clamp(a3.x, 0.04, 1.0);
-  let curPrevPt = a2.xyz;
+  let curPt = a2.xyz;
   let curMatId = a2.w;
 
   if (prevHitCount < 0.5 || sampleIdx == 0u) {
     textureStore(dstGbuf0Tex, coord, vec4<f32>(curDiffAlb, curZ));
     textureStore(dstGbuf1Tex, coord, vec4<f32>(curN, curRough));
-    textureStore(dstGbuf2Tex, coord, vec4<f32>(curPrevPt, curMatId));
+    textureStore(dstGbuf2Tex, coord, vec4<f32>(curPt, curMatId));
     textureStore(dstSpecAlbTex, coord, vec4<f32>(curSpecAlb, curCc));
     return;
   }
@@ -2317,7 +2335,7 @@ fn wfAccumGbufMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (sg1.w < 0.0 || sg2.w < -0.5) {
     textureStore(dstGbuf0Tex, coord, vec4<f32>(curDiffAlb, curZ));
     textureStore(dstGbuf1Tex, coord, vec4<f32>(curN, curRough));
-    textureStore(dstGbuf2Tex, coord, vec4<f32>(curPrevPt, curMatId));
+    textureStore(dstGbuf2Tex, coord, vec4<f32>(curPt, curMatId));
     textureStore(dstSpecAlbTex, coord, vec4<f32>(curSpecAlb, curCc));
     return;
   }
@@ -2335,6 +2353,86 @@ fn wfAccumGbufMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nOut = select(curN, nMix / nLen, nLen > 1e-5);
   textureStore(dstGbuf0Tex, coord, vec4<f32>(mix(sg0.rgb, curDiffAlb, wNew), mix(sg0.w, curZ, wNew)));
   textureStore(dstGbuf1Tex, coord, vec4<f32>(nOut, mix(sg1.w, curRough, wNew)));
-  textureStore(dstGbuf2Tex, coord, vec4<f32>(mix(sg2.xyz, curPrevPt, wNew), curMatId));
+  textureStore(dstGbuf2Tex, coord, vec4<f32>(mix(sg2.xyz, curPt, wNew), curMatId));
   textureStore(dstSpecAlbTex, coord, vec4<f32>(mix(ssa.rgb, curSpecAlb, wNew), mix(ssa.w, curCc, wNew)));
+}
+
+// === SECTION: WF_ACCUM_MOTION ===
+// @include WGSL_CORE_STRUCTS
+// @include WGSL_WF_STEP_STRUCT
+// @include WGSL_AOV_PACK_LIB
+
+@group(0) @binding(0) var<uniform> U: Uniforms;
+@group(0) @binding(1) var<storage, read> gbufStats: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> stateBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> wfPool: array<vec4<f32>>;
+@group(0) @binding(4) var srcMotionTex: texture_2d<f32>;
+@group(0) @binding(5) var dstMotionTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var srcGbuf2Tex: texture_2d<f32>;
+
+@group(1) @binding(0) var<uniform> wfStep: WfStep;
+
+@compute @workgroup_size(64)
+fn wfAccumMotionMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let slotIdx = gid.x;
+  let tileCount = wfStep.p0.w;
+  if (slotIdx >= tileCount) { return; }
+
+  let w = U.dims.x;
+  let h = U.dims.y;
+  let pixelIdx = wfStep.p0.z + slotIdx;
+  if (pixelIdx >= w * h) { return; }
+
+  let sampleIdx = wfStep.p0.x;
+  let C = wfStep.p1.x;
+  let coord = vec2<i32>(i32(pixelIdx % w), i32(pixelIdx / w));
+  let prevSt = stateBuf[pixelIdx];
+
+  if (prevSt.w >= 1.5) {
+    if (sampleIdx == 0u) {
+      textureStore(dstMotionTex, coord, vec4<f32>(0.0));
+    } else {
+      textureStore(dstMotionTex, coord, textureLoad(srcMotionTex, coord, 0));
+    }
+    return;
+  }
+
+  if (prevSt.w >= 0.5) {
+    textureStore(dstMotionTex, coord, textureLoad(srcMotionTex, coord, 0));
+    return;
+  }
+
+  let aBase = 8u * C + slotIdx * 4u;
+  let a1 = wfPool[aBase + 1u];
+  let a2 = wfPool[aBase + 2u];
+  let hasSurf = (a1.w > 0.5) && (a2.w >= -0.5);
+  let prevHitCount = select(gbufStats[pixelIdx].z, 0.0, sampleIdx == 0u);
+
+  if (!hasSurf) {
+    if (prevHitCount > 0.5 && sampleIdx > 0u) {
+      textureStore(dstMotionTex, coord, textureLoad(srcMotionTex, coord, 0));
+    } else {
+      textureStore(dstMotionTex, coord, vec4<f32>(0.0));
+    }
+    return;
+  }
+
+  let curDelta = unpackAovMotion(a1);
+  if (prevHitCount < 0.5 || sampleIdx == 0u) {
+    textureStore(dstMotionTex, coord, vec4<f32>(curDelta, 1.0));
+    return;
+  }
+
+  let sg2 = textureLoad(srcGbuf2Tex, coord, 0);
+  let prevM = textureLoad(srcMotionTex, coord, 0);
+  if (sg2.w < -0.5) {
+    textureStore(dstMotionTex, coord, vec4<f32>(curDelta, 1.0));
+    return;
+  }
+  if (abs(a2.w - sg2.w) >= 0.5) {
+    textureStore(dstMotionTex, coord, prevM);
+    return;
+  }
+  let wNew = 1.0 / (prevHitCount + 1.0);
+  textureStore(dstMotionTex, coord, vec4<f32>(mix(prevM.xyz, curDelta, wNew), 1.0));
 }

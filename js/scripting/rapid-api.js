@@ -3749,20 +3749,23 @@ export class RapidStudio {
     const camera = engine.camera;
     const glCanvas = engine.renderer.domElement;
     const prevRatio = engine.renderer.getPixelRatio();
-    const prevW = glCanvas.clientWidth || 800;
-    const prevH = glCanvas.clientHeight || 600;
+    const prevW = glCanvas.clientWidth || glCanvas.width || 800;
+    const prevH = glCanvas.clientHeight || glCanvas.height || 600;
     const prevAspect = camera.aspect;
     const prevLeft = camera.left;
     const prevRight = camera.right;
-    const prevControlsEnabled = engine.controls.enabled;
+    const prevControlsEnabled = engine.controls ? engine.controls.enabled : true;
     const prevEngineRunning = Boolean(engine.isRunning);
     const rasterRenderer = engine.rasterRenderer || null;
     const helpersToHide = [engine.transformControls, engine.selectionBox].filter(Boolean);
-    let stream, recorder, blob;
+    let stream = null;
+    let recorder = null;
+    let blob = null;
+    let frameCount = 0;
 
     try {
       if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
-      engine.controls.enabled = false;
+      if (engine.controls) engine.controls.enabled = false;
       engine.renderer.setPixelRatio(1);
       engine.renderer.setSize(width, height, false);
       rasterRenderer?.setSize?.(width, height, 1);
@@ -3786,33 +3789,46 @@ export class RapidStudio {
       }
 
       stream = compCanvas.captureStream(fps);
+      const videoTrack = stream.getVideoTracks()[0] || null;
       const chunks = [];
       recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate });
+      let rejectDone = null;
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) chunks.push(e.data);
       };
       const donePromise = new Promise((resolve, reject) => {
+        rejectDone = reject;
         recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
         recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
       });
 
-      recorder.start(200);
-      const startWall = performance.now();
+      const drawCompositedFrame = (t) => {
+        if (typeof onFrame === 'function') onFrame(t);
+        if (rasterRenderer) {
+          rasterRenderer.renderFrame({ scene: engine.scene, camera, hideHelpers: true, helpersToHide });
+        } else {
+          engine.renderer.render(engine.scene, camera);
+        }
+        compCtx.clearRect(0, 0, width, height);
+        compCtx.drawImage(glCanvas, 0, 0, width, height);
+        if (typeof onOverlay === 'function') onOverlay(compCtx, width, height, t);
+        if (typeof videoTrack?.requestFrame === 'function') {
+          try { videoTrack.requestFrame(); } catch (_) {}
+        }
+      };
+
+      recorder.start(100);
+      const minFrames = Math.max(3, Math.min(8, Math.ceil(duration * fps * 0.5)));
+      let startWall = null;
       await new Promise((resolve, reject) => {
         const step = () => {
           try {
+            if (startWall === null) startWall = performance.now();
             const elapsed = (performance.now() - startWall) / 1000;
             const t = Math.min(duration, elapsed);
-            if (typeof onFrame === 'function') onFrame(t);
-            if (rasterRenderer) {
-              rasterRenderer.renderFrame({ scene: engine.scene, camera, hideHelpers: true, helpersToHide });
-            } else {
-              engine.renderer.render(engine.scene, camera);
-            }
-            compCtx.clearRect(0, 0, width, height);
-            compCtx.drawImage(glCanvas, 0, 0, width, height);
-            if (typeof onOverlay === 'function') onOverlay(compCtx, width, height, t);
-            if (elapsed >= duration) resolve();
+            drawCompositedFrame(t);
+            frameCount += 1;
+            if (elapsed >= duration && frameCount >= minFrames) resolve();
             else requestAnimationFrame(step);
           } catch (error) {
             reject(error);
@@ -3821,13 +3837,32 @@ export class RapidStudio {
         requestAnimationFrame(step);
       });
 
-      await new Promise((r) => setTimeout(r, 200));
-      if (recorder.state !== 'inactive') recorder.stop();
-      blob = await donePromise;
+      // Wait for at least one encoded WebM chunk before stopping so short recordings never produce 0-byte blobs.
+      const flushDeadline = performance.now() + 1500;
+      while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+        drawCompositedFrame(duration);
+        try { recorder.requestData(); } catch (_) {}
+      }
+
+      if (recorder.state === 'recording') {
+        try { recorder.requestData(); } catch (_) {}
+        recorder.stop();
+      } else if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      blob = await Promise.race([
+        donePromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('MediaRecorder stop timed out')), 5000)),
+      ]);
+      if (!blob || blob.size <= 0) {
+        throw new Error(`recordDirectorWebM produced an empty WebM blob (${frameCount} frames, chunks=${chunks.length})`);
+      }
+      if (rejectDone) rejectDone = null;
     } finally {
-      if (recorder && recorder.state !== 'inactive') recorder.stop();
-      stream?.getTracks().forEach((track) => track.stop());
-      engine.controls.enabled = prevControlsEnabled;
+      try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (_) {}
+      try { stream?.getTracks().forEach((track) => track.stop()); } catch (_) {}
+      if (engine.controls) engine.controls.enabled = prevControlsEnabled;
       engine.renderer.setPixelRatio(prevRatio);
       engine.renderer.setSize(prevW, prevH, false);
       rasterRenderer?.setSize?.(prevW, prevH, prevRatio);
@@ -3850,15 +3885,22 @@ export class RapidStudio {
       reader.readAsDataURL(blob);
     });
     const pureBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    if (!pureBase64 || pureBase64.length === 0) {
+      throw new Error(`recordDirectorWebM encoded empty base64 payload (${blob.size} bytes)`);
+    }
 
     const resp = await fetch('/api/agent/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fileName, fileData: pureBase64 })
     });
+    if (!resp.ok) {
+      throw new Error(`recordDirectorWebM upload failed (${resp.status})`);
+    }
     const uploaded = await resp.json();
     return {
       ok: true,
+      frames: frameCount,
       size: blob.size,
       duration,
       width,

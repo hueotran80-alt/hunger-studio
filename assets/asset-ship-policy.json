@@ -88,6 +88,7 @@
       "three/addons/shaders",
       "three/addons/textures",
       "three/addons/transpiler",
+      "three/addons/tsl",
       "three/addons/utils",
       "three/addons/webxr",
       "three/addons/libs/Ammo",
@@ -102,7 +103,10 @@
     ],
     "excludeFiles": [
       ".DS_Store",
-      "rapier/rapier.mjs"
+      "rapier/rapier.mjs",
+      "three/three.webgpu.js",
+      "three/three.tsl.js",
+      "three-vrm/three-vrm-nodes.module.js"
     ]
   },
   "host": {

@@ -1244,6 +1244,14 @@ async function handleTelemetryFeedbackList(request, env, url) {
 
 export async function handleCloudBff(request, env, url) {
   try {
+    const studioEnv = String(env?.STUDIO_ENV || '').trim().toLowerCase();
+    const rawSbUrl = String(env?.SUPABASE_URL || '').trim();
+    if (studioEnv === 'staging' && rawSbUrl.includes('fpkhjitqzieqofcviyqi') && (url.pathname.startsWith('/api/cloud/') || url.pathname === '/api/config')) {
+      return jsonResponse({
+        success: false,
+        error: { code: 'E_MISCONFIGURED_ENV', message: 'Staging misconfiguration: production Supabase binding forbidden.', hint: '' },
+      }, 503, { 'Cache-Control': 'no-store' });
+    }
     const cfg = getConfig(env);
     const method = request.method.toUpperCase();
     const path = url.pathname;

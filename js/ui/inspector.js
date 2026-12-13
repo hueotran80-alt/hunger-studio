@@ -3909,7 +3909,7 @@ export class Inspector {
           }
 
           if (slot === 'diffuse') {
-            texture.colorSpace = THREE.SRGBColorSpace || THREE.sRGBEncoding || '';
+            texture.colorSpace = THREE.SRGBColorSpace;
             mat.map = texture;
             if (mat.color && mat.color.r === 0 && mat.color.g === 0 && mat.color.b === 0) {
               mat.color.set('#ffffff');

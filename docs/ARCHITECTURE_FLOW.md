@@ -1,6 +1,6 @@
 # Kiến trúc Đích, Ranh giới Pháp lý & Bản đồ Chuyển đổi — Web Blender Studio
 
-> **Ngày cập nhật:** `09/12/2026` (`v0.9.0-beta.2` — Chốt sau phiên `/grill-me` Phương án B)
+> **Ngày cập nhật:** `13/12/2026` (`v0.9.0-beta.2` — Cập nhật sau Track 3 Production Engineering)
 > - Sổ theo dõi lỗi, chiến lược `FIX/REPLACE/REMOVE` & bằng chứng kiểm chứng xem [`AUDIT.md`](../AUDIT.md).
 > - Lộ trình triển khai Strangler-Fig xem [`roadmap_web_saas.md`](../roadmap_web_saas.md).
 > - Hợp đồng kỹ thuật WebGPU/Rust Render xem [`docs/RUST_RENDER_HANDOFF.md`](RUST_RENDER_HANDOFF.md).
@@ -96,9 +96,9 @@ Phân loại dựa trên **238.754 dòng non-test** hiện tại (`379/984` JS e
 
 1. **Modeling / Sculpt / UV / CAD** — Decimate dùng meshoptimizer, Catmull-Clark dùng OpenSubdiv, xatlas giữ nhóm vật liệu theo thứ tự tam giác. Worker truyền cả skin và morph. STEP và BREP dùng `cad-occt-worker.js`. Khi nhập IGES, `iges-worker.js` chuyển sang BREP rồi được giải phóng. Xem `AUD-ALG-19..23` và các vấn đề phím tắt `AUD-UI-02,03`.
 2. **Mocap, rig và vật lý** — Video → MediaPipe → mocap_kernel / mocap-filters → mocap-retargeter → hand-solver → Rapier. Mirror Weights và nhóm đỉnh đọc đúng trọng số chuẩn hóa. Xem `AUD-ALG-07..09,16..18,21`.
-3. **Luồng Render 3-Engine & Video 4K:** `Scene` → `scene-abi-adapter` *(mất `InstancedMesh` đa vật liệu `AUD-RND-11`, double sRGB `AUD-RND-10`)* → `WebGPU Wavefront` *(data race `wfShadowMain` `AUD-RND-01`, `gbuf > 128MiB` `AUD-RND-03`)* → `SVGF` *(lệch `t-1/t-2` `AUD-RND-02`)* / `Rust CPU` *(emissive & bake 200% `AUD-RND-04`)* → `video_kernel` *(U-row `+1` `AUD-RND-12`)*.
-4. **Luồng AI & MCP:** `Copilot UI` *(prompt ~23.5k ký tự rơi `camera-lighting` `AUD-AGT-11`, `AgentToolBridge` tắt SSE & fail `undo` `AUD-AGT-08`)* + `studio_mcp.py` *(hỏng `studio_camera_frame` `AUD-AGT-01`, `studio_animation_control` `AUD-AGT-02`, `studio_uv_unwrap(cube)` `AUD-AGT-03`, `studio_material_apply` `AUD-AGT-04`)*.
-5. **SaaS và build** — Cloudflare Worker xử lý API. Còn phải tách DB/R2 giữa Staging và Production (`AUD-SEC-09`) và xác nhận image Docker chạy được với tài nguyên production (`AUD-SEC-02`).
+3. **Luồng Render 3-Engine & Video 4K (Đã hoàn tất Track 3 — `AUD-RND-01..14`):** `Scene` → `Three.js r187 WebGPURenderer + native TSL` & `scene-abi-adapter` *(giữ `InstancedMesh` đa vật liệu, covector skinning, `normalScale.xy`, linear decode)* → `WebGPU Wavefront PT` *(1D shadow reduce, SVGF $P_t$/`curMotionTex`, `gbufStats` <=128 MiB, SHaRC atomic CAS, ReSTIR opacity, CWBVH8 128 / TexAtlas 1024, `wgsl-tonemap.js` thống nhất)* / `Rust render_kernel.wasm` *(volume + BAKE_COMBINED MIS)* → `video_kernel.wasm` + WebCodecs *(4K BT.709 MP4/WebM)*.
+4. **Luồng Embed & SaaS:** `embed.html` / `embed-viewer.js` cô lập (`three-core` + `allowedOrigin` + retry) và Cloudflare Worker (`cloudflare.config.ts` / `cloud-bff.js` fail-closed tách Staging/Production `AUD-SEC-09`, `test_cloudflare_worker.mjs` 19/19 PASS, chờ provisioning bucket/Supabase Staging thật).
+5. **Luồng AI & MCP (Phạm vi Track 4 kế tiếp):** `Copilot UI` + `studio_mcp.py` (`AUD-AGT-01..14` còn mở cho Track 4; đã vá nạp Worker addons đường dẫn tương đối ở Track 3 để giữ 10/10 Copilot Worker tests xanh).
 
 ---
 

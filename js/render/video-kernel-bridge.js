@@ -10,6 +10,12 @@
  * - Fast box-filter RGBA downscale for Render Window preview
  */
 
+import {
+  applyColorGradeJs,
+  burnInMetadataJs,
+  downscaleRgbaBoxJs,
+} from './video-kernel-fallback.js';
+
 let wasmInstance = null;
 let wasmExports = null;
 let isInitializing = false;
@@ -169,7 +175,7 @@ function runWasmYuv420p(wasmFn, rgba, width, height, contiguous, ySize, totalI42
   }
   const rgbaSize = width * height * 4;
   if (rgba.length < rgbaSize) return false;
-  const uvSize = (width >> 1) * (height >> 1);
+  const uvSize = ((width + 1) >> 1) * ((height + 1) >> 1);
   const basePtr = ensureYuvScratch(rgbaSize + totalI420);
   if (!basePtr) return false;
 
@@ -198,8 +204,8 @@ export function rgbaToYuv420pBt709(rgba, width, height, outBuffer = null) {
   const w = Math.max(0, width | 0);
   const h = Math.max(0, height | 0);
   const ySize = w * h;
-  const halfW = w >> 1;
-  const halfH = h >> 1;
+  const halfW = (w + 1) >> 1;
+  const halfH = (h + 1) >> 1;
   const uvSize = halfW * halfH;
   const totalI420 = ySize + 2 * uvSize;
 
@@ -228,11 +234,11 @@ export function rgbaToYuv420pBt709(rgba, width, height, outBuffer = null) {
 
   for (let uvY = 0; uvY < halfH; uvY++) {
     const yTop = uvY * 2;
-    const yBot = yTop + 1;
+    const yBot = Math.min(h - 1, yTop + 1);
     const uvRow = uvY * halfW;
     for (let uvX = 0; uvX < halfW; uvX++) {
       const xLeft = uvX * 2;
-      const xRight = xLeft + 1;
+      const xRight = Math.min(w - 1, xLeft + 1);
       const p0 = (yTop * w + xLeft) * 4;
       const p1 = (yTop * w + xRight) * 4;
       const p2 = (yBot * w + xLeft) * 4;
@@ -268,8 +274,8 @@ export function rgbaToYuv420p(rgba, width, height, options = {}) {
   const w = Math.max(0, width | 0);
   const h = Math.max(0, height | 0);
   const ySize = w * h;
-  const halfW = w >> 1;
-  const halfH = h >> 1;
+  const halfW = (w + 1) >> 1;
+  const halfH = (h + 1) >> 1;
   const uvSize = halfW * halfH;
   const totalI420 = ySize + 2 * uvSize;
 
@@ -297,11 +303,11 @@ export function rgbaToYuv420p(rgba, width, height, options = {}) {
 
   for (let uvY = 0; uvY < halfH; uvY++) {
     const yTop = uvY * 2;
-    const yBot = yTop + 1;
+    const yBot = Math.min(h - 1, yTop + 1);
     const uvRow = uvY * halfW;
     for (let uvX = 0; uvX < halfW; uvX++) {
       const xLeft = uvX * 2;
-      const xRight = xLeft + 1;
+      const xRight = Math.min(w - 1, xLeft + 1);
       const p0 = (yTop * w + xLeft) * 4;
       const p1 = (yTop * w + xRight) * 4;
       const p2 = (yBot * w + xLeft) * 4;
@@ -310,7 +316,7 @@ export function rgbaToYuv420p(rgba, width, height, options = {}) {
       const avgG = (rgba[p0 + 1] + rgba[p1 + 1] + rgba[p2 + 1] + rgba[p3 + 1]) >> 2;
       const avgB = (rgba[p0 + 2] + rgba[p1 + 2] + rgba[p2 + 2] + rgba[p3 + 2]) >> 2;
       const uvIdx = uvRow + uvX;
-      uPlane[uvIdx] = Math.min(255, Math.max(0, ((-43 * avgR - 84 * avgG + 128 * avgB) >> 8) + 128));
+      uPlane[uvIdx] = Math.min(255, Math.max(0, ((-43 * avgR - 85 * avgG + 128 * avgB) >> 8) + 128));
       vPlane[uvIdx] = Math.min(255, Math.max(0, ((128 * avgR - 107 * avgG - 21 * avgB) >> 8) + 128));
     }
   }
@@ -399,6 +405,7 @@ export function applyColorGradeInPlace(rgba, width, height, opts = {}) {
       return;
     }
   }
+  applyColorGradeJs(rgba, width, height, exposure, contrast, saturation, vignette);
 }
 
 /**
@@ -431,6 +438,9 @@ export function burnInMetadataInPlace(rgba, width, height, text, opts = {}) {
     }
     if (tPtr) wasmExports.dealloc_bytes(tPtr, clean.length);
   }
+  const pos = opts.position === 'top' ? 1 : 0;
+  const scale = Math.max(0, Math.round(opts.scale || 0));
+  burnInMetadataJs(rgba, width, height, clean, pos, scale);
 }
 
 /**
@@ -456,5 +466,5 @@ export function downscaleRgbaBox(src, sw, sh, dw, dh) {
     if (sPtr) wasmExports.dealloc_bytes(sPtr, sBytes);
     if (dPtr) wasmExports.dealloc_bytes(dPtr, dBytes);
   }
-  return dst;
+  return downscaleRgbaBoxJs(src, sw, sh, dw, dh, dst);
 }

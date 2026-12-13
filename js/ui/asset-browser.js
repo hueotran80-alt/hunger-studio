@@ -177,6 +177,7 @@ function isSystemOrHelperObject(node) {
       cur.userData?.isCameraPart ||
       cur.userData?.selectable === false ||
       cur.isTransformControls ||
+      cur.isTransformControlsRoot ||
       cur.isTransformControlsGizmo ||
       cur.isTransformControlsPlane ||
       cur.name === 'Studio_Cyclorama_Backdrop'
@@ -1190,8 +1191,8 @@ export class AssetBrowserUI {
         } else {
           const isExr = String(resolved.hdrUrl || '').split('?')[0].toLowerCase().endsWith('.exr');
           const { EXRLoader } = isExr ? await import('three/addons/loaders/EXRLoader.js') : {};
-          const { RGBELoader } = isExr ? {} : await import('three/addons/loaders/RGBELoader.js');
-          const loader = isExr ? new EXRLoader() : new RGBELoader();
+          const { HDRLoader } = isExr ? {} : await import('three/addons/loaders/HDRLoader.js');
+          const loader = isExr ? new EXRLoader() : new HDRLoader();
           loader.setCrossOrigin('anonymous');
           const hdrTex = await loader.loadAsync(resolved.hdrUrl);
           hdrTex.mapping = THREE.EquirectangularReflectionMapping;

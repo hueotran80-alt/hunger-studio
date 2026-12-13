@@ -11,6 +11,8 @@
  *     OCIO AgX (Base/Punchy/High/MedHigh/Low), ACES, Khronos PBR Neutral, and Linear blit
  */
 
+import { WGSL_TONEMAP_LIB } from './wgsl-tonemap.js';
+
 export const UPSCALE_PRESETS = Object.freeze({
   off: 1.0,
   native: 1.0,
@@ -150,11 +152,15 @@ struct UpscaleParams {
 
 @group(0) @binding(0) var<uniform> U: UpscaleParams;
 @group(0) @binding(1) var<storage, read> srcRad: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> gbuf: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> prevGbuf: array<vec4<f32>>;
-@group(0) @binding(4) var prevHistTex: texture_2d<f32>;
-@group(0) @binding(5) var histSampler: sampler;
-@group(0) @binding(6) var outUpscaleTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var curGbuf0Tex: texture_2d<f32>;
+@group(0) @binding(3) var curGbuf1Tex: texture_2d<f32>;
+@group(0) @binding(4) var curGbuf2Tex: texture_2d<f32>;
+@group(0) @binding(5) var prevGbuf1Tex: texture_2d<f32>;
+@group(0) @binding(6) var prevGbuf2Tex: texture_2d<f32>;
+@group(0) @binding(7) var curMotionTex: texture_2d<f32>;
+@group(0) @binding(8) var prevHistTex: texture_2d<f32>;
+@group(0) @binding(9) var histSampler: sampler;
+@group(0) @binding(10) var outUpscaleTex: texture_storage_2d<rgba16float, write>;
 
 fn lumaRec709(c: vec3<f32>) -> f32 {
   return max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
@@ -344,7 +350,7 @@ fn upscaleMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   var edgeLen: f32 = 0.0;
   easuSetEdge(le, lb, lc, le, lf, lg, li, lj, lk, &dirVec, &edgeLen, (1.0 - pp.x) * (1.0 - pp.y));
   easuSetEdge(lb, lc, lh, lf, lg, lh, lj, lk, ll, &dirVec, &edgeLen, pp.x * (1.0 - pp.y));
-  easuSetEdge(le, lf, lg, li, lj, lk, ln, lo, ll, &dirVec, &edgeLen, (1.0 - pp.x) * pp.y);
+  easuSetEdge(le, lf, lg, li, lj, lk, li, ln, lo, &dirVec, &edgeLen, (1.0 - pp.x) * pp.y);
   easuSetEdge(lf, lg, lh, lj, lk, ll, ln, lo, ll, &dirVec, &edgeLen, pp.x * pp.y);
 
   let dirNorm = dot(dirVec, dirVec);
@@ -392,33 +398,41 @@ fn upscaleMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (U.flags.y != 0u && U.flags.x != 0u) {
     let nearX = clamp(i32(floor(lrPos.x)), 0, rw - 1);
     let nearY = clamp(i32(floor(lrPos.y)), 0, rh - 1);
-    let nearIdx = u32(nearY) * u32(rw) + u32(nearX);
-    let nearHasSurf = gbuf[nearIdx * 4u + 1u].w > 0.5;
+    let nearCoord = vec2<i32>(nearX, nearY);
+    let nearG1 = textureLoad(curGbuf1Tex, nearCoord, 0);
+    let nearG2 = textureLoad(curGbuf2Tex, nearCoord, 0);
+    let nearHasSurf = (nearG1.w >= 0.0) && (nearG2.w >= -0.5);
 
     var bestSurf = false;
     var bestHitT: f32 = 1e30;
     var bestHitP = vec3<f32>(0.0);
+    var bestPrevP = vec3<f32>(0.0);
     var bestN = vec3<f32>(0.0, 1.0, 0.0);
     var bestMatId: f32 = -1.0;
+    var bestSc = nearCoord;
 
     if (nearHasSurf) {
       for (var oy: i32 = 0; oy <= 1; oy += 1) {
         let sy = clamp(base.y + oy, 0, rh - 1);
         for (var ox: i32 = 0; ox <= 1; ox += 1) {
           let sx = clamp(base.x + ox, 0, rw - 1);
-          let sGb = (u32(sy) * u32(rw) + u32(sx)) * 4u;
-          let sg0 = gbuf[sGb];
-          let sg1 = gbuf[sGb + 1u];
-          let sg2 = gbuf[sGb + 2u];
+          let sc = vec2<i32>(sx, sy);
+          let sg0 = textureLoad(curGbuf0Tex, sc, 0);
+          let sg1 = textureLoad(curGbuf1Tex, sc, 0);
+          let sg2 = textureLoad(curGbuf2Tex, sc, 0);
           let st = sg0.w;
-          if (sg1.w > 0.5 && st > 0.0 && st < bestHitT) {
+          if (sg1.w >= 0.0 && sg2.w >= -0.5 && st > 0.0 && st < bestHitT) {
             bestSurf = true;
             bestHitT = st;
             bestHitP = sg2.xyz;
             bestN = sg1.xyz;
             bestMatId = sg2.w;
+            bestSc = sc;
           }
         }
+      }
+      if (bestSurf) {
+        bestPrevP = bestHitP + textureLoad(curMotionTex, bestSc, 0).xyz;
       }
     }
 
@@ -439,7 +453,7 @@ fn upscaleMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         curULen2
       );
       let prevNdc = projectRelToNdc(
-        bestHitP - U.prevOrigin.xyz,
+        bestPrevP - U.prevOrigin.xyz,
         U.prevFwd.xyz,
         U.prevRight.xyz,
         U.prevUp.xyz,
@@ -494,11 +508,11 @@ fn upscaleMain(@builtin(global_invocation_id) gid: vec3<u32>) {
           let py = clamp(pby + pyo, 0, rh - 1);
           for (var pxo: i32 = 0; pxo <= 1; pxo += 1) {
             let px = clamp(pbx + pxo, 0, rw - 1);
-            let pGb = (u32(py) * u32(rw) + u32(px)) * 4u;
-            let pg1 = prevGbuf[pGb + 1u];
-            let pg2 = prevGbuf[pGb + 2u];
-            if (pg1.w > 0.5 && dot(bestN, pg1.xyz) > 0.78 && abs(bestMatId - pg2.w) < 0.5) {
-              let pDiff = bestHitP - pg2.xyz;
+            let pc = vec2<i32>(px, py);
+            let pg1 = textureLoad(prevGbuf1Tex, pc, 0);
+            let pg2 = textureLoad(prevGbuf2Tex, pc, 0);
+            if (pg1.w >= 0.0 && pg2.w >= -0.5 && dot(bestN, pg1.xyz) > 0.78 && abs(bestMatId - pg2.w) < 0.5) {
+              let pDiff = bestPrevP - pg2.xyz;
               let planeDist = abs(dot(pDiff, bestN));
               let worldDist = length(pDiff);
               if (planeDist < zCur * 0.05 + 0.025 && worldDist < zCur * 0.18 + 0.08) {
@@ -612,96 +626,7 @@ fn unpremul(s: vec4<f32>) -> vec3<f32> {
   return select(vec3<f32>(0.0), max(s.rgb / a, vec3<f32>(0.0)), a > 1e-4);
 }
 
-fn agxContrast(x: vec3<f32>) -> vec3<f32> {
-  let x2 = x * x;
-  let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
-}
-
-fn agxApplyLook(v: vec3<f32>, look: u32) -> vec3<f32> {
-  if (look == 0u) { return v; }
-  var slope: f32 = 1.0;
-  var power: f32 = 1.0;
-  var sat: f32 = 1.0;
-  if (look == 1u) { slope = 1.0; power = 1.35; sat = 1.40; }
-  else if (look == 2u) { slope = 1.04; power = 1.40; sat = 1.15; }
-  else if (look == 3u) { slope = 1.0; power = 1.18; sat = 1.10; }
-  else if (look == 4u) { slope = 1.0; power = 0.85; sat = 0.92; }
-  let s = max(v * slope, vec3<f32>(0.0));
-  let p = pow(s, vec3<f32>(power));
-  let luma = dot(p, vec3<f32>(0.2126, 0.7152, 0.0722));
-  return max(vec3<f32>(luma) + (p - vec3<f32>(luma)) * sat, vec3<f32>(0.0));
-}
-
-fn tonemapAgx(c: vec3<f32>, expVal: f32, look: u32) -> vec3<f32> {
-  let to2020 = transpose(mat3x3<f32>(
-    vec3<f32>(0.6274039, 0.3292830, 0.0433131),
-    vec3<f32>(0.0690973, 0.9195404, 0.0113623),
-    vec3<f32>(0.0163914, 0.0880133, 0.8955953)
-  ));
-  let to709 = transpose(mat3x3<f32>(
-    vec3<f32>( 1.6604910, -0.5876411, -0.0728499),
-    vec3<f32>(-0.1245505,  1.1328999, -0.0083494),
-    vec3<f32>(-0.0181508, -0.1005789,  1.1187297)
-  ));
-  let inset = transpose(mat3x3<f32>(
-    vec3<f32>(0.856627153315983, 0.0951212405381588, 0.0482516061458583),
-    vec3<f32>(0.137318972929847, 0.761241990602591,  0.101439036467562),
-    vec3<f32>(0.11189821299995,  0.0767994186031903, 0.811302368396859)
-  ));
-  let outset = transpose(mat3x3<f32>(
-    vec3<f32>( 1.1271005818144368, -0.11060664309660323, -0.016493938717834573),
-    vec3<f32>(-0.1413297634984383,  1.157823702216272,   -0.016493938717834257),
-    vec3<f32>(-0.14132976349843826,-0.11060664309660294,  1.2519364065950405)
-  ));
-  var v = inset * (to2020 * max(c * expVal, vec3<f32>(0.0)));
-  v = log2(max(v, vec3<f32>(1e-10)));
-  v = clamp((v - vec3<f32>(-12.47393)) / (4.026069 - (-12.47393)), vec3<f32>(0.0), vec3<f32>(1.0));
-  v = outset * agxContrast(v);
-  v = agxApplyLook(v, look);
-  v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2));
-  return to709 * v;
-}
-
-fn tonemapAces(c: vec3<f32>, expVal: f32) -> vec3<f32> {
-  let m1 = mat3x3<f32>(
-    vec3<f32>(0.59719, 0.07600, 0.02840),
-    vec3<f32>(0.35458, 0.90834, 0.13383),
-    vec3<f32>(0.04823, 0.01566, 0.83777)
-  );
-  let m2 = mat3x3<f32>(
-    vec3<f32>(1.60475, -0.10208, -0.00327),
-    vec3<f32>(-0.53108, 1.10813, -0.07276),
-    vec3<f32>(-0.07367, -0.00605, 1.07602)
-  );
-  let v = m1 * max(c * (expVal / 0.6), vec3<f32>(0.0));
-  let a = v * (v + 0.0245786) - 0.000090537;
-  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
-  return m2 * (a / b);
-}
-
-fn tonemapNeutral(c: vec3<f32>, expVal: f32) -> vec3<f32> {
-  let startComp = 0.76;
-  let desat = 0.15;
-  var color = max(c * expVal, vec3<f32>(0.0));
-  let x = min(color.x, min(color.y, color.z));
-  let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-  color = color - vec3<f32>(offset);
-  let peak = max(color.x, max(color.y, color.z));
-  if (peak < startComp) { return color; }
-  let d = 1.0 - startComp;
-  let newPeak = 1.0 - d * d / (peak + d - startComp);
-  color = color * (newPeak / peak);
-  let g = 1.0 - 1.0 / (desat * (peak - newPeak) + 1.0);
-  return mix(color, vec3<f32>(newPeak), g);
-}
-
-fn oetf(x: vec3<f32>) -> vec3<f32> {
-  let c = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
-  let lo = 12.92 * c;
-  let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
-  return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
+${WGSL_TONEMAP_LIB}
 
 @fragment
 fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -738,13 +663,7 @@ fn fsMain(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
     }
   }
 
-  let baseMode = B.tonemapMode & 0xFFu;
-  let agxLook = (B.tonemapMode >> 8u) & 0xFFu;
-  var t = c * B.exposure;
-  if (baseMode == 1u) { t = tonemapAces(c, B.exposure); }
-  else if (baseMode == 2u) { t = tonemapAgx(c, B.exposure, agxLook); }
-  else if (baseMode == 3u) { t = tonemapNeutral(c, B.exposure); }
-  return vec4<f32>(oetf(t) * a, a);
+  return applyTonemapAndOetf(c, B.exposure, B.tonemapMode, a);
 }
 `;
 
@@ -756,9 +675,26 @@ export async function createUpscalerPipelines(device, compileAndCheck, canvasFor
     compileAndCheck('upscale_taau', UPSCALE_WGSL),
     compileAndCheck('upscale_rcas_blit', UPSCALE_BLIT_WGSL),
   ]);
+  const upscaleBGL = device.createBindGroupLayout({
+    label: 'upscale_taau_bgl',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+      { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+      { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+      { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 9, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+      { binding: 10, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } },
+    ],
+  });
+  const upscaleLayout = device.createPipelineLayout({ bindGroupLayouts: [upscaleBGL] });
   const [upscalePipeline, upscaleBlitPipeline] = await Promise.all([
     device.createComputePipelineAsync({
-      layout: 'auto',
+      layout: upscaleLayout,
       compute: { module: upscaleMod, entryPoint: 'upscaleMain' },
     }),
     device.createRenderPipelineAsync({

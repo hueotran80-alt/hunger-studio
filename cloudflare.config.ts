@@ -15,6 +15,31 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
   const activeMode = String(mode || process.env.HUNGER_ENV || 'production').toLowerCase();
   const isStaging = activeMode === 'staging';
   const workerName = isStaging ? 'hunger-studio-staging' : 'hunger-studio';
+  const PROD_SUPABASE_REF = 'fpkhjitqzieqofcviyqi';
+  const PROD_SUPABASE_URL = 'https://fpkhjitqzieqofcviyqi.supabase.co';
+  const PROD_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZwa2hqaXRxemllcW9mY3ZpeXFpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ5ODA0NjcsImV4cCI6MjExMDU1NjQ2N30.FqKcfGc2bYw4flrp7JV7As6bNwc0lxRYNchaxZSb27U';
+  const PROD_R2_BUCKET = 'hunger-assets';
+
+  let supabaseUrl = PROD_SUPABASE_URL;
+  let supabaseAnonKey = PROD_SUPABASE_ANON_KEY;
+  let r2BucketName = PROD_R2_BUCKET;
+  if (isStaging) {
+    const stgUrl = String(process.env.STAGING_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+    const stgKey = String(process.env.STAGING_SUPABASE_ANON_KEY || '').trim();
+    const stgBucket = String(process.env.STAGING_R2_BUCKET || 'hunger-assets-staging').trim();
+    if (!stgUrl || !stgKey) {
+      throw new Error('Staging deploy blocked: STAGING_SUPABASE_URL and STAGING_SUPABASE_ANON_KEY must be set.');
+    }
+    if (stgUrl.includes(PROD_SUPABASE_REF) || stgUrl === PROD_SUPABASE_URL || stgKey === PROD_SUPABASE_ANON_KEY) {
+      throw new Error('Staging deploy blocked: refusing to bind production Supabase project in staging.');
+    }
+    if (process.env.STUDIO_R2_CDN !== '0' && (!stgBucket || stgBucket === PROD_R2_BUCKET)) {
+      throw new Error('Staging deploy blocked: refusing to bind production R2 bucket (hunger-assets) in staging.');
+    }
+    supabaseUrl = stgUrl;
+    supabaseAnonKey = stgKey;
+    r2BucketName = stgBucket;
+  }
   return {
   accountId: '63f4b9694f48059900ba909bd958e1ef',
   worker: {
@@ -52,14 +77,14 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
     env: {
       ASSETS: bindings.assets(),
       BRIDGE_HUB: bindings.durableObject({ worker: workerName, exportName: 'StudioBridgeHub' }),
-      // Bind Cloudflare R2 (`hunger-assets`) by default for zero-egress runtime assets
-      // and user GLB/thumbnail uploads (pass STUDIO_R2_CDN=0 to disable).
+      // Bind Cloudflare R2 (`hunger-assets` for production, isolated `STAGING_R2_BUCKET` for staging)
+      // for zero-egress runtime assets and user GLB/thumbnail uploads (pass STUDIO_R2_CDN=0 to disable).
       HUNGER_ASSETS: process.env.STUDIO_R2_CDN === '0'
         ? undefined
-        : bindings.r2({ name: 'hunger-assets' }),
-      // Public Supabase URL & publishable anon key (safe for client/config).
-      SUPABASE_URL: bindings.text('https://fpkhjitqzieqofcviyqi.supabase.co'),
-      SUPABASE_ANON_KEY: bindings.text('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZwa2hqaXRxemllcW9mY3ZpeXFpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ5ODA0NjcsImV4cCI6MjExMDU1NjQ2N30.FqKcfGc2bYw4flrp7JV7As6bNwc0lxRYNchaxZSb27U'),
+        : bindings.r2({ name: r2BucketName }),
+      // Public Supabase URL & publishable anon key (strictly isolated per environment).
+      SUPABASE_URL: bindings.text(supabaseUrl),
+      SUPABASE_ANON_KEY: bindings.text(supabaseAnonKey),
       // Server-only secrets — injected exclusively via `--secrets-file` or Cloudflare Secrets.
       // Staging binds `SENTRY_DSN` directly so future deploys preserve Sentry Envelope v7 forwarding.
       SUPABASE_SERVICE_KEY: bindings.secret(),
