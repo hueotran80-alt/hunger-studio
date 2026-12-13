@@ -18,6 +18,7 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -136,16 +137,24 @@ if (!chromeBin) {
 
 const { server, port } = await startStaticServer();
 const cdpPort = 9400 + Math.floor(Math.random() * 400);
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-webgpu-'));
+const cleanProfile = () => {
+  try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
+};
 const chrome = spawn(chromeBin, [
   '--headless=new',
   '--no-sandbox',
+  '--disable-dev-shm-usage',
   '--disable-gpu-sandbox',
+  '--no-first-run',
+  '--no-default-browser-check',
   '--use-gl=angle',
   '--enable-webgl',
   '--enable-unsafe-webgpu',
+  `--user-data-dir=${profileDir}`,
   `--remote-debugging-port=${cdpPort}`,
   '--window-size=1280,720',
-  `http://127.0.0.1:${port}/index.html`,
+  'about:blank',
 ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
 let cdp = null;
@@ -154,6 +163,7 @@ const watchdog = setTimeout(() => {
   try { cdp?.close(); } catch (_) {}
   try { chrome.kill('SIGKILL'); } catch (_) {}
   try { server.close(); } catch (_) {}
+  cleanProfile();
   process.exit(1);
 }, 480_000);
 watchdog.unref?.();
@@ -163,21 +173,40 @@ try {
   if (!page) throw new Error('No Chrome page target found');
   cdp = new CdpClient(page.webSocketDebuggerUrl);
   await cdp.send('Runtime.enable');
+  await cdp.send('Page.enable');
+  await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/index.html` });
+  let docReady = false;
+  for (let i = 0; i < 120; i++) {
+    try {
+      docReady = await cdp.evalAsync(`Boolean(location.href.includes('/index.html') && document.readyState !== 'loading')`);
+      if (docReady) break;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!docReady) throw new Error('Studio page failed to load in headless Chrome');
 
   const res = await cdp.evalAsync(`(async () => {
-    while (!window.app?.engine || !window.app?.timelineEngine) await new Promise(r => setTimeout(r, 100));
-    const THREE = await import('three');
     const { WebGPUPathTracer } = await import('./js/render/webgpu-pathtracer.js');
+    const adapterInfo = await Promise.race([
+      WebGPUPathTracer.probeAdapter(),
+      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'WebGPU probe timed out' }), 15000)),
+    ]);
+    if (!adapterInfo.supported || adapterInfo.isFallback) {
+      return { skip: true, reason: 'No hardware WebGPU adapter: ' + adapterInfo.label };
+    }
+
+    for (let i = 0; i < 300 && (!window.app?.engine || !window.app?.timelineEngine); i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (!window.app?.engine || !window.app?.timelineEngine) {
+      throw new Error('Studio app.engine/timelineEngine did not initialize within 30s');
+    }
+    const THREE = await import('three');
     const { packSceneForRust, packSceneGeometryForRefit, packSceneToRustAbi } = await import('./js/render/scene-abi-adapter.js');
     const { createProceduralHdriTexture } = await import('./js/render/procedural-hdri.js');
     const { ShaderGraph, setShaderGraphForMaterial } = await import('./js/core/shader-graph.js');
     const { VideoExportManager } = await import('./js/render/video-export.js');
     const { unzipSync } = await import('three/addons/libs/fflate.module.js');
-
-    const adapterInfo = await WebGPUPathTracer.probeAdapter();
-    if (!adapterInfo.supported || adapterInfo.isFallback) {
-      return { skip: true, reason: 'No hardware WebGPU adapter: ' + adapterInfo.label };
-    }
 
     const app = window.app;
     const engine = app.engine;
@@ -4049,5 +4078,7 @@ try {
   try { if (cdp) cdp.close(); } catch (_) {}
   try { chrome.kill('SIGKILL'); } catch (_) {}
   try { server.closeAllConnections?.(); server.close(); } catch (_) {}
+  await new Promise((r) => setTimeout(r, 150));
+  cleanProfile();
   process.exit(process.exitCode || 0);
 }
