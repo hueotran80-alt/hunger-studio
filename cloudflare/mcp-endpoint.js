@@ -268,11 +268,14 @@ async function dispatchBridgeCommand(env, sessionId, token, payload) {
   }
   const headers = { 'Content-Type': 'application/json', 'X-Studio-Session': sessionId };
   if (token) headers['X-Studio-Token'] = token;
+  const bodyPayload = payload && !payload.requestId
+    ? { ...payload, requestId: crypto.randomUUID() }
+    : payload;
   const resp = await stub.fetch(
     new Request(`https://bridge.internal/command?session=${encodeURIComponent(sessionId)}`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(payload),
+      body: JSON.stringify(bodyPayload),
     }),
   );
   const data = await resp.json().catch(() => ({ success: false, ok: false, error: 'Invalid bridge response' }));

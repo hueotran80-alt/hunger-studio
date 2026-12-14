@@ -11,6 +11,8 @@
  *  - Strangers cannot send commands to or hijack another user's session.
  */
 
+import { clampTimeoutMs, computeRemainingMs } from '../js/core/execution-lifecycle.js';
+
 const SAFE_SESSION_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const MAX_PENDING_COMMANDS = 32;
 const TELEMETRY_MAX_ROWS = 20000;
@@ -52,7 +54,8 @@ export class StudioBridgeHub {
     this.ctx = ctx;
     this.env = env;
     this.sockets = new Set();
-    this.pending = new Map(); // id -> { resolve, reject, timer }
+    this.pending = new Map(); // id -> { resolve, reject, timer, ws, requestId }
+    this.activeRequestIds = new Map(); // requestId -> id
     this.rateBuckets = new Map(); // key -> { windowStart, count }
     this.nextId = 1;
 
@@ -180,6 +183,7 @@ export class StudioBridgeHub {
     if (id !== undefined && id !== null && this.pending.has(String(id))) {
       const entry = this.pending.get(String(id));
       this.pending.delete(String(id));
+      if (entry.requestId) this.activeRequestIds?.delete(entry.requestId);
       clearTimeout(entry.timer);
       entry.resolve(msg);
     }
@@ -210,17 +214,23 @@ export class StudioBridgeHub {
     });
     const cleanup = () => {
       this.sockets.delete(server);
-      if (this.sockets.size === 0) {
-        for (const [id, entry] of this.pending.entries()) {
+      for (const [id, entry] of [...this.pending.entries()]) {
+        if (entry.ws === server || this.sockets.size === 0) {
+          this.pending.delete(id);
+          if (entry.requestId) this.activeRequestIds?.delete(entry.requestId);
           clearTimeout(entry.timer);
           entry.resolve({
             id,
+            requestId: entry.requestId,
             success: false,
             ok: false,
-            error: 'Browser disconnected while executing command.',
+            error: {
+              code: 'E_DISCONNECTED',
+              message: 'Browser disconnected while executing command.',
+              hint: '',
+            },
           });
         }
-        this.pending.clear();
       }
     };
     server.addEventListener('close', cleanup);
@@ -280,29 +290,65 @@ export class StudioBridgeHub {
       return Response.json({ success: false, ok: false, error: 'Invalid JSON payload' }, { status: 400 });
     }
 
+    const reqIds = this.activeRequestIds || (this.activeRequestIds = new Map());
     const id = String(this.nextId++);
-    const timeoutMs = Math.max(2000, Math.min(110000, Number(payload?.timeoutMs) || 90000));
-    const message = { ...payload, id };
-    delete message.timeoutMs;
+    const requestId = payload?.requestId ? String(payload.requestId).slice(0, 128) : id;
+    if (payload?.requestId && reqIds.has(requestId)) {
+      return Response.json(
+        { success: false, ok: false, error: { code: 'E_DUPLICATE_REQUEST', message: `Duplicate active requestId "${requestId}".` } },
+        { status: 409, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+
+    const t0 = Date.now();
+    const timeoutMs = clampTimeoutMs(payload?.remainingMs ?? payload?.timeoutMs, {
+      defaultMs: 90000,
+      minMs: 1000,
+      maxMs: 120000,
+    });
+    const remainingMs = computeRemainingMs({
+      requestedMs: timeoutMs,
+      elapsedMs: Date.now() - t0,
+      headroomMs: 0,
+      maxMs: 120000,
+    });
+    const message = {
+      ...payload,
+      id,
+      requestId,
+      timeoutMs: remainingMs,
+      remainingMs,
+    };
 
     const result = await new Promise((resolve) => {
+      reqIds.set(requestId, id);
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        reqIds.delete(requestId);
+        try {
+          ws.send(JSON.stringify({ action: 'cancel', id, requestId, reason: 'timeout' }));
+        } catch (_) {}
         resolve({
           id,
+          requestId,
           success: false,
           ok: false,
-          error: `Command timed out after ${Math.round(timeoutMs / 1000)}s.`,
+          error: {
+            code: 'E_TIMEOUT',
+            message: `Command timed out after ${Math.round(timeoutMs / 1000)}s.`,
+            hint: '',
+          },
         });
       }, timeoutMs);
-      this.pending.set(id, { resolve, timer });
+      this.pending.set(id, { resolve, timer, ws, requestId });
       try {
         ws.send(JSON.stringify(message));
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
+        reqIds.delete(requestId);
         this.sockets.delete(ws);
-        resolve({ id, success: false, ok: false, error: `WebSocket send failed: ${err?.message || err}` });
+        resolve({ id, requestId, success: false, ok: false, error: `WebSocket send failed: ${err?.message || err}` });
       }
     });
 

@@ -11,6 +11,8 @@
  * - Export models (OBJ, STL, JSON)
  */
 
+import { createExecutionContext, clampTimeoutMs, MAX_TOOL_TIMEOUT_MS } from './execution-lifecycle.js';
+
 export function safeJsonSerialize(value, maxDepth = 6) {
   const seen = new WeakSet();
   const sanitize = (val, depth) => {
@@ -379,9 +381,17 @@ export class StudioBridge {
 
       this.ws.onclose = () => {
         if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+        this.cancelAllRequests('disconnected');
         this._updateBadge(false);
         this._scheduleReconnect();
       };
+
+      if (!this._unloadHooked && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        this._unloadHooked = true;
+        const abortAll = () => this.cancelAllRequests('unload');
+        window.addEventListener('pagehide', abortAll);
+        window.addEventListener('beforeunload', abortAll);
+      }
 
       this.ws.onerror = () => {
         this._updateBadge(false);
@@ -415,17 +425,64 @@ export class StudioBridge {
     }, 2500);
   }
 
+  _ensureLifecycleState() {
+    if (!(this._activeRequests instanceof Map)) this._activeRequests = new Map();
+    if (!(this._recentRequestIds instanceof Set)) this._recentRequestIds = new Set();
+    return { active: this._activeRequests, recent: this._recentRequestIds };
+  }
+
+  cancelRequest(requestId, reason = 'cancelled') {
+    const { active } = this._ensureLifecycleState();
+    const key = String(requestId || '').trim();
+    if (!key) return false;
+    const entry = active.get(key);
+    if (!entry) return false;
+    entry.ctx.cancel(reason);
+    return true;
+  }
+
+  cancelAllRequests(reason = 'disconnected') {
+    const { active } = this._ensureLifecycleState();
+    for (const entry of active.values()) {
+      entry.ctx.cancel(reason);
+    }
+  }
+
   /**
    * Handles commands from Python server/CLI/MCP
    */
   async handleRequest(req) {
     const { action } = req;
+    const { active, recent } = this._ensureLifecycleState();
+
+    if (action === 'cancel') {
+      const okCancel = this.cancelRequest(req.requestId || req.id, req.reason || 'cancelled');
+      return { ok: true, success: true, cancelled: okCancel };
+    }
+
+    const reqId = req?.requestId ? String(req.requestId).trim().slice(0, 128) : '';
+    if (reqId && active.has(reqId)) {
+      return {
+        ok: false,
+        success: false,
+        error: { code: 'E_DUPLICATE_REQUEST', message: `Duplicate active requestId "${reqId}".`, hint: '' },
+      };
+    }
+    if (reqId) {
+      if (recent.size >= 256) {
+        const oldest = recent.values().next().value;
+        recent.delete(oldest);
+      }
+      recent.add(reqId);
+    }
 
     switch (action) {
       case 'agent': {
         let toolId = null;
         const fail = (code, message, hint = '') =>
           ({ ok: false, error: { code, message, hint, toolId } });
+        let execCtx = null;
+        const activeKey = reqId || `agent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         try {
           if (typeof req.method !== 'string' || req.method.length > 256 ||
               (req.args !== undefined && !Array.isArray(req.args))) {
@@ -439,12 +496,25 @@ export class StudioBridge {
           }
           toolId = method;
           const callArgs = Array.isArray(req.args) ? [...req.args] : [];
-          const timeoutMs = Number.isFinite(req.timeoutMs) ? Math.max(1, Math.min(120000, req.timeoutMs)) : 20000;
-          // Align agent.exec worker timeout to never outlive the bridge call deadline
+          const timeoutMs = clampTimeoutMs(req.remainingMs ?? req.timeoutMs, {
+            defaultMs: 20000,
+            minMs: 1,
+            maxMs: MAX_TOOL_TIMEOUT_MS,
+          });
+          execCtx = createExecutionContext({
+            requestId: reqId || activeKey,
+            timeoutMs,
+            caller: 'bridge',
+            confirmed: Boolean(req.confirm),
+          });
+          active.set(activeKey, { ctx: execCtx, method });
+
+          // Align agent.exec worker timeout + abort signal to never outlive the bridge call deadline
           if (method === 'exec' && callArgs.length >= 1) {
             const execOpts = (callArgs[1] && typeof callArgs[1] === 'object') ? { ...callArgs[1] } : {};
             const reqExecTimeout = Number.isFinite(Number(execOpts.timeout)) ? Number(execOpts.timeout) : timeoutMs;
             execOpts.timeout = Math.max(1, Math.min(timeoutMs, reqExecTimeout));
+            execOpts.signal = execCtx.signal;
             callArgs[1] = execOpts;
           }
 
@@ -461,6 +531,8 @@ export class StudioBridge {
               caller: 'bridge',
               confirmed: Boolean(req.confirm),
               timeoutMs,
+              signal: execCtx.signal,
+              requestId: execCtx.requestId,
             }));
           } else {
             // Minimal test harness fallback when CommandRegistry has not registered agent tools
@@ -487,37 +559,45 @@ export class StudioBridge {
             if (typeof callable !== 'function') {
               return fail('E_NOT_FOUND', 'Agent path is not callable.');
             }
-            invokePromise = Promise.resolve().then(() => Reflect.apply(callable, owner, callArgs));
+            const forwardedArgs = callable.length >= 2 && callArgs.length < callable.length
+              ? [...callArgs, ...Array(Math.max(0, callable.length - 1 - callArgs.length)).fill(undefined), execCtx]
+              : callArgs;
+            invokePromise = Promise.resolve().then(() => Reflect.apply(callable, owner, forwardedArgs));
           }
 
-          let timer;
-          try {
-            let result;
-            if (method === 'exec') {
-              // agent.exec owns its own hard Worker timeout + busy lifecycle; await it directly so bridge never unlocks early
-              result = await invokePromise;
-            } else {
-              result = await Promise.race([
-                invokePromise,
-                new Promise(resolve => {
-                  timer = setTimeout(() => resolve(fail('E_TIMEOUT', 'Agent browser call timed out.')), timeoutMs);
-                })
-              ]);
-            }
-            const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
-              ? result : { ok: true, data: result === undefined ? null : result };
-            // Fail here (with the agent contract), not later in WebSocket serialization.
-            JSON.stringify(response);
-            return response;
-          } finally {
-            clearTimeout(timer);
+          let result;
+          if (method === 'exec') {
+            result = await invokePromise;
+          } else {
+            const abortPromise = new Promise((resolve) => {
+              const onAbort = () => {
+                const isTimeout = execCtx.signal.reason?.code === 'E_TIMEOUT';
+                resolve(fail(
+                  isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
+                  execCtx.signal.reason?.message || (isTimeout ? 'Agent browser call timed out.' : 'Agent browser call cancelled.'),
+                ));
+              };
+              if (execCtx.signal.aborted) {
+                onAbort();
+              } else {
+                execCtx.signal.addEventListener('abort', onAbort, { once: true });
+              }
+            });
+            result = await Promise.race([invokePromise, abortPromise]);
           }
+          const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
+            ? result : { ok: true, data: result === undefined ? null : result };
+          JSON.stringify(response);
+          return response;
         } catch (err) {
           const codes = new Set(['E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
             'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_CONFIRM_REQUIRED', 'E_TX_CONFLICT', 'E_CANCELLED']);
           if (typeof err?.toolId === 'string') toolId = err.toolId;
           return fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
             err?.message || 'Agent method failed.', typeof err?.hint === 'string' ? err.hint : '');
+        } finally {
+          active.delete(activeKey);
+          execCtx?.dispose();
         }
       }
 

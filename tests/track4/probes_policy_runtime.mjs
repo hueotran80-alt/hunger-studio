@@ -14,6 +14,7 @@ export const POLICY_RUNTIME_PROBES = [
   defineProbe({
     id: 'RED-07a',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /timeout|remainingMs|undefined|60000|90000/,
     async run() {
       const { msg } = await invokeBridgeDoCommand({
@@ -31,6 +32,7 @@ export const POLICY_RUNTIME_PROBES = [
   defineProbe({
     id: 'RED-07b',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /timeout|remainingMs|undefined|110000|120000/,
     async run() {
       const r1 = await invokeBridgeDoCommand({
@@ -58,6 +60,7 @@ export const POLICY_RUNTIME_PROBES = [
   defineProbe({
     id: 'RED-07c',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /server\.py \/api\/agent\/call timeout|<= 20/,
     run() {
       const data = runPythonJson(`
@@ -162,6 +165,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-07d',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /Late callback mutated mesh\.position\.z/,
     run: () => withDomStubs(async () => {
       const { app, sm } = makeSceneFixture();

@@ -11,6 +11,7 @@ Web Blender Studio browser application.
 import sys
 import os
 import json
+import uuid
 import base64
 import urllib.request
 import urllib.error
@@ -133,7 +134,7 @@ def _resolve_safe_save_path(save_path: str, default_name: str) -> str:
     return resolved
 
 
-def _request(endpoint: str, data=None, method="GET") -> dict:
+def _request(endpoint: str, data=None, method="GET", timeout_s=120.0) -> dict:
     url = f"{DEFAULT_SERVER_URL}{endpoint}"
     req_headers = {"Content-Type": "application/json", "User-Agent": "HungerMCP/2.0"}
     token = _get_studio_token()
@@ -146,8 +147,9 @@ def _request(endpoint: str, data=None, method="GET") -> dict:
         method = "POST"
 
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    eff_timeout = max(5.0, min(125.0, float(timeout_s or 120.0)))
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_text = e.read().decode("utf-8")
@@ -289,7 +291,14 @@ def studio_agent_call(method: str, args: list = None) -> str:
     Returns the agent JSON {ok,data} / {ok:false,error} contract unchanged.
     The trusted agent.exec method uses the agent's isolated worker, not legacy DSL eval.
     """
-    res = _request('/api/agent/call', {'method': method, 'args': [] if args is None else args})
+    timeout_ms = get_tool_timeout_ms(method)
+    req_payload = {
+        'method': method,
+        'args': [] if args is None else args,
+        'timeoutMs': timeout_ms,
+        'requestId': uuid.uuid4().hex,
+    }
+    res = _request('/api/agent/call', req_payload, timeout_s=min(125.0, (timeout_ms / 1000.0) + 5.0))
     if not isinstance(res, dict) or not isinstance(res.get('ok'), bool):
         res = {'ok': False, 'error': {
             'code': 'E_DISABLED', 'message': 'Local agent backend is unavailable.',
@@ -339,7 +348,8 @@ def studio_execute_dsl(code: str) -> str:
     - sceneManager: Blender-style scene manager for undo/redo, selection, and outliner sync.
     - Modifiers: Window.Modifiers (Array, Mirror, Bevel, Wireframe, Subdivision).
     """
-    res = _request("/api/execute", {"code": code, "timeout": 120})
+    t_ms = get_tool_timeout_ms("studio_execute_dsl")
+    res = _request("/api/execute", {"code": code, "timeout": t_ms / 1000.0, "requestId": uuid.uuid4().hex}, timeout_s=(t_ms / 1000.0) + 5.0)
     if res.get("success"):
         out = f"Successfully executed in Web Blender Studio: {res.get('message', 'OK')}"
         if res.get("result") is not None:
@@ -503,7 +513,8 @@ def studio_clear_scene(confirm: bool = False) -> str:
     """
     Clear all objects and reset the 3D scene in Web Blender Studio.
     """
-    res = _request("/api/clear", {"confirm": bool(confirm)})
+    t_ms = get_tool_timeout_ms("studio_clear_scene")
+    res = _request("/api/clear", {"confirm": bool(confirm), "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=(t_ms / 1000.0) + 5.0)
     if res.get("success"):
         return "Web Blender Studio 3D scene has been cleared."
     return f"Clear Error: {res.get('error')}"

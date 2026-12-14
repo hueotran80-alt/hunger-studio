@@ -449,6 +449,8 @@ class StudioBridgeHub:
         self.connected_clients = []
         self._clients_lock = threading.Lock()
         self.pending_futures = {}
+        self.pending_ws = {}
+        self.active_request_ids = set()
         self.loop = None
         self._config_lock = threading.RLock()
         self._config_file_stat = None
@@ -539,6 +541,25 @@ class StudioBridgeHub:
         with self._lock():
             if ws in self.connected_clients:
                 self.connected_clients.remove(ws)
+        pending_ws = self.__dict__.get('pending_ws')
+        pending_futures = self.__dict__.get('pending_futures')
+        if not pending_ws or not pending_futures:
+            return
+        for msg_id, bound_ws in list(pending_ws.items()):
+            if bound_ws is ws:
+                pending_ws.pop(msg_id, None)
+                fut = pending_futures.pop(msg_id, None)
+                if fut and not fut.done():
+                    err_payload = {
+                        "ok": False,
+                        "success": False,
+                        "error": {"code": "E_DISCONNECTED", "message": "Browser disconnected while executing command.", "hint": ""},
+                    }
+                    loop = self.__dict__.get('loop')
+                    if loop and loop.is_running():
+                        loop.call_soon_threadsafe(lambda f=fut, d=err_payload: (not f.done()) and f.set_result(d))
+                    else:
+                        fut.set_result(err_payload)
 
     def target_client(self):
         """The studio tab that receives bridge commands (last registered, still open)."""
@@ -574,19 +595,31 @@ class StudioBridgeHub:
                 "error": "No active Web Blender Studio browser window connected. Open http://127.0.0.1:8080 in your browser."
             }
 
-        req_id = str(uuid.uuid4())
-        action_data["id"] = req_id
+        ext_req_id = str(action_data.get("requestId") or "").strip()[:128]
+        active_ids = self.__dict__.setdefault("active_request_ids", set())
+        if ext_req_id and ext_req_id in active_ids:
+            return {"ok": False, "success": False, "error": {"code": "E_DUPLICATE_REQUEST", "message": f"Duplicate active requestId '{ext_req_id}'.", "hint": ""}}
+
+        ws_msg_id = str(uuid.uuid4())
+        action_data["id"] = ws_msg_id
+        if ext_req_id:
+            action_data["requestId"] = ext_req_id
+            active_ids.add(ext_req_id)
 
         # Target the most recently connected client (deterministic order)
         target_ws = self.target_client()
         if target_ws is None:
+            if ext_req_id:
+                active_ids.discard(ext_req_id)
             return {
                 "success": False,
                 "error": "No active Web Blender Studio browser window connected. Open http://127.0.0.1:8080 in your browser."
             }
         loop = asyncio.get_running_loop()
         future = loop.create_future()
-        self.pending_futures[req_id] = future
+        pending_ws = self.__dict__.setdefault("pending_ws", {})
+        self.pending_futures[ws_msg_id] = future
+        pending_ws[ws_msg_id] = target_ws
 
         try:
             async def dispatch():
@@ -598,11 +631,23 @@ class StudioBridgeHub:
                 return await future
             return await asyncio.wait_for(dispatch(), timeout=timeout)
         except asyncio.TimeoutError:
-            return {"success": False, "error": f"Browser response timeout ({timeout:g}s)"}
+            try:
+                asyncio.create_task(target_ws.send(json.dumps({
+                    "action": "cancel",
+                    "id": ws_msg_id,
+                    "requestId": ext_req_id or ws_msg_id,
+                    "reason": "timeout",
+                })))
+            except Exception:
+                pass
+            return {"success": False, "ok": False, "error": {"code": "E_TIMEOUT", "message": f"Browser response timeout ({timeout:g}s)", "hint": ""}}
         except Exception as e:
             return {"success": False, "error": str(e)}
         finally:
-            self.pending_futures.pop(req_id, None)
+            self.pending_futures.pop(ws_msg_id, None)
+            pending_ws.pop(ws_msg_id, None)
+            if ext_req_id:
+                active_ids.discard(ext_req_id)
             if not future.done():
                 future.cancel()
 
@@ -2064,15 +2109,31 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                        for part in parts):
                     raise AgentRequestError('E_PERMISSION', 'Only public agent method paths are callable.', 403)
                 tool_id = method
-                remaining = _agent_remaining(deadline)
+                raw_timeout_ms = body.get('timeoutMs')
+                call_timeout = (
+                    self._num({'t': raw_timeout_ms / 1000.0}, 't', AGENT_TIMEOUT, 1.0, 120.0)
+                    if isinstance(raw_timeout_ms, (int, float)) and not isinstance(raw_timeout_ms, bool)
+                    else AGENT_TIMEOUT
+                )
+                call_deadline = time.monotonic() + call_timeout
+                remaining = _agent_remaining(call_deadline)
+                req_id = str(body.get('requestId') or uuid.uuid4().hex)[:128]
+                rem_ms = max(1, int(remaining * 1000))
                 response = bridge_hub.send_and_wait({
                     'action': 'agent', 'method': method, 'args': args,
-                    'timeoutMs': max(1, int(remaining * 1000)),
+                    'requestId': req_id, 'timeoutMs': rem_ms, 'remainingMs': rem_ms,
                 }, timeout=remaining)
-                _agent_remaining(deadline)
+                _agent_remaining(call_deadline)
                 if not isinstance(response, dict) or not isinstance(response.get('ok'), bool):
-                    if isinstance(response, dict) and 'timeout' in str(response.get('error', '')).lower():
-                        raise AgentRequestError('E_TIMEOUT', 'Agent browser call timed out.', 504)
+                    if isinstance(response, dict):
+                        err_obj = response.get('error')
+                        err_text = str(err_obj.get('message', '') if isinstance(err_obj, dict) else (err_obj or '')).lower()
+                        err_code = err_obj.get('code') if isinstance(err_obj, dict) else ''
+                        if err_code == 'E_TIMEOUT' or 'timeout' in err_text:
+                            raise AgentRequestError('E_TIMEOUT', 'Agent browser call timed out.', 504)
+                        if err_code == 'E_DISCONNECTED':
+                            raise AgentRequestError('E_DISABLED', 'Agent browser disconnected while executing command.', 503,
+                                                    'Keep the studio tab open and retry.')
                     raise AgentRequestError('E_DISABLED', 'Agent browser bridge is unavailable.', 503,
                                             'Open the local studio with window.agent initialized.')
                 if response['ok']:
@@ -2084,7 +2145,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                         raise AgentRequestError('E_INVALID_ARG', 'Agent returned an invalid error contract.', 502)
                     result = {'ok': False, 'error': {key: error.get(key) for key in
                                                    ('code', 'message', 'hint', 'toolId')}}
-                self.connection.settimeout(_agent_remaining(deadline))
+                self.connection.settimeout(_agent_remaining(call_deadline))
                 return self._send_json(200, result)
             self.connection.settimeout(_agent_remaining(deadline))
             return self._send_json(200, {'ok': True, 'data': data})
