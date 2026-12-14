@@ -85,7 +85,17 @@ export function makeSceneFixture() {
     },
     resolveObject(k) { return objects.get(k) || scene.getObjectByName(String(k)) || null; },
     renameObject(o, name) { if (o) { o.name = name; this.emit('objectRenamed', { object: o, name }); } },
-    executeCommand(cmd) { cmd?.execute?.(); this.undoStack.push(cmd); this.redoStack.length = 0; },
+    executeCommand(cmd) {
+      if (this._syncReadOnlyTool) {
+        const err = new Error(`readOnly tool "${this._syncReadOnlyTool}" cannot execute scene commands.`);
+        err.code = 'E_PERMISSION';
+        err.toolId = this._syncReadOnlyTool;
+        throw err;
+      }
+      cmd?.execute?.();
+      this.undoStack.push(cmd);
+      this.redoStack.length = 0;
+    },
     canUndo() { return this.undoStack.length > 0; },
     canRedo() { return this.redoStack.length > 0; },
     undo() { const c = this.undoStack.pop(); c?.undo?.(); if (c) this.redoStack.push(c); },

@@ -1164,6 +1164,12 @@ export class SceneManager extends EventEmitter {
    * @param {Command} command 
    */
   executeCommand(command) {
+    if (this._syncReadOnlyTool) {
+      const err = new Error(`readOnly tool "${this._syncReadOnlyTool}" cannot execute scene commands.`);
+      err.code = 'E_PERMISSION';
+      err.toolId = this._syncReadOnlyTool;
+      throw err;
+    }
     if (!command) return;
     if (!command.timestamp) command.timestamp = Date.now();
     if (Array.isArray(this._batchStack) && this._batchStack.length > 0) {

@@ -195,25 +195,22 @@ function detectAndRestoreReadOnlySnapshot(sm, snap) {
 
 export async function runWithReadOnlyGuard(tool, sceneManager, fn) {
   if (!tool.readOnly || !sceneManager) return await fn();
-  const snap = captureSceneReadOnlySnapshot(sceneManager);
-  const origExec = typeof sceneManager.executeCommand === 'function' ? sceneManager.executeCommand : null;
-  let cmdBlocked = false;
-  if (origExec) {
-    sceneManager.executeCommand = () => {
-      cmdBlocked = true;
-      throw createRegistryError('E_PERMISSION', `readOnly tool "${tool.id}" cannot execute scene commands.`, '', tool.id);
-    };
-  }
+  const useSyncSnap = tool.source !== 'agent';
+  const snap = useSyncSnap ? captureSceneReadOnlySnapshot(sceneManager) : null;
+  const prevSyncTool = sceneManager._syncReadOnlyTool || null;
+  sceneManager._syncReadOnlyTool = tool.id;
+  let pending;
   try {
-    const out = await fn();
-    if (detectAndRestoreReadOnlySnapshot(sceneManager, snap) || cmdBlocked) {
-      throw createRegistryError('E_PERMISSION', `readOnly tool "${tool.id}" attempted to mutate scene state.`, '', tool.id);
-    }
-    return out;
+    pending = fn();
   } catch (err) {
-    detectAndRestoreReadOnlySnapshot(sceneManager, snap);
+    sceneManager._syncReadOnlyTool = prevSyncTool;
+    if (snap) detectAndRestoreReadOnlySnapshot(sceneManager, snap);
     throw err;
-  } finally {
-    if (origExec) sceneManager.executeCommand = origExec;
   }
+  sceneManager._syncReadOnlyTool = prevSyncTool;
+
+  if (snap && detectAndRestoreReadOnlySnapshot(sceneManager, snap)) {
+    throw createRegistryError('E_PERMISSION', `readOnly tool "${tool.id}" attempted to mutate scene state.`, '', tool.id);
+  }
+  return await pending;
 }

@@ -147,7 +147,7 @@ await test('4.1.9B #1b: scene.delete waiting confirmation -> E_TIMEOUT -> late c
 
 await test('4.1.9B #1c: ctx.mutate refuses client-spoofed ownerToken/signal in args & agent._invokeWithContext exists', async () => {
   await withDomStubs(async () => {
-    const { fx, cube, agent, reg } = await setupRealStack();
+    const { fx, cube, agent, reg, bridge } = await setupRealStack();
     await agent.scene.tree();
     assert.equal(typeof agent._invokeWithContext, 'function', 'createAgent must expose non-enumerable _invokeWithContext');
     assert.equal(Object.prototype.propertyIsEnumerable.call(agent, '_invokeWithContext'), false);
@@ -206,7 +206,7 @@ await test('4.1.9C #2a: Promise.all 2/3/10 concurrent readOnly calls keep sceneM
 
 await test('4.1.9C #2b: concurrent UI edit & authorized write during async readOnly are NOT blocked/rolled back; rogue readOnly write blocked', async () => {
   await withDomStubs(async () => {
-    const { fx, cube, agent, reg } = await setupRealStack();
+    const { fx, cube, agent, reg, bridge } = await setupRealStack();
     const origExec = fx.sm.executeCommand;
 
     let resumeRead = null;
@@ -246,10 +246,11 @@ await test('4.1.9C #2b: concurrent UI edit & authorized write during async readO
     assert.equal(cube.position.z, 9, 'Concurrent UI edit must remain intact after async readOnly settles');
     assert.equal(fx.sm.canUndo(), true, 'History from concurrent UI edit must remain intact');
 
-    // Rogue readOnly writes must still fail E_PERMISSION
-    const rogueMut = await reg.invokeTool('test.rogueReadMutate', [], { enforcePolicy: true, caller: 'bridge' });
-    assert.equal(rogueMut.ok, false);
-    assert.equal(rogueMut.error?.code, 'E_PERMISSION');
+    // Rogue readOnly writes (sync mutation, Command, and real agent readOnly guard) must all fail E_PERMISSION
+    await assert.rejects(
+      () => reg.invokeTool('test.rogueReadMutate', [], { enforcePolicy: true, caller: 'bridge' }),
+      (e) => e?.code === 'E_PERMISSION',
+    );
     assert.equal(cube.name, 'InitialCube');
 
     await assert.rejects(
@@ -257,6 +258,33 @@ await test('4.1.9C #2b: concurrent UI edit & authorized write during async readO
       (e) => e?.code === 'E_PERMISSION',
     );
     assert.equal(cube.position.x, 0);
+
+    // Concurrent reads with exception, timeout, and cancellation + interleaved write preserve executeCommand, history, selection
+    reg.registerTool({
+      id: 'test.failingRead',
+      public: true,
+      readOnly: true,
+      handler: async () => { throw new Error('read boom'); },
+    });
+    fx.sm.setSelection([cube]);
+    const histBefore = fx.sm.undoStack.length;
+    const [failRes, toRes, okRead, okWrite] = await Promise.all([
+      reg.invokeTool('test.failingRead', [], { enforcePolicy: true, caller: 'bridge' }).catch((e) => ({ ok: false, err: e })),
+      bridge.handleRequest({ action: 'agent', method: 'test.pausedRead', args: [], timeoutMs: 20, requestId: 'ro_to_1' }),
+      reg.invokeTool('scene.tree', [], { enforcePolicy: true, caller: 'bridge' }),
+      reg.invokeTool('scene.rename', [cube.userData.agentId, 'InterleavedOK'], { enforcePolicy: true, caller: 'bridge' }),
+    ]);
+    resumeRead?.();
+    assert.equal(failRes.ok, false);
+    assert.equal(toRes.ok, false);
+    assert.equal(toRes.error?.code, 'E_TIMEOUT');
+    assert.equal(okRead.ok, true);
+    assert.equal(okWrite.ok, true);
+    assert.equal(cube.name, 'InterleavedOK');
+    assert.equal(fx.sm.getSelectedObjects()[0], cube, 'Selection must stay preserved');
+    assert.equal(fx.sm.undoStack.length, histBefore + 1, 'Interleaved write must record undo history cleanly');
+    fx.sm.undo();
+    assert.equal(cube.name, 'InitialCube');
     assert.equal(fx.sm.executeCommand, origExec);
     void MCP_CATALOG;
   });
