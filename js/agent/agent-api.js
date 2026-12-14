@@ -82,6 +82,8 @@ export async function createAgent(app) {
   const createScopedCtx = (execCtx = null) => {
     const trustedExec = execCtx && typeof execCtx === 'object' ? {
       signal: execCtx.signal || null,
+      sessionToken: execCtx.sessionToken || null,
+      groupId: execCtx.groupId || null,
       ownerToken: execCtx.ownerToken || null,
       guard: typeof execCtx.guard === 'function' ? execCtx.guard : null,
       readOnly: Boolean(execCtx.readOnly),
@@ -98,6 +100,9 @@ export async function createAgent(app) {
       if (!trustedExec) return;
       if (trustedExec.signal?.aborted || trustedExec.guard?.isRevoked?.()) {
         throw abortErrorFromExecCtx(trustedExec);
+      }
+      if (trustedExec.groupId && tx.stack[0]?.txId !== trustedExec.groupId) {
+        throw new AgentError('E_CANCELLED', 'Explicit transaction ended while request was pending.', '', trustedExec.toolId);
       }
       if (trustedExec.sceneEpoch !== undefined && sm._sceneEpoch !== undefined && sm._sceneEpoch !== trustedExec.sceneEpoch) {
         throw new AgentError('E_CANCELLED', 'Scene was replaced while request was pending.', '', trustedExec.toolId);
@@ -216,7 +221,12 @@ export async function createAgent(app) {
         if (execCtx?.readOnly && write) {
           throw new AgentError('E_PERMISSION', `readOnly tool "${toolId}" cannot mutate scene state.`, '', toolId);
         }
-        tx.touchExplicit();
+        const root = tx.stack[0];
+        if (root?.sessionToken && root.sessionToken !== execCtx?.sessionToken &&
+            (write || toolId === 'tx.commit' || toolId === 'tx.rollback')) {
+          throw new AgentError('E_TX_CONFLICT', 'Transaction belongs to a different bridge session.');
+        }
+        if (root?.explicit && (!root.sessionToken || root.sessionToken === execCtx?.sessionToken)) tx.touchExplicit();
         const invokeFn = () => {
           if (passReqCtx) return fn(reqCtx, ...args);
           if (Number.isInteger(passReqCtxAt)) {
@@ -606,7 +616,7 @@ export async function createAgent(app) {
       ctx.changed();
       return { agentId: id, calibration, materials: info(id).materials };
     },
-    ingest: async (id, maps, options = {}) => {
+    ingest: async (reqCtx, id, maps, options = {}) => {
       const object = ctx.mesh(id);
       assertArg(maps && typeof maps === 'object' && !Array.isArray(maps) && Object.keys(maps).length > 0, 'maps must be a non-empty object of textureIds.');
       assertArg(options && typeof options === 'object' && !Array.isArray(options), 'options must be an object.');
@@ -628,6 +638,7 @@ export async function createAgent(app) {
           assertArg(source, `Texture ${textureId} not found.`);
           const texture = await transformIngestTexture(source, slot, options);
           created.push(texture);
+          reqCtx.assertActive();
           prepared[prop] = texture;
         }
         const source = object.userData?.__originalMaterial || object.material;
@@ -690,7 +701,7 @@ export async function createAgent(app) {
       const o = ctx.mesh(id); ctx.setMaterials(o, ctx.materialsOf(o).map(m => { const clone = m.clone(); clone[key] = texture || null; clone.needsUpdate = true; rehydrateShaderGraphIfPresent(clone, m); ctx.materials.assign(clone); return clone; }));
       return { agentId: id, slot, textureId: texture ? ctx.textures.assign(texture) : null };
     }
-  }, Object.fromEntries(['create', 'assign', 'set', 'setMap', 'applySpec', 'ingest'].map(k => [k, { write: true, bucket: 'scene' }])));
+  }, Object.fromEntries(['create', 'assign', 'set', 'setMap', 'applySpec', 'ingest'].map(k => [k, { passReqCtx: k === 'ingest', write: true, bucket: 'scene' }])));
   ctx.screenshot = async ({ width, height, format = 'png', viewportOnly = true } = {}) => {
     if (!viewportOnly) throw new AgentError('E_UNSUPPORTED', 'Full DOM screenshots require the browser tool.', 'Use viewportOnly:true or a browser screenshot.');
     assertArg(['png', 'jpeg', 'webp'].includes(format), 'format must be png, jpeg or webp.');
@@ -722,20 +733,23 @@ export async function createAgent(app) {
   const assets = namespace('assets', createAssetTools(ctx), {
     importURL: { bucket: 'assets', passReqCtxAt: 2 },
     importFiles: { bucket: 'assets', passReqCtxAt: 1 },
-    loadTexture: { bucket: 'assets' },
+    loadTexture: { bucket: 'assets', passReqCtxAt: 2 },
     delete: { bucket: 'assets', passReqCtxAt: 2 },
   });
   const animation = createAnimationTools(ctx);
   const anim = namespace('anim', { ...animation, mixer: () => { throw new AgentError('E_PERMISSION', 'Live mixers cannot be serialized through the agent API.', 'Use anim.play, pause, seek, blend and stop.'); } }, { retarget: { write: true, bucket: 'scene' } });
   const tutorial = namespace('tutorial', createTutorialTools(ctx), { export: { passReqCtxAt: 1 } });
   const uiRaw = Object.fromEntries(['list', 'click', 'setValue', 'openPanel', 'closePanel', 'activePanel', 'waitFor', 'shortcut', 'highlight', 'status'].map(k => [k, ctx.ui[k].bind(ctx.ui)]));
-  const ui = namespace('ui', uiRaw, { click: { write: true }, setValue: { write: true } });
+  const ui = namespace('ui', uiRaw, { click: { passReqCtxAt: 2 }, shortcut: { passReqCtxAt: 2 }, setValue: { write: true } });
   const docs = namespace('docs', { get: id => ctx.manifest.docs.get(id), search: query => ctx.manifest.docs.search(query), all: () => ctx.manifest.docs.all() });
   const txApi = namespace('tx', {
-    begin: label => { if (busy) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.'); return tx.begin(label, { explicit: true, deep: true }).txId; },
+    begin: (reqCtx, label) => {
+      if (busy || tx.open) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.');
+      return tx.begin(label, { explicit: true, deep: true, sessionToken: reqCtx.execCtx?.sessionToken }).txId;
+    },
     commit: id => { if (busy) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.'); return tx.commit(id); },
     rollback: id => { if (busy) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.'); return tx.rollback(id); }, list: () => tx.list()
-  });
+  }, { begin: { passReqCtx: true } });
   const util = namespace('util', {
     hash: value => fnv1a(stableStringify(value)),
     raycast: ({ x, y }) => { assertArg(Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 1 && Math.abs(y) <= 1, 'x,y must be normalized viewport coordinates -1..1.'); const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(x, y), app.engine.camera); return ray.intersectObjects(ctx.scan(), false).map(hit => ({ agentId: ctx.ids.assign(hit.object), point: vec(hit.point), normal: vec(hit.face?.normal), distance: hit.distance, faceIndex: hit.faceIndex })); }
@@ -827,7 +841,7 @@ export async function createAgent(app) {
     }
   }, { jumpTo: { bucket: 'scene' }, clear: { bucket: 'scene' } });
   const render = namespace('render', {
-    pathtrace: async (opts = {}) => {
+    pathtrace: async (reqCtx, opts = {}) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
       const samples = opts.samples ?? 32;
       assertArg(Number.isInteger(samples) && samples >= 1 && samples <= 256, 'samples must be an integer between 1 and 256.');
@@ -837,6 +851,7 @@ export async function createAgent(app) {
       assertArg(['auto', 'webgpu', 'rust'].includes(engine), 'engine must be auto, webgpu, or rust.');
       if (!app.pathTraceRender) {
         const { PathTraceRenderManager } = await import('../render/pathtrace-render.js');
+        reqCtx.assertActive();
         app.pathTraceRender = new PathTraceRenderManager(app);
       }
       const ptr = app.pathTraceRender;
@@ -886,7 +901,7 @@ export async function createAgent(app) {
         fastOrbit: Boolean(app.engine?.viewportGovernor?.enabled)
       };
     }
-  }, { pathtrace: { bucket: 'assets' }, setShading: { bucket: 'scene' }, setLookDev: { bucket: 'scene' } });
+  }, { pathtrace: { passReqCtx: true, bucket: 'assets' }, setShading: { bucket: 'scene' }, setLookDev: { bucket: 'scene' } });
   const exportNs = namespace('export', {
     glb: async (opts = {}) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
@@ -980,7 +995,7 @@ export async function createAgent(app) {
       ctx.changed();
       return { agentId: ctx.ids.assign(obj), physics: obj.userData.physics };
     },
-    step: async (opts = {}) => {
+    step: async (reqCtx, opts = {}) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
       const frames = opts.frames ?? 30;
       assertArg(Number.isInteger(frames) && frames >= 1 && frames <= 300, 'frames must be an integer between 1 and 300.');
@@ -990,6 +1005,7 @@ export async function createAgent(app) {
       if (typeof sim.ensureInitialized === 'function') await sim.ensureInitialized();
       else if (typeof sim.ensureInit === 'function') await sim.ensureInit();
       else if (typeof sim.init === 'function') await sim.init();
+      reqCtx.assertActive();
       if (typeof sim.stepFrames === 'function') {
         sim.stepFrames(frames);
       } else if (typeof sim.step === 'function') {
@@ -1006,7 +1022,7 @@ export async function createAgent(app) {
         bodyCount: sim.bodies?.size || 0
       };
     }
-  }, { configure: { bucket: 'scene' }, setBody: { write: true, bucket: 'scene' }, step: { bucket: 'scene' } });
+  }, { configure: { bucket: 'scene' }, setBody: { write: true, bucket: 'scene' }, step: { passReqCtx: true, bucket: 'scene' } });
   const preferences = namespace('preferences', {
     get: () => app.userPreferences?.getAll?.() || {},
     update: (patch = {}) => {
@@ -1022,28 +1038,15 @@ export async function createAgent(app) {
       return { items: mod.mergeCommunityItems([], opts || {}) };
     }
   });
+  // Bind async mesh/image work to the calling request, never to shared mutable state.
   const sculptTools = createSculptTools(ctx);
-  const sculpt = namespace('sculpt', sculptTools.sculpt, {
-    enter: { bucket: 'scene' },
-    exit: { bucket: 'scene' },
-    buildClay: { bucket: 'scene' },
-    buildClayFromBalls: { bucket: 'scene' },
-    fuseMeshes: { bucket: 'scene' },
-    voxelRemesh: { bucket: 'scene' },
-    subdivide: { bucket: 'scene' },
-    smoothMesh: { bucket: 'scene' },
-    removeIslands: { bucket: 'scene' },
-    strokeBatch: { bucket: 'scene' },
-    strokePaths: { bucket: 'scene' },
-    guidedPass: { bucket: 'scene' },
-    shrinkwrap: { bucket: 'scene' }
-  });
-  const paint = namespace('paint', sculptTools.paint, {
-    dirtyVertexColors: { bucket: 'scene' },
-    projectGuideColors: { bucket: 'scene' },
-    curvatureTint: { bucket: 'scene' },
-    strokePaths: { bucket: 'scene' }
-  });
+  const scopedTools = domain => Object.freeze(Object.fromEntries(
+    Object.keys(sculptTools[domain]).map(key => [key, wrap(`${domain}.${key}`,
+      (reqCtx, ...args) => createSculptTools(reqCtx)[domain][key](...args),
+      { passReqCtx: true, bucket: key === 'diagnose' ? null : 'scene' })])
+  ));
+  const sculpt = scopedTools('sculpt');
+  const paint = scopedTools('paint');
   const session = Object.freeze({ id: `session_${crypto.randomUUID()}`, token: crypto.randomUUID(), user: 'local', startedAt: new Date().toISOString(), confirm: wrap('session.confirm', ctx.confirm) });
   const agent = { version: '1.0.0', session, scene, camera, assets, material, uv, decal, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
     history, render, export: exportNs, physics, preferences, community, sculpt, paint,
@@ -1214,7 +1217,7 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
     if (signal?.aborted || guard?.isRevoked?.()) throw new AgentError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'exec cancelled after confirmation.');
     const confirmedDiff = tx.snap.diff(initial);
     if (!confirmedDiff.empty || confirmedDiff.selectionChanged) throw new AgentError('E_TX_CONFLICT', 'Scene changed while waiting for confirmation.', 'Retry against the current scene.');
-    const transaction = tx.begin(opts.label || 'Execute script', { deep: true, txMode: 'staged', signal, ownerToken, guard, sceneEpoch, explicit: opts.autoCommit === false });
+    const transaction = tx.begin(opts.label || 'Execute script', { deep: true, txMode: 'staged', signal, ownerToken, guard, sceneEpoch, sessionToken: ctx.execCtx?.sessionToken, explicit: opts.autoCommit === false });
     try {
       const objects = new Map(liveNodes.map(o => [o.uuid, o]));
       for (const n of response.nodes) {
@@ -1267,6 +1270,7 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       };
       if (Array.isArray(response.commands) && response.commands.length && typeof window !== 'undefined' && window.studio) {
         for (const cmd of response.commands) {
+          ctx.assertActive?.();
           if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms during host commands.`);
           if (!cmd || !Array.isArray(cmd.args)) continue;
           let cmdRes = null;
@@ -1300,6 +1304,7 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
         };
         response.value = rewriteExecTokens(response.value);
       }
+      ctx.assertActive?.();
       ctx.changed();
       const changes = tx.preview(transaction);
       if (opts.dryRun) tx.rollback(transaction.txId);

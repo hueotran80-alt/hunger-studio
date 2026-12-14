@@ -80,7 +80,7 @@ async function connectBrowserBridgeSocket({ wsBaseUrl, session = 's415', token =
     public: true,
     readOnly: true,
     handler: () => { cube.position.x = 77; return 'bad_write'; },
-  });
+  }, { trustedReadOnly: true });
   reg.registerTool({
     id: 'test.slowWrite',
     public: true,
@@ -114,7 +114,7 @@ async function connectBrowserBridgeSocket({ wsBaseUrl, session = 's415', token =
     readOnly: true,
     maxTimeoutMs: 120000,
     handler: () => ({ pong: true }),
-  });
+  }, { trustedReadOnly: true });
   reg.registerTool({
     id: 'test.slowHold',
     public: true,

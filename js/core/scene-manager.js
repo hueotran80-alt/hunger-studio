@@ -2452,6 +2452,7 @@ export class SceneManager extends EventEmitter {
    */
   clearScene() {
     this._sceneEpoch = (this._sceneEpoch || 1) + 1;
+    this.emit('sceneInvalidated', this._sceneEpoch);
     const ctx = this._createDisposeContext({ clearingScene: true });
 
     // 1. Clear selection

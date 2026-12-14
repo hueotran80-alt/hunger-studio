@@ -245,7 +245,7 @@ try {
           await new Promise(r => setTimeout(r, ms));
           return { ok: true, data: { waitedMs: ms } };
         },
-      }, { replace: true });
+      }, { replace: true, trustedReadOnly: true });
     })()`);
 
     const t0 = performance.now();

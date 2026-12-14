@@ -281,7 +281,7 @@ print(json.dumps({
         public: true,
         readOnly: true,
         handler: () => { mesh.position.x = 12; return 'mutated'; },
-      });
+      }, { trustedReadOnly: true });
       await assert.rejects(
         async () => reg.invokeTool('scene.readOnlyMutator', [], { enforcePolicy: true }),
         (err) => err?.code === 'E_PERMISSION',

@@ -40,7 +40,8 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
     const fn = resolveMethod(id);
     if (!fn) continue;
     const catalogPolicy = getPolicyByAgentMethod(id);
-    const isPublic = Boolean(catalogPolicy) && def.agentCallable !== false && def.browserOnly !== true && catalogPolicy.public === true;
+    const isPublic = typeof agent._invokeWithContext === 'function' && Boolean(catalogPolicy)
+      && def.agentCallable !== false && def.browserOnly !== true && catalogPolicy.public === true;
     const isReadOnly = catalogPolicy ? Boolean(catalogPolicy.readOnly) : false;
     const isDestructive = catalogPolicy ? Boolean(catalogPolicy.destructive) : Boolean(def.requiresConfirm);
     commandRegistry.registerTool({
@@ -63,7 +64,7 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
         }
         return fn(...callArgs);
       },
-    }, { replace: true });
+    }, { replace: true, trustedReadOnly: true });
     registered += 1;
   }
   return registered;

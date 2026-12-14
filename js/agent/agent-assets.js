@@ -37,9 +37,12 @@ export function createAssetTools(ctx) {
     });
     return manager;
   };
-  async function boundedFetch(url) {
+  async function boundedFetch(url, activeCtx) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const signal = activeCtx.execCtx?.signal;
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, { once: true });
+    const timer = setTimeout(cancel, 20000);
     try {
       const response = await fetch(route(url), { signal: controller.signal });
       if (!response.ok) {
@@ -59,13 +62,16 @@ export function createAssetTools(ctx) {
       }
       return { buffer: await new Blob(chunks).arrayBuffer(), size: bytes };
     } catch (e) {
+      activeCtx.assertActive?.();
       if (controller.signal.aborted) throw new AgentError('E_TIMEOUT', 'Asset download exceeded 20 seconds.');
       throw e;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort', cancel); }
   }
-  async function loadTexture(url, opts = {}, file = null) {
+  async function loadTexture(url, opts, file, activeCtx) {
+    activeCtx.assertActive?.();
     const type = infer(file?.name || url, opts.type || 'auto');
-    const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url);
+    const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url, activeCtx);
+    activeCtx.assertActive?.();
     let texture;
     if (type === 'hdr' || type === 'exr') {
       const { HDRLoader } = type === 'hdr' ? await import('three/addons/loaders/HDRLoader.js') : {};
@@ -83,6 +89,8 @@ export function createAssetTools(ctx) {
       finally { URL.revokeObjectURL(objectURL); }
       texture.colorSpace = opts.colorSpace === 'linear' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
     }
+    try { activeCtx.assertActive?.(); }
+    catch (error) { texture.dispose(); throw error; }
     const image = texture.image;
     const max = ctx.engine.renderer.capabilities?.maxTextureSize
       || ctx.engine.renderer.backend?.device?.limits?.maxTextureDimension2D
@@ -101,8 +109,8 @@ export function createAssetTools(ctx) {
     assertArg(typeof url === 'string' && url.length > 0, 'Asset URL must be a string.');
     activeCtx.assertActive?.();
     const type = infer(file?.name || url, opts.type || 'auto');
-    if (['texture', 'hdr', 'exr'].includes(type)) return loadTexture(url, { ...opts, type }, file);
-    const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url);
+    if (['texture', 'hdr', 'exr'].includes(type)) return loadTexture(url, { ...opts, type }, file, activeCtx);
+    const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url, activeCtx);
     activeCtx.assertActive?.();
     const absolute = new URL(url, local).href;
     const base = absolute.startsWith('blob:') ? local.href : new URL('.', absolute).href;
@@ -171,7 +179,9 @@ export function createAssetTools(ctx) {
         return results;
       } finally { urls.forEach(u => URL.revokeObjectURL(u)); }
     },
-    loadTexture: (source, opts = {}) => source instanceof File ? loadTexture(source.name, opts, source) : loadTexture(source, { ...opts, type: opts.type || 'texture' }),
+    loadTexture: (source, opts = {}, reqCtx = ctx) => source instanceof File
+      ? loadTexture(source.name, opts, source, reqCtx)
+      : loadTexture(source, { ...opts, type: opts.type || 'texture' }, null, reqCtx),
     list: () => [...assets.values()].filter(a => !a.agentId || ctx.scan().some(o => o.userData.agentId === a.agentId)).sort((a, b) => a.assetId.localeCompare(b.assetId, undefined, { numeric: true })),
     async delete(assetId, opts = {}, reqCtx = ctx) {
       const activeCtx = reqCtx || ctx;

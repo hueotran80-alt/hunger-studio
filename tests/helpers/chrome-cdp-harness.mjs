@@ -118,6 +118,12 @@ export async function launchCdpBrowser({
     'about:blank',
   ];
   const child = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  // Crashpad and updater processes can inherit these pipes on macOS.
+  // Release our ends when Chrome exits, independently of those descendants.
+  child.once('exit', () => {
+    child.stdout.destroy();
+    child.stderr.destroy();
+  });
   let closed = false;
   let ws = null;
   let wsUrl = '';
@@ -131,6 +137,7 @@ export async function launchCdpBrowser({
         if (m) {
           clearTimeout(timer);
           child.stderr.off('data', onData);
+          child.stderr.resume();
           resolve(m[1]);
         }
       };

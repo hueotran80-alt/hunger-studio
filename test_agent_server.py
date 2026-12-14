@@ -385,7 +385,7 @@ scene.circular = () => { const x = {}; x.self = x; return x; };
 scene.slow = () => new Promise(() => {});
 Object.defineProperty(scene, 'getter', { get() { getterHits++; return () => {}; } });
 const reg = new CommandRegistry();
-reg.registerTool({ id: 'scene.tree', public: true, readOnly: true, txMode: 'none', handler: (args) => scene.tree(...args) });
+reg.registerTool({ id: 'scene.tree', public: true, readOnly: true, txMode: 'none', handler: (args) => scene.tree(...args) }, { trustedReadOnly: true });
 reg.registerTool({ id: 'scene.fail', public: true, readOnly: false, txMode: 'none', handler: () => scene.fail() });
 reg.registerTool({ id: 'scene.thrown', public: true, readOnly: false, txMode: 'none', handler: () => scene.thrown() });
 reg.registerTool({ id: 'scene.circular', public: true, readOnly: false, txMode: 'none', handler: () => scene.circular() });

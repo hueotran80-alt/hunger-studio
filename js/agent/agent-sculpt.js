@@ -1067,7 +1067,7 @@ class SpatialVertexGrid {
   }
 }
 
-function loadImageElement(url) {
+function loadImageElement(url, signal) {
   return new Promise((resolve, reject) => {
     if (typeof Image === 'undefined') {
       reject(new AgentError('E_UNSUPPORTED', 'Image loading requires a browser DOM environment.'));
@@ -1075,8 +1075,19 @@ function loadImageElement(url) {
     }
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new AgentError('E_NOT_FOUND', `Failed to load image: ${url}`));
+    const cleanup = () => {
+      img.onload = img.onerror = null;
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      cleanup();
+      img.removeAttribute?.('src');
+      reject(signal.reason);
+    };
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    img.onload = () => { cleanup(); resolve(img); };
+    img.onerror = () => { cleanup(); reject(new AgentError('E_NOT_FOUND', `Failed to load image: ${url}`)); };
     img.src = url;
   });
 }
@@ -1135,6 +1146,7 @@ export function createSculptTools(ctx) {
       const sculptMode = getSculptMode();
       if (!sculptMode) throw new AgentError('E_UNSUPPORTED', 'SculptMode is not initialized on this Studio session.');
       const wasmReady = await initMeshKernel();
+      ctx.assertActive?.();
       const entered = sculptMode.enter(mesh);
       const geom = mesh.geometry;
       return {
@@ -1184,6 +1196,7 @@ export function createSculptTools(ctx) {
       const meshes = agentIds.map((id) => ctx.mesh(id));
 
       const wasmReady = await initMeshKernel();
+      ctx.assertActive?.();
       if (!wasmReady) throw new AgentError('E_UNSUPPORTED', 'Rust WASM mesh kernel is required for fuseMeshes.');
 
       // Merge world-space positions + indices
@@ -1289,6 +1302,7 @@ export function createSculptTools(ctx) {
       const sculptMode = getSculptMode();
       if (!sculptMode) throw new AgentError('E_UNSUPPORTED', 'SculptMode is not initialized.');
       await initMeshKernel();
+      ctx.assertActive?.();
 
       const wasActive = Boolean(sculptMode.isActive);
       const prevTarget = sculptMode.targetMesh;
@@ -1320,6 +1334,7 @@ export function createSculptTools(ctx) {
       const levels = Math.max(1, Math.min(2, Math.round(Number(options?.levels ?? 1))));
       const smooth = options?.smooth !== false;
       const wasmReady = await initMeshKernel();
+      ctx.assertActive?.();
       const oldGeom = mesh.geometry;
       const oldMask = mesh.userData?.sculptMask ? new Float32Array(mesh.userData.sculptMask) : null;
 
@@ -1490,6 +1505,7 @@ export function createSculptTools(ctx) {
       if (!posAttr) throw new AgentError('E_NOT_FOUND', 'Mesh has no position attribute.');
 
       const wasmReady = await initMeshKernel();
+      ctx.assertActive?.();
       if (!geom.attributes.normal) geom.computeVertexNormals();
       const normAttr = geom.attributes.normal;
       const posArr = posAttr.array instanceof Float32Array ? posAttr.array : new Float32Array(posAttr.array);
@@ -1588,6 +1604,7 @@ export function createSculptTools(ctx) {
       if (!posAttr) throw new AgentError('E_NOT_FOUND', 'Mesh has no position attribute.');
 
       const wasmReady = await initMeshKernel();
+      ctx.assertActive?.();
       if (!geom.attributes.normal) geom.computeVertexNormals();
       const normAttr = geom.attributes.normal;
       const posArr = posAttr.array instanceof Float32Array ? posAttr.array : new Float32Array(posAttr.array);
@@ -1827,6 +1844,7 @@ export function createSculptTools(ctx) {
       const errorThreshold = Math.max(1e-5, Number(opts.errorThreshold ?? 0.002));
 
       const wasmReady = await initMeshKernel();
+      ctx.assertActive?.();
       const bvh = ensureBVH(tgtMesh);
       srcMesh.updateMatrixWorld(true);
       tgtMesh.updateMatrixWorld(true);
@@ -2202,12 +2220,11 @@ export function createSculptTools(ctx) {
       assertArg(typeof options.imageUrl === 'string' && options.imageUrl.trim().length > 0, 'imageUrl is required.');
       const mesh = ctx.mesh(agentId);
       const geom = mesh.geometry;
-      const pos = geom.attributes.position;
-      if (!pos) throw new AgentError('E_NOT_FOUND', 'Mesh has no positions.');
-      if (!geom.attributes.normal) geom.computeVertexNormals();
-      const nrm = geom.attributes.normal;
-
-      const img = await loadImageElement(options.imageUrl.trim());
+      const img = await loadImageElement(options.imageUrl.trim(), ctx.execCtx?.signal);
+      ctx.assertActive?.();
+      if (ctx.mesh(agentId) !== mesh || mesh.geometry !== geom) {
+        throw new AgentError('E_TX_CONFLICT', 'Guide target changed while loading the image.');
+      }
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       const canvas = document.createElement('canvas');
@@ -2217,89 +2234,97 @@ export function createSculptTools(ctx) {
       g2d.drawImage(img, 0, 0, w, h);
       const imgData = g2d.getImageData(0, 0, w, h).data;
 
-      geom.computeBoundingBox();
-      const bb = geom.boundingBox;
-      const b = options.bounds || {};
-      const minX = Number.isFinite(Number(b.minX)) ? Number(b.minX) : bb.min.x;
-      const maxX = Number.isFinite(Number(b.maxX)) ? Number(b.maxX) : bb.max.x;
-      const minY = Number.isFinite(Number(b.minY)) ? Number(b.minY) : bb.min.y;
-      const maxY = Number.isFinite(Number(b.maxY)) ? Number(b.maxY) : bb.max.y;
-      const spanX = Math.max(1e-5, maxX - minX);
-      const spanY = Math.max(1e-5, maxY - minY);
+      const apply = () => {
+        const pos = geom.attributes.position;
+        if (!pos) throw new AgentError('E_NOT_FOUND', 'Mesh has no positions.');
+        if (!geom.attributes.normal) geom.computeVertexNormals();
+        const nrm = geom.attributes.normal;
 
-      const backArr = Array.isArray(options.backColor) && options.backColor.length >= 3
-        ? options.backColor.map(Number)
-        : [0.16, 0.16, 0.17];
-      const backLin = [srgbToLinear(backArr[0]), srgbToLinear(backArr[1]), srgbToLinear(backArr[2])];
-      const ridgeHighlight = Number.isFinite(Number(options.ridgeHighlight)) ? Number(options.ridgeHighlight) : 0.06;
+        geom.computeBoundingBox();
+        const bb = geom.boundingBox;
+        const b = options.bounds || {};
+        const minX = Number.isFinite(Number(b.minX)) ? Number(b.minX) : bb.min.x;
+        const maxX = Number.isFinite(Number(b.maxX)) ? Number(b.maxX) : bb.max.x;
+        const minY = Number.isFinite(Number(b.minY)) ? Number(b.minY) : bb.min.y;
+        const maxY = Number.isFinite(Number(b.maxY)) ? Number(b.maxY) : bb.max.y;
+        const spanX = Math.max(1e-5, maxX - minX);
+        const spanY = Math.max(1e-5, maxY - minY);
 
-      if (mesh.userData) {
-        delete mesh.userData.__sculptOrigColorArray;
-        delete mesh.userData.__sculptOrigVertexColors;
-      }
+        const backArr = Array.isArray(options.backColor) && options.backColor.length >= 3
+          ? options.backColor.map(Number)
+          : [0.16, 0.16, 0.17];
+        const backLin = [srgbToLinear(backArr[0]), srgbToLinear(backArr[1]), srgbToLinear(backArr[2])];
+        const ridgeHighlight = Number.isFinite(Number(options.ridgeHighlight)) ? Number(options.ridgeHighlight) : 0.06;
 
-      const ensured = ensureVertexColorAttribute(mesh, true);
-      if (!ensured) throw new AgentError('E_INVALID_ARG', 'Failed to initialize vertex color attribute.');
-      const colAttr = ensured.attr;
-      const colArr = colAttr.array;
-
-      const sampleBilinearLin = (u, v) => {
-        const px = Math.max(0, Math.min(w - 1.001, u * (w - 1)));
-        const py = Math.max(0, Math.min(h - 1.001, (1.0 - v) * (h - 1)));
-        const x0 = Math.floor(px), y0 = Math.floor(py);
-        const x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1);
-        const fx = px - x0, fy = py - y0;
-        const i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4;
-        const i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
-        const out = [0, 0, 0];
-        for (let c = 0; c < 3; c++) {
-          const top = imgData[i00 + c] * (1 - fx) + imgData[i10 + c] * fx;
-          const bot = imgData[i01 + c] * (1 - fx) + imgData[i11 + c] * fx;
-          out[c] = srgbToLinear((top * (1 - fy) + bot * fy) / 255.0);
+        if (mesh.userData) {
+          delete mesh.userData.__sculptOrigColorArray;
+          delete mesh.userData.__sculptOrigVertexColors;
         }
-        return out;
+
+        const ensured = ensureVertexColorAttribute(mesh, true);
+        if (!ensured) throw new AgentError('E_INVALID_ARG', 'Failed to initialize vertex color attribute.');
+        const colAttr = ensured.attr;
+        const colArr = colAttr.array;
+
+        const sampleBilinearLin = (u, v) => {
+          const px = Math.max(0, Math.min(w - 1.001, u * (w - 1)));
+          const py = Math.max(0, Math.min(h - 1.001, (1.0 - v) * (h - 1)));
+          const x0 = Math.floor(px), y0 = Math.floor(py);
+          const x1 = Math.min(w - 1, x0 + 1), y1 = Math.min(h - 1, y0 + 1);
+          const fx = px - x0, fy = py - y0;
+          const i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4;
+          const i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
+          const out = [0, 0, 0];
+          for (let c = 0; c < 3; c++) {
+            const top = imgData[i00 + c] * (1 - fx) + imgData[i10 + c] * fx;
+            const bot = imgData[i01 + c] * (1 - fx) + imgData[i11 + c] * fx;
+            out[c] = srgbToLinear((top * (1 - fy) + bot * fy) / 255.0);
+          }
+          return out;
+        };
+
+        const zMid = 0.5 * (bb.min.z + bb.max.z);
+        const zHalf = Math.max(1e-4, 0.5 * (bb.max.z - bb.min.z));
+
+        for (let i = 0; i < pos.count; i++) {
+          const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+          const nz = nrm.getZ(i), ny = nrm.getY(i);
+          const u = Math.max(0, Math.min(1, (x - minX) / spanX));
+          const v = Math.max(0, Math.min(1, (y - minY) / spanY));
+          const frontCol = sampleBilinearLin(u, v);
+
+          const zNorm = (z - zMid) / zHalf;
+          const wFront = smoothstep(-0.22, 0.38, nz) * smoothstep(-0.35, 0.25, zNorm);
+
+          // Subtle upward rim/ridge tonal variation on back-facing regions
+          const backShade = Math.max(0.4, 1.0 + ridgeHighlight * ny);
+          const br = backLin[0] * backShade;
+          const bg = backLin[1] * backShade;
+          const bbCol = backLin[2] * backShade;
+
+          const off = i * 3;
+          colArr[off] = br + (frontCol[0] - br) * wFront;
+          colArr[off + 1] = bg + (frontCol[1] - bg) * wFront;
+          colArr[off + 2] = bbCol + (frontCol[2] - bbCol) * wFront;
+        }
+
+        colAttr.needsUpdate = true;
+
+        const cavityStrength = Math.max(0, Math.min(1, Number(options.cavityStrength ?? 0.55)));
+        const cavityContrast = Math.max(0.2, Math.min(3.0, Number(options.cavityContrast ?? 1.35)));
+        if (cavityStrength > 0) {
+          computeDirtyVertexColors(mesh, { strength: cavityStrength, contrast: cavityContrast });
+        }
+        finalizeVertexColorMaterials(mesh, options);
+
+        return {
+          agentId: ctx.ids.assign(mesh),
+          verts: pos.count,
+          imageSize: [w, h],
+          cavityStrength
+        };
       };
-
-      const zMid = 0.5 * (bb.min.z + bb.max.z);
-      const zHalf = Math.max(1e-4, 0.5 * (bb.max.z - bb.min.z));
-
-      for (let i = 0; i < pos.count; i++) {
-        const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-        const nz = nrm.getZ(i), ny = nrm.getY(i);
-        const u = Math.max(0, Math.min(1, (x - minX) / spanX));
-        const v = Math.max(0, Math.min(1, (y - minY) / spanY));
-        const frontCol = sampleBilinearLin(u, v);
-
-        const zNorm = (z - zMid) / zHalf;
-        const wFront = smoothstep(-0.22, 0.38, nz) * smoothstep(-0.35, 0.25, zNorm);
-
-        // Subtle upward rim/ridge tonal variation on back-facing regions
-        const backShade = Math.max(0.4, 1.0 + ridgeHighlight * ny);
-        const br = backLin[0] * backShade;
-        const bg = backLin[1] * backShade;
-        const bbCol = backLin[2] * backShade;
-
-        const off = i * 3;
-        colArr[off] = br + (frontCol[0] - br) * wFront;
-        colArr[off + 1] = bg + (frontCol[1] - bg) * wFront;
-        colArr[off + 2] = bbCol + (frontCol[2] - bbCol) * wFront;
-      }
-
-      colAttr.needsUpdate = true;
-
-      const cavityStrength = Math.max(0, Math.min(1, Number(options.cavityStrength ?? 0.55)));
-      const cavityContrast = Math.max(0.2, Math.min(3.0, Number(options.cavityContrast ?? 1.35)));
-      if (cavityStrength > 0) {
-        computeDirtyVertexColors(mesh, { strength: cavityStrength, contrast: cavityContrast });
-      }
-      finalizeVertexColorMaterials(mesh, options);
-
-      return {
-        agentId: ctx.ids.assign(mesh),
-        verts: pos.count,
-        imageSize: [w, h],
-        cavityStrength
-      };
+      return ctx.mutate ? ctx.mutate('Project guide colors', apply, { deep: true, targetObjects: [mesh] }) : apply();
     },
 
     curvatureTint: (agentId, options = {}) => {

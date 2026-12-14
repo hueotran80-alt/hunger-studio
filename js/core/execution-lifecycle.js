@@ -226,26 +226,22 @@ const FINGERPRINT_SKIP_KEYS = new Set([
   'id', 'requestId', 'token', 'authorization', 'secret', 'apiKey', 'timeoutMs', 'remainingMs', 'timestamp', 'session', 'sessionId',
 ]);
 
-export function computePayloadFingerprint(value) {
+export async function computePayloadFingerprint(value) {
+  // Envelope metadata is volatile. Every nested key and array element is data.
   const canonical = (v, depth = 0) => {
-    if (v === null || v === undefined) return v ?? null;
-    if (depth > 8) return '[depth]';
-    const t = typeof v;
-    if (t === 'number') return Number.isFinite(v) ? v : null;
-    if (t === 'boolean' || t === 'string') return v;
-    if (Array.isArray(v)) return v.slice(0, 200).map((item) => canonical(item, depth + 1));
-    if (t === 'object') {
-      const out = {};
-      for (const k of Object.keys(v).sort()) {
-        if (FINGERPRINT_SKIP_KEYS.has(k) || /secret|token|password|apikey/i.test(k)) continue;
-        if (v[k] === undefined) continue;
-        out[k] = canonical(v[k], depth + 1);
-      }
-      return out;
+    if (depth > 128) throw new RangeError('Payload nesting exceeds 128 levels.');
+    if (Array.isArray(v)) return v.map(item => canonical(item, depth + 1));
+    if (v === null || typeof v !== 'object') return v;
+    const out = Object.create(null);
+    for (const key of Object.keys(v).sort()) {
+      if (depth === 0 && FINGERPRINT_SKIP_KEYS.has(key)) continue;
+      out[key] = canonical(v[key], depth + 1);
     }
-    return String(v);
+    return out;
   };
-  return JSON.stringify(canonical(value));
+  const bytes = new TextEncoder().encode(JSON.stringify(canonical(value)));
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
 }
 
 export class RequestIdempotencyStore {

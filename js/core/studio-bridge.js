@@ -434,7 +434,16 @@ export class StudioBridge {
 
   _ensureLifecycleState() {
     if (!(this._activeRequests instanceof Map)) this._activeRequests = new Map();
-    if (!(this._idempotency instanceof RequestIdempotencyStore)) {
+    const sm = window.commandRegistry?.sceneManager || window.sceneManager;
+    if (!this._sessionToken || this._sessionId !== this.sessionId) {
+      this._releaseSession();
+      this._sessionToken = Symbol('bridge session');
+      this._sessionId = this.sessionId;
+      this._idempotency = null;
+    }
+    if (!this._idempotency || this._scene !== sm || this._sceneEpoch !== sm?._sceneEpoch) {
+      this._scene = sm;
+      this._sceneEpoch = sm?._sceneEpoch;
       this._idempotency = new RequestIdempotencyStore();
     }
     return { active: this._activeRequests, idempotency: this._idempotency };
@@ -451,15 +460,24 @@ export class StudioBridge {
   }
 
   cancelAllRequests(reason = 'disconnected') {
-    const { active } = this._ensureLifecycleState();
-    for (const entry of active.values()) {
-      entry.ctx.cancel(reason);
+    this._releaseSession(reason);
+    this._sessionToken = null;
+  }
+
+  _releaseSession(reason = 'disconnected') {
+    if (!this._sessionToken) return;
+    for (const entry of this._activeRequests.values()) entry.ctx.cancel(reason);
+    const tx = window.commandRegistry?.txManager;
+    tx?._discardStale?.();
+    const root = tx?.stack?.[0];
+    if (root?.sessionToken === this._sessionToken) {
+      while (tx.open) tx.rollback(tx.current.txId);
     }
   }
 
   async _runWithLifecycle(req, { defaultTimeoutMs = 20000, label = 'bridge', onTimeout = null, run }) {
     const { active, idempotency } = this._ensureLifecycleState();
-    const reqId = req?.requestId ? String(req.requestId).trim().slice(0, 128) : '';
+    const reqId = req?.requestId ? String(req.requestId).trim() : '';
     const activeKey = reqId || `${label}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const timeoutMs = clampTimeoutMs(req?.remainingMs ?? req?.timeoutMs ?? req?.timeout, {
       defaultMs: defaultTimeoutMs,
@@ -479,12 +497,30 @@ export class StudioBridge {
       requestId: execCtx.requestId,
       label,
     });
+    execCtx.sessionToken = this._sessionToken;
+    const invalidate = () => execCtx.cancel('scene replaced');
+    const sm = this._scene;
+    if (sm?.off) sm.on?.('sceneInvalidated', invalidate);
     execCtx.guard = mutationGuard.guard;
     execCtx.ownerToken = mutationGuard.ownerToken;
     active.set(activeKey, { ctx: execCtx, method: label });
-    const fp = reqId ? computePayloadFingerprint(req) : null;
+    let fp;
     try {
-      const invokePromise = Promise.resolve().then(() => run(execCtx, mutationGuard, timeoutMs));
+      // Reserve the request ID before asynchronous hashing, including cancellation.
+      const invokePromise = Promise.resolve().then(async () => {
+        if (execCtx.signal.aborted) return;
+        if (reqId) {
+          try { fp = await computePayloadFingerprint(req); }
+          catch { return { ok: false, success: false, error: { code: 'E_INVALID_ARG', message: 'Cannot fingerprint request payload.' } }; }
+          if (execCtx.signal.aborted) return;
+          const cached = idempotency.lookup(reqId, fp);
+          if (cached.status !== 'miss') {
+            fp = null;
+            return cached.response ?? { ok: false, success: false, error: cached.error };
+          }
+        }
+        if (!execCtx.signal.aborted) return run(execCtx, mutationGuard, timeoutMs);
+      });
       const abortPromise = new Promise((resolve) => {
         const onAbort = () => {
           mutationGuard?.revoke(execCtx.signal.reason || 'aborted');
@@ -511,6 +547,7 @@ export class StudioBridge {
       }
       return res;
     } finally {
+      sm?.off?.('sceneInvalidated', invalidate);
       mutationGuard?.dispose();
       active.delete(activeKey);
       execCtx?.dispose();
@@ -522,14 +559,17 @@ export class StudioBridge {
    */
   async handleRequest(req) {
     const { action } = req;
-    const { active, idempotency } = this._ensureLifecycleState();
+    const { active } = this._ensureLifecycleState();
 
     if (action === 'cancel') {
       const okCancel = this.cancelRequest(req.requestId || req.id, req.reason || 'cancelled');
       return { ok: true, success: true, cancelled: okCancel };
     }
 
-    const reqId = req?.requestId ? String(req.requestId).trim().slice(0, 128) : '';
+    const reqId = req?.requestId ? String(req.requestId).trim() : '';
+    if (reqId.length > 128) {
+      return { ok: false, success: false, error: { code: 'E_INVALID_ARG', message: 'requestId exceeds 128 characters.' } };
+    }
     if (reqId && active.has(reqId)) {
       return {
         ok: false,
@@ -537,17 +577,6 @@ export class StudioBridge {
         error: { code: 'E_DUPLICATE_REQUEST', message: `Duplicate active requestId "${reqId}".`, hint: '' },
       };
     }
-    if (reqId) {
-      const fp = computePayloadFingerprint(req);
-      const cached = idempotency.lookup(reqId, fp);
-      if (cached.status === 'conflict') {
-        return { ok: false, success: false, error: cached.error };
-      }
-      if (cached.status === 'hit') {
-        return cached.response;
-      }
-    }
-
     switch (action) {
       case 'agent': {
         let toolId = null;
@@ -593,6 +622,7 @@ export class StudioBridge {
                 signal: execCtx.signal,
                 requestId: execCtx.requestId,
                 guard: mutationGuard.guard,
+                sessionToken: execCtx.sessionToken,
                 ownerToken: mutationGuard.ownerToken,
               });
               const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
@@ -656,6 +686,7 @@ export class StudioBridge {
                 signal: execCtx.signal,
                 requestId: execCtx.requestId,
                 guard: mutationGuard.guard,
+                sessionToken: execCtx.sessionToken,
                 ownerToken: mutationGuard.ownerToken,
               });
               if (res && res.ok === false) {
@@ -919,6 +950,7 @@ export class StudioBridge {
                 signal: execCtx.signal,
                 requestId: execCtx.requestId,
                 guard: mutationGuard.guard,
+                sessionToken: execCtx.sessionToken,
                 ownerToken: mutationGuard.ownerToken,
               });
               if (res && res.ok === false) {

@@ -131,7 +131,7 @@ export class CommandRegistry {
 
   /* -------------------------------- Tools --------------------------------- */
 
-  registerTool(def, { replace = false } = {}) {
+  registerTool(def, { replace = false, trustedReadOnly = false } = {}) {
     if (!def || typeof def !== 'object') throw new Error('[CommandRegistry] Tool definition must be an object.');
     const id = assertNonEmptyId(def.id, 'registerTool');
     if (typeof def.handler !== 'function') {
@@ -143,7 +143,9 @@ export class CommandRegistry {
       category: String(def.category || id.split('.')[0] || 'general'),
       params: Array.isArray(def.params) ? def.params : [],
       readOnly: Boolean(def.readOnly),
-      public: Boolean(def.public),
+      // Arbitrary closures retain access to ambient globals across await.
+      // Only reviewed adapters may expose queries to external callers.
+      public: Boolean(def.public) && (!def.readOnly || trustedReadOnly === true),
       destructive: Boolean(def.destructive),
       requireConfirm: Boolean(def.requireConfirm || def.destructive),
       txMode: String(def.txMode || (def.readOnly ? 'none' : 'shallow')),
@@ -196,12 +198,16 @@ export class CommandRegistry {
         }
         validateToolArgs(tool, args);
         await enforceDestructivePolicy(tool, args, ctx);
-        if (!tool.readOnly && this.txManager?.open && !this.txManager.stack?.some((t) => t.explicit)
-          && this.txManager.activeOwnerToken && (!ctx?.ownerToken || ctx.ownerToken !== this.txManager.activeOwnerToken)) {
+        const root = this.txManager?.stack?.[0];
+        const ownsGroup = root?.explicit && root.sessionToken && root.sessionToken === ctx?.sessionToken;
+        if (!tool.readOnly && root && !(ownsGroup && this.txManager.current === root)
+            && root.ownerToken !== ctx?.ownerToken) {
           throw createRegistryError('E_TX_CONFLICT', `Cannot run "${tool.id}" while another transaction is active.`, 'Wait for the active write transaction to complete.', tool.id);
         }
         const execCtx = {
           ...(ctx && typeof ctx === 'object' ? ctx : {}),
+          groupId: ownsGroup && !tool.readOnly && !['tx.commit', 'tx.rollback'].includes(tool.id) ? root.txId : null,
+          ownerToken: ownsGroup ? root.ownerToken : ctx?.ownerToken,
           toolId: tool.id,
           readOnly: Boolean(tool.readOnly),
           txMode: tool.txMode,

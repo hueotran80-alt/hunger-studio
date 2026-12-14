@@ -121,7 +121,7 @@ await test('4.1.9E #5b: CommandRegistry denies uncataloged/non-public tools by d
       },
     ],
     handler: () => ({ ok: true }),
-  });
+  }, { trustedReadOnly: true });
 
   await assert.rejects(
     () => reg.invokeTool('test.deepSchema', [{ mode: 'invalid', items: [1] }], { enforcePolicy: true, caller: 'bridge' }),

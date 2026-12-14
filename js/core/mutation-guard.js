@@ -57,6 +57,14 @@ export function createMutationGuard({
     }
   }
 
+  const guard = fn => {
+    assertActive();
+    const result = fn();
+    assertActive();
+    return result;
+  };
+  guard.isRevoked = () => revoked || Boolean(signal?.aborted);
+
   return {
     ownerToken,
     signal,
@@ -65,12 +73,7 @@ export function createMutationGuard({
     isActive,
     assertActive,
     revoke,
-    guard(fn) {
-      assertActive();
-      const res = fn();
-      assertActive();
-      return res;
-    },
+    guard,
     dispose() {
       if (signal && abortHandler) {
         signal.removeEventListener('abort', abortHandler);

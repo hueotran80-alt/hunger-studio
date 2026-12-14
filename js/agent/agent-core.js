@@ -8,7 +8,7 @@ import { normalizeTxMode } from '../core/mutation-guard.js';
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-  'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
+  'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT', 'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
 ]);
 
 export class AgentError extends Error {
@@ -700,6 +700,8 @@ export class TxManager {
   install() {
     if (this._installed) return;
     const sm = this.ctx.sceneManager;
+    sm._sceneEpoch ??= 1;
+    sm.on?.('sceneInvalidated', () => this._discardStale());
     this._origExecute = sm.executeCommand.bind(sm);
     this._origUndo = sm.undo.bind(sm);
     this._origRedo = sm.redo.bind(sm);
@@ -733,9 +735,26 @@ export class TxManager {
     this._installed = true;
   }
 
+  // A snapshot belongs to one scene. Applying its inverse to a replacement
+  // scene would delete the new objects and resurrect the disposed ones.
+  _discardStale() {
+    const root = this.stack[0];
+    if (!root || root.sceneEpoch === this.ctx.sceneManager._sceneEpoch) return;
+    clearTimeout(this._idleTimer);
+    this._invalidated = new Set(this.stack.map(t => t.txId));
+    for (const tx of this.stack.splice(0)) {
+      tx._abortOff?.();
+      tx.status = 'cancelled';
+      tx.before = null;
+    }
+    this.epoch++;
+    this.activeOwnerToken = null;
+  }
+
   begin(label = 'Agent action', {
     deep = false,
     explicit = false,
+    sessionToken = null,
     txMode = null,
     readOnly = false,
     signal = null,
@@ -745,6 +764,7 @@ export class TxManager {
     targetObjects = null,
     idleTimeoutMs = null,
   } = {}) {
+    this._discardStale();
     const resolvedMode = normalizeTxMode(txMode, { deep });
     if (readOnly === true || resolvedMode === 'none') {
       throw new AgentError('E_PERMISSION', 'Read-only context forbids write transactions.', '', 'tx.begin');
@@ -773,6 +793,7 @@ export class TxManager {
       txId: `tx_${++this.seq}`,
       label,
       explicit,
+      sessionToken: explicit ? sessionToken : null,
       deep: snapshotDeep,
       txMode: resolvedMode,
       rollbackable: resolvedMode !== 'external',
@@ -825,6 +846,10 @@ export class TxManager {
   }
 
   _find(txId, toolId) {
+    this._discardStale();
+    if (this._invalidated?.has(txId)) {
+      throw new AgentError('E_CANCELLED', 'Scene replaced during transaction.', '', toolId);
+    }
     const tx = txId ? this.stack.find(t => t.txId === txId) : this.current;
     if (!tx) {
       throw new AgentError('E_NOT_FOUND', `Transaction ${txId || '(current)'} is not open`,
@@ -839,10 +864,7 @@ export class TxManager {
 
   commit(txId) {
     const tx = this._find(txId, 'tx.commit');
-    const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;
-    const sceneChanged = tx.sceneEpoch !== null && tx.sceneEpoch !== undefined
-      && curSceneEpoch !== undefined && tx.sceneEpoch !== curSceneEpoch;
-    if (tx.signal?.aborted || tx.guard?.isRevoked?.() || tx.epoch !== this.epoch || sceneChanged) {
+    if (tx.signal?.aborted || tx.guard?.isRevoked?.() || tx.epoch !== this.epoch) {
       const code = tx.signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
       this.rollback(tx.txId);
       throw new AgentError(code, tx.signal?.reason?.message || `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
@@ -1008,6 +1030,7 @@ export class TxManager {
   }
 
   abortBySignal(signal, _reason = 'aborted') {
+    this._discardStale();
     if (!signal) return 0;
     let rolled = 0;
     while (this.current && (!this.current.signal || this.current.signal === signal)) {
@@ -1015,19 +1038,13 @@ export class TxManager {
       this.rollback(this.current.txId);
       rolled += 1;
     }
-    if (rolled > 0 || !this.open) {
-      this.epoch += 1;
-      if (!this.open) {
-        clearTimeout(this._idleTimer);
-        this.activeOwnerToken = null;
-      }
-    }
     return rolled;
   }
 
   /** Diff of the current transaction (or a snapshot) without closing it. */
   preview(tx = this.current) {
-    if (!tx) return null;
+    this._discardStale();
+    if (tx?.status !== 'open') return null;
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 

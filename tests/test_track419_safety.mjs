@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
 import { createAgent } from '../js/agent/agent-api.js';
+import { SceneManager } from '../js/core/scene-manager.js';
 import { AgentUI } from '../js/agent/agent-ui.js';
 import { CommandRegistry } from '../js/core/command-registry.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
@@ -182,7 +183,7 @@ await test('4.1.9C #2a: Promise.all 2/3/10 concurrent readOnly calls keep sceneM
         assert.equal(fx.sm.executeCommand, origExec, `executeCommand must NEVER be monkey-patched during async readOnly "${label}"`);
         return { ok: true, data: label };
       },
-    });
+    }, { trustedReadOnly: true });
 
     // 2, 3, and 10 concurrent reads completing out of order alongside real scene.tree
     for (const count of [2, 3, 10]) {
@@ -215,14 +216,14 @@ await test('4.1.9C #2b: concurrent UI edit & authorized write during async readO
       public: true,
       readOnly: true,
       handler: () => new Promise((r) => { resumeRead = () => r({ ok: true, data: { trees: 1 } }); }),
-    });
+    }, { trustedReadOnly: true });
     await agent.scene.tree();
     reg.registerTool({
       id: 'test.rogueReadMutate',
       public: true,
       readOnly: true,
       handler: async () => agent.scene.rename(cube.userData.agentId, 'Hacked'),
-    });
+    }, { trustedReadOnly: true });
     reg.registerTool({
       id: 'test.rogueReadCmd',
       public: true,
@@ -231,7 +232,7 @@ await test('4.1.9C #2b: concurrent UI edit & authorized write during async readO
         fx.sm.executeCommand({ execute() { cube.position.x = 55; }, undo() { cube.position.x = 0; } });
         return { ok: true };
       },
-    });
+    }, { trustedReadOnly: true });
 
     const slowReadP = reg.invokeTool('test.pausedRead', [], { enforcePolicy: true, caller: 'bridge' });
     while (!resumeRead) await new Promise((r) => setTimeout(r, 2));
@@ -265,7 +266,7 @@ await test('4.1.9C #2b: concurrent UI edit & authorized write during async readO
       public: true,
       readOnly: true,
       handler: async () => { throw new Error('read boom'); },
-    });
+    }, { trustedReadOnly: true });
     fx.sm.setSelection([cube]);
     const histBefore = fx.sm.undoStack.length;
     const [failRes, toRes, okRead, okWrite] = await Promise.all([
@@ -289,5 +290,168 @@ await test('4.1.9C #2b: concurrent UI edit & authorized write during async readO
     void MCP_CATALOG;
   });
 });
+
+function regression(name, fn) {
+  return test(name, () => withDomStubs(async () => {
+    const stack = await setupRealStack();
+    await stack.agent.scene.tree();
+    const req = (method, args, requestId, timeoutMs = 500) =>
+      stack.bridge.handleRequest({ action: 'agent', method, args, requestId, timeoutMs });
+    await fn({ ...stack, req, id: stack.cube.userData.agentId });
+  }));
+}
+
+await regression('Scene replacement discards old snapshots and releases ownership', async ({ fx }) => {
+  const scene = new THREE.Scene();
+  const sm = new SceneManager(scene);
+  const agent = await createAgent({ ...fx.app, sceneManager: sm, engine: { ...fx.engine, scene } });
+  const put = name => {
+    const obj = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+    obj.name = name;
+    sm.addObject(obj, null, false, false);
+  };
+  agent._tx._idleTimeoutMs = 15;
+  put('SceneA');
+  for (const action of ['commit', 'rollback', 'idle']) {
+    const tx = await agent.tx.begin('replace');
+    assert.equal(tx.ok, true);
+    sm.clearScene();
+    put(action);
+    const res = action === 'idle' ? await new Promise(r => setTimeout(r, 35)) : await agent.tx[action](tx.data);
+    assert.deepEqual(Array.from(sm.objects.values(), o => o.name), [action]);
+    if (res) assert.equal(res.error?.code, 'E_CANCELLED');
+    assert.equal(agent._tx.activeOwnerToken, null);
+    assert.equal(agent._tx.open, false);
+  }
+});
+
+await regression('Timed out guide cannot paint after a later write', async ({ req, id, cube }) => {
+  const oldImage = globalThis.Image;
+  const create = document.createElement;
+  let finish;
+  try {
+    globalThis.Image = class {
+      width = 2;
+      height = 2;
+      set src(value) { if (value) finish = this.onload; }
+    };
+    document.createElement = k => k !== 'canvas' ? create(k) : {
+      getContext: () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(16).fill(255) }) }),
+    };
+    const a = await req('paint.projectGuideColors', [id, { imageUrl: '/demo.png' }], 'paint-a', 30);
+    assert.equal(a.error?.code, 'E_TIMEOUT');
+    assert.equal((await req('scene.rename', [id, 'After'], 'paint-b')).ok, true);
+    finish();
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(cube.geometry.attributes.color, undefined);
+    assert.equal(cube.material.vertexColors, false);
+    assert.equal(cube.name, 'After');
+    const pending = req('paint.projectGuideColors', [id, { imageUrl: '/ok.png' }], 'paint-c');
+    await new Promise(r => setTimeout(r, 10));
+    finish();
+    assert.equal((await pending).ok, true);
+    assert.ok(cube.geometry.attributes.color);
+  } finally {
+    document.createElement = create;
+    if (oldImage === undefined) delete globalThis.Image;
+    else globalThis.Image = oldImage;
+  }
+});
+
+await regression('Unreviewed async read cannot invoke an ambient write', async ({ reg, req, agent, id, cube }) => {
+  reg.registerTool({ id: 'test.asyncRead', public: true, readOnly: true, source: 'agent',
+    handler: async () => { await Promise.resolve(); return agent.scene.rename(id, 'Mutated'); } });
+  const result = await req('test.asyncRead', [], 'async-read');
+  assert.equal(cube.name, 'InitialCube');
+  assert.equal(result.error?.code, 'E_PERMISSION');
+});
+
+await regression('Replay compares complete nested arguments and scopes cached responses', async ({ req, reg, bridge, fx }) => {
+  let calls = 0;
+  reg.registerTool({ id: 'test.payload', public: true, handler: () => ({ ok: true, data: ++calls }) });
+  const call = (value, key) => req('test.payload', [value], key);
+  const deep = value => Array(12).fill(0).reduce(x => ({ x }), value);
+  for (const [key, a, b] of [
+    ['nested', { id: 'a' }, { id: 'b' }],
+    ['tail', Array(201).fill(1), [...Array(200).fill(1), 2]],
+    ['deep', deep('a'), deep('b')],
+  ]) {
+    assert.ok((await call(a, key)).ok);
+    assert.equal((await call(b, key)).error?.code, 'E_IDEMPOTENCY_CONFLICT');
+  }
+  await call({ a: 1, b: 2 }, 'same');
+  assert.ok((await call({ b: 2, a: 1 }, 'same')).deduplicated);
+  fx.sm._sceneEpoch++;
+  assert.ok(!(await call({ a: 1, b: 2 }, 'same')).deduplicated);
+  bridge.sessionId = 'next';
+  assert.ok(!(await call({ a: 1, b: 2 }, 'same')).deduplicated);
+  assert.equal(calls, 6);
+});
+
+await regression('Explicit bridge transaction groups writes, isolates owners and rolls back on disconnect',
+  async ({ req, id, cube, agent, fx }) => {
+    const t = await req('tx.begin', ['group'], 'start');
+    assert.ok(t.ok);
+    const other = Object.create(StudioBridge.prototype);
+    for (const [method, args] of [['tx.rollback', [t.data]], ['scene.rename', [id, 'Foreign']]]) {
+      const r = await other.handleRequest({ action: 'agent', method, args });
+      assert.equal(r.error?.code, 'E_TX_CONFLICT');
+    }
+    assert.ok((await req('scene.rename', [id, 'Grouped'], 'rename')).ok);
+    assert.ok((await req('tx.commit', [t.data], 'commit')).ok);
+    assert.equal(cube.name, 'Grouped');
+    fx.sm.undo();
+    assert.equal(cube.name, 'InitialCube');
+    const launch = (method, args) => other.handleRequest({ action: 'agent', method, args });
+    assert.ok((await launch('tx.begin', ['disconnect'])).ok);
+    assert.ok((await launch('scene.rename', [id, 'Temporary'])).ok);
+    other.cancelAllRequests();
+    assert.equal(agent._tx.open, false);
+    assert.equal(cube.name, 'InitialCube');
+  });
+
+await regression('Closing a group invalidates pending confirmation without touching the next edit',
+  async ({ req, agent, cube, id }) => {
+    const original = AgentUI.prototype.confirm;
+    let approve;
+    const prompt = new Promise(ready => {
+      AgentUI.prototype.confirm = () => new Promise(resolve => { approve = resolve; ready(); });
+    });
+    try {
+      const start = await req('tx.begin', ['pending'], 'group-pending');
+      assert.ok(start.ok);
+      assert.equal((await agent.tx.rollback(start.data)).error?.code, 'E_TX_CONFLICT');
+      const pending = req('scene.clear', [{ confirm: true }], 'pending-clear');
+      await Promise.race([prompt, pending.then(() => assert.fail('Confirmation was never requested'))]);
+      assert.ok((await req('tx.rollback', [start.data], 'rollback')).ok);
+      assert.ok((await req('scene.rename', [id, 'Kept'], 'after-rollback')).ok);
+      approve(true);
+      assert.equal((await pending).error?.code, 'E_CANCELLED');
+      assert.equal((await agent.scene.tree()).data.length, 1);
+      assert.equal(cube.name, 'Kept');
+    } finally {
+      AgentUI.prototype.confirm = original;
+    }
+  });
+
+await regression('A cancelled texture decode disposes its result and leaves the catalogue empty',
+  async ({ agent, req }) => {
+    const old = THREE.TextureLoader.prototype.loadAsync;
+    const texture = new THREE.Texture({ width: 1, height: 1 });
+    let disposed = false;
+    texture.addEventListener('dispose', () => { disposed = true; });
+    let finish;
+    THREE.TextureLoader.prototype.loadAsync = () => new Promise(resolve => { finish = () => resolve(texture); });
+    try {
+      const result = await req('assets.loadTexture', ['data:image/png;base64,AA=='], 'texture', 60);
+      assert.equal(result.error?.code, 'E_TIMEOUT');
+      finish();
+      await new Promise(r => setTimeout(r, 10));
+      assert.ok(disposed);
+      assert.deepEqual((await agent.assets.list()).data, []);
+    } finally {
+      THREE.TextureLoader.prototype.loadAsync = old;
+    }
+  });
 
 console.log(`\n${passed} TRACK 4.1.9 SAFETY TESTS PASSED`);
