@@ -115,21 +115,31 @@ try {
 
   // Boot real Edge Worker DO + CDP Chrome + Python MCP stdio in sequence
   edge = await bootRealWorkerDO({ token: TOKEN });
-  cdp = await launchCdpBrowser({ chromeBin });
+  // Match the browser and dist suites on hosted Linux runners. The MCP
+  // contract needs a working renderer, not an experimental WebGPU adapter.
+  const softwareGpu = process.argv.includes('--swiftshader');
+  cdp = await launchCdpBrowser({
+    chromeBin,
+    webgpu: !softwareGpu,
+    extraArgs: softwareGpu
+      ? ['--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--ignore-gpu-blocklist']
+      : [],
+  });
   await cdp.call('Page.enable');
   await cdp.call('Runtime.enable');
   await cdp.call('Page.navigate', { url: `${baseUrl}/?token=${TOKEN}` });
 
   const bootState = await cdp.evalAsync(`(async () => {
     for (let i = 0; i < 120; i++) {
-      if (window.app && window.studioBridge?.ws?.readyState === 1 && window.commandRegistry?.snapshot().tools >= 50 && window.agent) {
-        return { ok: true, tools: window.commandRegistry.snapshot().tools };
+      if (window.app?.engine?._rendererReady && window.studioBridge?.ws?.readyState === 1 && window.commandRegistry?.snapshot().tools >= 50 && window.agent) {
+        return { ok: true, backend: window.app.engine.renderer.backend.isWebGLBackend ? 'WebGL' : 'WebGPU' };
       }
       await new Promise(r => setTimeout(r, 150));
     }
     return { ok: false };
   })()`, 30000);
   assert.equal(bootState?.ok, true, 'Headless Chrome Studio failed to initialize bridge & CommandRegistry');
+  console.log(`MCP Chrome renderer ready (${bootState.backend})`);
 
   mcpProc = spawn(PYTHON_BIN, [path.join(ROOT, 'studio_mcp.py')], {
     cwd: ROOT,
