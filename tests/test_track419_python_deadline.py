@@ -157,7 +157,7 @@ class Track419PythonDeadlineTests(unittest.TestCase):
     def test_legacy_routes_forward_request_id_and_clamped_timeout_while_proxy_stays_20s(self):
         captured = []
 
-        def fake_send_and_wait(payload, timeout=30.0):
+        def fake_send_and_wait(payload, timeout=30.0, **_kw):
             captured.append((dict(payload), float(timeout)))
             return {"ok": True, "success": True}
 

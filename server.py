@@ -588,17 +588,42 @@ class StudioBridgeHub:
                 keys.append(single_key)
             return keys
 
-    async def _dispatch_to_browser(self, action_data, timeout=30.0):
+    @staticmethod
+    def _bridge_error(code, message, hint=''):
+        return {"success": False, "ok": False, "error": {"code": code, "message": message, "hint": hint}}
+
+    async def _send_cancel_packet(self, target_ws, ws_msg_id, ext_req_id, reason):
+        if target_ws is None or self._is_ws_closed(target_ws):
+            return
+        pkt = json.dumps({
+            "action": "cancel",
+            "id": ws_msg_id,
+            "requestId": ext_req_id or ws_msg_id,
+            "reason": reason,
+        })
+        try:
+            await asyncio.wait_for(asyncio.shield(target_ws.send(pkt)), timeout=0.5)
+        except BaseException:
+            pass
+
+    async def _dispatch_to_browser(self, action_data, timeout=30.0, deadline_mono=None):
         if not self.connected_clients:
-            return {
-                "success": False,
-                "error": "No active Web Blender Studio browser window connected. Open http://127.0.0.1:8080 in your browser."
-            }
+            return self._bridge_error(
+                "E_DISABLED",
+                "No active Web Blender Studio browser window connected. Open http://127.0.0.1:8080 in your browser.",
+            )
 
         ext_req_id = str(action_data.get("requestId") or "").strip()[:128]
         active_ids = self.__dict__.setdefault("active_request_ids", set())
         if ext_req_id and ext_req_id in active_ids:
-            return {"ok": False, "success": False, "error": {"code": "E_DUPLICATE_REQUEST", "message": f"Duplicate active requestId '{ext_req_id}'.", "hint": ""}}
+            return self._bridge_error("E_DUPLICATE_REQUEST", f"Duplicate active requestId '{ext_req_id}'.")
+
+        try:
+            timeout_val = max(0.001, float(timeout))
+        except (TypeError, ValueError):
+            timeout_val = 30.0
+        raw_dl = action_data.pop("_deadline_mono", None)
+        deadline = float(deadline_mono if deadline_mono is not None else (raw_dl if raw_dl is not None else (time.monotonic() + timeout_val)))
 
         ws_msg_id = str(uuid.uuid4())
         action_data["id"] = ws_msg_id
@@ -611,10 +636,10 @@ class StudioBridgeHub:
         if target_ws is None:
             if ext_req_id:
                 active_ids.discard(ext_req_id)
-            return {
-                "success": False,
-                "error": "No active Web Blender Studio browser window connected. Open http://127.0.0.1:8080 in your browser."
-            }
+            return self._bridge_error(
+                "E_DISABLED",
+                "No active Web Blender Studio browser window connected. Open http://127.0.0.1:8080 in your browser.",
+            )
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         pending_ws = self.__dict__.setdefault("pending_ws", {})
@@ -629,20 +654,16 @@ class StudioBridgeHub:
                     self.unregister_client(target_ws)
                     raise
                 return await future
-            return await asyncio.wait_for(dispatch(), timeout=timeout)
+            remaining = max(0.001, deadline - time.monotonic())
+            return await asyncio.wait_for(dispatch(), timeout=remaining)
         except asyncio.TimeoutError:
-            try:
-                asyncio.create_task(target_ws.send(json.dumps({
-                    "action": "cancel",
-                    "id": ws_msg_id,
-                    "requestId": ext_req_id or ws_msg_id,
-                    "reason": "timeout",
-                })))
-            except Exception:
-                pass
-            return {"success": False, "ok": False, "error": {"code": "E_TIMEOUT", "message": f"Browser response timeout ({timeout:g}s)", "hint": ""}}
+            await self._send_cancel_packet(target_ws, ws_msg_id, ext_req_id, "timeout")
+            return self._bridge_error("E_TIMEOUT", f"Browser response timeout ({timeout_val:g}s)")
+        except asyncio.CancelledError:
+            await self._send_cancel_packet(target_ws, ws_msg_id, ext_req_id, "cancelled")
+            raise
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return self._bridge_error("E_DISABLED", str(e))
         finally:
             self.pending_futures.pop(ws_msg_id, None)
             pending_ws.pop(ws_msg_id, None)
@@ -651,20 +672,28 @@ class StudioBridgeHub:
             if not future.done():
                 future.cancel()
 
-    def send_and_wait(self, action_data, timeout=30.0):
+    def send_and_wait(self, action_data, timeout=30.0, deadline_mono=None):
         if not self.loop or not self.loop.is_running():
-            return {"success": False, "error": "WebSocket bridge event loop not running."}
+            return self._bridge_error("E_DISABLED", "WebSocket bridge event loop not running.")
 
-        coro = self._dispatch_to_browser(action_data, timeout=timeout)
+        try:
+            timeout_val = max(0.001, float(timeout))
+        except (TypeError, ValueError):
+            timeout_val = 30.0
+        deadline = float(deadline_mono) if deadline_mono is not None else (time.monotonic() + timeout_val)
+        inner_remaining = max(0.001, deadline - time.monotonic())
+        outer_wait = inner_remaining + 2.0
+
+        coro = self._dispatch_to_browser(action_data, timeout=inner_remaining, deadline_mono=deadline)
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         try:
-            return future.result(timeout=timeout)
+            return future.result(timeout=outer_wait)
         except TimeoutError:
             future.cancel()
-            return {"success": False, "error": "Browser response timeout"}
+            return self._bridge_error("E_TIMEOUT", "Browser response timeout (bridge loop headroom expired)")
         except Exception as e:
             future.cancel()
-            return {"success": False, "error": f"Bridge request failed: {e}"}
+            return self._bridge_error("E_DISABLED", f"Bridge request failed: {e}")
 
 bridge_hub = StudioBridgeHub()
 
@@ -2274,6 +2303,17 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             value = min(maximum, value)
         return value
 
+    def _clamped_bridge_timeout(self, raw_ms, default_s=20.0):
+        if raw_ms is None or raw_ms == '' or isinstance(raw_ms, bool):
+            return float(default_s)
+        try:
+            ms = float(raw_ms)
+        except (TypeError, ValueError):
+            return float(default_s)
+        if not math.isfinite(ms):
+            return float(default_s)
+        return max(1.0, min(120.0, ms / 1000.0))
+
     def do_GET(self):
         if self._is_agent_path():
             return self._handle_agent('GET')
@@ -2392,7 +2432,11 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         # REST API: Get Scene
         if path == '/api/scene':
-            res = bridge_hub.send_and_wait({"action": "get_scene"})
+            qs = parse_qs(self.path.split('?', 1)[1] if '?' in self.path else '')
+            req_id = str((qs.get('requestId') or [uuid.uuid4().hex])[0])[:128]
+            t_s = self._clamped_bridge_timeout(qs.get('timeoutMs', [None])[0], default_s=AGENT_TIMEOUT)
+            t_ms = max(1, int(round(t_s * 1000)))
+            res = bridge_hub.send_and_wait({"action": "get_scene", "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
             return self._send_json(200 if res.get("success") else 503, res)
 
         # REST API: Browser-WASM Mocap health/progress/samples (Zero-Server-GPU)
@@ -2432,7 +2476,11 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             return self._send_json(200, {"success": True, "samples": [], "active": False, "progress": 0})
 
         if path == '/api/screenshot':
-            res = bridge_hub.send_and_wait({"action": "screenshot"})
+            qs = parse_qs(self.path.split('?', 1)[1] if '?' in self.path else '')
+            req_id = str((qs.get('requestId') or [uuid.uuid4().hex])[0])[:128]
+            t_s = self._clamped_bridge_timeout(qs.get('timeoutMs', [None])[0], default_s=AGENT_TIMEOUT)
+            t_ms = max(1, int(round(t_s * 1000)))
+            res = bridge_hub.send_and_wait({"action": "screenshot", "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
             return self._send_json(200 if res.get("success") else 503, res)
 
         if path == '/api/import/blend/status':
@@ -2765,38 +2813,52 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                     "error": {"code": "E_PERMISSION", "message": "Remote privileged execution is disabled.", "hint": ""},
                 })
             code = body.get("code", "")
-            timeout = self._num(body, "timeout", 120.0, 1.0, 600.0)
+            timeout = min(120.0, self._num(body, "timeout", 120.0, 1.0, 600.0))
             timeout_ms = int(max(1000, min(120000, round(timeout * 1000))))
-            payload = {"action": "execute", "code": code, "timeout": timeout_ms, "timeoutMs": timeout_ms}
+            req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
+            deadline_mono = time.monotonic() + timeout
+            payload = {"action": "execute", "code": code, "timeout": timeout_ms, "timeoutMs": timeout_ms, "remainingMs": timeout_ms, "requestId": req_id}
             res = bridge_hub.send_and_wait(payload, timeout=timeout)
             return self._send_json(200 if res.get("success") else 500, res)
 
         # REST API: Generate 3D Model via Copilot
         if path == '/api/generate':
             prompt = body.get("prompt", "")
-            res = bridge_hub.send_and_wait({"action": "generate", "prompt": prompt})
+            t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=105.0)
+            t_ms = max(1, int(round(t_s * 1000)))
+            req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
+            res = bridge_hub.send_and_wait({"action": "generate", "prompt": prompt, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
             return self._send_json(200 if res.get("success") else 500, res)
 
         # REST API: Export Scene (OBJ, STL, JSON)
         if path == '/api/export':
             fmt = body.get("format", "obj")
-            payload = {"action": "export", "format": fmt}
+            t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=90.0)
+            t_ms = max(1, int(round(t_s * 1000)))
+            req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
+            payload = {"action": "export", "format": fmt, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}
             for opt_key in ("compression", "webpQuality", "maxTextureSize"):
                 if opt_key in body and body[opt_key] is not None:
                     payload[opt_key] = body[opt_key]
-            res = bridge_hub.send_and_wait(payload)
+            res = bridge_hub.send_and_wait(payload, timeout=t_s)
             return self._send_json(200 if res.get("success") else 500, res)
 
         # REST API: Select Object
         if path == '/api/select':
             name = body.get("name", "")
-            res = bridge_hub.send_and_wait({"action": "select", "name": name})
+            t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=AGENT_TIMEOUT)
+            t_ms = max(1, int(round(t_s * 1000)))
+            req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
+            res = bridge_hub.send_and_wait({"action": "select", "name": name, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
             return self._send_json(200 if res.get("success") else 404, res)
 
         # REST API: Clear Scene (explicit confirm required)
         if path == '/api/clear':
             confirmed = body.get("confirm") is True
-            res = bridge_hub.send_and_wait({"action": "clear", "confirm": confirmed})
+            t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=AGENT_TIMEOUT)
+            t_ms = max(1, int(round(t_s * 1000)))
+            req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
+            res = bridge_hub.send_and_wait({"action": "clear", "confirm": confirmed, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
             err = res.get("error") if isinstance(res.get("error"), dict) else {}
             status_code = 200 if res.get("success") else (403 if err.get("code") in ("E_CONFIRM_REQUIRED", "E_PERMISSION") else 500)
             return self._send_json(status_code, res)

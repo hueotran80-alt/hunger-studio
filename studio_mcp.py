@@ -364,7 +364,8 @@ def studio_generate_3d(prompt: str) -> str:
     from a natural language description (e.g., 'Thiết kế phi thuyền trinh sát không gian có động cơ phản lực').
     Supports multi-turn context (e.g., 'đổi màu cánh sang đỏ', 'thêm 2 tháp canh').
     """
-    res = _request("/api/generate", {"prompt": prompt})
+    t_ms = get_tool_timeout_ms("studio_generate_3d")
+    res = _request("/api/generate", {"prompt": prompt, "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         out = f"AI Copilot Result:\n{res.get('explanation')}\n"
         if res.get("code"):
@@ -379,7 +380,8 @@ def studio_get_scene() -> str:
     Inspect all active 3D meshes, hierarchy, polygon/vertex counts, materials, transforms,
     and active selection in the current Web Blender Studio scene.
     """
-    res = _request("/api/scene")
+    t_ms = get_tool_timeout_ms("studio_get_scene")
+    res = _request(f"/api/scene?timeoutMs={t_ms}&requestId={uuid.uuid4().hex}", timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         scene = res.get("scene", {})
         objs = scene.get("objects", [])
@@ -412,7 +414,8 @@ def studio_capture_viewport(save_path: str = ""):
     Capture a high-resolution screenshot of the current 3D viewport in Web Blender Studio.
     Returns both the rendered PNG image directly to vision and saves it to disk.
     """
-    res = _request("/api/screenshot")
+    t_ms = get_tool_timeout_ms("studio_capture_viewport")
+    res = _request(f"/api/screenshot?timeoutMs={t_ms}&requestId={uuid.uuid4().hex}", timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         data_url = res.get("dataUrl", "")
         b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
@@ -459,12 +462,15 @@ def studio_export_model(
         max_tex = max(64, int(max_texture_size))
     except (TypeError, ValueError):
         max_tex = 1024
+    t_ms = get_tool_timeout_ms("studio_export_model")
     res = _request("/api/export", {
         "format": fmt,
         "compression": comp,
         "webpQuality": quality,
         "maxTextureSize": max_tex,
-    })
+        "timeoutMs": t_ms,
+        "requestId": uuid.uuid4().hex,
+    }, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         content = res.get("content", "")
         if res.get("isBase64"):
@@ -503,7 +509,8 @@ def studio_select_object(name: str) -> str:
     """
     Select a specific 3D object by its name or ID in the Web Blender Studio viewport.
     """
-    res = _request("/api/select", {"name": name})
+    t_ms = get_tool_timeout_ms("studio_select_object")
+    res = _request("/api/select", {"name": name, "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         return f"Object '{res.get('selected')}' is now selected in 3D viewport."
     return f"Select Error: {res.get('error')}"
