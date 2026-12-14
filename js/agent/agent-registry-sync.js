@@ -40,11 +40,9 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
     const fn = resolveMethod(id);
     if (!fn) continue;
     const catalogPolicy = getPolicyByAgentMethod(id);
-    const isPublic = def.agentCallable !== false && def.browserOnly !== true && (catalogPolicy ? catalogPolicy.public : true);
-    const isReadOnly = catalogPolicy
-      ? catalogPolicy.readOnly
-      : /^(scene\.tree|scene\.find|scene\.info|observe\.|docs\.|history\.(snapshot|memory)|physics\.status|preferences\.get|community\.list|caps$|camera\.list|uv\.list|material\.(calibrate|validate|listMaps)|anim\.clips|tx\.list)/.test(id);
-    const isDestructive = catalogPolicy ? catalogPolicy.destructive : Boolean(def.requiresConfirm);
+    const isPublic = Boolean(catalogPolicy) && def.agentCallable !== false && def.browserOnly !== true && catalogPolicy.public === true;
+    const isReadOnly = catalogPolicy ? Boolean(catalogPolicy.readOnly) : false;
+    const isDestructive = catalogPolicy ? Boolean(catalogPolicy.destructive) : Boolean(def.requiresConfirm);
     commandRegistry.registerTool({
       id,
       description: def.overview || def.summary || def.description || '',
@@ -52,9 +50,9 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
       public: isPublic,
       readOnly: isReadOnly && !isDestructive,
       destructive: isDestructive,
-      requireConfirm: catalogPolicy ? catalogPolicy.requireConfirm : Boolean(def.requiresConfirm),
-      txMode: catalogPolicy ? catalogPolicy.txMode : (isReadOnly ? 'none' : 'shallow'),
-      externalSideEffect: catalogPolicy ? catalogPolicy.externalSideEffect : false,
+      requireConfirm: catalogPolicy ? Boolean(catalogPolicy.requireConfirm) : Boolean(def.requiresConfirm),
+      txMode: catalogPolicy ? catalogPolicy.txMode : 'shallow',
+      externalSideEffect: catalogPolicy ? Boolean(catalogPolicy.externalSideEffect) : false,
       timeoutMs: catalogPolicy ? catalogPolicy.defaultMs : 20000,
       maxTimeoutMs: catalogPolicy ? catalogPolicy.maxMs : 120000,
       source: 'agent',

@@ -6,6 +6,7 @@
 import coreCatalog from './catalog/core.json' with { type: 'json' };
 import materialRenderCatalog from './catalog/material-render.json' with { type: 'json' };
 import modelingSculptAnimCatalog from './catalog/modeling-sculpt-anim.json' with { type: 'json' };
+import agentPoliciesCatalog from './catalog/agent-policies.json' with { type: 'json' };
 
 export const ALLOWED_TX_MODES = Object.freeze(['none', 'shallow', 'deep', 'delta', 'staged', 'external', 'dynamic']);
 export const MAX_CATALOG_TIMEOUT_MS = 120000;
@@ -80,6 +81,26 @@ for (const entry of MCP_CATALOG) {
       maxMs: entry.timeout.maxMs,
     }));
   }
+}
+
+for (const [method, policy] of Object.entries(agentPoliciesCatalog || {})) {
+  if (!policy || typeof policy !== 'object' || typeof policy.public !== 'boolean' || typeof policy.readOnly !== 'boolean') {
+    throw new Error(`[mcp-catalog] Invalid agent policy for "${method}".`);
+  }
+  const existing = METHOD_POLICY_MAP.get(method);
+  const isDestructive = Boolean(policy.destructive);
+  const isReadOnly = Boolean(policy.readOnly) && !isDestructive;
+  METHOD_POLICY_MAP.set(method, Object.freeze({
+    toolName: existing?.toolName || null,
+    public: Boolean(policy.public),
+    readOnly: isReadOnly,
+    destructive: isDestructive,
+    requireConfirm: Boolean(policy.requireConfirm) || isDestructive,
+    txMode: isReadOnly ? 'none' : (policy.txMode || existing?.txMode || 'shallow'),
+    externalSideEffect: Boolean(policy.externalSideEffect),
+    defaultMs: Number(policy.defaultMs) || existing?.defaultMs || 20000,
+    maxMs: Number(policy.maxMs) || existing?.maxMs || MAX_CATALOG_TIMEOUT_MS,
+  }));
 }
 
 export function toMcpToolDefinitions() {

@@ -38,6 +38,89 @@ function matchesExpectedType(val, expected) {
   return true;
 }
 
+function validateSchemaValue(val, schema, label, toolId, depth = 0) {
+  if (!schema || typeof schema !== 'object' || depth > 8) return;
+  if (val === undefined) return;
+  if (val === null) {
+    const allowsNull = schema.nullable === true || schema.type === 'null'
+      || (Array.isArray(schema.type) && schema.type.includes('null'))
+      || (Array.isArray(schema.anyOf) && schema.anyOf.some((s) => s?.type === 'null'));
+    if (!allowsNull && (schema.type || schema.anyOf)) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" for "${toolId}" cannot be null.`, '', toolId);
+    }
+    return;
+  }
+
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    const matched = schema.anyOf.some((sub) => {
+      try { validateSchemaValue(val, sub, label, toolId, depth + 1); return true; } catch { return false; }
+    });
+    if (!matched) {
+      throw createRegistryError('E_INVALID_ARG', `Invalid schema validation for "${label}" on "${toolId}".`, '', toolId);
+    }
+    return;
+  }
+
+  if (schema.type && !matchesExpectedType(val, schema.type)) {
+    throw createRegistryError('E_INVALID_ARG', `Invalid schema validation for argument "${label}" on "${toolId}": expected ${JSON.stringify(schema.type)}.`, '', toolId);
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(val)) {
+    throw createRegistryError('E_INVALID_ARG', `Argument "${label}" for "${toolId}" must be one of ${JSON.stringify(schema.enum)}.`, '', toolId);
+  }
+  if (typeof val === 'string') {
+    if (typeof schema.minLength === 'number' && val.length < schema.minLength) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" is shorter than minLength ${schema.minLength}.`, '', toolId);
+    }
+    if (typeof schema.maxLength === 'number' && val.length > schema.maxLength) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" exceeds maxLength ${schema.maxLength}.`, '', toolId);
+    }
+  } else if (typeof val === 'number') {
+    if (typeof schema.minimum === 'number' && val < schema.minimum) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" is below minimum ${schema.minimum}.`, '', toolId);
+    }
+    if (typeof schema.maximum === 'number' && val > schema.maximum) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" exceeds maximum ${schema.maximum}.`, '', toolId);
+    }
+    if (typeof schema.exclusiveMinimum === 'number' && val <= schema.exclusiveMinimum) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" must exceed ${schema.exclusiveMinimum}.`, '', toolId);
+    }
+    if (typeof schema.exclusiveMaximum === 'number' && val >= schema.exclusiveMaximum) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" must be below ${schema.exclusiveMaximum}.`, '', toolId);
+    }
+  } else if (Array.isArray(val)) {
+    if (typeof schema.minItems === 'number' && val.length < schema.minItems) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" requires at least ${schema.minItems} item(s).`, '', toolId);
+    }
+    if (typeof schema.maxItems === 'number' && val.length > schema.maxItems) {
+      throw createRegistryError('E_INVALID_ARG', `Argument "${label}" exceeds maxItems ${schema.maxItems}.`, '', toolId);
+    }
+    if (schema.items && typeof schema.items === 'object') {
+      const cap = Math.min(val.length, 500);
+      for (let i = 0; i < cap; i += 1) {
+        validateSchemaValue(val[i], schema.items, `${label}[${i}]`, toolId, depth + 1);
+      }
+    }
+  } else if (typeof val === 'object') {
+    const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (!Object.hasOwn(val, reqKey) || val[reqKey] === undefined) {
+          throw createRegistryError('E_INVALID_ARG', `Missing required field "${label}.${reqKey}" for "${toolId}".`, '', toolId);
+        }
+      }
+    }
+    for (const [k, subVal] of Object.entries(val)) {
+      if (props && Object.hasOwn(props, k)) {
+        validateSchemaValue(subVal, props[k], `${label}.${k}`, toolId, depth + 1);
+      } else if (schema.additionalProperties === false) {
+        throw createRegistryError('E_INVALID_ARG', `Unexpected property "${label}.${k}" for "${toolId}".`, '', toolId);
+      } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+        validateSchemaValue(subVal, schema.additionalProperties, `${label}.${k}`, toolId, depth + 1);
+      }
+    }
+  }
+}
+
 export function validateToolArgs(tool, args) {
   if (args !== undefined && !Array.isArray(args)) {
     throw createRegistryError('E_INVALID_ARG', `Tool "${tool.id}" requires an arguments array.`, '', tool.id);
@@ -50,42 +133,16 @@ export function validateToolArgs(tool, args) {
     const schema = param.schema && typeof param.schema === 'object' ? param.schema : param;
     const isRequired = param.required === true || (param.optional === false && param.required !== false);
     const val = argList[i];
+    const label = param.name || String(i);
 
     if (isRequired && val === undefined) {
-      throw createRegistryError('E_INVALID_ARG', `Missing required argument "${param.name || i}" for "${tool.id}".`, '', tool.id);
+      throw createRegistryError('E_INVALID_ARG', `Missing required argument "${label}" for "${tool.id}".`, '', tool.id);
     }
     if (val === undefined) continue;
-    if (val === null) {
-      const allowsNull = schema.type === 'null' || (Array.isArray(schema.type) && schema.type.includes('null'))
-        || (Array.isArray(schema.anyOf) && schema.anyOf.some((s) => s?.type === 'null'));
-      if (isRequired && !allowsNull && schema.type && !schema.anyOf) {
-        throw createRegistryError('E_INVALID_ARG', `Argument "${param.name || i}" for "${tool.id}" cannot be null.`, '', tool.id);
-      }
-      continue;
+    if (val === null && !isRequired && schema.type && !Array.isArray(schema.type) && !schema.anyOf && schema.nullable !== true) {
+      // Optional omitted null passes through unless explicit non-nullable required; validate if explicit nullable contract needed
     }
-
-    if (schema.type && !matchesExpectedType(val, schema.type)) {
-      throw createRegistryError('E_INVALID_ARG', `Invalid schema validation for argument "${param.name || i}" on "${tool.id}": expected ${JSON.stringify(schema.type)}.`, '', tool.id);
-    }
-    if (Array.isArray(schema.enum) && !schema.enum.includes(val)) {
-      throw createRegistryError('E_INVALID_ARG', `Argument "${param.name || i}" for "${tool.id}" must be one of ${JSON.stringify(schema.enum)}.`, '', tool.id);
-    }
-    if (typeof val === 'string') {
-      if (typeof schema.minLength === 'number' && val.length < schema.minLength) {
-        throw createRegistryError('E_INVALID_ARG', `Argument "${param.name || i}" is shorter than minLength ${schema.minLength}.`, '', tool.id);
-      }
-      if (typeof schema.maxLength === 'number' && val.length > schema.maxLength) {
-        throw createRegistryError('E_INVALID_ARG', `Argument "${param.name || i}" exceeds maxLength ${schema.maxLength}.`, '', tool.id);
-      }
-    }
-    if (typeof val === 'number') {
-      if (typeof schema.minimum === 'number' && val < schema.minimum) {
-        throw createRegistryError('E_INVALID_ARG', `Argument "${param.name || i}" is below minimum ${schema.minimum}.`, '', tool.id);
-      }
-      if (typeof schema.maximum === 'number' && val > schema.maximum) {
-        throw createRegistryError('E_INVALID_ARG', `Argument "${param.name || i}" exceeds maximum ${schema.maximum}.`, '', tool.id);
-      }
-    }
+    validateSchemaValue(val, schema, label, tool.id, 0);
   }
 }
 

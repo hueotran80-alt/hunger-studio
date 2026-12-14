@@ -402,7 +402,7 @@ export class AgentManifest {
     return { toolId: tool.id, kind: tool.kind, overview: tool.description, when: tool.when,
       params: tool.params, parameters: tool.parameters, argsSchema: tool.argsSchema, steps: tool.steps, pitfalls: tool.pitfalls,
       exampleCall: tool.exampleCall, examples: tool.examples, returns: tool.returns, errors: tool.errors, related: tool.related,
-      agentCallable: tool.agentCallable, requiresConfirm: tool.requiresConfirm, available: tool.available };
+      agentCallable: tool.agentCallable, browserOnly: Boolean(tool.browserOnly), requiresConfirm: tool.requiresConfirm, available: tool.available };
   }
   get(id) {
     const tool = this.getTool(id);

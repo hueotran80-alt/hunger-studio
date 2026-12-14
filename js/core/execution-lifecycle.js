@@ -218,3 +218,99 @@ export async function runStagedWorkerOp({
   }
   return rawResult;
 }
+
+const TRANSIENT_NO_CACHE_CODES = new Set([
+  'E_TIMEOUT', 'E_CANCELLED', 'E_DISCONNECTED', 'E_DUPLICATE_REQUEST', 'E_IDEMPOTENCY_CONFLICT', 'E_TX_CONFLICT',
+]);
+const FINGERPRINT_SKIP_KEYS = new Set([
+  'id', 'requestId', 'token', 'authorization', 'secret', 'apiKey', 'timeoutMs', 'remainingMs', 'timestamp', 'session', 'sessionId',
+]);
+
+export function computePayloadFingerprint(value) {
+  const canonical = (v, depth = 0) => {
+    if (v === null || v === undefined) return v ?? null;
+    if (depth > 8) return '[depth]';
+    const t = typeof v;
+    if (t === 'number') return Number.isFinite(v) ? v : null;
+    if (t === 'boolean' || t === 'string') return v;
+    if (Array.isArray(v)) return v.slice(0, 200).map((item) => canonical(item, depth + 1));
+    if (t === 'object') {
+      const out = {};
+      for (const k of Object.keys(v).sort()) {
+        if (FINGERPRINT_SKIP_KEYS.has(k) || /secret|token|password|apikey/i.test(k)) continue;
+        if (v[k] === undefined) continue;
+        out[k] = canonical(v[k], depth + 1);
+      }
+      return out;
+    }
+    return String(v);
+  };
+  return JSON.stringify(canonical(value));
+}
+
+export class RequestIdempotencyStore {
+  constructor({ maxEntries = 256, ttlMs = 300000, maxResultBytes = 65536 } = {}) {
+    this.maxEntries = Math.max(1, Number(maxEntries) || 256);
+    this.ttlMs = Math.max(1000, Number(ttlMs) || 300000);
+    this.maxResultBytes = Math.max(512, Number(maxResultBytes) || 65536);
+    this._entries = new Map();
+  }
+
+  get size() {
+    this.prune();
+    return this._entries.size;
+  }
+
+  prune(now = Date.now()) {
+    for (const [k, entry] of this._entries) {
+      if (now >= entry.expiresAt) this._entries.delete(k);
+    }
+    while (this._entries.size > this.maxEntries) {
+      const oldest = this._entries.keys().next().value;
+      if (oldest === undefined) break;
+      this._entries.delete(oldest);
+    }
+  }
+
+  lookup(requestId, fingerprint, now = Date.now()) {
+    const key = String(requestId || '').trim();
+    if (!key) return { status: 'miss' };
+    this.prune(now);
+    const entry = this._entries.get(key);
+    if (!entry) return { status: 'miss' };
+    if (entry.fingerprint !== fingerprint) {
+      return {
+        status: 'conflict',
+        error: {
+          code: 'E_IDEMPOTENCY_CONFLICT',
+          message: `requestId "${key}" was already used with a different payload.`,
+          hint: 'Use a fresh unique requestId when changing arguments or target method.',
+        },
+      };
+    }
+    const clone = JSON.parse(JSON.stringify(entry.response));
+    return { status: 'hit', response: { ...clone, deduplicated: true } };
+  }
+
+  record(requestId, fingerprint, response, now = Date.now()) {
+    const key = String(requestId || '').trim();
+    if (!key || !response || typeof response !== 'object') return false;
+    const errCode = response.error?.code || response.code;
+    if ((response.ok === false || response.success === false) && TRANSIENT_NO_CACHE_CODES.has(errCode)) {
+      return false;
+    }
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(response);
+    } catch {
+      return false;
+    }
+    const stored = serialized.length <= this.maxResultBytes
+      ? JSON.parse(serialized)
+      : { ok: Boolean(response.ok ?? response.success), success: Boolean(response.success ?? response.ok), summary: 'Cached oversized response omitted' };
+    if (this._entries.has(key)) this._entries.delete(key);
+    this._entries.set(key, { fingerprint, response: stored, expiresAt: now + this.ttlMs });
+    this.prune(now);
+    return true;
+  }
+}

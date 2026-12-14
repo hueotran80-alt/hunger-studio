@@ -14,6 +14,7 @@ import { TxManager, IdRegistry, LogBuffer, EventBus } from '../js/agent/agent-co
 import { createMutationGuard } from '../js/core/mutation-guard.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
+import { CommandRegistry } from '../js/core/command-registry.js';
 import { ROOT, withDomStubs, makeSceneFixture } from './track4/test_helpers.mjs';
 
 let passed = 0;
@@ -144,20 +145,31 @@ await test('Characterization 3: DSL isolation in agent-exec-worker, executeIsola
     agent.tx.rollback(txRes.txId);
 
     const bridge = Object.create(StudioBridge.prototype);
-    globalThis.window.agent = {};
     const unavailable = await bridge.handleRequest({ action: 'execute', code: 'return 1;' });
     assert.equal(unavailable.success, false);
     assert.equal(unavailable.code, 'E_UNAVAILABLE');
 
     let called = false;
-    globalThis.window.agent = {
-      exec: async (code, opts) => { called = { code, opts }; return { ok: true, data: { value: 42 } }; },
-    };
+    const reg = new CommandRegistry();
+    reg.registerTool({
+      id: 'exec',
+      public: true,
+      readOnly: false,
+      txMode: 'staged',
+      source: 'agent',
+      handler: async (args = []) => {
+        const [code, opts] = args;
+        called = { code, opts };
+        return { ok: true, data: { value: 42 } };
+      },
+    });
+    globalThis.window.commandRegistry = reg;
     const routed = await bridge.handleRequest({ action: 'execute', code: 'return 42;', timeoutMs: 5000 });
     assert.equal(routed.success, true);
     assert.equal(routed.isolated, true);
     assert.equal(called.code, 'return 42;');
     assert.equal(called.opts.timeout, 5000);
+    delete globalThis.window.commandRegistry;
   }).finally(() => {
     globalThis.fetch = prevFetch;
   });

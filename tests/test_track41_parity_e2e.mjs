@@ -165,6 +165,7 @@ try {
       code: "studio.addCube({ name: 'ParityBox', size: 2 });",
     });
     assert.notEqual(dsl.result.isError, true, `DSL failed: ${JSON.stringify(dsl)}`);
+    assert.match(dsl.result.content[0].text, /Successfully executed/i, `DSL execution failed: ${dsl.result.content[0].text}`);
 
     const camRes = await pyMcp.callTool('studio_camera_create', { options: { name: 'ParityCam' } });
     const camJson = JSON.parse(camRes.result.content[0].text);
@@ -174,13 +175,39 @@ try {
     const listJson = JSON.parse(listCams.result.content[0].text);
     assert.ok(listJson.data.some((c) => c.name === 'ParityCam'));
 
-    // Unconfirmed clear must NOT wipe scene; confirmed clear must clear & undo restores ParityBox
+    async function clickConfirmButton(selector) {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const rect = await cdp.evalAsync(`(() => {
+          const btn = document.querySelector(${JSON.stringify(selector)});
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+        })()`);
+        if (rect) {
+          await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+          await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error(`Timed out waiting for confirm button ${selector}`);
+    }
+
+    // Unconfirmed clear must NOT wipe scene; UI-denied clear must NOT wipe; UI-confirmed clear must clear & undo restores ParityBox
     const decl = await pyMcp.callTool('studio_clear_scene', { confirm: false });
     assert.ok(/Clear Error|confirm/i.test(decl.result.content[0].text));
-    const hasBoxBefore = await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`);
-    assert.equal(hasBoxBefore, true);
+    assert.equal(await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`), true);
 
-    const conf = await pyMcp.callTool('studio_clear_scene', { confirm: true });
+    const uiDenyPromise = pyMcp.callTool('studio_clear_scene', { confirm: true });
+    await clickConfirmButton('.agent-confirm-deny');
+    const uiDenied = await uiDenyPromise;
+    assert.ok(/Clear Error|Cancel|denied|E_PERMISSION/i.test(uiDenied.result.content[0].text));
+    assert.equal(await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`), true);
+
+    const confPromise = pyMcp.callTool('studio_clear_scene', { confirm: true });
+    await clickConfirmButton('.agent-confirm-allow');
+    const conf = await confPromise;
     assert.ok(/cleared/i.test(conf.result.content[0].text));
     const hasBoxAfterClear = await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`);
     assert.equal(hasBoxAfterClear, false);

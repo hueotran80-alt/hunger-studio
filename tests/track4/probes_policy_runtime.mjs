@@ -175,20 +175,23 @@ print(json.dumps({
       globalThis.window.sceneManager = sm;
       const bridge = Object.create(StudioBridge.prototype);
       let finish = null;
-      globalThis.window.agent = {
-        scene: {
-          slowWrite: async (_arg, execCtx) => new Promise((resolve) => {
-            finish = () => {
-              if (execCtx?.guard) {
-                try { execCtx.guard(() => { mesh.position.z = 77; }); } catch {}
-              } else if (!execCtx?.signal?.aborted) {
-                mesh.position.z = 77;
-              }
-              resolve({ ok: true });
-            };
-          }),
-        },
-      };
+      const reg = new CommandRegistry({ sceneManager: sm });
+      reg.registerTool({
+        id: 'scene.slowWrite',
+        public: true,
+        readOnly: false,
+        handler: async (_args, execCtx) => new Promise((resolve) => {
+          finish = () => {
+            if (execCtx?.guard) {
+              try { execCtx.guard(() => { mesh.position.z = 77; }); } catch {}
+            } else if (!execCtx?.signal?.aborted) {
+              mesh.position.z = 77;
+            }
+            resolve({ ok: true });
+          };
+        }),
+      });
+      globalThis.window.commandRegistry = reg;
       const res = await bridge.handleRequest({ action: 'agent', method: 'scene.slowWrite', args: [], timeoutMs: 25 });
       assert.equal(res.error?.code, 'E_TIMEOUT');
       finish?.();
@@ -307,32 +310,44 @@ print(json.dumps({
       let finishA = null;
       let openedTxId = null;
       const bridge = Object.create(StudioBridge.prototype);
-      globalThis.window.agent = {
-        scene: {
-          cancelledOp: async (_arg, execCtx) => {
-            capturedSignal = execCtx?.signal || null;
-            if (!tx.open) openedTxId = tx.begin('op_a', { deep: false, signal: capturedSignal }).txId;
-            mesh.position.y = 55;
-            return new Promise((resolve) => {
-              finishA = () => {
-                try {
-                  if (execCtx?.guard) execCtx.guard(() => { mesh.position.y = 99; });
-                  else if (!execCtx?.signal?.aborted) mesh.position.y = 99;
-                  if (openedTxId && tx.open) tx.commit(openedTxId);
-                } catch {}
-                resolve({ ok: true });
-              };
-            });
-          },
-          followUpOp: () => {
-            const t2 = tx.begin('op_b', { deep: false });
-            mesh.position.y = 5;
-            mesh.position.x = 7;
-            tx.commit(t2.txId);
-            return { ok: true };
-          },
+      const reg = new CommandRegistry({ sceneManager: sm, txManager: tx });
+      reg.registerTool({
+        id: 'scene.cancelledOp',
+        public: true,
+        readOnly: false,
+        txMode: 'shallow',
+        handler: async (_args, execCtx) => {
+          capturedSignal = execCtx?.signal || null;
+          if (!tx.open) {
+            openedTxId = tx.begin('op_a', { deep: false, signal: capturedSignal, ownerToken: execCtx?.ownerToken }).txId;
+          }
+          mesh.position.y = 55;
+          return new Promise((resolve) => {
+            finishA = () => {
+              try {
+                if (execCtx?.guard) execCtx.guard(() => { mesh.position.y = 99; });
+                else if (!execCtx?.signal?.aborted) mesh.position.y = 99;
+                if (openedTxId && tx.open) tx.commit(openedTxId);
+              } catch {}
+              resolve({ ok: true });
+            };
+          });
         },
-      };
+      });
+      reg.registerTool({
+        id: 'scene.followUpOp',
+        public: true,
+        readOnly: false,
+        txMode: 'shallow',
+        handler: () => {
+          const t2 = tx.begin('op_b', { deep: false });
+          mesh.position.y = 5;
+          mesh.position.x = 7;
+          tx.commit(t2.txId);
+          return { ok: true };
+        },
+      });
+      globalThis.window.commandRegistry = reg;
 
       try {
         const resA = await bridge.handleRequest({ action: 'agent', method: 'scene.cancelledOp', args: [], timeoutMs: 25 });

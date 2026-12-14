@@ -14,7 +14,9 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { CommandRegistry } from '../js/core/command-registry.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
 import { createAgent } from '../js/agent/agent-api.js';
-import { getPolicyByAgentMethod, MCP_CATALOG } from '../js/agent/mcp-catalog.js';
+import { AgentUI } from '../js/agent/agent-ui.js';
+import { MCP_CATALOG } from '../js/agent/mcp-catalog.js';
+import { syncAgentToolsToRegistry } from '../js/agent/agent-registry-sync.js';
 import { ROOT, withDomStubs, makeSceneFixture } from './track4/test_helpers.mjs';
 
 const TEST_TOKEN = 'tok_real_do_bridge_415';
@@ -69,30 +71,7 @@ async function connectBrowserBridgeSocket({ wsBaseUrl, session = 's415', token =
 
   const agent = await createAgent(fx.app);
   const reg = new CommandRegistry({ sceneManager: fx.sm, txManager: agent._tx, agent });
-  const docs = (await agent.docs.all()).data || [];
-  for (const def of docs) {
-    if (def.kind && def.kind !== 'api') continue;
-    const id = def.toolId || def.id;
-    if (!id) continue;
-    const parts = id.split('.');
-    let parent = agent;
-    for (let i = 0; i < parts.length - 1; i += 1) parent = parent?.[parts[i]];
-    const fn = parent?.[parts[parts.length - 1]];
-    if (typeof fn !== 'function') continue;
-    const cp = getPolicyByAgentMethod(id);
-    reg.registerTool({
-      id,
-      description: def.summary || '',
-      params: def.params || [],
-      public: def.agentCallable !== false && id !== 'scene.get',
-      readOnly: cp ? cp.readOnly : /^(scene\.tree|scene\.find|scene\.info|observe\.|docs\.|caps$|camera\.list)/.test(id),
-      destructive: cp ? cp.destructive : Boolean(def.requiresConfirm),
-      requireConfirm: cp ? cp.requireConfirm : Boolean(def.requiresConfirm),
-      txMode: cp ? cp.txMode : 'shallow',
-      source: 'agent',
-      handler: (args = []) => fn(...args),
-    }, { replace: true });
-  }
+  await syncAgentToolsToRegistry({ commandRegistry: reg, sceneManager: fx.sm, agent });
 
   let finishSlow = null;
   let lateError = null;
@@ -226,18 +205,37 @@ if (isEntry) {
         assert.equal(privJson.error.code, 'E_PERMISSION');
       });
 
-      await test('Real DO + WS: clear decline keeps cube; clear confirm clears & studio_history_jump(undo) restores it', async () => {
-        const declined = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_clear_scene', arguments: {} });
-        assert.equal(declined.json.result.isError, true);
-        assert.equal(client.fx.sm.rootContainer.children.length, 1);
+      await test('Real DO + WS: clear decline keeps cube; clear confirm (with UI allow) clears & undo restores it', async () => {
+        const prevConfirm = AgentUI.prototype.confirm;
+        let decision = false;
+        let prompts = 0;
+        AgentUI.prototype.confirm = async () => {
+          prompts += 1;
+          return decision;
+        };
+        try {
+          const declined = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_clear_scene', arguments: {} });
+          assert.equal(declined.json.result.isError, true);
+          assert.equal(client.fx.sm.rootContainer.children.length, 1);
 
-        const confirmed = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_clear_scene', arguments: { confirm: true } });
-        assert.notEqual(confirmed.json.result.isError, true);
-        assert.equal(client.fx.sm.rootContainer.children.length, 0);
+          decision = false;
+          const uiDeclined = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_clear_scene', arguments: { confirm: true } });
+          assert.equal(uiDeclined.json.result.isError, true);
+          assert.equal(prompts, 1, 'confirm:true must still require real user approval');
+          assert.equal(client.fx.sm.rootContainer.children.length, 1);
 
-        const undone = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_history_jump', arguments: { action: 'undo' } });
-        assert.notEqual(undone.json.result.isError, true);
-        assert.equal(client.fx.sm.rootContainer.children.length, 1, 'undo must restore cleared scene object');
+          decision = true;
+          const confirmed = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_clear_scene', arguments: { confirm: true } });
+          assert.notEqual(confirmed.json.result.isError, true);
+          assert.equal(prompts, 2);
+          assert.equal(client.fx.sm.rootContainer.children.length, 0);
+
+          const undone = await mcpRpc(env.baseUrl, 'tools/call', { name: 'studio_history_jump', arguments: { action: 'undo' } });
+          assert.notEqual(undone.json.result.isError, true);
+          assert.equal(client.fx.sm.rootContainer.children.length, 1, 'undo must restore cleared scene object');
+        } finally {
+          AgentUI.prototype.confirm = prevConfirm;
+        }
       });
 
       await test('Real DO + WS: heavy deadlines preserved <= 120000ms & timeout cancel triggers auto-rollback + guard', async () => {

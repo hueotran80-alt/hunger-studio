@@ -366,12 +366,15 @@ class BridgeAndMCPTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node is required for browser bridge tests')
     def test_javascript_public_dispatch_contract_and_exec(self):
         script = r"""
-import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 globalThis.window = { addEventListener() {} };
 const { StudioBridge } = await import(pathToFileURL(process.argv[1]).href);
+const { CommandRegistry } = await import(pathToFileURL(process.argv[2]).href);
 const bridge = Object.create(StudioBridge.prototype);
+const call = (method, args = []) => bridge.handleRequest({ action: 'agent', method, args });
+assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
+
 let getterHits = 0;
 const scene = Object.create({ inherited() { throw Error('must not execute'); } });
 scene.count = 7;
@@ -381,8 +384,15 @@ scene.thrown = () => { throw Object.assign(Error('Bad argument'), { code: 'E_INV
 scene.circular = () => { const x = {}; x.self = x; return x; };
 scene.slow = () => new Promise(() => {});
 Object.defineProperty(scene, 'getter', { get() { getterHits++; return () => {}; } });
-window.agent = { scene, session: { token() { throw Error('secret'); } }, exec: () => ({ ok: true, data: 'isolated-worker' }) };
-const call = (method, args = []) => bridge.handleRequest({ action: 'agent', method, args });
+const reg = new CommandRegistry();
+reg.registerTool({ id: 'scene.tree', public: true, readOnly: true, txMode: 'none', handler: (args) => scene.tree(...args) });
+reg.registerTool({ id: 'scene.fail', public: true, readOnly: false, txMode: 'none', handler: () => scene.fail() });
+reg.registerTool({ id: 'scene.thrown', public: true, readOnly: false, txMode: 'none', handler: () => scene.thrown() });
+reg.registerTool({ id: 'scene.circular', public: true, readOnly: false, txMode: 'none', handler: () => scene.circular() });
+reg.registerTool({ id: 'scene.slow', public: true, readOnly: false, txMode: 'none', handler: () => scene.slow() });
+reg.registerTool({ id: 'exec', public: true, readOnly: false, txMode: 'none', handler: () => ({ ok: true, data: 'isolated-worker' }) });
+globalThis.window.commandRegistry = reg;
+
 assert.deepEqual(await call('agent.scene.tree', [1]), { ok: true, data: [7, 1] });
 assert.deepEqual(await call('scene.fail'), scene.fail());
 assert.equal((await call('scene.thrown')).error.toolId, 'inner.tool');
@@ -395,11 +405,12 @@ assert.deepEqual(await call('exec'), { ok: true, data: 'isolated-worker' });
 assert.equal((await call('scene.tree', {})).error.code, 'E_INVALID_ARG');
 assert.equal((await call('scene.circular')).ok, false);
 assert.equal((await bridge.handleRequest({ action: 'agent', method: 'scene.slow', timeoutMs: 5 })).error.code, 'E_TIMEOUT');
-delete window.agent;
+delete globalThis.window.commandRegistry;
 assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
 """
         result = subprocess.run([shutil.which('node'), '--input-type=module', '-e', script,
-                                 str(ROOT / 'js/core/studio-bridge.js')], capture_output=True, text=True, timeout=5)
+                                 str(ROOT / 'js/core/studio-bridge.js'),
+                                 str(ROOT / 'js/core/command-registry.js')], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mcp_tool_request_and_contract(self):

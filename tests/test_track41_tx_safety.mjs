@@ -192,31 +192,31 @@ await test('End-to-end StudioBridge cancellation rolls back tx A, runs request B
     const bridge = Object.create(StudioBridge.prototype);
     let resolveLateA = null;
     let lateError = null;
-    globalThis.window.agent = {
-      scene: {
-        slowMutate: async (_a, execCtx) => {
-          tx.begin('op_a', { txMode: 'deep', signal: execCtx.signal, ownerToken: execCtx.ownerToken });
-          mesh.position.set(10, 20, 30);
-          mesh.geometry.attributes.position.array[0] = 77;
-          return new Promise((resolve) => {
-            resolveLateA = () => {
-              try {
-                execCtx.guard(() => { mesh.position.y = 999; });
-              } catch (err) {
-                lateError = err;
-              }
-              resolve({ ok: true });
-            };
-          });
-        },
-        fastB: () => {
-          const t = tx.begin('op_b', { txMode: 'shallow' });
-          mesh.position.set(1, 2, 3);
-          tx.commit(t.txId);
-          return { ok: true };
-        },
-      },
+    const slowMutateFn = async (_a, execCtx) => {
+      tx.begin('op_a', { txMode: 'deep', signal: execCtx.signal, ownerToken: execCtx.ownerToken });
+      mesh.position.set(10, 20, 30);
+      mesh.geometry.attributes.position.array[0] = 77;
+      return new Promise((resolve) => {
+        resolveLateA = () => {
+          try {
+            execCtx.guard(() => { mesh.position.y = 999; });
+          } catch (err) {
+            lateError = err;
+          }
+          resolve({ ok: true });
+        };
+      });
     };
+    const fastBFn = () => {
+      const t = tx.begin('op_b', { txMode: 'shallow' });
+      mesh.position.set(1, 2, 3);
+      tx.commit(t.txId);
+      return { ok: true };
+    };
+    const reg = new CommandRegistry({ sceneManager: sm, txManager: tx });
+    reg.registerTool({ id: 'scene.slowMutate', public: true, readOnly: false, txMode: 'deep', handler: slowMutateFn });
+    reg.registerTool({ id: 'scene.fastB', public: true, readOnly: false, txMode: 'shallow', handler: fastBFn });
+    globalThis.window.commandRegistry = reg;
 
     const origPos0 = 0.5;
     const resA = await bridge.handleRequest({ action: 'agent', method: 'scene.slowMutate', args: [], timeoutMs: 25, requestId: 'req_A' });

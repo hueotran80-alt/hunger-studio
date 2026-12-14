@@ -31,7 +31,7 @@ async function test(name, fn) {
 await test('Catalog JSON chunks stay <= 500 lines and contain exact 30 valid unique tools', () => {
   const dir = path.join(ROOT, 'js/agent/catalog');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
-  assert.deepEqual(files, ['core.json', 'material-render.json', 'modeling-sculpt-anim.json']);
+  assert.deepEqual(files, ['agent-policies.json', 'core.json', 'material-render.json', 'modeling-sculpt-anim.json']);
   for (const f of files) {
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
     assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
