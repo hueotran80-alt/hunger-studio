@@ -578,27 +578,22 @@ export class StudioBridge {
             invokePromise = Promise.resolve().then(() => Reflect.apply(callable, owner, forwardedArgs));
           }
 
-          let result;
-          if (method === 'exec') {
-            result = await invokePromise;
-          } else {
-            const abortPromise = new Promise((resolve) => {
-              const onAbort = () => {
-                mutationGuard?.revoke(execCtx.signal.reason || 'aborted');
-                const isTimeout = execCtx.signal.reason?.code === 'E_TIMEOUT';
-                resolve(fail(
-                  isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
-                  execCtx.signal.reason?.message || (isTimeout ? 'Agent browser call timed out.' : 'Agent browser call cancelled.'),
-                ));
-              };
-              if (execCtx.signal.aborted) {
-                onAbort();
-              } else {
-                execCtx.signal.addEventListener('abort', onAbort, { once: true });
-              }
-            });
-            result = await Promise.race([invokePromise, abortPromise]);
-          }
+          const abortPromise = new Promise((resolve) => {
+            const onAbort = () => {
+              mutationGuard?.revoke(execCtx.signal.reason || 'aborted');
+              const isTimeout = execCtx.signal.reason?.code === 'E_TIMEOUT';
+              resolve(fail(
+                isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
+                execCtx.signal.reason?.message || (isTimeout ? 'Agent browser call timed out.' : 'Agent browser call cancelled.'),
+              ));
+            };
+            if (execCtx.signal.aborted) {
+              onAbort();
+            } else {
+              execCtx.signal.addEventListener('abort', onAbort, { once: true });
+            }
+          });
+          const result = await Promise.race([invokePromise, abortPromise]);
           const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
             ? result : { ok: true, data: result === undefined ? null : result };
           JSON.stringify(response);

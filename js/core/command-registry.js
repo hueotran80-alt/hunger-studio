@@ -203,7 +203,9 @@ export class CommandRegistry {
         const execCtx = {
           ...(ctx && typeof ctx === 'object' ? ctx : {}),
           toolId: tool.id,
+          readOnly: Boolean(tool.readOnly),
           txMode: tool.txMode,
+          sceneEpoch: ctx?.sceneEpoch ?? this.sceneManager?._sceneEpoch,
           workerCapabilities: { transferable: true, typedArrays: true },
         };
         result = await runWithReadOnlyGuard(tool, this.sceneManager, () => tool.handler(args, execCtx));

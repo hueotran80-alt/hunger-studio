@@ -737,17 +737,25 @@ export class TxManager {
     deep = false,
     explicit = false,
     txMode = null,
+    readOnly = false,
     signal = null,
     ownerToken = null,
+    guard = null,
+    sceneEpoch = null,
     targetObjects = null,
     idleTimeoutMs = null,
   } = {}) {
     const resolvedMode = normalizeTxMode(txMode, { deep });
-    if (resolvedMode === 'none') {
-      throw new AgentError('E_PERMISSION', 'Read-only txMode="none" forbids write transactions.', '', 'tx.begin');
+    if (readOnly === true || resolvedMode === 'none') {
+      throw new AgentError('E_PERMISSION', 'Read-only context forbids write transactions.', '', 'tx.begin');
     }
-    if (signal?.aborted) {
-      throw new AgentError('E_CANCELLED', 'Cannot begin transaction on an already aborted signal.', '', 'tx.begin');
+    if (signal?.aborted || guard?.isRevoked?.()) {
+      const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
+      throw new AgentError(code, signal?.reason?.message || 'Cannot begin transaction on an aborted or revoked request.', '', 'tx.begin');
+    }
+    const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;
+    if (sceneEpoch !== null && sceneEpoch !== undefined && curSceneEpoch !== undefined && sceneEpoch !== curSceneEpoch) {
+      throw new AgentError('E_CANCELLED', 'Scene was replaced before transaction start.', '', 'tx.begin');
     }
     if (this.activeOwnerToken && ownerToken && this.activeOwnerToken !== ownerToken && this.open) {
       throw new AgentError('E_TX_CONFLICT', 'Another transaction owner currently holds the scene lock.', 'Wait for the active transaction to finish.', 'tx.begin');
@@ -769,7 +777,9 @@ export class TxManager {
       txMode: resolvedMode,
       rollbackable: resolvedMode !== 'external',
       epoch: this.epoch,
+      sceneEpoch: sceneEpoch ?? curSceneEpoch ?? null,
       ownerToken: this.activeOwnerToken,
+      guard: guard || null,
       signal: signal || null,
       idleTimeoutMs: Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : this._idleTimeoutMs,
       ts: Date.now(),
@@ -829,9 +839,13 @@ export class TxManager {
 
   commit(txId) {
     const tx = this._find(txId, 'tx.commit');
-    if (tx.signal?.aborted || tx.epoch !== this.epoch) {
+    const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;
+    const sceneChanged = tx.sceneEpoch !== null && tx.sceneEpoch !== undefined
+      && curSceneEpoch !== undefined && tx.sceneEpoch !== curSceneEpoch;
+    if (tx.signal?.aborted || tx.guard?.isRevoked?.() || tx.epoch !== this.epoch || sceneChanged) {
+      const code = tx.signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
       this.rollback(tx.txId);
-      throw new AgentError('E_CANCELLED', `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
+      throw new AgentError(code, tx.signal?.reason?.message || `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
     }
     tx._abortOff?.();
     tx._abortOff = null;
@@ -1017,14 +1031,21 @@ export class TxManager {
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 
-  async run(label, fn, { deep = false, txMode = null, signal = null, ownerToken = null, targetObjects = null } = {}) {
-    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'Operation cancelled before transaction start.', '', 'tx.run');
-    const tx = this.begin(label, { deep, txMode, signal, ownerToken, targetObjects });
+  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null } = {}) {
+    if (signal?.aborted || guard?.isRevoked?.()) {
+      const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
+      throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction start.', '', 'tx.run');
+    }
+    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects });
     try {
       const result = await fn(tx);
-      if (signal?.aborted || tx.status !== 'open') {
+      const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;
+      const sceneChanged = tx.sceneEpoch !== null && tx.sceneEpoch !== undefined
+        && curSceneEpoch !== undefined && tx.sceneEpoch !== curSceneEpoch;
+      if (signal?.aborted || guard?.isRevoked?.() || sceneChanged || tx.status !== 'open') {
+        const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
         if (tx.status === 'open') this.rollback(tx.txId);
-        throw new AgentError('E_CANCELLED', 'Operation cancelled before transaction commit.', '', 'tx.run');
+        throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction commit.', '', 'tx.run');
       }
       const info = this.commit(tx.txId);
       return { result, tx: info };

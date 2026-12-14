@@ -9,7 +9,7 @@ import { Engine } from './core/engine.js';
 import { SceneManager } from './core/scene-manager.js';
 import { UnifiedHistoryBus } from './core/history-bus.js';
 import { CommandRegistry } from './core/command-registry.js';
-import { getPolicyByAgentMethod } from './agent/mcp-catalog.js';
+import { syncAgentToolsToRegistry } from './agent/agent-registry-sync.js';
 import { MatCapStudio } from './core/matcap-studio.js';
 import { EnvironmentStudio } from './core/environment-studio.js';
 import { ShadingPopoverUI } from './ui/shading-popover.js';
@@ -1159,58 +1159,11 @@ class BlenderApp {
   }
 
   async _syncAgentToolsToRegistry(agent) {
-    if (!agent || !this.commandRegistry) return;
-    this.commandRegistry.setRuntime({
+    return syncAgentToolsToRegistry({
+      commandRegistry: this.commandRegistry,
       sceneManager: this.sceneManager || null,
-      txManager: agent._tx || null,
       agent,
     });
-    let raw = [];
-    try {
-      if (typeof agent.docs?.all === 'function') {
-        const res = await agent.docs.all();
-        raw = Array.isArray(res) ? res : (Array.isArray(res?.data) ? res.data : []);
-      }
-    } catch (_) { raw = []; }
-    const tools = raw;
-    const resolveMethod = (methodId) => {
-      const parts = String(methodId || '').split('.');
-      let parent = agent;
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        parent = parent?.[parts[i]];
-        if (!parent) return null;
-      }
-      const fn = parent?.[parts[parts.length - 1]];
-      return typeof fn === 'function' ? fn.bind(parent) : null;
-    };
-    for (const def of tools) {
-      if (def?.kind && def.kind !== 'api') continue;
-      const id = def?.toolId || def?.id;
-      if (!id) continue;
-      const fn = resolveMethod(id);
-      if (!fn) continue;
-      const catalogPolicy = getPolicyByAgentMethod(id);
-      const isPublic = def.agentCallable !== false && def.browserOnly !== true && (catalogPolicy ? catalogPolicy.public : true);
-      const isReadOnly = catalogPolicy
-        ? catalogPolicy.readOnly
-        : /^(scene\.tree|scene\.find|scene\.info|observe\.|docs\.|history\.(snapshot|memory)|physics\.status|preferences\.get|community\.list|caps$|camera\.list|uv\.list|material\.(calibrate|validate|listMaps)|anim\.clips|tx\.list)/.test(id);
-      const isDestructive = catalogPolicy ? catalogPolicy.destructive : Boolean(def.requiresConfirm);
-      this.commandRegistry.registerTool({
-        id,
-        description: def.overview || def.summary || def.description || '',
-        params: Array.isArray(def.params) ? def.params : [],
-        public: isPublic,
-        readOnly: isReadOnly && !isDestructive,
-        destructive: isDestructive,
-        requireConfirm: catalogPolicy ? catalogPolicy.requireConfirm : Boolean(def.requiresConfirm),
-        txMode: catalogPolicy ? catalogPolicy.txMode : (isReadOnly ? 'none' : 'shallow'),
-        externalSideEffect: catalogPolicy ? catalogPolicy.externalSideEffect : false,
-        timeoutMs: catalogPolicy ? catalogPolicy.defaultMs : 20000,
-        maxTimeoutMs: catalogPolicy ? catalogPolicy.maxMs : 120000,
-        source: 'agent',
-        handler: (args = []) => (Array.isArray(args) ? fn(...args) : fn(args)),
-      }, { replace: true });
-    }
   }
 
   async _ensureCommandPalette() {

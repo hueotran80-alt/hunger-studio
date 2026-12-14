@@ -9,7 +9,8 @@ import { createAgent } from '../js/agent/agent-api.js';
 import { AgentUI } from '../js/agent/agent-ui.js';
 import { CommandRegistry } from '../js/core/command-registry.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
-import { MCP_CATALOG, getPolicyByAgentMethod } from '../js/agent/mcp-catalog.js';
+import { syncAgentToolsToRegistry } from '../js/agent/agent-registry-sync.js';
+import { MCP_CATALOG } from '../js/agent/mcp-catalog.js';
 import { makeSceneFixture, withDomStubs } from './track4/test_helpers.mjs';
 
 let passed = 0;
@@ -24,7 +25,7 @@ async function test(name, fn) {
   }
 }
 
-async function setupRealStack({ syncHandlerMode = 'execCtx' } = {}) {
+async function setupRealStack() {
   const fx = makeSceneFixture();
   const cube = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
   cube.name = 'InitialCube';
@@ -32,37 +33,7 @@ async function setupRealStack({ syncHandlerMode = 'execCtx' } = {}) {
 
   const agent = await createAgent(fx.app);
   const reg = new CommandRegistry({ sceneManager: fx.sm, txManager: agent._tx, agent });
-  const docs = (await agent.docs.all()).data || [];
-
-  for (const def of docs) {
-    if (def.kind && def.kind !== 'api') continue;
-    const id = def.toolId || def.id;
-    if (!id) continue;
-    const parts = id.split('.');
-    let parent = agent;
-    for (let i = 0; i < parts.length - 1; i += 1) parent = parent?.[parts[i]];
-    const fn = parent?.[parts[parts.length - 1]];
-    if (typeof fn !== 'function') continue;
-    const cp = getPolicyByAgentMethod(id);
-    reg.registerTool({
-      id,
-      description: def.overview || def.summary || '',
-      params: def.params || [],
-      public: def.agentCallable !== false && def.browserOnly !== true && (cp ? cp.public : true),
-      readOnly: cp ? cp.readOnly : /^(scene\.tree|scene\.find|scene\.info|observe\.|docs\.|caps$|camera\.list)/.test(id),
-      destructive: cp ? cp.destructive : Boolean(def.requiresConfirm),
-      requireConfirm: cp ? cp.requireConfirm : Boolean(def.requiresConfirm),
-      txMode: cp ? cp.txMode : 'shallow',
-      externalSideEffect: cp ? cp.externalSideEffect : false,
-      source: 'agent',
-      handler: (args = [], execCtx = null) => {
-        if (syncHandlerMode === 'execCtx' && typeof agent._invokeWithContext === 'function') {
-          return agent._invokeWithContext(id, Array.isArray(args) ? args : [args], execCtx);
-        }
-        return Array.isArray(args) ? fn(...args) : fn(args);
-      },
-    }, { replace: true });
-  }
+  await syncAgentToolsToRegistry({ commandRegistry: reg, sceneManager: fx.sm, agent });
 
   globalThis.window.app = fx.app;
   globalThis.window.sceneManager = fx.sm;

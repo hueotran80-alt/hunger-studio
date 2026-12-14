@@ -96,11 +96,14 @@ export function createAssetTools(ctx) {
     assets.set(assetId, { assetId, textureId, name: texture.name, type, sizeBytes: size, source: file ? 'file' : 'url', url: file ? null : (protocol === 'data:' ? `data:${type}` : String(url)) });
     return { textureId, assetId, size: [image.width, image.height], format: type };
   }
-  async function importImpl(url, opts = {}, file = null, fileURLs = null, isExpired = () => false) {
+  async function importImpl(url, opts = {}, file = null, fileURLs = null, reqCtx = ctx) {
+    const activeCtx = reqCtx || ctx;
     assertArg(typeof url === 'string' && url.length > 0, 'Asset URL must be a string.');
+    activeCtx.assertActive?.();
     const type = infer(file?.name || url, opts.type || 'auto');
     if (['texture', 'hdr', 'exr'].includes(type)) return loadTexture(url, { ...opts, type }, file);
     const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url);
+    activeCtx.assertActive?.();
     const absolute = new URL(url, local).href;
     const base = absolute.startsWith('blob:') ? local.href : new URL('.', absolute).href;
     const manager = managerFor(base, fileURLs);
@@ -131,7 +134,7 @@ export function createAssetTools(ctx) {
       if (Array.isArray(opts.scale)) object.scale.fromArray(opts.scale); else object.scale.setScalar(opts.scale);
     }
     const name = opts.name || file?.name?.replace(/\.[^.]+$/, '') || new URL(url, local).pathname.split('/').pop().replace(/\.[^.]+$/, '') || 'Imported_Model';
-    const result = await ctx.mutate('Import asset', () => {
+    const result = await activeCtx.mutate('Import asset', () => {
       let importedCount = 0;
       object.traverse(() => { importedCount++; });
       if (ctx.scan().length + importedCount > 5000) throw new AgentError('E_TOO_LARGE', 'Scene object limit reached.');
@@ -153,8 +156,8 @@ export function createAssetTools(ctx) {
     return result;
   }
   return {
-    importURL: (url, opts = {}) => importImpl(url, opts),
-    async importFiles(files) {
+    importURL: (url, opts = {}, reqCtx = ctx) => importImpl(url, opts, null, null, reqCtx),
+    async importFiles(files, reqCtx = ctx) {
       const list = Array.from(files || []);
       assertArg(list.length > 0 && list.every(f => f instanceof File), 'Pass File[] or FileList.');
       assertArg(list.reduce((n, f) => n + f.size, 0) <= MAX_BYTES, 'Upload batch exceeds 50MB.');
@@ -163,19 +166,21 @@ export function createAssetTools(ctx) {
         const results = [];
         for (const file of list) {
           if (!/\.(glb|gltf|fbx|obj|stl|ply|hdr|exr|png|jpe?g|webp)$/i.test(file.name)) continue;
-          results.push(await importImpl(urls.get(file.name), {}, file, urls));
+          results.push(await importImpl(urls.get(file.name), {}, file, urls, reqCtx));
         }
         return results;
       } finally { urls.forEach(u => URL.revokeObjectURL(u)); }
     },
     loadTexture: (source, opts = {}) => source instanceof File ? loadTexture(source.name, opts, source) : loadTexture(source, { ...opts, type: opts.type || 'texture' }),
     list: () => [...assets.values()].filter(a => !a.agentId || ctx.scan().some(o => o.userData.agentId === a.agentId)).sort((a, b) => a.assetId.localeCompare(b.assetId, undefined, { numeric: true })),
-    async delete(assetId, opts = {}) {
+    async delete(assetId, opts = {}, reqCtx = ctx) {
+      const activeCtx = reqCtx || ctx;
       const a = assets.get(assetId);
       if (!a) throw new AgentError('E_NOT_FOUND', `Asset ${assetId} not found.`);
-      await ctx.requireConfirm('Delete asset', a.name, opts);
-      if (a.agentId) await ctx.mutate('Delete asset', () => ctx.detach(ctx.node(a.agentId)));
+      await activeCtx.requireConfirm('Delete asset', a.name, opts);
+      if (a.agentId) await activeCtx.mutate('Delete asset', () => ctx.detach(ctx.node(a.agentId)));
       else if (a.textureId) {
+        activeCtx.assertActive?.();
         const tex = ctx.textures.get(a.textureId);
         if (ctx.scan().some(o => ctx.materialsOf(o).some(m => Object.values(m).includes(tex)))) throw new AgentError('E_PERMISSION', 'Texture is still assigned to a scene material.', 'Remove its material maps first.');
         tex?.dispose(); ctx.textures.delete(a.textureId);

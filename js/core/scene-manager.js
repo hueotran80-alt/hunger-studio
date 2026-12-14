@@ -2445,6 +2445,7 @@ export class SceneManager extends EventEmitter {
    * Resets activeSelection = null, ID counters, undo/redo history, Outliner, and Timeline tracks.
    */
   clearScene() {
+    this._sceneEpoch = (this._sceneEpoch || 1) + 1;
     const ctx = this._createDisposeContext({ clearingScene: true });
 
     // 1. Clear selection

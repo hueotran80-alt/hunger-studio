@@ -610,7 +610,8 @@ export class AgentUI {
   }
 
   /** User-facing confirmation; only a trusted (real) click resolves `true`. */
-  confirm({ title = 'Confirm', message = '', danger = false, timeoutMs = 120000 } = {}) {
+  confirm({ title = 'Confirm', message = '', danger = false, timeoutMs = 120000, signal = null } = {}) {
+    if (signal?.aborted) return Promise.resolve(false);
     if (this.autoConfirm && !danger) return Promise.resolve(true);
     if (this.autoConfirm && danger && this.autoConfirmDanger) return Promise.resolve(true);
     return new Promise(resolve => {
@@ -630,14 +631,22 @@ export class AgentUI {
       root.querySelector('.agent-confirm-title').textContent = title;
       root.querySelector('.agent-confirm-msg').textContent = message;
       let done = false;
+      let onSignalAbort = null;
       const finish = (val) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (signal && onSignalAbort) {
+          try { signal.removeEventListener('abort', onSignalAbort); } catch (_) {}
+        }
         root.remove();
         this.ctx.log.push({ level: 'info', source: 'agent', message: `confirm "${title}" -> ${val ? 'allowed' : 'denied'}` });
         resolve(val);
       };
+      if (signal && typeof signal.addEventListener === 'function') {
+        onSignalAbort = () => finish(false);
+        signal.addEventListener('abort', onSignalAbort, { once: true });
+      }
       root.querySelector('.agent-confirm-allow').addEventListener('click', (e) => {
         if (!e.isTrusted) return;
         if (root.querySelector('.agent-confirm-auto input').checked) {

@@ -17,11 +17,16 @@ export const PYTHON_BIN = process.env.PYTHON
 export async function withDomStubs(fn) {
   const keys = ['window', 'document', 'MutationObserver', 'addEventListener', 'removeEventListener', 'dispatchEvent'];
   const prev = Object.fromEntries(keys.map((k) => [k, globalThis[k]]));
-  const el = () => ({
-    id: '', style: {}, dataset: {}, value: '', textContent: '', innerHTML: '',
-    classList: { add() {}, remove() {}, contains: () => false },
-    setAttribute() {}, appendChild() {}, remove() {}, addEventListener() {}, removeEventListener() {},
-  });
+  const el = () => {
+    const node = {
+      id: '', style: {}, dataset: {}, value: '', textContent: '', innerHTML: '',
+      classList: { add() {}, remove() {}, contains: () => false },
+      setAttribute() {}, appendChild() {}, remove() {}, addEventListener() {}, removeEventListener() {}, focus() {},
+      querySelector: () => node,
+      querySelectorAll: () => [],
+    };
+    return node;
+  };
   globalThis.window = globalThis;
   globalThis.addEventListener = () => {};
   globalThis.removeEventListener = () => {};
