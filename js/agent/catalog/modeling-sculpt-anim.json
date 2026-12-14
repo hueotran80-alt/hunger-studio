@@ -1,0 +1,163 @@
+[
+  {
+    "name": "studio_history_inspect",
+    "domain": "history",
+    "description": "Inspect the Studio undo/redo history stack and memory snapshot.",
+    "inputSchema": { "type": "object", "properties": {} },
+    "target": { "kind": "agent", "methods": ["history.snapshot"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_history_jump",
+    "domain": "history",
+    "description": "Navigate or clear the Studio history stack (jump, undo, redo, or clear).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["jump", "undo", "redo", "clear"], "default": "jump" },
+        "index": { "type": "integer", "description": "Target history index when action is jump", "default": -1 }
+      }
+    },
+    "target": { "kind": "agent", "methods": ["undo", "redo", "history.jumpTo", "history.clear"], "destructiveMethods": ["history.clear"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 30000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_TX_CONFLICT", "E_CONFIRM_REQUIRED", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_animation_control",
+    "domain": "animation",
+    "description": "Control timeline or character animation playback (clips, play, pause, stop, seek).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["clips", "play", "pause", "stop", "seek"], "default": "clips" },
+        "clip": { "type": "string", "description": "Clip ID or name for play", "default": "" },
+        "time": { "type": "number", "description": "Seek time in seconds", "default": 0.0 },
+        "loop": { "type": "boolean", "description": "Loop playback", "default": true },
+        "agent_id": { "type": "string", "description": "Optional target object agentId", "default": "" }
+      }
+    },
+    "target": { "kind": "agent", "methods": ["anim.clips", "anim.play", "anim.pause", "anim.stop", "anim.seek"], "readOnlyMethods": ["anim.clips"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_uv_unwrap",
+    "domain": "uv",
+    "description": "Inspect, unwrap, project, or pack UVs for a mesh (smart, cube, pack, or list).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "agent_id": { "type": "string", "description": "Mesh agentId" },
+        "method": { "type": "string", "description": "UV operation (smart, cube, pack, list)", "default": "smart" },
+        "options": { "type": "object", "description": "UV operation options", "default": {} }
+      },
+      "required": ["agent_id"]
+    },
+    "target": { "kind": "agent", "methods": ["uv.list", "uv.pack", "uv.project", "uv.unwrap"], "readOnlyMethods": ["uv.list"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_physics_control",
+    "domain": "physics",
+    "description": "Inspect, configure, bind rigid bodies, or step/bake Rapier physics (status, configure, set_body, step).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["status", "configure", "set_body", "step"], "default": "status" },
+        "agent_id": { "type": "string", "description": "Target object agentId for set_body", "default": "" },
+        "config": { "type": "object", "description": "Physics world or rigid body configuration", "default": {} },
+        "frames": { "type": "integer", "description": "Number of simulation frames to step", "default": 30 },
+        "bake": { "type": "boolean", "description": "Bake stepped simulation to timeline keyframes", "default": false }
+      }
+    },
+    "target": { "kind": "agent", "methods": ["physics.status", "physics.configure", "physics.setBody", "physics.step"], "readOnlyMethods": ["physics.status"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_sculpt_control",
+    "domain": "sculpt",
+    "description": "Run Sculpt Mode 2.0 & Rust WASM operations (enter, exit, build_clay, fuse_meshes, voxel_remesh, subdivide, smooth_mesh, remove_islands, diagnose, stroke_batch, stroke_paths, guided_pass, shrinkwrap).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["enter", "exit", "build_clay", "fuse_meshes", "voxel_remesh", "subdivide", "smooth_mesh", "remove_islands", "diagnose", "stroke_batch", "stroke_paths", "guided_pass", "shrinkwrap"],
+          "default": "diagnose"
+        },
+        "agent_id": { "type": "string", "default": "" },
+        "target_id": { "type": "string", "default": "" },
+        "agent_ids": { "type": "array", "items": { "type": "string" } },
+        "primitives": { "type": "array" },
+        "balls": { "type": "array" },
+        "strokes": { "type": "array" },
+        "paths": { "type": "array" },
+        "options": { "type": "object", "additionalProperties": true }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "target": {
+      "kind": "agent",
+      "methods": ["sculpt.enter", "sculpt.exit", "sculpt.buildClay", "sculpt.buildClayFromBalls", "sculpt.fuseMeshes", "sculpt.voxelRemesh", "sculpt.subdivide", "sculpt.smoothMesh", "sculpt.removeIslands", "sculpt.diagnose", "sculpt.strokeBatch", "sculpt.strokePaths", "sculpt.guidedPass", "sculpt.shrinkwrap"],
+      "readOnlyMethods": ["sculpt.diagnose"]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 90000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_paint_control",
+    "domain": "paint",
+    "description": "Run 3D Vertex Polypaint tools (curvature_tint, stroke_paths, dirty_vertex_colors, project_guide_colors).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["curvature_tint", "stroke_paths", "dirty_vertex_colors", "project_guide_colors"], "default": "curvature_tint" },
+        "agent_id": { "type": "string", "default": "" },
+        "paths": { "type": "array" },
+        "options": { "type": "object", "additionalProperties": true }
+      },
+      "required": ["agent_id"],
+      "additionalProperties": false
+    },
+    "target": { "kind": "agent", "methods": ["paint.curvatureTint", "paint.strokePaths", "paint.dirtyVertexColors", "paint.projectGuideColors"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_inspect_visual",
+    "domain": "inspect",
+    "description": "Capture an auto-framed multi-angle visual QA sheet (sculpt_qa, closeup, turnaround, compare_ref) with Clay/Normal MatCap + Wireframe overlays, optional Silhouette IoU diff map, and mesh topology diagnostics.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "preset": { "type": "string", "enum": ["sculpt_qa", "closeup", "turnaround", "compare_ref"], "default": "sculpt_qa" },
+        "agent_id": { "type": "string", "default": "" },
+        "targets": { "type": "array" },
+        "ref_image_url": { "type": "string", "default": "" },
+        "ref_azimuth": { "type": "number", "default": 0 },
+        "ref_elevation": { "type": "number", "default": 4 },
+        "shading": { "type": "string", "enum": ["shaded", "clay", "red-wax", "normal", "normal_wire"], "default": "shaded" },
+        "include_diagnostics": { "type": "boolean", "default": true },
+        "width": { "type": "integer", "minimum": 512, "maximum": 2560 },
+        "height": { "type": "integer", "minimum": 512, "maximum": 2048 }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "target": { "kind": "agent", "methods": ["observe.inspectSheet"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": true },
+    "timeout": { "defaultMs": 90000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "image+text", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+  }
+]

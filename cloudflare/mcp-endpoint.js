@@ -11,6 +11,8 @@
  *     - Exposes all 28 Hunger 3D Studio MCP tools directly over HTTPS!
  */
 
+import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
+
 const SAFE_SESSION_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const PROXY_ALLOWLIST = new Set([
   'dl.polyhaven.org',
@@ -211,360 +213,7 @@ function buildExportCommand(params = {}) {
   };
 }
 
-export const MCP_TOOLS = Object.freeze([
-  {
-    name: 'studio_agent_call',
-    description: 'Call a public window.agent method (e.g. scene.tree, object.create, camera.frame) with positional args.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        method: { type: 'string', description: 'Dotted agent method name, e.g. "scene.tree"' },
-        args: { type: 'array', items: {}, description: 'Positional arguments array', default: [] },
-      },
-      required: ['method'],
-    },
-  },
-  {
-    name: 'studio_list_agent_tools',
-    description: 'Discover available window.agent tools and capability contracts, or search docs by keyword.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Optional keyword to search docs.search; empty returns caps summary', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_execute_dsl',
-    description: 'Execute JavaScript 3D modeling DSL code in the live Hunger 3D Studio viewport.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        code: { type: 'string', description: 'JavaScript code using studio.* DSL and THREE' },
-      },
-      required: ['code'],
-    },
-  },
-  {
-    name: 'studio_generate_3d',
-    description: 'Prompt Hunger AI Copilot to generate or modify a 3D scene from natural language.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        prompt: { type: 'string', description: 'Natural language 3D modeling instruction' },
-      },
-      required: ['prompt'],
-    },
-  },
-  {
-    name: 'studio_get_scene',
-    description: 'Inspect all active 3D meshes, hierarchy, polygon/vertex counts, materials, transforms, and selection.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_capture_viewport',
-    description: 'Capture a PNG screenshot of the live 3D viewport in Hunger 3D Studio.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        save_path: { type: 'string', description: 'Optional local file path hint (ignored in remote mode)', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_export_model',
-    description: 'Export the active 3D scene as GLB, GLTF, OBJ, STL, PLY, or JSON with optional compression.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        format: { type: 'string', enum: ['glb', 'gltf', 'obj', 'stl', 'ply', 'json'], default: 'glb' },
-        save_path: { type: 'string', description: 'Optional local file path hint (ignored in remote mode)', default: '' },
-        compression: { type: 'string', description: 'Compression mode (none, meshopt, draco, webp)', default: 'none' },
-        webp_quality: { type: 'number', description: 'WebP texture quality (0..1)', default: 0.85 },
-        max_texture_size: { type: 'integer', description: 'Maximum texture size in pixels', default: 1024 },
-      },
-    },
-  },
-  {
-    name: 'studio_select_object',
-    description: 'Select a specific 3D object by its name or ID in the Hunger viewport.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        name: { type: 'string', description: 'Object name or UUID' },
-      },
-      required: ['name'],
-    },
-  },
-  {
-    name: 'studio_clear_scene',
-    description: 'Clear all objects and reset the 3D scene in Hunger 3D Studio.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_material_catalog',
-    description: 'Return the versioned Hunger PBR archetype catalog and provenance notes.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_material_calibrate',
-    description: 'Normalize a PBR spec without changing the scene; returns scalar, color-space and capability issues.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        spec: { type: 'object', description: 'PBR specification object' },
-        options: { type: 'object', description: 'Calibration options', default: {} },
-      },
-      required: ['spec'],
-    },
-  },
-  {
-    name: 'studio_material_apply',
-    description: 'Apply a calibrated archetype or full PBR spec to a mesh in one undoable agent transaction.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        archetype: { type: 'string', description: 'PBR archetype ID from studio_material_catalog', default: '' },
-        finish: { type: 'string', description: 'Archetype finish variant', default: '' },
-        spec: { type: 'object', description: 'PBR spec or archetype overrides' },
-        slot_index: { type: 'integer', description: 'Optional zero-based material slot index' },
-        options: { type: 'object', description: 'Apply options (materialName, albedoPolicy, etc.)' },
-      },
-      required: ['target'],
-    },
-  },
-  {
-    name: 'studio_material_validate',
-    description: 'Validate a live mesh material, including color spaces, UVs, physical layers and texture budgets.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        options: { type: 'object', description: 'Validation options', default: {} },
-      },
-      required: ['target'],
-    },
-  },
-  {
-    name: 'studio_material_ingest',
-    description: 'Attach baseColor/normal/roughness/metalness/ao/emissive/height textures in one undoable transaction.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        maps: { type: 'object', description: 'Map of PBR slot names to textureIds' },
-        options: { type: 'object', description: 'Ingest options (normalConvention, roughnessMode, uvChannel, etc.)', default: {} },
-      },
-      required: ['target', 'maps'],
-    },
-  },
-  {
-    name: 'studio_material_set',
-    description: 'Update live PBR material properties (including thickness and thinWalled) on a mesh.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        patch: { type: 'object', description: 'PBR property patch object' },
-      },
-      required: ['target', 'patch'],
-    },
-  },
-  {
-    name: 'studio_camera_list',
-    description: 'List all scene cameras with active/view state, world position, optics and clip planes.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_camera_create',
-    description: 'Create a scene camera object with physical lens, sensor, shift, DOF and clip settings.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        options: { type: 'object', description: 'Camera creation options', default: {} },
-      },
-    },
-  },
-  {
-    name: 'studio_camera_frame',
-    description: 'Position and aim a scene camera to frame target objects or current selection.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agent_id: { type: 'string', description: 'Camera agentId' },
-        target_ids: { type: 'array', items: { type: 'string' }, description: 'Target object agentIds', default: [] },
-        options: { type: 'object', description: 'Framing options (fillRatio, padding)', default: {} },
-      },
-      required: ['agent_id'],
-    },
-  },
-  {
-    name: 'studio_render_pathtrace',
-    description: 'Render a Cycles-style path-traced frame (WebGPU or Rust CPU WASM) and return PNG + metadata.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        samples: { type: 'integer', description: 'Samples per pixel', default: 32 },
-        width: { type: 'integer', description: 'Optional render width in px (0 = viewport)', default: 0 },
-        height: { type: 'integer', description: 'Optional render height in px (0 = viewport)', default: 0 },
-        scale: { type: 'number', description: 'Resolution scale when width/height are 0', default: 0.5 },
-        denoise: { type: 'boolean', description: 'Enable path-trace denoising', default: true },
-        engine: { type: 'string', description: 'Path tracing engine (auto, webgpu, rust)', default: 'auto' },
-        tonemap: { type: 'string', description: 'Tonemapper (auto, agx, aces, neutral, linear)', default: 'auto' },
-        save_path: { type: 'string', description: 'Optional local file path hint (ignored in remote mode)', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_set_lookdev',
-    description: 'Configure viewport shading mode and/or Look-Dev raster preset, false color, and fast orbit.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        shading_mode: { type: 'string', description: 'Shading mode (wireframe, solid, material, rendered)', default: '' },
-        raster_preset: { type: 'string', description: 'Look-Dev quality preset (fast, studio, cinematic)', default: '' },
-        false_color: { type: 'boolean', description: 'Toggle false-color exposure view' },
-        fast_orbit: { type: 'boolean', description: 'Toggle fast orbit viewport LOD' },
-      },
-    },
-  },
-  {
-    name: 'studio_history_inspect',
-    description: 'Inspect the Studio undo/redo history stack and memory snapshot.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_history_jump',
-    description: 'Navigate or clear the Studio history stack (jump, undo, redo, or clear).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['jump', 'undo', 'redo', 'clear'], default: 'jump' },
-        index: { type: 'integer', description: 'Target history index when action is jump', default: -1 },
-      },
-    },
-  },
-  {
-    name: 'studio_animation_control',
-    description: 'Control timeline or character animation playback (clips, play, pause, stop, seek).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['clips', 'play', 'pause', 'stop', 'seek'], default: 'clips' },
-        clip: { type: 'string', description: 'Clip ID or name for play', default: '' },
-        time: { type: 'number', description: 'Seek time in seconds', default: 0.0 },
-        loop: { type: 'boolean', description: 'Loop playback', default: true },
-        agent_id: { type: 'string', description: 'Optional target object agentId', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_uv_unwrap',
-    description: 'Inspect, unwrap, project, or pack UVs for a mesh (smart, cube, pack, or list).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agent_id: { type: 'string', description: 'Mesh agentId' },
-        method: { type: 'string', description: 'UV operation (smart, cube, pack, list)', default: 'smart' },
-        options: { type: 'object', description: 'UV operation options', default: {} },
-      },
-      required: ['agent_id'],
-    },
-  },
-  {
-    name: 'studio_physics_control',
-    description: 'Inspect, configure, bind rigid bodies, or step/bake Rapier physics (status, configure, set_body, step).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['status', 'configure', 'set_body', 'step'], default: 'status' },
-        agent_id: { type: 'string', description: 'Target object agentId for set_body', default: '' },
-        config: { type: 'object', description: 'Physics world or rigid body configuration', default: {} },
-        frames: { type: 'integer', description: 'Number of simulation frames to step', default: 30 },
-        bake: { type: 'boolean', description: 'Bake stepped simulation to timeline keyframes', default: false },
-      },
-    },
-  },
-  {
-    name: 'studio_preferences',
-    description: 'Get or update Studio user preferences (get or update).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['get', 'update'], default: 'get' },
-        patch: { type: 'object', description: 'Preferences patch object when action is update' },
-      },
-    },
-  },
-  {
-    name: 'studio_community_list',
-    description: 'Browse or search published Hunger 3D Studio community scenes and assets.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        category: { type: 'string', description: 'Category filter', default: 'all' },
-        query: { type: 'string', description: 'Search keyword', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_sculpt_control',
-    description: 'Run Sculpt Mode 2.0 & Rust WASM operations (enter, exit, build_clay, fuse_meshes, voxel_remesh, subdivide, smooth_mesh, remove_islands, diagnose, stroke_batch, stroke_paths, guided_pass, shrinkwrap).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['enter', 'exit', 'build_clay', 'fuse_meshes', 'voxel_remesh', 'subdivide', 'smooth_mesh', 'remove_islands', 'diagnose', 'stroke_batch', 'stroke_paths', 'guided_pass', 'shrinkwrap'], default: 'diagnose' },
-        agent_id: { type: 'string', default: '' },
-        target_id: { type: 'string', default: '' },
-        agent_ids: { type: 'array', items: { type: 'string' } },
-        primitives: { type: 'array' },
-        balls: { type: 'array' },
-        strokes: { type: 'array' },
-        paths: { type: 'array' },
-        options: { type: 'object', additionalProperties: true },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'studio_paint_control',
-    description: 'Run 3D Vertex Polypaint tools (curvature_tint, stroke_paths, dirty_vertex_colors, project_guide_colors).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['curvature_tint', 'stroke_paths', 'dirty_vertex_colors', 'project_guide_colors'], default: 'curvature_tint' },
-        agent_id: { type: 'string', default: '' },
-        paths: { type: 'array' },
-        options: { type: 'object', additionalProperties: true },
-      },
-      required: ['agent_id'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'studio_inspect_visual',
-    description: 'Capture an auto-framed multi-angle visual QA sheet (sculpt_qa, closeup, turnaround, compare_ref) with Clay/Normal MatCap + Wireframe overlays, optional Silhouette IoU diff map, and mesh topology diagnostics.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        preset: { type: 'string', enum: ['sculpt_qa', 'closeup', 'turnaround', 'compare_ref'], default: 'sculpt_qa' },
-        agent_id: { type: 'string', default: '' },
-        targets: { type: 'array' },
-        ref_image_url: { type: 'string', default: '' },
-        ref_azimuth: { type: 'number', default: 0 },
-        ref_elevation: { type: 'number', default: 4 },
-        shading: { type: 'string', enum: ['shaded', 'clay', 'red-wax', 'normal', 'normal_wire'], default: 'shaded' },
-        include_diagnostics: { type: 'boolean', default: true },
-        width: { type: 'integer', minimum: 512, maximum: 2560 },
-        height: { type: 'integer', minimum: 512, maximum: 2048 },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-]);
+export const MCP_TOOLS = toMcpToolDefinitions();
 
 function extractSessionAndToken(request, url) {
   const rawSession = (
@@ -778,6 +427,10 @@ export async function handleBridgeRoute(request, env, url) {
 
   if (!commandPayload) return null;
 
+  commandPayload.timeoutMs = resolveToolTimeoutMs(
+    commandPayload.method || commandPayload.action,
+    commandPayload.timeoutMs,
+  );
   const { status, data } = await dispatchBridgeCommand(env, sessionId, token, commandPayload);
   return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 }
@@ -1309,6 +962,11 @@ export async function handleMcpEndpoint(request, env, url) {
     return toolArgError('E_INVALID_ARG', err?.message || 'Invalid tool arguments.');
   }
 
+  const toolContract = getToolContract(toolName);
+  commandPayload.timeoutMs = resolveToolTimeoutMs(
+    toolName === 'studio_agent_call' ? commandPayload.method : toolName,
+    commandPayload.timeoutMs ?? toolContract?.timeout?.defaultMs,
+  );
   const { status, data } = await dispatchBridgeCommand(env, sessionId, token, commandPayload);
 
   if (toolName === 'studio_render_pathtrace') {

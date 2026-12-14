@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import {
+  MCP_CATALOG,
+  MCP_TOOL_MAP,
+  ALLOWED_TX_MODES,
+  toMcpToolDefinitions,
+  getToolContract,
+  getPolicyByAgentMethod,
+  resolveToolTimeoutMs,
+  validateCatalogEntries,
+} from '../js/agent/mcp-catalog.js';
+import { MCP_TOOLS } from '../cloudflare/mcp-endpoint.js';
+import { API_TOOL_DEFS } from '../js/agent/agent-manifest.js';
+import { ROOT, runPythonJson } from './track4/test_helpers.mjs';
+
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`ok   ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`FAIL ${name}\n${err?.stack || err}`);
+    process.exitCode = 1;
+  }
+}
+
+await test('Catalog JSON chunks stay <= 500 lines and contain exact 30 valid unique tools', () => {
+  const dir = path.join(ROOT, 'js/agent/catalog');
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+  assert.deepEqual(files, ['core.json', 'material-render.json', 'modeling-sculpt-anim.json']);
+  for (const f of files) {
+    const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
+    assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
+  }
+  assert.equal(MCP_CATALOG.length, 30);
+  assert.equal(MCP_TOOL_MAP.size, 30);
+  assert.equal(MCP_TOOLS.length, 30);
+  assert.deepEqual(MCP_TOOLS.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
+  assert.deepEqual(toMcpToolDefinitions().map((t) => t.name), MCP_CATALOG.map((t) => t.name));
+});
+
+await test('Python studio_mcp and Cloudflare Edge consume identical shared JSON catalog', () => {
+  const py = runPythonJson(`
+import json, studio_mcp
+fast_names = [t.name for t in studio_mcp.mcp._tool_manager.list_tools()]
+print(json.dumps({
+    "catalogNames": [e["name"] for e in studio_mcp.MCP_CATALOG],
+    "fastNames": fast_names,
+    "pathtraceTimeout": studio_mcp.get_tool_timeout_ms("studio_render_pathtrace"),
+    "cappedTimeout": studio_mcp.get_tool_timeout_ms("studio_render_pathtrace", 999999),
+    "clearTimeout": studio_mcp.get_tool_timeout_ms("studio_clear_scene"),
+    "txModes": sorted(list({e["policy"]["txMode"] for e in studio_mcp.MCP_CATALOG})),
+}))
+`);
+  assert.deepEqual(py.catalogNames, MCP_CATALOG.map((t) => t.name));
+  assert.deepEqual([...py.fastNames].sort(), MCP_CATALOG.map((t) => t.name).sort());
+  assert.equal(py.pathtraceTimeout, resolveToolTimeoutMs('studio_render_pathtrace'));
+  assert.equal(py.cappedTimeout, 120000);
+  assert.equal(py.clearTimeout, resolveToolTimeoutMs('studio_clear_scene'));
+  for (const m of py.txModes) assert.ok(ALLOWED_TX_MODES.includes(m));
+});
+
+await test('Mapped agent methods in catalog exist in AgentManifest and resolve consistent policies', () => {
+  const manifestIds = new Set(API_TOOL_DEFS.map((d) => d.id));
+  const missing = [];
+  for (const entry of MCP_CATALOG) {
+    for (const method of entry.target?.methods || []) {
+      if (!manifestIds.has(method)) missing.push(`${entry.name} -> ${method}`);
+      const policy = getPolicyByAgentMethod(method);
+      assert.ok(policy, `Missing method policy for ${method}`);
+      assert.ok(policy.maxMs <= 120000);
+    }
+  }
+  assert.deepEqual(missing, [], `Missing handlers in agent-manifest.js: ${missing.join(', ')}`);
+
+  assert.equal(getToolContract('studio_clear_scene')?.policy.requireConfirm, true);
+  assert.equal(getToolContract('studio_get_scene')?.policy.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('history.clear')?.destructive, true);
+  assert.equal(getPolicyByAgentMethod('sculpt.diagnose')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('sculpt.voxelRemesh')?.readOnly, false);
+});
+
+await test('Negative controls: duplicate ID, bad txMode, timeout > 120000, missing target throw', () => {
+  const valid = structuredClone(MCP_CATALOG[0]);
+  assert.throws(() => validateCatalogEntries([valid, valid]), /Duplicate tool name/);
+
+  const badTx = structuredClone(MCP_CATALOG[0]);
+  badTx.policy.txMode = 'yolo';
+  assert.throws(() => validateCatalogEntries([badTx]), /invalid txMode/);
+
+  const badMax = structuredClone(MCP_CATALOG[0]);
+  badMax.timeout.maxMs = 999999;
+  assert.throws(() => validateCatalogEntries([badMax]), /invalid timeout bounds/);
+
+  const noTarget = structuredClone(MCP_CATALOG[0]);
+  delete noTarget.target;
+  assert.throws(() => validateCatalogEntries([noTarget]), /missing target definition/);
+});
+
+console.log(`\nALL ${passed} TRACK 4.1.1 SHARED CATALOG CHECKS PASSED`);

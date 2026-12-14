@@ -39,6 +39,68 @@ DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080"
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
 WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 PBR_CATALOG_PATH = os.path.join(WORKSPACE_ROOT, '.agents', 'skills', 'hunger-surface-pbr', 'references', 'pbr-archetypes.json')
+MCP_CATALOG_DIR = os.path.join(WORKSPACE_ROOT, "js", "agent", "catalog")
+MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json")
+ALLOWED_TX_MODES = frozenset(("none", "shallow", "deep", "delta", "staged", "external", "dynamic"))
+
+
+def _load_shared_mcp_catalog():
+    entries = []
+    seen = set()
+    for rel in MCP_CATALOG_FILES:
+        file_path = os.path.join(MCP_CATALOG_DIR, rel)
+        with open(file_path, "r", encoding="utf-8") as handle:
+            chunk = json.load(handle)
+        if not isinstance(chunk, list) or not chunk:
+            raise ValueError(f"Invalid MCP catalog chunk: {rel}")
+        for item in chunk:
+            name = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
+            if not name:
+                raise ValueError(f"Catalog entry in {rel} missing tool name.")
+            if name in seen:
+                raise ValueError(f"Duplicate MCP tool name in catalog: {name}")
+            seen.add(name)
+            policy = item.get("policy") or {}
+            if policy.get("txMode") not in ALLOWED_TX_MODES:
+                raise ValueError(f"Tool '{name}' has invalid txMode: {policy.get('txMode')}")
+            timeout = item.get("timeout") or {}
+            def_ms, max_ms = int(timeout.get("defaultMs", 0)), int(timeout.get("maxMs", 0))
+            if def_ms < 1000 or max_ms > 120000 or def_ms > max_ms:
+                raise ValueError(f"Tool '{name}' has invalid timeout bounds ({def_ms}/{max_ms})")
+            entries.append(item)
+    return entries
+
+
+MCP_CATALOG = _load_shared_mcp_catalog()
+MCP_TOOL_MAP = {entry["name"]: entry for entry in MCP_CATALOG}
+_METHOD_TIMEOUT_MAP = {}
+for _entry in MCP_CATALOG:
+    _t = _entry.get("timeout") or {}
+    for _m in (_entry.get("target") or {}).get("methods") or []:
+        _METHOD_TIMEOUT_MAP[_m] = (int(_t.get("defaultMs", 20000)), int(_t.get("maxMs", 120000)))
+
+
+def get_tool_timeout_ms(name_or_method: str, requested_ms=None) -> int:
+    clean = str(name_or_method or "").strip()
+    if clean.startswith("agent."):
+        clean = clean[len("agent."):]
+    contract = MCP_TOOL_MAP.get(clean)
+    if contract:
+        def_ms = int(contract["timeout"]["defaultMs"])
+        max_ms = int(contract["timeout"]["maxMs"])
+    else:
+        def_ms, max_ms = _METHOD_TIMEOUT_MAP.get(clean, (20000, 120000))
+    if requested_ms is None:
+        return def_ms
+    try:
+        val = int(round(float(requested_ms)))
+    except (TypeError, ValueError):
+        return def_ms
+    if val <= 0:
+        return def_ms
+    return max(1000, min(max_ms, val))
+
+
 mcp = MCPServer("hunger-studio")
 
 
