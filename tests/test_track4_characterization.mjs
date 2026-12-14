@@ -11,6 +11,7 @@ import {
 } from '../js/agent/agent-sculpt.js';
 import { RapidStudio } from '../js/scripting/rapid-api.js';
 import { TxManager, IdRegistry, LogBuffer, EventBus } from '../js/agent/agent-core.js';
+import { createMutationGuard } from '../js/core/mutation-guard.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
 import { ROOT, withDomStubs, makeSceneFixture } from './track4/test_helpers.mjs';
@@ -185,15 +186,21 @@ await test('Characterization 4: TxManager deep:false vs deep:true buffer rollbac
   tx.rollback(deepTx.txId);
   assert.equal(geom.attributes.position.array[0], 0.5, 'deep:true restores in-place TypedArray buffer');
 
-  const asyncTx = tx.begin('async_late', { deep: false });
-  const pendingAsync = Promise.resolve().then(() => { mesh.position.y = 99; });
-  tx.rollback(asyncTx.txId);
+  const ac = new AbortController();
+  const guard = createMutationGuard({ txManager: tx, signal: ac.signal, label: 'async_late' });
+  tx.begin('async_late', { deep: false, signal: ac.signal, ownerToken: guard.ownerToken });
+  mesh.position.y = 12;
+  const pendingAsync = Promise.resolve().then(() => {
+    try { guard.guard(() => { mesh.position.y = 99; }); } catch {}
+  });
+  ac.abort('cancelled');
   assert.equal(mesh.position.y, 0);
   await pendingAsync;
-  assert.equal(mesh.position.y, 99, 'baseline lacks abort/revocation guard for callbacks firing after rollback');
+  assert.equal(mesh.position.y, 0, 'abort/revocation guard blocks callbacks firing after rollback');
+  guard.dispose();
 
   const ex1 = tx.begin('explicit_1', { explicit: true });
-  assert.ok(tx._idleTimer !== null, 'explicit transaction arms 120s idle auto-commit timer');
+  assert.ok(tx._idleTimer !== null, 'explicit transaction arms 120s idle auto-rollback timer');
   assert.throws(() => tx.begin('explicit_2', { explicit: true }), (e) => e?.code === 'E_TX_CONFLICT');
   tx.rollback(ex1.txId);
   geom.dispose();

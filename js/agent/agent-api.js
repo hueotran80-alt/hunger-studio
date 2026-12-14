@@ -68,11 +68,13 @@ export async function createAgent(app) {
     if (app.currentShadingMode === 'material' || app.currentShadingMode === 'rendered') o.material = m;
   };
   ctx.changed = () => { app.engine?.markShadowDirty?.(); app.engine?.requestRender?.(); window.dispatchEvent(new Event('blender:geometryChanged')); sm.emit('hierarchyChanged'); };
-  ctx.mutate = async (label, fn, { deep = false } = {}) => {
-    if (busy) throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
+  ctx.mutate = async (label, fn, { deep = false, txMode = null, ownerToken = null, signal = null, targetObjects = null } = {}) => {
+    const sameOwner = Boolean(ownerToken && tx.activeOwnerToken && ownerToken === tx.activeOwnerToken);
+    if (busy && !sameOwner) throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
+    const tookBusy = !busy;
     busy = true;
-    try { return (await tx.run(label, fn, { deep })).result; }
-    finally { busy = false; }
+    try { return (await tx.run(label, fn, { deep, txMode, ownerToken, signal, targetObjects })).result; }
+    finally { if (tookBusy) busy = false; }
   };
   ctx.detach = object => {
     object.traverse(o => { if (o.userData.id && sm.objects.has(o.userData.id)) sm.objects.delete(o.userData.id); });
@@ -931,6 +933,7 @@ export async function createAgent(app) {
     caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube'], decal: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'clearScene', 'setColor', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
   };
   agent.exec = (code, opts = {}) => executeIsolated(code, opts, ctx, tx, wrap, describe, () => busy, value => { busy = value; });
+  Object.defineProperty(agent, '_tx', { value: tx, enumerable: false });
   ctx.ui.init();
   for (const key of ['log', 'info', 'warn', 'error', 'debug']) {
     const original = console[key].bind(console);
@@ -973,8 +976,10 @@ function encodeGeometry(g) { const json = g.toJSON(); const out = json.data ? js
 
 async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setBusy) {
   const logs = [];
-  let worker, timer, ownsBusy = false;
+  let worker, timer, ownsBusy = false, abortOff = null;
+  const signal = opts.signal || null;
   const call = wrap('exec', async () => {
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'exec cancelled before worker start.');
     assertArg(typeof code === 'string' && code.length <= 200000, 'exec code must be a string under 200KB.');
     const timeout = opts.timeout ?? 30000; assertArg(Number.isInteger(timeout) && timeout >= 1 && timeout <= 120000, 'timeout must be 1–120000ms.');
     const nowMs = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
@@ -983,6 +988,7 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
     setBusy(true); ownsBusy = true;
     const workerURL = new URL('./agent-exec-worker.js', import.meta.url);
     const policyResponse = await fetch(workerURL);
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'exec cancelled while initializing worker.');
     if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms.`);
     const policy = policyResponse.headers.get('content-security-policy') || '';
     if (!policy.includes("connect-src 'none'") || !policy.includes("worker-src 'none'")) throw new AgentError('E_PERMISSION', 'exec requires the server worker isolation policy.', 'Restart the updated server.py before using exec.');
@@ -1015,6 +1021,15 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
     const response = await new Promise((resolve, reject) => {
       const remMs = Math.max(1, Math.round(deadlineAt - nowMs()));
       worker = new Worker(new URL('./agent-exec-worker.js', import.meta.url), { type: 'module' });
+      const abortRun = () => {
+        try { worker?.terminate(); } catch (_) {}
+        reject(new AgentError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'exec aborted; staged worker result discarded.', 'The live scene was not changed.'));
+      };
+      if (signal) {
+        if (signal.aborted) { abortRun(); return; }
+        signal.addEventListener('abort', abortRun, { once: true });
+        abortOff = () => signal.removeEventListener('abort', abortRun);
+      }
       timer = setTimeout(() => { worker.terminate(); reject(new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms.`, 'The worker was terminated; the live scene was not changed.')); }, remMs);
       worker.onerror = e => reject(new AgentError('E_INVALID_ARG', e.message));
       worker.onmessage = e => {
@@ -1026,11 +1041,12 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       worker.postMessage({ code, nodes, selection: sm.getSelectedObjects().map(o => ctx.ids.assign(o)) });
     });
     worker.terminate(); clearTimeout(timer);
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'exec cancelled before committing staged changes.');
     const intervening = tx.snap.diff(initial);
     if (!intervening.empty || intervening.selectionChanged) throw new AgentError('E_TX_CONFLICT', 'The user changed the scene during exec.', 'Retry against the current scene; user edits were preserved.');
     assertArg(Array.isArray(response.nodes) && response.nodes.length <= 5000, 'exec scene exceeds object limit.');
     const uuids = validateExecNodes(response.nodes, before);
-    if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms before commit.`);
+    if (nowMs() >= deadlineAt || signal?.aborted) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms before commit.`);
     for (const n of response.nodes) {
       if (!n.parentUUID) continue;
       assertArg(uuids.has(n.parentUUID), 'Missing parent UUID.');
@@ -1051,9 +1067,10 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       return { value: toPlain(response.value, describe), logs, changes, txId: null, dryRun: true, autoCommit: false };
     }
     if (removed.length) await ctx.requireConfirm('exec deletes scene objects', removed.map(n => n.name).join(', '), opts);
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'exec cancelled after confirmation.');
     const confirmedDiff = tx.snap.diff(initial);
     if (!confirmedDiff.empty || confirmedDiff.selectionChanged) throw new AgentError('E_TX_CONFLICT', 'Scene changed while waiting for confirmation.', 'Retry against the current scene.');
-    const transaction = tx.begin(opts.label || 'Execute script', { deep: true, explicit: opts.autoCommit === false });
+    const transaction = tx.begin(opts.label || 'Execute script', { deep: true, txMode: 'staged', signal, explicit: opts.autoCommit === false });
     try {
       const objects = new Map(liveNodes.map(o => [o.uuid, o]));
       for (const n of response.nodes) {
@@ -1149,5 +1166,5 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
   try {
     const result = await call();
     return result.ok ? { ...result, value: result.data.value, logs } : { ...result, value: null, logs };
-  } finally { clearTimeout(timer); worker?.terminate(); if (ownsBusy) setBusy(false); }
+  } finally { abortOff?.(); clearTimeout(timer); worker?.terminate(); if (ownsBusy) setBusy(false); }
 }

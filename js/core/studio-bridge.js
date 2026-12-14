@@ -12,6 +12,7 @@
  */
 
 import { createExecutionContext, clampTimeoutMs, MAX_TOOL_TIMEOUT_MS } from './execution-lifecycle.js';
+import { createMutationGuard } from './mutation-guard.js';
 
 export function safeJsonSerialize(value, maxDepth = 6) {
   const seen = new WeakSet();
@@ -482,6 +483,7 @@ export class StudioBridge {
         const fail = (code, message, hint = '') =>
           ({ ok: false, error: { code, message, hint, toolId } });
         let execCtx = null;
+        let mutationGuard = null;
         const activeKey = reqId || `agent_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         try {
           if (typeof req.method !== 'string' || req.method.length > 256 ||
@@ -501,12 +503,21 @@ export class StudioBridge {
             minMs: 1,
             maxMs: MAX_TOOL_TIMEOUT_MS,
           });
+          const txMgr = window.commandRegistry?.txManager || window.txManager || window.app?._agentTx || window.agent?._tx || null;
           execCtx = createExecutionContext({
             requestId: reqId || activeKey,
             timeoutMs,
             caller: 'bridge',
             confirmed: Boolean(req.confirm),
           });
+          mutationGuard = createMutationGuard({
+            txManager: txMgr,
+            signal: execCtx.signal,
+            requestId: execCtx.requestId,
+            label: method,
+          });
+          execCtx.guard = mutationGuard.guard;
+          execCtx.ownerToken = mutationGuard.ownerToken;
           active.set(activeKey, { ctx: execCtx, method });
 
           // Align agent.exec worker timeout + abort signal to never outlive the bridge call deadline
@@ -533,6 +544,8 @@ export class StudioBridge {
               timeoutMs,
               signal: execCtx.signal,
               requestId: execCtx.requestId,
+              guard: mutationGuard.guard,
+              ownerToken: mutationGuard.ownerToken,
             }));
           } else {
             // Minimal test harness fallback when CommandRegistry has not registered agent tools
@@ -571,6 +584,7 @@ export class StudioBridge {
           } else {
             const abortPromise = new Promise((resolve) => {
               const onAbort = () => {
+                mutationGuard?.revoke(execCtx.signal.reason || 'aborted');
                 const isTimeout = execCtx.signal.reason?.code === 'E_TIMEOUT';
                 resolve(fail(
                   isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
@@ -596,6 +610,7 @@ export class StudioBridge {
           return fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
             err?.message || 'Agent method failed.', typeof err?.hint === 'string' ? err.hint : '');
         } finally {
+          mutationGuard?.dispose();
           active.delete(activeKey);
           execCtx?.dispose();
         }

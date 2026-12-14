@@ -4,6 +4,7 @@
  * share the SceneManager undo stack (Ctrl+Z).
  */
 import * as THREE from 'three';
+import { normalizeTxMode } from '../core/mutation-guard.js';
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
@@ -370,13 +371,14 @@ export class SceneSnapshotter {
     return set;
   }
 
-  capture({ deep = false } = {}) {
+  capture({ deep = false, targetObjects = null } = {}) {
     const sm = this.sm;
     const nodes = new Map();
     const mats = new Map();
     const texs = new Map();
     const geos = new Map();
     const deepCopies = deep ? { used: 0, skipped: false } : null;
+    const targetSet = Array.isArray(targetObjects) ? new Set(targetObjects) : (targetObjects instanceof Set ? targetObjects : null);
     this.collectNodes().forEach(o => {
       nodes.set(o, captureNode(o, sm));
       materialsOf(o).forEach(m => {
@@ -385,7 +387,10 @@ export class SceneSnapshotter {
         mats.set(m, cm);
         Object.values(cm.maps).forEach(t => { if (t && !texs.has(t)) texs.set(t, captureTexture(t)); });
       });
-      if (o.geometry?.isBufferGeometry && !geos.has(o.geometry)) geos.set(o.geometry, captureGeometry(o.geometry, deepCopies));
+      if (o.geometry?.isBufferGeometry && !geos.has(o.geometry)) {
+        const useDeep = deepCopies && (!targetSet || targetSet.has(o) || targetSet.has(o.geometry)) ? deepCopies : null;
+        geos.set(o.geometry, captureGeometry(o.geometry, useDeep));
+      }
     });
     return {
       ts: Date.now(),
@@ -682,8 +687,11 @@ export class TxManager {
     this.stack = [];
     this.history = [];
     this.seq = 0;
+    this.epoch = 0;
+    this.activeOwnerToken = null;
     this._installed = false;
     this._idleTimer = null;
+    this._idleTimeoutMs = 120000;
   }
 
   get open() { return this.stack.length > 0; }
@@ -725,20 +733,57 @@ export class TxManager {
     this._installed = true;
   }
 
-  begin(label = 'Agent action', { deep = false, explicit = false } = {}) {
+  begin(label = 'Agent action', {
+    deep = false,
+    explicit = false,
+    txMode = null,
+    signal = null,
+    ownerToken = null,
+    targetObjects = null,
+    idleTimeoutMs = null,
+  } = {}) {
+    const resolvedMode = normalizeTxMode(txMode, { deep });
+    if (resolvedMode === 'none') {
+      throw new AgentError('E_PERMISSION', 'Read-only txMode="none" forbids write transactions.', '', 'tx.begin');
+    }
+    if (signal?.aborted) {
+      throw new AgentError('E_CANCELLED', 'Cannot begin transaction on an already aborted signal.', '', 'tx.begin');
+    }
+    if (this.activeOwnerToken && ownerToken && this.activeOwnerToken !== ownerToken && this.open) {
+      throw new AgentError('E_TX_CONFLICT', 'Another transaction owner currently holds the scene lock.', 'Wait for the active transaction to finish.', 'tx.begin');
+    }
     if (explicit && this.stack.some(t => t.explicit)) {
       throw new AgentError('E_TX_CONFLICT', `Transaction ${this.stack.find(t => t.explicit).txId} is still open`,
         'Call agent.tx.commit(txId) or agent.tx.rollback(txId) before agent.tx.begin().', 'tx.begin');
     }
+    if (this.stack.length === 0) {
+      this.epoch += 1;
+      this.activeOwnerToken = ownerToken || Symbol(label);
+    }
+    const snapshotDeep = resolvedMode === 'deep' || resolvedMode === 'delta' || Boolean(deep);
     const tx = {
       txId: `tx_${++this.seq}`,
-      label, explicit, deep,
+      label,
+      explicit,
+      deep: snapshotDeep,
+      txMode: resolvedMode,
+      rollbackable: resolvedMode !== 'external',
+      epoch: this.epoch,
+      ownerToken: this.activeOwnerToken,
+      signal: signal || null,
+      idleTimeoutMs: Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : this._idleTimeoutMs,
       ts: Date.now(),
       ops: [],
-      before: this.snap.capture({ deep }),
+      before: this.snap.capture({ deep: snapshotDeep, targetObjects }),
       nested: this.stack.length > 0,
-      status: 'open'
+      status: 'open',
+      _abortOff: null,
     };
+    if (signal) {
+      const onAbort = () => this.abortBySignal(signal, 'aborted');
+      signal.addEventListener('abort', onAbort, { once: true });
+      tx._abortOff = () => signal.removeEventListener('abort', onAbort);
+    }
     this.stack.push(tx);
     if (explicit) this._touch(tx);
     return tx;
@@ -747,12 +792,21 @@ export class TxManager {
   _touch(tx) {
     clearTimeout(this._idleTimer);
     if (!tx?.explicit) return;
+    const delayMs = tx.idleTimeoutMs || this._idleTimeoutMs || 120000;
     this._idleTimer = setTimeout(() => {
       if (tx.status === 'open') {
-        this.ctx.log?.push({ level: 'warn', source: 'agent', message: `Auto-commit idle transaction ${tx.txId} after 120s` });
-        try { this.commit(tx.txId); } catch (_) { /* ignore */ }
+        this.ctx.log?.push({ level: 'warn', source: 'agent', message: `Auto-rollback idle explicit transaction ${tx.txId} after timeout` });
+        try {
+          if (this.current === tx) {
+            this.rollback(tx.txId);
+          } else {
+            while (this.current && this.stack.includes(tx)) this.rollback(this.current.txId);
+          }
+          this.ctx.events?.emit('tx:expired', { txId: tx.txId, label: tx.label, action: 'rollback' });
+        } catch (_) { /* ignore */ }
       }
-    }, 120000);
+    }, delayMs);
+    if (typeof this._idleTimer.unref === 'function') this._idleTimer.unref();
   }
 
   touchExplicit() {
@@ -775,6 +829,12 @@ export class TxManager {
 
   commit(txId) {
     const tx = this._find(txId, 'tx.commit');
+    if (tx.signal?.aborted || tx.epoch !== this.epoch) {
+      this.rollback(tx.txId);
+      throw new AgentError('E_CANCELLED', `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
+    }
+    tx._abortOff?.();
+    tx._abortOff = null;
     this.stack.pop();
     const d = this.snap.diff(tx.before);
     const summary = this.snap.summarize(d);
@@ -901,14 +961,20 @@ export class TxManager {
       };
       this._origExecute(cmd);
     }
-    if (!tx.nested) clearTimeout(this._idleTimer);
+    if (!tx.nested) {
+      clearTimeout(this._idleTimer);
+      this.epoch += 1;
+      this.activeOwnerToken = null;
+    }
     this._record(tx);
     this.ctx.events?.emit('scene:change', { source: 'agent', txId: tx.txId, label: tx.label, changes: summary });
-    return { txId: tx.txId, label: tx.label, committed: !d.empty, changes: summary, deepSkipped: tx.before.deepSkipped };
+    return { txId: tx.txId, label: tx.label, committed: !d.empty, changes: summary, deepSkipped: tx.before.deepSkipped, txMode: tx.txMode, rollbackable: tx.rollbackable };
   }
 
   rollback(txId) {
     const tx = this._find(txId, 'tx.rollback');
+    tx._abortOff?.();
+    tx._abortOff = null;
     this.stack.pop();
     const d = this.snap.diff(tx.before);
     const summary = this.snap.summarize(d);
@@ -918,9 +984,31 @@ export class TxManager {
     }
     tx.status = 'rolledBack';
     tx.changes = summary;
-    if (!tx.nested) clearTimeout(this._idleTimer);
+    if (!tx.nested) {
+      clearTimeout(this._idleTimer);
+      this.epoch += 1;
+      this.activeOwnerToken = null;
+    }
     this._record(tx);
-    return { txId: tx.txId, label: tx.label, rolledBack: true, reverted: summary, deepSkipped: tx.before.deepSkipped };
+    return { txId: tx.txId, label: tx.label, rolledBack: true, reverted: summary, deepSkipped: tx.before.deepSkipped, txMode: tx.txMode, rollbackable: tx.rollbackable };
+  }
+
+  abortBySignal(signal, _reason = 'aborted') {
+    if (!signal) return 0;
+    let rolled = 0;
+    while (this.current && (!this.current.signal || this.current.signal === signal)) {
+      if (this.stack.every((t) => t.signal !== signal)) break;
+      this.rollback(this.current.txId);
+      rolled += 1;
+    }
+    if (rolled > 0 || !this.open) {
+      this.epoch += 1;
+      if (!this.open) {
+        clearTimeout(this._idleTimer);
+        this.activeOwnerToken = null;
+      }
+    }
+    return rolled;
   }
 
   /** Diff of the current transaction (or a snapshot) without closing it. */
@@ -929,10 +1017,15 @@ export class TxManager {
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 
-  async run(label, fn, { deep = false } = {}) {
-    const tx = this.begin(label, { deep });
+  async run(label, fn, { deep = false, txMode = null, signal = null, ownerToken = null, targetObjects = null } = {}) {
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'Operation cancelled before transaction start.', '', 'tx.run');
+    const tx = this.begin(label, { deep, txMode, signal, ownerToken, targetObjects });
     try {
       const result = await fn(tx);
+      if (signal?.aborted || tx.status !== 'open') {
+        if (tx.status === 'open') this.rollback(tx.txId);
+        throw new AgentError('E_CANCELLED', 'Operation cancelled before transaction commit.', '', 'tx.run');
+      }
       const info = this.commit(tx.txId);
       return { result, tx: info };
     } catch (e) {

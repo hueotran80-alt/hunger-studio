@@ -291,6 +291,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-11',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /signal\.aborted|auto-rollback|mesh\.position\.y|Late callback/i,
     run: () => withDomStubs(async () => {
       const { app, sm, engine } = makeSceneFixture();

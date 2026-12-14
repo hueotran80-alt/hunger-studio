@@ -79,6 +79,7 @@ export function makeSceneFixture() {
       return o;
     },
     resolveObject(k) { return objects.get(k) || scene.getObjectByName(String(k)) || null; },
+    renameObject(o, name) { if (o) { o.name = name; this.emit('objectRenamed', { object: o, name }); } },
     executeCommand(cmd) { cmd?.execute?.(); this.undoStack.push(cmd); this.redoStack.length = 0; },
     canUndo() { return this.undoStack.length > 0; },
     canRedo() { return this.redoStack.length > 0; },

@@ -84,7 +84,6 @@ export function createExecutionContext({
 
   if (effectiveTimeoutMs > 0 && !controller.signal.aborted) {
     timer = setTimeout(() => cancel('timeout'), effectiveTimeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
   }
 
   const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -188,7 +187,6 @@ export async function runStagedWorkerOp({
 
     const effTimeout = clampTimeoutMs(timeoutMs, { defaultMs: 30000, minMs: 1, maxMs: MAX_TOOL_TIMEOUT_MS });
     timer = setTimeout(() => finishErr('E_TIMEOUT', `Worker timed out after ${effTimeout}ms.`), effTimeout);
-    if (typeof timer.unref === 'function') timer.unref();
 
     worker.onmessage = (ev) => {
       const msg = ev?.data;
