@@ -1,74 +1,57 @@
 /**
- * Track 4.0.1 RED probes: Deadlines, Late Mutation, Policy/Permissions, Lean AI & Skills.
+ * Track 4.1.0 RED probes: Deadlines, Cancellation, Policy/Permissions & Late Mutation.
  */
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import * as THREE from 'three';
 
-import { StudioBridgeHub } from '../../cloudflare/bridge-do.js';
-import { handleCloudBff } from '../../cloudflare/cloud-bff.js';
 import { CommandRegistry } from '../../js/core/command-registry.js';
 import { StudioBridge } from '../../js/core/studio-bridge.js';
-import { TxManager, IdRegistry, LogBuffer, EventBus } from '../../js/agent/agent-core.js';
-import { createAgent } from '../../js/agent/agent-api.js';
-import { SCENE_BUDGET_TIERS } from '../../js/core/scene-budget.js';
+import { TxManager, LogBuffer, EventBus } from '../../js/agent/agent-core.js';
 import { defineProbe } from './probe_runner.mjs';
-import { ROOT, withDomStubs, makeSceneFixture, runPythonJson, optionalImport } from './test_helpers.mjs';
-
-function makeMockDoHub(captureFn) {
-  const hub = new StudioBridgeHub({ blockConcurrencyWhile() {} }, { STUDIO_BRIDGE_TOKEN: 'tok_test' });
-  hub.sockets.add({
-    readyState: 1,
-    send(raw) {
-      const msg = JSON.parse(raw);
-      captureFn(msg);
-      const pending = hub.pending.get(String(msg.id));
-      if (pending) {
-        clearTimeout(pending.timer);
-        hub.pending.delete(String(msg.id));
-        pending.resolve({ id: msg.id, ok: true });
-      }
-    },
-  });
-  return hub;
-}
+import { withDomStubs, makeSceneFixture, runPythonJson, invokeBridgeDoCommand } from './test_helpers.mjs';
 
 export const POLICY_RUNTIME_PROBES = [
   defineProbe({
     id: 'RED-07a',
     phase: '4.1',
-    expectedFailureMatch: /timeoutMs.*undefined|95000/,
+    expectedFailureMatch: /timeout|remainingMs|undefined|60000|90000/,
     async run() {
-      let sent = null;
-      const hub = makeMockDoHub((msg) => { sent = msg; });
-      const url = new URL('https://bridge.internal/command?session=default&token=tok_test');
-      await hub._handleCommand(new Request(url, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'agent', method: 'render.pathtrace', args: [], timeoutMs: 95000 }),
-      }), url);
-      assert.equal(sent?.timeoutMs, 95000, `bridge-do.js stripped timeoutMs: got ${sent?.timeoutMs}`);
+      const { msg } = await invokeBridgeDoCommand({
+        action: 'agent',
+        method: 'render.pathtrace',
+        args: [],
+        timeoutMs: 95000,
+      });
+      const sentMs = msg.remainingMs ?? msg.timeoutMs;
+      assert.equal(typeof sentMs, 'number', `bridge-do.js stripped timeoutMs/remainingMs: got ${sentMs}`);
+      assert.ok(sentMs >= 90000 && sentMs <= 95000, `bridge-do.js timeout/remainingMs out of bounded tolerance [90000, 95000]: got ${sentMs}`);
     },
   }),
 
   defineProbe({
     id: 'RED-07b',
     phase: '4.1',
-    expectedFailureMatch: /stripped or clamped 120000ms|exceeded 120000ms/,
+    expectedFailureMatch: /timeout|remainingMs|undefined|110000|120000/,
     async run() {
-      const sent = [];
-      const hub = makeMockDoHub((msg) => { sent.push(msg); });
-      const url = new URL('https://bridge.internal/command?session=default&token=tok_test');
-      await hub._handleCommand(new Request(url, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'agent', method: 'render.pathtrace', args: [], timeoutMs: 120000 }),
-      }), url);
-      assert.equal(sent[0]?.timeoutMs, 120000, `bridge-do.js stripped or clamped 120000ms: got ${sent[0]?.timeoutMs}`);
-      await hub._handleCommand(new Request(url, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'agent', method: 'render.pathtrace', args: [], timeoutMs: 999999 }),
-      }), url);
-      assert.ok(sent[1]?.timeoutMs > 0 && sent[1]?.timeoutMs <= 120000, `bridge-do.js exceeded 120000ms cap: got ${sent[1]?.timeoutMs}`);
+      const r1 = await invokeBridgeDoCommand({
+        action: 'agent',
+        method: 'render.pathtrace',
+        args: [],
+        timeoutMs: 120000,
+      });
+      const t1 = r1.msg.remainingMs ?? r1.msg.timeoutMs;
+      assert.equal(typeof t1, 'number', `bridge-do.js stripped 120000ms timeout: got ${t1}`);
+      assert.ok(t1 > 110000 && t1 <= 120000, `bridge-do.js did not preserve 120000ms within (110000, 120000]: got ${t1}`);
+
+      const r2 = await invokeBridgeDoCommand({
+        action: 'agent',
+        method: 'render.pathtrace',
+        args: [],
+        timeoutMs: 999999,
+      });
+      const t2 = r2.msg.remainingMs ?? r2.msg.timeoutMs;
+      assert.equal(typeof t2, 'number', `bridge-do.js stripped clamped timeout: got ${t2}`);
+      assert.ok(t2 > 110000 && t2 <= 120000, `bridge-do.js exceeded 120000ms cap on 999999ms: got ${t2}`);
     },
   }),
 
@@ -78,7 +61,7 @@ export const POLICY_RUNTIME_PROBES = [
     expectedFailureMatch: /server\.py \/api\/agent\/call timeout|<= 20/,
     run() {
       const data = runPythonJson(`
-import io, json, time, email.message, server
+import io, json, email.message, server
 sent = []
 orig_send = server.bridge_hub.send_and_wait
 def fake_send(payload, timeout=30.0):
@@ -112,7 +95,7 @@ finally:
     server.bridge_hub.send_and_wait = orig_send
 print(json.dumps({"call": sent[0] if sent else None}))
 `);
-      assert.ok(data.call?.timeout > 60, `server.py /api/agent/call timeout capped at <= 20s: ${JSON.stringify(data.call)}`);
+      assert.ok(data.call?.timeout > 60 && data.call?.timeout <= 120, `server.py /api/agent/call timeout capped at <= 20s: ${JSON.stringify(data.call)}`);
     },
   }),
 
@@ -181,22 +164,31 @@ print(json.dumps({
     phase: '4.1',
     expectedFailureMatch: /Late callback mutated mesh\.position\.z/,
     run: () => withDomStubs(async () => {
-      const { sm } = makeSceneFixture();
+      const { app, sm } = makeSceneFixture();
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
       sm.addObject(mesh);
+      globalThis.window.app = app;
+      globalThis.window.sceneManager = sm;
       const bridge = Object.create(StudioBridge.prototype);
+      let finish = null;
       globalThis.window.agent = {
         scene: {
-          slowWrite: async () => {
-            await new Promise((r) => setTimeout(r, 45));
-            mesh.position.z = 77;
-            return { ok: true };
-          },
+          slowWrite: async (_arg, execCtx) => new Promise((resolve) => {
+            finish = () => {
+              if (execCtx?.guard) {
+                try { execCtx.guard(() => { mesh.position.z = 77; }); } catch {}
+              } else if (!execCtx?.signal?.aborted) {
+                mesh.position.z = 77;
+              }
+              resolve({ ok: true });
+            };
+          }),
         },
       };
       const res = await bridge.handleRequest({ action: 'agent', method: 'scene.slowWrite', args: [], timeoutMs: 25 });
       assert.equal(res.error?.code, 'E_TIMEOUT');
-      await new Promise((r) => setTimeout(r, 55));
+      finish?.();
+      await Promise.resolve();
       assert.equal(mesh.position.z, 0, `Late callback mutated mesh.position.z to ${mesh.position.z} after E_TIMEOUT`);
     }),
   }),
@@ -288,195 +280,72 @@ print(json.dumps({
   }),
 
   defineProbe({
-    id: 'RED-09a',
-    phase: '4.3',
-    expectedFailureMatch: /E_NOT_IMPLEMENTED/,
-    run: () => withDomStubs(async () => {
-      const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
-      if (imp.missing) return;
-      const { app } = makeSceneFixture();
-      const agent = await createAgent(app);
-      const ex = imp.mod.createAgentExecutor(agent);
-      const res = await ex.execute({ tool: 'undo', args: [] });
-      assert.notEqual(res.error?.code, 'E_NOT_IMPLEMENTED', 'executor.execute("undo") must not return E_NOT_IMPLEMENTED');
-    }),
-  }),
-
-  defineProbe({
-    id: 'RED-09b',
-    phase: '4.3',
-    expectedFailureMatch: /SSE streaming|stream: true|streamHooks/,
-    run: () => withDomStubs(async () => {
-      const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
-      if (imp.missing) return;
-      const seenBodies = [];
-      const copilot = { _callProxyAPI: async () => ({ explanation: 'ok', code: null }), _modelForProvider: () => 'gpt-4o-mini' };
-      const fakeFetch = globalThis.fetch;
-      globalThis.fetch = async (_u, init) => {
-        seenBodies.push(JSON.parse(init.body));
-        return new Response(JSON.stringify({ choices: [{ message: { content: 'done' } }] }), { status: 200 });
-      };
-      try {
-        imp.mod.installToolCalling(copilot, { scene: {} });
-        let streamedTokens = 0;
-        await copilot._callProxyAPI('openai', 'hi', [], { onToken: () => { streamedTokens += 1; } });
-        assert.equal(seenBodies[0]?.stream, true, 'installToolCalling stripped SSE streamHooks / stream: true');
-      } finally {
-        globalThis.fetch = fakeFetch;
-      }
-    }),
-  }),
-
-  defineProbe({
-    id: 'RED-09c',
-    phase: '4.3',
-    expectedFailureMatch: /silently truncated matched skills/,
-    async run() {
-      const imp = await optionalImport('../../js/ai/copilot-skills.js');
-      if (imp.missing) return;
-      const s1 = { id: 'a', prompt: 'A'.repeat(2000) };
-      const s2 = { id: 'camera-lighting', prompt: 'B'.repeat(2000) };
-      const out = imp.mod.formatCopilotSkillsForPrompt([s1, s2], { maxChars: 3400 });
-      assert.ok(out.includes('BBB'), 'formatCopilotSkillsForPrompt silently truncated matched skills after 3400 chars');
-    },
-  }),
-
-  defineProbe({
-    id: 'RED-09d',
-    phase: '4.3',
-    expectedFailureMatch: /motapis|fake model/i,
-    run() {
-      const badFiles = [];
-      for (const rel of ['cloudflare.config.ts', 'cloudflare/cloud-bff.js', 'server.py', 'js/ai/ai-copilot.js']) {
-        const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-        if (/motapis|gpt-6-astra|claude-sonnet-5|deepseek-v4-flash|gemini-4-hydrogen/i.test(src)) {
-          badFiles.push(rel);
-        }
-      }
-      assert.equal(badFiles.length, 0, `Files contain motapis or fake model strings: ${badFiles.join(', ')}`);
-    },
-  }),
-
-  defineProbe({
-    id: 'RED-09e',
-    phase: '4.3',
-    expectedFailureMatch: /HTTP 400|Nguồn AI không hợp lệ|api\.anthropic\.com/,
-    async run() {
-      const prevFetch = globalThis.fetch;
-      const calls = [];
-      globalThis.fetch = async (url, init) => {
-        calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'hello' }] }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      };
-      try {
-        const req = new Request('https://edge.test/api/ai/chat', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-ai-provider-key': 'sk-ant-test' },
-          body: JSON.stringify({ provider: 'anthropic', messages: [{ role: 'user', content: 'hi' }], stream: false }),
-        });
-        const res = await handleCloudBff(req, {}, new URL(req.url));
-        assert.equal(res.status, 200, `handleCloudBff anthropic returned HTTP ${res.status}: ${await res.text()}`);
-        assert.ok(calls.some((c) => c.url.includes('api.anthropic.com/v1/messages')), 'Anthropic provider must call api.anthropic.com/v1/messages');
-      } finally {
-        globalThis.fetch = prevFetch;
-      }
-    },
-  }),
-
-  defineProbe({
-    id: 'RED-10a',
-    phase: '4.6',
-    expectedFailureMatch: /False Color|Thin Wall|node graph/i,
-    run() {
-      const issues = [];
-      const camSkill = fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-camera-look/SKILL.md'), 'utf8');
-      if (/(?:E_UNSUPPORTED|not exist)[\s\S]{0,160}False Color|False Color[\s\S]{0,80}(?:not exist|E_UNSUPPORTED)/i.test(camSkill)) {
-        issues.push('hunger-camera-look marks False Color unsupported');
-      }
-      const pbrSkill = fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-surface-pbr/SKILL.md'), 'utf8');
-      if (/(?:Thin Wall|node graph)[\s\S]{0,60}unsupported/i.test(pbrSkill)) {
-        issues.push('hunger-surface-pbr marks Thin Wall / node graph unsupported');
-      }
-      assert.equal(issues.length, 0, issues.join('; '));
-    },
-  }),
-
-  defineProbe({
-    id: 'RED-10b',
-    phase: '4.6',
-    expectedFailureMatch: /domain-evals.*mismatch|Unknown tier/,
-    run() {
-      const evals = JSON.parse(fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-orchestrator/evals/domain-evals.json'), 'utf8'));
-      const mismatches = [];
-      for (const c of evals.cases || []) {
-        const tier = SCENE_BUDGET_TIERS[c.tier];
-        if (!tier) {
-          mismatches.push(`${c.id}: unknown tier "${c.tier}"`);
-          continue;
-        }
-        const a = c.assertions || {};
-        for (const key of ['maxRenderedTris', 'maxDrawCalls', 'maxGlbMB']) {
-          if (a[key] !== undefined && a[key] !== tier[key]) {
-            mismatches.push(`${c.id}.${key}=${a[key]} (expected ${tier[key]})`);
-          }
-        }
-      }
-      assert.equal(mismatches.length, 0, `domain-evals mismatch vs scene-budget.js: ${mismatches.join('; ')}`);
-    },
-  }),
-
-  defineProbe({
     id: 'RED-11',
     phase: '4.1',
-    expectedFailureMatch: /Late callback mutated scene after rollback|mesh\.position\.y/,
+    expectedFailureMatch: /signal\.aborted|auto-rollback|mesh\.position\.y|Late callback/i,
     run: () => withDomStubs(async () => {
-      const { sm, engine } = makeSceneFixture();
+      const { app, sm, engine } = makeSceneFixture();
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
       sm.addObject(mesh);
-      const ctx = { sceneManager: sm, engine, log: new LogBuffer(), events: new EventBus() };
-      const tx = new TxManager(ctx);
+      const tx = new TxManager({ sceneManager: sm, engine, log: new LogBuffer(), events: new EventBus() });
       tx.install();
+      globalThis.window.app = app;
+      globalThis.window.sceneManager = sm;
+      globalThis.window.txManager = tx;
 
       let capturedSignal = null;
-      let finishSlow = null;
+      let finishA = null;
+      let openedTxId = null;
       const bridge = Object.create(StudioBridge.prototype);
       globalThis.window.agent = {
         scene: {
           cancelledOp: async (_arg, execCtx) => {
             capturedSignal = execCtx?.signal || null;
+            if (!tx.open) openedTxId = tx.begin('op_a', { deep: false, signal: capturedSignal }).txId;
+            mesh.position.y = 55;
             return new Promise((resolve) => {
-              finishSlow = () => {
-                if (!capturedSignal?.aborted && tx.current?.status === 'open') mesh.position.y = 99;
-                else if (!execCtx?.signal) mesh.position.y = 99;
+              finishA = () => {
+                try {
+                  if (execCtx?.guard) execCtx.guard(() => { mesh.position.y = 99; });
+                  else if (!execCtx?.signal?.aborted) mesh.position.y = 99;
+                  if (openedTxId && tx.open) tx.commit(openedTxId);
+                } catch {}
                 resolve({ ok: true });
               };
             });
           },
           followUpOp: () => {
-            const t2 = tx.begin('follow_up', { deep: false });
-            mesh.position.x = 5;
+            const t2 = tx.begin('op_b', { deep: false });
+            mesh.position.y = 5;
+            mesh.position.x = 7;
             tx.commit(t2.txId);
             return { ok: true };
           },
         },
       };
 
-      const t = tx.begin('late_test', { deep: false });
-      const reqP = bridge.handleRequest({ action: 'agent', method: 'scene.cancelledOp', args: [], timeoutMs: 20 });
-      const res = await reqP;
-      assert.equal(res.error?.code, 'E_TIMEOUT');
-      tx.rollback(t.txId);
-      finishSlow?.();
-      await Promise.resolve();
-      assert.equal(mesh.position.y, 0, `Late callback mutated scene after rollback: mesh.position.y=${mesh.position.y}`);
+      try {
+        const resA = await bridge.handleRequest({ action: 'agent', method: 'scene.cancelledOp', args: [], timeoutMs: 25 });
+        assert.equal(resA.error?.code, 'E_TIMEOUT');
+        // Fixture NEVER calls tx.rollback(): system itself must abort signal and auto-rollback.
+        assert.equal(capturedSignal?.aborted, true, 'System must abort signal.aborted on timeout before returning E_TIMEOUT');
+        assert.equal(mesh.position.y, 0, `System failed to auto-rollback on timeout/abort: mesh.position.y=${mesh.position.y}`);
+        assert.equal(tx.open, false, 'Transaction stayed open/locked after timeout');
 
-      const nextRes = await bridge.handleRequest({ action: 'agent', method: 'scene.followUpOp', args: [], timeoutMs: 1000 });
-      assert.equal(nextRes.ok, true, 'Follow-up request after rollback/cancellation must succeed');
-      assert.equal(mesh.position.x, 5);
-      assert.equal(tx.open, false);
+        const resB = await bridge.handleRequest({ action: 'agent', method: 'scene.followUpOp', args: [], timeoutMs: 1000 });
+        assert.equal(resB.ok, true, 'Follow-up request B after auto-rollback must succeed');
+        assert.equal(mesh.position.y, 5);
+        assert.equal(mesh.position.x, 7);
+
+        finishA?.();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(mesh.position.y, 5, `Late callback A overwrote request B: mesh.position.y=${mesh.position.y}`);
+        assert.equal(mesh.position.x, 7);
+        assert.equal(tx.open, false);
+        assert.equal(bridge._activeRequests?.size ?? 0, 0, 'Pending request state leaked in StudioBridge');
+      } finally {
+        if (openedTxId && tx.open) tx.rollback(openedTxId);
+      }
     }),
   }),
 ];

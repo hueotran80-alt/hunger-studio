@@ -10,19 +10,16 @@ import { createAgent } from '../../js/agent/agent-api.js';
 import { calibratePBR } from '../../js/core/pbr-calibrator.js';
 import { RapidStudio } from '../../js/scripting/rapid-api.js';
 import { defineProbe } from './probe_runner.mjs';
-import { ROOT, withDomStubs, makeSceneFixture, invokeEdgeMcp, invokeEdgeMcpRpc, runPythonJson } from './test_helpers.mjs';
+import { ROOT, withDomStubs, makeSceneFixture, invokeEdgeMcp, invokeEdgeMcpRpc, runPythonJson, assertCameraFrameDispatch, assertAnimPlayDispatch, assertUvUnwrapDispatch } from './test_helpers.mjs';
 
 export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-01a',
     phase: '4.2',
-    expectedFailureMatch: /raw empty array|target_ids|[]/,
+    expectedFailureMatch: /raw empty array|target_ids|\[\]/,
     async run() {
       const res = await invokeEdgeMcp('studio_camera_frame', { agent_id: 'cam_1' });
-      assert.equal(res.dispatched.length, 1, 'Expected 1 dispatched bridge command');
-      assert.equal(res.dispatched[0].method, 'camera.frame');
-      const arg1 = res.dispatched[0].args?.[1];
-      assert.ok(!Array.isArray(arg1) || arg1.length > 0, `Edge MCP sent raw empty array [] for scalar targetId: ${JSON.stringify(res.dispatched[0].args)}`);
+      assertCameraFrameDispatch(res.dispatched, { camId: 'cam_1' });
     },
   }),
 
@@ -51,11 +48,8 @@ export const MCP_CORE_PROBES = [
     phase: '4.2',
     expectedFailureMatch: /pushed clip "Walk" into arg 0/,
     async run() {
-      const res = await invokeEdgeMcp('studio_animation_control', { action: 'play', clip: 'Walk' });
-      assert.equal(res.dispatched.length, 1, 'Expected 1 dispatched bridge command');
-      assert.equal(res.dispatched[0].method, 'anim.play');
-      const args = res.dispatched[0].args || [];
-      assert.notEqual(args[0], 'Walk', `Edge MCP pushed clip "Walk" into arg 0 (agentId): ${JSON.stringify(args)}`);
+      const res = await invokeEdgeMcp('studio_animation_control', { action: 'play', clip: 'Walk', loop: true });
+      assertAnimPlayDispatch(res.dispatched, { clip: 'Walk', loop: true });
     },
   }),
 
@@ -78,8 +72,7 @@ export const MCP_CORE_PROBES = [
     expectedFailureMatch: /Expected uv\.unwrap, got uv\.project/,
     async run() {
       const res = await invokeEdgeMcp('studio_uv_unwrap', { agent_id: 'obj_1', method: 'cube' });
-      assert.equal(res.dispatched.length, 1, 'Expected 1 dispatched bridge command');
-      assert.equal(res.dispatched[0].method, 'uv.unwrap', `Expected uv.unwrap, got ${res.dispatched[0].method}`);
+      assertUvUnwrapDispatch(res.dispatched, { meshId: 'obj_1', method: 'cube' });
     },
   }),
 

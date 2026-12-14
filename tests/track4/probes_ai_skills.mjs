@@ -1,0 +1,140 @@
+/**
+ * Track 4.1.0 RED probes: AI Copilot lean chat cleanup (4.3) & Skills/Evals contract (4.6).
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { handleCloudBff } from '../../cloudflare/cloud-bff.js';
+import { createAgent } from '../../js/agent/agent-api.js';
+import { SCENE_BUDGET_TIERS } from '../../js/core/scene-budget.js';
+import { defineProbe } from './probe_runner.mjs';
+import { ROOT, withDomStubs, makeSceneFixture, optionalImport, validateDomainEvals } from './test_helpers.mjs';
+
+export const AI_SKILLS_PROBES = [
+  defineProbe({
+    id: 'RED-09a',
+    phase: '4.3',
+    expectedFailureMatch: /E_NOT_IMPLEMENTED/,
+    run: () => withDomStubs(async () => {
+      const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
+      if (imp.missing) return;
+      const { app } = makeSceneFixture();
+      const agent = await createAgent(app);
+      const ex = imp.mod.createAgentExecutor(agent);
+      const res = await ex.execute({ tool: 'undo', args: [] });
+      assert.notEqual(res.error?.code, 'E_NOT_IMPLEMENTED', 'executor.execute("undo") must not return E_NOT_IMPLEMENTED');
+    }),
+  }),
+
+  defineProbe({
+    id: 'RED-09b',
+    phase: '4.3',
+    expectedFailureMatch: /SSE streaming|stream: true|streamHooks/,
+    run: () => withDomStubs(async () => {
+      const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
+      if (imp.missing) return;
+      const seenBodies = [];
+      const copilot = { _callProxyAPI: async () => ({ explanation: 'ok', code: null }), _modelForProvider: () => 'gpt-4o-mini' };
+      const fakeFetch = globalThis.fetch;
+      globalThis.fetch = async (_u, init) => {
+        seenBodies.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'done' } }] }), { status: 200 });
+      };
+      try {
+        imp.mod.installToolCalling(copilot, { scene: {} });
+        await copilot._callProxyAPI('openai', 'hi', [], { onToken: () => {} });
+        assert.equal(seenBodies[0]?.stream, true, 'installToolCalling stripped SSE streamHooks / stream: true');
+      } finally {
+        globalThis.fetch = fakeFetch;
+      }
+    }),
+  }),
+
+  defineProbe({
+    id: 'RED-09c',
+    phase: '4.3',
+    expectedFailureMatch: /silently truncated matched skills/,
+    async run() {
+      const imp = await optionalImport('../../js/ai/copilot-skills.js');
+      if (imp.missing) return;
+      const s1 = { id: 'a', prompt: 'A'.repeat(2000) };
+      const s2 = { id: 'camera-lighting', prompt: 'B'.repeat(2000) };
+      const out = imp.mod.formatCopilotSkillsForPrompt([s1, s2], { maxChars: 3400 });
+      assert.ok(out.includes('BBB'), 'formatCopilotSkillsForPrompt silently truncated matched skills after 3400 chars');
+    },
+  }),
+
+  defineProbe({
+    id: 'RED-09d',
+    phase: '4.3',
+    expectedFailureMatch: /motapis|fake model/i,
+    run() {
+      const badFiles = [];
+      for (const rel of ['cloudflare.config.ts', 'cloudflare/cloud-bff.js', 'server.py', 'js/ai/ai-copilot.js']) {
+        const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+        if (/motapis|gpt-6-astra|claude-sonnet-5|deepseek-v4-flash|gemini-4-hydrogen/i.test(src)) {
+          badFiles.push(rel);
+        }
+      }
+      assert.equal(badFiles.length, 0, `Files contain motapis or fake model strings: ${badFiles.join(', ')}`);
+    },
+  }),
+
+  defineProbe({
+    id: 'RED-09e',
+    phase: '4.3',
+    expectedFailureMatch: /HTTP 400|Nguồn AI không hợp lệ|api\.anthropic\.com/,
+    async run() {
+      const prevFetch = globalThis.fetch;
+      const calls = [];
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url: String(url), init });
+        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'hello' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+      try {
+        const req = new Request('https://edge.test/api/ai/chat', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-ai-provider-key': 'sk-ant-test' },
+          body: JSON.stringify({ provider: 'anthropic', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+        });
+        const res = await handleCloudBff(req, {}, new URL(req.url));
+        assert.equal(res.status, 200, `handleCloudBff anthropic returned HTTP ${res.status}: ${await res.text()}`);
+        assert.ok(calls.some((c) => c.url.includes('api.anthropic.com/v1/messages')), 'Anthropic provider must call api.anthropic.com/v1/messages');
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    },
+  }),
+
+  defineProbe({
+    id: 'RED-10a',
+    phase: '4.6',
+    expectedFailureMatch: /False Color|Thin Wall|node graph/i,
+    run() {
+      const issues = [];
+      const camSkill = fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-camera-look/SKILL.md'), 'utf8');
+      if (/(?:E_UNSUPPORTED|not exist)[\s\S]{0,160}False Color|False Color[\s\S]{0,80}(?:not exist|E_UNSUPPORTED)/i.test(camSkill)) {
+        issues.push('hunger-camera-look marks False Color unsupported');
+      }
+      const pbrSkill = fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-surface-pbr/SKILL.md'), 'utf8');
+      if (/(?:Thin Wall|node graph)[\s\S]{0,60}unsupported/i.test(pbrSkill)) {
+        issues.push('hunger-surface-pbr marks Thin Wall / node graph unsupported');
+      }
+      assert.equal(issues.length, 0, issues.join('; '));
+    },
+  }),
+
+  defineProbe({
+    id: 'RED-10b',
+    phase: '4.6',
+    expectedFailureMatch: /domain-evals.*mismatch/,
+    run() {
+      const evals = JSON.parse(fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-orchestrator/evals/domain-evals.json'), 'utf8'));
+      validateDomainEvals(evals, SCENE_BUDGET_TIERS);
+    },
+  }),
+];
