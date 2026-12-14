@@ -213,7 +213,7 @@ function buildExportCommand(params = {}) {
   };
 }
 
-export const MCP_TOOLS = toMcpToolDefinitions();
+export const MCP_TOOLS = toMcpToolDefinitions({ transport: 'edge' });
 
 function extractSessionAndToken(request, url) {
   const rawSession = (

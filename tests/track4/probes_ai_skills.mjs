@@ -42,7 +42,7 @@ export const AI_SKILLS_PROBES = [
         return new Response(JSON.stringify({ choices: [{ message: { content: 'done' } }] }), { status: 200 });
       };
       try {
-        imp.mod.installToolCalling(copilot, { scene: {} });
+        await imp.mod.installToolCalling(copilot, { agent: { docs: { all: () => ({ ok: true, data: [] }) } } });
         await copilot._callProxyAPI('openai', 'hi', [], { onToken: () => {} });
         assert.equal(seenBodies[0]?.stream, true, 'installToolCalling stripped SSE streamHooks / stream: true');
       } finally {

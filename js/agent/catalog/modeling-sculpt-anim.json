@@ -93,7 +93,7 @@
           "enum": ["enter", "exit", "build_clay", "fuse_meshes", "voxel_remesh", "subdivide", "smooth_mesh", "remove_islands", "diagnose", "stroke_batch", "stroke_paths", "guided_pass", "shrinkwrap"],
           "default": "diagnose"
         },
-        "agent_id": { "type": "string", "default": "" },
+        "agent_id": { "type": "string" },
         "target_id": { "type": "string", "default": "" },
         "agent_ids": { "type": "array", "items": { "type": "string" } },
         "primitives": { "type": "array" },
@@ -122,7 +122,7 @@
       "type": "object",
       "properties": {
         "action": { "type": "string", "enum": ["curvature_tint", "stroke_paths", "dirty_vertex_colors", "project_guide_colors"], "default": "curvature_tint" },
-        "agent_id": { "type": "string", "default": "" },
+        "agent_id": { "type": "string" },
         "paths": { "type": "array" },
         "options": { "type": "object", "additionalProperties": true }
       },
@@ -142,7 +142,7 @@
       "type": "object",
       "properties": {
         "preset": { "type": "string", "enum": ["sculpt_qa", "closeup", "turnaround", "compare_ref"], "default": "sculpt_qa" },
-        "agent_id": { "type": "string", "default": "" },
+        "agent_id": { "type": "string" },
         "targets": { "type": "array" },
         "ref_image_url": { "type": "string", "default": "" },
         "ref_azimuth": { "type": "number", "default": 0 },
@@ -154,6 +154,13 @@
       },
       "required": [],
       "additionalProperties": false
+    },
+    "transportExceptions": {
+      "localOnlyProperties": {
+        "ref_image_path": { "type": "string", "default": "", "description": "Local workspace reference image path (stdio transport only)." },
+        "save_path": { "type": "string", "default": "", "description": "Optional local workspace output PNG path (stdio transport only)." }
+      },
+      "reason": "Local filesystem paths are only accessible via local Python stdio transport; remote Edge HTTP transport uses ref_image_url and returns ImageContent."
     },
     "target": { "kind": "agent", "methods": ["observe.inspectSheet"] },
     "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": true },

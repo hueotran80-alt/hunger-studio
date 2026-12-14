@@ -103,9 +103,36 @@ for (const [method, policy] of Object.entries(agentPoliciesCatalog || {})) {
   }));
 }
 
-export function toMcpToolDefinitions() {
+export function getTransportSchemaExceptions() {
+  const out = {};
+  for (const entry of MCP_CATALOG) {
+    const localProps = entry.transportExceptions?.localOnlyProperties;
+    if (!localProps || typeof localProps !== 'object') continue;
+    out[entry.name] = Object.freeze({
+      localOnlyProperties: Object.freeze(Object.keys(localProps)),
+      properties: Object.freeze({ ...localProps }),
+      reason: String(entry.transportExceptions.reason || ''),
+    });
+  }
+  return Object.freeze(out);
+}
+
+export function toMcpToolDefinitions({ transport = 'edge' } = {}) {
+  const includeLocal = transport === 'local' || transport === 'python';
   return Object.freeze(
-    MCP_CATALOG.map(({ name, description, inputSchema }) => Object.freeze({ name, description, inputSchema })),
+    MCP_CATALOG.map(({ name, description, inputSchema, transportExceptions }) => {
+      if (includeLocal && transportExceptions?.localOnlyProperties) {
+        const mergedSchema = {
+          ...inputSchema,
+          properties: {
+            ...(inputSchema.properties || {}),
+            ...transportExceptions.localOnlyProperties,
+          },
+        };
+        return Object.freeze({ name, description, inputSchema: mergedSchema });
+      }
+      return Object.freeze({ name, description, inputSchema });
+    }),
   );
 }
 

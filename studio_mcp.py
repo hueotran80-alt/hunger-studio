@@ -10,6 +10,8 @@ Web Blender Studio browser application.
 
 import sys
 import os
+import copy
+import inspect
 import json
 import uuid
 import base64
@@ -862,8 +864,8 @@ def studio_sculpt_control(
 
 @mcp.tool()
 def studio_paint_control(
+    agent_id: str,
     action: str = "curvature_tint",
-    agent_id: str = "",
     paths: list = None,
     options: dict = None,
 ) -> str:
@@ -901,8 +903,8 @@ def studio_inspect_visual(
     ref_elevation: float = 4.0,
     shading: str = "shaded",
     include_diagnostics: bool = True,
-    width: int = 0,
-    height: int = 0,
+    width: int | None = None,
+    height: int | None = None,
     save_path: str = "",
 ):
     """
@@ -923,9 +925,9 @@ def studio_inspect_visual(
             return _json_error("E_INVALID_ARG", str(exc))
     if isinstance(targets, list) and targets:
         opts["targets"] = targets
-    if int(width) > 0:
+    if width is not None and int(width) > 0:
         opts["width"] = int(width)
-    if int(height) > 0:
+    if height is not None and int(height) > 0:
         opts["height"] = int(height)
     if str(ref_image_path or "").strip():
         candidate = ref_image_path if os.path.isabs(ref_image_path) else os.path.join(WORKSPACE_ROOT, ref_image_path)
@@ -982,6 +984,39 @@ def studio_inspect_visual(
     if b64:
         return _make_image_response(b64, meta)
     return json.dumps(meta, ensure_ascii=False)
+
+def _apply_shared_catalog_schemas() -> None:
+    """Bind shared JSON catalog inputSchemas (plus explicit localOnlyProperties) to FastMCP tools."""
+    tm = getattr(mcp, "_tool_manager", None)
+    if not (tm and hasattr(tm, "get_tool") and hasattr(tm, "list_tools")):
+        return
+    registered_names = [t.name for t in tm.list_tools()]
+    catalog_names = [e["name"] for e in MCP_CATALOG]
+    if set(registered_names) != set(catalog_names) or len(registered_names) != len(catalog_names):
+        raise RuntimeError(
+            f"[studio_mcp] FastMCP tool mismatch vs shared catalog: registered={sorted(registered_names)}, catalog={sorted(catalog_names)}"
+        )
+    for entry in MCP_CATALOG:
+        tool = tm.get_tool(entry["name"])
+        if tool is None:
+            raise RuntimeError(f"[studio_mcp] Missing FastMCP tool '{entry['name']}'.")
+        schema = copy.deepcopy(entry["inputSchema"])
+        props = schema.setdefault("properties", {})
+        local_props = (entry.get("transportExceptions") or {}).get("localOnlyProperties") or {}
+        if isinstance(local_props, dict):
+            for prop_name, prop_schema in local_props.items():
+                props[prop_name] = copy.deepcopy(prop_schema)
+        sig_params = set(inspect.signature(tool.fn).parameters.keys())
+        schema_params = set(props.keys())
+        if sig_params != schema_params:
+            raise RuntimeError(
+                f"[studio_mcp] Parameter drift on '{entry['name']}': signature={sorted(sig_params)} schema={sorted(schema_params)}"
+            )
+        tool.parameters = schema
+
+
+_apply_shared_catalog_schemas()
+
 
 def main():
     mcp.run("stdio")
