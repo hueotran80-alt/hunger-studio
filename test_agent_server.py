@@ -368,9 +368,9 @@ class BridgeAndMCPTests(unittest.TestCase):
         script = r"""
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 globalThis.window = { addEventListener() {} };
-const source = fs.readFileSync(process.argv[1], 'utf8');
-const { StudioBridge } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { StudioBridge } = await import(pathToFileURL(process.argv[1]).href);
 const bridge = Object.create(StudioBridge.prototype);
 let getterHits = 0;
 const scene = Object.create({ inherited() { throw Error('must not execute'); } });
@@ -409,9 +409,23 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
                                      'mcp.server.mcpserver': fake}):
             mcp = load_module('agent_test_mcp', 'studio_mcp.py')
         result = {'ok': True, 'data': {'objects': 2}}
+        def assert_agent_call(mock_req, expected_method, expected_args, expected_timeout_ms=20000):
+            self.assertEqual(mock_req.call_count, 1)
+            self.assertEqual(mock_req.call_args.args[0], '/api/agent/call')
+            payload = mock_req.call_args.args[1]
+            self.assertEqual(payload['method'], expected_method)
+            self.assertEqual(payload['args'], expected_args)
+            self.assertEqual(payload['timeoutMs'], expected_timeout_ms)
+            self.assertIsInstance(payload.get('requestId'), str)
+            self.assertTrue(len(payload['requestId']) >= 16)
+            self.assertAlmostEqual(
+                mock_req.call_args.kwargs.get('timeout_s'),
+                min(125.0, (expected_timeout_ms / 1000.0) + 5.0),
+            )
+
         with patch.object(mcp, '_request', return_value=result) as request:
             self.assertEqual(json.loads(mcp.studio_agent_call('scene.tree')), result)
-            request.assert_called_once_with('/api/agent/call', {'method': 'scene.tree', 'args': []})
+            assert_agent_call(request, 'scene.tree', [])
         with patch.object(mcp, '_request', return_value={'success': False, 'error': 'secret'}):
             result = json.loads(mcp.studio_agent_call('scene.tree', [1]))
             self.assertEqual(result['error']['code'], 'E_DISABLED')
@@ -424,7 +438,7 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
         with patch.object(mcp, '_request', return_value={'ok': True, 'data': {'ok': True}}) as request:
             calibrated = json.loads(mcp.studio_material_calibrate({'baseColor': '#f7cfbf', 'metalness': 0.85}, {}))
             self.assertTrue(calibrated['ok'])
-            request.assert_called_once_with('/api/agent/call', {'method': 'material.calibrate', 'args': [{'baseColor': '#f7cfbf', 'metalness': 0.85}, {}]})
+            assert_agent_call(request, 'material.calibrate', [{'baseColor': '#f7cfbf', 'metalness': 0.85}, {}])
         with patch.object(mcp, '_request', return_value={'ok': True, 'data': {}}) as request:
             applied = json.loads(mcp.studio_material_apply('obj_1', 'copper', 'satin'))
             self.assertTrue(applied['ok'])
@@ -436,7 +450,7 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
             self.assertEqual(payload['args'][2]['materialName'], 'MAT-copper_satin')
         with patch.object(mcp, '_request', return_value={'ok': True, 'data': {}}) as request:
             json.loads(mcp.studio_material_ingest('obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}))
-            request.assert_called_once_with('/api/agent/call', {'method': 'material.ingest', 'args': ['obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}]})
+            assert_agent_call(request, 'material.ingest', ['obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}], 60000)
         self.assertEqual(json.loads(mcp.studio_material_calibrate([], {}))['error']['code'], 'E_INVALID_ARG')
         self.assertEqual(json.loads(mcp.studio_material_apply('obj_1', 'car_paint'))['error']['code'], 'E_INVALID_ARG')
         self.assertEqual(json.loads(mcp.studio_material_ingest('obj_1', {}))['error']['code'], 'E_INVALID_ARG')
