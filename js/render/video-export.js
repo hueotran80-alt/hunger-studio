@@ -20,6 +20,10 @@ import {
   rgbaToYuv420pBt709,
 } from './video-kernel-bridge.js';
 
+function checkVideoAbort(signal) {
+  if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
+}
+
 export function formatTimecode(frame, fps = 30) {
   const rawFps = Number(fps);
   const safeFps = Number.isFinite(rawFps) && rawFps > 0 ? Math.max(1, Math.round(rawFps)) : 30;
@@ -234,9 +238,7 @@ export class VideoExportManager {
     let webgpuTracer = null;
 
     // Aborting before anything is allocated must still surface as AbortError.
-    if (signal?.aborted) {
-      throw new DOMException('Video render cancelled by user', 'AbortError');
-    }
+    checkVideoAbort(signal);
 
     // Resolve 'auto' format based on browser WebCodecs capabilities
     let resolvedFormat = requestedFormat;
@@ -434,9 +436,7 @@ export class VideoExportManager {
         let physicsAccum = 0;
 
         for (let i = 0; i < totalFrames; i++) {
-          if (signal?.aborted) {
-            throw new DOMException('Video render cancelled by user', 'AbortError');
-          }
+          checkVideoAbort(signal);
 
           const currentFrame = startFrame + i * frameStep;
           if (this.timeline) {
@@ -778,6 +778,7 @@ export class VideoExportManager {
           }
         }
 
+        checkVideoAbort(signal);
         let blob;
         let hasAudio = false;
         let videoCodec = null;
@@ -815,6 +816,7 @@ export class VideoExportManager {
           if (preparedAudio && encoder.audioEncoder) {
             await encoder.addAudioPcm(preparedAudio.channels, preparedAudio.sampleRate, signal);
           }
+          checkVideoAbort(signal);
           blob = await encoder.finalize({ requireFrames: true });
           hasAudio = encoder.hasAudio();
           videoCodec = encoder.activeVideoCodec;
@@ -822,6 +824,7 @@ export class VideoExportManager {
           mimeType = encoder.mimeType || (resolvedFormat === 'webm' ? 'video/webm' : 'video/mp4');
         }
 
+        checkVideoAbort(signal);
         const renderMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
         if (blob && blob.size > VIDEO_BUDGET.MAX_BYTES) {
           throw new Error(
@@ -1067,7 +1070,7 @@ export class VideoExportManager {
     metadataPosition = 'bottom',
     onChunkProgress = null,
   }) {
-    if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
+    checkVideoAbort(signal);
     const { packSceneForRust, packSceneGeometryForRefit } = await import('./scene-abi-adapter.js');
     const activeCam = srcCamera || this.camera;
     if (typeof this.scene?.updateMatrixWorld === 'function') this.scene.updateMatrixWorld(true);
@@ -1120,7 +1123,7 @@ export class VideoExportManager {
       signal,
       onChunkProgress,
     });
-    if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
+    checkVideoAbort(signal);
     if (rustCache) {
       rustCache.lastRenderInfo = {
         renderWidth: res.renderWidth ?? width,

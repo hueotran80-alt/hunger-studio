@@ -3745,9 +3745,10 @@ export class RapidStudio {
     allowMediaRecorderFallback = true,
     requireFrameExact = false,
   } = {}) {
-    if (signal?.aborted) {
-      throw new DOMException('Director WebM recording cancelled', 'AbortError');
-    }
+    const checkAbort = () => {
+      if (signal?.aborted) throw new DOMException('Director WebM recording cancelled', 'AbortError');
+    };
+    checkAbort();
     const engine = (typeof window !== 'undefined') ? (window.engine || window.studioEngine) : null;
     if (!engine || !engine.renderer || !engine.camera) {
       throw new Error('3D Engine renderer/camera not initialized');
@@ -3837,9 +3838,7 @@ export class RapidStudio {
             const yuvSize = (width * height) + 2 * ((width + 1) >> 1) * ((height + 1) >> 1);
             const yuvBuf = new Uint8Array(yuvSize);
             for (let i = 0; i < totalFrames; i++) {
-              if (signal?.aborted) {
-                throw new DOMException('Director WebM recording cancelled', 'AbortError');
-              }
+              checkAbort();
               const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
               drawCompositedFrame(t);
               const img = compCtx.getImageData(0, 0, width, height);
@@ -3857,9 +3856,7 @@ export class RapidStudio {
               frameCount += 1;
               if ((i & 3) === 3) await new Promise((r) => setTimeout(r, 0));
             }
-            if (signal?.aborted) {
-              throw new DOMException('Director WebM recording cancelled', 'AbortError');
-            }
+            checkAbort();
             blob = await encoder.finalize({ requireFrames: true });
             encoderCodec = encoder.activeVideoCodec || null;
             encoderMuxerCodec = encoder.muxerCodec || null;
@@ -3929,9 +3926,7 @@ export class RapidStudio {
         await startedPromise;
         const frameIntervalMs = Math.max(16, Math.round(1000 / safeFps));
         for (let i = 0; i < totalFrames; i++) {
-          if (signal?.aborted) {
-            throw new DOMException('Director WebM recording cancelled', 'AbortError');
-          }
+          checkAbort();
           const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
           drawCompositedFrame(t);
           if (typeof videoTrack?.requestFrame === 'function') {
@@ -3947,9 +3942,7 @@ export class RapidStudio {
           try { recorder.requestData(); } catch (_) {}
           await new Promise((r) => setTimeout(r, 60));
         }
-        if (signal?.aborted) {
-          throw new DOMException('Director WebM recording cancelled', 'AbortError');
-        }
+        checkAbort();
         if (recorder.state === 'recording') {
           try { recorder.requestData(); } catch (_) {}
           recorder.stop();
@@ -3966,9 +3959,7 @@ export class RapidStudio {
         encoderCodec = recorder.mimeType || mimeType;
       }
 
-      if (signal?.aborted) {
-        throw new DOMException('Director WebM recording cancelled', 'AbortError');
-      }
+      checkAbort();
       if (!blob || blob.size < 256) {
         throw new Error(`recordDirectorWebM produced an empty/invalid WebM blob (${blob?.size || 0} bytes, submitted=${frameCount})`);
       }
@@ -4017,12 +4008,17 @@ export class RapidStudio {
     }
 
     // Upload to /api/agent/upload so CLI/MCP immediately has the file on disk
+    checkAbort();
+    const reader = new FileReader();
+    const abortRead = () => reader.abort();
     const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
+      reader.onabort = () => reject(new DOMException('Director WebM recording cancelled', 'AbortError'));
+      signal?.addEventListener('abort', abortRead, { once: true });
       reader.onload = () => resolve(String(reader.result));
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
-    });
+    }).finally(() => signal?.removeEventListener('abort', abortRead));
+    checkAbort();
     const pureBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
     if (!pureBase64 || pureBase64.length === 0) {
       throw new Error(`recordDirectorWebM encoded empty base64 payload (${blob.size} bytes)`);
@@ -4030,13 +4026,16 @@ export class RapidStudio {
 
     const resp = await fetch('/api/agent/upload', {
       method: 'POST',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fileName, fileData: pureBase64 })
     });
+    checkAbort();
     if (!resp.ok) {
       throw new Error(`recordDirectorWebM upload failed (${resp.status})`);
     }
     const uploaded = await resp.json();
+    checkAbort();
     return {
       ok: true,
       frames: directorMeta.encodedFrames,

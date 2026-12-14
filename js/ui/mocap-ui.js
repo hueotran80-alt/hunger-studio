@@ -2729,17 +2729,6 @@ export class MocapUI {
       totalFrames = Math.min(VIDEO_BUDGET.MAX_FRAMES, Math.max(2, Math.round(clip.duration * fps) + 1));
     }
 
-    this._isRendering = true;
-    this._stopSyncLoop();
-    const prevEngineRunning = Boolean(engine.isRunning);
-    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
-    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
-    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
-    const prevPaused = !this.retargeter.isPlaying;
-    this.retargeter.pause();
-    const prevTime = this.retargeter.action?.time || 0;
-    if (this.videoElement) this.videoElement.pause();
-
     if (options.signal?.aborted) {
       this.lastRenderDiagnostics = {
         pipeline: 'webcodecs-deterministic',
@@ -2764,9 +2753,19 @@ export class MocapUI {
         renderMs: 0,
         error: 'Render cancelled before start',
       };
-      this._isRendering = false;
       return false;
     }
+
+    this._isRendering = true;
+    this._stopSyncLoop();
+    const prevEngineRunning = Boolean(engine.isRunning);
+    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
+    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
+    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
+    const prevPaused = !this.retargeter.isPlaying;
+    this.retargeter.pause();
+    const prevTime = this.retargeter.action?.time || 0;
+    if (this.videoElement) this.videoElement.pause();
 
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
@@ -3069,9 +3068,9 @@ export class MocapUI {
       this._log('⚠️ No motion clip available. Click "Analyze & Apply Full Video" before rendering.', '#e67e22');
       return Promise.resolve(false);
     }
-    if (typeof engine.start === 'function' && !engine.isRunning) engine.start();
 
     const hasWebCodecs = typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
+    const fallbackDisabled = options.liveStream !== true && options.allowMediaRecorderFallback === false;
     const isDeterministicFormat =
       formatVal === 'auto' || formatVal === 'mp4' || formatVal === 'webm-vp9' || formatVal === 'webm-vp8';
     if (isDeterministicFormat && hasWebCodecs && options.liveStream !== true) {
@@ -3080,24 +3079,24 @@ export class MocapUI {
         return ok;
       }
       const diagStatus = this.lastRenderDiagnostics?.status;
-      if (diagStatus !== 'unsupported' || formatVal === 'mp4' || options.allowMediaRecorderFallback === false) {
+      if (diagStatus !== 'unsupported' || formatVal === 'mp4' || fallbackDisabled) {
         return false;
       }
       this._log('⚠️ Deterministic WebCodecs codec unavailable — falling back to live MediaRecorder.', '#e67e22');
     }
 
-    if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+    if (fallbackDisabled || typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
       this.lastRenderDiagnostics = {
-        pipeline: 'mediarecorder-live',
+        pipeline: fallbackDisabled ? 'webcodecs-deterministic' : 'mediarecorder-live',
         status: 'unsupported',
         ok: false,
         cancelled: false,
         stage: 'capability',
         formatVal,
         totalBytes: 0,
-        error: 'MediaRecorder/captureStream unavailable',
+        error: fallbackDisabled ? 'WebCodecs unavailable and MediaRecorder fallback disabled' : 'MediaRecorder/captureStream unavailable',
       };
-      this._log('❌ Browser does not support MediaRecorder/captureStream. Use Chrome or Edge.', '#e74c3c');
+      this._log(`❌ ${this.lastRenderDiagnostics.error}`, '#e74c3c');
       return Promise.resolve(false);
     }
 

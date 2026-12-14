@@ -134,7 +134,8 @@ try {
     HTMLAnchorElement.prototype.click = () => { downloadClicks++; };
 
     const cancelRuns = [];
-    const origRenderVideo = VideoExportManager.prototype.renderVideo;
+    const origEncode = VideoEncoder.prototype.encode;
+    const running = engine.isRunning;
     try {
       for (const cfg of [
         { label: 'pre_auto', format: 'auto', preAbort: true },
@@ -142,9 +143,12 @@ try {
         { label: 'pre_vp9', format: 'webm-vp9', preAbort: true },
         { label: 'pre_vp8', format: 'webm-vp8', preAbort: true },
         { label: 'pre_live', format: 'webm-vp9', liveStream: true, preAbort: true },
-        { label: 'mid_auto', format: 'auto', preAbort: false },
+        ...['auto', 'mp4', 'webm-vp9', 'webm-vp8'].map(format => ({ label: 'mid_' + format, format })),
         { label: 'mid_live', format: 'webm-vp9', liveStream: true, preAbort: false },
       ]) {
+        if (!cfg.preAbort && cfg.format !== 'mp4') engine.stop();
+        else if (running && !engine.isRunning) engine.start();
+        const wasRunning = engine.isRunning;
         ui.retargeter.seek(0.25);
         ui.retargeter.pause();
         if (!engine.camera.isOrthographicCamera) engine.toggleProjection();
@@ -155,9 +159,9 @@ try {
         const ac = new AbortController();
         if (cfg.preAbort) ac.abort('pre-cancel');
         else if (!cfg.liveStream) {
-          VideoExportManager.prototype.renderVideo = async function (opts) {
+          VideoEncoder.prototype.encode = function (...args) {
+            origEncode.apply(this, args);
             ac.abort('mid-deterministic-cancel');
-            return origRenderVideo.call(this, opts);
           };
         } else {
           setTimeout(() => ac.abort('mid-live-cancel'), 120);
@@ -165,7 +169,7 @@ try {
         const ok = await ui.renderVideo({
           format: cfg.format, liveStream: Boolean(cfg.liveStream), signal: ac.signal, download: true, includeAudio: false,
         });
-        VideoExportManager.prototype.renderVideo = origRenderVideo;
+        VideoEncoder.prototype.encode = origEncode;
         cancelRuns.push({
           label: cfg.label,
           ok,
@@ -173,6 +177,7 @@ try {
           pipeline: ui.lastRenderDiagnostics?.pipeline,
           preservedSentinel: ui.lastRenderResult === sentinelMarker,
           downloadClicks,
+          restoredEngine: engine.isRunning === wasRunning,
           restoredOrtho: Math.abs(cam.left - leftBefore) < 1e-6,
           restoredControls: engine.controls.enabled === ctrlBefore,
           restoredGov: engine.viewportGovernor ? engine.viewportGovernor.enabled === govBefore : true,
@@ -180,7 +185,8 @@ try {
         });
       }
     } finally {
-      VideoExportManager.prototype.renderVideo = origRenderVideo;
+      VideoEncoder.prototype.encode = origEncode;
+      if (running) engine.start();
       HTMLAnchorElement.prototype.click = origClick;
     }
 
@@ -261,19 +267,95 @@ try {
       });
     } catch (e) { dirMidAborted = e?.name === 'AbortError'; }
 
+    const late = [];
+    const { VideoEncoderClient } = await import('/js/render/video-encoder.js');
+    const mgr = new VideoExportManager({ renderer: engine.renderer, camera: engine.camera,
+      scene: engine.scene, rasterRenderer: engine.rasterRenderer });
+    for (const phase of ['last-frame', 'finalize']) {
+      const ac = new AbortController();
+      const finalize = VideoEncoderClient.prototype.finalize;
+      let entered = false;
+      VideoEncoderClient.prototype.finalize = async function (...args) {
+        entered = true;
+        const result = await finalize.apply(this, args);
+        if (phase === 'finalize') ac.abort();
+        return result;
+      };
+      let cancelled = false;
+      try {
+        await mgr.renderVideo({ signal: ac.signal, format: 'webm', width: 320, height: 240,
+          startFrame: 0, endFrame: 1, includeAudio: false, postProcess: false,
+          onProgress: ({ progress }) => { if (phase === 'last-frame' && progress === 1) ac.abort(); } });
+      } catch (e) {
+        if (e.name !== 'AbortError') throw e;
+        cancelled = true;
+      } finally { VideoEncoderClient.prototype.finalize = finalize; }
+      late.push({ phase, cancelled, entered, busy: mgr.isExporting });
+    }
+
+    // Abort while reading the blob and while the local upload request is in flight.
+    const read = FileReader.prototype.readAsDataURL;
+    const fetchOriginal = window.fetch;
+    const directorAbort = [];
+    for (const phase of ['read', 'upload']) {
+      const ac = new AbortController();
+      let attempted = false;
+      FileReader.prototype.readAsDataURL = function (blob) {
+        if (phase === 'read') this.addEventListener('loadstart', () => ac.abort(), { once: true });
+        return read.call(this, blob);
+      };
+      window.fetch = async (url, opts) => {
+        if (url !== '/api/agent/upload') return fetchOriginal(url, opts);
+        attempted = true;
+        if (opts.signal !== ac.signal) throw new Error('Upload did not receive the recording signal');
+        return new Promise((resolve, reject) => {
+          opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+          queueMicrotask(() => ac.abort());
+        });
+      };
+      let cancelled = false;
+      try {
+        await window.studio.recordDirectorWebM({ duration: 0.25, fps: 12, width: 240, height: 320,
+          fileName: 'never_' + phase + '.webm', signal: ac.signal });
+      } catch (e) {
+        if (e.name !== 'AbortError') throw e;
+        cancelled = true;
+      } finally {
+        FileReader.prototype.readAsDataURL = read;
+        window.fetch = fetchOriginal;
+      }
+      directorAbort.push({ phase, cancelled, attempted });
+    }
+    window.VideoEncoder = undefined;
+    let blocked;
+    try {
+      const ok = await ui.renderVideo({ format: 'webm-vp8', allowMediaRecorderFallback: false, download: false });
+      blocked = !ok && ui.lastRenderDiagnostics.status === 'unsupported';
+    } finally { window.VideoEncoder = origVE; }
+
     engine.scene.remove(movCube); movCube.geometry.dispose(); movCube.material.dispose();
-    return { cancelRuns, vp8Ok, vp8Diag, vp8Ebml, vp9Ok, vp9Diag, vp9Ebml, unsupOk, unsupDiag, dirRuns, exactRejected, wcErrRejected, dirPreAborted, dirMidAborted };
+    return { late, directorAbort, blocked, cancelRuns, vp8Ok, vp8Diag, vp8Ebml, vp9Ok, vp9Diag, vp9Ebml, unsupOk, unsupDiag, dirRuns, exactRejected, wcErrRejected, dirPreAborted, dirMidAborted };
   })()`, 180000);
 
+  assert.deepEqual(e2e.late, [
+    { phase: 'last-frame', cancelled: true, entered: false, busy: false },
+    { phase: 'finalize', cancelled: true, entered: true, busy: false },
+  ]);
+  assert.deepEqual(e2e.directorAbort, [
+    { phase: 'read', cancelled: true, attempted: false },
+    { phase: 'upload', cancelled: true, attempted: true },
+  ]);
+  assert.equal(e2e.blocked, true, 'Missing WebCodecs must respect allowMediaRecorderFallback=false');
+  assert.equal(e2e.cancelRuns.length, 10);
   for (const c of e2e.cancelRuns) {
     assert.strictEqual(c.ok, false, `${c.label} must return false`);
     assert.strictEqual(c.status, 'cancelled', `${c.label} status=${c.status}`);
     assert.strictEqual(c.preservedSentinel, true, `${c.label} overwrote previous lastRenderResult`);
     assert.strictEqual(c.downloadClicks, 0, `${c.label} triggered download`);
-    assert.ok(c.restoredOrtho && c.restoredControls && c.restoredGov && !c.isRendering, `${c.label} state not restored`);
+    assert.ok(c.restoredEngine && c.restoredOrtho && c.restoredControls && c.restoredGov && !c.isRendering, `${c.label} state not restored`);
   }
   passed++;
-  console.log(`ok   3.9.2 P1 Cancellation (${e2e.cancelRuns.length}/7 paths: pre/mid x auto/mp4/vp9/vp8/liveStream) — cancelled cleanly, 0 downloads, state restored`);
+  console.log(`ok   3.9.2 P1 Cancellation (${e2e.cancelRuns.length}/10 paths: pre/mid x auto/mp4/vp9/vp8/liveStream) — cancelled cleanly, 0 downloads, state restored`);
 
   assert.strictEqual(e2e.vp8Ok, true);
   assert.strictEqual(e2e.vp8Diag.muxerCodec, 'V_VP8');
