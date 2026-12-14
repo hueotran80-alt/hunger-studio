@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import {
   buildClayGeometry,
@@ -14,8 +13,7 @@ import { RapidStudio } from '../js/scripting/rapid-api.js';
 import { TxManager, IdRegistry, LogBuffer, EventBus } from '../js/agent/agent-core.js';
 import { createAgent } from '../js/agent/agent-api.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+import { ROOT, withDomStubs, makeSceneFixture } from './track4/test_helpers.mjs';
 
 let passed = 0;
 async function test(name, fn) {
@@ -27,89 +25,6 @@ async function test(name, fn) {
     console.error(`FAIL ${name}\n${err?.stack || err}`);
     process.exitCode = 1;
   }
-}
-
-function makeSceneFixture() {
-  const scene = new THREE.Scene();
-  const rootContainer = new THREE.Group();
-  rootContainer.name = 'Root';
-  scene.add(rootContainer);
-
-  const selected = new Set();
-  const objects = new Map();
-  const sm = {
-    scene,
-    rootContainer,
-    objects,
-    selectedObjects: selected,
-    activeObject: null,
-    undoStack: [],
-    redoStack: [],
-    _listeners: new Map(),
-    on(evt, fn) {
-      if (!this._listeners.has(evt)) this._listeners.set(evt, new Set());
-      this._listeners.get(evt).add(fn);
-    },
-    emit(evt, payload) {
-      this._listeners.get(evt)?.forEach((fn) => fn(payload));
-    },
-    getSelectedObjects() { return [...selected]; },
-    setSelection(list) {
-      selected.clear();
-      for (const o of list || []) selected.add(o);
-      this.activeObject = (list && list[list.length - 1]) || null;
-    },
-    getActiveObject() { return this.activeObject; },
-    addObject(obj, parent = null) {
-      const target = parent || rootContainer;
-      target.add(obj);
-      if (!obj.userData) obj.userData = {};
-      if (!obj.userData.id) obj.userData.id = obj.uuid;
-      objects.set(obj.userData.id, obj);
-      this.emit('objectAdded', { object: obj, parent: target });
-      return obj;
-    },
-    resolveObject(nameOrId) {
-      return objects.get(nameOrId) || scene.getObjectByName(String(nameOrId)) || null;
-    },
-    executeCommand(cmd) {
-      cmd?.execute?.();
-      this.undoStack.push(cmd);
-      this.redoStack.length = 0;
-    },
-    canUndo() { return this.undoStack.length > 0; },
-    canRedo() { return this.redoStack.length > 0; },
-    undo() { const c = this.undoStack.pop(); c?.undo?.(); if (c) this.redoStack.push(c); },
-    redo() { const c = this.redoStack.pop(); c?.execute?.(); if (c) this.undoStack.push(c); },
-    clearHistory() { this.undoStack.length = 0; this.redoStack.length = 0; },
-    requestRender() {},
-  };
-
-  const engine = {
-    transformControls: { object: null, detach() {} },
-    markShadowDirty() {},
-    requestRender() {},
-    focusOnObject() {},
-  };
-  const app = { sceneManager: sm, engine, currentShadingMode: 'solid' };
-  const ctx = {
-    app,
-    engine,
-    sceneManager: sm,
-    log: new LogBuffer(),
-    events: new EventBus(),
-    ids: new IdRegistry('obj_'),
-    changed() {},
-    assignHierarchy(root) { root.traverse((o) => ctx.ids.assign(o)); },
-    node(id) {
-      let found = null;
-      rootContainer.traverse((o) => { if (ctx.ids.assign(o) === id) found = o; });
-      if (!found) throw new Error(`Not found: ${id}`);
-      return found;
-    },
-    mesh(id) { return ctx.node(id); },
-  };
-  return { scene, rootContainer, sm, engine, app, ctx };
 }
 
 await test('Characterization 1: Sculpt clay, island removal, diagnoseGeometry & createSculptTools contract', async () => {
@@ -146,6 +61,8 @@ await test('Characterization 1: Sculpt clay, island removal, diagnoseGeometry & 
   big.dispose(); tiny.dispose(); combined.dispose(); stripped.geometry.dispose();
 
   const { ctx } = makeSceneFixture();
+  ctx.ids = new IdRegistry('obj_');
+  ctx.assignHierarchy = (root) => root.traverse((o) => ctx.ids.assign(o));
   const tools = createSculptTools(ctx);
   assert.deepEqual(Object.keys(tools.sculpt), [
     'enter', 'exit', 'buildClay', 'buildClayFromBalls', 'fuseMeshes', 'voxelRemesh',
@@ -165,10 +82,8 @@ await test('Characterization 2: RapidAPI _parseColor & active setColor/setEmissi
   const { scene, sm, engine } = makeSceneFixture();
   const studio = new RapidStudio({ scene, sceneManager: sm, engine, THREE });
 
-  // _parseColor defaults to 0x95a5a6
   assert.equal(studio._parseColor(undefined).getHex(), 0x95a5a6);
 
-  // Active setColor (line 2781) mutates single/multi-material Mesh & plain {material}, defaults to 0x95a5a6
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xffffff }));
   mesh.name = 'MyCube';
   sm.addObject(mesh);
@@ -189,7 +104,6 @@ await test('Characterization 2: RapidAPI _parseColor & active setColor/setEmissi
   studio.setColor(plainObj, '#0000ff');
   assert.equal(plainObj.material.color.getHex(), 0x0000ff);
 
-  // Baseline defect locked by characterization: active setColor ignores string names and THREE.Group children
   mesh.material.color.setHex(0xffffff);
   assert.equal(studio.setColor('MyCube', '#123456'), 'MyCube');
   assert.equal(mesh.material.color.getHex(), 0xffffff, 'active L2781 setColor does not resolve string name');
@@ -199,7 +113,6 @@ await test('Characterization 2: RapidAPI _parseColor & active setColor/setEmissi
   studio.setColor(grp, '#abcdef');
   assert.equal(child.material.color.getHex(), 0xffffff, 'active L2781 setColor does not traverse THREE.Group');
 
-  // Active setEmissive (line 2796): skips BasicMaterial without .emissive, defaults missing color to 0x95a5a6
   studio.setEmissive(mesh, undefined, 2.5);
   assert.equal(mesh.material.emissive.getHex(), 0x95a5a6);
   assert.equal(mesh.material.emissiveIntensity, 2.5);
@@ -213,48 +126,23 @@ await test('Characterization 3: DSL isolation in agent-exec-worker, executeIsola
   assert.ok(!workerSrc.includes('simulationManager') && !workerSrc.includes('renderVideo'));
   assert.ok(workerSrc.includes('addExtrude') && workerSrc.includes('applyProceduralPBR') && workerSrc.includes('indexGeometry'));
 
-  const prevWindow = globalThis.window;
   const prevFetch = globalThis.fetch;
-  const prevDocument = globalThis.document;
-  const prevObs = globalThis.MutationObserver;
-  const prevAddEvt = globalThis.addEventListener;
-  const prevRemEvt = globalThis.removeEventListener;
-  const prevDispatch = globalThis.dispatchEvent;
-  const fakeEl = () => ({ id: '', style: {}, dataset: {}, classList: { add() {}, remove() {} }, setAttribute() {}, appendChild() {}, remove() {}, addEventListener() {} });
-  globalThis.window = globalThis;
-  globalThis.addEventListener = () => {};
-  globalThis.removeEventListener = () => {};
-  globalThis.dispatchEvent = () => {};
-  globalThis.MutationObserver = class { observe() {} disconnect() {} };
-  globalThis.document = {
-    getElementById: () => null,
-    createElement: fakeEl,
-    head: fakeEl(),
-    body: fakeEl(),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-  };
-  try {
+  await withDomStubs(async () => {
     const { app } = makeSceneFixture();
     const agent = await createAgent(app);
 
-    // executeIsolated verifies worker CSP before spawning Worker
     globalThis.fetch = async () => ({ headers: new Headers({ 'content-security-policy': "default-src 'self'" }) });
     const badCsp = await agent.exec('return 1;');
     assert.equal(badCsp.ok, false);
     assert.equal(badCsp.error.code, 'E_PERMISSION');
 
-    // Explicit tx blocks concurrent agent.exec with E_TX_CONFLICT
     const txRes = agent.tx.begin('open_tx', { explicit: true });
     const conflict = await agent.exec('return 1;');
     assert.equal(conflict.ok, false);
     assert.equal(conflict.error.code, 'E_TX_CONFLICT');
     agent.tx.rollback(txRes.txId);
 
-    // StudioBridge case 'execute' fails closed when window.agent.exec is missing and routes when present
     const bridge = Object.create(StudioBridge.prototype);
-    const savedAgent = globalThis.window.agent;
     globalThis.window.agent = {};
     const unavailable = await bridge.handleRequest({ action: 'execute', code: 'return 1;' });
     assert.equal(unavailable.success, false);
@@ -269,35 +157,21 @@ await test('Characterization 3: DSL isolation in agent-exec-worker, executeIsola
     assert.equal(routed.isolated, true);
     assert.equal(called.code, 'return 42;');
     assert.equal(called.opts.timeout, 5000);
-    globalThis.window.agent = savedAgent;
-  } finally {
-    globalThis.window = prevWindow;
+  }).finally(() => {
     globalThis.fetch = prevFetch;
-    if (prevAddEvt === undefined) delete globalThis.addEventListener;
-    else globalThis.addEventListener = prevAddEvt;
-    if (prevRemEvt === undefined) delete globalThis.removeEventListener;
-    else globalThis.removeEventListener = prevRemEvt;
-    if (prevDispatch === undefined) delete globalThis.dispatchEvent;
-    else globalThis.dispatchEvent = prevDispatch;
-    if (prevDocument === undefined) delete globalThis.document;
-    else globalThis.document = prevDocument;
-    if (prevObs === undefined) delete globalThis.MutationObserver;
-    else globalThis.MutationObserver = prevObs;
-  }
+  });
 });
 
 await test('Characterization 4: TxManager deep:false vs deep:true buffer rollback, late async mutation & 120s timer', async () => {
-  const { sm, ctx } = makeSceneFixture();
-  const tx = new TxManager(ctx);
+  const { sm, engine } = makeSceneFixture();
+  const tx = new TxManager({ sceneManager: sm, engine, log: new LogBuffer(), events: new EventBus() });
   tx.install();
 
   const geom = new THREE.BoxGeometry(1, 1, 1);
   const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial());
   sm.addObject(mesh);
-  const origPos0 = geom.attributes.position.array[0];
-  assert.equal(origPos0, 0.5);
+  assert.equal(geom.attributes.position.array[0], 0.5);
 
-  // 1) deep:false restores transform, NOT in-place geometry array mutation (0.5 -> 44 remains 44)
   const shallowTx = tx.begin('shallow_in_place', { deep: false });
   mesh.position.x = 7;
   geom.attributes.position.array[0] = 44;
@@ -305,23 +179,19 @@ await test('Characterization 4: TxManager deep:false vs deep:true buffer rollbac
   assert.equal(mesh.position.x, 0);
   assert.equal(geom.attributes.position.array[0], 44, 'deep:false does NOT restore in-place TypedArray mutations');
 
-  // 2) deep:true restores 0.5 -> 44 -> 0.5
-  geom.attributes.position.array[0] = origPos0;
+  geom.attributes.position.array[0] = 0.5;
   const deepTx = tx.begin('deep_in_place', { deep: true });
   geom.attributes.position.array[0] = 44;
   tx.rollback(deepTx.txId);
   assert.equal(geom.attributes.position.array[0], 0.5, 'deep:true restores in-place TypedArray buffer');
 
-  // 3) Uncancelled async callback still mutates live mesh after rollback
-  let pendingAsync = null;
   const asyncTx = tx.begin('async_late', { deep: false });
-  pendingAsync = Promise.resolve().then(() => { mesh.position.y = 99; });
+  const pendingAsync = Promise.resolve().then(() => { mesh.position.y = 99; });
   tx.rollback(asyncTx.txId);
   assert.equal(mesh.position.y, 0);
   await pendingAsync;
   assert.equal(mesh.position.y, 99, 'baseline lacks abort/revocation guard for callbacks firing after rollback');
 
-  // 4) Explicit tx blocks second explicit tx and arms idle timer; rollback clears timer cleanly
   const ex1 = tx.begin('explicit_1', { explicit: true });
   assert.ok(tx._idleTimer !== null, 'explicit transaction arms 120s idle auto-commit timer');
   assert.throws(() => tx.begin('explicit_2', { explicit: true }), (e) => e?.code === 'E_TX_CONFLICT');

@@ -723,6 +723,7 @@ if command -v node >/dev/null 2>&1; then
   node tests/test_track39_regressions.mjs --offline || status=1
   node tests/test_track392_closeout.mjs --offline || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track4_characterization.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track4_runner_selftest.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"

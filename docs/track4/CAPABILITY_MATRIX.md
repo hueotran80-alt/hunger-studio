@@ -1,6 +1,6 @@
 # Track 4.0 — MCP Tool Inventory, Core Capability Matrix & Legacy Route Audit
 
-> **Phiên bản baseline:** `v0.9.0-beta.2` @ commit `cd02ae6` (nhánh `feat/track4-external-mcp`)  
+> **Phiên bản baseline:** `v0.9.0-beta.2` @ commit `cd02ae6` (nhánh `feat/track4-external-mcp`)
 > **Mục tiêu:** Kiểm kê thực nghiệm 100% từ mã nguồn hiện tại trước khi sửa bất kỳ dòng production code nào ở Track 4.1–4.7.
 
 ---
@@ -18,7 +18,7 @@ Cả `studio_mcp.py` (910L) và `cloudflare/mcp-endpoint.js` (1.433L) đang nhâ
 | 5 | `studio_material_ingest` | `:209` | `:350` | `/api/agent/call` | `material.ingest` | Tải ảnh qua `/api/agent/proxy` (`AGENT_TIMEOUT=20s`). |
 | 6 | `studio_material_set` | `:457` | `:363` | `/api/agent/call` | `material.set` | Shallow tx; cho phép `thickness` / `thinWalled`. |
 | 7 | `studio_agent_call` | `:224` | `:216` | `/api/agent/call` | Bất kỳ `window.agent.<path>` | Đi qua `StudioBridge` traversal trực tiếp, bỏ qua `CommandRegistry` & schema validation. |
-| 8 | `studio_list_agent_tools` | `:240` | `:228` | `/api/agent/call` | `docs.all` / `docs.search` | Gọi `docs.all()` gây scan DOM `ui._live()`. |
+| 8 | `studio_list_agent_tools` | `:240` | `:228` | `/api/agent/call` | `caps` (rỗng) / `docs.search` (`query`) | Python tóm tắt `tools` từ `caps` (`:245-260`); Edge gọi `caps` hoặc `docs.search` (`:988-991`). Không gọi `docs.all`. |
 | 9 | `studio_execute_dsl` | `:267` | `:238` | **`/api/execute`** (legacy) | `agent.exec` Worker | Docstring hứa Main/Modifiers/Physics nhưng thực tế chạy `agent-exec-worker.js` (`AUD-AGT-06`). |
 | 10 | `studio_generate_3d` | `:289` | `:249` | **`/api/generate`** (legacy) | `window.aiCopilot.sendPrompt` | Gắn chặt với `aiCopilot` cũ sẽ bị thu gọn thành Chat (`AUD-AGT-08/11`). |
 | 11 | `studio_get_scene` | `:305` | `:260` | **`/api/scene`** (legacy) | `case 'get_scene'` | Route riêng trùng với `agent.scene.tree` (`AUD-AGT-13`). |
@@ -32,7 +32,7 @@ Cả `studio_mcp.py` (910L) và `cloudflare/mcp-endpoint.js` (1.433L) đang nhâ
 | 19 | `studio_render_pathtrace` | `:499` | `:403` | `/api/agent/call` | `render.pathtrace` | **Bị cắt tại 20s trên `server.py`**, Edge bị `bridge-do.js:286` xóa `timeoutMs` → fallback `20s`. |
 | 20 | `studio_set_lookdev` | `:559` | `:420` | `/api/agent/call` | `render.setShading` / `setLookDev` | Chưa nối `LookDevRuntime.apply`/`auditExposure` đầy đủ (`AUD-AGT-14`). |
 | 21 | `studio_history_inspect` | `:592` | `:433` | `/api/agent/call` | `history.snapshot` | Chẩn đoán stack undo/redo. |
-| 22 | `studio_history_jump` | `:598` | `:438` | `/api/agent/call` | `history.{jumpTo,undo,redo,clear}` | Clear history xóa undo stack. |
+| 22 | `studio_history_jump` | `:598` | `:438` | `/api/agent/call` | `undo` / `redo` / `history.jumpTo` / `history.clear` | `action="undo"|"redo"` gọi root `undo`/`redo`; `jump` gọi `history.jumpTo`; `clear` gọi `history.clear` (`:601-608`, `:1132-1143`). |
 | 23 | `studio_animation_control` | `:613` | `:449` | `/api/agent/call` | `anim.{clips,play,stop,pause,seek}` | Bỏ trống `agent_id` → đẩy `"Walk"` vào arg 0 → `E_NOT_FOUND` (`AUD-AGT-02`). |
 | 24 | `studio_uv_unwrap` | `:642` | `:463` | `/api/agent/call` | `uv.{unwrap,project,pack,list}` | `method="cube"` gọi nhầm `uv.project` thay `uv.unwrap` (`AUD-AGT-03`). |
 | 25 | `studio_physics_control` | `:661` | `:476` | `/api/agent/call` | `physics.{status,configure,setBody,step}` | Thiếu `jointCreate`/`jointUpdate`/`jointRemove`/`play`/`pause`/`stop`/`reset`/`bake`. |
@@ -44,22 +44,24 @@ Cả `studio_mcp.py` (910L) và `cloudflare/mcp-endpoint.js` (1.433L) đang nhâ
 
 ---
 
-## 2. Ma trận Năng lực Core 12 Domain (`AUD-AGT-14`) & 4 Core Gaps
+## 2. Ma trận Năng lực Core 12 Domain (`AUD-AGT-14`) & Phân loại Gaps
 
-| # | Domain `AUD-AGT-14` | Trạng thái Core | Bằng chứng `file:line` trong Core | Khoảng trống Core / Giới hạn thực tế |
+> Phân loại rạch ròi: **Adapter Missing** (core đã chạy thật, chỉ thiếu `AgentAPI`/MCP wrapper) vs **Core Missing / Partial** (core còn thiếu API/kernel) vs **Unverified at Runtime** (chưa nghiệm thu qua External MCP client thật — chỉ được đóng `[x]` ở Phase 4.7 sau E2E thật).
+
+| # | Domain `AUD-AGT-14` | Trạng thái Core | Phân loại Gap | Bằng chứng `file:line` trong Core & Giới hạn thực tế |
 | --- | --- | --- | --- | --- |
-| 1 | Sculpt 2.0, Polypaint & Visual Inspect | **IMPLEMENTED** | `js/core/sculpt-mode.js`, `js/core/mesh-kernel-bridge.js:266-537`, `js/agent/agent-sculpt.js:115-1084`, `js/agent/agent-inspect.js` | `agent-sculpt.js` (2.549L) tự chứa logic hình học trùng; cần characterization test rồi tách `<= 500L`. |
-| 2 | Multi-layer Paint & Map Baking | **IMPLEMENTED** | `js/core/paint-layers.js:9-555` (`PaintLayerStack`, 6 slot PBR), `js/render/texture-baker.js:16-261` (`ao`, `normal`, `worldNormal`, `position`, `curvature`, `combined`) | Core đủ; thiếu hoàn toàn `AgentAPI` & MCP wrappers. |
-| 3 | TSL / Shader Node Graph | **IMPLEMENTED** | `js/core/shader-graph.js:35-626` (14 node + cycle check + bytecode), `js/core/shader-compiler-three.js:36-448` (`compileShaderGraphToTSL`, `applyShaderGraphToMaterial`) | Core đủ; `hunger-surface-pbr/SKILL.md:64` đang ghi sai là *unsupported*; thiếu `shader.*` API. |
-| 4 | Half-Edge Edit, Manifold CSG & OpenSubdiv | **IMPLEMENTED** | `js/core/edit-mode.js:655-6079`, `js/core/modifier-stack.js:26-370`, `js/core/modifiers.js:1287-1321` (24 loại), `js/core/geometry/manifold-adapter.js:243` | Core đủ; thiếu `edit.*` & `modifier.*` AgentAPI + MCP tools. |
-| 5 | Timeline Keyframes, F-Curve, NLA & Drivers | **IMPLEMENTED** | `js/animation/timeline-engine.js:350-3319` (`insert/delete/getKeyframe`, `insert/update/deleteFCurveKeyframe`, Actions/NLA CRUD, Drivers), `js/animation/nla-drivers.js:485-1195` | Core đủ keyframe CRUD, F-Curve, NLA, Drivers; thiếu `timeline.*` AgentAPI + MCP. |
-| 6 | Rigging Pro, VRM / SpringBone & Weights | **PARTIAL** **(Gap #3)** | `js/animation/rig-system.js:233-5900`, `js/animation/vertex-groups.js:12-426` (nằm ở `js/animation/`, không phải `js/core/geometry/`), `js/animation/vrm-adapter.js:54,162-168` | **Gap #3:** `vrm-adapter.js` mới tick/reset `springBoneManager`, **thiếu config settings/CRUD**; `rig-system.js` **thiếu `deleteCustomPose` / `updateCustomPose`**. |
-| 7 | Rapier Physics Joints, Motors, Limits & Bake | **PARTIAL** **(Gap #2)** | `js/simulation/simulation-manager.js:18-20,547-1022` (`PHYSICS_JOINT_TYPES=['revolute','fixed']`, `PHYSICS_MOTOR_MODES=['off','velocity','position','servo']`, `setJointConfig`, `play/pause/reset/stepFrames/bake`) | **Gap #2:** `SimulationManager` **thiếu method `stop()`** (chỉ có `pause()` + `reset()`), và **chỉ hỗ trợ `revolute` + `fixed`** (không có prismatic/spherical/6-DoF). |
-| 8 | `xatlas` UV Unwrap, Layout & Decal | **PARTIAL** **(Gap #4b)** | `js/core/geometry/xatlas-adapter.js:28-232`, `js/agent/agent-geometry.js:581-790` (`uv.list/unwrap/project/pack/transform/selectRegion`, `decal.project`) | **Gap #4b:** `agent-geometry.js:609` chặn `angle`/`conformal` & chưa nối `xatlas`; `decal.project` (`L728`) chỉ hỗ trợ `blendMode: 'normal'` (skinned mesh bắt buộc `bake: true`). |
-| 9 | Video 4K (MP4/WebM) & Look-Dev Contract/Audit | **IMPLEMENTED** | `js/render/video-export.js:77-915`, `js/core/lookdev-contract.js:137-221`, `js/core/lookdev-runtime.js:9-329`, `js/core/exposure-audit.js:25-136` | Core đủ; thiếu `render.video` (với `AbortSignal`) & `lookdev.{applyContract,auditExposure}` trên AgentAPI/MCP. |
-| 10 | Cloud Save, Share/Embed & Multi-Format Export | **IMPLEMENTED** | `js/cloud/cloud-client.js:133-617`, `js/embed/embed-core.js:9-28`, `js/exporters/export-import.js:644-3614`, `js/core/assimp-client.js:80` | Core đủ; thiếu `cloud.*`, `share.*`, `export.model`, `material.catalog` trên AgentAPI. |
-| 11 | Scene Diagnostics, Self-Repair, Auto-LOD & Collections | **PARTIAL** **(Gap #4a)** | `js/core/scene-budget.js:49-274`, `js/core/lod-manager.js:97-494`, `js/core/collection-manager.js:10-337`, `js/core/mesh-kernel-bridge.js:95-618`, `js/core/geometry/normals.js:68` | **Gap #4a:** **Không có hàm `selfRepair` đơn lẻ** — sửa mesh tự động phải là pipeline tổ hợp (`diagnoseGeometry → removeMeshIslands → weldAndExtractTopology → recalculateNormals`) có fallback/rollback rõ ràng. |
-| 12 | Engineering CAD (`OpenCASCADE.js` Worker) | **MISSING trong Worker/Client** **(Gap #1)** | `js/workers/cad-occt-worker.js:102-183`, `js/core/cad-occt-client.js:135-211` (chỉ có `importStep/Brep`, `importIges`, `exportStep`, `cadBoolean`, `cadPrimitive` `filletRadius`); kernel có ở `vendor/occt-worker/index.js:300,307,324,341,582` | **Gap #1:** **Chưa nối `fillet` BREP tùy ý, `chamfer`, `extrudeBrep`, `revolveBrep` qua Worker/Client** (dù `OcctKernel` đã có API). Phải nối thật ở 4.5A trong `cad-occt-worker.js` + `cad-occt-client.js` (0% static link LGPL) và test round-trip STEP/BREP trước khi mở MCP. |
+| 1 | Sculpt 2.0, Polypaint & Visual Inspect | **IMPLEMENTED** | Legacy Monolith (`agent-sculpt.js` 2.549L) + Skill thiếu | `sculpt-mode.js`, `mesh-kernel-bridge.js:266-537`, `agent-sculpt.js:115-1084`, `agent-inspect.js` |
+| 2 | Multi-layer Paint & Map Baking | **IMPLEMENTED** | **Adapter Missing** + Skill thiếu | `paint-layers.js:9-555` (`PaintLayerStack`, 6 slot PBR), `texture-baker.js:16-261` (`ao/normal/worldNormal/position/curvature/combined`) |
+| 3 | TSL / Shader Node Graph | **IMPLEMENTED** | **Adapter Missing** + Skill ghi sai | `shader-graph.js:35-626` (14 node + cycle check), `shader-compiler-three.js:36-448`; `hunger-surface-pbr/SKILL.md:64` báo sai |
+| 4 | Half-Edge Edit, Manifold CSG & OpenSubdiv | **IMPLEMENTED** | **Adapter Missing** + Skill thiếu | `edit-mode.js:655-6079`, `modifier-stack.js:26-370`, `modifiers.js:1287-1321` (24 loại), `manifold-adapter.js:243` |
+| 5 | Timeline Keyframes, F-Curve, NLA & Drivers | **IMPLEMENTED** | **Adapter Missing** + Skill thiếu | `timeline-engine.js:350-3319` (keyframe/F-Curve/Action/NLA/Driver CRUD), `nla-drivers.js:485-1195` |
+| 6 | Rigging Pro, VRM / SpringBone & Weights | **PARTIAL** **(Gap #3)** | **Core Missing** (SpringBone config CRUD, `deleteCustomPose`/`updateCustomPose`) + **Adapter Missing** | `rig-system.js:233-5900`, `js/animation/vertex-groups.js:12-426`; `vrm-adapter.js:54,162-168` mới tick/reset runtime |
+| 7 | Rapier Physics Joints, Motors, Limits & Bake | **PARTIAL** **(Gap #2)** | **Core Missing** (`stop()`, joint ngoài `revolute`/`fixed`) + **Adapter Missing** | `simulation-manager.js:18-20,547-1022` (`revolute`/`fixed`, motors `off/velocity/position/servo`, `play/pause/reset/stepFrames/bake`) |
+| 8 | `xatlas` UV Unwrap, Layout & Decal | **PARTIAL** **(Gap #4b)** | **Core/Adapter Partial** (`agent-geometry.js:609` chưa nối `xatlas`; `decal` chỉ `blendMode:'normal'`) + **Adapter Bug (`AUD-AGT-03`)** | `xatlas-adapter.js:28-232`, `agent-geometry.js:581-790` (skinned mesh decal bắt buộc `bake: true`) |
+| 9 | Video 4K (MP4/WebM) & Look-Dev Contract/Audit | **IMPLEMENTED** | **Adapter Missing** (`render.video`, `lookdev.*`) + **Unverified MCP Runtime** | `video-export.js:77-915`, `lookdev-contract.js:137-221`, `lookdev-runtime.js:9-329`, `exposure-audit.js:25-136` |
+| 10 | Cloud Save, Share/Embed & Multi-Format Export | **IMPLEMENTED** | **Adapter Missing** (`cloud.*`, `share.*`, `export.model`, `material.catalog`) + **Adapter Bug (`AUD-AGT-05`)** | `cloud-client.js:133-617`, `embed-core.js:9-28`, `export-import.js:644-3614`, `assimp-client.js:80` |
+| 11 | Scene Diagnostics, Self-Repair, Auto-LOD & Collections | **PARTIAL** **(Gap #4a)** | **Core Missing** (chưa có hàm `selfRepair` đơn lẻ — dùng pipeline tổ hợp) + **Adapter Missing** | `scene-budget.js:49-274`, `lod-manager.js:97-494`, `collection-manager.js:10-337`, `mesh-kernel-bridge.js:95-618`, `normals.js:68` |
+| 12 | Engineering CAD (`OpenCASCADE.js` Worker) | **MISSING trong Worker/Client** **(Gap #1)** | **Core Missing trong Worker/Client** (`cadFillet`, `cadChamfer`, `extrudeBrep`/`revolveBrep` mới có ở `vendor/occt-worker/index.js`, chưa nối Worker/Client) + **Adapter Missing** | `cad-occt-worker.js:102-183`, `cad-occt-client.js:135-211`, `vendor/occt-worker/index.js:300,307,324,341,582` |
 
 ---
 
