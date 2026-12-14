@@ -726,6 +726,7 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track4_runner_selftest.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track41_catalog.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track41_tx_safety.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track41_do_integration.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"
@@ -740,6 +741,10 @@ if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
   node tests/test_dist_production.mjs --build || status=1
+
+  echo
+  echo "== 68b/68  Track 4.1 Real Parity E2E (Python MCP stdio + Miniflare DO + Chrome) =="
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track41_parity_e2e.mjs || status=1
 else
   echo
   echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled (Tier 2 browser & dist deferred)"

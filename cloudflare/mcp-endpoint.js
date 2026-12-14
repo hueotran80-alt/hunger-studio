@@ -403,7 +403,14 @@ export async function handleBridgeRoute(request, env, url) {
   let commandPayload = null;
   if (path === '/api/agent/call' && method === 'POST') {
     const body = await readJsonSafe(request);
-    commandPayload = { action: 'agent', method: body.method, args: Array.isArray(body.args) ? body.args : [] };
+    commandPayload = {
+      action: 'agent',
+      method: body.method,
+      args: Array.isArray(body.args) ? body.args : [],
+      ...(Number.isFinite(Number(body.timeoutMs)) ? { timeoutMs: Number(body.timeoutMs) } : {}),
+      ...(body.requestId ? { requestId: String(body.requestId).slice(0, 128) } : {}),
+      ...(body.confirm === true ? { confirm: true } : {}),
+    };
   } else if (path === '/api/execute' && method === 'POST') {
     const body = await readJsonSafe(request);
     if (body.privileged === true) {

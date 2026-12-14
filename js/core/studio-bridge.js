@@ -844,20 +844,25 @@ export class StudioBridge {
         }
         try {
           const sm = window.sceneManager;
-          const txMgr = window.commandRegistry?.txManager || window.txManager;
+          const txMgr = window.commandRegistry?.txManager || window.txManager || window.app?._agentTx || window.agent?._tx;
           if (txMgr && sm && typeof txMgr.run === 'function') {
             await txMgr.run('Clear scene', () => {
-              if (window.studio && typeof window.studio.clearScene === 'function') {
-                window.studio.clearScene();
-              } else if (typeof sm.clearScene === 'function') {
-                sm.clearScene();
+              const roots = sm.rootContainer ? [...sm.rootContainer.children] : [];
+              for (const obj of roots) {
+                if (obj.userData?.isSystemObject || obj.userData?.isHelper) continue;
+                obj.traverse?.((c) => { if (c.userData?.id) sm.objects?.delete?.(c.userData.id); });
+                obj.removeFromParent?.();
+                sm.emit?.('objectRemoved', { object: obj });
               }
+              sm.setSelection?.([]);
             }, { deep: false });
           } else if (window.studio && typeof window.studio.clearScene === 'function') {
             window.studio.clearScene();
           } else if (sm && typeof sm.clearScene === 'function') {
             sm.clearScene();
           }
+          window.engine?.markShadowDirty?.();
+          window.engine?.requestRender?.();
           return { success: true, ok: true, cleared: true, message: 'Scene cleared' };
         } catch (err) {
           return { success: false, ok: false, error: err?.message || String(err) };

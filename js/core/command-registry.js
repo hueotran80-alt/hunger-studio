@@ -196,6 +196,10 @@ export class CommandRegistry {
         }
         validateToolArgs(tool, args);
         await enforceDestructivePolicy(tool, args, ctx);
+        if (!tool.readOnly && this.txManager?.open && !this.txManager.stack?.some((t) => t.explicit)
+          && this.txManager.activeOwnerToken && (!ctx?.ownerToken || ctx.ownerToken !== this.txManager.activeOwnerToken)) {
+          throw createRegistryError('E_TX_CONFLICT', `Cannot run "${tool.id}" while another transaction is active.`, 'Wait for the active write transaction to complete.', tool.id);
+        }
         const execCtx = {
           ...(ctx && typeof ctx === 'object' ? ctx : {}),
           toolId: tool.id,

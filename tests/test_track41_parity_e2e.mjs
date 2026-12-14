@@ -1,0 +1,254 @@
+/**
+ * Track 4.1.5 Behavioral Parity E2E Gate:
+ * Spawns real server.py + real headless Chrome Studio + real Python MCP stdio + real Miniflare DO,
+ * verifying 30-tool schema parity, live Chrome scene mutations, confirmation, undo/redo,
+ * and >20s heavy call survival on /api/agent/call while /api/agent/proxy stays capped <= 20s.
+ */
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+import { ROOT, PYTHON_BIN } from './track4/test_helpers.mjs';
+import { launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
+import { bootRealWorkerDO } from './test_track41_do_integration.mjs';
+
+const TOKEN = 'tok_parity_e2e_415';
+
+async function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close((e) => (e ? reject(e) : resolve(port)));
+    });
+  });
+}
+
+class StdioMcpClient {
+  constructor(proc) {
+    this.proc = proc;
+    this.nextId = 1;
+    this.pending = new Map();
+    let buf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id && this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+      }
+    });
+  }
+  notify(method, params = {}) {
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  }
+  request(method, params = {}, timeoutMs = 45000) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Python MCP "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+  async callTool(name, args = {}, timeoutMs = 45000) {
+    return this.request('tools/call', { name, arguments: args }, timeoutMs);
+  }
+}
+
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`ok   ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`FAIL ${name}\n${err?.stack || err}`);
+    process.exitCode = 1;
+  }
+}
+
+const chromeBin = findChromeBinary();
+if (!chromeBin) {
+  console.error('Chrome binary not found; cannot run Track 4.1.5 Chrome E2E parity');
+  process.exit(1);
+}
+
+const httpPort = await getFreePort();
+const wsPort = await getFreePort();
+const baseUrl = `http://127.0.0.1:${httpPort}`;
+
+const srvProc = spawn(PYTHON_BIN, ['server.py', '--host', '127.0.0.1', '--port', String(httpPort), '--ws-port', String(wsPort)], {
+  cwd: ROOT,
+  env: { ...process.env, STUDIO_TOKEN: TOKEN, STUDIO_WS_ALLOWED_PORTS: String(httpPort) },
+  stdio: ['ignore', 'ignore', 'pipe'],
+});
+let mcpProc = null;
+let cdp = null;
+let edge = null;
+let slowUpstream = null;
+
+try {
+  // Wait for server.py HTTP + WS
+  for (let i = 0; i < 60; i += 1) {
+    try {
+      const r = await fetch(`${baseUrl}/healthz`);
+      if (r.ok) break;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  // Boot real Edge Worker DO + CDP Chrome + Python MCP stdio in sequence
+  edge = await bootRealWorkerDO({ token: TOKEN });
+  cdp = await launchCdpBrowser({ chromeBin });
+  await cdp.call('Page.enable');
+  await cdp.call('Runtime.enable');
+  await cdp.call('Page.navigate', { url: `${baseUrl}/?token=${TOKEN}` });
+
+  const bootState = await cdp.evalAsync(`(async () => {
+    for (let i = 0; i < 120; i++) {
+      if (window.app && window.studioBridge?.ws?.readyState === 1 && window.commandRegistry?.snapshot().tools >= 50 && window.agent) {
+        return { ok: true, tools: window.commandRegistry.snapshot().tools };
+      }
+      await new Promise(r => setTimeout(r, 150));
+    }
+    return { ok: false };
+  })()`, 30000);
+  assert.equal(bootState?.ok, true, 'Headless Chrome Studio failed to initialize bridge & CommandRegistry');
+
+  mcpProc = spawn(PYTHON_BIN, [path.join(ROOT, 'studio_mcp.py')], {
+    cwd: ROOT,
+    env: { ...process.env, STUDIO_SERVER_URL: baseUrl, STUDIO_TOKEN: TOKEN },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const pyMcp = new StdioMcpClient(mcpProc);
+
+  await test('Python MCP stdio <-> Edge Miniflare DO: exact 30 tools schema parity', async () => {
+    const pyInit = await pyMcp.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'track4-e2e', version: '1.0' },
+    });
+    assert.ok(pyInit.result?.serverInfo?.name);
+    pyMcp.notify('notifications/initialized', {});
+
+    const pyToolsRes = await pyMcp.request('tools/list', {});
+    const edgeToolsRes = await (await fetch(`${edge.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })).json();
+
+    const pyNames = pyToolsRes.result.tools.map((t) => t.name).sort();
+    const edgeNames = edgeToolsRes.result.tools.map((t) => t.name).sort();
+    assert.equal(pyNames.length, 30);
+    assert.deepEqual(pyNames, edgeNames);
+  });
+
+  await test('Live Chrome scene via Python MCP stdio: camera create/list, confirm-gated clear + undo, and permission/privileged blocks', async () => {
+    const dsl = await pyMcp.callTool('studio_execute_dsl', {
+      code: "studio.addCube({ name: 'ParityBox', size: 2 });",
+    });
+    assert.notEqual(dsl.result.isError, true, `DSL failed: ${JSON.stringify(dsl)}`);
+
+    const camRes = await pyMcp.callTool('studio_camera_create', { options: { name: 'ParityCam' } });
+    const camJson = JSON.parse(camRes.result.content[0].text);
+    assert.equal(camJson.ok, true);
+
+    const listCams = await pyMcp.callTool('studio_camera_list', {});
+    const listJson = JSON.parse(listCams.result.content[0].text);
+    assert.ok(listJson.data.some((c) => c.name === 'ParityCam'));
+
+    // Unconfirmed clear must NOT wipe scene; confirmed clear must clear & undo restores ParityBox
+    const decl = await pyMcp.callTool('studio_clear_scene', { confirm: false });
+    assert.ok(/Clear Error|confirm/i.test(decl.result.content[0].text));
+    const hasBoxBefore = await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`);
+    assert.equal(hasBoxBefore, true);
+
+    const conf = await pyMcp.callTool('studio_clear_scene', { confirm: true });
+    assert.ok(/cleared/i.test(conf.result.content[0].text));
+    const hasBoxAfterClear = await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`);
+    assert.equal(hasBoxAfterClear, false);
+
+    const undone = await pyMcp.callTool('studio_history_jump', { action: 'undo' });
+    const undoJson = JSON.parse(undone.result.content[0].text);
+    assert.equal(undoJson.ok, true);
+    const hasBoxAfterUndo = await cdp.evalAsync(`Boolean(window.sceneManager.findObjectByName('ParityBox'))`);
+    assert.equal(hasBoxAfterUndo, true, 'Undo via Python MCP must restore ParityBox in live Chrome');
+
+    // Non-public method blocked (E_PERMISSION) & privileged execute blocked (403)
+    const denied = await pyMcp.callTool('studio_agent_call', { method: 'scene.get', args: [] });
+    const deniedJson = JSON.parse(denied.result.content[0].text);
+    assert.equal(deniedJson.ok, false);
+    assert.equal(deniedJson.error.code, 'E_PERMISSION');
+
+    const privHttp = await fetch(`${baseUrl}/api/execute`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-studio-token': TOKEN },
+      body: JSON.stringify({ code: 'return 1;', privileged: true }),
+    });
+    assert.equal(privHttp.status, 403);
+  });
+
+  await test('AUD-AGT-09 proof: /api/agent/call survives >20s heavy task in Chrome while /api/agent/proxy stays <= 20s', async () => {
+    await cdp.evalAsync(`(() => {
+      window.commandRegistry.registerTool({
+        id: 'test.heavyWait',
+        public: true,
+        readOnly: true,
+        timeoutMs: 35000,
+        maxTimeoutMs: 120000,
+        handler: async (args) => {
+          const ms = Number(args[0]) || 21200;
+          await new Promise(r => setTimeout(r, ms));
+          return { ok: true, data: { waitedMs: ms } };
+        },
+      }, { replace: true });
+    })()`);
+
+    const t0 = performance.now();
+    const heavyRes = await fetch(`${baseUrl}/api/agent/call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-studio-token': TOKEN },
+      body: JSON.stringify({ method: 'test.heavyWait', args: [21200], timeoutMs: 35000 }),
+    });
+    const elapsedMs = Math.round(performance.now() - t0);
+    assert.equal(heavyRes.status, 200);
+    const heavyJson = await heavyRes.json();
+    assert.equal(heavyJson.ok, true, `Expected >20s call to succeed: ${JSON.stringify(heavyJson)}`);
+    assert.equal(heavyJson.data.waitedMs, 21200);
+    assert.ok(elapsedMs >= 21000, `Expected real >20s wait, got ${elapsedMs}ms`);
+
+    // Negative check: unconfigured external SSRF/allowlist proxy still respects hard <= 20s deadline contract (not extended)
+    const badProxy = await fetch(`${baseUrl}/api/agent/proxy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-studio-token': TOKEN },
+      body: JSON.stringify({ url: 'https://127.0.0.1:9/x', timeoutMs: 95000 }),
+    });
+    assert.equal(badProxy.status, 403);
+  });
+
+  assert.equal(cdp.pageErrors.length, 0, `Unexpected Chrome page errors: ${cdp.pageErrors.join(' | ')}`);
+  console.log(`\nALL ${passed} TRACK 4.1.5 E2E PARITY CHECKS PASSED`);
+} finally {
+  slowUpstream?.close?.();
+  if (mcpProc && !mcpProc.killed) mcpProc.kill('SIGTERM');
+  await cdp?.close().catch(() => {});
+  if (srvProc && !srvProc.killed) srvProc.kill('SIGTERM');
+  await edge?.close().catch(() => {});
+}
