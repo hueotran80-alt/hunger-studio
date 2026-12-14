@@ -196,6 +196,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-08a',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /Unconfirmed \/api\/clear must not wipe scene/,
     run: () => withDomStubs(async () => {
       const bridge = Object.create(StudioBridge.prototype);
@@ -210,6 +211,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-08b',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /Remote privileged execution must be disabled/,
     run: () => withDomStubs(async () => {
       const bridge = Object.create(StudioBridge.prototype);
@@ -221,6 +223,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-08c',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /E_PERMISSION|allowlist|public/,
     async run() {
       const reg = new CommandRegistry();
@@ -236,6 +239,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-08d',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /E_INVALID_ARG|schema validation/,
     async run() {
       const reg = new CommandRegistry();
@@ -258,6 +262,7 @@ print(json.dumps({
   defineProbe({
     id: 'RED-08e',
     phase: '4.1',
+    expectRed: false,
     expectedFailureMatch: /E_PERMISSION|readOnly/,
     async run() {
       const { sm } = makeSceneFixture();

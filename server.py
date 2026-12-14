@@ -2697,12 +2697,16 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             })
 
         if path == '/api/execute':
+            if body.get("privileged") is True:
+                return self._send_json(403, {
+                    "success": False,
+                    "ok": False,
+                    "error": {"code": "E_PERMISSION", "message": "Remote privileged execution is disabled.", "hint": ""},
+                })
             code = body.get("code", "")
             timeout = self._num(body, "timeout", 120.0, 1.0, 600.0)
             timeout_ms = int(max(1000, min(120000, round(timeout * 1000))))
             payload = {"action": "execute", "code": code, "timeout": timeout_ms, "timeoutMs": timeout_ms}
-            if body.get("privileged") is True:
-                payload["privileged"] = True
             res = bridge_hub.send_and_wait(payload, timeout=timeout)
             return self._send_json(200 if res.get("success") else 500, res)
 
@@ -2728,10 +2732,13 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             res = bridge_hub.send_and_wait({"action": "select", "name": name})
             return self._send_json(200 if res.get("success") else 404, res)
 
-        # REST API: Clear Scene
+        # REST API: Clear Scene (explicit confirm required)
         if path == '/api/clear':
-            res = bridge_hub.send_and_wait({"action": "clear"})
-            return self._send_json(200 if res.get("success") else 500, res)
+            confirmed = body.get("confirm") is True
+            res = bridge_hub.send_and_wait({"action": "clear", "confirm": confirmed})
+            err = res.get("error") if isinstance(res.get("error"), dict) else {}
+            status_code = 200 if res.get("success") else (403 if err.get("code") in ("E_CONFIRM_REQUIRED", "E_PERMISSION") else 500)
+            return self._send_json(status_code, res)
 
         # REST API: Update Config
         if path == '/api/config':

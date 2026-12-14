@@ -438,50 +438,67 @@ export class StudioBridge {
             return fail('E_PERMISSION', 'Only public agent method paths are callable.');
           }
           toolId = method;
-          // Read data descriptors only: no inherited members or accessor side effects.
-          const root = Object.getOwnPropertyDescriptor(window, 'agent');
-          let owner = root && Object.hasOwn(root, 'value') ? root.value : null;
-          if (!owner || typeof owner !== 'object') {
-            return fail('E_DISABLED', 'Agent API is not initialized.', 'Open a studio with window.agent enabled.');
-          }
-          let callable;
-          for (let i = 0; i < parts.length; i++) {
-            const descriptor = Object.getOwnPropertyDescriptor(owner, parts[i]);
-            if (!descriptor || !Object.hasOwn(descriptor, 'value')) {
-              return fail('E_NOT_FOUND', 'Public agent method was not found.');
-            }
-            if (i === parts.length - 1) {
-              callable = descriptor.value;
-            } else {
-              owner = descriptor.value;
-              if (!owner || typeof owner !== 'object') {
-                return fail('E_PERMISSION', 'Method traversal must stay within public agent objects.');
-              }
-            }
-          }
-          if (typeof callable !== 'function') {
-            return fail('E_NOT_FOUND', 'Agent path is not callable.');
-          }
-          // Root exec is intentionally allowed: its trusted agent implementation owns
-          // worker isolation. Never route it through the legacy execute/eval action.
-          let timer;
-          const timeoutMs = Number.isFinite(req.timeoutMs) ? Math.max(1, Math.min(120000, req.timeoutMs)) : 20000;
           const callArgs = Array.isArray(req.args) ? [...req.args] : [];
+          const timeoutMs = Number.isFinite(req.timeoutMs) ? Math.max(1, Math.min(120000, req.timeoutMs)) : 20000;
           // Align agent.exec worker timeout to never outlive the bridge call deadline
-          if (req.method === 'exec' && callArgs.length >= 1) {
+          if (method === 'exec' && callArgs.length >= 1) {
             const execOpts = (callArgs[1] && typeof callArgs[1] === 'object') ? { ...callArgs[1] } : {};
             const reqExecTimeout = Number.isFinite(Number(execOpts.timeout)) ? Number(execOpts.timeout) : timeoutMs;
             execOpts.timeout = Math.max(1, Math.min(timeoutMs, reqExecTimeout));
             callArgs[1] = execOpts;
           }
+
+          const registry = window.commandRegistry;
+          const useRegistry = Boolean(
+            registry && typeof registry.invokeTool === 'function'
+            && (registry.getTool(method) || registry.listTools({ source: 'agent' }).length > 0),
+          );
+
+          let invokePromise;
+          if (useRegistry) {
+            invokePromise = Promise.resolve().then(() => registry.invokeTool(method, callArgs, {
+              enforcePolicy: true,
+              caller: 'bridge',
+              confirmed: Boolean(req.confirm),
+              timeoutMs,
+            }));
+          } else {
+            // Minimal test harness fallback when CommandRegistry has not registered agent tools
+            const root = Object.getOwnPropertyDescriptor(window, 'agent');
+            let owner = root && Object.hasOwn(root, 'value') ? root.value : null;
+            if (!owner || typeof owner !== 'object') {
+              return fail('E_DISABLED', 'Agent API is not initialized.', 'Open a studio with window.agent enabled.');
+            }
+            let callable;
+            for (let i = 0; i < parts.length; i++) {
+              const descriptor = Object.getOwnPropertyDescriptor(owner, parts[i]);
+              if (!descriptor || !Object.hasOwn(descriptor, 'value')) {
+                return fail('E_NOT_FOUND', 'Public agent method was not found.');
+              }
+              if (i === parts.length - 1) {
+                callable = descriptor.value;
+              } else {
+                owner = descriptor.value;
+                if (!owner || typeof owner !== 'object') {
+                  return fail('E_PERMISSION', 'Method traversal must stay within public agent objects.');
+                }
+              }
+            }
+            if (typeof callable !== 'function') {
+              return fail('E_NOT_FOUND', 'Agent path is not callable.');
+            }
+            invokePromise = Promise.resolve().then(() => Reflect.apply(callable, owner, callArgs));
+          }
+
+          let timer;
           try {
             let result;
-            if (req.method === 'exec') {
+            if (method === 'exec') {
               // agent.exec owns its own hard Worker timeout + busy lifecycle; await it directly so bridge never unlocks early
-              result = await Promise.resolve().then(() => Reflect.apply(callable, owner, callArgs));
+              result = await invokePromise;
             } else {
               result = await Promise.race([
-                Promise.resolve().then(() => Reflect.apply(callable, owner, callArgs)),
+                invokePromise,
                 new Promise(resolve => {
                   timer = setTimeout(() => resolve(fail('E_TIMEOUT', 'Agent browser call timed out.')), timeoutMs);
                 })
@@ -497,74 +514,60 @@ export class StudioBridge {
           }
         } catch (err) {
           const codes = new Set(['E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-            'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT']);
+            'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_CONFIRM_REQUIRED', 'E_TX_CONFLICT', 'E_CANCELLED']);
           if (typeof err?.toolId === 'string') toolId = err.toolId;
           return fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
             err?.message || 'Agent method failed.', typeof err?.hint === 'string' ? err.hint : '');
         }
       }
 
-      // 1. EXECUTE DSL SCRIPT
+      // 1. EXECUTE DSL SCRIPT (isolated agent-exec-worker only; privileged main-realm eval disabled)
       case 'execute': {
+        if (req.privileged === true) {
+          return {
+            success: false,
+            ok: false,
+            isolated: true,
+            code: 'E_PERMISSION',
+            error: { code: 'E_PERMISSION', message: 'Remote privileged execution is disabled.' },
+          };
+        }
         const code = req.code;
         if (!code) return { success: false, error: 'No code provided' };
 
-        // Default to isolated Worker + transaction path; never silently bypass into main-realm AsyncFunction
-        const usePrivileged = Boolean(req.privileged === true);
-        if (!usePrivileged) {
-          if (!window.agent || typeof window.agent.exec !== 'function') {
+        if (!window.agent || typeof window.agent.exec !== 'function') {
+          return {
+            success: false,
+            isolated: true,
+            code: 'E_UNAVAILABLE',
+            error: 'Isolated agent.exec Worker is not ready yet; refusing silent main-realm fallback.',
+          };
+        }
+        try {
+          const rawTimeout = req.timeout ?? req.timeoutMs;
+          const timeout = Number.isFinite(Number(rawTimeout))
+            ? Math.max(1000, Math.min(120000, Math.round(Number(rawTimeout))))
+            : 30000;
+          const res = await window.agent.exec(code, { timeout });
+          if (res && res.ok === false) {
             return {
               success: false,
               isolated: true,
-              code: 'E_UNAVAILABLE',
-              error: 'Isolated agent.exec Worker is not ready yet; refusing silent main-realm fallback.',
+              code: res.error?.code || 'E_EXEC_FAILED',
+              error: res.error?.message || String(res.error || 'Isolated script execution failed'),
+              result: res,
             };
-          }
-          try {
-            const rawTimeout = req.timeout ?? req.timeoutMs;
-            const timeout = Number.isFinite(Number(rawTimeout))
-              ? Math.max(1000, Math.min(120000, Math.round(Number(rawTimeout))))
-              : 30000;
-            const res = await window.agent.exec(code, { timeout });
-            if (res && res.ok === false) {
-              return {
-                success: false,
-                isolated: true,
-                code: res.error?.code || 'E_EXEC_FAILED',
-                error: res.error?.message || String(res.error || 'Isolated script execution failed'),
-                result: res,
-              };
-            }
-            window.engine?.markShadowDirty?.();
-            window.engine?.requestRender?.();
-            return {
-              success: true,
-              isolated: true,
-              message: 'Script executed in isolated agent.exec Worker',
-              result: res?.data !== undefined ? res.data : (res !== undefined ? res : null),
-            };
-          } catch (err) {
-            return { success: false, isolated: true, code: err?.code || 'E_EXEC_FAILED', error: err?.message || String(err) };
-          }
-        }
-
-        try {
-          console.warn('[StudioBridge] Executing DSL in privileged main-realm mode (explicit opt-in).');
-          const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-          const body = code.trim();
-          let ret;
-          try {
-            const exprFn = new AsyncFunction('studio', 'sceneManager', `"use strict";\nreturn (${body});`);
-            ret = await exprFn(window.studio, window.sceneManager);
-          } catch (syntaxErr) {
-            const runFn = new AsyncFunction('studio', 'sceneManager', `"use strict";\n${body}`);
-            ret = await runFn(window.studio, window.sceneManager);
           }
           window.engine?.markShadowDirty?.();
           window.engine?.requestRender?.();
-          return { success: true, isolated: false, message: 'Script executed in privileged mode', result: ret !== undefined ? ret : null };
+          return {
+            success: true,
+            isolated: true,
+            message: 'Script executed in isolated agent.exec Worker',
+            result: res?.data !== undefined ? res.data : (res !== undefined ? res : null),
+          };
         } catch (err) {
-          return { success: false, isolated: false, error: err.message, stack: err.stack };
+          return { success: false, isolated: true, code: err?.code || 'E_EXEC_FAILED', error: err?.message || String(err) };
         }
       }
 
@@ -731,15 +734,38 @@ export class StudioBridge {
         }
       }
 
-      // 7. CLEAR SCENE
+      // 7. CLEAR SCENE (enforces explicit confirmation — never bypasses requireConfirm)
       case 'clear': {
+        if (req.confirm !== true) {
+          return {
+            success: false,
+            ok: false,
+            error: {
+              code: 'E_CONFIRM_REQUIRED',
+              message: 'Scene clear requires explicit confirmation (confirm: true).',
+              hint: 'Re-run with confirm: true after obtaining confirmation.',
+            },
+          };
+        }
         try {
-          if (window.studio && typeof window.studio.clearScene === 'function') {
+          const sm = window.sceneManager;
+          const txMgr = window.commandRegistry?.txManager || window.txManager;
+          if (txMgr && sm && typeof txMgr.run === 'function') {
+            await txMgr.run('Clear scene', () => {
+              if (window.studio && typeof window.studio.clearScene === 'function') {
+                window.studio.clearScene();
+              } else if (typeof sm.clearScene === 'function') {
+                sm.clearScene();
+              }
+            }, { deep: false });
+          } else if (window.studio && typeof window.studio.clearScene === 'function') {
             window.studio.clearScene();
+          } else if (sm && typeof sm.clearScene === 'function') {
+            sm.clearScene();
           }
-          return { success: true, message: 'Scene cleared' };
+          return { success: true, ok: true, cleared: true, message: 'Scene cleared' };
         } catch (err) {
-          return { success: false, error: err.message };
+          return { success: false, ok: false, error: err?.message || String(err) };
         }
       }
 

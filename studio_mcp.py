@@ -499,11 +499,11 @@ def studio_select_object(name: str) -> str:
     return f"Select Error: {res.get('error')}"
 
 @mcp.tool()
-def studio_clear_scene() -> str:
+def studio_clear_scene(confirm: bool = False) -> str:
     """
     Clear all objects and reset the 3D scene in Web Blender Studio.
     """
-    res = _request("/api/clear", {})
+    res = _request("/api/clear", {"confirm": bool(confirm)})
     if res.get("success"):
         return "Web Blender Studio 3D scene has been cleared."
     return f"Clear Error: {res.get('error')}"

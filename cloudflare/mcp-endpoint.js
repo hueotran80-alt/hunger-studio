@@ -403,6 +403,12 @@ export async function handleBridgeRoute(request, env, url) {
     commandPayload = { action: 'agent', method: body.method, args: Array.isArray(body.args) ? body.args : [] };
   } else if (path === '/api/execute' && method === 'POST') {
     const body = await readJsonSafe(request);
+    if (body.privileged === true) {
+      return Response.json(
+        { success: false, ok: false, error: { code: 'E_PERMISSION', message: 'Remote privileged execution is disabled.' } },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
     commandPayload = {
       action: 'execute',
       code: String(body.code || ''),
@@ -422,7 +428,8 @@ export async function handleBridgeRoute(request, env, url) {
     const body = await readJsonSafe(request);
     commandPayload = { action: 'select', name: String(body.name || '') };
   } else if (path === '/api/clear' && method === 'POST') {
-    commandPayload = { action: 'clear' };
+    const body = await readJsonSafe(request);
+    commandPayload = { action: 'clear', confirm: body.confirm === true };
   }
 
   if (!commandPayload) return null;
@@ -664,7 +671,7 @@ export async function handleMcpEndpoint(request, env, url) {
         commandPayload = { action: 'select', name: String(args.name || '') };
         break;
       case 'studio_clear_scene':
-        commandPayload = { action: 'clear' };
+        commandPayload = { action: 'clear', confirm: args.confirm === true };
         break;
       case 'studio_material_calibrate': {
         if (!isPlainObject(args.spec)) throw new Error('spec must be a JSON object.');
