@@ -215,7 +215,16 @@ try {
     f1.postMessage({ type: 'studio-embed', action: 'setCamera', position: [2, 2, 2], target: [0, 0.5, 0] }, '*');
     f1.postMessage({ type: 'studio-embed', action: 'state' }, '*');
     document.getElementById('fWrongOrigin').contentWindow.postMessage({ type: 'studio-embed', action: 'play' }, '*');
-    await new Promise((r) => setTimeout(r, 350));
+    const cmdDeadline = Date.now() + 5000;
+    while (Date.now() < cmdDeadline) {
+      const slice = window.__events.slice(beforeCmds);
+      if (slice.some((e) => e.data?.event === 'pause')
+        && slice.some((e) => e.data?.event === 'clipchange')
+        && slice.some((e) => e.data?.event === 'state')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
     const afterEvs = window.__events.slice(beforeCmds);
     document.getElementById('f2').remove();
     return {

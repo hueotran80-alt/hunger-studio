@@ -3739,8 +3739,15 @@ export class RapidStudio {
     bitrate = 1400000,
     fileName = 'short_video.webm',
     onFrame = null,
-    onOverlay = null
+    onOverlay = null,
+    signal = null,
+    codec = 'auto',
+    allowMediaRecorderFallback = true,
+    requireFrameExact = false,
   } = {}) {
+    if (signal?.aborted) {
+      throw new DOMException('Director WebM recording cancelled', 'AbortError');
+    }
     const engine = (typeof window !== 'undefined') ? (window.engine || window.studioEngine) : null;
     if (!engine || !engine.renderer || !engine.camera) {
       throw new Error('3D Engine renderer/camera not initialized');
@@ -3764,6 +3771,7 @@ export class RapidStudio {
     let encoder = null;
     let blob = null;
     let frameCount = 0;
+    let directorMeta = null;
 
     try {
       if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
@@ -3798,11 +3806,17 @@ export class RapidStudio {
         if (typeof onOverlay === 'function') onOverlay(compCtx, width, height, t);
       };
 
+      let pipeline = 'webcodecs-deterministic';
+      let encoderCodec = null;
+      let encoderMuxerCodec = null;
+      let encoderColorSpace = 'unknown';
+
       // Prefer deterministic WebCodecs + Rust BT.709 I420 pipeline (exact frame count/PTS, zero dropped frames)
       const safeFps = Math.max(1, Number(fps) || 30);
       const totalFrames = Math.max(2, Math.round(duration * safeFps));
       const frameDurationUs = Math.max(1, Math.round(1_000_000 / safeFps));
-      if (typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
+      const hasWebCodecs = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
+      if (hasWebCodecs) {
         try {
           const [{ VideoEncoderClient, BT709_VIDEO_COLOR_SPACE }, { initVideoKernel, rgbaToYuv420pBt709 }] = await Promise.all([
             import('../render/video-encoder.js'),
@@ -3815,6 +3829,7 @@ export class RapidStudio {
             fps: safeFps,
             bitrate,
             format: 'webm',
+            videoCodec: codec,
             keyframeInterval: Math.max(1, Math.min(safeFps, totalFrames)),
           });
           await encoder.init();
@@ -3822,6 +3837,9 @@ export class RapidStudio {
             const yuvSize = (width * height) + 2 * ((width + 1) >> 1) * ((height + 1) >> 1);
             const yuvBuf = new Uint8Array(yuvSize);
             for (let i = 0; i < totalFrames; i++) {
+              if (signal?.aborted) {
+                throw new DOMException('Director WebM recording cancelled', 'AbortError');
+              }
               const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
               drawCompositedFrame(t);
               const img = compCtx.getImageData(0, 0, width, height);
@@ -3839,23 +3857,54 @@ export class RapidStudio {
               frameCount += 1;
               if ((i & 3) === 3) await new Promise((r) => setTimeout(r, 0));
             }
+            if (signal?.aborted) {
+              throw new DOMException('Director WebM recording cancelled', 'AbortError');
+            }
             blob = await encoder.finalize({ requireFrames: true });
+            encoderCodec = encoder.activeVideoCodec || null;
+            encoderMuxerCodec = encoder.muxerCodec || null;
+            encoderColorSpace = encoder.colorSpace || 'unknown';
           } else {
+            const capMsg = encoder.error?.message || `WebCodecs WebM (${codec}) unsupported`;
             encoder.dispose();
             encoder = null;
+            if (String(codec).toLowerCase() !== 'auto' || !allowMediaRecorderFallback || requireFrameExact) {
+              const err = new Error(capMsg);
+              err.code = 'ENCODER_UNSUPPORTED';
+              throw err;
+            }
           }
         } catch (wcErr) {
           try { encoder?.dispose(); } catch (_) {}
           encoder = null;
           throw wcErr;
         }
+      } else if (!allowMediaRecorderFallback || requireFrameExact) {
+        const err = new Error('WebCodecs unavailable and exact/non-degraded Director WebM was requested');
+        err.code = 'ENCODER_UNSUPPORTED';
+        throw err;
       }
 
       if (!blob) {
-        let mimeType = 'video/webm;codecs=vp9';
-        if (typeof MediaRecorder.isTypeSupported === 'function' && !MediaRecorder.isTypeSupported(mimeType)) {
-          mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm';
+        pipeline = 'mediarecorder-fallback';
+        if (typeof MediaRecorder === 'undefined') {
+          throw new Error('Neither WebCodecs nor MediaRecorder is available');
         }
+        const prefCodec = String(codec || 'auto').trim().toLowerCase();
+        const mimeCandidates = prefCodec === 'vp8'
+          ? ['video/webm;codecs=vp8']
+          : (prefCodec === 'vp9' ? ['video/webm;codecs=vp9'] : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']);
+        let mimeType = '';
+        if (typeof MediaRecorder.isTypeSupported === 'function') {
+          mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+        } else {
+          mimeType = mimeCandidates[0];
+        }
+        if (!mimeType) {
+          throw new Error(`MediaRecorder does not support requested codec "${codec}"`);
+        }
+        // Prime backing pixels before captureStream(0) so cold-start MediaRecorder encodes initial keyframe
+        drawCompositedFrame(0);
         const canManualCapture = typeof compCanvas.captureStream === 'function';
         stream = canManualCapture ? compCanvas.captureStream(0) : glCanvas.captureStream(safeFps);
         const videoTrack = stream.getVideoTracks()[0] || null;
@@ -3864,13 +3913,25 @@ export class RapidStudio {
         recorder.ondataavailable = (e) => {
           if (e.data && e.data.size > 0) chunks.push(e.data);
         };
+        let onStartTimer = null;
+        const startedPromise = new Promise((resolve) => {
+          recorder.onstart = () => {
+            if (onStartTimer !== null) clearTimeout(onStartTimer);
+            resolve();
+          };
+          onStartTimer = setTimeout(resolve, 250);
+        });
         const donePromise = new Promise((resolve, reject) => {
           recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
           recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
         });
         recorder.start(100);
+        await startedPromise;
         const frameIntervalMs = Math.max(16, Math.round(1000 / safeFps));
         for (let i = 0; i < totalFrames; i++) {
+          if (signal?.aborted) {
+            throw new DOMException('Director WebM recording cancelled', 'AbortError');
+          }
           const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
           drawCompositedFrame(t);
           if (typeof videoTrack?.requestFrame === 'function') {
@@ -3880,10 +3941,14 @@ export class RapidStudio {
           await new Promise((r) => setTimeout(r, frameIntervalMs));
         }
         const flushDeadline = performance.now() + 2000;
-        while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline) {
+        while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline && !signal?.aborted) {
+          drawCompositedFrame(duration);
           try { videoTrack?.requestFrame?.(); } catch (_) {}
           try { recorder.requestData(); } catch (_) {}
-          await new Promise((r) => setTimeout(r, 50));
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        if (signal?.aborted) {
+          throw new DOMException('Director WebM recording cancelled', 'AbortError');
         }
         if (recorder.state === 'recording') {
           try { recorder.requestData(); } catch (_) {}
@@ -3898,11 +3963,39 @@ export class RapidStudio {
         ]).finally(() => {
           if (stopTimer !== null) clearTimeout(stopTimer);
         });
+        encoderCodec = recorder.mimeType || mimeType;
       }
 
-      if (!blob || blob.size <= 0) {
-        throw new Error(`recordDirectorWebM produced an empty WebM blob (${frameCount} frames)`);
+      if (signal?.aborted) {
+        throw new DOMException('Director WebM recording cancelled', 'AbortError');
       }
+      if (!blob || blob.size < 256) {
+        throw new Error(`recordDirectorWebM produced an empty/invalid WebM blob (${blob?.size || 0} bytes, submitted=${frameCount})`);
+      }
+
+      const { inspectWebMBuffer } = await import('../render/webm-muxer.js');
+      const inspected = inspectWebMBuffer(new Uint8Array(await blob.arrayBuffer()));
+      if (!inspected.valid || inspected.videoFrameCount <= 0) {
+        throw new Error(`recordDirectorWebM produced invalid WebM container (valid=${inspected.valid}, decodedBlocks=${inspected.videoFrameCount}, size=${blob.size})`);
+      }
+      if (requireFrameExact && inspected.videoFrameCount < totalFrames) {
+        throw new Error(`Director WebM dropped frames (${inspected.videoFrameCount}/${totalFrames} encoded blocks)`);
+      }
+
+      directorMeta = {
+        pipeline,
+        degraded: pipeline !== 'webcodecs-deterministic',
+        frameExact: pipeline === 'webcodecs-deterministic' && inspected.videoFrameCount === totalFrames,
+        encodedFrames: inspected.videoFrameCount,
+        submittedFrames: frameCount,
+        expectedFrames: totalFrames,
+        droppedFrames: Math.max(0, totalFrames - inspected.videoFrameCount),
+        codec: inspected.codecId || encoderCodec,
+        muxerCodec: inspected.codecId || encoderMuxerCodec,
+        colorSpace: pipeline === 'webcodecs-deterministic'
+          ? encoderColorSpace
+          : (inspected.isBt709 ? 'bt709' : 'unknown'),
+      };
     } finally {
       try { encoder?.dispose(); } catch (_) {}
       try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (_) {}
@@ -3946,12 +4039,13 @@ export class RapidStudio {
     const uploaded = await resp.json();
     return {
       ok: true,
-      frames: frameCount,
+      frames: directorMeta.encodedFrames,
       size: blob.size,
       duration,
       width,
       height,
       fps,
+      ...directorMeta,
       uploaded
     };
   }

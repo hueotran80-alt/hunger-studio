@@ -29,7 +29,13 @@ import {
   downscaleRgbaBoxJs,
 } from '../js/render/video-kernel-fallback.js';
 import { VideoExportManager, VIDEO_BUDGET, formatTimecode, buildExportFilename } from '../js/render/video-export.js';
-import { VideoEncoderClient, BT709_VIDEO_COLOR_SPACE, probePreferredVideoConfig } from '../js/render/video-encoder.js';
+import {
+  VideoEncoderClient,
+  BT709_VIDEO_COLOR_SPACE,
+  probePreferredVideoConfig,
+  normalizeVideoCodecPreference,
+  filterWebmCandidates,
+} from '../js/render/video-encoder.js';
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4ArrayBufferTarget } from 'mp4-muxer';
 import {
   WebGPUPathTracer,
@@ -38,7 +44,7 @@ import {
   classifyGpuAdapterInfo,
   WebGPUDeviceLostError,
 } from '../js/render/webgpu-pathtracer.js';
-import { WebMMuxer } from '../js/render/webm-muxer.js';
+import { WebMMuxer, inspectWebMBuffer } from '../js/render/webm-muxer.js';
 import { FrameSource } from '../js/render/frame-source.js';
 import { RasterRenderer } from '../js/render/raster-renderer.js';
 import { packSceneForRust, packSceneGeometryForRefit, isRenderExcludedHelper } from '../js/render/scene-abi-adapter.js';
@@ -1493,6 +1499,74 @@ await testAsync('AUD-RND-12: Lazy FrameSource (0 buffer at new), WebM Colour 0x5
   } finally {
     if (savedVE === undefined) delete globalThis.VideoEncoder; else globalThis.VideoEncoder = savedVE;
     if (savedVF === undefined) delete globalThis.VideoFrame; else globalThis.VideoFrame = savedVF;
+  }
+});
+
+// 30. Track 3.9.2: Explicit VP8/VP9 codec routing, fail-closed unsupported & EBML inspectWebMBuffer
+await testAsync('Track 3.9.2: Explicit WebM VP8/VP9 codec preference, EBML inspection & ENCODER_UNSUPPORTED', async () => {
+  assert.strictEqual(normalizeVideoCodecPreference('webm-vp8', 'webm'), 'vp8');
+  assert.strictEqual(normalizeVideoCodecPreference('vp9', 'webm'), 'vp9');
+  assert.throws(() => normalizeVideoCodecPreference('vp8', 'mp4'), RangeError);
+  assert.throws(() => normalizeVideoCodecPreference('bogus-codec', 'webm'), RangeError);
+  assert.deepStrictEqual(filterWebmCandidates('vp8').map((c) => c.muxerCodec), ['V_VP8']);
+  assert.ok(filterWebmCandidates('vp9').every((c) => c.muxerCodec === 'V_VP9'));
+
+  // Untag WebMMuxer when colorSpace is null vs BT.709 when defaulted
+  const untaggedMux = new WebMMuxer({ video: { codec: 'V_VP8', width: 64, height: 64, fps: 24, colorSpace: null } });
+  untaggedMux.addVideoChunk(new Uint8Array([0x82, 0x00]), 0, 41667, true);
+  untaggedMux.addVideoChunk(new Uint8Array([0x82, 0x01]), 41667, 41667, false);
+  const inspectedUntagged = inspectWebMBuffer(untaggedMux.finalize());
+  assert.strictEqual(inspectedUntagged.valid, true);
+  assert.strictEqual(inspectedUntagged.codecId, 'V_VP8');
+  assert.strictEqual(inspectedUntagged.videoFrameCount, 2);
+  assert.strictEqual(inspectedUntagged.isBt709, false);
+
+  const btMux = new WebMMuxer({ video: { codec: 'V_VP9', width: 64, height: 64, fps: 24 } });
+  btMux.addVideoChunk(new Uint8Array([0x82, 0x00]), 0, 41667, true);
+  const inspectedBt = inspectWebMBuffer(btMux.finalize());
+  assert.strictEqual(inspectedBt.codecId, 'V_VP9');
+  assert.strictEqual(inspectedBt.videoFrameCount, 1);
+  assert.strictEqual(inspectedBt.isBt709, true);
+
+  const savedVE = globalThis.VideoEncoder;
+  const savedVF = globalThis.VideoFrame;
+  const savedEVC = globalThis.EncodedVideoChunk;
+  const configured = [];
+  class FakeVF {
+    constructor(d, o = {}) { this.format = o.format || 'I420'; this.colorSpace = o.colorSpace || BT709_VIDEO_COLOR_SPACE; this.closed = false; }
+    close() { this.closed = true; }
+  }
+  class FakeEVC {
+    constructor(o) { this.type = o.type; this.timestamp = o.timestamp; this.duration = o.duration; this.byteLength = o._bytes.length; this._bytes = o._bytes; }
+    copyTo(dst) { new Uint8Array(dst.buffer, dst.byteOffset, this.byteLength).set(this._bytes); }
+  }
+  globalThis.VideoFrame = FakeVF;
+  globalThis.EncodedVideoChunk = FakeEVC;
+  globalThis.VideoEncoder = class MockVE {
+    static async isConfigSupported(cfg) {
+      return { supported: cfg.codec.startsWith('vp09') };
+    }
+    constructor(init) { this._out = init.output; this.encodeQueueSize = 0; }
+    configure(cfg) { configured.push(cfg.codec); }
+    encode(f) { this._out(new FakeEVC({ type: 'key', timestamp: 0, duration: 33333, _bytes: new Uint8Array([1, 2]) }), {}); }
+    async flush() {}
+    close() {}
+  };
+  try {
+    const vp8Fail = new VideoEncoderClient({ width: 64, height: 64, fps: 24, format: 'webm', videoCodec: 'vp8' });
+    await vp8Fail.init();
+    assert.strictEqual(vp8Fail.canEncode(), false, 'Explicit VP8 must NOT silently substitute VP9');
+    assert.strictEqual(configured.length, 0);
+
+    const mgr = new VideoExportManager({ scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(), renderer: {} });
+    await assert.rejects(
+      () => mgr.renderVideo({ engine: 'raster', format: 'webm', videoCodec: 'vp8', width: 64, height: 64, fps: 24, startFrame: 0, endFrame: 0, includeAudio: false }),
+      (e) => e?.code === 'ENCODER_UNSUPPORTED'
+    );
+  } finally {
+    if (savedVE === undefined) delete globalThis.VideoEncoder; else globalThis.VideoEncoder = savedVE;
+    if (savedVF === undefined) delete globalThis.VideoFrame; else globalThis.VideoFrame = savedVF;
+    if (savedEVC === undefined) delete globalThis.EncodedVideoChunk; else globalThis.EncodedVideoChunk = savedEVC;
   }
 });
 

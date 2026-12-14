@@ -65,6 +65,31 @@ const WEBM_CANDIDATES = [
   { codec: 'vp8', muxerCodec: 'V_VP8' },
 ];
 
+export function normalizeVideoCodecPreference(pref = 'auto', format = 'mp4') {
+  const raw = String(pref ?? 'auto').trim().toLowerCase();
+  if (!raw || raw === 'auto') return 'auto';
+  if (raw === 'vp8' || raw === 'v_vp8' || raw === 'webm-vp8') {
+    if (format === 'mp4') throw new RangeError(`Codec "${pref}" is incompatible with mp4`);
+    return 'vp8';
+  }
+  if (raw === 'vp9' || raw === 'vp09' || raw === 'v_vp9' || raw === 'webm-vp9' || raw.startsWith('vp09.')) {
+    if (format === 'mp4') throw new RangeError(`Codec "${pref}" is incompatible with mp4`);
+    return 'vp9';
+  }
+  if (raw === 'h264' || raw === 'avc1' || raw.startsWith('avc1.')) {
+    if (format === 'webm') throw new RangeError(`Codec "${pref}" is incompatible with webm`);
+    return 'h264';
+  }
+  throw new RangeError(`Unsupported videoCodec preference: "${pref}"`);
+}
+
+export function filterWebmCandidates(pref = 'auto') {
+  const norm = normalizeVideoCodecPreference(pref, 'webm');
+  if (norm === 'vp8') return WEBM_CANDIDATES.filter((c) => c.muxerCodec === 'V_VP8');
+  if (norm === 'vp9') return WEBM_CANDIDATES.filter((c) => c.muxerCodec === 'V_VP9');
+  return WEBM_CANDIDATES.slice();
+}
+
 /**
  * Probes WebCodecs encoder candidates preferring hardware GPU acceleration
  * (NVIDIA NVENC / AMD VCN / Apple VideoToolbox / Intel QuickSync) with safe fallback.
@@ -156,7 +181,9 @@ export class VideoEncoderClient {
     this.fps = options.fps || 30;
     this.bitrate = options.bitrate || 6_000_000;
     this.format = (options.format || 'mp4').toLowerCase() === 'webm' ? 'webm' : 'mp4';
+    this.videoCodecPreference = normalizeVideoCodecPreference(options.videoCodec ?? options.codec ?? 'auto', this.format);
     this.mimeType = this.format === 'webm' ? 'video/webm' : 'video/mp4';
+    this.muxerCodec = null;
     this.keyframeInterval = options.keyframeInterval || this.fps;
     this.maxQueueSize = options.maxQueueSize ?? 2;
     this.colorSpace = 'unknown';
@@ -390,14 +417,25 @@ export class VideoEncoderClient {
     }
     this.audio = activeAudio;
 
-    const webmMatch = await probePreferredVideoConfig(WEBM_CANDIDATES, {
-      width: this.width,
-      height: this.height,
-      bitrate: this.bitrate,
-      framerate: this.fps,
-    });
-    const selected = webmMatch?.item || WEBM_CANDIDATES[WEBM_CANDIDATES.length - 1];
+    const candidates = filterWebmCandidates(this.videoCodecPreference);
+    const hasProbe = typeof VideoEncoder !== 'undefined' && typeof VideoEncoder.isConfigSupported === 'function';
+    const webmMatch = hasProbe
+      ? await probePreferredVideoConfig(candidates, {
+          width: this.width,
+          height: this.height,
+          bitrate: this.bitrate,
+          framerate: this.fps,
+        })
+      : null;
+    if (hasProbe && this.videoCodecPreference !== 'auto' && !webmMatch) {
+      this.error = new Error(`Explicit WebM codec "${this.videoCodecPreference}" is not supported at ${this.width}x${this.height}`);
+      return;
+    }
+    const selected = webmMatch?.item || (this.videoCodecPreference === 'auto' ? candidates[candidates.length - 1] : candidates[0]);
     const selectedHwMode = webmMatch?.hardwareAcceleration || 'no-preference';
+    this.muxerCodec = selected.muxerCodec;
+    const shortCodec = selected.muxerCodec === 'V_VP8' ? 'vp8' : 'vp9';
+    this.mimeType = activeAudio ? `video/webm;codecs=${shortCodec},opus` : `video/webm;codecs=${shortCodec}`;
 
     this.muxer = new WebMMuxer({
       video: {

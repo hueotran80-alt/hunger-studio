@@ -21,7 +21,7 @@
     "test:fast": "bash tests/run_all.sh --fast",
     "test:browser": "node tests/run_browser_suites.mjs",
     "test:dist": "node tests/test_dist_production.mjs --build",
-    "test:track3:gpu": "REQUIRE_HARDWARE_GPU=1 node tests/test_track3_p0_gpu.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_pbr.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_abi_color.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_webgpu_tsl.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_video_4k.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_lifetime_scale.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_embed_e2e.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_visual_qa.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track39_regressions.mjs"
+    "test:track3:gpu": "REQUIRE_HARDWARE_GPU=1 node tests/test_track3_p0_gpu.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_pbr.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_abi_color.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_webgpu_tsl.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_video_4k.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_lifetime_scale.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_embed_e2e.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_visual_qa.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track39_regressions.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track392_closeout.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.5",

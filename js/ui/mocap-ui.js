@@ -375,8 +375,8 @@ export class MocapUI {
                   <select id="mocap-render-format" class="mp-field">
                     <option value="auto" selected>Auto (Deterministic MP4)</option>
                     <option value="mp4">MP4 · H.264 (Frame-Exact)</option>
-                    <option value="webm-vp9">WebM · VP9 (Live Stream)</option>
-                    <option value="webm-vp8">WebM · VP8 (Live Stream)</option>
+                    <option value="webm-vp9">WebM · VP9 (Frame-Exact)</option>
+                    <option value="webm-vp8">WebM · VP8 (Frame-Exact)</option>
                   </select>
                 </div>
                 <div>
@@ -2685,11 +2685,16 @@ export class MocapUI {
     const { VideoExportManager, VIDEO_BUDGET } = await import('../render/video-export.js');
 
     const requestedFormat = String(options.format || document.getElementById('mocap-render-format')?.value || 'auto');
+    const requestedCodec = options.videoCodec ?? (
+      requestedFormat === 'webm-vp8' ? 'vp8' : (requestedFormat === 'webm-vp9' ? 'vp9' : (requestedFormat === 'mp4' ? 'h264' : 'auto'))
+    );
     const exportFormat = requestedFormat.startsWith('webm')
       ? 'webm'
       : (requestedFormat === 'mp4' ? 'mp4' : 'auto');
-    const allowWebmFallback = exportFormat === 'auto';
-    const initialLabel = exportFormat === 'webm' ? 'WebM' : 'MP4';
+    const allowWebmFallback = exportFormat === 'auto' && requestedCodec === 'auto';
+    const initialLabel = exportFormat === 'webm'
+      ? (requestedCodec === 'vp8' ? 'WebM VP8' : (requestedCodec === 'vp9' ? 'WebM VP9' : 'WebM'))
+      : 'MP4';
 
     const resVal = options.res || document.getElementById('mocap-render-res')?.value || '1280x720';
     let fps = Math.max(12, Math.min(60, parseInt(options.fps || document.getElementById('mocap-render-fps')?.value || '30', 10) || 30));
@@ -2735,10 +2740,39 @@ export class MocapUI {
     const prevTime = this.retargeter.action?.time || 0;
     if (this.videoElement) this.videoElement.pause();
 
+    if (options.signal?.aborted) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'webcodecs-deterministic',
+        status: 'cancelled',
+        ok: false,
+        cancelled: true,
+        stage: 'pre-check',
+        format: exportFormat,
+        requestedFormat,
+        requestedCodec,
+        mimeType: exportFormat === 'webm' ? 'video/webm' : 'video/mp4',
+        videoCodec: null,
+        muxerCodec: null,
+        audioCodec: null,
+        outW,
+        outH,
+        fps,
+        totalFrames,
+        totalBytes: 0,
+        hasAudio: false,
+        colorSpace: 'unknown',
+        renderMs: 0,
+        error: 'Render cancelled before start',
+      };
+      this._isRendering = false;
+      return false;
+    }
+
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
     const statusEl = document.getElementById('mocap-render-status');
     const linkEl = document.getElementById('mocap-render-download');
+    const prevLinkDisplay = linkEl ? linkEl.style.display : '';
     if (renderBtn) {
       renderBtn.disabled = true;
       renderBtn.textContent = `⏳ Rendering ${initialLabel}...`;
@@ -2848,6 +2882,7 @@ export class MocapUI {
       const audioSource = this._getAudioSource(options);
       const result = await exporter.renderVideo({
         format: exportFormat,
+        videoCodec: requestedCodec,
         allowWebmFallback,
         width: outW,
         height: outH,
@@ -2877,6 +2912,9 @@ export class MocapUI {
 
       const resolvedFormat = result?.format === 'webm' ? 'webm' : 'mp4';
       const resolvedLabel = resolvedFormat.toUpperCase();
+      if (options.signal?.aborted) {
+        throw new DOMException('Video render cancelled by user', 'AbortError');
+      }
       if (!result || !result.blob || result.blob.size < 1024) {
         throw new Error(`Produced empty ${resolvedLabel} output`);
       }
@@ -2884,11 +2922,16 @@ export class MocapUI {
       const finalFilename = result.filename || filename;
       this.lastRenderDiagnostics = {
         pipeline: 'webcodecs-deterministic',
+        status: 'success',
         ok: true,
+        cancelled: false,
         stage: 'done',
         format: resolvedFormat,
+        requestedFormat,
+        requestedCodec,
         mimeType: result.mimeType || (resolvedFormat === 'webm' ? 'video/webm' : 'video/mp4'),
         videoCodec: result.videoCodec || null,
+        muxerCodec: result.muxerCodec || null,
         audioCodec: result.audioCodec || null,
         outW,
         outH,
@@ -2931,13 +2974,21 @@ export class MocapUI {
       this._log(`✅ Deterministic ${resolvedLabel} complete: ${outW}×${outH} @ ${fps}fps, ${totalFrames} frames${audioTag}, ${mb} MB (${finalFilename}).`, '#2ecc71');
       return true;
     } catch (err) {
+      const isCancelled = Boolean(options.signal?.aborted || err?.name === 'AbortError');
+      const isUnsupported = !isCancelled && err?.code === 'ENCODER_UNSUPPORTED';
+      const status = isCancelled ? 'cancelled' : (isUnsupported ? 'unsupported' : 'failed');
       this.lastRenderDiagnostics = {
         pipeline: 'webcodecs-deterministic',
+        status,
         ok: false,
-        stage: 'encode',
+        cancelled: isCancelled,
+        stage: isCancelled ? 'cancelled' : (isUnsupported ? 'capability' : 'encode'),
         format: exportFormat,
+        requestedFormat,
+        requestedCodec,
         mimeType: exportFormat === 'webm' ? 'video/webm' : 'video/mp4',
         videoCodec: null,
+        muxerCodec: null,
         audioCodec: null,
         outW,
         outH,
@@ -2949,9 +3000,21 @@ export class MocapUI {
         renderMs: null,
         error: String(err?.message || err),
       };
-      if (err && err.name === 'AbortError') {
+      if (linkEl && isCancelled) linkEl.style.display = prevLinkDisplay;
+      if (progressEl) progressEl.style.width = '0%';
+      if (isCancelled) {
+        if (statusEl) {
+          statusEl.textContent = `${initialLabel} render cancelled.`;
+          statusEl.style.color = '#e67e22';
+        }
         this._log(`⚠️ ${initialLabel} render cancelled.`, '#e67e22');
       } else {
+        if (statusEl) {
+          statusEl.textContent = isUnsupported
+            ? `${initialLabel} codec unavailable in this browser.`
+            : `${initialLabel} render failed.`;
+          statusEl.style.color = '#e74c3c';
+        }
         this._log(`❌ Deterministic ${initialLabel} render error: ${err?.message || err}`, '#e74c3c');
       }
       return false;
@@ -2981,33 +3044,59 @@ export class MocapUI {
       this._log('❌ 3D viewport not found for rendering.', '#e74c3c');
       return Promise.resolve(false);
     }
+    const formatSelect = document.getElementById('mocap-render-format');
+    const formatVal = options.format || formatSelect?.value || 'auto';
+    if (options.signal?.aborted) {
+      this.lastRenderDiagnostics = {
+        pipeline: options.liveStream ? 'mediarecorder-live' : 'webcodecs-deterministic',
+        status: 'cancelled',
+        ok: false,
+        cancelled: true,
+        stage: 'pre-check',
+        formatVal,
+        totalBytes: 0,
+        error: 'Render cancelled before start',
+      };
+      this._log('⚠️ Video render cancelled.', '#e67e22');
+      return Promise.resolve(false);
+    }
     if (document.visibilityState === 'hidden') {
       this._log('⚠️ Studio tab is hidden so the browser will not render frames. Bring the Studio tab to the foreground and retry.', '#e67e22');
       return Promise.resolve(false);
     }
-    if (typeof engine.start === 'function' && !engine.isRunning) engine.start();
     const clip = this.retargeter.currentClip;
     if (!clip || !(clip.duration > 0.05)) {
       this._log('⚠️ No motion clip available. Click "Analyze & Apply Full Video" before rendering.', '#e67e22');
       return Promise.resolve(false);
     }
+    if (typeof engine.start === 'function' && !engine.isRunning) engine.start();
 
-    const formatSelect = document.getElementById('mocap-render-format');
-    const formatVal = options.format || formatSelect?.value || 'auto';
     const hasWebCodecs = typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
-
-    // Route Auto / MP4 / WebM through deterministic frame-by-frame WebCodecs + video_kernel.wasm pipeline
     const isDeterministicFormat =
       formatVal === 'auto' || formatVal === 'mp4' || formatVal === 'webm-vp9' || formatVal === 'webm-vp8';
     if (isDeterministicFormat && hasWebCodecs && options.liveStream !== true) {
       const ok = await this._renderVideoDeterministic(engine, clip, { ...options, format: formatVal });
-      if (ok || formatVal === 'mp4') {
+      if (ok || options.signal?.aborted) {
         return ok;
       }
-      this._log('⚠️ Deterministic WebCodecs export unavailable — falling back to live MediaRecorder.', '#e67e22');
+      const diagStatus = this.lastRenderDiagnostics?.status;
+      if (diagStatus !== 'unsupported' || formatVal === 'mp4' || options.allowMediaRecorderFallback === false) {
+        return false;
+      }
+      this._log('⚠️ Deterministic WebCodecs codec unavailable — falling back to live MediaRecorder.', '#e67e22');
     }
 
     if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+      this.lastRenderDiagnostics = {
+        pipeline: 'mediarecorder-live',
+        status: 'unsupported',
+        ok: false,
+        cancelled: false,
+        stage: 'capability',
+        formatVal,
+        totalBytes: 0,
+        error: 'MediaRecorder/captureStream unavailable',
+      };
       this._log('❌ Browser does not support MediaRecorder/captureStream. Use Chrome or Edge.', '#e74c3c');
       return Promise.resolve(false);
     }
@@ -3043,10 +3132,10 @@ export class MocapUI {
 
     const mimeByFormat = {
       'webm-vp9': preparedLiveAudio
-        ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm']
+        ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9']
         : ['video/webm;codecs=vp9'],
       'webm-vp8': preparedLiveAudio
-        ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8', 'video/webm']
+        ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8']
         : ['video/webm;codecs=vp8'],
       mp4: preparedLiveAudio
         ? ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1.42E01E', 'video/mp4']
@@ -3063,7 +3152,33 @@ export class MocapUI {
       mimeType = mimeCandidates[0];
     }
     if (!mimeType) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'mediarecorder-live',
+        status: 'unsupported',
+        ok: false,
+        cancelled: false,
+        stage: 'capability',
+        formatVal,
+        mimeType: '',
+        totalBytes: 0,
+        error: `Unsupported MediaRecorder format: ${formatVal}`,
+      };
       this._log(`❌ Format "${formatLabel}" is not supported by this browser. Please select WebM (VP9/VP8).`, '#e74c3c');
+      return Promise.resolve(false);
+    }
+    if (options.signal?.aborted) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'mediarecorder-live',
+        status: 'cancelled',
+        ok: false,
+        cancelled: true,
+        stage: 'pre-record',
+        formatVal,
+        mimeType,
+        totalBytes: 0,
+        error: 'Render cancelled before MediaRecorder start',
+      };
+      this._log('⚠️ Video render cancelled.', '#e67e22');
       return Promise.resolve(false);
     }
     if (formatVal === 'mp4' && !(await this._probeRecorderSupport(mimeType, canvas))) {
@@ -3088,11 +3203,14 @@ export class MocapUI {
     const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
     if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
     if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
+    const prevPaused = !this.retargeter.isPlaying;
+    const prevTime = this.retargeter.action?.time || 0;
 
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
     const statusEl = document.getElementById('mocap-render-status');
     const linkEl = document.getElementById('mocap-render-download');
+    const prevLinkDisplay = linkEl ? linkEl.style.display : '';
     if (renderBtn) {
       renderBtn.disabled = true;
       renderBtn.textContent = '⏳ Rendering...';
@@ -3250,16 +3368,21 @@ export class MocapUI {
       let aborted = false;
       let settled = false;
       let stopTimer = null;
+      let onSignalAbort = null;
 
       const finalize = (blob, error) => {
         if (settled) return;
         settled = true;
         aborted = true;
         if (stopTimer) clearTimeout(stopTimer);
+        if (options.signal && onSignalAbort) {
+          try { options.signal.removeEventListener('abort', onSignalAbort); } catch (_) {}
+        }
         restoreViewport();
         this.retargeter.setLoopRepeat();
-        this.retargeter.seek(0);
-        this.retargeter.pause();
+        this.retargeter.seek(prevTime);
+        if (prevPaused) this.retargeter.pause();
+        else this.retargeter.play();
         this._isRendering = false;
         audioController?.stop?.();
         try { stream.getTracks().forEach((t) => t.stop()); } catch (_) { /* ignore */ }
@@ -3270,14 +3393,19 @@ export class MocapUI {
           renderBtn.style.opacity = '1';
         }
 
+        const isCancelled = Boolean(options.signal?.aborted || error?.name === 'AbortError');
         const actualType = recorder.mimeType || mimeType || '';
         const mp4Requested = formatVal === 'mp4' || actualType.includes('mp4');
         const minPlausibleBytes = Math.max(8192, Math.round(clip.duration * 1500));
-        const totalBytes = blob?.size || 0;
-        const ok = !error && Boolean(blob) && totalBytes >= minPlausibleBytes;
+        const totalBytes = isCancelled ? 0 : (blob?.size || 0);
+        const ok = !isCancelled && !error && Boolean(blob) && totalBytes >= minPlausibleBytes;
+        const status = isCancelled ? 'cancelled' : (ok ? 'success' : 'failed');
         this.lastRenderDiagnostics = {
+          pipeline: 'mediarecorder-live',
+          status,
           ok,
-          stage: error ? 'record' : (ok ? 'done' : 'validate'),
+          cancelled: isCancelled,
+          stage: isCancelled ? 'cancelled' : (error ? 'record' : (ok ? 'done' : 'validate')),
           mimeType: actualType,
           formatVal,
           outW,
@@ -3297,7 +3425,14 @@ export class MocapUI {
         };
         if (!ok) {
           if (progressEl) progressEl.style.width = '0%';
-          if (mp4Requested) {
+          if (isCancelled) {
+            if (linkEl) linkEl.style.display = prevLinkDisplay;
+            if (statusEl) {
+              statusEl.textContent = 'Video render cancelled.';
+              statusEl.style.color = '#e67e22';
+            }
+            this._log('⚠️ Live video render cancelled.', '#e67e22');
+          } else if (mp4Requested) {
             const opt = formatSelect?.querySelector('option[value="mp4"]');
             if (opt) {
               opt.disabled = true;
@@ -3357,6 +3492,21 @@ export class MocapUI {
         this._log(`✅ Rendered 3D video: ${outW}×${outH} @ ${fps}fps, ${clip.duration.toFixed(2)}s${hasLiveAudio ? ' (+ Audio)' : ''}, ${(blob.size / 1024 / 1024).toFixed(2)} MB (${fileName}).`, '#2ecc71');
         resolve(true);
       };
+
+      onSignalAbort = () => {
+        aborted = true;
+        try {
+          if (recorder && recorder.state !== 'inactive') recorder.stop();
+        } catch (_) {}
+        finalize(null, new DOMException('Video render cancelled by user', 'AbortError'));
+      };
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onSignalAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', onSignalAbort, { once: true });
+      }
 
       recorder.onstop = () => {
         const type = recorder.mimeType || mimeType || 'video/webm';

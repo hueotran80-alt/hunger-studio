@@ -721,6 +721,7 @@ if command -v node >/dev/null 2>&1; then
   node tests/test_track3_embed_e2e.mjs --offline || status=1
   node tests/test_track3_visual_qa.mjs --offline || status=1
   node tests/test_track39_regressions.mjs --offline || status=1
+  node tests/test_track392_closeout.mjs --offline || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"

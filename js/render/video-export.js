@@ -375,18 +375,20 @@ export class VideoExportManager {
         }
 
         if (needEncoder) {
+          const requestedVideoCodec = options.videoCodec ?? options.codec ?? 'auto';
           encoder = new VideoEncoderClient({
             width,
             height,
             fps,
             bitrate,
             format: resolvedFormat,
+            videoCodec: requestedVideoCodec,
             audio: toAudioEncoderOpts(preparedAudio),
           });
           await encoder.init();
 
           // If MP4 failed to configure (e.g. open-source Chromium without H.264) and caller allowed fallback
-          if (!encoder.canEncode() && options.allowWebmFallback && resolvedFormat === 'mp4') {
+          if (!encoder.canEncode() && options.allowWebmFallback && resolvedFormat === 'mp4' && requestedVideoCodec === 'auto') {
             encoder.dispose();
             resolvedFormat = 'webm';
             if (audioSource) {
@@ -398,16 +400,20 @@ export class VideoExportManager {
               fps,
               bitrate,
               format: 'webm',
+              videoCodec: 'auto',
               audio: toAudioEncoderOpts(preparedAudio),
             });
             await encoder.init();
           }
 
           if (!encoder.canEncode()) {
-            throw new Error(
+            const unsupportedErr = new Error(
+              encoder.error?.message ||
               `This browser does not support WebCodecs ${resolvedFormat.toUpperCase()} encoding. ` +
               'Switch output format to WebM or PNG Sequence (.zip), or use Chrome/Edge.'
             );
+            unsupportedErr.code = 'ENCODER_UNSUPPORTED';
+            throw unsupportedErr;
           }
         }
 
@@ -840,8 +846,12 @@ export class VideoExportManager {
           fps,
           hasAudio,
           videoCodec,
+          muxerCodec: encoder?.muxerCodec || null,
           audioCodec,
           engine: engineKind,
+          renderWidth: rustCache?.lastRenderInfo?.renderWidth ?? width,
+          renderHeight: rustCache?.lastRenderInfo?.renderHeight ?? height,
+          upscaleActive: Boolean(rustCache?.lastRenderInfo?.upscaleActive),
           fallbackReason,
           transparent,
           colorSpace: encoder?.colorSpace || 'unknown',
@@ -1111,6 +1121,13 @@ export class VideoExportManager {
       onChunkProgress,
     });
     if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
+    if (rustCache) {
+      rustCache.lastRenderInfo = {
+        renderWidth: res.renderWidth ?? width,
+        renderHeight: res.renderHeight ?? height,
+        upscaleActive: Boolean(res.upscaled ?? res.upscaleActive),
+      };
+    }
 
     if (colorGrade || metadataText) {
       return this._applyPostGradeToCanvas(res.canvas, width, height, {

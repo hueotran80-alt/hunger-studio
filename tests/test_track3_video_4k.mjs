@@ -214,29 +214,49 @@ try {
       const cam = new THREE.PerspectiveCamera(45, cfg.width / cfg.height, 0.1, 100); cam.position.set(0, 0, 6);
       const mgr = new VideoExportManager({ scene: sc, camera: cam, renderer: { toneMappingExposure: 1 } });
       const origCreate = WebGPUPathTracer.create;
+      const origRequestDevice = navigator.gpu?.requestAdapter ? GPUAdapter.prototype.requestDevice : null;
+      let deviceLimitSbb = null;
       if (cfg.cap128) {
+        if (origRequestDevice) {
+          GPUAdapter.prototype.requestDevice = async function (desc = {}) {
+            const cap = 128 * 1024 * 1024;
+            try {
+              return await origRequestDevice.call(this, {
+                ...desc,
+                requiredLimits: { ...(desc.requiredLimits || {}), maxStorageBufferBindingSize: cap, maxBufferSize: cap },
+              });
+            } catch {
+              return origRequestDevice.call(this, desc);
+            }
+          };
+        }
         WebGPUPathTracer.create = async (opts) => {
           const tr = await origCreate(opts);
-          if (tr?.device?.limits) {
+          if (tr?.device?.limits && tr.device.limits.maxStorageBufferBindingSize > 128 * 1024 * 1024) {
             const origLimits = tr.device.limits;
             const proxy = new Proxy(origLimits, { get: (t, k) => k === 'maxStorageBufferBindingSize' ? 128 * 1024 * 1024 : (k === 'maxBufferSize' ? 128 * 1024 * 1024 : t[k]) });
             Object.defineProperty(tr.device, 'limits', { configurable: true, get: () => proxy });
           }
+          deviceLimitSbb = tr?.device?.limits?.maxStorageBufferBindingSize ?? null;
           return tr;
         };
       }
       let res;
       try {
+        const effScale = cfg.renderScale !== undefined ? cfg.renderScale : (cfg.upscale && cfg.upscale !== 'off' ? null : 1);
         res = await mgr.renderVideo({
           engine: 'webgpu', format: cfg.format || 'mp4', width: cfg.width, height: cfg.height, fps: 24,
-          startFrame: 0, endFrame: 1, upscale: cfg.upscale || 'off', renderScale: cfg.renderScale ?? 1,
+          startFrame: 0, endFrame: 1, upscale: cfg.upscale || 'off', renderScale: effScale,
           zeroCopy: Boolean(cfg.zeroCopy), colorGrade: cfg.grade || null, metadataBurnIn: Boolean(cfg.burnIn),
           rustDenoise: false, rustSamples: 1, rustMaxBounces: 1, includeAudio: false,
           onBeforeFrame: ({ frameIndex }) => { cube.position.x = frameIndex === 0 ? -1.5 : 1.5; },
         });
-      } finally { WebGPUPathTracer.create = origCreate; }
+      } finally {
+        WebGPUPathTracer.create = origCreate;
+        if (origRequestDevice) GPUAdapter.prototype.requestDevice = origRequestDevice;
+      }
       await fetch('/_upload?name=' + encodeURIComponent(name), { method: 'POST', body: res.blob });
-      return { kind: 'moving', name, engine: res.engine, width: res.width, height: res.height, bytes: res.bytes, colorSpace: res.colorSpace, fallbackReason: res.fallbackReason };
+      return { kind: 'moving', name, engine: res.engine, width: res.width, height: res.height, renderWidth: res.renderWidth, renderHeight: res.renderHeight, upscaleActive: res.upscaleActive, deviceLimitSbb, bytes: res.bytes, colorSpace: res.colorSpace, fallbackReason: res.fallbackReason };
     };
     const runBars = async (name, format) => {
       const sc = new THREE.Scene(); sc.background = new THREE.Color(0x020202);
@@ -265,8 +285,8 @@ try {
       skip: false, i420FailedClosed,
       runs: [
         await runE2E('e2e_null_bg_720p.mp4', { width: 1280, height: 720, nullBg: true, grade: { exposure: 1.05 }, burnIn: true }),
-        await runE2E('e2e_native_4k_nullbg.mp4', { width: 3840, height: 2160, nullBg: true, upscale: 'off', cap128: true }),
-        await runE2E('e2e_auto_4k_nullbg.mp4', { width: 3840, height: 2160, nullBg: true, upscale: 'balanced' }),
+        await runE2E('e2e_native_4k_nullbg.mp4', { width: 3840, height: 2160, nullBg: true, upscale: 'off', renderScale: 1, cap128: true }),
+        await runE2E('e2e_auto_4k_nullbg.mp4', { width: 3840, height: 2160, nullBg: true, upscale: 'auto', renderScale: null }),
         await runE2E('e2e_1440p.mp4', { width: 2560, height: 1440, nullBg: false }),
         await runE2E('e2e_webm_720p.webm', { width: 1280, height: 720, nullBg: true, format: 'webm' }),
         await runBars('e2e_zerocopy_bars.mp4', 'mp4'),
@@ -305,11 +325,20 @@ try {
         }
         return [+(rS / c).toFixed(1), +(gS / c).toFixed(1), +(bS / c).toFixed(1)];
       };
+      if (r.name === 'e2e_native_4k_nullbg.mp4') {
+        assert.strictEqual(r.renderWidth, 3840); assert.strictEqual(r.renderHeight, 2160);
+        assert.strictEqual(r.upscaleActive, false);
+        assert.strictEqual(r.deviceLimitSbb, 128 * 1024 * 1024);
+      } else if (r.name === 'e2e_auto_4k_nullbg.mp4') {
+        assert.strictEqual(r.upscaleActive, true, `Auto 4K must enable internal upscaling (got ${r.renderWidth}x${r.renderHeight})`);
+        assert.ok(r.renderWidth < 3840 && r.renderHeight < 2160, `Auto 4K must render sub-4K internally: ${r.renderWidth}x${r.renderHeight}`);
+        assert.strictEqual(r.width, 3840); assert.strictEqual(r.height, 2160);
+      }
       if (r.kind === 'moving') {
         const f0L = boxMean(0, 0.14, 0.36)[0], f1OldL = boxMean(1, 0.14, 0.36)[0], f1NewR = boxMean(1, 0.64, 0.86)[0];
         assert.ok(f0L > 110 && f1OldL < 25 && f1NewR > 110, `${r.name} ghosting check failed: f0L=${f0L}, f1OldL=${f1OldL}, f1NewR=${f1NewR}`);
         passed++;
-        console.log(`ok   Track 3.9.1 P0 zero-ghosting E2E ${r.name} (${r.width}x${r.height}) — f0L=${f0L} f1OldL=${f1OldL} f1NewR=${f1NewR} bt709 OK`);
+        console.log(`ok   Track 3.9.1/3.9.2 P0 zero-ghosting E2E ${r.name} (internal=${r.renderWidth}x${r.renderHeight} out=${r.width}x${r.height} up=${r.upscaleActive}) — f0L=${f0L} f1OldL=${f1OldL} f1NewR=${f1NewR} bt709 OK`);
       } else {
         const redBar = boxMean(0, 0.20, 0.28), grnBar = boxMean(0, 0.46, 0.54), bluBar = boxMean(0, 0.72, 0.80);
         assert.ok(redBar[0] > 180 && redBar[1] < 40 && grnBar[1] > 180 && grnBar[0] < 40 && bluBar[2] > 180 && bluBar[0] < 40,
