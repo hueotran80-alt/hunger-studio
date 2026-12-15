@@ -757,31 +757,69 @@ export class RapidStudio {
     return this.scene?.getObjectByName?.(String(nameOrUuid)) || this.scene?.getObjectByProperty?.('uuid', String(nameOrUuid)) || null;
   }
 
-  setColor(target, color) {
-    const obj = this.getObject(target);
+  _applyMaterialPatch(target, applyFn) {
+    const isPlainWithMat = target && typeof target === 'object' && !target.isObject3D && 'material' in target;
+    const obj = isPlainWithMat ? target : this.getObject(target);
     if (!obj) return null;
-    const parsed = this._parseColor(color, 0x95a5a6);
-    obj.traverse?.((c) => {
-      if (!c.material) return;
-      for (const m of Array.isArray(c.material) ? c.material : [c.material]) {
-        m?.color?.copy(parsed);
+
+    const targets = [];
+    const targetSet = new Set();
+    if (typeof obj.traverse === 'function') {
+      obj.traverse((c) => {
+        targetSet.add(c);
+        if (c.material) targets.push(c);
+      });
+    } else if (obj.material) {
+      targetSet.add(obj);
+      targets.push(obj);
+    }
+
+    const externalMats = new Set();
+    this.scene?.traverse?.((n) => {
+      if (targetSet.has(n) || !n.material) return;
+      for (const m of Array.isArray(n.material) ? n.material : [n.material]) {
+        if (m) externalMats.add(m);
       }
     });
+
+    const clonedMap = new Map();
+    const resolveUniqueMat = (m) => {
+      if (!m || !externalMats.has(m) || typeof m.clone !== 'function') return m;
+      if (!clonedMap.has(m)) clonedMap.set(m, m.clone());
+      return clonedMap.get(m);
+    };
+
+    for (const node of targets) {
+      if (Array.isArray(node.material)) {
+        node.material = node.material.map((m) => {
+          const next = resolveUniqueMat(m);
+          if (next) applyFn(next);
+          return next;
+        });
+      } else {
+        const next = resolveUniqueMat(node.material);
+        if (next) {
+          node.material = next;
+          applyFn(next);
+        }
+      }
+    }
     return obj;
   }
 
+  setColor(target, color) {
+    const parsed = this._parseColor(color, 0x95a5a6);
+    return this._applyMaterialPatch(target, (m) => m?.color?.copy?.(parsed));
+  }
+
   setEmissive(target, color, intensity = 1.0) {
-    const obj = this.getObject(target);
-    if (!obj) return null;
     const parsed = this._parseColor(color, 0x000000);
-    obj.traverse?.((c) => {
-      if (!c.material) return;
-      for (const m of Array.isArray(c.material) ? c.material : [c.material]) {
-        if (m?.emissive) m.emissive.copy(parsed);
-        if (m) m.emissiveIntensity = intensity;
+    return this._applyMaterialPatch(target, (m) => {
+      if (m?.emissive) {
+        m.emissive.copy(parsed);
+        m.emissiveIntensity = intensity;
       }
     });
-    return obj;
   }
 
   /**
@@ -2550,48 +2588,127 @@ export class RapidStudio {
    * @param {boolean} [showSkeleton=true] - Display X-Ray skeleton bone helper
    */
   async loadHumanWithAnimation(clipName = 'Walk', showSkeleton = true, options = {}) {
-    // Support both positional (clipName, showSkeleton, options) and object ({ animation, clipName, showSkeleton, showBones, x, y, z, url }) overloads
+    // Support both positional (clipName, showSkeleton, options) and object ({ animation, clipName, showSkeleton, showBones, keepScene, clearScene, signal, timeoutMs, x, y, z, url }) overloads
     let resolvedClip = clipName;
     let resolvedShowSkeleton = showSkeleton;
-    let resolvedOptions = options;
+    let resolvedOptions = options || {};
     if (clipName && typeof clipName === 'object') {
       resolvedOptions = clipName;
       resolvedClip = clipName.animation || clipName.clipName || 'Walk';
       resolvedShowSkeleton = clipName.showSkeleton ?? clipName.showBones ?? true;
     }
-    if (resolvedOptions?.clearScene !== false) this.clearScene();
+    const keepScene = Boolean(resolvedOptions.keepScene) || resolvedOptions.clearScene === false;
+    const signal = resolvedOptions.signal || null;
+    const abortErr = () => Object.assign(new Error('loadHumanWithAnimation aborted'), { name: 'AbortError' });
+    if (signal?.aborted) throw abortErr();
+
     const exp = (typeof window !== 'undefined' ? window.exporter : null) || this._exporter;
     if (!exp) throw new Error('Exporter module required');
+    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    const prevObjects = !keepScene && sm?.objects ? [...sm.objects.values()] : [];
+    const prevSelection = keepScene && sm?.getSelectedObjects ? [...sm.getSelectedObjects()] : null;
+
     const normClip = String(resolvedClip || 'Walk').toLowerCase();
     const candidates = resolvedOptions?.url
       ? [resolvedOptions.url]
       : (normClip.includes('idle')
           ? ['/models/Mannequin_CC0.glb', '/models/Bot_CC0.glb']
           : ['/models/Bot_CC0.glb', '/models/Mannequin_CC0.glb']);
-    let model = null;
-    let lastErr = null;
-    for (const url of candidates) {
-      try {
-        model = await exp.importGLTF(url);
-        if (model) break;
-      } catch (err) {
-        lastErr = err;
+
+    const timeoutMs = Number(resolvedOptions.timeoutMs);
+    let timerId = null;
+    let settled = false;
+    const cleanupLateLoaded = (obj) => {
+      if (!obj) return;
+      if (sm?.removeObject && obj.userData?.id && sm.objects?.has(obj.userData.id)) {
+        sm.removeObject(obj, false, true);
+      } else {
+        sm?.objects?.delete?.(obj.uuid);
+        obj.removeFromParent?.();
       }
+    };
+    const runLoad = async () => {
+      let loaded = null;
+      let lastErr = null;
+      for (const url of candidates) {
+        if (signal?.aborted || settled) throw abortErr();
+        try {
+          const candidate = await exp.importGLTF(url, { ...(signal ? { signal } : {}) });
+          if (signal?.aborted || settled) {
+            cleanupLateLoaded(candidate);
+            throw abortErr();
+          }
+          if (candidate) {
+            loaded = candidate;
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+          if (signal?.aborted || settled) throw abortErr();
+        }
+      }
+      if (!loaded) throw lastErr || new Error('Failed to load CC0 character model.');
+      return loaded;
+    };
+
+    const loadPromises = [runLoad()];
+    if (signal) {
+      loadPromises.push(new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(abortErr()), { once: true });
+      }));
     }
-    if (!model) throw lastErr || new Error('Failed to load CC0 character model.');
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      loadPromises.push(new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(Object.assign(new Error(`loadHumanWithAnimation timed out after ${timeoutMs}ms`), { code: 'E_TIMEOUT' })), timeoutMs);
+      }));
+    }
+
+    let model = null;
+    try {
+      model = await Promise.race(loadPromises);
+    } finally {
+      settled = true;
+      if (timerId) clearTimeout(timerId);
+    }
+    if (signal?.aborted) {
+      cleanupLateLoaded(model);
+      throw abortErr();
+    }
+
+    if (!keepScene) {
+      this.stopAnimations();
+      for (const oldObj of prevObjects) {
+        if (!oldObj || oldObj === model) continue;
+        if (sm?.removeObject && oldObj.userData?.id && sm.objects?.has(oldObj.userData.id)) {
+          sm.removeObject(oldObj, false, true);
+        } else if (sm?.objects) {
+          sm.objects.delete(oldObj.uuid);
+          oldObj.removeFromParent?.();
+        } else {
+          oldObj.removeFromParent?.();
+        }
+      }
+      this._createdObjects.clear();
+      this._createdObjects.add(model);
+    }
+
     if (resolvedOptions && (resolvedOptions.x !== undefined || resolvedOptions.y !== undefined || resolvedOptions.z !== undefined)) {
       model.position.set(Number(resolvedOptions.x) || 0, Number(resolvedOptions.y) || 0, Number(resolvedOptions.z) || 0);
     }
 
-    const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
-    if (eng?.camera && eng?.controls) {
-      eng.camera.position.set(1.8, 1.4, 2.2);
-      eng.controls.target.set(0, 1.0, 0);
-      eng.camera.lookAt(0, 1.0, 0);
-      eng.controls.update();
-      if (eng.transformControls) {
-        eng.transformControls.detach();
-        eng.transformControls.visible = false;
+    if (keepScene) {
+      if (sm?.setSelection && prevSelection) sm.setSelection(prevSelection);
+    } else {
+      const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
+      if (eng?.camera && eng?.controls) {
+        eng.camera.position.set(1.8, 1.4, 2.2);
+        eng.controls.target.set(0, 1.0, 0);
+        eng.camera.lookAt(0, 1.0, 0);
+        eng.controls.update();
+        if (eng.transformControls) {
+          eng.transformControls.detach();
+          eng.transformControls.visible = false;
+        }
       }
     }
 
@@ -2773,42 +2890,6 @@ export class RapidStudio {
     } catch (_) {}
     this.log('✓ Cleared entire Scene and freed 100% resources (No Orphans)', 'success');
     return this;
-  }
-
-  /**
-   * Helper to set mesh color conveniently
-   */
-  setColor(mesh, color) {
-    const parsed = this._parseColor(color);
-    if (mesh.material) {
-      if (Array.isArray(mesh.material)) {
-        mesh.material.forEach((m) => m.color.copy(parsed));
-      } else {
-        mesh.material.color.copy(parsed);
-      }
-    }
-    return mesh;
-  }
-
-  /**
-   * Helper to set mesh emissive color & intensity
-   */
-  setEmissive(mesh, color, intensity = 1.0) {
-    const parsed = this._parseColor(color);
-    if (mesh.material) {
-      const setMat = (m) => {
-        if (m.emissive) {
-          m.emissive.copy(parsed);
-          m.emissiveIntensity = intensity;
-        }
-      };
-      if (Array.isArray(mesh.material)) {
-        mesh.material.forEach(setMat);
-      } else {
-        setMat(mesh.material);
-      }
-    }
-    return mesh;
   }
 
   /**

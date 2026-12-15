@@ -107,20 +107,20 @@ await test('Characterization 2: RapidAPI _parseColor & active setColor/setEmissi
   assert.equal(plainObj.material.color.getHex(), 0x0000ff);
 
   mesh.material.color.setHex(0xffffff);
-  assert.equal(studio.setColor('MyCube', '#123456'), 'MyCube');
-  assert.equal(mesh.material.color.getHex(), 0xffffff, 'active L2781 setColor does not resolve string name');
+  assert.equal(studio.setColor('MyCube', '#123456'), mesh);
+  assert.equal(mesh.material.color.getHex(), 0x123456, 'canonical setColor resolves string object name');
   const grp = new THREE.Group();
   const child = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xffffff }));
   grp.add(child);
   studio.setColor(grp, '#abcdef');
-  assert.equal(child.material.color.getHex(), 0xffffff, 'active L2781 setColor does not traverse THREE.Group');
+  assert.equal(child.material.color.getHex(), 0xabcdef, 'canonical setColor traverses THREE.Group');
 
   studio.setEmissive(mesh, undefined, 2.5);
-  assert.equal(mesh.material.emissive.getHex(), 0x95a5a6);
+  assert.equal(mesh.material.emissive.getHex(), 0x000000);
   assert.equal(mesh.material.emissiveIntensity, 2.5);
   const basic = { material: new THREE.MeshBasicMaterial({ color: 0xffffff }) };
   studio.setEmissive(basic, '#ff8800', 3.0);
-  assert.equal('emissiveIntensity' in basic.material, false, 'active L2796 skips emissiveIntensity when material lacks .emissive');
+  assert.equal('emissiveIntensity' in basic.material, false, 'canonical setEmissive skips emissiveIntensity when material lacks .emissive');
 });
 
 await test('Characterization 3: DSL isolation in agent-exec-worker, executeIsolated & StudioBridge', async () => {

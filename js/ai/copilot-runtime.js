@@ -1076,6 +1076,9 @@ async function stageAsset(method, args, context) {
         try { root = await loadGLTFAsset(url, options.name || 'Loaded_Human', { signal: context.assetSignal }); break; } catch (error) { lastError = error; }
       }
       if (!root) throw lastError;
+      if (options.x !== undefined || options.y !== undefined || options.z !== undefined) {
+        root.position.set(Number(options.x) || 0, Number(options.y) || 0, Number(options.z) || 0);
+      }
       root.traverse((child) => { if (child.isMesh) { child.castShadow = true; child.receiveShadow = true; } });
       void showSkeleton;
     } else if (method === 'studio.createHumanoidArmature' || method === 'studio.createRiggedMannequin') {

@@ -207,6 +207,7 @@ print(json.dumps({"text": text, "calls": calls}))
   defineProbe({
     id: 'RED-06a',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /setColor\("MyCube"\)|THREE\.Group/,
     run() {
       const { scene, sm, engine } = makeSceneFixture();
@@ -227,6 +228,7 @@ print(json.dumps({"text": text, "calls": calls}))
   defineProbe({
     id: 'RED-06b',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /setEmissive/,
     run() {
       const { scene, sm, engine } = makeSceneFixture();
@@ -244,6 +246,7 @@ print(json.dumps({"text": text, "calls": calls}))
   defineProbe({
     id: 'RED-06c',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /must NOT call clearScene/,
     async run() {
       const { scene, sm, engine } = makeSceneFixture();
@@ -261,6 +264,7 @@ print(json.dumps({"text": text, "calls": calls}))
   defineProbe({
     id: 'RED-06d',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /must preserve existing camera/,
     async run() {
       const { scene, sm, engine, cam } = makeSceneFixture();

@@ -34,18 +34,18 @@
   {
     "name": "studio_execute_dsl",
     "domain": "core",
-    "description": "Execute JavaScript 3D modeling DSL code in the live Hunger 3D Studio viewport.",
+    "description": "Execute JavaScript 3D modeling DSL code inside the isolated Hunger 3D Studio Web Worker (mirrored scene + studio.* CAD, curve, instancing, and queued PBR/boolean/export methods). Unsupported main-thread globals or methods return E_UNSUPPORTED.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "code": { "type": "string", "description": "JavaScript code using studio.* DSL and THREE" }
+        "code": { "type": "string", "description": "JavaScript code using supported isolated studio.* DSL and mirrored THREE" }
       },
       "required": ["code"]
     },
     "target": { "kind": "action", "action": "execute", "methods": ["exec"] },
     "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "staged", "externalSideEffect": false },
     "timeout": { "defaultMs": 90000, "maxMs": 120000 },
-    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_PERMISSION", "E_CONFIRM_REQUIRED", "E_TIMEOUT", "E_CANCELLED", "E_TX_CONFLICT"] }
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_UNSUPPORTED", "E_PERMISSION", "E_CONFIRM_REQUIRED", "E_TIMEOUT", "E_CANCELLED", "E_TX_CONFLICT"] }
   },
   {
     "name": "studio_generate_3d",

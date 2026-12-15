@@ -344,16 +344,19 @@ def studio_list_agent_tools(query: str = "") -> str:
 @mcp.tool()
 def studio_execute_dsl(code: str) -> str:
     """
-    Execute JavaScript 3D modeling code in the live Web Blender Studio browser viewport.
-    Available globals:
-    - studio: High-level parametric 3D DSL (studio.addCube, studio.addSphere, studio.addCylinder,
-              studio.addCone, studio.addTorus, studio.addPlane, studio.addGroup, studio.addLight,
-              studio.createStaircase, studio.createBuilding, studio.createTree, studio.repeatRadial,
-              studio.repeatGrid, studio.animate, studio.clearScene).
-    - THREE: Full Three.js namespace (math, vectors, materials, custom geometries).
-    - scene: Active THREE.Scene.
-    - sceneManager: Blender-style scene manager for undo/redo, selection, and outliner sync.
-    - Modifiers: Window.Modifiers (Array, Mirror, Bevel, Wireframe, Subdivision).
+    Execute JavaScript 3D modeling code inside the isolated Hunger 3D Studio Web Worker (agent.exec).
+    Unsupported main-thread globals or methods return structured E_UNSUPPORTED errors.
+    Available isolated worker globals:
+    - studio: Supported mirrored/queued DSL (primitives: addGroup, addCube, addSphere, addPlane,
+              addCylinder, addCone, addTorus; CAD & curves: sampleContour, addExtrude, addSweep,
+              addLathe, addSurfaceGrid, addLoft, sampleCurve3D, createCurve3D, indexGeometry,
+              mergeMeshes, modifyGeometry; instancing & budget: addInstancedMesh, scatterOnCurve,
+              scatter, inspectSceneBudget; host-queued: boolean, applyProceduralPBR, exportModel;
+              PBR & utils: calibratePBR, validatePBRMaterial, clearScene, setColor, setEmissive, getObject).
+    - THREE: Mirrored core Three.js module (without THREE_ADDONS loaders/exporters).
+    - scene / $: Mirrored Three.js scene and object lookup helper $(idOrName).
+    - agent.scene: Read/select/rename/delete facade (get, tree, find, rename, delete, select).
+    Note: Browser main-thread objects and DOM/network APIs are unavailable in this worker boundary; inspect live caps via studio_list_agent_tools.
     """
     t_ms = get_tool_timeout_ms("studio_execute_dsl")
     res = _request("/api/execute", {"code": code, "timeout": t_ms / 1000.0, "requestId": uuid.uuid4().hex}, timeout_s=(t_ms / 1000.0) + 5.0)
