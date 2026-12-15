@@ -731,6 +731,11 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track419_policy_legacy.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track419_mcp_parity.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --phase=4.1 || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_camera_anim.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_uv_pbr.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_export.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_dsl_rapid.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --phase=4.2 || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"

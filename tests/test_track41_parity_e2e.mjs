@@ -5,6 +5,7 @@
  * and >20s heavy call survival on /api/agent/call while /api/agent/proxy stays capped <= 20s.
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -117,7 +118,7 @@ try {
   edge = await bootRealWorkerDO({ token: TOKEN });
   // Match the browser and dist suites on hosted Linux runners. The MCP
   // contract needs a working renderer, not an experimental WebGPU adapter.
-  const softwareGpu = process.argv.includes('--swiftshader');
+  const softwareGpu = process.argv.includes('--swiftshader') || process.env.STUDIO_FORCE_SWIFTSHADER === '1';
   cdp = await launchCdpBrowser({
     chromeBin,
     webgpu: !softwareGpu,
@@ -240,6 +241,74 @@ try {
       body: JSON.stringify({ code: 'return 1;', privileged: true }),
     });
     assert.equal(privHttp.status, 403);
+  });
+
+  await test('Track 4.2 live parity via Python MCP stdio + Edge DO + Chrome: camera.frame, uv(cube), gold+baseColor, meshopt GLB, worker E_UNSUPPORTED', async () => {
+    const camListRes = await pyMcp.callTool('studio_camera_list', {});
+    const camList = JSON.parse(camListRes.result.content[0].text);
+    const camId = camList.data.find((c) => c.name === 'ParityCam')?.agentId;
+    assert.ok(camId, 'ParityCam agentId missing');
+
+    const treeRes = await pyMcp.callTool('studio_agent_call', { method: 'scene.find', args: [{ name: 'ParityBox' }] });
+    const treeJson = JSON.parse(treeRes.result.content[0].text);
+    const boxId = treeJson.data?.[0]?.agentId;
+    assert.ok(boxId, 'ParityBox agentId missing');
+
+    await pyMcp.callTool('studio_agent_call', { method: 'scene.select', args: [[boxId]] });
+    const frameSelRes = await pyMcp.callTool('studio_camera_frame', { agent_id: camId, target_ids: [] });
+    const frameSelJson = JSON.parse(frameSelRes.result.content[0].text);
+    assert.equal(frameSelJson.ok, true, `camera.frame empty target_ids failed: ${JSON.stringify(frameSelJson)}`);
+
+    const frameOneRes = await pyMcp.callTool('studio_camera_frame', { agent_id: camId, target_ids: [boxId] });
+    const frameOneJson = JSON.parse(frameOneRes.result.content[0].text);
+    assert.equal(frameOneJson.ok, true, `camera.frame single target failed: ${JSON.stringify(frameOneJson)}`);
+
+    const uvRes = await pyMcp.callTool('studio_uv_unwrap', { agent_id: boxId, method: 'cube' });
+    const uvJson = JSON.parse(uvRes.result.content[0].text);
+    assert.equal(uvJson.ok, true, `uv.unwrap cube failed: ${JSON.stringify(uvJson)}`);
+    const uvCount = await cdp.evalAsync(`(() => {
+      const m = window.sceneManager.findObjectByName('ParityBox');
+      return m?.geometry?.attributes?.uv?.count || 0;
+    })()`);
+    assert.ok(uvCount > 0, `Expected UV attributes after studio_uv_unwrap(cube), got ${uvCount}`);
+
+    const matRes = await pyMcp.callTool('studio_material_apply', {
+      target: boxId,
+      archetype: 'gold',
+      spec: { baseColor: '#ff0000' },
+    });
+    const matJson = JSON.parse(matRes.result.content[0].text);
+    assert.equal(matJson.ok, true, `material.apply gold+override failed: ${JSON.stringify(matJson)}`);
+    const matColor = await cdp.evalAsync(`(() => {
+      const m = window.sceneManager.findObjectByName('ParityBox');
+      const mat = Array.isArray(m?.material) ? m.material[0] : m?.material;
+      return mat?.color ? { hex: mat.color.getHexString(), g: mat.color.g } : null;
+    })()`);
+    assert.ok(matColor && matColor.g < 0.05, `baseColor #ff0000 override failed in Chrome: ${JSON.stringify(matColor)}`);
+
+    const badExp = await pyMcp.callTool('studio_export_model', { format: 'glb', compression: 'draco' });
+    assert.match(badExp.result.content[0].text, /Export Error:/, `draco compression must fail: ${badExp.result.content[0].text}`);
+
+    const relOut = '.tmp_track42_parity_e2e.glb';
+    const absOut = path.join(ROOT, relOut);
+    try {
+      const meshoptExp = await pyMcp.callTool('studio_export_model', {
+        format: 'glb',
+        compression: 'meshopt',
+        save_path: relOut,
+      });
+      const expText = meshoptExp.result.content[0].text;
+      assert.match(expText, /Successfully exported GLB model/, `meshopt export failed: ${expText}`);
+      assert.match(expText, /\d+\s*->\s*\d+\s*B/, `rawBytes missing in export output: ${expText}`);
+      const glbBuf = fs.readFileSync(absOut);
+      assert.equal(glbBuf.toString('utf8', 0, 4), 'glTF', 'Exported file is not a valid GLB');
+      assert.ok(glbBuf.includes('EXT_meshopt_compression'), 'Exported GLB missing EXT_meshopt_compression');
+    } finally {
+      if (fs.existsSync(absOut)) fs.unlinkSync(absOut);
+    }
+
+    const badDsl = await pyMcp.callTool('studio_execute_dsl', { code: 'return Modifiers.Bevel;' });
+    assert.match(badDsl.result.content[0].text, /E_UNSUPPORTED|Modifiers|Error/i, `Modifiers in worker must fail explicitly: ${badDsl.result.content[0].text}`);
   });
 
   await test('AUD-AGT-09 proof: /api/agent/call survives >20s heavy task in Chrome while /api/agent/proxy stays <= 20s', async () => {

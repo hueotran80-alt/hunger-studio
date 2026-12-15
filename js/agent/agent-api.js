@@ -208,7 +208,7 @@ export async function createAgent(app) {
       bounds: bounds.isEmpty() ? null : { min: vec(bounds.min), max: vec(bounds.max), size: vec(bounds.getSize(new THREE.Vector3())) }, bones, morphTargets: o.morphTargetDictionary || null };
   };
   const toolInvokers = new Map();
-  const wrap = (toolId, fn, { bucket, write = false, deep = false, passReqCtx = false, passReqCtxAt = null } = {}) => {
+  const wrap = (toolId, fn, { bucket, write = false, deep = false, passReqCtx = false, passReqCtxAt = null, register = true } = {}) => {
     const runWithExec = async (args, execCtx = null) => {
       const reqCtx = createScopedCtx(execCtx);
       const start = performance.now();
@@ -249,7 +249,7 @@ export async function createAgent(app) {
         return { ok: false, error };
       }
     };
-    toolInvokers.set(toolId, runWithExec);
+    if (register) toolInvokers.set(toolId, runWithExec);
     return async (...args) => runWithExec(args, null);
   };
   const namespace = (name, raw, opts = {}) => Object.freeze(Object.fromEntries(Object.entries(raw).map(([key, fn]) => [key, wrap(`${name}.${key}`, fn, opts[key] || {})])));
@@ -1334,7 +1334,7 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       else if (opts.autoCommit !== false) tx.commit(transaction.txId);
       return { value: toPlain(response.value, describe), logs, changes, txId: transaction.txId, dryRun: !!opts.dryRun, autoCommit: opts.autoCommit !== false };
     } catch (e) { if (transaction.status === 'open') tx.rollback(transaction.txId); throw e; }
-  });
+  }, { register: false });
   try {
     const result = await call();
     return result.ok ? { ...result, value: result.data.value, logs } : { ...result, value: null, logs };

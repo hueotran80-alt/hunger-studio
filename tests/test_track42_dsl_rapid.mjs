@@ -236,3 +236,40 @@ await runCase('4. loadHumanWithAnimation respects keepScene, error safety, camer
     assert.match(copilotWorkerSrc, /opts\.keepScene[\s\S]{0,120}clearScene === false/, 'copilot-exec-worker must support clearScene === false alias');
   });
 });
+
+// 5. Consecutive agent._invokeWithContext('exec') calls must NOT clobber toolInvokers
+await runCase('5. Consecutive agent._invokeWithContext("exec") invokes execute distinct scripts without closure clobber', async () => {
+  await withDomStubs(async () => {
+    const { app } = makeSceneFixture();
+    const agent = await createAgent(app);
+    const prevFetch = globalThis.fetch;
+    const prevWorker = globalThis.Worker;
+    const receivedCodes = [];
+    globalThis.fetch = async () => ({
+      headers: new Headers({ 'content-security-policy': "connect-src 'none'; worker-src 'none'" }),
+    });
+    globalThis.Worker = class MockWorker {
+      terminate() {}
+      postMessage(msg) {
+        receivedCodes.push(msg.code);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { kind: 'result', nodes: [], selection: [], value: msg.code, logs: [], commands: [] },
+          });
+        });
+      }
+    };
+    try {
+      const r1 = await agent._invokeWithContext('exec', ['return "CallOne";']);
+      const r2 = await agent._invokeWithContext('exec', ['return "CallTwo";']);
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, true);
+      assert.deepEqual(receivedCodes, ['return "CallOne";', 'return "CallTwo";']);
+      assert.equal(r2.value, 'return "CallTwo";');
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevWorker === undefined) delete globalThis.Worker;
+      else globalThis.Worker = prevWorker;
+    }
+  });
+});
