@@ -143,33 +143,51 @@
       {
         name: 'Xoá object giải phóng geometry GPU',
         async run(win) {
-          // engine.deleteSelection() disposes geometry/material; undo must still work.
-          await reset(win);
           const r = win.renderer;
           const sm = win.sceneManager;
+          // An empty viewport has not necessarily uploaded the selection gizmo.
+          // Render a selected mesh before measuring the idle renderer footprint.
+          await reset(win);
+          const warmup = win.studio.addCube({ name: 'GpuWarmup', y: 1 });
+          let ready = false;
+          warmup.onAfterRender = () => { ready = true; };
+          win.engine.requestRender();
+          await waitUntil(() => ready, 20000, 'selected warmup mesh rendered');
+          await reset(win);
           const base = r.info.memory.geometries;
-          // Place all 8 cubes inside the default camera frustum so Three.js uploads every geometry (no frustum culling).
+          const drawn = new Set();
+          const disposed = new Map();
           for (let i = 0; i < 8; i++) {
-            win.studio.addCube({
+            const cube = win.studio.addCube({
               x: (i % 4) * 1.1 - 1.65,
               y: Math.floor(i / 4) * 1.1 + 0.5,
               z: 0,
               width: 0.7, height: 0.7, depth: 0.7,
               name: 'Gpu' + i,
             });
+            const geometry = cube.geometry;
+            cube.onAfterRender = () => drawn.add(geometry);
+            geometry.addEventListener('dispose', () => {
+              disposed.set(geometry, (disposed.get(geometry) || 0) + 1);
+            });
           }
-          await sleep(180);
-          await frames(win, 2);
+          win.engine.requestRender();
+          await waitUntil(() => drawn.size === 8, 20000, 'all 8 GPU geometries rendered');
           const afterAdd = r.info.memory.geometries;
           if (afterAdd < base + 8) throw new Error(`geometry chưa upload: ${base} → ${afterAdd}`);
           sm.setSelection(sm.getAllObjects());
           const removed = win.engine.deleteSelection();
-          await sleep(180);
           await frames(win, 2);
           const afterDel = r.info.memory.geometries;
           if (removed !== 8) throw new Error(`deleteSelection xoá ${removed}/8 object`);
           if (sm.getAllObjects().length !== 0) throw new Error('scene còn object sau khi xoá');
-          if (afterDel > base + 2) throw new Error(`rò rỉ GPU: ${base} → ${afterAdd} → ${afterDel}`);
+          for (const geometry of drawn) {
+            const count = disposed.get(geometry) || 0;
+            if (count !== 1) throw new Error(`geometry ${geometry.uuid} disposed ${count} times`);
+          }
+          if (afterDel > base + 2 || afterAdd - afterDel < 8) {
+            throw new Error(`rò rỉ GPU: ${base} → ${afterAdd} → ${afterDel}`);
+          }
           return `geometries ${base} → ${afterAdd} → ${afterDel}`;
         },
       },
