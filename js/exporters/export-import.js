@@ -2189,8 +2189,8 @@ export class StudioExporter {
    * @param {Array<THREE.AnimationClip>} [options.animations] - Explicit animations
    * @param {boolean} [options.embedImages=true] - Embed textures
    * @param {boolean} [options.onlyVisible=true] - Export only visible objects
-   * @param {'none'|'quantize'|'quantize_webp'} [options.compression='none'] - Client-side GLB compression mode
-   * @param {number} [options.webpQuality=0.85] - WebP quality (0..1) when compression === 'quantize_webp'
+   * @param {'none'|'quantize'|'quantize_webp'|'meshopt'|'meshopt_webp'} [options.compression='none'] - Client-side GLB compression mode
+   * @param {number} [options.webpQuality=0.85] - WebP quality (0..1) when compression uses WebP
    * @returns {Promise<{blob: Blob, buffer?: ArrayBuffer, json?: string, filename: string, compressionStats?: Object}>}
    */
   async exportGLTF(target = null, options = {}) {
@@ -2201,7 +2201,14 @@ export class StudioExporter {
     const embedImages = options.embedImages !== false;
     const onlyVisible = options.onlyVisible !== false;
     const quiet = options.quiet === true;
-    const compression = options.compression || 'none';
+    const compression = String(options.compression ?? 'none').trim().toLowerCase() || 'none';
+    const ALLOWED_GLB_COMPRESSIONS = ['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'];
+    if (binary && !ALLOWED_GLB_COMPRESSIONS.includes(compression)) {
+      throw Object.assign(
+        new Error(`Unsupported GLB compression mode "${compression}". Allowed: ${ALLOWED_GLB_COMPRESSIONS.join(', ')}.`),
+        { code: 'E_INVALID_ARG' },
+      );
+    }
     const webpQuality = Number.isFinite(Number(options.webpQuality)) ? Number(options.webpQuality) : 0.85;
 
     // Load Three.js GLTFExporter
@@ -2411,7 +2418,7 @@ export class StudioExporter {
             restoreAll();
             if (aborted || signal?.aborted) return;
             console.error('[StudioExporter] glTF export failed:', error);
-            this.showToast(`glTF export failed: ${error.message || error}`, 'error');
+            if (!quiet) this.showToast(`glTF export failed: ${error.message || error}`, 'error');
             reject(error);
           },
           exporterOptions

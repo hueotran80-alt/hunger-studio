@@ -99,7 +99,9 @@ export class StudioBridge {
     this._popoverEl = null;
 
     this._initUI();
-    this.connect();
+    if (options.autoConnect !== false) {
+      this.connect();
+    }
   }
 
   _initUI() {
@@ -835,7 +837,7 @@ export class StudioBridge {
         return this._runWithLifecycle(req, {
           defaultTimeoutMs: 90000,
           label: 'export',
-          run: async () => {
+          run: async (execCtx) => {
             try {
               const format = (req.format || 'obj').toLowerCase();
               const exp = window.exporter;
@@ -853,6 +855,8 @@ export class StudioBridge {
                   webpQuality: req.webpQuality,
                   maxTextureSize: req.maxTextureSize,
                   lossyDataMaps: req.lossyDataMaps,
+                  signal: execCtx?.signal,
+                  quiet: req.quiet !== false,
                 });
                 let binaryStr = '';
                 const bytes = new Uint8Array(res.buffer);
@@ -865,7 +869,7 @@ export class StudioBridge {
                 isBase64 = true;
                 compressionStats = res.compressionStats || null;
               } else if (format === 'gltf') {
-                const res = await exp.exportGLTF(null, { binary: false, download: false });
+                const res = await exp.exportGLTF(null, { binary: false, download: false, signal: execCtx?.signal });
                 content = res.json;
               } else if (format === 'ply') {
                 const res = await exp.exportPLY(null, { binary: false, download: false });
@@ -879,7 +883,7 @@ export class StudioBridge {
               }
               return { success: true, format, content, isBase64, compressionStats };
             } catch (err) {
-              return { success: false, error: err.message };
+              return { success: false, error: err.message, ...(err?.code ? { code: err.code } : {}) };
             }
           },
         });

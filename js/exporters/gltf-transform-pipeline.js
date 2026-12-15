@@ -86,7 +86,8 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
     }));
   }
 
-  if (doQuantize) {
+  // meshopt() internally runs reorder() + quantize(), so skip duplicate quantize when meshopt is enabled.
+  if (doQuantize && !doMeshopt) {
     transforms.push(quantize());
   }
 

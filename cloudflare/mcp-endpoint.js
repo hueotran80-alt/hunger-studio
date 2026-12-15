@@ -174,9 +174,24 @@ function resolveMaterialArchetype(archetypeId, finish, overrides) {
   return { spec, selectedFinish, entry };
 }
 
+const SUPPORTED_GLB_COMPRESSIONS = new Set(['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp']);
+const SUPPORTED_EXPORT_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'json']);
+
 function buildExportCommand(params = {}) {
-  const format = String(params.format || 'glb').toLowerCase();
+  const format = String(params.format || 'glb').trim().toLowerCase() || 'glb';
+  if (!SUPPORTED_EXPORT_FORMATS.has(format)) {
+    throw Object.assign(
+      new Error(`Unsupported export format '${format}'. Supported: glb, gltf, obj, stl, ply, json.`),
+      { status: 400, code: 'E_INVALID_ARG' },
+    );
+  }
   const compression = String(params.compression || 'none').trim().toLowerCase() || 'none';
+  if (format === 'glb' && !SUPPORTED_GLB_COMPRESSIONS.has(compression)) {
+    throw Object.assign(
+      new Error(`Unsupported GLB compression '${compression}'. Supported: none, quantize, quantize_webp, meshopt, meshopt_webp.`),
+      { status: 400, code: 'E_INVALID_ARG' },
+    );
+  }
   const rawQuality = params.webpQuality ?? params.webp_quality;
   const webpQuality = Number.isFinite(Number(rawQuality)) ? Math.max(0, Math.min(1, Number(rawQuality))) : 0.85;
   const rawMaxTex = params.maxTextureSize ?? params.max_texture_size;
@@ -410,7 +425,14 @@ export async function handleBridgeRoute(request, env, url) {
     commandPayload = { action: 'screenshot' };
   } else if (path === '/api/export' && method === 'POST') {
     const body = await readJsonSafe(request);
-    commandPayload = buildExportCommand(body);
+    try {
+      commandPayload = buildExportCommand(body);
+    } catch (err) {
+      return Response.json(
+        { success: false, error: err?.message || 'Invalid export arguments', code: err?.code || 'E_INVALID_ARG' },
+        { status: err?.status || 400, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
   } else if (path === '/api/select' && method === 'POST') {
     const body = await readJsonSafe(request);
     commandPayload = { action: 'select', name: String(body.name || '') };

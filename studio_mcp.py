@@ -449,18 +449,21 @@ def studio_export_model(
 ) -> str:
     """
     Export the 3D scene in glTF 2.0 Binary (.glb), glTF (.gltf), Wavefront OBJ (.obj), STL (.stl for 3D printing), Stanford PLY (.ply), or JSON project (.json) format.
-    Supports optional GLB compression (e.g. 'meshopt', 'draco', 'webp') with webp_quality and max_texture_size.
+    Supports optional GLB compression ('none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with webp_quality and max_texture_size.
     If save_path is provided, saves the file to disk.
     """
     fmt = str(format or "glb").lower()
     valid_formats = ["glb", "gltf", "obj", "stl", "ply", "json"]
     if fmt not in valid_formats:
         fmt = "glb"
+    comp = str(compression or "none").strip().lower() or "none"
+    valid_compressions = ("none", "quantize", "quantize_webp", "meshopt", "meshopt_webp")
+    if fmt == "glb" and comp not in valid_compressions:
+        return f"Export Error: Unsupported GLB compression '{comp}'. Supported: {', '.join(valid_compressions)}."
     try:
         target_path = _resolve_safe_save_path(save_path, f"model_export.{fmt}")
     except ValueError as e:
         return f"Export Error: {e}"
-    comp = str(compression or "none").strip().lower() or "none"
     try:
         quality = max(0.0, min(1.0, float(webp_quality)))
     except (TypeError, ValueError):
@@ -492,7 +495,9 @@ def studio_export_model(
         msg = f"Successfully exported {fmt.upper()} model ({size_kb:.1f} KB) to: {target_path}"
         stats = res.get("compressionStats")
         if isinstance(stats, dict) and stats:
-            orig = stats.get("originalBytes") if stats.get("originalBytes") is not None else stats.get("beforeBytes")
+            orig = stats.get("rawBytes")
+            if orig is None:
+                orig = stats.get("originalBytes") if stats.get("originalBytes") is not None else stats.get("beforeBytes")
             comp_bytes = stats.get("compressedBytes") if stats.get("compressedBytes") is not None else stats.get("afterBytes")
             saved_pct = stats.get("savedPct") if stats.get("savedPct") is not None else stats.get("savingsPct")
             if orig and comp_bytes is not None and saved_pct is None:

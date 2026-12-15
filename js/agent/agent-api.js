@@ -919,10 +919,15 @@ export async function createAgent(app) {
     }
   }, { pathtrace: { passReqCtx: true, bucket: 'assets' }, setShading: { bucket: 'scene' }, setLookDev: { bucket: 'scene' } });
   const exportNs = namespace('export', {
-    glb: async (opts = {}) => {
+    glb: async (opts = {}, reqCtx) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
-      const compression = opts.compression || 'quantize_webp';
-      assertArg(['none', 'quantize', 'quantize_webp'].includes(compression), 'compression must be none, quantize, or quantize_webp.');
+      const compression = String(opts.compression ?? 'quantize_webp').trim().toLowerCase() || 'quantize_webp';
+      assertArg(
+        ['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'].includes(compression),
+        'compression must be none, quantize, quantize_webp, meshopt, or meshopt_webp.',
+      );
+      const meshoptLevel = opts.meshoptLevel !== undefined ? String(opts.meshoptLevel).trim().toLowerCase() : 'medium';
+      assertArg(['medium', 'high'].includes(meshoptLevel), 'meshoptLevel must be medium or high.');
       const webpQuality = opts.webpQuality !== undefined ? opts.webpQuality : 0.85;
       assertArg(Number.isFinite(webpQuality) && webpQuality >= 0 && webpQuality <= 1, 'webpQuality must be between 0 and 1.');
       const maxTextureSize = opts.maxTextureSize !== undefined ? opts.maxTextureSize : 1024;
@@ -936,9 +941,11 @@ export async function createAgent(app) {
         binary: true,
         download: false,
         compression,
+        meshoptLevel,
         webpQuality,
         maxTextureSize,
         lossyDataMaps: Boolean(opts.lossyDataMaps),
+        signal: reqCtx?.signal,
         quiet: true
       });
       if (!res) {
@@ -951,7 +958,7 @@ export async function createAgent(app) {
         ...(opts.includeBase64 === false ? {} : { base64: uint8ToBase64(res.buffer) })
       };
     }
-  }, { glb: { bucket: 'assets' } });
+  }, { glb: { passReqCtxAt: 1, bucket: 'assets' } });
   const physics = namespace('physics', {
     status: () => {
       const sim = app.simulationManager;

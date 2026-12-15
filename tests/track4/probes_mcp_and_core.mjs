@@ -145,6 +145,7 @@ print(json.dumps({"spec": spec, "finish": selected_finish}))
   defineProbe({
     id: 'RED-05a',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /unsupported compression|draco|webp/i,
     async run() {
       const rpc = await invokeEdgeMcpRpc('tools/list', {});
@@ -161,6 +162,7 @@ print(json.dumps({"spec": spec, "finish": selected_finish}))
   defineProbe({
     id: 'RED-05b',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /studio_export_model dropped stats\.rawBytes/,
     run() {
       const data = runPythonJson(`
@@ -187,6 +189,7 @@ print(json.dumps({"text": text, "calls": calls}))
   defineProbe({
     id: 'RED-05c',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /agent\.export\.glb.*meshopt|E_INVALID_ARG/,
     run: () => withDomStubs(async () => {
       const { app } = makeSceneFixture();

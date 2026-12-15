@@ -191,7 +191,7 @@
       "properties": {
         "format": { "type": "string", "enum": ["glb", "gltf", "obj", "stl", "ply", "json"], "default": "glb" },
         "save_path": { "type": "string", "description": "Optional local file path hint (ignored in remote mode)", "default": "" },
-        "compression": { "type": "string", "description": "Compression mode (none, meshopt, draco, webp)", "default": "none" },
+        "compression": { "type": "string", "enum": ["none", "quantize", "quantize_webp", "meshopt", "meshopt_webp"], "description": "GLB compression mode (none, quantize, quantize_webp, meshopt, meshopt_webp)", "default": "none" },
         "webp_quality": { "type": "number", "description": "WebP texture quality (0..1)", "default": 0.85 },
         "max_texture_size": { "type": "integer", "description": "Maximum texture size in pixels", "default": 1024 }
       }
