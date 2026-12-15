@@ -454,4 +454,14 @@ await regression('A cancelled texture decode disposes its result and leaves the 
     }
   });
 
+await regression('Manual _sceneEpoch increment without sceneInvalidated event safely releases on cancelAllRequests',
+  async ({ fx, agent, req, bridge }) => {
+    const start = await req('tx.begin', ['epoch-bump-no-event'], 'epoch-tx');
+    assert.equal(start.ok, true);
+    assert.equal(agent._tx.open, true);
+    fx.sm._sceneEpoch = (fx.sm._sceneEpoch || 1) + 1;
+    bridge.cancelAllRequests('disconnected');
+    assert.equal(agent._tx.open, false);
+  });
+
 console.log(`\n${passed} TRACK 4.1.9 SAFETY TESTS PASSED`);

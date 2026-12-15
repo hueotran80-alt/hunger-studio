@@ -58,7 +58,12 @@ export const MCP_CORE_PROBES = [
     phase: '4.2',
     expectedFailureMatch: /anim\.play.*failed|E_NOT_FOUND|E_INVALID_ARG/,
     run: () => withDomStubs(async () => {
-      const { app } = makeSceneFixture();
+      const { app, sm, engine } = makeSceneFixture();
+      engine.addRenderCallback = () => () => {};
+      const actor = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+      actor.name = 'Actor';
+      actor.animations = [new THREE.AnimationClip('Walk', 1, [new THREE.NumberKeyframeTrack('.position[x]', [0, 1], [0, 1])])];
+      sm.addObject(actor);
       const agent = await createAgent(app);
       const res = await agent.anim.play(null, 'Walk');
       assert.notEqual(res.error?.code, 'E_NOT_FOUND', `agent.anim.play(null, 'Walk') failed with E_NOT_FOUND: ${res.error?.message}`);
