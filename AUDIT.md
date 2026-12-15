@@ -11,7 +11,9 @@
 
 - **Ngày cập nhật:** `15/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
-- **Giai đoạn hiện hành:** Hoàn tất **Track 4.2 (`4.2.0–4.2.5`)** trên nhánh `feat/track4-external-mcp` (kế thừa `f306b33`), chưa push/merge/deploy (chờ Codex nghiệm thu độc lập trước khi sang Track 4.3).
+- **Giai đoạn hiện hành:** Track 4.2.9 A–C.2 trên `feat/track4-external-mcp` từ `fe93c00`. Chưa triển khai D–G, chưa mở 4.3.
+- **Nghiệm thu C.2 ngày 15/12/2026** — Sau khi tích hợp A–C.1, khôi phục hiển thị Collection khi Undo, bảo vệ điều khiển xem trước khi GLTF đang tải, dùng chung cách duyệt texture cho ngân sách history và giải phóng tài nguyên. `node --import ./tests/three-resolve-hooks.mjs tests/test_track429_c2.mjs` đạt 0/10 trên C.1 và 10/10 trên C.2. `REQUIRE_NO_SKIPS=1 npm run test:fast` PASS, gồm 62/62 ca A–C.2, rig 25/25 và WebGPU Cycles X 36/36.
+- **Kiểm thử trình duyệt ngày 15/12/2026** — `node --import ./tests/three-resolve-hooks.mjs tests/test_track41_parity_e2e.mjs` PASS 4/4. `npm run test:browser` PASS 14/14 (206 kiểm tra). `npm run test:dist` PASS 11/11 trên bản sao riêng.
 - **Lịch sử triển khai Track 4.2 (`15/12/2026`):**
   - **4.2.0 (`0615fac` — Characterization & Regression Lock):** Bổ sung test #13 trong `tests/test_track419_safety.mjs` khóa trường hợp tăng `_sceneEpoch` thủ công không qua sự kiện khi `cancelAllRequests`, nạp mesh animation thật cho fixture `RED-02b`.
   - **4.2.1 (`92bc7a4` — `AUD-AGT-01`, `AUD-AGT-02`):** Chuẩn hóa `target_ids` (`[] -> null`, `['a'] -> 'a'`, invalid scalar -> `E_INVALID_ARG`) cho `camera.frame` ở `studio_mcp.py`, `cloudflare/mcp-endpoint.js`, `camera-manager.js`, `agent-api.js`, `agent-manifest.js`; chuẩn hóa `agentId = null` với resolve an toàn (0 -> `E_NOT_FOUND`, >1 -> `E_INVALID_ARG`) xuyên suốt `anim.{clips,play,pause,stop,seek,blend}` (`agent-animation.js`, `studio_mcp.py`, `mcp-endpoint.js`, `agent-manifest.js`); thêm `tests/test_track42_camera_anim.mjs` (4/4 PASS).
@@ -32,7 +34,7 @@
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
 
-Đối chiếu ngày 15/12/2026 (Track 4.2 đóng 7 mục P0 `AUD-AGT-01..07`).
+Đối chiếu ngày 15/12/2026 sau Track 4.2.9C.2. Giữ nguyên các mục đã đóng ở 4.2, không đổi bộ đếm.
 - `AUDIT_TOTAL`: 87
 - `AUDIT_OPEN_P0`: 4
 - `AUDIT_OPEN_P1`: 16

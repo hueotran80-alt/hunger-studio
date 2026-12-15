@@ -5,9 +5,22 @@
 
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { dataBlockRegistry } from './data-blocks.js';
+import { dataBlockRegistry, forEachMaterialTexture } from './data-blocks.js';
 import { CollectionManager } from './collection-manager.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
+import { computeCommandBytes } from './history-bus.js';
+import { commandGeometrySnapshots, visitObjectHistoryResources } from './history-resource-budget.js';
+
+// Three.js dispose() dispatches arbitrary application listeners synchronously.
+// A broken listener must not undo an already published edit or strand the rest
+// of an evicted subtree (especially its materials and textures).
+function releaseResource(resource) {
+  try {
+    resource.dispose();
+  } catch (error) {
+    console.warn('[SceneManager] Resource disposal failed:', error);
+  }
+}
 
 /**
  * Base Command interface for Undo/Redo operations
@@ -116,7 +129,11 @@ export class MultiTransformCommand extends Command {
 /**
  * Command for Adding an Object
  */
-export class AddObjectCommand extends Command {
+class ObjectHistoryCommand extends Command {
+  visitRetainedResources(visit) { visitObjectHistoryResources(this.sceneManager, this, visit); }
+}
+
+export class AddObjectCommand extends ObjectHistoryCommand {
   constructor(sceneManager, object, parent = null) {
     super(`Add ${object.name || 'Object'}`);
     this.sceneManager = sceneManager;
@@ -136,7 +153,7 @@ export class AddObjectCommand extends Command {
 /**
  * Command for Removing an Object
  */
-export class RemoveObjectCommand extends Command {
+export class RemoveObjectCommand extends ObjectHistoryCommand {
   constructor(sceneManager, object) {
     super(`Delete ${object.name || 'Object'}`);
     this.sceneManager = sceneManager;
@@ -184,7 +201,7 @@ export class RemoveObjectCommand extends Command {
 /**
  * Command for removing multiple objects as a single undo step without disposing GPU/CPU resources.
  */
-export class RemoveObjectsCommand extends Command {
+export class RemoveObjectsCommand extends ObjectHistoryCommand {
   constructor(sceneManager, objects = [], description = null) {
     const list = (objects || []).filter(Boolean);
     super(description || (list.length === 1 ? `Delete ${list[0].name || 'Object'}` : `Delete ${list.length} objects`));
@@ -237,7 +254,7 @@ export class RemoveObjectsCommand extends Command {
 /**
  * Command for removing several objects as one undo step (duplicate selection).
  */
-export class AddObjectsCommand extends Command {
+export class AddObjectsCommand extends ObjectHistoryCommand {
   constructor(sceneManager, entries, description = 'Duplicate objects') {
     super(description);
     this.sceneManager = sceneManager;
@@ -448,6 +465,17 @@ export class SceneManager extends EventEmitter {
     this.scene.add(this.rootContainer);
   }
 
+  // Staged objects are not part of the document until publication.
+  markEdited(object = null) {
+    if (!object || this._isAttachedToScene(object)) this.revision += 1;
+  }
+
+  // Explicit preview controls invalidate destructive imports, but do not
+  // dirty the document for autosave. Passive playback never calls this.
+  markPreviewChanged(object = null) {
+    if (!object || this._isAttachedToScene(object)) this.emit('previewChanged', object);
+  }
+
   /**
    * Generates a unique, Blender-style name (e.g. Cube, Cube.001, Cube.002)
    * @param {string} baseName 
@@ -524,7 +552,7 @@ export class SceneManager extends EventEmitter {
     } else {
       dataBlockRegistry.syncFromScene(this.rootContainer);
     }
-    this.revision += 1;
+    this.markEdited();
 
     // Record history
     if (recordHistory) {
@@ -649,7 +677,7 @@ export class SceneManager extends EventEmitter {
     }
 
     this.emit('objectRemoved', { object });
-    this.revision += 1;
+    this.markEdited();
     return true;
   }
 
@@ -1076,7 +1104,7 @@ export class SceneManager extends EventEmitter {
    * Sets the selection to an array of objects
    * @param {THREE.Object3D[]} objects 
    */
-  setSelection(objects) {
+  setSelection(objects, active = undefined) {
     this.selectedObjects.clear();
     objects.forEach(obj => {
       const resolved = this.resolveObject(obj);
@@ -1088,6 +1116,8 @@ export class SceneManager extends EventEmitter {
     this.activeObject = this.selectedObjects.size > 0 
       ? Array.from(this.selectedObjects)[this.selectedObjects.size - 1] 
       : null;
+
+    if (active === null || this.selectedObjects.has(active)) this.activeObject = active;
 
     this.emit('selectionChanged', {
       selected: Array.from(this.selectedObjects),
@@ -1176,20 +1206,30 @@ export class SceneManager extends EventEmitter {
       this._batchStack[this._batchStack.length - 1].commands.push(command);
       return;
     }
-    this.undoStack.push(command);
+    // Some commands calculate their size lazily. Do all fallible accounting
+    // before changing either stack or relinquishing the previous redo branch.
     if (this.maxHistoryBytes == null) this.maxHistoryBytes = 64 * 1024 * 1024;
-    const cmdBytes = (c) => (typeof c?.bytes === 'number' ? c.bytes : (typeof c?.dataSize === 'function' ? (Number(c.dataSize()) || 0) : 0));
-    const totalBytes = () => this.undoStack.reduce((s, c) => s + cmdBytes(c), 0);
-    const evicted = [];
-    while (this.undoStack.length > this.maxHistory || (this.undoStack.length > 1 && totalBytes() > this.maxHistoryBytes)) {
-      evicted.push(this.undoStack.shift());
+    const next = [...this.undoStack, command];
+    const seenResources = new Set();
+    let keepFrom = next.length;
+    let bytes = 0;
+    // Only a contiguous newest suffix is replayable. Keep the newest command
+    // even when it alone exceeds the byte limit (existing policy).
+    while (keepFrom > 0 && next.length - keepFrom < this.maxHistory) {
+      const cost = computeCommandBytes(next[keepFrom - 1], seenResources);
+      if (keepFrom !== next.length && bytes + cost > this.maxHistoryBytes) break;
+      keepFrom -= 1;
+      bytes += cost;
     }
+    this.undoStack.push(command);
+    const evicted = this.undoStack.splice(0, keepFrom);
+    if (this._placingGLTF?.command === command) this._placingGLTF.published = true;
     const droppedRedo = this.redoStack.splice(0); // Clear redo stack on new action
     const cleanupList = [...evicted, ...droppedRedo];
     if (cleanupList.length > 0) {
       this._disposeEvictedCommands(cleanupList);
     }
-    this.revision += 1;
+    this.markEdited();
     this.emit('historyChanged', {
       action: 'execute',
       command,
@@ -1219,8 +1259,10 @@ export class SceneManager extends EventEmitter {
   }
 
   _createDisposeContext({ clearingScene = false } = {}) {
+    const manager = this;
+    const epoch = this._sceneEpoch;
     return {
-      clearingScene: Boolean(clearingScene),
+      get clearingScene() { return clearingScene && manager._sceneEpoch === epoch; },
       visitedNodes: new Set(),
       disposedGeos: new Set(),
       disposedMats: new Set(),
@@ -1265,11 +1307,7 @@ export class SceneManager extends EventEmitter {
   }
 
   _forEachMaterialTexture(material, fn) {
-    if (!material || typeof material !== 'object') return;
-    for (const prop of Object.keys(material)) {
-      const val = material[prop];
-      if (val && val.isTexture) fn(val);
-    }
+    forEachMaterialTexture(material, fn);
   }
 
   _materialMatchesEntry(entry, material) {
@@ -1334,6 +1372,8 @@ export class SceneManager extends EventEmitter {
   }
 
   _someHistoryCommandMatches(matcher, excludeRoot = null) {
+    const pending = this._pendingGLTFHistoryOwner();
+    if (pending && !this._isCommandOwnedByExcluded(pending, excludeRoot) && matcher(pending)) return true;
     const allCmds = this._iterFlattenedCommands([...this.undoStack, ...this.redoStack]);
     for (const cmd of allCmds) {
       if (this._isCommandOwnedByExcluded(cmd, excludeRoot)) continue;
@@ -1347,8 +1387,7 @@ export class SceneManager extends EventEmitter {
     let found = false;
     for (const cmd of this._iterFlattenedCommands([command])) {
       if (this._isCommandOwnedByExcluded(cmd, excludeRoot)) continue;
-      if (cmd.before?.geometry === geometry || cmd.after?.geometry === geometry ||
-          cmd.oldGeometry === geometry || cmd.newGeometry === geometry) {
+      if (commandGeometrySnapshots(cmd).includes(geometry)) {
         return true;
       }
       this._forEachCommandSubjectNode(cmd, (node) => {
@@ -1372,7 +1411,7 @@ export class SceneManager extends EventEmitter {
 
   _isGeometryLive(geometry, excludeRoot = null) {
     if (!geometry) return false;
-    if (dataBlockRegistry.isGeometryShared(geometry, this.rootContainer, excludeRoot)) return true;
+    if (dataBlockRegistry.isGeometryShared(geometry, this.scene, excludeRoot)) return true;
     return this._isGeometryLiveInHistory(geometry, excludeRoot);
   }
 
@@ -1410,7 +1449,7 @@ export class SceneManager extends EventEmitter {
 
   _isMaterialLive(material, excludeRoot = null) {
     if (!material) return false;
-    if (dataBlockRegistry.isMaterialShared(material, this.rootContainer, excludeRoot)) return true;
+    if (dataBlockRegistry.isMaterialShared(material, this.scene, excludeRoot)) return true;
     return this._isMaterialLiveInHistory(material, excludeRoot);
   }
 
@@ -1464,9 +1503,9 @@ export class SceneManager extends EventEmitter {
 
   _isSkeletonLive(skeleton, excludeRoot = null) {
     if (!skeleton) return false;
-    if (this.rootContainer && typeof this.rootContainer.traverse === 'function') {
+    if (this.scene && typeof this.scene.traverse === 'function') {
       let liveInScene = false;
-      this.rootContainer.traverse((node) => {
+      this.scene.traverse((node) => {
         if (liveInScene || !node || (excludeRoot && this._isNodeWithinSubtree(excludeRoot, node))) return;
         if (node.skeleton === skeleton || node.userData?.skeleton === skeleton) {
           liveInScene = true;
@@ -1499,10 +1538,20 @@ export class SceneManager extends EventEmitter {
     return false;
   }
 
+  _pendingGLTFHistoryOwner() {
+    const placement = this._placingGLTF;
+    // Never pin over an external clear; a zero-history insertion also releases
+    // eligible resources normally as soon as the new stacks are published.
+    return placement && !placement.published && placement.epoch === (this._sceneEpoch ?? 1)
+      ? placement.command : null;
+  }
+
   _isObjectReferencedInHistory(targetObj) {
     if (!targetObj) return false;
+    const pending = this._pendingGLTFHistoryOwner();
     let cur = targetObj;
     while (cur) {
+      if (pending && this._commandReferencesObject(pending, cur)) return true;
       for (const cmd of this.undoStack) {
         if (this._commandReferencesObject(cmd, cur)) return true;
       }
@@ -1536,21 +1585,28 @@ export class SceneManager extends EventEmitter {
     return out;
   }
 
-  _disposeHelperSubtree(helper, disposedGeos = new Set(), disposedMats = new Set()) {
+  _disposeHelperSubtree(helper, disposedGeos = new Set(), disposedMats = new Set(), ctx = null) {
     if (!helper) return;
+    const protectShared = ctx && !ctx.clearingScene;
+    if (protectShared && (this._isAttachedToScene(helper) || this._isObjectReferencedInHistory(helper))) return;
     if (helper.parent) helper.parent.remove(helper);
     const disposeNode = (node) => {
       if (!node) return;
-      if (node.geometry && typeof node.geometry.dispose === 'function' && !disposedGeos.has(node.geometry)) {
+      if (node.geometry && typeof node.geometry.dispose === 'function' && !disposedGeos.has(node.geometry) &&
+          (!protectShared || !this._isGeometryLive(node.geometry, helper))) {
         disposedGeos.add(node.geometry);
-        node.geometry.dispose();
+        releaseResource(node.geometry);
       }
       if (node.material) {
         const mats = Array.isArray(node.material) ? node.material : [node.material];
         for (const m of mats) {
           if (m && typeof m.dispose === 'function' && !disposedMats.has(m)) {
-            disposedMats.add(m);
-            m.dispose();
+            if (ctx) {
+              this.disposeMaterial(m, helper, ctx);
+            } else {
+              disposedMats.add(m);
+              releaseResource(m);
+            }
           }
         }
       }
@@ -1598,7 +1654,7 @@ export class SceneManager extends EventEmitter {
         const liveInHist = !ctx?.clearingScene && this._isGeometryLiveInHistory(proxy.geometry, excludeRoot);
         if (!liveInScene && !liveInHist) {
           disposedGeos.add(proxy.geometry);
-          proxy.geometry.dispose();
+          releaseResource(proxy.geometry);
         }
       }
       if (proxy.material) {
@@ -1612,7 +1668,7 @@ export class SceneManager extends EventEmitter {
               const liveInHist = this._isMaterialLiveInHistory(m, excludeRoot);
               if (!liveInScene && !liveInHist) {
                 disposedMats.add(m);
-                m.dispose();
+                releaseResource(m);
               }
             }
           }
@@ -1627,7 +1683,7 @@ export class SceneManager extends EventEmitter {
     if (Array.isArray(stashed)) {
       for (const entry of stashed) {
         if (entry?.helper) {
-          this._disposeHelperSubtree(entry.helper, disposedGeos, disposedMats);
+          this._disposeHelperSubtree(entry.helper, disposedGeos, disposedMats, ctx);
         }
       }
       delete object.userData._detachedRigHelpers;
@@ -1652,7 +1708,7 @@ export class SceneManager extends EventEmitter {
         if (ctx?.disposedSkeletons?.has(skel)) continue;
         if (!ctx?.clearingScene && this._isSkeletonLive(skel, excludeRoot)) continue;
         ctx?.disposedSkeletons?.add(skel);
-        skel.dispose();
+        releaseResource(skel);
       }
       delete object.userData._detachedRigState;
     }
@@ -1679,21 +1735,22 @@ export class SceneManager extends EventEmitter {
       eligible.push(obj);
     }
     for (const root of this._filterTopLevelRoots(eligible)) {
-      this.deepDisposeObject(root, activeCtx);
+      // Dispose listeners are synchronous and can attach or record a sibling
+      // after this batch's initial eligibility scan.
+      if (this._disposedObjects.has(root) || this._isAttachedToScene(root) || this._isObjectReferencedInHistory(root)) continue;
+      try {
+        this.deepDisposeObject(root, activeCtx);
+      } catch (error) {
+        console.warn('[SceneManager] Evicted object cleanup failed:', error);
+      }
     }
 
     for (const cmd of flatCmds) {
-      const geoCandidates = [
-        cmd.before?.geometry,
-        cmd.after?.geometry,
-        cmd.oldGeometry,
-        cmd.newGeometry,
-      ];
-      for (const g of geoCandidates) {
+      for (const g of commandGeometrySnapshots(cmd)) {
         if (!g || typeof g.dispose !== 'function' || activeCtx.disposedGeos.has(g)) continue;
         if (activeCtx.clearingScene || !this._isGeometryLive(g)) {
           activeCtx.disposedGeos.add(g);
-          g.dispose();
+          releaseResource(g);
         }
       }
 
@@ -1719,13 +1776,15 @@ export class SceneManager extends EventEmitter {
       if (cmd.skeleton && typeof cmd.skeleton.dispose === 'function' && !activeCtx.disposedSkeletons.has(cmd.skeleton)) {
         if (activeCtx.clearingScene || !this._isSkeletonLive(cmd.skeleton)) {
           activeCtx.disposedSkeletons.add(cmd.skeleton);
-          cmd.skeleton.dispose();
+          releaseResource(cmd.skeleton);
         }
       }
 
       try {
         cmd?.dispose?.(activeCtx);
-      } catch (_) {}
+      } catch (error) {
+        console.warn('[SceneManager] Evicted command cleanup failed:', error);
+      }
     }
   }
 
@@ -1744,11 +1803,18 @@ export class SceneManager extends EventEmitter {
    * Undo last action
    */
   undo() {
-    if (!this.canUndo()) return;
+    if (!this.canUndo() || this._placingGLTF) return;
     const command = this.undoStack.pop();
-    command.undo();
+    const epoch = this._sceneEpoch;
+    try {
+      command.undo();
+    } catch (err) {
+      if (this._sceneEpoch === epoch) this.undoStack.push(command);
+      else if (err.code === 'E_CANCELLED') return; // A reentrant clear owns the new history.
+      throw err;
+    }
     this.redoStack.push(command);
-    this.revision += 1;
+    this.markEdited();
     this.emit('historyChanged', {
       action: 'undo',
       command,
@@ -1769,11 +1835,18 @@ export class SceneManager extends EventEmitter {
    * Redo previously undone action
    */
   redo() {
-    if (!this.canRedo()) return;
+    if (!this.canRedo() || this._placingGLTF) return;
     const command = this.redoStack.pop();
-    command.execute();
+    const epoch = this._sceneEpoch;
+    try {
+      command.execute();
+    } catch (err) {
+      if (this._sceneEpoch === epoch) this.redoStack.push(command);
+      else if (err.code === 'E_CANCELLED') return;
+      throw err;
+    }
     this.undoStack.push(command);
-    this.revision += 1;
+    this.markEdited();
     this.emit('historyChanged', {
       action: 'redo',
       command,
@@ -1803,7 +1876,7 @@ export class SceneManager extends EventEmitter {
     if (dropped.length > 0) {
       this._disposeEvictedCommands(dropped, ctx);
     }
-    this.revision += 1;
+    this.markEdited();
     this.emit('historyChanged', { action: 'clear', command: null, canUndo: false, canRedo: false, lastAction: null });
   }
 
@@ -1908,12 +1981,7 @@ export class SceneManager extends EventEmitter {
     if (!material || typeof material.dispose !== 'function') return;
     if (ctx?.disposedMats?.has(material)) return;
     if (!ctx?.clearingScene) {
-      if (excludeObject && dataBlockRegistry.isMaterialShared(material, this.rootContainer, excludeObject)) {
-        return;
-      }
-      if (this._isMaterialLiveInHistory(material, excludeObject)) {
-        return;
-      }
+      if (this._isMaterialLive(material, excludeObject)) return;
     }
     ctx?.disposedMats?.add(material);
     // Release any procedural texture lease BEFORE checking texture ownership so
@@ -1922,8 +1990,12 @@ export class SceneManager extends EventEmitter {
     this._forEachMaterialTexture(material, (val) => {
       if (ctx?.disposedTexs?.has(val)) return;
       if (textureLeaseRegistry.isTextureOwned(val)) return;
+      if (this.scene?.background === val || this.scene?.environment === val ||
+          this.scene?.userData?.rawEnvironmentSource === val ||
+          this.scene?.userData?._envRenderTarget?.texture === val ||
+          this.scene?.userData?._rotatedEquirectTarget?.texture === val) return;
       if (!ctx?.clearingScene) {
-        if (this.rootContainer && dataBlockRegistry.isTextureShared(val, material, this.rootContainer, excludeObject)) {
+        if (this.scene && dataBlockRegistry.isTextureShared(val, material, this.scene, excludeObject)) {
           return;
         }
         if (this._isTextureLiveInHistory(val, material, excludeObject)) {
@@ -1932,10 +2004,10 @@ export class SceneManager extends EventEmitter {
       }
       if (typeof val.dispose === 'function') {
         ctx?.disposedTexs?.add(val);
-        val.dispose();
+        releaseResource(val);
       }
     });
-    material.dispose();
+    releaseResource(material);
   }
 
   _isNodeWithinSubtree(root, candidate) {
@@ -2067,7 +2139,7 @@ export class SceneManager extends EventEmitter {
         'scene';
 
       if (disposeResources) {
-        this._disposeHelperSubtree(helper, ctx?.disposedGeos, ctx?.disposedMats);
+        this._disposeHelperSubtree(helper, ctx?.disposedGeos, ctx?.disposedMats, ctx);
       } else {
         stashed.push({ helper, parent: parentRef || this.scene, ownerTag, targetRoot });
       }
@@ -2094,7 +2166,7 @@ export class SceneManager extends EventEmitter {
       if (ikParent) ikParent.remove(ikGroup);
 
       if (disposeResources) {
-        this._disposeHelperSubtree(ikGroup, ctx?.disposedGeos, ctx?.disposedMats);
+        this._disposeHelperSubtree(ikGroup, ctx?.disposedGeos, ctx?.disposedMats, ctx);
       } else {
         stashed.push({
           helper: ikGroup,
@@ -2172,6 +2244,7 @@ export class SceneManager extends EventEmitter {
       studio._characterMixer = null;
       studio._characterMixerRoot = null;
       studio._currentAction = null;
+      studio._syncCharacterTicker?.();
     }
 
     if (!disposeResources && stashed.length > 0) {
@@ -2321,6 +2394,7 @@ export class SceneManager extends EventEmitter {
       studio._characterMixer = stashedStudioState.characterMixer;
       studio._characterMixerRoot = stashedStudioState.characterMixerRoot;
       studio._currentAction = stashedStudioState.currentAction;
+      studio._syncCharacterTicker?.();
     }
 
     delete object.userData._detachedRigHelpers;
@@ -2365,14 +2439,9 @@ export class SceneManager extends EventEmitter {
     const excludeRoot = activeCtx.clearingScene ? null : object;
     const disposeGeoIfFree = (geom) => {
       if (!geom || typeof geom.dispose !== 'function' || activeCtx.disposedGeos.has(geom)) return;
-      if (!activeCtx.clearingScene && (
-        dataBlockRegistry.isGeometryShared(geom, this.rootContainer, excludeRoot) ||
-        this._isGeometryLiveInHistory(geom, excludeRoot)
-      )) {
-        return;
-      }
+      if (!activeCtx.clearingScene && this._isGeometryLive(geom, excludeRoot)) return;
       activeCtx.disposedGeos.add(geom);
-      geom.dispose();
+      releaseResource(geom);
     };
     const disposeSkelIfFree = (skel) => {
       if (!skel || typeof skel.dispose !== 'function' || activeCtx.disposedSkeletons.has(skel)) return;
@@ -2380,7 +2449,7 @@ export class SceneManager extends EventEmitter {
         return;
       }
       activeCtx.disposedSkeletons.add(skel);
-      skel.dispose();
+      releaseResource(skel);
     };
     const disposeMaterialEntry = (matEntry) => {
       if (!matEntry) return;
@@ -2446,13 +2515,21 @@ export class SceneManager extends EventEmitter {
     }
   }
 
+  _invalidateScene() {
+    this._sceneEpoch = (this._sceneEpoch || 1) + 1;
+    this.emit('sceneInvalidated', this._sceneEpoch);
+  }
+
   /**
    * Cleans 100% of scene objects, meshes, lights, bones, helpers, and camera targets.
    * Resets activeSelection = null, ID counters, undo/redo history, Outliner, and Timeline tracks.
    */
   clearScene() {
-    this._sceneEpoch = (this._sceneEpoch || 1) + 1;
-    this.emit('sceneInvalidated', this._sceneEpoch);
+    const timeline = this._timelineEngine();
+    const oldClips = [...(timeline?.clips?.values() || [])];
+    const oldTracks = [...(timeline?.tracks?.values() || [])];
+    const clearingEpoch = (this._sceneEpoch || 1) + 1;
+    this._invalidateScene();
     const ctx = this._createDisposeContext({ clearingScene: true });
 
     // 1. Clear selection
@@ -2507,6 +2584,7 @@ export class SceneManager extends EventEmitter {
       studio._characterMixer = null;
       studio._characterMixerRoot = null;
       studio._currentAction = null;
+      studio._syncCharacterTicker?.();
       if (studio._currentSkeletonHelper) {
         this._disposeHelperSubtree(studio._currentSkeletonHelper, ctx.disposedGeos, ctx.disposedMats);
         studio._currentSkeletonHelper = null;
@@ -2557,13 +2635,32 @@ export class SceneManager extends EventEmitter {
     this.nameCounters.clear();
     dataBlockRegistry.clear();
     this.clearHistory(ctx);
-    this.revision += 1;
+    this.markEdited();
 
-    // 8. Clear Timeline tracks
-    if (typeof window !== 'undefined' && window.timelineEngine) {
-      window.timelineEngine.clearAllKeyframes();
-      window.timelineEngine.stop();
-      window.timelineEngine.seekToFrame(0);
+    // 8. Clear the old scene's timeline. Clearing keyframes does not detach
+    // clips or stop their mixers. Only release the original clip entries:
+    // a synchronous observer may already have populated the next scene.
+    if (timeline) {
+      for (const entry of oldClips) {
+        const object = entry.object;
+        if (timeline.clips.get(object.uuid) === entry && !this._isAttachedToScene(object)) {
+          timeline.detachClip?.(object);
+        }
+      }
+      const stillEmpty = () => this._sceneEpoch === clearingEpoch && this._timelineEngine() === timeline &&
+        !this.objects.size && !this.rootContainer.children.length;
+      if (stillEmpty()) {
+        timeline.clearAllKeyframes?.();
+        if (stillEmpty()) timeline.stop?.();
+        if (stillEmpty()) timeline.seekToFrame?.(0);
+      } else {
+        for (const track of oldTracks) {
+          const object = track.object;
+          if (object && timeline.tracks.get(object.uuid) === track && !this._isAttachedToScene(object)) {
+            timeline.clearObjectKeyframes?.(object);
+          }
+        }
+      }
     }
 
     // 9. Notify Outliner and UI

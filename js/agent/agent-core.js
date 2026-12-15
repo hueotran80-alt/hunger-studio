@@ -702,6 +702,9 @@ export class TxManager {
     const sm = this.ctx.sceneManager;
     sm._sceneEpoch ??= 1;
     sm.on?.('sceneInvalidated', () => this._discardStale());
+    // A staged editor import must not publish into another owner's capture.
+    const capturing = sm._isCapturingCommands;
+    sm._isCapturingCommands = () => this.open || Boolean(capturing?.());
     this._origExecute = sm.executeCommand.bind(sm);
     this._origUndo = sm.undo.bind(sm);
     this._origRedo = sm.redo.bind(sm);
@@ -765,6 +768,9 @@ export class TxManager {
     idleTimeoutMs = null,
   } = {}) {
     this._discardStale();
+    if (this.ctx.sceneManager?._placingGLTF) {
+      throw new AgentError('E_TX_CONFLICT', 'A GLTF edit is being applied.', 'Retry after placement finishes.', 'tx.begin');
+    }
     const resolvedMode = normalizeTxMode(txMode, { deep });
     if (readOnly === true || resolvedMode === 'none') {
       throw new AgentError('E_PERMISSION', 'Read-only context forbids write transactions.', '', 'tx.begin');

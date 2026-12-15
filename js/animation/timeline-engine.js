@@ -903,7 +903,7 @@ export class TimelineEngine extends EventEmitter {
    * @param {THREE.Object3D} [root]
    * @returns {number} số track đã khôi phục
    */
-  restoreCapturedTracks(entries, root = null) {
+  restoreCapturedTracks(entries, root = null, { evaluate = true } = {}) {
     if (!Array.isArray(entries) || entries.length === 0) return 0;
     const byUuid = new Map();
     const collect = (node) => { if (node?.uuid) byUuid.set(node.uuid, node); };
@@ -965,7 +965,7 @@ export class TimelineEngine extends EventEmitter {
       }
       if (entry.clip && !this.clips.has(object.uuid)) {
         try {
-          this.attachClip(object, entry.clip, { syncRange: false });
+          this.attachClip(object, entry.clip, { syncRange: false, evaluate });
         } catch (err) {
           console.warn('[TimelineEngine] Could not re-attach clip after undo:', err);
         }
@@ -1143,7 +1143,7 @@ export class TimelineEngine extends EventEmitter {
    * đứng yên dù đã có clip.
    * @param {THREE.Object3D} object
    * @param {THREE.AnimationClip} clip
-   * @param {{ syncRange?: boolean }} [options] syncRange: nới endFrame cho đủ clip
+   * @param {{ syncRange?: boolean, evaluate?: boolean }} [options] syncRange: nới endFrame cho đủ clip
    * @returns {Object|null} entry trong this.clips
    */
   attachClip(object, clip, options = {}) {
@@ -1191,10 +1191,13 @@ export class TimelineEngine extends EventEmitter {
       }
     }
 
-    // Đặt ngay về đúng frame đang đứng để nhân vật khớp timeline.
-    this.evaluate(this.currentFrame);
-    this._updateSceneVRMs(0, { resetSpring: true });
-    this._lastVrmFrame = this.currentFrame;
+    // A staged import must not overwrite unrelated live edits by re-evaluating
+    // the entire scene. Normal interactive attachment still seeks immediately.
+    if (options.evaluate !== false) {
+      this.evaluate(this.currentFrame);
+      this._updateSceneVRMs(0, { resetSpring: true });
+      this._lastVrmFrame = this.currentFrame;
+    }
 
     this.emit('clipAttached', { object, clip: usableClip });
     this.emit('tracksChanged', { reason: 'clipAttached', object, clip: usableClip });
@@ -2172,10 +2175,10 @@ export class TimelineEngine extends EventEmitter {
   /**
    * Pauses playback
    */
-  pause() {
+  pause({ automatic = false } = {}) {
     if (!this.isPlaying) return;
     this.isPlaying = false;
-    this.emit('playStateChanged', { isPlaying: false });
+    this.emit('playStateChanged', { isPlaying: false, automatic });
   }
 
   /**
@@ -2193,9 +2196,10 @@ export class TimelineEngine extends EventEmitter {
    * Stops playback and resets to start frame
    */
   stop() {
+    const changed = this.isPlaying || this.currentFrame !== this.startFrame;
     this.isPlaying = false;
     this.seekToFrame(this.startFrame);
-    this.emit('playStateChanged', { isPlaying: false });
+    this.emit('playStateChanged', { isPlaying: false, automatic: !changed });
   }
 
   /**
@@ -2217,6 +2221,9 @@ export class TimelineEngine extends EventEmitter {
     }
     const prevFrame = this._lastVrmFrame;
     const clamped = Math.max(this.startFrame, Math.min(this.endFrame, safeFrame));
+    // Explicit seeks are edits even during playback. update() advances
+    // currentFrame directly, so passive evaluation never invalidates an import.
+    if (clamped !== this.currentFrame) this.sceneManager?.markPreviewChanged?.();
     this.currentFrame = clamped;
 
     if (evaluateNow) {
@@ -2752,7 +2759,7 @@ export class TimelineEngine extends EventEmitter {
       this.evaluate(this.currentFrame);
       this._updateSceneVRMs(delta, { resetSpring: false });
       this._lastVrmFrame = this.currentFrame;
-      if (!this.loop) this.pause();
+      if (!this.loop) this.pause({ automatic: true });
       return;
     }
 
@@ -2769,7 +2776,7 @@ export class TimelineEngine extends EventEmitter {
       } else {
         nextFrame = this.endFrame;
         this.currentFrame = nextFrame;
-        this.pause();
+        this.pause({ automatic: true });
         this.evaluate(this.currentFrame);
         this._updateSceneVRMs(delta, { resetSpring: false });
         this._lastVrmFrame = this.currentFrame;

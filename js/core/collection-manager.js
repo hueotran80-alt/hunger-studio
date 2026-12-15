@@ -62,7 +62,7 @@ export class CollectionManager {
     if (!parent.childIds.includes(id)) parent.childIds.push(id);
     this.activeCollectionId = id;
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return col;
   }
 
@@ -89,32 +89,40 @@ export class CollectionManager {
     }
     if (this.activeCollectionId === collectionId) this.activeCollectionId = parent.id;
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
   addObjectToCollection(obj, collectionId = this.activeCollectionId) {
     if (!obj) return false;
     const col = this.collections.get(collectionId) || this.collections.get(this.rootId);
+    if (col.objectUuids.has(obj.uuid) && obj.userData?.collectionId === col.id) return true;
     col.objectUuids.add(obj.uuid);
     obj.userData = obj.userData || {};
     obj.userData.collectionId = col.id;
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
   moveObjectToCollection(obj, targetCollectionId) {
     if (!obj) return false;
     const target = this.collections.get(targetCollectionId) || this.collections.get(this.rootId);
+    let changed = !target.objectUuids.has(obj.uuid) || obj.userData?.collectionId !== target.id;
     for (const col of this.collections.values()) {
-      col.objectUuids.delete(obj.uuid);
+      if (col !== target && col.objectUuids.delete(obj.uuid)) changed = true;
+    }
+    // Undo can restore local visibility after addObject already registered
+    // membership. Recompute the effective flags without announcing a new edit.
+    if (!changed) {
+      this.applyEffectiveVisibility();
+      return true;
     }
     target.objectUuids.add(obj.uuid);
     obj.userData = obj.userData || {};
     obj.userData.collectionId = target.id;
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
@@ -141,8 +149,9 @@ export class CollectionManager {
   setCollectionVisibility(collectionId, visible) {
     const col = this.collections.get(collectionId);
     if (!col) return false;
+    if (col.visible === Boolean(visible)) return true;
     col.visible = Boolean(visible);
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
@@ -150,7 +159,9 @@ export class CollectionManager {
     const col = this.collections.get(collectionId);
     const trimmed = String(newName || '').trim();
     if (!col || !trimmed) return false;
+    if (col.name === trimmed) return true;
     col.name = trimmed;
+    this.sceneManager?.markEdited?.();
     this._syncDataBlocks();
     return true;
   }
@@ -158,23 +169,25 @@ export class CollectionManager {
   setCollectionRenderable(collectionId, renderable) {
     const col = this.collections.get(collectionId);
     if (!col) return false;
+    if (col.renderable === Boolean(renderable)) return true;
     col.renderable = Boolean(renderable);
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
   setCollectionHoldout(collectionId, holdout) {
     const col = this.collections.get(collectionId);
     if (!col) return false;
-    col.holdout = Boolean(holdout);
     const vl = this.viewLayers.get(this.activeViewLayerId);
+    if (col.holdout === Boolean(holdout) && (!vl || vl.holdoutCollectionIds.has(collectionId) === col.holdout)) return true;
+    col.holdout = Boolean(holdout);
     if (vl) {
       if (col.holdout) vl.holdoutCollectionIds.add(collectionId);
       else vl.holdoutCollectionIds.delete(collectionId);
     }
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
@@ -202,23 +215,26 @@ export class CollectionManager {
     };
     this.viewLayers.set(id, vl);
     this.activeViewLayerId = id;
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return vl;
   }
 
   setActiveViewLayer(viewLayerId) {
     if (!this.viewLayers.has(viewLayerId)) return false;
+    if (this.activeViewLayerId === viewLayerId) return true;
     this.activeViewLayerId = viewLayerId;
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
     return true;
   }
 
   setCollectionExcludedInViewLayer(collectionId, excluded, viewLayerId = this.activeViewLayerId) {
     const vl = this.viewLayers.get(viewLayerId);
     if (!vl || collectionId === this.rootId) return false;
+    if (vl.excludedCollectionIds.has(collectionId) === Boolean(excluded)) return true;
     if (excluded) vl.excludedCollectionIds.add(collectionId);
     else vl.excludedCollectionIds.delete(collectionId);
-    if (viewLayerId === this.activeViewLayerId) this.applyEffectiveVisibility();
+    if (viewLayerId === this.activeViewLayerId) this._commitVisibilityChange();
+    else this.sceneManager?.markEdited?.();
     return true;
   }
 
@@ -264,6 +280,11 @@ export class CollectionManager {
       obj.userData.collectionHoldout = holdout;
     }
     sm.requestRender?.();
+  }
+
+  _commitVisibilityChange() {
+    this.sceneManager?.markEdited?.();
+    this.applyEffectiveVisibility();
   }
 
   _syncDataBlocks() {
@@ -332,6 +353,6 @@ export class CollectionManager {
     this.activeCollectionId = data.activeCollectionId || this.rootId;
     this.activeViewLayerId = data.activeViewLayerId || Array.from(this.viewLayers.keys())[0];
     this._syncDataBlocks();
-    this.applyEffectiveVisibility();
+    this._commitVisibilityChange();
   }
 }

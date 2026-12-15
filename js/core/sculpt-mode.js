@@ -9,6 +9,7 @@ import {
 import { refineDyntopoRegion } from './geometry/dyntopo.js';
 import { remeshGeometry } from './geometry/pro-modifiers.js';
 import { subdivideCatmullClark } from './geometry/catmull-clark.js';
+import { visitGeometrySnapshotBuffers, visitTypedHistoryBuffer } from './history-resource-budget.js';
 
 export const SCULPT_BRUSHES = Object.freeze([
   'draw',
@@ -108,6 +109,12 @@ export class SculptRemeshCommand {
     const oldBytes = oldGeometry?.attributes?.position?.array?.byteLength || 0;
     const newBytes = newGeometry?.attributes?.position?.array?.byteLength || 0;
     this.bytes = oldBytes + newBytes + (this.oldMask?.byteLength || 0) + (this.newMask?.byteLength || 0);
+  }
+
+  visitRetainedResources(visit) {
+    visitGeometrySnapshotBuffers(this, visit);
+    visitTypedHistoryBuffer(this.oldMask, visit);
+    visitTypedHistoryBuffer(this.newMask, visit);
   }
 
   execute() {

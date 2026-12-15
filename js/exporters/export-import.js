@@ -10,6 +10,7 @@
  */
 
 import * as THREE from 'three';
+import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'three/addons/libs/fflate.module.js';
 import { encodeGeometry, decodeGeometry } from '../core/geometry/geometry-codec.js';
 import { createImageObject, IMAGE_FILE_EXTENSIONS } from '../core/image-objects.js';
@@ -3338,6 +3339,38 @@ export class StudioExporter {
    * @param {Object} [options]
    */
   async importGLTF(input, options = {}) {
+    try {
+      return await stageGLTF(() => this.sceneManager, options,
+        context => this.prepareGLTF(input, { ...options, ...context }),
+        (data, checks) => {
+          const sm = this.sceneManager;
+          if (!sm?.recordExecutedCommand) return this._integratePreparedObject(data);
+          const model = commitGLTF({
+            sm, model: data.root, keepScene: true, timeline: this._resolveTimelineEngine(),
+          }, checks);
+          // These visual enhancements are not part of the command. Never
+          // report a committed edit as a failed import if a UI hook fails.
+          try {
+            this._activateImportedMaterials(data.hasImportedTextureOrColor);
+            this._finishIntegratedObject(model);
+          } catch (error) {
+            console.warn('[StudioExporter] Imported GLTF; viewport update failed:', error);
+          }
+          return model;
+        });
+    } catch (err) {
+      if (err.name !== 'AbortError' && err.code !== 'E_TIMEOUT') {
+        console.error('[StudioExporter] Failed to load GLTF:', err);
+        this.showToast(`Failed to load GLTF: ${err.message || err}`, 'error');
+      }
+      throw err;
+    }
+  }
+
+  // Never touches live graph, history, timeline, viewport modes or selection.
+  async prepareGLTF(input, options = {}) {
+    const sm = this.sceneManager;
+    options.assertActive?.();
     let url = null;
     let name = options.name || 'Imported_GLTF';
     const isBlobInput = input instanceof File || input instanceof Blob;
@@ -3351,37 +3384,38 @@ export class StudioExporter {
       name = input.split('/').pop() || name;
     }
 
-    const integrateGLTF = (gltf) => {
-      const { root: loadedScene } = finalizeLoadedGLTF(gltf);
-      const vrmExt = gltf?.parser?.json?.extensions?.VRM || gltf?.parser?.json?.extensions?.VRMC_vrm || null;
-      if (loadedScene && vrmExt) {
-        loadedScene.userData = loadedScene.userData || {};
-        loadedScene.userData.isVRM = true;
-        loadedScene.userData.vrmMetadata = loadedScene.userData.vrmMetadata || vrmExt.meta || null;
-      }
-      return this._integrateImportedObject(loadedScene, name, gltf?.animations);
-    };
-
-    try {
-      return await withGLTFLoader(async (loader) => {
-        if (isBufferInput) {
-          const ab = input instanceof Uint8Array
-            ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
-            : input;
-          const gltf = await loader.parseAsync(ab, '');
-          return integrateGLTF(gltf);
-        }
-        const gltf = await loader.loadAsync(url);
-        return integrateGLTF(gltf);
-      }, { dracoDecoderPath: options.dracoDecoderPath });
-    } catch (err) {
-      console.error('[StudioExporter] Failed to load GLTF:', err);
-      this.showToast(`Failed to load GLTF: ${err.message || err}`, 'error');
-      throw err;
-    } finally {
+    const revoke = () => {
       if (isBlobInput && url) {
         URL.revokeObjectURL(url);
+        url = null;
       }
+    };
+    if (isBlobInput) options.signal?.addEventListener('abort', revoke, { once: true });
+    let root;
+    try {
+      const gltf = await withGLTFLoader(loader => {
+        if (!isBufferInput) return loader.loadAsync(url);
+        const ab = input instanceof Uint8Array
+          ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
+          : input;
+        return loader.parseAsync(ab, '');
+      }, { dracoDecoderPath: options.dracoDecoderPath });
+      root = gltf?.scene || gltf?.scenes?.[0];
+      options.assertActive?.();
+      root = finalizeLoadedGLTF(gltf).root;
+      if (!root) throw new Error('Missing scene in GLTF');
+      const vrmExt = gltf.parser?.json?.extensions?.VRM || gltf.parser?.json?.extensions?.VRMC_vrm;
+      if (vrmExt) {
+        root.userData.isVRM = true;
+        root.userData.vrmMetadata = root.userData.vrmMetadata || vrmExt.meta || null;
+      }
+      return this._prepareImportedObject(root, name, gltf.animations);
+    } catch (err) {
+      if (root && !root.parent) sm?.deepDisposeObject?.(root);
+      throw err;
+    } finally {
+      if (isBlobInput) options.signal?.removeEventListener('abort', revoke);
+      revoke();
     }
   }
 
@@ -4389,8 +4423,12 @@ export class StudioExporter {
   }
 
   _integrateImportedObject(loadedObject, name = 'Imported_Model', animations = []) {
-    const sm = this.sceneManager;
     if (!loadedObject) return null;
+    return this._integratePreparedObject(this._prepareImportedObject(loadedObject, name, animations));
+  }
+
+  _prepareImportedObject(loadedObject, name, animations) {
+    const sm = this.sceneManager;
 
     if (!loadedObject.name || loadedObject.name === 'Scene' || loadedObject.name === '') {
       loadedObject.name = sm ? sm.generateUniqueName(name.replace(/\.[^/.]+$/, '')) : name;
@@ -4418,16 +4456,24 @@ export class StudioExporter {
       }
     });
 
+    // GLTFLoader can suffix duplicate bone names: remap tracks before publishing.
+    const usableAnimations = animations?.map(clip => this._remapClipTrackNames(loadedObject, clip)) || [];
+    if (usableAnimations.length) loadedObject.animations = usableAnimations;
+    return { root: loadedObject, hasImportedTextureOrColor, usableAnimations };
+  }
+
+  _activateImportedMaterials(hasImportedTextureOrColor) {
     // If MatCap viewport override was active, switch off MatCap so imported PBR textures display immediately
     if (hasImportedTextureOrColor && typeof window !== 'undefined' && window.matcapStudio?.isMatCapActive) {
       window.matcapStudio.toggleMatCapMode(false);
     }
+  }
 
-    if (animations && animations.length > 0) {
-      // Import lần thứ hai cùng tên model khiến GLTFLoader thêm hậu tố vào tên
-      // xương; đổi tên track cho khớp để mixer vẫn bind được.
-      const usableAnimations = animations.map((clip) => this._remapClipTrackNames(loadedObject, clip));
-      loadedObject.animations = usableAnimations;
+  _integratePreparedObject({ root: loadedObject, hasImportedTextureOrColor, usableAnimations }) {
+    const sm = this.sceneManager;
+    this._activateImportedMaterials(hasImportedTextureOrColor);
+
+    if (usableAnimations.length) {
       const timeline = this._resolveTimelineEngine();
       if (timeline) {
         // Gắn clip đầu tiên để nút Play của timeline phát được ngay sau khi import.
@@ -4447,6 +4493,10 @@ export class StudioExporter {
       this.scene.add(loadedObject);
     }
 
+    return this._finishIntegratedObject(loadedObject);
+  }
+
+  _finishIntegratedObject(loadedObject) {
     this.showToast(`Imported "${loadedObject.name}" successfully!`, 'success');
 
     // Auto-build BVH for O(log V) raycasting & enable Rust WASM Auto-LOD on medium/high-poly static imports

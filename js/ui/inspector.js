@@ -1909,6 +1909,9 @@ export class Inspector {
 
   applyPropValue(prop, axis, val) {
     if (!this.targetObject) return;
+    const channel = prop === 'pos' ? this.targetObject.position
+      : prop === 'rot' ? this.targetObject.rotation : this.targetObject.scale;
+    const previous = channel?.[axis];
     if (prop === 'pos' && this.targetObject.position) {
       this.targetObject.position[axis] = val;
     } else if (prop === 'rot' && this.targetObject.rotation) {
@@ -1923,6 +1926,8 @@ export class Inspector {
       }
     }
 
+    // Inline transforms are edits even before their Undo entry is committed.
+    if (channel?.[axis] !== previous) this.sceneManager?.markEdited?.();
     if (this.targetObject.updateMatrixWorld) {
       this.targetObject.updateMatrixWorld(true);
     }
@@ -4659,7 +4664,7 @@ export class Inspector {
       if (!meshObj?.isMesh) return;
       dataBlockRegistry.makeSingleUser(meshObj);
       if (root) dataBlockRegistry.syncFromScene(root);
-      if (this.sceneManager) this.sceneManager.revision += 1;
+      this.sceneManager?.markEdited?.();
       this.render();
     });
 

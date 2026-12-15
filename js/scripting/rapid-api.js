@@ -5,6 +5,7 @@
  */
 
 import * as THREE from 'three';
+import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
 import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
@@ -757,7 +758,7 @@ export class RapidStudio {
     return this.scene?.getObjectByName?.(String(nameOrUuid)) || this.scene?.getObjectByProperty?.('uuid', String(nameOrUuid)) || null;
   }
 
-  _applyMaterialPatch(target, applyFn) {
+  _applyMaterialPatch(target, needsPatch, applyFn) {
     const isPlainWithMat = target && typeof target === 'object' && !target.isObject3D && 'material' in target;
     const obj = isPlainWithMat ? target : this.getObject(target);
     if (!obj) return null;
@@ -782,44 +783,44 @@ export class RapidStudio {
       }
     });
 
-    const clonedMap = new Map();
-    const resolveUniqueMat = (m) => {
-      if (!m || !externalMats.has(m) || typeof m.clone !== 'function') return m;
-      if (!clonedMap.has(m)) clonedMap.set(m, m.clone());
-      return clonedMap.get(m);
+    const patched = new Map();
+    const resolvePatched = (m) => {
+      if (patched.has(m)) return patched.get(m);
+      if (!m || !needsPatch(m)) return m;
+      const next = externalMats.has(m) && typeof m.clone === 'function' ? m.clone() : m;
+      applyFn(next);
+      patched.set(m, next);
+      return next;
     };
 
     for (const node of targets) {
       if (Array.isArray(node.material)) {
-        node.material = node.material.map((m) => {
-          const next = resolveUniqueMat(m);
-          if (next) applyFn(next);
-          return next;
-        });
+        const next = node.material.map(resolvePatched);
+        if (next.some((m, i) => m !== node.material[i])) node.material = next;
       } else {
-        const next = resolveUniqueMat(node.material);
-        if (next) {
-          node.material = next;
-          applyFn(next);
-        }
+        node.material = resolvePatched(node.material);
       }
     }
+    const sm = this._sceneManager || globalThis.window?.sceneManager;
+    if (patched.size) sm?.markEdited?.(obj);
     return obj;
   }
 
   setColor(target, color) {
     const parsed = this._parseColor(color, 0x95a5a6);
-    return this._applyMaterialPatch(target, (m) => m?.color?.copy?.(parsed));
+    return this._applyMaterialPatch(target,
+      m => m.color?.copy && !m.color.equals?.(parsed),
+      m => m.color.copy(parsed));
   }
 
   setEmissive(target, color, intensity = 1.0) {
     const parsed = this._parseColor(color, 0x000000);
-    return this._applyMaterialPatch(target, (m) => {
-      if (m?.emissive) {
+    return this._applyMaterialPatch(target,
+      m => m.emissive?.copy && (!m.emissive.equals?.(parsed) || m.emissiveIntensity !== intensity),
+      m => {
         m.emissive.copy(parsed);
         m.emissiveIntensity = intensity;
-      }
-    });
+      });
   }
 
   /**
@@ -2598,15 +2599,14 @@ export class RapidStudio {
       resolvedShowSkeleton = clipName.showSkeleton ?? clipName.showBones ?? true;
     }
     const keepScene = Boolean(resolvedOptions.keepScene) || resolvedOptions.clearScene === false;
-    const signal = resolvedOptions.signal || null;
-    const abortErr = () => Object.assign(new Error('loadHumanWithAnimation aborted'), { name: 'AbortError' });
-    if (signal?.aborted) throw abortErr();
-
     const exp = (typeof window !== 'undefined' ? window.exporter : null) || this._exporter;
     if (!exp) throw new Error('Exporter module required');
-    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
-    const prevObjects = !keepScene && sm?.objects ? [...sm.objects.values()] : [];
-    const prevSelection = keepScene && sm?.getSelectedObjects ? [...sm.getSelectedObjects()] : null;
+    const getManager = () => this._sceneManager || globalThis.window?.sceneManager;
+    const sm = getManager();
+    // Compatibility with lightweight hosts which only expose an eager importer.
+    // Never use this path for a managed scene with real history.
+    const legacy = !exp.prepareGLTF && !sm?.recordExecutedCommand;
+    const legacySelection = legacy ? sm?.getSelectedObjects?.() : null;
 
     const normClip = String(resolvedClip || 'Walk').toLowerCase();
     const candidates = resolvedOptions?.url
@@ -2615,120 +2615,90 @@ export class RapidStudio {
           ? ['/models/Mannequin_CC0.glb', '/models/Bot_CC0.glb']
           : ['/models/Bot_CC0.glb', '/models/Mannequin_CC0.glb']);
 
-    const timeoutMs = Number(resolvedOptions.timeoutMs);
-    let timerId = null;
-    let settled = false;
-    const cleanupLateLoaded = (obj) => {
-      if (!obj) return;
-      if (sm?.removeObject && obj.userData?.id && sm.objects?.has(obj.userData.id)) {
-        sm.removeObject(obj, false, true);
-      } else {
-        sm?.objects?.delete?.(obj.uuid);
-        obj.removeFromParent?.();
-      }
-    };
-    const runLoad = async () => {
-      let loaded = null;
-      let lastErr = null;
+    return stageGLTF(getManager, resolvedOptions, async context => {
+      let lastErr;
       for (const url of candidates) {
-        if (signal?.aborted || settled) throw abortErr();
+        context.assertActive();
         try {
-          const candidate = await exp.importGLTF(url, { ...(signal ? { signal } : {}) });
-          if (signal?.aborted || settled) {
-            cleanupLateLoaded(candidate);
-            throw abortErr();
-          }
-          if (candidate) {
-            loaded = candidate;
-            break;
-          }
+          const data = legacy
+            ? { root: await exp.importGLTF(url, { signal: context.signal }) }
+            : await exp.prepareGLTF(url, context);
+          if (data?.root) return data;
         } catch (err) {
+          context.assertActive();
           lastErr = err;
-          if (signal?.aborted || settled) throw abortErr();
         }
       }
-      if (!loaded) throw lastErr || new Error('Failed to load CC0 character model.');
-      return loaded;
-    };
-
-    const loadPromises = [runLoad()];
-    if (signal) {
-      loadPromises.push(new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(abortErr()), { once: true });
-      }));
-    }
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      loadPromises.push(new Promise((_, reject) => {
-        timerId = setTimeout(() => reject(Object.assign(new Error(`loadHumanWithAnimation timed out after ${timeoutMs}ms`), { code: 'E_TIMEOUT' })), timeoutMs);
-      }));
-    }
-
-    let model = null;
-    try {
-      model = await Promise.race(loadPromises);
-    } finally {
-      settled = true;
-      if (timerId) clearTimeout(timerId);
-    }
-    if (signal?.aborted) {
-      cleanupLateLoaded(model);
-      throw abortErr();
-    }
-
-    if (!keepScene) {
-      this.stopAnimations();
-      for (const oldObj of prevObjects) {
-        if (!oldObj || oldObj === model) continue;
-        if (sm?.removeObject && oldObj.userData?.id && sm.objects?.has(oldObj.userData.id)) {
-          sm.removeObject(oldObj, false, true);
-        } else if (sm?.objects) {
-          sm.objects.delete(oldObj.uuid);
-          oldObj.removeFromParent?.();
-        } else {
-          oldObj.removeFromParent?.();
-        }
+      throw lastErr || new Error('Failed to load CC0 character model.');
+    }, (data, checks) => {
+      const model = data.root;
+      const engine = this._engine || globalThis.window?.engine || globalThis.window?.studioEngine;
+      const { x, y, z } = resolvedOptions;
+      if (x !== undefined || y !== undefined || z !== undefined) {
+        model.position.set(Number(x) || 0, Number(y) || 0, Number(z) || 0);
       }
-      this._createdObjects.clear();
-      this._createdObjects.add(model);
-    }
-
-    if (resolvedOptions && (resolvedOptions.x !== undefined || resolvedOptions.y !== undefined || resolvedOptions.z !== undefined)) {
-      model.position.set(Number(resolvedOptions.x) || 0, Number(resolvedOptions.y) || 0, Number(resolvedOptions.z) || 0);
-    }
-
-    if (keepScene) {
-      if (sm?.setSelection && prevSelection) sm.setSelection(prevSelection);
-    } else {
-      const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
-      if (eng?.camera && eng?.controls) {
-        eng.camera.position.set(1.8, 1.4, 2.2);
-        eng.controls.target.set(0, 1.0, 0);
-        eng.camera.lookAt(0, 1.0, 0);
-        eng.controls.update();
-        if (eng.transformControls) {
-          eng.transformControls.detach();
-          eng.transformControls.visible = false;
+      const startCharacter = (check = checks.assertActive) => {
+        if (!keepScene) {
+          this.stopAnimations();
+          this._createdObjects.clear();
+          this._createdObjects.add(model);
+          if (engine?.camera && engine?.controls) {
+            engine.camera.position.set(1.8, 1.4, 2.2);
+            engine.controls.target.set(0, 1.0, 0);
+            engine.camera.lookAt(0, 1.0, 0);
+            engine.controls.update();
+            check();
+            if (engine.transformControls) {
+              engine.transformControls.detach();
+              check();
+              engine.transformControls.visible = false;
+            }
+          }
         }
+        if (resolvedShowSkeleton) this.showSkeletonHelper(model);
+        check();
+        this.playCharacterAnimation(model, resolvedClip);
+      };
+
+      if (!sm?.recordExecutedCommand) {
+        // Lightweight script hosts have no SceneManager or history bus.
+        if (!legacy) exp._integratePreparedObject(data);
+        if (keepScene && legacySelection) sm.setSelection?.(legacySelection);
+        if (!keepScene && sm?.objects) {
+          for (const [id, old] of sm.objects) {
+            if (old === model) continue;
+            old.removeFromParent?.();
+            sm.objects.delete(id);
+          }
+        }
+        startCharacter();
+        return model;
       }
-    }
-
-    if (resolvedShowSkeleton) {
-      this.showSkeletonHelper(model);
-    }
-
-    this.playCharacterAnimation(model, resolvedClip);
-    return model;
+      return commitGLTF({
+        sm, studio: this, engine, model, keepScene, startCharacter,
+        timeline: sm._timelineEngine() || exp._resolveTimelineEngine(),
+      }, checks);
+    }, {
+      replace: !keepScene,
+      engine: this._engine || globalThis.window?.engine || globalThis.window?.studioEngine,
+      timeline: sm?._timelineEngine?.() || exp._resolveTimelineEngine?.(),
+    });
   }
 
   showSkeletonHelper(model, visible = true) {
     const THREE = this.THREE;
-    if (this._currentSkeletonHelper) {
-      if (this._currentSkeletonHelper.parent) {
-        this._currentSkeletonHelper.parent.remove(this._currentSkeletonHelper);
-      }
+    const sm = this._sceneManager || globalThis.window?.sceneManager;
+    const previous = this._currentSkeletonHelper;
+    if (visible && model && previous?.userData.targetRoot === model && previous.parent === this.scene) return;
+    if (previous) {
+      previous.removeFromParent();
       this._currentSkeletonHelper = null;
+      if (!sm?._isObjectReferencedInHistory?.(previous)) previous.dispose?.();
     }
-    if (!visible || !model) return;
+    if (!visible || !model) {
+      if (previous) sm?.markPreviewChanged?.(previous.userData.targetRoot);
+      return;
+    }
 
     const helper = new THREE.SkeletonHelper(model);
     helper.material.linewidth = 3;
@@ -2740,12 +2710,12 @@ export class RapidStudio {
     helper.userData.isSkeletonHelper = true;
     helper.userData.targetRoot = model;
     helper.userData.selectable = false;
-    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
     helper.visible = (sm && typeof sm._isNodeEffectivelyVisible === 'function')
       ? sm._isNodeEffectivelyVisible(model)
       : model.visible !== false;
     this.scene.add(helper);
     this._currentSkeletonHelper = helper;
+    sm?.markPreviewChanged?.(model);
   }
 
   playCharacterAnimation(model, clipName = 'Walk') {
@@ -2756,34 +2726,10 @@ export class RapidStudio {
       || (req.includes('run') ? model.animations.find(a => /walk|run/i.test(a.name)) : null)
       || model.animations[0];
 
-    const eng = this._engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
     if (!this._characterMixer || this._characterMixerRoot !== model) {
       this._characterMixer = new this.THREE.AnimationMixer(model);
       this._characterMixerRoot = model;
-      if (!this._mixerCallbackRegistered && eng && typeof eng.addRenderCallback === 'function') {
-        eng.addRenderCallback((delta) => {
-          if (this._characterMixer) {
-            this._characterMixer.update(delta);
-            if (this._currentSkeletonHelper) {
-              let cur = this._currentSkeletonHelper.root || this._currentSkeletonHelper.userData?.targetRoot;
-              let inScene = false;
-              while (cur) {
-                if (cur === this.scene) { inScene = true; break; }
-                cur = cur.parent;
-              }
-              if (!inScene) {
-                if (this._currentSkeletonHelper.parent) {
-                  this._currentSkeletonHelper.parent.remove(this._currentSkeletonHelper);
-                }
-                this._currentSkeletonHelper = null;
-              } else if (this._currentSkeletonHelper.update) {
-                this._currentSkeletonHelper.update();
-              }
-            }
-          }
-        });
-        this._mixerCallbackRegistered = true;
-      }
+      this._syncCharacterTicker();
     }
 
     if (this._currentAction) {
@@ -2792,7 +2738,34 @@ export class RapidStudio {
     const action = this._characterMixer.clipAction(clip);
     action.reset().fadeIn(0.25).play();
     this._currentAction = action;
+    const sm = this._sceneManager || globalThis.window?.sceneManager;
+    sm?.markPreviewChanged?.(model);
     return action;
+  }
+
+  // Undoable removal parks the mixer on the detached model; the engine
+  // callback must not keep ticking (or retain a discarded model) in the meantime.
+  _syncCharacterTicker() {
+    if (!this._characterMixer) {
+      this._stopCharacterTicker?.();
+      this._stopCharacterTicker = null;
+      return;
+    }
+    const eng = this._engine || globalThis.window?.engine || globalThis.window?.studioEngine;
+    if (this._stopCharacterTicker || !eng?.addRenderCallback) return;
+    this._stopCharacterTicker = eng.addRenderCallback(delta => {
+      this._characterMixer?.update(delta);
+      const helper = this._currentSkeletonHelper;
+      if (!helper) return;
+      let parent = helper.root || helper.userData?.targetRoot;
+      while (parent && parent !== this.scene) parent = parent.parent;
+      if (parent) helper.update?.();
+      else {
+        helper.removeFromParent();
+        helper.dispose?.();
+        this._currentSkeletonHelper = null;
+      }
+    });
   }
 
   /**
