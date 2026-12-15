@@ -412,14 +412,30 @@ export async function createAgent(app) {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
       const cm = getCameraManager();
       const entry = resolveCameraEntry(cm, id);
-      const targetObj = targetId ? ctx.node(targetId) : null;
-      const framed = cm.frameSelection(entry, targetObj, { ...opts, recordHistory: false });
+      let targetObjs = null;
+      if (targetId !== null && targetId !== undefined) {
+        if (Array.isArray(targetId)) {
+          if (targetId.length > 0) {
+            targetObjs = targetId.map((tid) => {
+              assertArg(typeof tid === 'string' && tid.trim().length > 0, 'targetIds entries must be non-empty agentIds.');
+              return ctx.node(tid);
+            });
+          }
+        } else {
+          assertArg(typeof targetId === 'string' && targetId.trim().length > 0, 'targetId must be a non-empty agentId, array of agentIds, or null.');
+          targetObjs = [ctx.node(targetId)];
+        }
+      }
+      const frameArg = targetObjs ? (targetObjs.length === 1 ? targetObjs[0] : targetObjs) : null;
+      const framed = cm.frameSelection(entry, frameArg, { ...opts, recordHistory: false });
       if (!framed) throw new AgentError('E_NOT_FOUND', 'No frameable target object or selection found.', 'Pass a targetId or select a mesh/group first.');
       ctx.changed();
+      const assignedTargets = targetObjs ? targetObjs.map((o) => ctx.ids.assign(o)) : null;
       return {
         agentId: ctx.ids.assign(entry.group),
         name: entry.group.name,
-        targetId: targetObj ? ctx.ids.assign(targetObj) : null,
+        targetId: assignedTargets ? assignedTargets[0] : null,
+        ...(assignedTargets && assignedTargets.length > 1 ? { targetIds: assignedTargets } : {}),
         position: vec(entry.group.getWorldPosition(new THREE.Vector3())),
         framed: true
       };

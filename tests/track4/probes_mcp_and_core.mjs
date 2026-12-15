@@ -16,6 +16,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-01a',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /raw empty array|target_ids|\[\]/,
     async run() {
       const res = await invokeEdgeMcp('studio_camera_frame', { agent_id: 'cam_1' });
@@ -26,6 +27,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-01b',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /E_NOT_FOUND Object '' is not in the scene/,
     run: () => withDomStubs(async () => {
       const { app, sm, cm, cam } = makeSceneFixture();
@@ -46,6 +48,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-02a',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /pushed clip "Walk" into arg 0/,
     async run() {
       const res = await invokeEdgeMcp('studio_animation_control', { action: 'play', clip: 'Walk', loop: true });
@@ -56,6 +59,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-02b',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /anim\.play.*failed|E_NOT_FOUND|E_INVALID_ARG/,
     run: () => withDomStubs(async () => {
       const { app, sm, engine } = makeSceneFixture();

@@ -571,10 +571,21 @@ def studio_camera_frame(agent_id: str, target_ids: list = None, options: dict = 
         cid = _validate_agent_id(agent_id, "agent_id")
         if target_ids is not None and not isinstance(target_ids, list):
             raise ValueError("target_ids must be a list of agentIds.")
+        clean_targets = []
+        for idx, tid in enumerate(target_ids or []):
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError(f"target_ids[{idx}] must be a non-empty scene agentId.")
+            clean_targets.append(tid.strip())
         opts = _require_object({} if options is None else options, "options")
     except ValueError as exc:
         return _json_error("E_INVALID_ARG", str(exc))
-    return studio_agent_call("camera.frame", [cid, target_ids if target_ids is not None else [], opts])
+    if not clean_targets:
+        target_arg = None
+    elif len(clean_targets) == 1:
+        target_arg = clean_targets[0]
+    else:
+        target_arg = clean_targets
+    return studio_agent_call("camera.frame", [cid, target_arg, opts])
 
 
 @mcp.tool()
@@ -701,22 +712,27 @@ def studio_animation_control(
 ) -> str:
     """Control timeline or character animation playback ('clips', 'play', 'pause', 'stop', 'seek')."""
     act = str(action or "clips").strip().lower()
-    aid = str(agent_id or "").strip()
+    raw_aid = str(agent_id or "").strip()
+    aid = raw_aid if raw_aid else None
     clip_ref = str(clip or "").strip()
     if act == "clips":
-        return studio_agent_call("anim.clips", [aid] if aid else [])
+        return studio_agent_call("anim.clips", [aid])
     if act == "play":
-        if aid:
-            return studio_agent_call("anim.play", [aid, clip_ref, {"loop": bool(loop)}])
-        args = [clip_ref, {"loop": bool(loop)}] if clip_ref else []
-        return studio_agent_call("anim.play", args)
+        if not clip_ref:
+            return _json_error("E_INVALID_ARG", "clip is required for action='play'.")
+        return studio_agent_call("anim.play", [aid, clip_ref, {"loop": bool(loop)}])
     if act == "pause":
-        return studio_agent_call("anim.pause", [aid] if aid else [])
+        return studio_agent_call("anim.pause", [aid])
     if act == "stop":
-        return studio_agent_call("anim.stop", [aid] if aid else [])
+        return studio_agent_call("anim.stop", [aid])
     if act == "seek":
-        t = float(time)
-        return studio_agent_call("anim.seek", [aid, t] if aid else [t])
+        try:
+            t = float(time)
+        except (TypeError, ValueError):
+            return _json_error("E_INVALID_ARG", "time must be a finite number >= 0.")
+        if not (t >= 0.0) or t != t or t == float("inf"):
+            return _json_error("E_INVALID_ARG", "time must be a finite number >= 0.")
+        return studio_agent_call("anim.seek", [aid, t])
     return _json_error("E_INVALID_ARG", f"Unknown animation action '{action}'. Use clips, play, pause, stop, or seek.")
 
 

@@ -769,13 +769,22 @@ export async function handleMcpEndpoint(request, env, url) {
         if (args.target_ids !== undefined && args.target_ids !== null && !Array.isArray(args.target_ids)) {
           throw new Error('target_ids must be an array of agentIds.');
         }
+        const cleanTargets = [];
+        for (let i = 0; i < (args.target_ids || []).length; i += 1) {
+          const tid = args.target_ids[i];
+          if (typeof tid !== 'string' || !tid.trim()) {
+            throw new Error(`target_ids[${i}] must be a non-empty scene agentId.`);
+          }
+          cleanTargets.push(tid.trim());
+        }
         if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
           throw new Error('options must be a JSON object.');
         }
+        const targetArg = cleanTargets.length === 0 ? null : (cleanTargets.length === 1 ? cleanTargets[0] : cleanTargets);
         commandPayload = {
           action: 'agent',
           method: 'camera.frame',
-          args: [cid, Array.isArray(args.target_ids) ? args.target_ids : [], args.options || {}],
+          args: [cid, targetArg, args.options || {}],
         };
         break;
       }
@@ -814,23 +823,23 @@ export async function handleMcpEndpoint(request, env, url) {
       }
       case 'studio_animation_control': {
         const act = String(args.action || 'clips').trim().toLowerCase();
-        const aid = String(args.agent_id || '').trim();
+        const rawAid = String(args.agent_id || '').trim();
+        const aid = rawAid || null;
         const clipRef = String(args.clip || '').trim();
         const loopFlag = args.loop !== undefined ? Boolean(args.loop) : true;
         if (act === 'clips') {
-          commandPayload = { action: 'agent', method: 'anim.clips', args: aid ? [aid] : [] };
+          commandPayload = { action: 'agent', method: 'anim.clips', args: [aid] };
         } else if (act === 'play') {
-          const playArgs = aid
-            ? [aid, clipRef, { loop: loopFlag }]
-            : (clipRef ? [clipRef, { loop: loopFlag }] : []);
-          commandPayload = { action: 'agent', method: 'anim.play', args: playArgs };
+          if (!clipRef) throw new Error('clip is required for action="play".');
+          commandPayload = { action: 'agent', method: 'anim.play', args: [aid, clipRef, { loop: loopFlag }] };
         } else if (act === 'pause') {
-          commandPayload = { action: 'agent', method: 'anim.pause', args: aid ? [aid] : [] };
+          commandPayload = { action: 'agent', method: 'anim.pause', args: [aid] };
         } else if (act === 'stop') {
-          commandPayload = { action: 'agent', method: 'anim.stop', args: aid ? [aid] : [] };
+          commandPayload = { action: 'agent', method: 'anim.stop', args: [aid] };
         } else if (act === 'seek') {
-          const t = Number.isFinite(Number(args.time)) ? Number(args.time) : 0;
-          commandPayload = { action: 'agent', method: 'anim.seek', args: aid ? [aid, t] : [t] };
+          const t = args.time !== undefined ? Number(args.time) : 0;
+          if (!Number.isFinite(t) || t < 0) throw new Error('time must be a finite number >= 0.');
+          commandPayload = { action: 'agent', method: 'anim.seek', args: [aid, t] };
         } else {
           throw new Error(`Unknown animation action '${args.action}'. Use clips, play, pause, stop, or seek.`);
         }

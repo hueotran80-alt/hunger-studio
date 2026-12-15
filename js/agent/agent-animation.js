@@ -6,10 +6,36 @@ export function createAnimationTools(ctx) {
   const states = new Map();
   let unregister = null;
 
+  const isAnimatedRoot = (obj) => Boolean(obj?.isObject3D && ((Array.isArray(obj.animations) && obj.animations.length > 0) || states.has(obj)));
+
+  function resolveRoot(id) {
+    if (id !== null && id !== undefined && id !== '') {
+      assertArg(typeof id === 'string', 'agentId must be a string or null.');
+      const root = ctx.node(id);
+      if (!root?.isObject3D) throw new AgentError('E_NOT_FOUND', `Animation root '${id}' not found`);
+      return { root, resolvedId: ctx.ids.assign(root) };
+    }
+    const selected = (ctx.sceneManager?.getSelectedObjects?.() || []).filter(isAnimatedRoot);
+    if (selected.length === 1) {
+      return { root: selected[0], resolvedId: ctx.ids.assign(selected[0]) };
+    }
+    if (selected.length > 1) {
+      const names = selected.map((o) => `${o.name || 'Object'}(${ctx.ids.assign(o)})`).join(', ');
+      throw new AgentError('E_INVALID_ARG', `Multiple animated objects are selected (${names}); pass an explicit agentId.`, 'Select one animated object or pass agent_id explicitly.');
+    }
+    const animated = (ctx.scan?.() || []).filter(isAnimatedRoot);
+    if (animated.length === 0) {
+      throw new AgentError('E_NOT_FOUND', 'No animated object found in the scene.', 'Load an animated model or pass an explicit agentId.');
+    }
+    if (animated.length > 1) {
+      const names = animated.map((o) => `${o.name || 'Object'}(${ctx.ids.assign(o)})`).join(', ');
+      throw new AgentError('E_INVALID_ARG', `Multiple animated objects exist in the scene (${names}); select one or pass an explicit agentId.`, 'Select one animated object or pass agent_id explicitly.');
+    }
+    return { root: animated[0], resolvedId: ctx.ids.assign(animated[0]) };
+  }
+
   function node(id) {
-    const root = ctx.node(id);
-    if (!root?.isObject3D) throw new AgentError('E_NOT_FOUND', `Animation root '${id}' not found`);
-    return root;
+    return resolveRoot(id).root;
   }
 
   function describe(root, id = ctx.ids.assign(root)) {
@@ -187,8 +213,9 @@ export function createAnimationTools(ctx) {
   }
 
   return {
-    clips(id) {
-      return describe(node(id));
+    clips(id = null) {
+      const { root, resolvedId } = resolveRoot(id);
+      return describe(root, resolvedId);
     },
 
     play(id, reference, { loop = true, speed = 1, weight = 1, fadeIn = 0 } = {}) {
@@ -197,8 +224,8 @@ export function createAnimationTools(ctx) {
       assertArg(speed > 0, 'speed must be positive; use pause() to pause playback');
       finite(weight, 'weight', 0, 1);
       finite(fadeIn, 'fadeIn');
-      const root = node(id);
-      const { clip, index } = findClip(root, id, reference);
+      const { root, resolvedId } = resolveRoot(id);
+      const { clip, index } = findClip(root, resolvedId, reference);
       const state = stateFor(root);
       resume(state);
       const action = state.mixer.clipAction(clip);
@@ -212,8 +239,8 @@ export function createAnimationTools(ctx) {
       return data;
     },
 
-    stop(id) {
-      const root = node(id);
+    stop(id = null) {
+      const { root, resolvedId } = resolveRoot(id);
       const state = states.get(root);
       if (state) {
         state.mixer.stopAllAction();
@@ -221,24 +248,26 @@ export function createAnimationTools(ctx) {
         state.transition = null;
         resume(state);
       }
-      ctx.events?.emit('anim:stop', { id });
-      return { id, stopped: true };
+      ctx.events?.emit('anim:stop', { id: resolvedId });
+      return { id: resolvedId, stopped: true };
     },
 
-    pause(id) {
-      const state = states.get(node(id));
+    pause(id = null) {
+      const { root, resolvedId } = resolveRoot(id);
+      const state = states.get(root);
       if (state && state.pausedScale === null) {
         state.pausedScale = state.mixer.timeScale;
         state.mixer.timeScale = 0;
       }
-      ctx.events?.emit('anim:pause', { id });
-      return { id, paused: !!state };
+      ctx.events?.emit('anim:pause', { id: resolvedId });
+      return { id: resolvedId, paused: !!state };
     },
 
     seek(id, t) {
       finite(t, 'time');
-      const state = states.get(node(id));
-      if (!state) throw new AgentError('E_NOT_FOUND', `No animation mixer exists for '${id}'`, 'Play a clip first.');
+      const { root, resolvedId } = resolveRoot(id);
+      const state = states.get(root);
+      if (!state) throw new AgentError('E_NOT_FOUND', `No animation mixer exists for '${resolvedId}'`, 'Play a clip first.');
       state.mixer.time = t;
       for (const [clip, action] of state.actions) {
         const duration = clip.duration;
@@ -246,18 +275,18 @@ export function createAnimationTools(ctx) {
         action.enabled = true;
       }
       state.mixer.update(0);
-      ctx.events?.emit('anim:seek', { id, time: t });
-      return { id, time: t };
+      ctx.events?.emit('anim:seek', { id: resolvedId, time: t });
+      return { id: resolvedId, time: t };
     },
 
     blend(id, entries, { duration = 0 } = {}) {
       finite(duration, 'duration');
       assertArg(Array.isArray(entries) && entries.length > 0, 'blend needs at least one clip');
-      const root = node(id);
+      const { root, resolvedId } = resolveRoot(id);
       const resolved = entries.map(entry => {
         assertArg(entry && typeof entry === 'object', 'Each blend entry must contain clipId and weight');
         finite(entry.weight, 'weight', 0, 1);
-        return { ...findClip(root, id, entry.clipId), weight: entry.weight };
+        return { ...findClip(root, resolvedId, entry.clipId), weight: entry.weight };
       });
       assertArg(new Set(resolved.map(entry => entry.clip)).size === resolved.length, 'Blend clips must be unique');
       const state = stateFor(root);
