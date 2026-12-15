@@ -78,6 +78,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-03a',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /Expected uv\.unwrap, got uv\.project/,
     async run() {
       const res = await invokeEdgeMcp('studio_uv_unwrap', { agent_id: 'obj_1', method: 'cube' });
@@ -104,6 +105,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-04a',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /gold\.colorLinear exceeds 1\.0/,
     run() {
       const arch = JSON.parse(fs.readFileSync(path.join(ROOT, '.agents/skills/hunger-surface-pbr/references/pbr-archetypes.json'), 'utf8'));
@@ -115,6 +117,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-04b',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /stale colorLinear/,
     run() {
       const data = runPythonJson(`
@@ -130,6 +133,7 @@ print(json.dumps({"spec": spec, "finish": selected_finish}))
   defineProbe({
     id: 'RED-04c',
     phase: '4.2',
+    expectRed: false,
     expectedFailureMatch: /baseColor override.*win over stale colorLinear/,
     run() {
       const cal = calibratePBR({ baseColor: '#ff0000', colorLinear: [1.0, 0.773, 0.307] });

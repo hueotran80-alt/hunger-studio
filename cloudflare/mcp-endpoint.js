@@ -12,6 +12,7 @@
  */
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
+import PBR_ARCHETYPES_CATALOG from '../.agents/skills/hunger-surface-pbr/references/pbr-archetypes.json' with { type: 'json' };
 
 const SAFE_SESSION_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const PROXY_ALLOWLIST = new Set([
@@ -131,36 +132,6 @@ const MOCAP_SAMPLES = Object.freeze([
   { id: 'aerobics', name: 'Aerobics Workout (aerobics_exercise.webm)', file: 'models/aerobics_exercise.webm', desc: 'Full-body fitness squats and jumps (12s)' },
 ]);
 const HUNYUAN_SAMPLES = Object.freeze([]);
-
-const PBR_ARCHETYPES_CATALOG = Object.freeze({
-  schemaVersion: 1,
-  units: 'meters',
-  colorConvention: 'colorLinear is linear RGB; baseColor is sRGB #rrggbb',
-  defaults: {
-    albedoPolicy: 'realtime',
-    albedoSrgbRange: [30, 240],
-    allowLayeredMetalness: false,
-  },
-  materials: {
-    gold: { label: 'Gold', class: 'metal', baseColor: '#ffe496', colorLinear: [1.059, 0.773, 0.307], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.15, satin: 0.25, weathered: 0.6 }, defaultFinish: 'satin', confidence: 'mixed' },
-    copper: { label: 'Copper', class: 'metal', baseColor: '#f7cfbf', colorLinear: [0.932, 0.623, 0.522], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.15, satin: 0.25, oxidized: 0.6 }, defaultFinish: 'satin', confidence: 'mixed' },
-    iron: { label: 'Iron', class: 'metal', baseColor: '#c0bebb', colorLinear: [0.53, 0.513, 0.494], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.1, brushed: 0.35, weathered: 0.6 }, defaultFinish: 'brushed', confidence: 'mixed' },
-    steel: { label: 'Steel', class: 'metal', baseColor: '#dadada', colorLinear: [0.7, 0.7, 0.7], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.1, brushed: 0.32, weathered: 0.6 }, defaultFinish: 'brushed', confidence: 'practice' },
-    chrome: { label: 'Chromium', class: 'metal', baseColor: '#d3d8da', colorLinear: [0.654, 0.685, 0.701], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.03 }, defaultFinish: 'polished', confidence: 'mixed' },
-    concrete: { label: 'Concrete', class: 'dielectric', baseColor: '#bdbdbd', colorLinear: [0.51, 0.51, 0.51], metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.85, damp: 0.55 }, defaultFinish: 'matte', confidence: 'mixed' },
-    porcelain: { label: 'Porcelain', class: 'dielectric', baseColor: '#e0e0dd', colorLinear: [0.745, 0.745, 0.723], metalness: 0, ior: 1.5, roughnessByFinish: { glazed: 0.2, unglazed: 0.7 }, defaultFinish: 'glazed', confidence: 'mixed' },
-    nano_matte: { label: 'Ultra-matte laminate', class: 'dielectric', baseColor: '#d6d2ca', metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.7 }, defaultFinish: 'matte', requiresOverride: ['baseColor'], confidence: 'practice' },
-    water: { label: 'Water', class: 'transmissive', baseColor: '#fbffff', colorLinear: [0.969, 0.996, 0.997], metalness: 0, ior: 1.333, transmission: 1, roughnessByFinish: { still: 0.02 }, defaultFinish: 'still', confidence: 'mixed' },
-    glass: { label: 'Float glass', class: 'transmissive', baseColor: '#ffffff', colorLinear: [1, 1, 1], metalness: 0, ior: 1.52, transmission: 1, roughnessByFinish: { clear: 0 }, defaultFinish: 'clear', confidence: 'practice' },
-    car_paint: { label: 'Coated car paint', class: 'coated', baseColor: '#c31e1e', metalness: 0, ior: 1.5, roughnessByFinish: { gloss: 0.3 }, defaultFinish: 'gloss', clearcoat: 1, clearcoatRoughness: 0.05, requiresOverride: ['baseColor'], confidence: 'practice' },
-    skin: { label: 'Human skin base', class: 'organic', baseColor: '#e8beac', metalness: 0, ior: 1.4, roughnessByFinish: { natural: 0.5 }, defaultFinish: 'natural', unsupported: ['subsurface'], confidence: 'practice' },
-    velvet: { label: 'Velvet', class: 'fabric', baseColor: '#24214f', metalness: 0, ior: 1.5, roughnessByFinish: { soft: 0.8 }, defaultFinish: 'soft', sheen: 0.5, sheenRoughness: 0.5, confidence: 'practice' },
-    rubber: { label: 'Matte rubber', class: 'dielectric', baseColor: '#222428', metalness: 0, ior: 1.45, roughnessByFinish: { matte: 0.92 }, defaultFinish: 'matte', confidence: 'practice' },
-    wood: { label: 'Varnished wood', class: 'dielectric', baseColor: '#8b5a2b', metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.65, varnished: 0.4 }, defaultFinish: 'varnished', clearcoat: 0.25, clearcoatRoughness: 0.25, confidence: 'practice' },
-    fabric: { label: 'Woven fabric', class: 'fabric', baseColor: '#64748b', metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.9 }, defaultFinish: 'matte', sheen: 0.3, sheenRoughness: 0.65, confidence: 'practice' },
-  },
-});
-
 const ARCHETYPE_SPEC_KEYS = ['baseColor', 'colorLinear', 'metalness', 'ior', 'clearcoat', 'clearcoatRoughness', 'transmission', 'sheen', 'sheenRoughness'];
 
 function isPlainObject(v) {
@@ -192,6 +163,12 @@ function resolveMaterialArchetype(archetypeId, finish, overrides) {
   }
   if (selectedFinish) {
     spec.roughness = finishes[selectedFinish];
+  }
+  if (('baseColor' in ov || 'color' in ov) && !('colorLinear' in ov)) {
+    delete spec.colorLinear;
+  } else if ('colorLinear' in ov && !('baseColor' in ov) && !('color' in ov)) {
+    delete spec.baseColor;
+    delete spec.color;
   }
   Object.assign(spec, ov);
   return { spec, selectedFinish, entry };
@@ -856,10 +833,8 @@ export async function handleMcpEndpoint(request, env, url) {
           commandPayload = { action: 'agent', method: 'uv.list', args: [aid] };
         } else if (m === 'pack') {
           commandPayload = { action: 'agent', method: 'uv.pack', args: [aid, opts] };
-        } else if (m === 'cube') {
-          commandPayload = { action: 'agent', method: 'uv.project', args: [aid, opts] };
         } else {
-          const unwrapOpts = 'method' in opts ? opts : { method: m, ...opts };
+          const unwrapOpts = { ...opts, method: m };
           commandPayload = { action: 'agent', method: 'uv.unwrap', args: [aid, unwrapOpts] };
         }
         break;

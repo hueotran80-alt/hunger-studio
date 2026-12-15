@@ -204,6 +204,11 @@ def _resolve_archetype(archetype_id, finish, overrides):
     }
     if selected_finish:
         spec["roughness"] = finishes[selected_finish]
+    if ("baseColor" in overrides or "color" in overrides) and "colorLinear" not in overrides:
+        spec.pop("colorLinear", None)
+    elif "colorLinear" in overrides and "baseColor" not in overrides and "color" not in overrides:
+        spec.pop("baseColor", None)
+        spec.pop("color", None)
     spec.update(overrides)
     return spec, selected_finish, entry
 
@@ -738,7 +743,7 @@ def studio_animation_control(
 
 @mcp.tool()
 def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None) -> str:
-    """Inspect, unwrap, project, or pack UVs for a mesh ('smart', 'cube', 'pack', or 'list')."""
+    """Inspect, unwrap, or pack UVs for a mesh ('smart', 'cube', 'pack', or 'list')."""
     try:
         aid = _validate_agent_id(agent_id, "agent_id")
         opts = _require_object({} if options is None else options, "options")
@@ -749,9 +754,7 @@ def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None)
         return studio_agent_call("uv.list", [aid])
     if m == "pack":
         return studio_agent_call("uv.pack", [aid, opts])
-    if m == "cube":
-        return studio_agent_call("uv.project", [aid, opts])
-    unwrap_opts = {"method": m, **opts} if "method" not in opts else opts
+    unwrap_opts = {**opts, "method": m}
     return studio_agent_call("uv.unwrap", [aid, unwrap_opts])
 
 

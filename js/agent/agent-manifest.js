@@ -91,7 +91,7 @@ const pbr = obj({
   opacity: bounded(0, 1, 'Opacity; transparency is derived automatically.')
 }, [], 'Supported agent PBR patch keys; baseColor is used instead of Three.js color.');
 const pbrSpec = obj({
-  baseColor: color, colorLinear: vector(3, 'Linear RGB; takes precedence over baseColor.'),
+  baseColor: color, colorLinear: vector(3, 'Linear RGB (supports HDR > 1.0 when provided without a conflicting baseColor).'),
   metalness: bounded(0, 1, 'Metallic fraction; pure materials normalize to 0 or 1.'), roughness: bounded(0, 1, 'Roughness.'),
   ior: bounded(1, 2.5, 'Index of refraction.'), specularIntensity: bounded(0, 1, 'Optional specular intensity; do not combine with non-default IOR to reproduce the same F0.'),
   opacity: bounded(0, 1, 'Opacity.'), transparent: bool('Explicit transparency; otherwise derived from opacity.'),
