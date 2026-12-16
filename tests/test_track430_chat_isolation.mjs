@@ -4,10 +4,11 @@
  * and enforces CLI filter expectations.
  */
 import assert from 'node:assert/strict';
-import { runProbes, formatSummary, parseCliArgs } from './track4/probe_runner.mjs';
+import { runProbes, formatSummary } from './track4/probe_runner.mjs';
 import { TRACK430_CHAT_PROBES } from './track4/probes_track430_chat.mjs';
 import { EXPECTED_TRACK430_CHAT_INVENTORY } from './track4/track430_inventory.mjs';
 import {
+  parseTrack430Cli,
   validateTrack430Inventory,
   validateCliFilterExpectation,
   formatClassificationSummary,
@@ -19,7 +20,7 @@ validateTrack430Inventory({
   expectedInventory: EXPECTED_TRACK430_CHAT_INVENTORY,
 });
 
-const cli = parseCliArgs(process.argv.slice(2));
+const cli = parseTrack430Cli(process.argv.slice(2));
 const report = await runProbes(TRACK430_CHAT_PROBES, cli);
 
 console.log('=== Track 4.3.0.1 Chat Isolation, Concurrency & Positive Controls ===');

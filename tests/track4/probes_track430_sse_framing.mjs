@@ -71,7 +71,7 @@ export function createTrack430FramingProbes(deps = {}) {
       category: 'sse_framing',
       classification: 'characterization-only',
       expectRed: true,
-      expectedFailureMatch: strictExpectedMatch('SSE-FRM-03', 'cr_only_delimiter_dropped'),
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-03', 'cr_only_delimiter_dropped', d => d.actual === ''),
       async run() {
         const crOnly = 'data: {"choices":[{"delta":{"content":"CR_A"}}]}\rdata: {"choices":[{"delta":{"content":"CR_B"}}]}\rdata: [DONE]\r';
         const res = await parseStream(makeChunkedStream([crOnly]));
@@ -94,7 +94,7 @@ export function createTrack430FramingProbes(deps = {}) {
       category: 'sse_framing',
       classification: 'characterization-only',
       expectRed: true,
-      expectedFailureMatch: strictExpectedMatch('SSE-FRM-04', 'multiline_data_dropped'),
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-04', 'multiline_data_dropped', d => d.actual === ''),
       async run() {
         const multiline = 'data: {"choices":[{"delta":\ndata: {"content":"MultiLineOK"}}]}\n\ndata: [DONE]\n\n';
         assert.equal(JSON.parse('{"choices":[{"delta":\n{"content":"MultiLineOK"}}]}').choices[0].delta.content, 'MultiLineOK');
@@ -134,7 +134,7 @@ export function createTrack430FramingProbes(deps = {}) {
       category: 'sse_framing',
       classification: 'characterization-only',
       expectRed: true,
-      expectedFailureMatch: strictExpectedMatch('SSE-FRM-05b', 'string_bom_broke_first_line'),
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-05b', 'string_bom_broke_first_line', d => d.actual === ''),
       async run() {
         async function* strGen() {
           yield '\uFEFFdata: {"choices":[{"delta":{"content":"STR_BOM"}}]}\n\ndata: [DONE]\n\n';
@@ -159,7 +159,7 @@ export function createTrack430FramingProbes(deps = {}) {
       category: 'sse_framing',
       classification: 'characterization-only',
       expectRed: true,
-      expectedFailureMatch: strictExpectedMatch('SSE-FRM-06', 'empty_data_multiline_dropped'),
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-06', 'empty_data_multiline_dropped', d => d.actual === ''),
       async run() {
         // Standalone empty `data:` lines must emit 0 deltas and must not throw.
         const standaloneDeltas = [];
@@ -225,13 +225,22 @@ export function createTrack430FramingProbes(deps = {}) {
         const valid256KiB = 'a'.repeat(256 * 1024);
         const validPayload = `data: ${JSON.stringify({ choices: [{ delta: { content: valid256KiB } }] })}\n\ndata: [DONE]\n\n`;
         const res256 = await parseStream(makeChunkedStream([validPayload]));
-        assert.equal(res256.rawText.length, valid256KiB.length, '256 KiB valid payload precondition failed');
+        assert.equal(res256.rawText, valid256KiB, '256 KiB valid payload precondition failed');
 
         // Run 1 MiB unterminated line WITHOUT catching unexpected TypeError/runtime crashes.
-        const hugeNoNewline = `data: ${'x'.repeat(1024 * 1024)}`;
-        let threwExplicitCap = false;
+        const hugeNoNewline = `data: ${'x'.repeat(1024 * 1024 - 'data: '.length)}`;
+        const bytesFed = Buffer.byteLength(hugeNoNewline);
+        const source = makeChunkedStream([hugeNoNewline]);
         try {
-          await parseStream(makeChunkedStream([hugeNoNewline]));
+          const result = await parseStream(source);
+          assert.equal(result?.rawText, '', 'Unexpected unterminated line result');
+          assert.equal(source.locked, false);
+          const reader = source.getReader();
+          try {
+            assert.equal((await reader.read()).done, true, 'Large line left unread');
+          } finally {
+            reader.releaseLock();
+          }
         } catch (err) {
           if (err && (err.code === 'E_SSE_LINE_TOO_LARGE' || err.name === 'MaxBufferError')) {
             threwExplicitCap = true;
@@ -243,11 +252,11 @@ export function createTrack430FramingProbes(deps = {}) {
           probeId: 'SSE-FRM-08',
           kind: 'unbounded_sse_line',
           message: 'unbounded SSE lineBuffer accepted 1 MiB unterminated line without explicit cap',
-          actual: { threwCap: threwExplicitCap, bytesFed: 1024 * 1024 },
+          actual: { threwCap: false, bytesFed },
           expected: { threwCap: true },
           details: {
             controlBytes: valid256KiB.length,
-            bytesFed: 1024 * 1024,
+            bytesFed,
             threwCap: false,
           },
         });

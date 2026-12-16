@@ -19,6 +19,7 @@ import {
   strictExpectedMatch,
   assertDispatchedLoopback,
   withBoundedTimeout,
+  settleAndAssertClean,
 } from './track430_harness.mjs';
 
 export function createTrack430ChatIsoProbes(deps = {}) {
@@ -38,11 +39,12 @@ export function createTrack430ChatIsoProbes(deps = {}) {
         const origWindow = globalThis.window;
         const token1Seen = createBarrier();
         let token1BeforeClose = false;
+        let secondSent = false;
         const srv = await startSseLoopbackServer(async (_req, res) => {
           res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
           res.write('data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"Xin chào "}}]}\n\n');
-          // Wait up to 350ms for client UI callback without crashing server socket if callback fails to fire.
-          await waitSettledWithin(token1Seen.promise, 350);
+          await waitSettledWithin(token1Seen.promise, 1000);
+          secondSent = true;
           res.write('data: {"choices":[{"delta":{"content":"Studio"}}]}\n\ndata: [DONE]\n\n');
           res.end();
         });
@@ -56,7 +58,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
                 onTextDelta: (d) => {
                   deltas.push(d);
                   if (d === 'Xin chào ') {
-                    token1BeforeClose = srv.resCloseEvents.length === 0;
+                    token1BeforeClose = !secondSent && srv.resCloseEvents.length === 0;
                     token1Seen.resolve();
                   }
                 },
@@ -120,7 +122,8 @@ export function createTrack430ChatIsoProbes(deps = {}) {
             });
           });
           assertDispatchedLoopback(srv, '/api/ai/chat');
-          const streamFlag = srv.requests[0].body?.stream;
+          assert.equal(srv.requests.length, 1);
+          const streamFlag = srv.requests[0].body.stream;
           assert.ok(
             streamFlag === undefined || typeof streamFlag === 'boolean',
             `Malformed request body.stream type: ${JSON.stringify(streamFlag)}`,
@@ -192,9 +195,10 @@ export function createTrack430ChatIsoProbes(deps = {}) {
             await withLoopbackFetch(
               srv.baseUrl,
               async () => {
-                const res = await copilot.sendPrompt('explain adding a cube');
+                const res = await withBoundedTimeout(copilot.sendPrompt('explain adding a cube'), 2000);
                 assert.equal(res.ok, true);
                 assert.match(res.code || '', /studio\.addCube/);
+                assert.equal(workerAttempts.length, 0, 'Unexpected worker fetch with autoRunCode=false');
                 assert.equal(execCalls.length, 0, 'autoRunCode=false must execute 0 times');
                 assert.equal(host.sm.objects.size, 1);
                 assert.deepEqual([...host.sm.objects.values()].map((o) => o.name), ['ExistingCube']);
@@ -204,7 +208,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
                 assert.equal(Array.isArray(copilot.conversationContext?.turns), true);
 
                 copilot.settings.autoRunCode = true;
-                const resAuto = await copilot.sendPrompt('add cube now');
+                const resAuto = await withBoundedTimeout(copilot.sendPrompt('add cube now'), 2000);
                 assert.equal(resAuto.ok, true);
                 assert.ok(execCalls.length >= 1, `autoRunCode=true must invoke executeGeneratedCode (>=1, got ${execCalls.length})`);
                 for (const call of execCalls) {
@@ -293,6 +297,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
             assert.equal(host.sm.objects.get(smObjectKey), originalCube);
             assert.equal(host.sm.undoStack.length, 0);
 
+            const epoch = host.sm._sceneEpoch;
             const midSnapshots = [];
             await installToolCalling(copilot, {
               agent: host.agent,
@@ -305,6 +310,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
                     tool: ev.result?.tool,
                     cubePresent: host.sm.objects.get(smObjectKey) === originalCube,
                     cubeName: originalCube.name,
+                    epoch: host.sm._sceneEpoch,
                     undoLen: host.sm.undoStack.length,
                     objectsSize: host.sm.objects.size,
                   });
@@ -323,13 +329,16 @@ export function createTrack430ChatIsoProbes(deps = {}) {
               },
             });
 
-            const res = await copilot.sendPrompt('inspect, rename and delete cube');
+            const res = await withBoundedTimeout(copilot.sendPrompt('inspect, rename and delete cube'), 2000);
             assert.equal(res.ok, true);
 
             assert.equal(toolEvents.length, 4);
             assert.equal(toolEvents[0].tool, 'scene.tree');
             assert.equal(toolEvents[0].ok, true);
             assert.equal(midSnapshots[0].undoLen, 0);
+            assert.equal(midSnapshots[0].epoch, epoch);
+            assert.equal(midSnapshots[0].cubePresent, true);
+            assert.equal(midSnapshots[0].cubeName, 'ExistingCube');
 
             assert.equal(toolEvents[1].tool, 'scene.rename');
             assert.equal(toolEvents[1].ok, true);
@@ -342,9 +351,13 @@ export function createTrack430ChatIsoProbes(deps = {}) {
             assert.equal(midSnapshots[2].cubePresent, true);
             assert.equal(midSnapshots[2].undoLen, 1);
             assert.equal(midSnapshots[2].objectsSize, 1);
+            assert.equal(midSnapshots[2].epoch, midSnapshots[1].epoch);
+            assert.equal(midSnapshots[2].cubeName, 'BridgeMutatedCube');
 
             assert.equal(toolEvents[3].tool, 'scene.delete');
             assert.equal(toolEvents[3].ok, true);
+            assert.equal(midSnapshots[3].cubePresent, false);
+            assert.equal(midSnapshots[3].undoLen, 2);
             assert.equal(host.sm.objects.size, 0);
             assert.equal(host.sm.objects.has(smObjectKey), false);
           });
@@ -405,23 +418,28 @@ export function createTrack430ChatIsoProbes(deps = {}) {
               assert.equal(beforeScene.scene.totalObjects, 1);
 
               const chatPromise = copilot.sendPrompt('chat question');
-              const tokenWait = await waitSettledWithin(clientFirstTokenReceived.promise, 350);
+              const tokenWait = await waitSettledWithin(clientFirstTokenReceived.promise, 1000);
               if (tokenWait.status !== 'resolved') {
                 releaseChat.resolve();
-                await Promise.allSettled([chatPromise]);
+                await settleAndAssertClean([chatPromise], {
+                  validateFulfilled: (_, result) => assert.equal(result?.explanation, 'Chat Done'),
+                });
                 assert.equal(tokenWait.status, 'resolved', 'Client never received first SSE token via onTextDelta in CHAT-MCP-01');
               }
 
-              const midRename = await host.bridge.handleRequest({
+              assert.deepEqual(clientDeltas, ['Chat ']);
+              assert.equal(copilot.isGenerating, true);
+              const midRename = await withBoundedTimeout(host.bridge.handleRequest({
                 action: 'agent',
                 method: 'scene.rename',
                 args: [host.cubeId, 'McpRenamedMidChat'],
-              });
+              }), 1000);
               assert.equal(midRename.ok, true);
               assert.equal(host.cube.name, 'McpRenamedMidChat');
 
               releaseChat.resolve();
               const chatRes = await withBoundedTimeout(chatPromise, 1000, 'CHAT-MCP-01 sendPrompt finish timed out');
+              assert.deepEqual(clientDeltas, ['Chat ', 'Done']);
               assert.equal(chatRes.ok, true);
               assert.equal(chatRes.explanation, 'Chat Done');
 

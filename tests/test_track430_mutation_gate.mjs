@@ -1,133 +1,76 @@
-/**
- * Track 4.3.0.1 Adversarial Mutation Gate (M01-M20 + CLI-01..06).
- * Proves baseline unmutated targets stay green/expected-red and every injected defect fails for its exact reason.
- */
+/** Each injected fault must fail its real target for the specified reason. */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { buildSseMutations } from './track4/track430_mutations_sse.mjs';
 import { buildChatMutations } from './track4/track430_mutations_chat.mjs';
-
-const execFileAsync = promisify(execFile);
-
-async function runCliSubprocess(scriptPath, args = []) {
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      process.execPath,
-      ['--import', './tests/three-resolve-hooks.mjs', scriptPath, ...args],
-      { cwd: process.cwd(), timeout: 15000 },
-    );
-    return { exitCode: 0, stdout, stderr };
-  } catch (err) {
-    return {
-      exitCode: typeof err.code === 'number' ? err.code : 1,
-      stdout: err.stdout || '',
-      stderr: err.stderr || err.message || '',
-    };
-  }
-}
+import { createTrack430ChatProbes } from './track4/probes_track430_chat.mjs';
+import { createTrack430SseProbes } from './track4/probes_track430_sse_chat.mjs';
+import { EXPECTED_TRACK430_CHAT_INVENTORY as chat, EXPECTED_TRACK430_SSE_INVENTORY as sse } from './track4/track430_inventory.mjs';
+import { runProbes } from './track4/probe_runner.mjs';
+import { validateTrack430Inventory, withBoundedTimeout } from './track4/track430_harness.mjs';
 
 const origFetch = globalThis.fetch;
 const origWindow = globalThis.window;
+const mutations = [...buildSseMutations(), ...buildChatMutations()].sort((a, b) => a.id.localeCompare(b.id));
+const counts = [5, 9, 2, 1, 1, 2, 1, 1, 1, 3, 5, 1, 1, 2, 1, 2, 4, 1, 1, 4];
+assert.deepEqual(mutations.map(m => m.id), counts.flatMap((n, i) =>
+  Array(n).fill('M' + String(i + 1).padStart(2, '0'))), 'Missing or duplicate mutation cases');
 
-const mutations = [...buildSseMutations(), ...buildChatMutations()];
-const rows = [];
+async function execute(m, inject) {
+  const deps = inject ? m.deps : undefined;
+  const probes = m.target.startsWith('SSE-') ? createTrack430SseProbes(deps) : createTrack430ChatProbes(deps);
+  const probe = m.mutate ? {
+    id: m.target, expectRed: false,
+    run: () => validateTrack430Inventory({
+      suite: 'chat', probes: inject ? m.mutate(probes) : probes, expectedInventory: chat,
+    }),
+  } : probes.find(p => p.id === m.target);
+  assert.ok(probe, `Missing target ${m.target}`);
+  const report = await withBoundedTimeout(runProbes([probe]), 6000, m.id + ' timed out');
+  assert.equal(globalThis.fetch, origFetch, m.id + ' leaked fetch');
+  assert.equal(globalThis.window, origWindow, m.id + ' leaked window');
+  assert.equal(report.total, 1);
+  const [result] = report.results;
+  assert.equal(result.id, m.target);
+  assert.equal(report.exitCode, inject ? 1 : 0, JSON.stringify(result));
+  return result;
+}
 
 for (const m of mutations) {
-  const baseRep = await m.runBaseline();
-  assert.equal(baseRep.exitCode, 0, `Baseline pre-check failed for ${m.id}: ${JSON.stringify(baseRep.results)}`);
-
-  const mutRep = await m.runMutated();
-  assert.equal(mutRep.exitCode, m.expectedExitCode, `${m.id}: expected exitCode=${m.expectedExitCode}, got ${mutRep.exitCode}`);
-
-  const statuses = mutRep.results.map((r) => r.status).join(' / ');
-  const details = mutRep.results.map((r) => r.detail).join(' | ');
-  assert.match(details, m.reasonCheck, `${m.id}: failure detail "${details}" did not match ${m.reasonCheck}`);
-
-  rows.push({
-    id: m.id,
-    target: m.targetProbe,
-    baseline: m.expectedBaselineStatus,
-    mutated: statuses,
-    reason: details.slice(0, 72),
-    exitCode: mutRep.exitCode,
-  });
+  const reference = [...chat, ...sse].find(p => p.id === m.target);
+  assert.ok(reference || m.mutate);
+  const base = await execute(m, false);
+  assert.equal(base.status, reference?.expectRed ? 'EXPECTED_RED' : 'PASS', JSON.stringify(base));
+  const mutated = await execute(m, true);
+  assert.equal(mutated.status, m.status, JSON.stringify(mutated));
+  assert.match(mutated.detail, m.reason, `${m.id}: ${mutated.detail} did not match ${m.reason}`);
+  console.log(`${m.id} ${m.target} ${base.status} -> ${mutated.status} exit=1 | ${mutated.detail}`);
 }
 
-// CLI-01..06 subprocess verification using exact parseCliArgs `--phase=` / `--probe=` syntax.
-const cliChecks = [
-  {
-    id: 'CLI-01',
-    script: 'tests/test_track430_sse_characterization.mjs',
-    args: ['--phase=4.3.0'],
-    expectedExit: 0,
-    expectedSummary: /total=24 PASS=12 EXPECTED_RED=12 FAIL=0 UNEXPECTED_PASS=0 ERROR=0/,
-  },
-  {
-    id: 'CLI-02',
-    script: 'tests/test_track430_sse_characterization.mjs',
-    args: ['--probe=SSE-FRM-01'],
-    expectedExit: 0,
-    expectedSummary: /total=1 PASS=1 EXPECTED_RED=0/,
-    expectedIdLine: /^PASS\s+SSE-FRM-01 /m,
-  },
-  {
-    id: 'CLI-03',
-    script: 'tests/test_track430_sse_characterization.mjs',
-    args: ['--probe=DOES-NOT-EXIST'],
-    expectedNonZero: true,
-    expectedSummary: /total=0/,
-  },
-  {
-    id: 'CLI-04',
-    script: 'tests/test_track430_chat_isolation.mjs',
-    args: ['--phase=4.3.0'],
-    expectedExit: 0,
-    expectedSummary: /total=11 PASS=7 EXPECTED_RED=4 FAIL=0 UNEXPECTED_PASS=0 ERROR=0/,
-  },
-  {
-    id: 'CLI-05',
-    script: 'tests/test_track430_chat_isolation.mjs',
-    args: ['--probe=CHAT-SSE-01'],
-    expectedExit: 0,
-    expectedSummary: /total=1 PASS=1 EXPECTED_RED=0/,
-    expectedIdLine: /^PASS\s+CHAT-SSE-01 /m,
-  },
-  {
-    id: 'CLI-06',
-    script: 'tests/test_track430_chat_isolation.mjs',
-    args: ['--probe=DOES-NOT-EXIST'],
-    expectedNonZero: true,
-    expectedSummary: /total=0/,
-  },
-];
-
-for (const c of cliChecks) {
-  const res = await runCliSubprocess(c.script, c.args);
-  if (c.expectedNonZero) {
-    assert.notEqual(res.exitCode, 0, `${c.id}: expected non-zero exit code, got 0`);
-  } else {
-    assert.equal(res.exitCode, c.expectedExit, `${c.id}: expected exit ${c.expectedExit}, got ${res.exitCode}\n${res.stderr}`);
+const exec = promisify(execFile);
+let cliCount = 0;
+for (const [suite, inventory] of [['sse_characterization', sse], ['chat_isolation', chat]]) {
+  const single = inventory[0].id;
+  for (const [args, expected, code] of [
+    [['--phase=4.3.0'], inventory, 0],
+    [[`--probe=${single}`], [inventory[0]], 0],
+    [['--probe=DOES-NOT-EXIST'], [], 2],
+    [['--phase=9.9.9'], [], 2],
+    [['--probe', single], [], 1],
+  ]) {
+    const command = ['--import', './tests/three-resolve-hooks.mjs', 'tests/test_track430_' + suite + '.mjs', ...args];
+    const result = await exec(process.execPath, command, { timeout: 20000 }).catch(err => {
+      if (err.killed || err.signal || typeof err.code !== 'number') throw err;
+      return err;
+    });
+    assert.equal(result.code ?? 0, code, result.stderr);
+    const actual = [...result.stdout.matchAll(/^(PASS|EXPECTED_RED|FAIL|UNEXPECTED_PASS|ERROR)\s+(\S+) \[/gm)];
+    assert.deepEqual(actual.map(m => [m[2], m[1]]), expected.map(p => [p.id, p.expectRed ? 'EXPECTED_RED' : 'PASS']));
+    if (code === 1) assert.match(result.stderr, /Invalid Track 4.3.0 option/);
+    else assert.ok(result.stdout.includes(`SUMMARY (baseline): total=${expected.length} `));
+    console.log(`CLI ${suite} ${args.join(' ')} total=${expected.length} exit=${code}`);
+    cliCount++;
   }
-  assert.match(res.stdout, c.expectedSummary, `${c.id}: unexpected stdout summary:\n${res.stdout}`);
-  if (c.expectedIdLine) {
-    assert.match(res.stdout, c.expectedIdLine, `${c.id}: missing expected probe line`);
-  }
-  rows.push({
-    id: c.id,
-    target: `${c.script} ${c.args.join(' ')}`,
-    baseline: 'N/A',
-    mutated: c.expectedNonZero ? 'REJECTED_EMPTY_FILTER' : 'MATCHED_EXACT_SUBSET',
-    reason: res.stdout.match(c.expectedSummary)?.[0] || 'ok',
-    exitCode: res.exitCode,
-  });
 }
-
-assert.equal(globalThis.fetch, origFetch, 'Mutation gate polluted globalThis.fetch');
-assert.equal(globalThis.window, origWindow, 'Mutation gate polluted globalThis.window');
-
-console.log('=== Track 4.3.0.1 Adversarial Mutation & CLI Gate ===');
-for (const r of rows) {
-  console.log(`${r.id.padEnd(7)} | ${r.target.padEnd(36)} | base=${r.baseline.padEnd(19)} | mut=${r.mutated.padEnd(14)} | exit=${r.exitCode} | ${r.reason}`);
-}
-console.log(`ok   Track 4.3.0.1 adversarial mutation gate (${mutations.length} mutations + ${cliChecks.length} CLI checks, clean fetch/window)`);
+console.log(`ok   Track 4.3.0.1 adversarial mutation gate (20 groups, ${mutations.length} cases + ${cliCount} CLI checks, clean fetch/window)`);

@@ -4,7 +4,7 @@
  * deterministic settlement checks, and independent full-inventory validation.
  */
 import assert from 'node:assert/strict';
-import { defineProbe, ProbeAssertionError } from './probe_runner.mjs';
+import { defineProbe, ProbeAssertionError, parseCliArgs } from './probe_runner.mjs';
 
 export class FixtureContractError extends Error {
   constructor(message) {
@@ -29,6 +29,9 @@ export function defineTrack430Probe(spec) {
   }
   if (typeof spec.expectRed !== 'boolean') {
     throw new FixtureContractError(`defineTrack430Probe(${spec.id}) requires boolean expectRed`);
+  }
+  if (spec.expectRed && typeof spec.expectedFailureMatch !== 'function') {
+    throw new FixtureContractError(`Missing strict matcher for ${spec.id}`);
   }
   return defineProbe(spec);
 }
@@ -56,11 +59,11 @@ export function createCharacterizedFailure({
     operator,
   });
   err.details = Object.freeze({
+    ...details,
     probeId,
     kind,
     actual,
     expected,
-    ...details,
   });
   return err;
 }
@@ -88,9 +91,10 @@ export function assertDispatchedLoopback(srv, expectedPath = '/api/ai/chat') {
   const first = srv.requests[0];
   assert.equal(first.method, 'POST', `Expected POST to ${expectedPath}, got ${first.method}`);
   assert.ok(
-    String(first.url || '').includes(expectedPath),
+    new URL(first.url, srv.baseUrl).pathname === expectedPath,
     `Expected URL to include ${expectedPath}, got "${first.url}"`,
   );
+  assert.ok(Array.isArray(first.body?.messages) && first.body.messages.length, 'Missing chat messages');
   return first;
 }
 
@@ -159,6 +163,8 @@ export async function settleAndAssertClean(
 }
 
 export function validateTrack430Inventory({ suite, probes, expectedInventory }) {
+  assert.ok(expectedInventory.length > 0, 'Empty reference inventory');
+  assert.equal(new Set(expectedInventory.map(e => e.id)).size, expectedInventory.length, 'Duplicate reference ID');
   const seenIds = new Set();
   const actualById = new Map();
   for (const probe of probes) {
@@ -174,6 +180,9 @@ export function validateTrack430Inventory({ suite, probes, expectedInventory }) 
     const actual = actualById.get(expected.id);
     if (!actual) {
       throw new Error(`Missing expected inventory ID in suite "${suite}": ${expected.id}`);
+    }
+    if (expected.expectRed && typeof actual.expectedFailureMatch !== 'function') {
+      throw new FixtureContractError(`Missing strict matcher for ${actual.id}`);
     }
     for (const field of ['id', 'phase', 'suite', 'category', 'classification', 'expectRed']) {
       if (actual[field] !== expected[field]) {
@@ -234,4 +243,16 @@ export function formatClassificationSummary(report, inventoryEntries) {
   return Object.entries(buckets)
     .map(([cls, c]) => `${cls}: PASS=${c.PASS}, EXPECTED_RED=${c.EXPECTED_RED}, OTHER=${c.OTHER}`)
     .join(' | ');
+}
+
+// Shared parseCliArgs silently ignores space-separated filters and unknown flags.
+export function parseTrack430Cli(args) {
+  const seen = new Set();
+  for (const arg of args) {
+    assert.match(arg, /^--(?:(?:phase|probe|mode)=\S+|verify|baseline|json)$/, 'Invalid Track 4.3.0 option');
+    const key = ['--verify', '--baseline'].includes(arg) ? '--mode' : arg.split('=')[0];
+    assert.ok(!seen.has(key), `Duplicate option ${key}`);
+    seen.add(key);
+  }
+  return parseCliArgs(args);
 }

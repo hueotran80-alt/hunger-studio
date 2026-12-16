@@ -86,13 +86,17 @@ export function assertNativeAnthropicEvents(
     if (!ev || typeof ev.event !== 'string' || !ev.data || typeof ev.data !== 'object') {
       throw new FixtureContractError('Malformed Anthropic SSE event entry');
     }
-    if (ev.data.delta && 'content' in ev.data.delta && !('text' in ev.data.delta)) {
+    if (ev.event !== ev.data.type) throw new FixtureContractError('Anthropic event/type mismatch');
+    if (ev.data.delta && (typeof ev.data.delta !== 'object' || 'content' in ev.data.delta)) {
       throw new FixtureContractError('Anthropic fixture must use delta.text, never OpenAI delta.content');
     }
     seenNames.push(ev.event);
     if (ev.event === 'content_block_delta') {
       if (ev.data?.type === 'content_block_delta' && ev.data?.delta?.type === 'text_delta' && typeof ev.data.delta.text === 'string') {
+        if (!ev.data.delta.text) throw new FixtureContractError('Empty native text_delta');
         sawTextDelta = true;
+      } else {
+        throw new FixtureContractError('Invalid native text_delta');
       }
     }
     if (ev.event === 'message_stop') {
@@ -109,21 +113,16 @@ export function assertNativeAnthropicEvents(
   if (seenNames[0] !== 'message_start') {
     throw new FixtureContractError(`Anthropic stream must begin with message_start, got "${seenNames[0]}"`);
   }
-  if (Array.isArray(allowedOrder)) {
-    let cursor = 0;
-    for (const reqEv of allowedOrder) {
-      const idx = seenNames.indexOf(reqEv, cursor);
-      if (idx === -1) {
-        throw new FixtureContractError(`Anthropic fixture missing ordered event "${reqEv}" after index ${cursor}`);
-      }
-      cursor = idx + 1;
-    }
+  if (allowedOrder && (seenNames.length !== allowedOrder.length ||
+      seenNames.some((name, i) => name !== allowedOrder[i]))) {
+    throw new FixtureContractError(`Unexpected Anthropic event order: ${seenNames.join(',')}`);
   }
   return seenNames;
 }
 
 export async function startSseLoopbackServer(handler) {
   const sockets = new Set();
+  let handlerError;
   const requests = [];
   const resCloseEvents = [];
   const resClosedBarrier = createBarrier();
@@ -163,6 +162,7 @@ export async function startSseLoopbackServer(handler) {
       try {
         await handler(req, res, { rawBody, body: parsedBody });
       } catch (err) {
+        handlerError ??= err;
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: { message: err?.message || String(err) } }));
@@ -221,7 +221,7 @@ export async function startSseLoopbackServer(handler) {
         ...waitSockets,
         new Promise((resolve) => server.close(() => resolve())),
       ]);
-      sockets.clear();
+      if (handlerError) throw handlerError;
     },
   };
 }
@@ -345,7 +345,7 @@ export async function withLoopbackFetch(baseUrl, fn, { allowWorkerFileFetch = fa
     if (raw.startsWith('/')) {
       return origFetch(`${baseUrl}${raw}`, init);
     }
-    if (raw.startsWith(baseUrl)) {
+    if (new URL(raw, baseUrl).origin === baseUrl && raw.startsWith(baseUrl)) {
       return origFetch(raw, init);
     }
     if (allowWorkerFileFetch && raw.startsWith('file:')) {

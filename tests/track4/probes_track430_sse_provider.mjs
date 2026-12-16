@@ -17,7 +17,7 @@ import {
   withNoExternalNetworkFetch,
 } from './track430_harness.mjs';
 
-function defaultAnthropicFixtures() {
+export function defaultAnthropicFixtures() {
   return {
     fullStream: [
       { event: 'message_start', data: { type: 'message_start', message: { id: 'msg_05a', model: 'claude-sonnet-4-6' } } },
@@ -92,7 +92,9 @@ export function createTrack430ProviderProbes(deps = {}) {
         ]);
         let res = null;
         try {
-          res = await parseStream(stream);
+          const deltas = [];
+          res = await parseStream(stream, { onTextDelta: d => deltas.push(d) });
+          assert.deepEqual(deltas, ['hi'], 'Provider changed partial token delivery');
         } catch (err) {
           // Only exact `Error('boom_after')` represents the fixed behavior; TypeError/AssertionError must surface as ERROR.
           if (err?.constructor === Error && err.message === 'boom_after') {
@@ -121,13 +123,15 @@ export function createTrack430ProviderProbes(deps = {}) {
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-03',
         'eof_missing_completion',
-        (d) => d.rawText === 'partial' && d.completed !== false,
+        (d) => d.rawText === 'partial' && d.completed === null,
       ),
       async run() {
         const stream = makeChunkedStream(['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n']);
         let res = null;
         try {
-          res = await parseStream(stream);
+          const deltas = [];
+          res = await parseStream(stream, { onTextDelta: d => deltas.push(d) });
+          assert.deepEqual(deltas, ['partial'], 'Provider changed partial token delivery');
         } catch (err) {
           if (err?.constructor === Error && (err.code === 'E_STREAM_INCOMPLETE' || err.name === 'IncompleteStreamError')) {
             return;
@@ -243,6 +247,7 @@ export function createTrack430ProviderProbes(deps = {}) {
           });
         } catch (err) {
           if (err?.constructor === Error && err.message === 'trailing_after_stop') {
+            assert.deepEqual(deltas, [], 'Unexpected native delta before trailing error');
             throw createCharacterizedFailure({
               probeId: 'SSE-PRV-05b',
               kind: 'anthropic_message_stop_ignored',
@@ -255,6 +260,8 @@ export function createTrack430ProviderProbes(deps = {}) {
           throw err;
         }
         // Future 4.3.2 invariant when stream stops at message_stop without throwing trailing error:
+        assert.deepEqual(deltas, ['BeforeStop']);
+        assert.equal(res?.rawText, 'BeforeStop');
         assert.equal(res?.completed, true, 'message_stop must mark stream completion');
         assert.equal(deltas.includes('TrailingAfterStop'), false, 'Trailing text after message_stop must be ignored');
       },
@@ -310,7 +317,7 @@ export function createTrack430ProviderProbes(deps = {}) {
           `Expected Error("anth_after_delta") on native Anthropic error after delta, got ${caught?.constructor?.name}: ${caught?.message}`,
         );
         assert.ok(
-          deltas.length === 0 || deltas.includes('AnthPartial'),
+          deltas.length === 0,
           `Unexpected Anthropic delta observation: ${JSON.stringify(deltas)}`,
         );
       },
@@ -337,11 +344,16 @@ export function createTrack430ProviderProbes(deps = {}) {
           });
           const res = await edgeHandler(req, {}, new URL(req.url));
           assert.equal(getBlockedAttemptCount(), 0);
-          if (res.status === 200) return;
+          if (res.status === 200) {
+            const data = await res.json();
+            assert.equal(typeof data.choices?.[0]?.message?.content, 'string');
+            return;
+          }
 
           // Precondition (regular AssertionError -> HTTP 500 or schema drift becomes ERROR, never EXPECTED_RED).
           const body = await res.json();
           assert.equal(res.status, 400, `Unexpected Edge HTTP status ${res.status} (expected 400 E_INVALID_ARG)`);
+          assert.equal(body?.error?.message, 'Nguồn AI không hợp lệ.', 'Edge rejected a different argument');
           assert.equal(body?.success, false, 'Expected { success: false } Edge error response');
           assert.equal(body?.error?.code, 'E_INVALID_ARG', `Unexpected Edge error code ${body?.error?.code}`);
 
@@ -367,7 +379,7 @@ export function createTrack430ProviderProbes(deps = {}) {
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-06',
         'token_leaked_after_abort',
-        (d) => Array.isArray(d.deltas) && d.deltas.includes('t1'),
+        (d) => d.aborted === true && d.deltas?.length === 2 && d.deltas[0] === 't1' && d.deltas[1] === 't2_after_abort',
       ),
       async run() {
         const ac = new AbortController();
@@ -393,7 +405,9 @@ export function createTrack430ProviderProbes(deps = {}) {
           }
         }
         assert.equal(deltas.includes('t1'), true, 'Precondition failed: first delta t1 never delivered');
-        if (deltas.includes('t2_after_abort') || !aborted) {
+        assert.equal(aborted, true, 'Parser did not reject with AbortError');
+        assert.equal(ac.signal.aborted, true);
+        if (deltas.length !== 1) {
           throw createCharacterizedFailure({
             probeId: 'SSE-PRV-06',
             kind: 'token_leaked_after_abort',

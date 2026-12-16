@@ -75,7 +75,7 @@ export function createTrack430AbortHttpProbes(deps = {}) {
         const deltas = [];
         let resp = null;
         try {
-          resp = await fetch(`${srv.baseUrl}/sse`, { signal: ac.signal });
+          resp = await withBoundedTimeout(fetch(`${srv.baseUrl}/sse`, { signal: ac.signal }), 1500);
           await withBoundedTimeout(firstSent.promise, 1000, 'Loopback first SSE event never sent');
           const parsedPromise = parseStream(resp.body, {
             signal: ac.signal,
@@ -90,7 +90,7 @@ export function createTrack430AbortHttpProbes(deps = {}) {
             'HTTP loopback abort watchdog fired',
           );
           assert.equal(err?.name, 'AbortError', `Expected AbortError, got ${err?.name}: ${err?.message}`);
-          assert.deepEqual(deltas, ['first']);
+          assert.deepEqual(deltas, ['first'], `Unexpected abort deltas: ${JSON.stringify(deltas)}`);
           assert.equal(resp.body.locked, false);
           const closeEv = await srv.waitForResClose(1000);
           assert.equal(closeEv.writableFinished, false, 'Expected server res.close with writableFinished=false');
@@ -179,7 +179,7 @@ export function createTrack430AbortHttpProbes(deps = {}) {
         const reqArrived = createBarrier();
         const srv = await startSseLoopbackServer(async () => {
           reqArrived.resolve();
-          await new Promise(() => {});
+          // Leave the response open until the client aborts.
         });
         const copilot = createDomlessCopilot({ CopilotClass });
         try {
