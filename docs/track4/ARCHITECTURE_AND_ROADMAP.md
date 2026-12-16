@@ -41,13 +41,15 @@
 
 ---
 
-## 2. Roadmap Track 4 Chi tiết (Phase 4.0 → 4.7)
+## 2. Roadmap Track 4 gốc (Phase 4.0 → 4.7)
+
+Bảng này giữ tiêu chí nghiệm thu ban đầu. Khi triển khai, áp dụng thứ tự và điều kiện gỡ legacy tại mục 3. Cổng MCP 4.7 cũ đã chuyển sang 4.6.1.
 
 Kỷ luật bắt buộc cho **mỗi phase**: `RED Test → Minimal Fix/Impl → GREEN → Regression → Di trú Test cùng Phase → Independent Review → Commit`.
 
 | Phase | Phạm vi chính | Bằng chứng & Cổng nghiệm thu |
 | --- | --- | --- |
-| **4.0 / 4.0.1** *(Hiện tại)* | Branch `feat/track4-external-mcp` từ `cd02ae6`; Inventory 30 MCP tools + 12-domain matrix (`Core Missing` / `Adapter Missing` / `Unverified`) + legacy audit; Characterization tests (`Sculpt`, `RapidAPI`, `DSL`, `TxManager`); strict RED runner (`EXPECTED_RED` vs `ERROR` vs `UNEXPECTED_PASS`) + self-tests & negative controls. | `test_track4_characterization.mjs` (4/4 PASS); `test_track4_runner_selftest.mjs` (5/5 PASS); `tests/track4/red_probes.mjs --mode=baseline` (exit 0, `total=34`, `33 EXPECTED_RED`, `1 PASS` guardrail `RED-07e`, 0 `ERROR`); `--mode=verify` (`1 PASS`, `33 FAIL`, exit 1); `test:fast`, `test:browser`, `test:dist`, `check:docs` **100% GREEN**; `0` dòng production thay đổi. |
+| **4.0 / 4.0.1** | Branch `feat/track4-external-mcp` từ `cd02ae6`; Inventory 30 MCP tools + 12-domain matrix (`Core Missing` / `Adapter Missing` / `Unverified`) + legacy audit; Characterization tests (`Sculpt`, `RapidAPI`, `DSL`, `TxManager`); strict RED runner (`EXPECTED_RED` vs `ERROR` vs `UNEXPECTED_PASS`) + self-tests & negative controls. | `test_track4_characterization.mjs` (4/4 PASS); `test_track4_runner_selftest.mjs` (5/5 PASS); `tests/track4/red_probes.mjs --mode=baseline` (exit 0, `total=34`, `33 EXPECTED_RED`, `1 PASS` guardrail `RED-07e`, 0 `ERROR`); `--mode=verify` (`1 PASS`, `33 FAIL`, exit 1); `test:fast`, `test:browser`, `test:dist`, `check:docs` **100% GREEN**; `0` dòng production thay đổi. |
 | **4.1** | `js/agent/catalog/*.json` (`<=500L`/file) + `CommandRegistry` policy (`allowlist`, validation, `readOnly`, `destructive`, single tx owner, `txMode`); `bridge-do.js` giữ `timeoutMs` (`<=120s`), `server.py` tách timeout `/api/agent/call` (giữ `20s` cho `proxy`/`upload`); `cancel` + guard chống late mutation; bỏ `req.privileged` & `/api/clear` bypass; Python/Edge dùng chung catalog. | `red_probes` (`--mode=verify`) deadline/late-mutation/permission/confirm/parity GREEN; kiểm thử **behavior parity** (schema, arg mapping, result, error, scene mutation, permission) trên **cả Python MCP và Edge MCP**; kiểm thử **integration DO thật (`StudioBridgeHub`) + WebSocket thật trong local runtime (`wrangler dev` / Miniflare DO)** (mocked DO không đủ nghiệm thu). |
 | **4.2** | Sửa `AUD-AGT-01..07` & `AUD-HYG-06`: `camera.frame` (array/scalar/null), `anim.*` auto-target/timeline, `uv.unwrap(cube)`, `gold.colorLinear <= 1.0` + override `baseColor`, `export` `meshopt` + `rawBytes`, `loadHumanWithAnimation` `keepScene` + camera guard, hợp nhất `setColor`/`setEmissive` (giữ behavior chuẩn + characterization parity). | RED probes `AUD-AGT-01..07` & characterization `RapidAPI` GREEN trên cả Python MCP và Edge MCP. |
 | **4.3** | Xóa 6 file Copilot agentic (`agent-tool-bridge`, `copilot-exec-worker`, `copilot-runtime`, `copilot-guard`, `copilot-skills`, `copilot-serialization`); viết Provider Adapter (`openai`/`gemini`/`anthropic`/`custom`, 0 `motapis`/model giả); viết lại `ai-copilot.js` (`<=500L`) Chat + SSE + `AbortController` + `scene-digest` chỉ đọc + micro nhập text; dọn `app.js` & CSP. | Tạo `test_lean_ai_chat.mjs`; di trú ngay `browser-suite.html`, `test_dist_production.mjs`, `test_p1_hardening.mjs`, `test_wave3_fixes.mjs`, `test_agent_shortcuts.mjs`, `test_cloudflare_worker.mjs`, `test_security.py`, `test_server_concurrency.py`; xóa 4 test thuần Copilot bị gỡ. |
@@ -58,3 +60,48 @@ Kỷ luật bắt buộc cho **mỗi phase**: `RED Test → Minimal Fix/Impl →
 | **4.5D** | Domain Adapters Video/Cloud/Export/Diagnostics (`agent-video-lookdev.js`, `agent-cloud-export.js`, `agent-diagnostics.js`, `<=500L`/file); **vá Gap #4a** pipeline `repairMesh` thật + `LODManager` + `CollectionManager` + `CommandRegistry.runExporter` đa định dạng. | Test thật Video WebM/MP4 + deadline cancel, LookDev audit, multi-format export (`glb/meshopt/step/obj/stl/usdz/3mf`), Cloud/Embed config, Diagnostics/Repair/LOD/Collections; Python/Edge parity PASS. |
 | **4.6** | Cập nhật 6 skill hiện có (`False Color`, `Thin-Walled Glass`, `Shader Graph`, `agent-exec-worker`, `domain-evals.json === scene-budget.js`, `OCCT Worker`) + thêm 6 skill mới Progressive Disclosure phủ 12/12 mảng. | `tests/test_hunger_skills.mjs` kiểm chứng 100% link, contract `domain-evals === scene-budget`, và mọi tool trong skill khớp catalog & `CommandRegistry`. |
 | **4.7** | **External MCP Client E2E thật + Real DO/WS + Full Regression + Docs/Obsidian + CI 4/4:** External MCP client (stdio Python + HTTP Edge `/mcp` qua **Durable Object thật & WebSocket thật** trong local runtime, không dùng mocked DO) gọi **100% public tools** trên scene thật (Chrome headless + `server.py` + local CF Worker/DO); chạy `REQUIRE_NO_SKIPS=1 npm run test:fast`, `test:browser` (3 lượt), `test:dist`, `build:cdn` → `build`, Docker 17/17, Python, Rust, `check:docs`, cập nhật `AUDIT.md` + Obsidian, verify **CI 4/4 GREEN**. | 100% public MCP tools PASS qua External MCP client thật & DO/WS thật trên scene thật; 0 regression Track 0–3; 0 `.map`; CI **4/4 GREEN**. |
+
+---
+
+## 3. Architecture Delta & Completion-First Roadmap Revision (`D1–D8`, Phê duyệt 16/12/2026 trên `502cc09`)
+
+Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.3` cũ thành **Option B+ (Modular In-House Multimodal AI Agent)**, ưu tiên hoàn thiện phần dở (`1-Track-Only`, không tạo dead module chờ tương lai):
+
+- **D1–D4:** Option B+ + Browser-first Hybrid Compute + BYOK + Cloudflare Control Plane (GPU chuyên dụng khi có workload thật); giữ nguyên `4.4`, `4.5A–D`, `4.6`; tách Exit Gate External MCP thành **`4.6.1`** bảo toàn 100% tiêu chí `4.7` gốc (Python stdio, Edge HTTP, real DO/WS, 100% public MCP tools, real browser scene, 3 browser runs, dist, Docker, CI 4/4); giữ Basic PTT Voice ở `4.3.4` khi chứng minh có real consumer với Agent.
+- **D5 (Turn-Epoch Concurrency, `4.3.1D`):** Active A chặn B trước Stop; sau Stop B chạy ngay; late A bị chặn ghi UI/history/controller B; tách lifecycle hủy model / tool / scene tx.
+- **D6 (`studio_generate_3d`):** Giữ deprecated catalog entry trả `E_DISABLED` nhất quán ở `4.3.2` (không khóa HTTP 410), chỉ mở lại khi có execution pipeline thật ở `4.11`.
+- **D7 (Two Workers):** Không hợp nhất cơ học `agent-exec-worker.js` và `copilot-exec-worker.js`; giữ `agent-exec-worker.js` pure staged và thay dần `queueLive`/`requestAsset` bằng structured tools, xóa ngay legacy symbol khi `0` caller & replace `PASS`.
+- **D8 (Async `readOnly`, `4.3.2`):** Bác bỏ blacklist trên `sceneManager` Proxy đơn lẻ; thiết kế capability-scoped read interface + snapshot/DTO chống async mutation mà không rollback nhầm MCP writes đồng thời.
+
+### Lộ trình Phân kỳ Mới (`4.3.1A1` → `4.6.1` → `4.7–4.13` → `Track 5–6`)
+
+1. **`4.3.1A1` (Đã kiểm tra cục bộ):** Conversation Turn Integrity (`js/ai/conversation-turns.js`, pending vs committed `turnsRef`, fail-closed `StudioBridge.generate`, `32` IDs / `51` mode executions, `14` groups / `41` mutations).
+   - `StudioBridge.generate` yêu cầu mã đã chạy thành công hoặc bằng chứng transaction của chính tool đã commit thay đổi. `_sceneEpoch` chỉ giúp phát hiện việc thay cảnh. Tool chỉ đọc, lệnh thất bại và transaction rỗng không xác nhận thay đổi.
+2. **`4.3.1A2`:** Provider Config & `motapis`/fake-model removal (`AUD-HYG-01`, chuẩn hóa `gemini-4-hydrogen` validation).
+3. **`4.3.1B` → `4.3.1C` → `4.3.1D`:** SSE framing/error/completion (`12` SSE `EXPECTED_RED`) → Provider adapters & Local/Edge parity (`CHAT-SSE-02`) → Turn-Epoch Abort & Concurrency (`CHAT-CONC-01b/02`).
+4. **`4.3.2` → `4.3.3` → `4.3.4`:** Unified Execution Policy, cap-scoped `readOnly`, `studio_generate_3d` `E_DISABLED` → Minimal Working Agent Vertical Slice (Text → Structured Tools → `CommandRegistry` → Scene → Observation → Streaming → Undo) → Legacy Consolidation (`AgentToolBridge` / nhánh STEM chết) & Basic PTT Voice.
+5. **`4.4` → `4.5A` → `4.5B` → `4.5C` → `4.5D` → `4.6` → `4.6.1`:** Bảo toàn trọn vẹn Sculpt, Modeling/CAD/UV, Shader/Paint/Bake, Timeline/Rig/Physics, Video/Export/Diagnostics, Skills Sync & Exit Gate External MCP đầy đủ.
+6. **`4.7` → `4.13` → `Track 5–6`:** Scene Intelligence → Realtime Voice VN/EN → Multimodal Inputs → Observation & Self-Correction → Generative 3D → Local AI Hybrid Routing → Academic Benchmark & Thesis Demo → Pro UI (`Track 5`) → Cloud Compute/SaaS (`Track 6`).
+
+### Dependency DAG Tóm tắt
+
+`502cc09 → 4.3.1A1 → 4.3.1A2 → 4.3.1B → 4.3.1C → 4.3.1D → 4.3.2 → 4.3.3 → 4.3.4 → 4.4 → 4.5A → 4.5B → 4.5C → 4.5D → 4.6 → 4.6.1 → 4.7 → {4.8, 4.9, 4.10} → 4.11/4.12 → 4.13 → Track 5 → Track 6`.
+
+### Legacy Retirement Matrix (Theo Symbol — Kiểm kê từ `502cc09`)
+
+| Legacy Symbol / Module | Current Production Caller | Replacement Capability | Target Phase | Status |
+| --- | --- | --- | --- | --- |
+| `queueLive('studio.setColor' / 'setEmissive' / 'applyMaterialPreset' / 'restoreMaterials' / 'setShadingMode' / 'setMatCap' / 'applyProceduralPBR')` | `copilot-exec-worker.js:911-1119` | `material.*`, `lookdev.set` (`CommandRegistry`) | `4.3.3` → `4.5B` | `LEGACY_IN_USE` |
+| `queueLive('studio.addCamera' / 'applyLookDevContract' / 'setupSunLight' / 'setRenderQuality' / 'takeScreenshot' / ...)` | `copilot-exec-worker.js:1019-1036,1130` | `camera.*`, `lookdev.set`, `render.*` | `4.3.3` → `4.3.4` | `LEGACY_IN_USE` |
+| `queueLive('studio.enterEditMode'..'deleteSelection' / 'editMode.*')`, `setViewportModeFacade`, `setEditSelectionModeFacade` | `copilot-exec-worker.js:1037-1047,1261-1305` | `edit.*`, `cad.*` (`CommandRegistry`) | `4.5A` | `LEGACY_IN_USE` |
+| `queueLive('sculptMode.enter' / 'sculptMode.exit')` | `copilot-exec-worker.js:1318` | `sculpt.*` (`agent-sculpt-tools.js`) | `4.4` | `LEGACY_IN_USE` |
+| `queueLive/Async('Modifiers.*' / 'studio.modifiers.*' / 'simplify' / 'enableAutoLOD' / 'scatter' / 'batchToInstances')` | `copilot-exec-worker.js:492,1075-1102,1275-1280` | `modifier.*`, `mesh.*`, `lod.*` | `4.5A` | `LEGACY_IN_USE` |
+| `queueLive('studio.insertKeyframe'..'setBoneDisplayMode' / 'savePose' / 'playCharacterAnimation')` | `copilot-exec-worker.js:1010,1048-1084` | `anim.*`, `rig.*`, `pose.*`, `weight.*` | `4.5B`–`4.5C` | `LEGACY_IN_USE` |
+| `queueLive/Async('simulationManager.setConfig' / 'ensureInit')` | `copilot-exec-worker.js:1286-1287` | `physics.*` (incl. `stop()`, joints, bake) | `4.5C` | `LEGACY_IN_USE` |
+| `queueLiveAsync('studio.exportModel' / 'renderVideo' / 'recordDirectorWebM')` | `copilot-exec-worker.js:506,1024-1025` | `export.*`, `video.render` | `4.5D` | `LEGACY_IN_USE` |
+| `requestAsset` / `adoptAsset` (`placePrefab`, `loadGLTF`, `addImage`, `createRealisticHuman`, `loadHumanWithAnimation`, `createHumanoidArmature`, `createRiggedMannequin`) & `listPrefabs`/`searchPrefabs` | `copilot-exec-worker.js:140-198,994-1017,1085-1086` | `asset.import`, `prefab.*`, `character.*` | `4.5C`–`4.5D` | `LEGACY_IN_USE` |
+| `queueLive/Async('studio.tutor.*')` + nhánh `window.stemTutor` | `copilot-exec-worker.js:1042,1290-1301`, `ai-copilot.js:2518-2865` | Xóa nhánh STEM chết (giữ `voice-wake-router.js`) | `4.3.4` | `ORPHAN_CANDIDATE` |
+| `AgentToolBridge` (`installToolCalling`, `toolCallingProxy`) | `js/app.js`, `js/ai/agent-tool-bridge.js` | Native structured tool calling + Agent Orchestrator | `4.3.3` → `4.3.4` | `LEGACY_IN_USE` |
+| `copilot-runtime.js`, `copilot-exec-worker.js`, `copilot-guard.js:createSandboxScope` | `ai-copilot.js` | Structured tools + `agent-exec-worker.js` | `4.3.4` → `4.5D` | `LEGACY_IN_USE` |
+| `copilot-skills.js` | `ai-copilot.js` | Progressive domain skills đồng bộ `CommandRegistry` | `4.6` → `4.7` | `LEGACY_IN_USE` |
+| `studio_generate_3d` | `core.json`, `studio_mcp.py`, `mcp-endpoint.js`, `studio-bridge.js` | `E_DISABLED` tạm (`4.3.2`) → Unified Generative Pipeline (`4.11`) | `4.3.2` → `4.11` | `DEFERRED` |

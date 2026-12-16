@@ -32,8 +32,9 @@
 
 - Bản vá ngày 14/12/2026 bổ sung kiểm tra hủy khi đóng gói, đọc và gửi video, khôi phục engine và cấm fallback. Mở Track 4 khi cả 4 job CI trên [PR #16](https://github.com/hueotran80-alt/hunger-studio/pull/16/checks) đều PASS trên commit chứa bản vá.
 
-## Track 4 — External MCP Server, Agent Skills & Thu gọn AI trong App
-- Xóa bộ Copilot agentic cồng kềnh trong app (`copilot-exec-worker`, `copilot-runtime`, `copilot-guard`, prompt-JSON `agent-tool-bridge`, `copilot-skills.js`, `agent-sculpt.js` trùng lặp), giữ trợ lý chat SSE đơn giản (`AUD-AGT-08, 11`).
+## Track 4 — External MCP Server, Agent Skills và trợ lý AI trong ứng dụng
+- Theo [lộ trình Track 4, mục 3](docs/track4/ARCHITECTURE_AND_ROADMAP.md), hoàn thiện tính toàn vẹn hội thoại ở 4.3.1A1 trước khi chỉnh provider, SSE và cơ chế hủy. Agent đa phương thức dùng chung Command Registry với MCP.
+- Giữ từng đường thực thi cũ cho đến khi chức năng thay thế đã qua kiểm thử tương đương và không còn nơi gọi cũ. Cổng nghiệm thu MCP gốc chuyển sang 4.6.1.
 - Vá sạch `studio_mcp.py` (`AUD-AGT-01`..`07`, `09, 10, 13`) nối vào 1 Command Registry duy nhất + bổ sung đủ 12 mảng `.agents/skills/` chuẩn Progressive Disclosure (`AUD-AGT-14`).
 - **Cổng ra Track 4:** External Agent (Antigravity/Claude/Cursor) gọi 100% MCP tools không lỗi trên cảnh thật.
 

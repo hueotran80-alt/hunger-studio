@@ -741,21 +741,36 @@ export class StudioBridge {
           run: async () => {
             try {
               if (!window.aiCopilot) throw new Error('AI Copilot module not initialized in browser');
+              const sm = window.sceneManager || null;
+              const sceneEpochBefore = typeof sm?._sceneEpoch === 'number' ? sm._sceneEpoch : null;
               const result = await window.aiCopilot.sendPrompt(prompt);
-              if (!result || result.ok === false) {
+              const valid = result?.ok === true && !result.aborted && !result.blocked && !result.executionError;
+              const codeExecuted = valid && result.executed === true && Boolean(result.code)
+                && (result.executionStatus === 'executed' || result.executionStatus === 'repaired');
+              // An epoch change means the scene was replaced, not that this tool wrote it.
+              const toolMutatedScene = valid && !result.code && result.executed === false
+                && result.executionStatus === 'not_executed'
+                && typeof result.toolCommitId === 'string' && result.toolCommitId.length > 0
+                && sm && sm === window.sceneManager && sceneEpochBefore === sm._sceneEpoch;
+              if (!codeExecuted && !toolMutatedScene) {
                 return {
                   success: false,
-                  error: result?.error || 'AI generation failed',
+                  error: result?.executionError || result?.error || 'AI generation did not execute a verified 3D scene mutation',
+                  executionStatus: result?.executionStatus || 'failed',
+                  executed: false,
                   explanation: result?.explanation || null,
-                  code: null,
-                  objectsCount: window.sceneManager ? window.sceneManager.objects.size : 0,
+                  code: result?.code || null,
+                  objectsCount: sm ? sm.objects.size : 0,
                 };
               }
               return {
                 success: true,
+                executed: true,
+                executionStatus: codeExecuted ? result.executionStatus : 'executed',
+                ...(toolMutatedScene ? { sceneMutated: true } : {}),
                 explanation: result.explanation || 'Generated 3D asset',
                 code: result.code || null,
-                objectsCount: window.sceneManager ? window.sceneManager.objects.size : 0,
+                objectsCount: sm ? sm.objects.size : 0,
               };
             } catch (err) {
               return { success: false, error: err.message };

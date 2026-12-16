@@ -373,7 +373,8 @@ export function createAgentExecutor(agent, options = {}) {
           if (fallbackData) return { tool: toolId, ok: true, data: fallbackData };
         }
         return result.ok
-          ? { tool: toolId, ok: true, data: result.data ?? result.value ?? null }
+          ? { tool: toolId, ok: true, data: result.data ?? result.value ?? null,
+              ...(result.committedTxId ? { committedTxId: result.committedTxId } : {}) }
           : { tool: toolId, ok: false, error: result.error || { code: 'E_AGENT', message: 'Agent trả lỗi.' } };
       }
       return { tool: toolId, ok: true, data: result ?? null };
@@ -561,6 +562,7 @@ export async function installToolCalling(copilot, options = {}) {
     return {
       ...parsed,
       _toolCallsCount: loop.toolCalls.length,
+      toolCommitId: loop.observations.find(obs => obs.ok === true && obs.committedTxId)?.committedTxId,
       toolCalls: loop.toolCalls
     };
   };

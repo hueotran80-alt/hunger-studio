@@ -78,3 +78,15 @@ Cả `studio_mcp.py` (910L) và `cloudflare/mcp-endpoint.js` (1.433L) đang nhâ
 | **WS Reconnect & Retry** | `js/core/studio-bridge.js:360-416`, `server.py:540-624` | `onclose` hẹn `connect()` lại sau `2500ms`; không hủy các promise đang pending ở server/browser khi rớt socket; không có idempotency/dedup cho `requestId` khi caller retry. | Hủy/abort yêu cầu đang chạy trên tab ngắt kết nối, phát `requestId` duy nhất và bảo đảm không nhân đôi mutation khi retry. |
 | **Transaction Owner & `deep:false`** | `js/agent/agent-core.js:373-443, 728-946`; `js/agent/agent-api.js:71-133, 974-1065` | `TxManager.begin({ deep: false })` không copy typed array nên sửa in-place buffer không rollback được; `ctx.mutate` và `agent.exec` cùng chạm `busy`/`TxManager`; explicit tx tự auto-commit sau `120s` (`L750-755`). | Chọn 1 Transaction Owner; phân loại `txMode` (`none`, `shallow`, `deep`, `staged`, `external`) theo nghiệp vụ; sửa chính sách `120s` explicit tx & guard chống late commit. |
 | **External Side Effects** | `studio_mcp.py:397-426, 850-889`; `server.py:944-980, 2760`; `js/cloud/cloud-client.js` | Ghi file export/PNG ra ổ đĩa local, upload `/api/agent/upload`, ghi `ai_config.json`, ghi/xóa Supabase & R2 — đều **không thể rollback** bằng `TxManager`. | Gắn cờ `externalSideEffect: true` / `txMode: 'external'` trong catalog & yêu cầu confirm/điều kiện auth rõ ràng. |
+
+---
+
+## 4. Phân loại Catalog 5 Lớp & Trạng thái Xác minh Gap (`16/12/2026`)
+
+- **Phân loại Catalog/Registry (theo `js/agent/agent-registry-sync.js:36-44`):** Mọi drift gate sau này không giả định 100% catalog entries đi qua `agent-manifest.js` (hiện chỉ đồng bộ `kind === 'api'`):
+  1. `registry-api` (`kind === 'api'`, `public: true`) — MCP + AgentAPI + `CommandRegistry` + Skills parity.
+  2. `ui-action` (`kind === 'action'` / shortcut / viewport UI) — action nội bộ UI.
+  3. `external-job` (async cloud / generative 3D / cloud mocap — `4.11+` / `Track 6`) — job contract bất đồng bộ.
+  4. `browser-only` (`browserOnly: true`) — thao tác DOM/viewport chỉ chạy trình duyệt.
+  5. `disabled-deprecated` (ví dụ `studio_generate_3d` ở `4.3.2`) — giữ deprecated entry trả `E_DISABLED` nhất quán.
+- **Trạng thái ước lượng effort cho 16 Core Capability Gaps (`AUD-AGT-14`):** Toàn bộ hạng mục chưa mở pha triển khai (`cadFillet`, `cadChamfer`, `cadExtrude`, `xatlas` `agent.uv.unwrap`, `uv.transform`, UV layout, `repairMesh`, `LODManager`, `CollectionManager`, Modifier Stack, Shader Graph, `PaintLayerStack`, `decal.project`, Weight painting, Bake, `material.catalog`, `SimulationManager.stop()`, Physics constraint schema/motor/limits/bake, `deleteCustomPose`, VRM SpringBone, `scene.budget`, multi-format export) giữ nhãn chính thức **`ESTIMATED / REQUIRES_RUNTIME_VERIFICATION`** cho tới khi mở đúng pha `4.4`–`4.5D`.

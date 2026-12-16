@@ -83,7 +83,7 @@ export async function createAgent(app) {
       execCtx?.toolId || '',
     );
   };
-  const createScopedCtx = (execCtx = null) => {
+  const createScopedCtx = (execCtx = null, onCommit = null) => {
     const trustedExec = execCtx && typeof execCtx === 'object' ? {
       signal: execCtx.signal || null,
       sessionToken: execCtx.sessionToken || null,
@@ -153,12 +153,13 @@ export async function createAgent(app) {
         ownerToken: trustedExec ? trustedExec.ownerToken : (mutOpts.ownerToken ?? null),
         guard: trustedExec ? trustedExec.guard : (mutOpts.guard ?? null),
         sceneEpoch: trustedExec ? trustedExec.sceneEpoch : (mutOpts.sceneEpoch ?? sm._sceneEpoch),
+        onCommit,
       });
     };
     return Object.freeze(reqCtx);
   };
 
-  ctx.mutate = async (label, fn, { deep = false, txMode = null, readOnly = false, ownerToken = null, signal = null, guard = null, sceneEpoch = null, targetObjects = null } = {}) => {
+  ctx.mutate = async (label, fn, { deep = false, txMode = null, readOnly = false, ownerToken = null, signal = null, guard = null, sceneEpoch = null, targetObjects = null, onCommit = null } = {}) => {
     if (readOnly === true || txMode === 'none') {
       throw new AgentError('E_PERMISSION', `readOnly context forbids mutating scene ("${label}").`);
     }
@@ -169,7 +170,12 @@ export async function createAgent(app) {
     if (busy && !sameOwner) throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
     const tookBusy = !busy;
     busy = true;
-    try { return (await tx.run(label, fn, { deep, txMode, readOnly, ownerToken, signal, guard, sceneEpoch, targetObjects })).result; }
+    try {
+      const root = !tx.current;
+      const outcome = await tx.run(label, fn, { deep, txMode, readOnly, ownerToken, signal, guard, sceneEpoch, targetObjects });
+      if (root && outcome.tx.committed) onCommit?.(outcome.tx.txId);
+      return outcome.result;
+    }
     finally { if (tookBusy) busy = false; }
   };
   ctx.detach = object => {
@@ -215,7 +221,9 @@ export async function createAgent(app) {
   const toolInvokers = new Map();
   const wrap = (toolId, fn, { bucket, write = false, deep = false, passReqCtx = false, passReqCtxAt = null, register = true } = {}) => {
     const runWithExec = async (args, execCtx = null) => {
-      const reqCtx = createScopedCtx(execCtx);
+      // Only this invocation's nonempty, top-level transaction can certify a write.
+      let committedTxId;
+      const reqCtx = createScopedCtx(execCtx, id => { committedTxId = id; });
       const start = performance.now();
       try {
         reqCtx.assertActive();
@@ -247,7 +255,10 @@ export async function createAgent(app) {
           : await invokeFn();
         reqCtx.assertActive();
         ctx.log.push({ source: 'agent', message: toolId, data: { elapsedMs: Math.round(performance.now() - start) } });
-        return ok(result);
+        const response = ok(result);
+        // Local receipt only. Keep wire JSON and the tool's data schema unchanged.
+        if (committedTxId) Object.defineProperty(response, 'committedTxId', { value: committedTxId });
+        return response;
       } catch (e) {
         const error = toolId === 'export.glb' && !(e instanceof AgentError)
           ? { ...exportFailure(e), hint: '', toolId } : toErrorObject(e, toolId);

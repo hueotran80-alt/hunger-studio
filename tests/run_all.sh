@@ -745,6 +745,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track430_sse_characterization.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track430_chat_isolation.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track430_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_turn_integrity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"

@@ -46,6 +46,11 @@ import {
   resolveCopilotSkillId,
 } from './copilot-skills.js';
 import { parseOpenAiSseStream } from './sse-stream-parser.js';
+import {
+  createPendingUserTurn,
+  commitCompletedTurn,
+  buildOpenAIMessageList,
+} from './conversation-turns.js';
 import { iconSvg } from '../ui/icons.js';
 
 const ALLOWED_COPILOT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
@@ -2545,12 +2550,9 @@ export class AICopilot {
       return (d.target === 'copilot' && d.query) ? d.query : promptText;
     })();
 
-    // Record user turn in context history
-    this.conversationContext.turns.push({
-      role: 'user',
-      text: rawPrompt,
-      timestamp: Date.now()
-    });
+    const turnsRef = this.conversationContext.turns;
+    const pendingTurn = createPendingUserTurn(effectivePrompt);
+    this._lastExecutionError = null;
 
     this.isGenerating = true;
     this._userAborted = false;
@@ -2577,7 +2579,7 @@ export class AICopilot {
       }
       if (this._userAborted || this._activeAbortController?.signal?.aborted) {
         this._hideThinking();
-        return { ok: false, aborted: true, explanation: null, code: null };
+        return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
       }
 
       // If user explicitly asked to build/modify/clear 3D objects and LLM answered only prose with 0 code & 0 tool calls, ask once for executable code.
@@ -2592,7 +2594,7 @@ export class AICopilot {
         const retryRes = await this._callWithFailover(this.settings.provider, fixPrompt, []);
         if (this._userAborted || this._activeAbortController?.signal?.aborted) {
           this._hideThinking();
-          return { ok: false, aborted: true, explanation: null, code: null };
+          return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
         }
         if (retryRes && (retryRes.code || retryRes._toolCallsCount > 0)) {
           result = retryRes;
@@ -2606,15 +2608,33 @@ export class AICopilot {
 
         let finalCode = result.code;
         let finalExplanation = result.explanation || 'Đã tạo kịch bản dựng hình 3D:';
+        let executed = false;
+        let executionStatus = 'not_executed';
+        let executionError = null;
 
         if (this.settings.autoRunCode) {
-          let ran = await this.executeGeneratedCode(finalCode);
+          const ran = await this.executeGeneratedCode(finalCode);
           if (this._userAborted || this._activeAbortController?.signal?.aborted) {
             this._hideThinking();
-            return { ok: false, aborted: true, explanation: null, code: null };
+            return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
           }
-          // Tự sửa lỗi runtime 1 lượt nếu code không vi phạm bảo mật nhưng gặp lỗi JS/API
-          if (!ran && this._lastExecutionError && !this._lastExecutionError.blocked) {
+          if (ran) {
+            executed = true;
+            executionStatus = 'executed';
+          } else if (this._lastExecutionError?.blocked) {
+            this._hideThinking();
+            this._updateContextBadge();
+            return {
+              ok: false,
+              blocked: true,
+              error: this._lastExecutionError.message || 'Code blocked by security guard',
+              executed: false,
+              executionStatus: 'blocked',
+              explanation: null,
+              code: null,
+            };
+          } else if (this._lastExecutionError) {
+            // Tự sửa lỗi runtime 1 lượt nếu code không vi phạm bảo mật nhưng gặp lỗi JS/API
             this._updateThinkingStep(`🔧 <b>Auto-Repair</b>: Phát hiện lỗi (${this._escapeHTML(this._lastExecutionError.message)}). Đang nhờ AI tự sửa...`, 78);
             try {
               const errDetail = this._lastExecutionError.stack || this._lastExecutionError.message || 'Unknown error';
@@ -2626,21 +2646,50 @@ export class AICopilot {
               const repaired = await this._callWithFailover(this.settings.provider, repairPrompt, []);
               if (this._userAborted || this._activeAbortController?.signal?.aborted) {
                 this._hideThinking();
-                return { ok: false, aborted: true, explanation: null, code: null };
+                return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
               }
               if (repaired && repaired.code) {
                 const retryOk = await this.executeGeneratedCode(repaired.code);
+                if (this._userAborted || this._activeAbortController?.signal?.aborted) {
+                  this._hideThinking();
+                  return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+                }
                 if (retryOk) {
-                  ran = true;
+                  executed = true;
+                  executionStatus = 'repaired';
                   finalCode = repaired.code;
                   finalExplanation = (repaired.explanation || finalExplanation) + '\n\n*(✓ Đã tự động phát hiện và sửa lỗi thực thi cho bạn.)*';
+                } else if (this._lastExecutionError?.blocked) {
+                  this._hideThinking();
+                  this._updateContextBadge();
+                  return {
+                    ok: false,
+                    blocked: true,
+                    error: this._lastExecutionError.message || 'Repaired code blocked by security guard',
+                    executed: false,
+                    executionStatus: 'blocked',
+                    explanation: null,
+                    code: null,
+                  };
+                } else {
+                  executionStatus = 'failed';
+                  executionError = this._lastExecutionError?.message || 'Repaired code execution failed';
                 }
+              } else {
+                executionStatus = 'failed';
+                executionError = this._lastExecutionError?.message || 'Auto-repair produced no executable code';
               }
-            } catch (_) {}
+            } catch (repairErr) {
+              executionStatus = 'failed';
+              executionError = repairErr?.message || this._lastExecutionError?.message || 'Auto-repair failed';
+            }
+          } else {
+            executionStatus = 'failed';
+            executionError = 'Code execution failed';
           }
 
           // Auto-fit 4K shadow frustum for hero builds so architectural/medium scenes never suffer clipped shadows
-          if (ran && typeof window !== 'undefined') {
+          if (executed && typeof window !== 'undefined') {
             this._lastHeroPrompt = effectivePrompt;
             this._lastHeroImages = currentImages;
             try {
@@ -2661,7 +2710,7 @@ export class AICopilot {
                 });
                 if (this._userAborted || this._activeAbortController?.signal?.aborted) {
                   this._hideThinking();
-                  return { ok: false, aborted: true, explanation: null, code: null };
+                  return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
                 }
                 if (refined?.ok && refined.code) {
                   finalCode = refined.code;
@@ -2683,7 +2732,7 @@ export class AICopilot {
 
         if (this._userAborted || this._activeAbortController?.signal?.aborted) {
           this._hideThinking();
-          return { ok: false, aborted: true, explanation: null, code: null };
+          return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
         }
 
         // Bảo đảm nếu người dùng hỏi "hướng dẫn / từng bước" mà AI trả code dựng khối mà quên gọi studio.tutor.guideSteps -> tự chạy walkthrough
@@ -2704,12 +2753,17 @@ export class AICopilot {
           }
         }
 
-        this._updateThinkingStep(`🎨 <b>Step 4/4</b>: Hoàn tất lưới, vật liệu PBR & đồng bộ Outliner!`, 100);
+        const step4Msg = executed
+          ? '🎨 <b>Step 4/4</b>: Hoàn tất lưới, vật liệu PBR & đồng bộ Outliner!'
+          : (executionStatus === 'not_executed'
+            ? '📝 <b>Step 4/4</b>: Đã tạo mã 3D (chưa tự động thực thi).'
+            : '⚠️ <b>Step 4/4</b>: Mã 3D chưa thực thi được trong Viewport.');
+        this._updateThinkingStep(step4Msg, 100);
         await new Promise(r => setTimeout(r, 350));
         this._hideThinking();
 
         if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-          return { ok: false, aborted: true, explanation: null, code: null };
+          return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
         }
 
         this._addBotMessage(finalExplanation, finalCode);
@@ -2726,15 +2780,22 @@ export class AICopilot {
           if (shortVoice) tutorInst.speak(shortVoice);
         }
 
-        // Record assistant turn in context history
-        this.conversationContext.turns.push({
-          role: 'assistant',
-          text: finalExplanation || '',
-          code: finalCode,
-          timestamp: Date.now()
-        });
+        if (executionStatus === 'not_executed' || executionStatus === 'executed' || executionStatus === 'repaired') {
+          commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
+            text: finalExplanation || '',
+            code: finalCode,
+            executed,
+          });
+        }
         this._updateContextBadge();
-        return { ok: true, explanation: finalExplanation, code: finalCode };
+        return {
+          ok: true,
+          explanation: finalExplanation,
+          code: finalCode,
+          executed,
+          executionStatus,
+          ...(executionError ? { executionError } : {}),
+        };
       }
 
       if (result && result.explanation) {
@@ -2747,26 +2808,31 @@ export class AICopilot {
           }
         }
         this._addBotMessage(result.explanation);
-        this.conversationContext.turns.push({
-          role: 'assistant',
+        commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
           text: result.explanation,
           code: null,
-          timestamp: Date.now()
         });
         this._updateContextBadge();
-        return { ok: true, explanation: result.explanation, code: null };
+        return {
+          ok: true,
+          explanation: result.explanation,
+          code: null,
+          executed: false,
+          executionStatus: 'not_executed',
+          toolCommitId: result.toolCommitId,
+        };
       }
 
       this._hideThinking();
       const emptyMsg = 'AI chưa tạo được mã cho yêu cầu này. Hãy thử mô tả chi tiết hơn.';
       this._addBotMessage(emptyMsg);
       this._updateContextBadge();
-      return { ok: false, error: emptyMsg, explanation: emptyMsg, code: null };
+      return { ok: false, error: emptyMsg, explanation: emptyMsg, code: null, executed: false, executionStatus: 'not_executed' };
     } catch (err) {
       if (this._userAborted || this._activeAbortController?.signal?.aborted) {
         this._hideThinking();
         this._addBotMessage('⏹ Đã dừng tạo phản hồi AI theo yêu cầu của bạn.');
-        return { ok: false, aborted: true, error: 'Aborted by user', explanation: null, code: null };
+        return { ok: false, aborted: true, error: 'Aborted by user', explanation: null, code: null, executed: false, executionStatus: 'aborted' };
       }
       // Fallback 1: Nếu là câu hỏi hướng dẫn -> tự động kích hoạt Giáo viên AI Nội bộ đa bước (không bao giờ chết ở 502)
       const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
@@ -2779,7 +2845,7 @@ export class AICopilot {
             this._addBotMessage(
               `⚡ Cloud AI tạm bận (${err.message || 'timeout'}), mình đã tự kích hoạt **Giáo viên AI 1-1 Nội bộ** để hướng dẫn đầy đủ ${localCoach.steps?.length || 1} bước ngay trên màn hình!`
             );
-            return { ok: true, fallback: 'stem-local', explanation: localCoach.title, code: null };
+            return { ok: true, fallback: 'stem-local', explanation: localCoach.title, code: null, executed: false, executionStatus: 'not_executed' };
           }
         } catch (_) {}
       }
@@ -2787,15 +2853,49 @@ export class AICopilot {
       // Fallback 2: Nếu là yêu cầu dựng hình 3D -> chạy bộ dựng hình Procedural nội bộ thay vì màn hình lỗi cụt
       const localPlan = this._buildLocalProceduralFallback(effectivePrompt);
       if (localPlan && localPlan.code) {
-        const ranLocal = this.settings.autoRunCode ? await this.executeGeneratedCode(localPlan.code) : true;
+        if (!this.settings.autoRunCode) {
+          this._hideThinking();
+          this._addBotMessage(
+            `⚡ Cloud AI tạm gián đoạn (${err.message || 'máy chủ bận'}), Copilot đã đề xuất mã **dựng 3D nội bộ** (chưa tự động thực thi):\n\n${localPlan.explanation}`,
+            localPlan.code
+          );
+          this._updateContextBadge();
+          return {
+            ok: true,
+            fallback: 'local-3d',
+            explanation: localPlan.explanation,
+            code: localPlan.code,
+            executed: false,
+            executionStatus: 'not_executed',
+          };
+        }
+
+        const ranLocal = await this.executeGeneratedCode(localPlan.code);
+        if (this._userAborted || this._activeAbortController?.signal?.aborted) {
+          this._hideThinking();
+          this._addBotMessage('⏹ Đã dừng tạo phản hồi AI theo yêu cầu của bạn.');
+          return { ok: false, aborted: true, explanation: null, code: null, executed: false, executionStatus: 'aborted' };
+        }
         this._hideThinking();
         if (ranLocal) {
           this._addBotMessage(
             `⚡ Cloud AI tạm gián đoạn (${err.message || 'máy chủ bận'}), Copilot đã dùng **bộ dựng 3D nội bộ** cho bạn:\n\n${localPlan.explanation}`,
             localPlan.code
           );
+          commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
+            text: localPlan.explanation,
+            code: localPlan.code,
+            executed: true,
+          });
           this._updateContextBadge();
-          return { ok: true, fallback: 'local-3d', explanation: localPlan.explanation, code: localPlan.code };
+          return {
+            ok: true,
+            fallback: 'local-3d',
+            explanation: localPlan.explanation,
+            code: localPlan.code,
+            executed: true,
+            executionStatus: 'executed',
+          };
         }
       }
 
@@ -2805,7 +2905,14 @@ export class AICopilot {
         `❌ **Không thể tạo phản hồi AI**:\n\n> \`${err.message || 'Lỗi kết nối máy chủ AI'}\`\n\n` +
         `💡 Hãy thử lại sau vài giây hoặc mở **⚙️ Cài đặt** để chuyển sang model nhanh/ổn định như **gemini-3.5-flash-lite** hoặc **claude-sonnet-4-6**.`
       );
-      return { ok: false, error: err.message || 'AI request failed', explanation: null, code: null };
+      return {
+        ok: false,
+        error: this._lastExecutionError?.message || err.message || 'AI request failed',
+        explanation: null,
+        code: null,
+        executed: false,
+        executionStatus: this._lastExecutionError?.blocked ? 'blocked' : 'failed',
+      };
     } finally {
       this._destroyLiveStreamBubble();
       this._activeAbortController = null;
@@ -3520,26 +3627,12 @@ ${skillsSection}
   }
 
   _buildOpenAIMessages(userPrompt, images = []) {
-    const messages = [{ role: 'system', content: this._getSystemPrompt({ userPrompt, images }) }];
-    this.conversationContext.turns.slice(-6).forEach(turn => {
-      messages.push({
-        role: turn.role === 'assistant' ? 'assistant' : 'user',
-        content: turn.role === 'assistant' && turn.code
-          ? `${turn.text}\n\`\`\`javascript\n${turn.code}\n\`\`\``
-          : turn.text
-      });
+    return buildOpenAIMessageList({
+      systemPrompt: this._getSystemPrompt({ userPrompt, images }),
+      committedTurns: this.conversationContext.turns,
+      userPrompt,
+      images,
     });
-    if (images && images.length > 0) {
-      const parts = images.map(img => ({
-        type: 'image_url',
-        image_url: { url: img.dataUrl, detail: 'high' }
-      }));
-      parts.push({ type: 'text', text: userPrompt });
-      messages.push({ role: 'user', content: parts });
-    } else {
-      messages.push({ role: 'user', content: userPrompt });
-    }
-    return messages;
   }
 
   _modelForProvider(provider) {
