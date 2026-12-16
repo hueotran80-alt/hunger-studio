@@ -1,6 +1,6 @@
 /**
- * Deterministic SSE, HTTP loopback, and real SceneManager fixtures for Track 4.3.0.
- * Zero paid APIs, zero secrets, strict cleanup of sockets, timers, and DOM stubs.
+ * Deterministic SSE, HTTP loopback, native Anthropic fixtures, and real SceneManager fixtures.
+ * Zero paid APIs, zero secrets, strict cleanup of sockets, timers, and DOM/fetch globals.
  */
 import http from 'node:http';
 import * as THREE from 'three';
@@ -12,6 +12,7 @@ import { RapidStudio } from '../../js/scripting/rapid-api.js';
 import { StudioBridge } from '../../js/core/studio-bridge.js';
 import { AICopilot } from '../../js/ai/ai-copilot.js';
 import { withDomStubs } from './test_helpers.mjs';
+import { FixtureContractError, UnexpectedExternalFetchError } from './track430_harness.mjs';
 
 const encoder = new TextEncoder();
 
@@ -39,6 +40,86 @@ export function createBarrier() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+export async function waitSettledWithin(promise, windowMs) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise.then(
+        (value) => ({ status: 'resolved', value }),
+        (error) => ({ status: 'rejected', error }),
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'pending' }), windowMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+/**
+ * Validates and builds authentic Anthropic Messages API SSE event chunks.
+ * Rejects any contamination from OpenAI `choices[]`, missing `text_delta`, or invalid event ordering.
+ */
+export function buildAnthropicSseChunks(events) {
+  return events.map((ev) => `event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`);
+}
+
+export function assertNativeAnthropicEvents(
+  events,
+  { requireTextDelta = false, requireMessageStop = false, allowedOrder = null } = {},
+) {
+  if (!Array.isArray(events) || events.length === 0) {
+    throw new FixtureContractError('Anthropic fixture must be a non-empty event list');
+  }
+  const seenNames = [];
+  let sawTextDelta = false;
+  let sawMessageStop = false;
+  const serializedAll = JSON.stringify(events);
+  if (/["']choices["']/.test(serializedAll)) {
+    throw new FixtureContractError('Anthropic fixture must never contain OpenAI "choices" payload');
+  }
+
+  for (const ev of events) {
+    if (!ev || typeof ev.event !== 'string' || !ev.data || typeof ev.data !== 'object') {
+      throw new FixtureContractError('Malformed Anthropic SSE event entry');
+    }
+    if (ev.data.delta && 'content' in ev.data.delta && !('text' in ev.data.delta)) {
+      throw new FixtureContractError('Anthropic fixture must use delta.text, never OpenAI delta.content');
+    }
+    seenNames.push(ev.event);
+    if (ev.event === 'content_block_delta') {
+      if (ev.data?.type === 'content_block_delta' && ev.data?.delta?.type === 'text_delta' && typeof ev.data.delta.text === 'string') {
+        sawTextDelta = true;
+      }
+    }
+    if (ev.event === 'message_stop') {
+      sawMessageStop = true;
+    }
+  }
+
+  if (requireTextDelta && !sawTextDelta) {
+    throw new FixtureContractError('Anthropic fixture requires native content_block_delta/text_delta event');
+  }
+  if (requireMessageStop && !sawMessageStop) {
+    throw new FixtureContractError('Anthropic fixture requires native message_stop event');
+  }
+  if (seenNames[0] !== 'message_start') {
+    throw new FixtureContractError(`Anthropic stream must begin with message_start, got "${seenNames[0]}"`);
+  }
+  if (Array.isArray(allowedOrder)) {
+    let cursor = 0;
+    for (const reqEv of allowedOrder) {
+      const idx = seenNames.indexOf(reqEv, cursor);
+      if (idx === -1) {
+        throw new FixtureContractError(`Anthropic fixture missing ordered event "${reqEv}" after index ${cursor}`);
+      }
+      cursor = idx + 1;
+    }
+  }
+  return seenNames;
 }
 
 export async function startSseLoopbackServer(handler) {
@@ -220,16 +301,15 @@ export async function createRealSceneHost({ withCube = true } = {}) {
 }
 
 /**
- * Creates a real AICopilot instance without DOM mount, preserving real
+ * Creates a real AICopilot instance (or subclass) without DOM mount, preserving real
  * _callProxyAPI, sendPrompt, handleUserSubmit, stopGeneration, and executeGeneratedCode.
  */
-export function createDomlessCopilot({ autoRunCode = false } = {}) {
+export function createDomlessCopilot({ autoRunCode = false, CopilotClass = AICopilot } = {}) {
   const origFetch = globalThis.fetch;
-  // Suppress _loadSettings()'s 1500ms /api/config background poll timer during headless test construction.
   globalThis.fetch = undefined;
   let copilot;
   try {
-    copilot = new AICopilot({ container: null });
+    copilot = new CopilotClass({ container: null });
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -254,16 +334,46 @@ export function createDomlessCopilot({ autoRunCode = false } = {}) {
 }
 
 /**
- * Routes Copilot /api/ai/chat fetches to a local HTTP loopback server URL
- * while keeping real fetch, AbortController, Headers, and ReadableStream intact.
+ * Routes Copilot /api/ai/chat fetches to local HTTP loopback while strictly blocking unexpected
+ * outbound network calls (and optionally observing worker `file:` fetches).
  */
-export async function withLoopbackFetch(baseUrl, fn) {
+export async function withLoopbackFetch(baseUrl, fn, { allowWorkerFileFetch = false, onWorkerFetchAttempt = null } = {}) {
   const origFetch = globalThis.fetch;
   const origWindow = globalThis.window;
-  globalThis.fetch = (url, init) => {
+  globalThis.fetch = async (url, init) => {
     const raw = String(url);
-    const target = raw.startsWith('/') ? `${baseUrl}${raw}` : raw;
-    return origFetch(target, init);
+    if (raw.startsWith('/')) {
+      return origFetch(`${baseUrl}${raw}`, init);
+    }
+    if (raw.startsWith(baseUrl)) {
+      return origFetch(raw, init);
+    }
+    if (allowWorkerFileFetch && raw.startsWith('file:')) {
+      const parsed = new URL(raw);
+      try {
+        const res = await origFetch(raw, init);
+        onWorkerFetchAttempt?.({
+          url: raw,
+          protocol: parsed.protocol,
+          pathname: parsed.pathname,
+          status: res.status,
+          errName: null,
+          errMessage: null,
+        });
+        return res;
+      } catch (err) {
+        onWorkerFetchAttempt?.({
+          url: raw,
+          protocol: parsed.protocol,
+          pathname: parsed.pathname,
+          status: null,
+          errName: err?.name || null,
+          errMessage: err?.message || String(err),
+        });
+        throw err;
+      }
+    }
+    throw new UnexpectedExternalFetchError(raw);
   };
   if (typeof globalThis.window === 'undefined') {
     globalThis.window = { location: { origin: baseUrl } };

@@ -1,162 +1,259 @@
 /**
- * Track 4.3.0 Characterization Probes (Part A): WHATWG SSE Framing.
- * Split from probes_track430_sse_chat.mjs to keep every file <= 500 lines.
+ * Track 4.3.0.1 Characterization Probes (Part A): WHATWG SSE Framing.
+ * Supports dependency injection via createTrack430FramingProbes(deps) for mutation testing.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseOpenAiSseStream } from '../../js/ai/sse-stream-parser.js';
-import { defineProbe } from './probe_runner.mjs';
 import { ROOT } from './test_helpers.mjs';
 import { makeChunkedStream, makeByteStream } from './fixtures_track430_sse.mjs';
+import {
+  defineTrack430Probe,
+  createCharacterizedFailure,
+  strictExpectedMatch,
+} from './track430_harness.mjs';
 
-export const TRACK430_FRAMING_PROBES = [
-  defineProbe({
-    id: 'SSE-FRM-01',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: false,
-    async run() {
-      const text = 'Xin chào thế giới Tiếng Việt 🚀✨🧩';
-      const payload = `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`;
-      const deltas = [];
-      const res = await parseOpenAiSseStream(makeByteStream(payload), {
-        onTextDelta: (d) => deltas.push(d),
-      });
-      assert.equal(res.rawText, text);
-      assert.equal(deltas.join(''), text);
-    },
-  }),
+export function createTrack430FramingProbes(deps = {}) {
+  const parseStream = deps.parseOpenAiSseStream || parseOpenAiSseStream;
+  const readFile = deps.readFileSync || ((p, enc) => fs.readFileSync(p, enc));
 
-  defineProbe({
-    id: 'SSE-FRM-02',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: false,
-    async run() {
-      const chunks = [
-        ': keepalive comment\r\n',
-        'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"A"}}]}\r',
-        '\ndata: {"choices":[{"delta":{"content":"B"}}]}\n',
-        '\ndata: {"choices":[{"delta":{"content":"C"}}]}\n\ndata: {"choices":[{"delta":{"content":"D"}}]}\n\ndata: [DONE]\r\n\r\n',
-      ];
-      const deltas = [];
-      let seenModel = null;
-      const res = await parseOpenAiSseStream(makeChunkedStream(chunks), {
-        onTextDelta: (d) => deltas.push(d),
-        onModel: (m) => { seenModel = m; },
-      });
-      assert.equal(res.rawText, 'ABCD');
-      assert.deepEqual(deltas, ['A', 'B', 'C', 'D']);
-      assert.equal(seenModel, 'gpt-4o-mini');
-    },
-  }),
+  return [
+    defineTrack430Probe({
+      id: 'SSE-FRM-01',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'runtime',
+      expectRed: false,
+      async run() {
+        const text = 'Xin chào thế giới Tiếng Việt 🚀✨🧩';
+        const payload = `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`;
+        const deltas = [];
+        const res = await parseStream(makeByteStream(payload), {
+          onTextDelta: (d) => deltas.push(d),
+        });
+        assert.equal(res.rawText, text);
+        assert.equal(deltas.join(''), text);
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-03',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: true,
-    expectedFailureMatch: /CR-only delimiter dropped/,
-    async run() {
-      const crOnly = 'data: {"choices":[{"delta":{"content":"CR_A"}}]}\rdata: {"choices":[{"delta":{"content":"CR_B"}}]}\rdata: [DONE]\r';
-      const res = await parseOpenAiSseStream(makeChunkedStream([crOnly]));
-      assert.equal(res.rawText, 'CR_ACR_B', `CR-only delimiter dropped SSE payload (got "${res.rawText}")`);
-    },
-  }),
+    defineTrack430Probe({
+      id: 'SSE-FRM-02',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: false,
+      async run() {
+        const chunks = [
+          ': keepalive comment\r\n',
+          'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"A"}}]}\r',
+          '\ndata: {"choices":[{"delta":{"content":"B"}}]}\n',
+          '\ndata: {"choices":[{"delta":{"content":"C"}}]}\n\ndata: {"choices":[{"delta":{"content":"D"}}]}\n\ndata: [DONE]\r\n\r\n',
+        ];
+        const deltas = [];
+        let seenModel = null;
+        const res = await parseStream(makeChunkedStream(chunks), {
+          onTextDelta: (d) => deltas.push(d),
+          onModel: (m) => { seenModel = m; },
+        });
+        assert.equal(res.rawText, 'ABCD');
+        assert.deepEqual(deltas, ['A', 'B', 'C', 'D']);
+        assert.equal(seenModel, 'gpt-4o-mini');
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-04',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: true,
-    expectedFailureMatch: /multiline data event dropped/,
-    async run() {
-      // Valid JSON once the two `data:` lines are joined with `\n` per WHATWG SSE spec.
-      const multiline = 'data: {"choices":[{"delta":\ndata: {"content":"MultiLineOK"}}]}\n\ndata: [DONE]\n\n';
-      assert.equal(JSON.parse('{"choices":[{"delta":\n{"content":"MultiLineOK"}}]}').choices[0].delta.content, 'MultiLineOK');
-      const res = await parseOpenAiSseStream(makeChunkedStream([multiline]));
-      assert.equal(res.rawText, 'MultiLineOK', `multiline data event dropped (got "${res.rawText}")`);
-    },
-  }),
+    defineTrack430Probe({
+      id: 'SSE-FRM-03',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: true,
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-03', 'cr_only_delimiter_dropped'),
+      async run() {
+        const crOnly = 'data: {"choices":[{"delta":{"content":"CR_A"}}]}\rdata: {"choices":[{"delta":{"content":"CR_B"}}]}\rdata: [DONE]\r';
+        const res = await parseStream(makeChunkedStream([crOnly]));
+        if (res.rawText !== 'CR_ACR_B') {
+          throw createCharacterizedFailure({
+            probeId: 'SSE-FRM-03',
+            kind: 'cr_only_delimiter_dropped',
+            message: `CR-only delimiter dropped SSE payload (got "${res.rawText}")`,
+            actual: res.rawText,
+            expected: 'CR_ACR_B',
+          });
+        }
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-05a',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: false,
-    async run() {
-      const enc = new TextEncoder();
-      const body = enc.encode('data: {"choices":[{"delta":{"content":"BYTE_BOM"}}]}\n\ndata: [DONE]\n\n');
-      const withBom = new Uint8Array([0xEF, 0xBB, 0xBF, ...body]);
-      const res = await parseOpenAiSseStream(makeChunkedStream([withBom]));
-      assert.equal(res.rawText, 'BYTE_BOM');
-    },
-  }),
+    defineTrack430Probe({
+      id: 'SSE-FRM-04',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: true,
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-04', 'multiline_data_dropped'),
+      async run() {
+        const multiline = 'data: {"choices":[{"delta":\ndata: {"content":"MultiLineOK"}}]}\n\ndata: [DONE]\n\n';
+        assert.equal(JSON.parse('{"choices":[{"delta":\n{"content":"MultiLineOK"}}]}').choices[0].delta.content, 'MultiLineOK');
+        const res = await parseStream(makeChunkedStream([multiline]));
+        if (res.rawText !== 'MultiLineOK') {
+          throw createCharacterizedFailure({
+            probeId: 'SSE-FRM-04',
+            kind: 'multiline_data_dropped',
+            message: `multiline data event dropped (got "${res.rawText}")`,
+            actual: res.rawText,
+            expected: 'MultiLineOK',
+          });
+        }
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-05b',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: true,
-    expectedFailureMatch: /string BOM broke first SSE line/,
-    async run() {
-      async function* strGen() {
-        yield '\uFEFFdata: {"choices":[{"delta":{"content":"STR_BOM"}}]}\n\ndata: [DONE]\n\n';
-      }
-      const res = await parseOpenAiSseStream(strGen());
-      assert.equal(res.rawText, 'STR_BOM', `string BOM broke first SSE line (got "${res.rawText}")`);
-    },
-  }),
+    defineTrack430Probe({
+      id: 'SSE-FRM-05a',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: false,
+      async run() {
+        const enc = new TextEncoder();
+        const body = enc.encode('data: {"choices":[{"delta":{"content":"BYTE_BOM"}}]}\n\ndata: [DONE]\n\n');
+        const withBom = new Uint8Array([0xEF, 0xBB, 0xBF, ...body]);
+        const res = await parseStream(makeChunkedStream([withBom]));
+        assert.equal(res.rawText, 'BYTE_BOM');
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-06',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: true,
-    expectedFailureMatch: /empty data: line ignored/,
-    async run() {
-      const payload = 'data: {"choices":[{"delta":\ndata:\ndata: {"content":"AfterEmpty"}}]}\n\ndata: [DONE]\n\n';
-      const res = await parseOpenAiSseStream(makeChunkedStream([payload]));
-      assert.equal(res.rawText, 'AfterEmpty', `empty data: line ignored (got "${res.rawText}")`);
-    },
-  }),
+    defineTrack430Probe({
+      id: 'SSE-FRM-05b',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: true,
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-05b', 'string_bom_broke_first_line'),
+      async run() {
+        async function* strGen() {
+          yield '\uFEFFdata: {"choices":[{"delta":{"content":"STR_BOM"}}]}\n\ndata: [DONE]\n\n';
+        }
+        const res = await parseStream(strGen());
+        if (res.rawText !== 'STR_BOM') {
+          throw createCharacterizedFailure({
+            probeId: 'SSE-FRM-05b',
+            kind: 'string_bom_broke_first_line',
+            message: `string BOM broke first SSE line (got "${res.rawText}")`,
+            actual: res.rawText,
+            expected: 'STR_BOM',
+          });
+        }
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-07',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: false,
-    async run() {
-      // Characterize current EOF-without-delimiter behavior + verify legacy fixture gap (read-only).
-      const noDelim = 'data: {"choices":[{"delta":{"content":"UNTERMINATED"}}]}';
-      const res = await parseOpenAiSseStream(makeChunkedStream([noDelim]));
-      assert.equal(res.rawText, 'UNTERMINATED', 'Current parser processes unterminated EOF buffer');
+    defineTrack430Probe({
+      id: 'SSE-FRM-06',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: true,
+      expectedFailureMatch: strictExpectedMatch('SSE-FRM-06', 'empty_data_multiline_dropped'),
+      async run() {
+        // Standalone empty `data:` lines must emit 0 deltas and must not throw.
+        const standaloneDeltas = [];
+        const emptyRes = await parseStream(makeChunkedStream(['data:\n\ndata:\n\ndata: [DONE]\n\n']), {
+          onTextDelta: (d) => standaloneDeltas.push(d),
+        });
+        assert.equal(standaloneDeltas.length, 0);
+        assert.equal(emptyRes.rawText, '');
 
-      const legacySrc = fs.readFileSync(path.join(ROOT, 'tests/test_wave_c_growth.mjs'), 'utf8');
-      assert.ok(
-        legacySrc.includes(String.raw`content":"<think>sup"}}]}\ndata: {"choices":[{"delta":{"con`),
-        'Expected legacy test_wave_c_growth.mjs fixture to still contain consecutive data: lines without \\n\\n',
-      );
-    },
-  }),
+        // Distinguishable observability gap: current API exposes JSON-parsed delta text only, not raw WHATWG event buffer newlines.
+        const payload = 'data: {"choices":[{"delta":\ndata:\ndata: {"content":"AfterEmpty"}}]}\n\ndata: [DONE]\n\n';
+        assert.equal(JSON.parse('{"choices":[{"delta":\n\n{"content":"AfterEmpty"}}]}').choices[0].delta.content, 'AfterEmpty');
+        const res = await parseStream(makeChunkedStream([payload]));
+        if (res.rawText !== 'AfterEmpty') {
+          throw createCharacterizedFailure({
+            probeId: 'SSE-FRM-06',
+            kind: 'empty_data_multiline_dropped',
+            message: `empty data: multiline block dropped (got "${res.rawText}")`,
+            actual: res.rawText,
+            expected: 'AfterEmpty',
+            details: {
+              observableGap: 'parseOpenAiSseStream exposes JSON-level rawText only; WHATWG empty-data newline preservation requires framing-level event output in 4.3.2',
+            },
+          });
+        }
+      },
+    }),
 
-  defineProbe({
-    id: 'SSE-FRM-08',
-    phase: '4.3.0',
-    category: 'sse_framing',
-    expectRed: true,
-    expectedFailureMatch: /unbounded SSE lineBuffer/,
-    async run() {
-      // Characterize absence of a line/buffer cap (do NOT claim memory bounded just because 1 MiB did not OOM).
-      const hugeNoNewline = `data: ${'x'.repeat(1024 * 1024)}`;
-      let threwLimit = false;
-      try {
-        await parseOpenAiSseStream(makeChunkedStream([hugeNoNewline]));
-      } catch (err) {
-        if (/limit|too large|max|overflow|buffer/i.test(err?.message || '')) threwLimit = true;
-      }
-      assert.equal(threwLimit, true, 'unbounded SSE lineBuffer accepted 1 MiB unterminated line without cap');
-    },
-  }),
-];
+    defineTrack430Probe({
+      id: 'SSE-FRM-07',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: false,
+      async run() {
+        const noDelim = 'data: {"choices":[{"delta":{"content":"UNTERMINATED"}}]}';
+        const res = await parseStream(makeChunkedStream([noDelim]));
+        assert.equal(res.rawText, 'UNTERMINATED', 'Current parser processes unterminated EOF buffer');
+
+        const legacySrc = readFile(path.join(ROOT, 'tests/test_wave_c_growth.mjs'), 'utf8');
+        assert.ok(
+          legacySrc.includes(String.raw`content":"<think>sup"}}]}\ndata: {"choices":[{"delta":{"con`),
+          'Expected legacy test_wave_c_growth.mjs fixture to still contain consecutive data: lines without \\n\\n',
+        );
+      },
+    }),
+
+    defineTrack430Probe({
+      id: 'SSE-FRM-08',
+      phase: '4.3.0',
+      suite: 'sse',
+      category: 'sse_framing',
+      classification: 'characterization-only',
+      expectRed: true,
+      expectedFailureMatch: strictExpectedMatch(
+        'SSE-FRM-08',
+        'unbounded_sse_line',
+        (d) => d.controlBytes === 262144 && d.bytesFed === 1048576 && d.threwCap === false,
+      ),
+      async run() {
+        // Control precondition: valid 256 KiB payload MUST succeed cleanly before testing 1 MiB unterminated line.
+        const valid256KiB = 'a'.repeat(256 * 1024);
+        const validPayload = `data: ${JSON.stringify({ choices: [{ delta: { content: valid256KiB } }] })}\n\ndata: [DONE]\n\n`;
+        const res256 = await parseStream(makeChunkedStream([validPayload]));
+        assert.equal(res256.rawText.length, valid256KiB.length, '256 KiB valid payload precondition failed');
+
+        // Run 1 MiB unterminated line WITHOUT catching unexpected TypeError/runtime crashes.
+        const hugeNoNewline = `data: ${'x'.repeat(1024 * 1024)}`;
+        let threwExplicitCap = false;
+        try {
+          await parseStream(makeChunkedStream([hugeNoNewline]));
+        } catch (err) {
+          if (err && (err.code === 'E_SSE_LINE_TOO_LARGE' || err.name === 'MaxBufferError')) {
+            threwExplicitCap = true;
+            return;
+          }
+          throw err;
+        }
+        throw createCharacterizedFailure({
+          probeId: 'SSE-FRM-08',
+          kind: 'unbounded_sse_line',
+          message: 'unbounded SSE lineBuffer accepted 1 MiB unterminated line without explicit cap',
+          actual: { threwCap: threwExplicitCap, bytesFed: 1024 * 1024 },
+          expected: { threwCap: true },
+          details: {
+            controlBytes: valid256KiB.length,
+            bytesFed: 1024 * 1024,
+            threwCap: false,
+          },
+        });
+      },
+    }),
+  ];
+}
+
+export const TRACK430_FRAMING_PROBES = createTrack430FramingProbes();
