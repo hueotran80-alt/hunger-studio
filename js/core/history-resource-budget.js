@@ -27,6 +27,13 @@ export function visitGeometrySnapshotBuffers(command, visit) {
   for (const geometry of commandGeometrySnapshots(command)) visitGeometryHistoryBuffers(geometry, visit);
 }
 
+// Eviction and liveness use flat holders. A material edit owns both replay
+// faces but does not retain a snapshot of viewport shading or mesh geometry.
+export function materialHistoryResources(sm, before, after) {
+  const holders = { oldMaterials: before.flat().filter(Boolean), newMaterials: after.flat().filter(Boolean) };
+  return { ...holders, visitRetainedResources: visit => visitObjectHistoryResources(sm, holders, visit) };
+}
+
 export function visitObjectHistoryResources(sm, command, visit, states = []) {
   const nodes = new Set();
   const geometries = new Set();
@@ -108,6 +115,8 @@ export function visitObjectHistoryResources(sm, command, visit, states = []) {
     visit(track, snapshotBytes(keys));
   };
   sm._forEachCommandSubjectNode(command, node);
+  for (const value of command.oldMaterials || []) material(value);
+  for (const value of command.newMaterials || []) material(value);
   for (const track of command.timelineTracks || []) trackSnapshot(track);
   for (const entry of command.entries || []) {
     for (const track of entry.timelineTracks || []) trackSnapshot(track);

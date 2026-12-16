@@ -8,7 +8,7 @@ import { normalizeTxMode } from '../core/mutation-guard.js';
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-  'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT', 'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
+  'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT', 'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
 ]);
 
 export class AgentError extends Error {

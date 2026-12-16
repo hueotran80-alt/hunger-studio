@@ -166,20 +166,17 @@ export async function invokeBridgeDoCommand(body, opts = {}) {
   const hub = opts.hub || new StudioBridgeHub({ blockConcurrencyWhile() {} }, { STUDIO_BRIDGE_TOKEN: token });
   if (!opts.hub) {
     const customSend = opts.onSend;
-    hub.sockets.add({
+    const socket = {
       readyState: 1,
       send(raw) {
         const msg = JSON.parse(raw);
         dispatched.push(msg);
         if (customSend) { customSend(msg, hub); return; }
-        const pending = hub.pending.get(String(msg.id));
-        if (pending) {
-          clearTimeout(pending.timer);
-          hub.pending.delete(String(msg.id));
-          pending.resolve({ id: msg.id, ok: true });
-        }
+        // Reply through the real socket handler; the DO owns settlement and cleanup.
+        hub._handleBrowserMessage(socket, JSON.stringify({ id: msg.id, ok: true }));
       },
-    });
+    };
+    hub.sockets.add(socket);
   }
   const url = new URL(`https://bridge.internal/command?session=default&token=${token}`);
   const res = await hub._handleCommand(new Request(url, {

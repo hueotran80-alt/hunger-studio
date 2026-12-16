@@ -415,7 +415,14 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
 
     def test_mcp_tool_request_and_contract(self):
         fake = types.ModuleType('mcp.server.mcpserver')
-        fake.MCPServer = lambda name: types.SimpleNamespace(tool=lambda: lambda fn: fn)
+        class FakeMCPServer:
+            def __init__(self, name):
+                self.name = name
+
+            def tool(self):
+                return lambda fn: fn
+
+        fake.MCPServer = FakeMCPServer
         with patch.dict(sys.modules, {'mcp': types.ModuleType('mcp'), 'mcp.server': types.ModuleType('mcp.server'),
                                      'mcp.server.mcpserver': fake}):
             mcp = load_module('agent_test_mcp', 'studio_mcp.py')

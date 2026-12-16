@@ -15,6 +15,13 @@ import inspect
 import json
 import uuid
 import base64
+import struct
+import re
+import tempfile
+import threading
+import time
+from contextvars import ContextVar
+from functools import partial
 import urllib.request
 import urllib.error
 
@@ -104,7 +111,49 @@ def get_tool_timeout_ms(name_or_method: str, requested_ms=None) -> int:
     return max(1000, min(max_ms, val))
 
 
-mcp = MCPServer("hunger-studio")
+# AnyIO copies the context into the blocking HTTP worker. Keep transport
+# metadata out of the public tool schema and isolated across concurrent calls.
+_export_context = ContextVar("export_context", default=None)
+
+
+class _StudioMCPServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if name != "studio_export_model":
+            return await super().call_tool(name, arguments, context)
+
+        # Validate the original JSON, before the SDK parses numeric strings and
+        # drops extra fields. Keep the SDK's str success shape for existing clients.
+        from anyio import CancelScope, get_cancelled_exc_class, to_thread
+        from mcp.types import CallToolResult
+        props = MCP_TOOL_MAP[name]["inputSchema"]["properties"]
+        # MCPServer passes params.arguments or {}. Distinguish explicit JSON
+        # null from omission using the SDK's original validated request params.
+        params = getattr(context, "_input_params", None)
+        explicit_null = (params is not None and "arguments" in params.model_fields_set
+                         and params.arguments is None)
+        if explicit_null or not isinstance(arguments, dict) or arguments.keys() - props.keys():
+            text = _ExportFailure("E_INVALID_ARG", "Expected supported export arguments.")
+        else:
+            request_id, stopped = uuid.uuid4().hex, threading.Event()
+            token = _export_context.set((request_id, stopped))
+            try:
+                text = await to_thread.run_sync(partial(studio_export_model, **arguments), abandon_on_cancel=True)
+            except get_cancelled_exc_class():
+                stopped.set()
+                with CancelScope(shield=True):
+                    await to_thread.run_sync(partial(_request, "/api/export/cancel",
+                                                     {"requestId": request_id}, timeout_s=2))
+                raise
+            finally:
+                _export_context.reset(token)
+        failed = isinstance(text, _ExportFailure)
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)], isError=failed,
+            structuredContent=None if failed else {"result": text},
+        )
+
+
+mcp = _StudioMCPServer("hunger-studio")
 
 
 def _get_studio_token() -> str:
@@ -121,17 +170,15 @@ def _get_studio_token() -> str:
     return ""
 
 
-def _resolve_safe_save_path(save_path: str, default_name: str) -> str:
-    exports_dir = os.path.realpath(os.path.join(WORKSPACE_ROOT, "exports"))
+def _resolve_safe_save_path(save_path: str, default_name: str, *, create_parent=True) -> str:
     if not save_path:
-        os.makedirs(exports_dir, exist_ok=True)
-        return os.path.join(exports_dir, os.path.basename(default_name))
+        save_path = os.path.join("exports", os.path.basename(default_name))
     candidate = save_path if os.path.isabs(save_path) else os.path.join(WORKSPACE_ROOT, save_path)
     resolved = os.path.realpath(candidate)
     if resolved != WORKSPACE_ROOT and not resolved.startswith(WORKSPACE_ROOT + os.sep):
         raise ValueError(f"save_path must stay inside workspace root ({WORKSPACE_ROOT})")
     parent = os.path.dirname(resolved)
-    if parent:
+    if parent and create_parent:
         os.makedirs(parent, exist_ok=True)
     return resolved
 
@@ -149,17 +196,24 @@ def _request(endpoint: str, data=None, method="GET", timeout_s=120.0) -> dict:
         method = "POST"
 
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    eff_timeout = max(5.0, min(125.0, float(timeout_s or 120.0)))
+    eff_timeout = max(1.0 if endpoint == "/api/export/cancel" else 5.0, min(125.0, float(timeout_s or 120.0)))
     try:
         with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err_text = e.read().decode("utf-8")
+        err_text = e.read().decode("utf-8", errors="replace")
         try:
-            return json.loads(err_text)
+            result = json.loads(err_text)
         except Exception:
-            return {"success": False, "error": f"HTTP {e.code}: {err_text}"}
+            result = {"success": False, "error": f"HTTP {e.code}: {err_text}"}
+        if endpoint == "/api/export" and isinstance(result, dict):
+            result["success"] = False
+            if e.code in (408, 504):
+                result.setdefault("code", "E_TIMEOUT")
+        return result
     except Exception as e:
+        if endpoint == "/api/export" and isinstance(getattr(e, "reason", e), TimeoutError):
+            return {"success": False, "code": "E_TIMEOUT"}
         return {"success": False, "error": f"Connection error: {e}"}
 
 
@@ -442,6 +496,69 @@ def studio_capture_viewport(save_path: str = ""):
         )
     return f"Screenshot Error: {res.get('error')}"
 
+class _ExportFailure(str):
+    """Direct callers keep a string; MCP never infers failure from text."""
+    def __new__(cls, code, message=None):
+        if not isinstance(code, str) or not re.fullmatch(r"E_[A-Z][A-Z0-9_]{0,47}", code):
+            code = "E_EXPORT"
+        reason = message or f"Model export failed ({code})."
+        return super().__new__(cls, _json_error(code, f"Export Error: {reason}"))
+
+
+def _validate_glb(data, stats):
+    """Check GLB framing and declared lengths before any file is staged."""
+    size = len(data)
+    if size < 24 or size % 4:
+        raise ValueError("Invalid GLB length")
+    if isinstance(stats, dict) and any(stats[k] != size for k in ("compressedBytes", "afterBytes") if k in stats):
+        raise ValueError("GLB size mismatch")
+    magic, version, length, json_size, kind = struct.unpack_from("<4sIII4s", data)
+    if (magic != b"glTF" or version != 2 or length != size or kind != b"JSON"
+            or not json_size or json_size % 4 or json_size > size - 20):
+        raise ValueError("Invalid GLB header")
+    doc = json.loads(data[20:20 + json_size].decode("utf-8"))
+    asset = doc.get("asset") if isinstance(doc, dict) else None
+    if not isinstance(asset, dict) or asset.get("version") != "2.0":
+        raise ValueError("Invalid glTF asset")
+    buffers = doc.get("buffers", [])
+    if not isinstance(buffers, list) or (buffers and not isinstance(buffers[0], dict)):
+        raise ValueError("Invalid glTF buffers")
+    first = buffers[0] if buffers else None
+    required = first.get("byteLength") if first is not None and "uri" not in first else 0
+    if type(required) is not int or required < 0:
+        raise ValueError("Invalid GLB buffer length")
+    binary = False
+    offset = 20 + json_size
+    while offset < size:
+        if size - offset < 8:
+            raise ValueError("Truncated GLB chunk")
+        length, kind = struct.unpack_from("<I4s", data, offset)
+        if length % 4 or length > size - offset - 8 or kind == b"JSON":
+            raise ValueError("Invalid GLB chunk")
+        if kind == b"BIN\x00":
+            if offset != 20 + json_size or not 0 <= length - required <= 3:
+                raise ValueError("Invalid BIN length")
+            binary = True
+        offset += 8 + length
+    if required and not binary:
+        raise ValueError("Missing BIN chunk")
+
+
+def _check_export_active(deadline):
+    # The MCP SDK runs synchronous tools in AnyIO workers. A cancelled
+    # HTTP wait may still finish; it must not publish its response.
+    active = _export_context.get()
+    if active and active[1].is_set():
+        raise InterruptedError("Export cancelled")
+    from anyio.from_thread import check_cancelled
+    try:
+        check_cancelled()
+    except RuntimeError:  # Direct Python API, not an AnyIO worker.
+        pass
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 @mcp.tool()
 def studio_export_model(
     format: str = "glb",
@@ -455,46 +572,52 @@ def studio_export_model(
     Supports optional GLB compression ('none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with webp_quality and max_texture_size.
     If save_path is provided, saves the file to disk.
     """
-    fmt = str(format or "glb").lower()
-    valid_formats = ["glb", "gltf", "obj", "stl", "ply", "json"]
-    if fmt not in valid_formats:
-        fmt = "glb"
-    comp = str(compression or "none").strip().lower() or "none"
-    valid_compressions = ("none", "quantize", "quantize_webp", "meshopt", "meshopt_webp")
-    if fmt == "glb" and comp not in valid_compressions:
-        return f"Export Error: Unsupported GLB compression '{comp}'. Supported: {', '.join(valid_compressions)}."
+    props = MCP_TOOL_MAP["studio_export_model"]["inputSchema"]["properties"]
+    fmt, comp = format, compression
+    if fmt not in props["format"]["enum"]:
+        return _ExportFailure("E_INVALID_ARG", "Unsupported export format.")
+    if comp not in props["compression"]["enum"] or (fmt != "glb" and comp != "none"):
+        return _ExportFailure("E_INVALID_ARG", "Unsupported compression for this format.")
+    if type(webp_quality) not in (int, float) or not 0 <= webp_quality <= 1:
+        return _ExportFailure("E_INVALID_ARG", "webp_quality must be between 0 and 1.")
+    if (type(max_texture_size) not in (int, float) or not 64 <= max_texture_size <= 4096
+            or int(max_texture_size) != max_texture_size):
+        return _ExportFailure("E_INVALID_ARG", "max_texture_size must be an integer between 64 and 4096.")
+    if not isinstance(save_path, str) or "\0" in save_path:
+        return _ExportFailure("E_INVALID_ARG", "Invalid save_path.")
     try:
-        target_path = _resolve_safe_save_path(save_path, f"model_export.{fmt}")
-    except ValueError as e:
-        return f"Export Error: {e}"
-    try:
-        quality = max(0.0, min(1.0, float(webp_quality)))
-    except (TypeError, ValueError):
-        quality = 0.85
-    try:
-        max_tex = max(64, int(max_texture_size))
-    except (TypeError, ValueError):
-        max_tex = 1024
+        target_path = _resolve_safe_save_path(save_path, f"model_export.{fmt}", create_parent=False)
+        if os.path.isdir(target_path):
+            return _ExportFailure("E_INVALID_ARG", "save_path must be a file.")
+    except (ValueError, OSError):
+        return _ExportFailure("E_INVALID_ARG", "Invalid workspace save_path.")
     t_ms = get_tool_timeout_ms("studio_export_model")
-    res = _request("/api/export", {
-        "format": fmt,
-        "compression": comp,
-        "webpQuality": quality,
-        "maxTextureSize": max_tex,
-        "timeoutMs": t_ms,
-        "requestId": uuid.uuid4().hex,
-    }, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
-    if res.get("success"):
-        content = res.get("content", "")
-        if res.get("isBase64"):
-            data = base64.b64decode(content)
-            with open(target_path, "wb") as f:
-                f.write(data)
-            size_kb = len(data) / 1024
-        else:
-            with open(target_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            size_kb = len(content.encode("utf-8")) / 1024
+    deadline = time.monotonic() + t_ms / 1000
+    try:
+        _check_export_active(deadline)
+        active = _export_context.get()
+        res = _request("/api/export", {
+            "format": fmt, "compression": comp, "webpQuality": webp_quality,
+            "maxTextureSize": int(max_texture_size), "timeoutMs": t_ms,
+            "requestId": active[0] if active else uuid.uuid4().hex,
+        }, timeout_s=t_ms / 1000)
+        _check_export_active(deadline)
+        if not isinstance(res, dict):
+            return _ExportFailure("E_EXPORT", "Invalid bridge response.")
+        if res.get("success") is not True or res.get("ok") is False or res.get("error"):
+            error = res.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            return _ExportFailure(code or res.get("code"))
+        content = res.get("content")
+        if (not isinstance(content, str) or not content or res.get("format", fmt) != fmt
+                or res.get("isBase64") is not (fmt == "glb")):
+            return _ExportFailure("E_EXPORT", "Invalid export payload.")
+        if fmt == "glb" and (len(content) % 4 or content.endswith("===")):
+            return _ExportFailure("E_EXPORT", "Invalid export payload.")
+        data = base64.b64decode(content, validate=True) if fmt == "glb" else content.encode("utf-8")
+        if fmt == "glb":
+            _validate_glb(data, res.get("compressionStats"))
+        size_kb = len(data) / 1024
         msg = f"Successfully exported {fmt.upper()} model ({size_kb:.1f} KB) to: {target_path}"
         stats = res.get("compressionStats")
         if isinstance(stats, dict) and stats:
@@ -516,8 +639,27 @@ def studio_export_model(
             if orig is not None and comp_bytes is not None:
                 details.append(f"{orig} -> {comp_bytes} B")
             msg += f" ({', '.join(details)})" if details else f" | compressionStats: {json.dumps(stats, ensure_ascii=False)}"
+        # Stage on the same filesystem. Only publish at the final liveness
+        # check, so cancellation or a failed write preserves any previous file.
+        _check_export_active(deadline)
+        parent = os.path.dirname(target_path)
+        os.makedirs(parent, exist_ok=True)
+        _check_export_active(deadline)
+        staged = tempfile.NamedTemporaryFile(dir=parent, delete=False)
+        try:
+            with staged:
+                _check_export_active(deadline)
+                staged.write(data)
+            _check_export_active(deadline)
+            os.replace(staged.name, target_path)
+        finally:
+            if os.path.exists(staged.name):
+                os.unlink(staged.name)
         return msg
-    return f"Export Error: {res.get('error')}"
+    except TimeoutError:
+        return _ExportFailure("E_TIMEOUT", "Export deadline exceeded.")
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return _ExportFailure("E_EXPORT", "Could not decode or save the exported model.")
 
 @mcp.tool()
 def studio_select_object(name: str) -> str:

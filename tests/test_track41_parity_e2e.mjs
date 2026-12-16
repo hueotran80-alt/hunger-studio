@@ -4,6 +4,7 @@
  * verifying 30-tool schema parity, live Chrome scene mutations, confirmation, undo/redo,
  * and >20s heavy call survival on /api/agent/call while /api/agent/proxy stays capped <= 20s.
  */
+import { verifyCancellation } from './track4/export-cancellation.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -311,6 +312,116 @@ try {
     assert.match(badDsl.result.content[0].text, /E_UNSUPPORTED|Modifiers|Error/i, `Modifiers in worker must fail explicitly: ${badDsl.result.content[0].text}`);
   });
 
+  await test('Track 4.2.9 live Chrome: Rapid color survives MatCap restore and Undo/Redo', async () => {
+    const state = await cdp.evalAsync(`(() => {
+      const sm = window.sceneManager, cap = window.matcapStudio;
+      const mesh = sm.findObjectByName('ParityBox');
+      if (!mesh?.material?.color || !cap || !window.studio) return null;
+      const before = mesh.material.color.getHexString();
+      cap.toggleMatCapMode(true);
+      try { window.studio.setColor(mesh, '#337799'); }
+      finally { cap.toggleMatCapMode(false); }
+      const edited = mesh.material.color.getHexString();
+      sm.undo();
+      const undo = mesh.material.color.getHexString();
+      sm.redo();
+      return { before, edited, undo, redo: mesh.material.color.getHexString() };
+    })()`);
+    assert.ok(state, 'Chrome material fixture unavailable');
+    assert.equal(state.edited, '337799');
+    assert.equal(state.undo, state.before);
+    assert.equal(state.redo, state.edited);
+  });
+
+  await test('Track 4.2.9H Chrome procedural PBR survives MatCap, Undo and Redo', async () => {
+    const state = await cdp.evalAsync(`(async () => {
+      const sm = window.sceneManager, cap = window.matcapStudio;
+      const mesh = sm.findObjectByName('ParityBox'), before = mesh.material;
+      cap.toggleMatCapMode(true);
+      const preview = mesh.material;
+      try {
+        await window.studio.applyProceduralPBR(mesh, { resolution: 64, pattern: 'noise' });
+        const edited = mesh.userData.__originalMaterial;
+        if (edited === before || !edited?.map || mesh.material !== preview) return false;
+        sm.undo();
+        if (mesh.userData.__originalMaterial !== before || mesh.material !== preview) return false;
+        sm.redo();
+        cap.toggleMatCapMode(false);
+        return mesh.material === edited;
+      } finally {
+        if (mesh.material === preview) cap.toggleMatCapMode(false);
+      }
+    })()`, 15000);
+    assert.equal(state, true);
+  });
+
+  await test('Track 4.2.9 real Chrome export through Edge DO/WS and Python stdio: GLB and structured invalid mode', async () => {
+    const session = 'track429-export';
+    const endpoint = new URL('/api/bridge/ws', edge.wsBaseUrl);
+    endpoint.searchParams.set('session', session);
+    endpoint.searchParams.set('token', TOKEN);
+    const edgeCall = async args => {
+      const response = await fetch(`${edge.baseUrl}/mcp?session=${session}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 429, method: 'tools/call',
+          params: { name: 'studio_export_model', arguments: args } }),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).result;
+    };
+    const badArgs = { format: 'glb', compression: 'draco' };
+    const invalid = [await edgeCall(badArgs),
+      (await pyMcp.callTool('studio_export_model', badArgs)).result];
+    for (const result of invalid) {
+      assert.equal(result?.isError, true);
+      const body = JSON.parse(result.content[0].text);
+      assert.equal(body.error.code, 'E_INVALID_ARG');
+    }
+    try {
+      const ready = await cdp.evalAsync(`new Promise((resolve, reject) => {
+        const ws = new WebSocket(${JSON.stringify(endpoint.href)});
+        window.__track429EdgeTestSocket = ws;
+        ws.onopen = () => ws.send(JSON.stringify({
+          type: 'client_register', role: 'browser', client: 'test', session: ${JSON.stringify(session)}
+        }));
+        ws.onerror = () => reject(new Error('Local Edge browser socket could not connect'));
+        ws.onmessage = async ({ data }) => {
+          const req = JSON.parse(data);
+          if (req.type === 'registered') return resolve(true);
+          if (req.type === 'pong') return;
+          const result = await window.studioBridge.handleRequest(req);
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id: req.id, ...result }));
+        };
+      })`, 10000);
+      assert.equal(ready, true);
+      const valid = await edgeCall({ format: 'glb', compression: 'meshopt' });
+      assert.notEqual(valid?.isError, true, valid?.content?.[0]?.text);
+      const out = JSON.parse(valid.content[0].text);
+      assert.equal(out.format, 'glb');
+      assert.equal(out.isBase64, true);
+      assert.ok(out.compressionStats?.rawBytes > 0);
+      const glb = Buffer.from(out.content, 'base64');
+      assert.equal(glb.toString('ascii', 0, 4), 'glTF');
+      assert.ok(glb.includes('EXT_meshopt_compression'));
+
+      const doc = JSON.parse(glb.toString('utf8', 20, 20 + glb.readUInt32LE(12)));
+      const normal = doc.materials.find(m => m.normalTexture)?.normalTexture;
+      const image = doc.images?.[doc.textures?.[normal?.index]?.source];
+      assert.ok(image?.mimeType === 'image/png' && doc.bufferViews[image.bufferView].byteLength > 0);
+      assert.equal(await cdp.evalAsync(`window.sceneManager.findObjectByName('ParityBox')
+        .material.normalMap.image.data instanceof Uint8Array`), true, 'live texture was replaced');
+
+      await verifyCancellation({ cdp, pyMcp, edgeCall, token: TOKEN,
+        url: `${edge.baseUrl}/mcp?session=${session}` });
+    } finally {
+      await cdp.evalAsync(`(() => {
+        window.__track429EdgeTestSocket?.close();
+        delete window.__track429EdgeTestSocket;
+      })()`);
+    }
+  });
+
   await test('AUD-AGT-09 proof: /api/agent/call survives >20s heavy task in Chrome while /api/agent/proxy stays <= 20s', async () => {
     await cdp.evalAsync(`(() => {
       window.commandRegistry.registerTool({
@@ -350,7 +461,8 @@ try {
   });
 
   assert.equal(cdp.pageErrors.length, 0, `Unexpected Chrome page errors: ${cdp.pageErrors.join(' | ')}`);
-  console.log(`\nALL ${passed} TRACK 4.1.5 E2E PARITY CHECKS PASSED`);
+  assert.equal(process.exitCode || 0, 0, 'One or more MCP parity checks failed');
+  console.log(`\nALL ${passed} TRACK 4 E2E PARITY CHECKS PASSED`);
 } finally {
   slowUpstream?.close?.();
   if (mcpProc && !mcpProc.killed) mcpProc.kill('SIGTERM');

@@ -18,6 +18,7 @@ import {
   RequestIdempotencyStore,
   computePayloadFingerprint,
 } from './execution-lifecycle.js';
+import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { createMutationGuard } from './mutation-guard.js';
 
 export function safeJsonSerialize(value, maxDepth = 6) {
@@ -621,6 +622,7 @@ export class StudioBridge {
                 caller: 'bridge',
                 confirmed: Boolean(req.confirm),
                 timeoutMs,
+                deadlineAtMs: execCtx.deadlineAtMs,
                 signal: execCtx.signal,
                 requestId: execCtx.requestId,
                 guard: mutationGuard.guard,
@@ -632,6 +634,10 @@ export class StudioBridge {
               JSON.stringify(response);
               return response;
             } catch (err) {
+              if (method === 'export.glb' && ['E_TIMEOUT', 'E_CANCELLED', 'E_BUSY', 'E_EXPORT'].includes(err?.code)) {
+                const failure = exportFailure(err);
+                return fail(failure.code, failure.message);
+              }
               const codes = new Set(['E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
                 'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_CONFIRM_REQUIRED', 'E_TX_CONFLICT', 'E_CANCELLED', 'E_IDEMPOTENCY_CONFLICT']);
               if (typeof err?.toolId === 'string') toolId = err.toolId;
@@ -685,6 +691,7 @@ export class StudioBridge {
                 caller: 'bridge',
                 confirmed: Boolean(req.confirm),
                 timeoutMs,
+                deadlineAtMs: execCtx.deadlineAtMs,
                 signal: execCtx.signal,
                 requestId: execCtx.requestId,
                 guard: mutationGuard.guard,
@@ -834,57 +841,48 @@ export class StudioBridge {
 
       // 5. EXPORT 3D MODEL
       case 'export': {
+        const failure = err => {
+          const error = exportFailure(err);
+          return { success: false, ok: false, code: error.code, error };
+        };
         return this._runWithLifecycle(req, {
           defaultTimeoutMs: 90000,
           label: 'export',
+          onTimeout: code => failure({ code }),
           run: async (execCtx) => {
             try {
-              const format = (req.format || 'obj').toLowerCase();
+              assertExportActive(execCtx);
+              const { format = 'glb', compression = 'none', webpQuality, maxTextureSize, meshoptLevel,
+                lossyDataMaps, quiet = true } = req;
+              validateExportOptions(req);
               const exp = window.exporter;
-              if (!exp) throw new Error('Exporter module not available');
-
+              if (!exp) return failure({ code: 'E_UNSUPPORTED' });
+              const options = { download: false, quiet, signal: execCtx.signal, deadlineAtMs: execCtx.deadlineAtMs };
               let content;
-              let isBase64 = false;
               let compressionStats = null;
-
-              if (format === 'glb') {
+              const isBase64 = format === 'glb';
+              if (isBase64 || format === 'gltf') {
                 const res = await exp.exportGLTF(null, {
-                  binary: true,
-                  download: false,
-                  compression: req.compression || 'none',
-                  webpQuality: req.webpQuality,
-                  maxTextureSize: req.maxTextureSize,
-                  lossyDataMaps: req.lossyDataMaps,
-                  signal: execCtx?.signal,
-                  quiet: req.quiet !== false,
+                  ...options, binary: isBase64, compression, webpQuality, maxTextureSize, meshoptLevel, lossyDataMaps,
                 });
-                let binaryStr = '';
-                const bytes = new Uint8Array(res.buffer);
-                const chunk = 8192;
-                for (let i = 0; i < bytes.byteLength; i += chunk) {
-                  const sub = bytes.subarray(i, i + chunk);
-                  binaryStr += String.fromCharCode.apply(null, sub);
-                }
-                content = btoa(binaryStr);
-                isBase64 = true;
+                assertExportActive(execCtx);
+                content = isBase64 ? exportBase64(res.buffer, execCtx) : res.json;
                 compressionStats = res.compressionStats || null;
-              } else if (format === 'gltf') {
-                const res = await exp.exportGLTF(null, { binary: false, download: false, signal: execCtx?.signal });
-                content = res.json;
               } else if (format === 'ply') {
-                const res = await exp.exportPLY(null, { binary: false, download: false });
-                content = typeof res.result === 'string' ? res.result : safeJsonSerialize(res.result);
+                const res = await exp.exportPLY(null, { ...options, binary: false });
+                assertExportActive(execCtx);
+                content = res.result;
               } else if (format === 'stl') {
-                content = exp.exportSTL(null, { binary: false, download: false });
+                content = exp.exportSTL(null, { ...options, binary: false });
               } else if (format === 'json') {
                 content = safeJsonSerialize(exp.serializeProject(), 10);
               } else {
                 content = exp.generateOBJString();
               }
+              assertExportActive(execCtx);
+              if (typeof content !== 'string' || !content) return failure({ code: 'E_EXPORT' });
               return { success: true, format, content, isBase64, compressionStats };
-            } catch (err) {
-              return { success: false, error: err.message, ...(err?.code ? { code: err.code } : {}) };
-            }
+            } catch (err) { return failure(err); }
           },
         });
       }

@@ -49,12 +49,29 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+function commandStopReason(signal) {
+  return signal?.reason?.code === 'E_TIMEOUT' || signal?.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
+}
+
+function stoppedCommand(reason) {
+  const timeout = reason === 'timeout';
+  return {
+    success: false,
+    ok: false,
+    error: {
+      code: timeout ? 'E_TIMEOUT' : 'E_CANCELLED',
+      message: timeout ? 'Command timed out.' : 'Command cancelled.',
+      hint: '',
+    },
+  };
+}
+
 export class StudioBridgeHub {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
     this.sockets = new Set();
-    this.pending = new Map(); // id -> { resolve, reject, timer, ws, requestId }
+    this.pending = new Map(); // id -> { resolve, ws, requestId }
     this.activeRequestIds = new Map(); // requestId -> id
     this.rateBuckets = new Map(); // key -> { windowStart, count }
     this.nextId = 1;
@@ -179,14 +196,8 @@ export class StudioBridgeHub {
       try { ws.send(JSON.stringify({ type: 'registered', role: 'browser' })); } catch {}
       return;
     }
-    const id = msg.id;
-    if (id !== undefined && id !== null && this.pending.has(String(id))) {
-      const entry = this.pending.get(String(id));
-      this.pending.delete(String(id));
-      if (entry.requestId) this.activeRequestIds?.delete(entry.requestId);
-      clearTimeout(entry.timer);
-      entry.resolve(msg);
-    }
+    const entry = msg.id == null ? null : this.pending.get(String(msg.id));
+    if (entry?.ws === ws) entry.resolve(msg);
   }
 
   async _handleWsUpgrade(request, url) {
@@ -216,9 +227,6 @@ export class StudioBridgeHub {
       this.sockets.delete(server);
       for (const [id, entry] of [...this.pending.entries()]) {
         if (entry.ws === server || this.sockets.size === 0) {
-          this.pending.delete(id);
-          if (entry.requestId) this.activeRequestIds?.delete(entry.requestId);
-          clearTimeout(entry.timer);
           entry.resolve({
             id,
             requestId: entry.requestId,
@@ -240,11 +248,19 @@ export class StudioBridgeHub {
   }
 
   async _handleCommand(request, url) {
+    const t0 = Date.now();
+    const { signal } = request;
+    const rejected = (reason) => Response.json(stoppedCommand(reason), {
+      status: reason === 'timeout' ? 504 : 499,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+    if (signal?.aborted) return rejected(commandStopReason(signal));
     const sessionId = (url.searchParams.get('session') || request.headers.get('x-studio-session') || 'default').trim();
     const authHeader = request.headers.get('authorization') || '';
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
     const token = (request.headers.get('x-studio-token') || bearer || url.searchParams.get('token') || '').trim();
     const ok = await this._authorize(token, { allowRegister: false, sessionId });
+    if (signal?.aborted) return rejected(commandStopReason(signal));
     if (!ok) {
       return Response.json(
         {
@@ -260,6 +276,32 @@ export class StudioBridgeHub {
       );
     }
 
+    let payload;
+    try {
+      payload = await request.json();
+    } catch {
+      if (signal?.aborted) return rejected(commandStopReason(signal));
+      return Response.json({ success: false, ok: false, error: 'Invalid JSON payload' }, { status: 400 });
+    }
+    if (signal?.aborted) return rejected(commandStopReason(signal));
+    // Keep typed MCP ids separate from the unique browser idempotency keys.
+    let exportKey;
+    const dispatchKey = payload?.dispatchKey;
+    if (payload?.action === 'export' || payload?.action === 'cancel_export') {
+      const cancel = payload.action === 'cancel_export';
+      exportKey = JSON.stringify([sessionId, ...(payload.mcpRequestId != null
+        ? ['mcp', payload.mcpRequestId] : ['rest', cancel ? payload.targetRequestId : payload.requestId])]);
+      delete payload.mcpRequestId;
+      delete payload.dispatchKey;
+      const active = [...this.pending.values()].find(entry => cancel && dispatchKey
+        ? entry.dispatchKey === dispatchKey : entry.exportKey === exportKey);
+      if (cancel) {
+        active?.stop('cancelled');
+        return Response.json({ success: true, cancelled: Boolean(active) });
+      }
+      if (active) return Response.json({ success: false, error: { code: 'E_DUPLICATE_REQUEST',
+        message: 'Duplicate active export id.' } }, { status: 409 });
+    }
     const ws = this._pickBrowserSocket();
     if (!ws) {
       return Response.json(
@@ -283,13 +325,6 @@ export class StudioBridgeHub {
       );
     }
 
-    let payload;
-    try {
-      payload = await request.json();
-    } catch {
-      return Response.json({ success: false, ok: false, error: 'Invalid JSON payload' }, { status: 400 });
-    }
-
     const reqIds = this.activeRequestIds || (this.activeRequestIds = new Map());
     const id = String(this.nextId++);
     const requestId = payload?.requestId ? String(payload.requestId).slice(0, 128) : id;
@@ -300,16 +335,19 @@ export class StudioBridgeHub {
       );
     }
 
-    const t0 = Date.now();
+    const minMs = payload?.action === 'export' && payload?.remainingMs != null ? 1 : 1000;
     const timeoutMs = clampTimeoutMs(payload?.remainingMs ?? payload?.timeoutMs, {
       defaultMs: 90000,
-      minMs: 1000,
+      minMs,
       maxMs: 120000,
     });
+    const elapsedMs = Date.now() - t0;
+    if (elapsedMs >= timeoutMs) return rejected('timeout');
     const remainingMs = computeRemainingMs({
       requestedMs: timeoutMs,
-      elapsedMs: Date.now() - t0,
+      elapsedMs,
       headroomMs: 0,
+      minMs,
       maxMs: 120000,
     });
     const message = {
@@ -321,34 +359,40 @@ export class StudioBridgeHub {
     };
 
     const result = await new Promise((resolve) => {
+      let sent = false;
+      // Every completion path detaches the signal and clears ownership before
+      // a response or cancellation is sent. Late WS replies become no-ops.
+      const settle = (reply) => {
+        if (!this.pending.delete(id)) return false;
+        if (reqIds.get(requestId) === id) reqIds.delete(requestId);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(reply);
+        return true;
+      };
+      const stop = (reason) => {
+        if (!settle({ id, requestId, ...stoppedCommand(reason) }) || !sent) return;
+        try { ws.send(JSON.stringify({ action: 'cancel', id, requestId, reason })); } catch {}
+      };
+      const onAbort = () => stop(Date.now() - t0 >= timeoutMs ? 'timeout' : commandStopReason(signal));
+      const onReply = (reply) => {
+        if (signal?.aborted) onAbort();
+        else if (Date.now() - t0 >= timeoutMs) stop('timeout');
+        else settle(reply);
+      };
+      const timer = setTimeout(() => stop('timeout'), remainingMs);
       reqIds.set(requestId, id);
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reqIds.delete(requestId);
-        try {
-          ws.send(JSON.stringify({ action: 'cancel', id, requestId, reason: 'timeout' }));
-        } catch (_) {}
-        resolve({
-          id,
-          requestId,
-          success: false,
-          ok: false,
-          error: {
-            code: 'E_TIMEOUT',
-            message: `Command timed out after ${Math.round(timeoutMs / 1000)}s.`,
-            hint: '',
-          },
-        });
-      }, timeoutMs);
-      this.pending.set(id, { resolve, timer, ws, requestId });
+      this.pending.set(id, { resolve: onReply, ws, requestId, exportKey, dispatchKey, stop });
+      // Some runtimes cannot deliver client disconnects to a DO; the local
+      // deadline stays armed regardless of signal support on the subrequest.
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) return onAbort();
       try {
+        sent = true;
         ws.send(JSON.stringify(message));
       } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reqIds.delete(requestId);
         this.sockets.delete(ws);
-        resolve({ id, requestId, success: false, ok: false, error: `WebSocket send failed: ${err?.message || err}` });
+        settle({ id, requestId, success: false, ok: false, error: `WebSocket send failed: ${err?.message || err}` });
       }
     });
 

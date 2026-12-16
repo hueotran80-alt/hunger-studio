@@ -8,6 +8,8 @@
  * future Shader Node graphs, and Action/NLA strips.
  */
 
+import { editableMaterial, setEditableMaterial } from './editable-material.js';
+
 export const DATA_BLOCK_KINDS = ['meshes', 'materials', 'images', 'actions', 'curves', 'collections'];
 
 function genBlockId(prefix) {
@@ -150,8 +152,9 @@ export class DataBlockRegistry {
   }
 
   ensureMaterialBlocks(mesh) {
-    if (!mesh || !mesh.material) return [];
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const material = mesh && editableMaterial(mesh);
+    if (!material) return [];
+    const mats = Array.isArray(material) ? material : [material];
     const matIds = [];
     for (const mat of mats) {
       if (!mat) continue;
@@ -193,8 +196,9 @@ export class DataBlockRegistry {
     if (!targetMesh?.isMesh || !sourceMesh?.isMesh || !sourceMesh.geometry) return null;
     const srcBlock = this.ensureMeshBlock(sourceMesh);
     targetMesh.geometry = sourceMesh.geometry;
-    if (linkMaterials && sourceMesh.material) {
-      targetMesh.material = sourceMesh.material;
+    const material = linkMaterials && editableMaterial(sourceMesh);
+    if (material) {
+      setEditableMaterial(targetMesh, material);
     }
     if (!targetMesh.userData) targetMesh.userData = {};
     targetMesh.userData.dataBlockIds = {

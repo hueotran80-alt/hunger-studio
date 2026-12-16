@@ -49,6 +49,32 @@ class Track419PythonDeadlineTests(unittest.TestCase):
 
         return hub, loop, cleanup
 
+    def test_export_cancellation_is_scoped_and_releases_all_owners(self):
+        async def check():
+            hub = server.StudioBridgeHub()
+            ws = CaptureWebSocket()
+            hub.register_client(ws)
+            hub.loop = asyncio.get_running_loop()
+            action = {"action": "export", "requestId": "a", "_export_session": "alpha"}
+            first = asyncio.create_task(hub._dispatch_to_browser(action, timeout=2))
+            second = asyncio.create_task(hub._dispatch_to_browser({"action": "export", "requestId": "b"}, timeout=2))
+            while len(ws.sent) < 2:
+                await asyncio.sleep(0)
+            self.assertNotIn("_export_session", ws.sent[0])
+            self.assertFalse(await hub.cancel_export("beta", "a"))
+            self.assertTrue(await hub.cancel_export("alpha", "a"))
+            self.assertFalse(await hub.cancel_export("alpha", "a"))
+            self.assertEqual((await first)["error"]["code"], "E_CANCELLED")
+            self.assertEqual([(m["action"], m["requestId"]) for m in ws.sent],
+                             [("export", "a"), ("export", "b"), ("cancel", "a")])
+            hub.pending_futures[ws.sent[1]["id"]].set_result({"success": True})
+            self.assertTrue((await second)["success"])
+            self.assertFalse(hub.pending_exports or hub.pending_futures or hub.pending_ws or hub.active_request_ids)
+
+        async def bounded():
+            await asyncio.wait_for(check(), timeout=4)
+        asyncio.run(bounded())
+
     def test_timeout_cancel_delivery_10_requests_and_unified_error(self):
         hub, _loop, cleanup = self._with_hub()
         ws = CaptureWebSocket()

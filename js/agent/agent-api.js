@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { AgentError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
 import { AgentUI } from './agent-ui.js';
 import { AgentManifest, SHORTCUTS } from './agent-manifest.js';
@@ -18,17 +19,20 @@ const SLOTS = { baseColor: 'map', normal: 'normalMap', roughness: 'roughnessMap'
 const MAT_SCALARS = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'specularIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
 const MAT_COLORS = ['color', 'emissive', 'sheenColor'];
 
-function uint8ToBase64(bufferOrBytes) {
-  const bytes = bufferOrBytes instanceof Uint8Array
-    ? bufferOrBytes
-    : new Uint8Array(bufferOrBytes || 0);
-  let binaryStr = '';
-  const chunk = 8192;
-  for (let i = 0; i < bytes.byteLength; i += chunk) {
-    const sub = bytes.subarray(i, i + chunk);
-    binaryStr += String.fromCharCode.apply(null, sub);
+async function agentExport(exporter, options) {
+  try {
+    if (!exporter?.exportGLTF) throw new AgentError('E_UNSUPPORTED', 'Exporter is unavailable.');
+    assertExportActive(options);
+    const result = await exporter.exportGLTF(null, { ...options, download: false, quiet: true });
+    assertExportActive(options);
+    if (!result || !(result.blob?.size || result.buffer?.byteLength || result.json?.length)) {
+      throw new Error('Empty export.');
+    }
+    return result;
+  } catch (err) {
+    const { code, message } = exportFailure(err);
+    throw new AgentError(code, message);
   }
-  return btoa(binaryStr);
 }
 
 export async function createAgent(app) {
@@ -89,6 +93,7 @@ export async function createAgent(app) {
       readOnly: Boolean(execCtx.readOnly),
       txMode: execCtx.txMode || null,
       timeoutMs: execCtx.timeoutMs || null,
+      deadlineAtMs: execCtx.deadlineAtMs,
       requestId: execCtx.requestId || null,
       confirmed: Boolean(execCtx.confirmed),
       toolId: execCtx.toolId || '',
@@ -244,7 +249,8 @@ export async function createAgent(app) {
         ctx.log.push({ source: 'agent', message: toolId, data: { elapsedMs: Math.round(performance.now() - start) } });
         return ok(result);
       } catch (e) {
-        const error = toErrorObject(e, toolId);
+        const error = toolId === 'export.glb' && !(e instanceof AgentError)
+          ? { ...exportFailure(e), hint: '', toolId } : toErrorObject(e, toolId);
         ctx.log.push({ level: 'error', source: 'agent', message: `${toolId}: ${error.message}` }); ctx.events.emit('error', error);
         return { ok: false, error };
       }
@@ -921,41 +927,23 @@ export async function createAgent(app) {
   const exportNs = namespace('export', {
     glb: async (opts = {}, reqCtx) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
-      const compression = String(opts.compression ?? 'quantize_webp').trim().toLowerCase() || 'quantize_webp';
-      assertArg(
-        ['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'].includes(compression),
-        'compression must be none, quantize, quantize_webp, meshopt, or meshopt_webp.',
-      );
-      const meshoptLevel = opts.meshoptLevel !== undefined ? String(opts.meshoptLevel).trim().toLowerCase() : 'medium';
-      assertArg(['medium', 'high'].includes(meshoptLevel), 'meshoptLevel must be medium or high.');
-      const webpQuality = opts.webpQuality !== undefined ? opts.webpQuality : 0.85;
-      assertArg(Number.isFinite(webpQuality) && webpQuality >= 0 && webpQuality <= 1, 'webpQuality must be between 0 and 1.');
-      const maxTextureSize = opts.maxTextureSize !== undefined ? opts.maxTextureSize : 1024;
-      assertArg(Number.isInteger(maxTextureSize) && maxTextureSize >= 64 && maxTextureSize <= 4096, 'maxTextureSize must be an integer between 64 and 4096.');
-      if (opts.lossyDataMaps !== undefined) assertArg(typeof opts.lossyDataMaps === 'boolean', 'lossyDataMaps must be a boolean.');
+      const supported = ['compression', 'meshoptLevel', 'webpQuality', 'maxTextureSize', 'lossyDataMaps', 'includeBase64'];
+      if (!reqCtx.execCtx) supported.push('signal', 'deadlineAtMs');
+      assertArg(Object.keys(opts).every(key => supported.includes(key)), 'Unknown GLB export option.');
       if (opts.includeBase64 !== undefined) assertArg(typeof opts.includeBase64 === 'boolean', 'includeBase64 must be a boolean.');
-      if (!app.exporter?.exportGLTF) {
-        throw new AgentError('E_UNSUPPORTED', 'Exporter is not available.');
-      }
-      const res = await app.exporter.exportGLTF(null, {
-        binary: true,
-        download: false,
-        compression,
-        meshoptLevel,
-        webpQuality,
-        maxTextureSize,
-        lossyDataMaps: Boolean(opts.lossyDataMaps),
-        signal: reqCtx?.signal,
-        quiet: true
-      });
-      if (!res) {
-        throw new AgentError('E_NOT_FOUND', 'GLB export produced no output.');
-      }
+      const { signal, deadlineAtMs } = reqCtx.execCtx || opts;
+      const { compression = 'quantize_webp', meshoptLevel = 'medium', webpQuality = 0.85,
+        maxTextureSize = 1024, lossyDataMaps = false } = opts;
+      const options = { binary: true, compression, meshoptLevel, webpQuality, maxTextureSize, lossyDataMaps, signal, deadlineAtMs };
+      validateExportOptions(options);
+      const res = await agentExport(app.exporter, options);
+      reqCtx.assertActive();
+      assertExportActive(options);
       return {
         filename: res.filename || 'blender_export.glb',
         sizeBytes: res.blob?.size || res.buffer?.byteLength || 0,
         compressionStats: res.compressionStats || null,
-        ...(opts.includeBase64 === false ? {} : { base64: uint8ToBase64(res.buffer) })
+        ...(opts.includeBase64 === false ? {} : { base64: exportBase64(res.buffer, options) })
       };
     }
   }, { glb: { passReqCtxAt: 1, bucket: 'assets' } });
@@ -1307,8 +1295,11 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
             cmdRes = { ok: true };
           } else if (cmd.method === 'boolean' && typeof window.studio.boolean === 'function') {
             cmdRes = await window.studio.boolean(cmd.args[0], resolveExecTarget(cmd.args[1]), resolveExecTarget(cmd.args[2]), cmd.args[3]);
-          } else if (cmd.method === 'exportModel' && window.app?.exporter?.exportGLTF) {
-            const exp = await window.app.exporter.exportGLTF(null, { download: false, ...(cmd.args[0] || {}) });
+          } else if (cmd.method === 'exportModel') {
+            const deadlineAtMs = Math.min(ctx.execCtx?.deadlineAtMs ?? Infinity, Date.now() + (deadlineAt - nowMs()));
+            const exp = await agentExport(window.app?.exporter, { ...(cmd.args[0] || {}), signal, deadlineAtMs });
+            ctx.assertActive?.();
+            if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', 'Export exceeded exec deadline.');
             cmdRes = { ok: true, filename: exp?.filename || 'model.glb', bytes: exp?.blob?.size || exp?.buffer?.byteLength || 0 };
           }
           if (cmd.jobId && cmdRes !== null) jobResults.set(cmd.jobId, cmdRes);

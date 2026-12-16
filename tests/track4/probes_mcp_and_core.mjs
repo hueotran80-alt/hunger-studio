@@ -1,6 +1,7 @@
 /**
  * Track 4.0.1 RED probes: MCP parity, PBR calibration, Export, RapidAPI & Core gaps.
  */
+import { glb1024 } from './glb-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -171,7 +172,7 @@ calls = []
 orig_req = studio_mcp._request
 def fake_req(path, payload=None, method="GET", **kwargs):
     calls.append((path, payload))
-    return {"success": True, "format": "glb", "isBase64": True, "content": "Z2xURg==", "compressionStats": {"rawBytes": 2048, "compressedBytes": 1024, "savingsPct": 50}}
+    return {"success": True, "format": "glb", "isBase64": True, "content": "${glb1024}", "compressionStats": {"rawBytes": 2048, "compressedBytes": 1024, "savingsPct": 50}}
 studio_mcp._request = fake_req
 out_path = os.path.join(studio_mcp.WORKSPACE_ROOT, f".track4_probe_{uuid.uuid4().hex}.glb")
 try:

@@ -9,7 +9,8 @@ import { dataBlockRegistry, forEachMaterialTexture } from './data-blocks.js';
 import { CollectionManager } from './collection-manager.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
 import { computeCommandBytes } from './history-bus.js';
-import { commandGeometrySnapshots, visitObjectHistoryResources } from './history-resource-budget.js';
+import { commandGeometrySnapshots, materialHistoryResources, visitObjectHistoryResources } from './history-resource-budget.js';
+import { editableMaterial, setEditableMaterial } from './editable-material.js';
 
 // Three.js dispose() dispatches arbitrary application listeners synchronously.
 // A broken listener must not undo an already published edit or strand the rest
@@ -749,38 +750,23 @@ export class SceneManager extends EventEmitter {
     // duplicated character would pose along with its source. SkeletonUtils
     // rebuilds an independent skeleton for skinned hierarchies.
     let hasSkin = !!source.isSkinnedMesh;
-    const baseGeomMap = new Map();
-    if (typeof source.traverse === 'function') {
-      source.traverse(child => {
-        if (child.isSkinnedMesh) hasSkin = true;
-        if (child.userData?.baseGeometry) {
-          baseGeomMap.set(child, child.userData.baseGeometry);
-        }
-      });
-    }
+    const sourceNodes = [];
+    source.traverse(child => {
+      sourceNodes.push(child);
+      if (child.isSkinnedMesh) hasSkin = true;
+    });
     const clone = hasSkin ? cloneSkinned(source) : source.clone(true);
 
-    // Map source nodes to clone nodes to restore uncorrupted baseGeometry clones
-    // (Three.js Object3D.copy uses JSON.stringify which ruins BufferGeometry instances)
-    const sourceNodes = [];
-    const cloneNodes = [];
-    if (typeof source.traverse === 'function') {
-      source.traverse(c => sourceNodes.push(c));
-      clone.traverse(c => cloneNodes.push(c));
-    }
-    for (let i = 0; i < sourceNodes.length; i++) {
-      const sNode = sourceNodes[i];
-      const cNode = cloneNodes[i];
-      if (sNode && cNode && baseGeomMap.has(sNode)) {
-        const origBg = baseGeomMap.get(sNode);
-        cNode.userData.baseGeometry = typeof origBg.clone === 'function' ? origBg.clone() : origBg;
-      }
-    }
-
-    // Ensure cloned materials and geometries are independent if requested
+    // Three clones userData through JSON. Read geometry and canonical material
+    // from the original nodes, not from the copied preview/serialized backup.
+    let index = 0;
     clone.traverse(child => {
+      const original = sourceNodes[index++];
       child.userData = { ...child.userData };
       delete child.userData.id; // Generate fresh id
+      delete child.userData.__originalMaterial;
+      const baseGeometry = original.userData?.baseGeometry;
+      if (baseGeometry) child.userData.baseGeometry = baseGeometry.clone?.() || baseGeometry;
       // Modifier state phải độc lập giữa bản gốc và bản sao (Phase 1).
       if (Array.isArray(child.userData.modifierStack)) {
         child.userData.modifierStack = child.userData.modifierStack.map((d) => ({ ...d, params: { ...(d.params || {}) } }));
@@ -788,11 +774,8 @@ export class SceneManager extends EventEmitter {
       child.userData.stackRevision = 0;
       if (child.isMesh) {
         if (child.geometry) child.geometry = child.geometry.clone();
-        if (Array.isArray(child.material)) {
-          child.material = child.material.map(m => m.clone());
-        } else if (child.material) {
-          child.material = child.material.clone();
-        }
+        const material = editableMaterial(original);
+        child.material = Array.isArray(material) ? material.map(m => m?.clone() ?? m) : (material?.clone() ?? material);
       }
     });
 
@@ -846,27 +829,20 @@ export class SceneManager extends EventEmitter {
     let firstMaterial = null;
 
     for (const mesh of meshes) {
-      oldMaterials.push(mesh.material);
-      if (Array.isArray(mesh.material)) {
-        const created = mesh.material.map((_, i) => makeMaterial(i));
-        newMaterials.push(created);
-        mesh.material = created;
-        if (!firstMaterial) firstMaterial = created[0] || null;
-      } else {
-        const created = makeMaterial(0);
-        newMaterials.push(created);
-        mesh.material = created;
-        if (!firstMaterial) firstMaterial = created;
-      }
+      const previous = editableMaterial(mesh);
+      const created = Array.isArray(previous) ? previous.map((_, i) => makeMaterial(i)) : makeMaterial(0);
+      oldMaterials.push(previous);
+      newMaterials.push(created);
+      setEditableMaterial(mesh, created);
+      if (!firstMaterial) firstMaterial = Array.isArray(created) ? created[0] || null : created;
     }
 
     this.executeCommand({
       description: 'New Material',
       objects: meshes,
-      oldMaterials,
-      newMaterials,
-      execute: () => meshes.forEach((mesh, i) => { mesh.material = newMaterials[i]; }),
-      undo: () => meshes.forEach((mesh, i) => { mesh.material = oldMaterials[i]; })
+      ...materialHistoryResources(this, oldMaterials, newMaterials),
+      execute: () => meshes.forEach((mesh, i) => setEditableMaterial(mesh, newMaterials[i])),
+      undo: () => meshes.forEach((mesh, i) => setEditableMaterial(mesh, oldMaterials[i]))
     });
 
     this.requestRender();
@@ -1978,7 +1954,8 @@ export class SceneManager extends EventEmitter {
   }
 
   disposeMaterial(material, excludeObject = null, ctx = null) {
-    if (!material || typeof material.dispose !== 'function') return;
+    // MatCapStudio owns its cached variants, even across clearScene().
+    if (!material || material.isMatCapPreview || typeof material.dispose !== 'function') return;
     if (ctx?.disposedMats?.has(material)) return;
     if (!ctx?.clearingScene) {
       if (this._isMaterialLive(material, excludeObject)) return;
@@ -1989,7 +1966,7 @@ export class SceneManager extends EventEmitter {
     textureLeaseRegistry.release(material);
     this._forEachMaterialTexture(material, (val) => {
       if (ctx?.disposedTexs?.has(val)) return;
-      if (textureLeaseRegistry.isTextureOwned(val)) return;
+      if (val.isMatCapPreview || textureLeaseRegistry.isTextureOwned(val)) return;
       if (this.scene?.background === val || this.scene?.environment === val ||
           this.scene?.userData?.rawEnvironmentSource === val ||
           this.scene?.userData?._envRenderTarget?.texture === val ||

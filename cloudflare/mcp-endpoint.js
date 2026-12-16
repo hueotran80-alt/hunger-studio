@@ -12,6 +12,9 @@
  */
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
+import { glbByteLength } from './glb-payload.js';
+import { assertExportActive, runExportStage, validateExportOptions } from '../js/exporters/export-lifecycle.js';
+import { createExecutionContext } from '../js/core/execution-lifecycle.js';
 import PBR_ARCHETYPES_CATALOG from '../.agents/skills/hunger-surface-pbr/references/pbr-archetypes.json' with { type: 'json' };
 
 const SAFE_SESSION_RE = /^[A-Za-z0-9_-]{4,64}$/;
@@ -174,35 +177,136 @@ function resolveMaterialArchetype(archetypeId, finish, overrides) {
   return { spec, selectedFinish, entry };
 }
 
-const SUPPORTED_GLB_COMPRESSIONS = new Set(['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp']);
-const SUPPORTED_EXPORT_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'json']);
+const EXPORT_TOOL = getToolContract('studio_export_model');
+const REST_EXPORT_KEYS = new Set(['webpQuality', 'maxTextureSize', 'timeoutMs', 'requestId']);
 
-function buildExportCommand(params = {}) {
-  const format = String(params.format || 'glb').trim().toLowerCase() || 'glb';
-  if (!SUPPORTED_EXPORT_FORMATS.has(format)) {
-    throw Object.assign(
-      new Error(`Unsupported export format '${format}'. Supported: glb, gltf, obj, stl, ply, json.`),
-      { status: 400, code: 'E_INVALID_ARG' },
-    );
+function buildExportCommand(params, rest) {
+  const props = EXPORT_TOOL.inputSchema.properties;
+  if (!isPlainObject(params) || Object.keys(params).some(key =>
+    !Object.hasOwn(props, key) && !(rest && REST_EXPORT_KEYS.has(key)))) {
+    throw new Error('Expected an object with supported export arguments.');
   }
-  const compression = String(params.compression || 'none').trim().toLowerCase() || 'none';
-  if (format === 'glb' && !SUPPORTED_GLB_COMPRESSIONS.has(compression)) {
-    throw Object.assign(
-      new Error(`Unsupported GLB compression '${compression}'. Supported: none, quantize, quantize_webp, meshopt, meshopt_webp.`),
-      { status: 400, code: 'E_INVALID_ARG' },
-    );
+  // The catalog permits a local path hint; never send it to the remote browser.
+  if ('save_path' in params && (typeof params.save_path !== 'string' || params.save_path.includes('\0'))) {
+    throw new Error('Invalid save_path.');
   }
-  const rawQuality = params.webpQuality ?? params.webp_quality;
-  const webpQuality = Number.isFinite(Number(rawQuality)) ? Math.max(0, Math.min(1, Number(rawQuality))) : 0.85;
-  const rawMaxTex = params.maxTextureSize ?? params.max_texture_size;
-  const maxTextureSize = Number.isFinite(Number(rawMaxTex)) ? Math.max(64, Math.round(Number(rawMaxTex))) : 1024;
-  return {
-    action: 'export',
-    format,
-    compression,
-    webpQuality,
-    maxTextureSize,
-  };
+  if (('webpQuality' in params && 'webp_quality' in params)
+    || ('maxTextureSize' in params && 'max_texture_size' in params)) {
+    throw new Error('Duplicate export option.');
+  }
+  const { format = props.format.default, compression = props.compression.default,
+    webpQuality = props.webp_quality.default, maxTextureSize = props.max_texture_size.default,
+    webp_quality: quality = webpQuality, max_texture_size: size = maxTextureSize,
+    timeoutMs = EXPORT_TOOL.timeout.defaultMs, requestId } = params;
+  const command = { action: 'export', format, compression, webpQuality: quality, maxTextureSize: size, timeoutMs };
+  validateExportOptions(command);
+  if (timeoutMs !== resolveToolTimeoutMs(EXPORT_TOOL.name, timeoutMs)) throw new Error('Invalid timeoutMs.');
+  if (requestId !== undefined) {
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 128) throw new Error('Invalid requestId.');
+    command.requestId = requestId;
+  }
+  return command;
+}
+
+// A TCP FIN alone does not abort workerd's request signal. For slow MCP
+// exports, write legal leading JSON whitespace to detect a closed reader.
+// Fast responses and REST (which uses distinct HTTP status codes) stay intact.
+async function streamMcpExport(pending, ctx) {
+  let timer;
+  const early = await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 500); })]);
+  clearTimeout(timer);
+  if (early) return early;
+  const stream = new ReadableStream({
+    start(controller) {
+      const heartbeat = () => {
+        if (controller.desiredSize > 0) controller.enqueue(Uint8Array.of(32));
+      };
+      heartbeat();
+      timer = setInterval(heartbeat, 500);
+      pending.then(async response => {
+        clearInterval(timer);
+        if (controller.desiredSize === null) return;
+        for await (const chunk of response.body) controller.enqueue(chunk);
+        controller.close();
+      }).catch(err => {
+        clearInterval(timer);
+        controller.error(err);
+      });
+    },
+    cancel() {
+      clearInterval(timer);
+      ctx.cancel('cancelled');
+    },
+  });
+  return new Response(stream, { headers: MCP_RESULT_HEADERS });
+}
+
+// Export uses the same validation and bridge failure envelope for REST and MCP.
+// Never forward raw bridge messages, paths, exception text or rejected values.
+async function dispatchExport(request, env, sessionId, token, args, respond, worker, rest = false, mcpRequestId) {
+  const fail = (status, code, message) => respond(status, {
+    success: false, ok: false, error: { code, message, hint: '', toolId: null },
+  });
+  let command;
+  try {
+    command = buildExportCommand(args, rest);
+    if (mcpRequestId != null) command.mcpRequestId = mcpRequestId;
+  } catch (err) {
+    return fail(400, 'E_INVALID_ARG', err.message);
+  }
+  const ctx = createExecutionContext({ signal: request.signal, timeoutMs: command.timeoutMs });
+  const pending = completeExport();
+  if (!worker?.waitUntil) return pending;
+  // A disconnected invocation may be destroyed before a subrequest abort
+  // reaches the DO. Keep the targeted cleanup alive, including for REST.
+  worker.waitUntil(pending.then(async () => {
+    if (ctx.signal.aborted) await dispatchBridgeCommand(env, sessionId, token,
+      { action: 'cancel_export', dispatchKey: command.dispatchKey });
+  }));
+  return rest ? pending : streamMcpExport(pending, ctx);
+
+  async function completeExport() {
+    command.dispatchKey = crypto.randomUUID();
+    let response;
+    try {
+      const { status, data } = await runExportStage(ctx, () => dispatchBridgeCommand(env, sessionId, token, {
+        ...command, remainingMs: Math.max(1, ctx.remainingMs()),
+      }, ctx.signal));
+      assertExportActive(ctx);
+      if (status >= 400 || data?.success !== true || data.ok === false || data.error) {
+        const raw = data?.error?.code ?? data?.code;
+        const code = typeof raw === 'string' && /^E_[A-Z][A-Z0-9_]{0,47}$/.test(raw)
+          ? raw : status === 504 ? 'E_TIMEOUT' : 'E_EXPORT';
+        return fail(status >= 400 ? status : 500, code, `Model export failed (${code}).`);
+      }
+      if ((data.format !== undefined && data.format !== command.format)
+        || typeof data.content !== 'string' || !data.content || data.isBase64 !== (command.format === 'glb')) {
+        return fail(502, 'E_EXPORT', 'Invalid export payload.');
+      }
+      let byteLength;
+      if (data.isBase64) {
+        try { byteLength = glbByteLength(data.content, data.compressionStats); }
+        catch { byteLength = 0; }
+        assertExportActive(ctx);
+        if (!byteLength) return fail(502, 'E_EXPORT', 'Invalid GLB payload.');
+      }
+      // Formatting and JSON serialization can be sizeable synchronous stages.
+      // Do not publish a body constructed after the original deadline.
+      response = respond(status, { ...data, format: command.format }, byteLength);
+      assertExportActive(ctx);
+      return response;
+    } catch (err) {
+      if (response?.body) void response.body.cancel().catch(() => {});
+      if (err?.code === 'E_TIMEOUT' || err?.code === 'E_CANCELLED') {
+        const timeout = err.code === 'E_TIMEOUT';
+        ctx.cancel(timeout ? 'timeout' : 'cancelled');
+        return fail(timeout ? 504 : 499, err.code, timeout ? 'Export deadline exceeded.' : 'Export cancelled.');
+      }
+      return fail(502, 'E_EXPORT', 'Export bridge unavailable.');
+    } finally {
+      ctx.dispose();
+    }
+  }
 }
 
 export const MCP_TOOLS = toMcpToolDefinitions({ transport: 'edge' });
@@ -246,7 +350,7 @@ export async function getBridgeConnectedCount(env, sessionId = 'default') {
   }
 }
 
-async function dispatchBridgeCommand(env, sessionId, token, payload) {
+async function dispatchBridgeCommand(env, sessionId, token, payload, signal) {
   const stub = getHubStub(env, sessionId);
   if (!stub) {
     return {
@@ -268,6 +372,7 @@ async function dispatchBridgeCommand(env, sessionId, token, payload) {
       method: 'POST',
       headers,
       body: JSON.stringify(bodyPayload),
+      signal,
     }),
   );
   const data = await resp.json().catch(() => ({ success: false, ok: false, error: 'Invalid bridge response' }));
@@ -285,7 +390,7 @@ async function readJsonSafe(request) {
   }
 }
 
-export async function handleBridgeRoute(request, env, url) {
+export async function handleBridgeRoute(request, env, url, worker) {
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const { sessionId, token } = extractSessionAndToken(request, url);
@@ -423,16 +528,16 @@ export async function handleBridgeRoute(request, env, url) {
     commandPayload = { action: 'get_scene' };
   } else if (path === '/api/screenshot' && method === 'GET') {
     commandPayload = { action: 'screenshot' };
-  } else if (path === '/api/export' && method === 'POST') {
+  } else if (path === '/api/export/cancel' && method === 'POST') {
     const body = await readJsonSafe(request);
-    try {
-      commandPayload = buildExportCommand(body);
-    } catch (err) {
-      return Response.json(
-        { success: false, error: err?.message || 'Invalid export arguments', code: err?.code || 'E_INVALID_ARG' },
-        { status: err?.status || 400, headers: { 'Cache-Control': 'no-store' } },
-      );
+    if (typeof body?.requestId !== 'string' || !body.requestId.trim() || body.requestId.length > 128) {
+      return Response.json({ success: false }, { status: 400 });
     }
+    commandPayload = { action: 'cancel_export', targetRequestId: body.requestId };
+  } else if (path === '/api/export' && method === 'POST') {
+    const body = await request.json().catch(() => null);
+    return dispatchExport(request, env, sessionId, token, body,
+      (status, data) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } }), worker, true);
   } else if (path === '/api/select' && method === 'POST') {
     const body = await readJsonSafe(request);
     commandPayload = { action: 'select', name: String(body.name || '') };
@@ -451,18 +556,14 @@ export async function handleBridgeRoute(request, env, url) {
   return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 }
 
+const MCP_RESULT_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'Access-Control-Allow-Origin': '*',
+};
+
 function mcpResult(id, result) {
-  return Response.json(
-    { jsonrpc: '2.0', id, result },
-    {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*',
-      },
-    },
-  );
+  return Response.json({ jsonrpc: '2.0', id, result }, { headers: MCP_RESULT_HEADERS });
 }
 
 function mcpError(id, code, message, httpStatus = 200) {
@@ -496,7 +597,7 @@ function formatSceneText(scene = {}) {
   return lines.join('\n');
 }
 
-export async function handleMcpEndpoint(request, env, url) {
+export async function handleMcpEndpoint(request, env, url, worker) {
   const method = request.method.toUpperCase();
   if (method === 'OPTIONS') {
     return new Response(null, {
@@ -533,6 +634,7 @@ export async function handleMcpEndpoint(request, env, url) {
     return mcpError(req?.id ?? null, -32600, 'Invalid Request: expected JSON-RPC 2.0 object', 400);
   }
 
+  const { sessionId, token } = extractSessionAndToken(request, url);
   const { id, method: rpcMethod, params = {} } = req;
 
   if (rpcMethod === 'initialize') {
@@ -541,6 +643,15 @@ export async function handleMcpEndpoint(request, env, url) {
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: 'hunger-3d-studio', version: '2.0.0' },
     });
+  }
+  if (rpcMethod === 'notifications/cancelled') {
+    const target = params?.requestId;
+    if (typeof target !== 'string' && !Number.isSafeInteger(target)) {
+      return mcpError(id, -32602, 'Invalid cancellation requestId.');
+    }
+    const { status } = await dispatchBridgeCommand(env, sessionId, token,
+      { action: 'cancel_export', mcpRequestId: target });
+    return new Response(null, { status: status >= 400 ? status : 202, headers: { 'Access-Control-Allow-Origin': '*' } });
   }
   if (rpcMethod === 'notifications/initialized') {
     return new Response(null, { status: 202, headers: { 'Access-Control-Allow-Origin': '*' } });
@@ -557,13 +668,29 @@ export async function handleMcpEndpoint(request, env, url) {
 
   const toolName = String(params?.name || '');
   const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-  const { sessionId, token } = extractSessionAndToken(request, url);
 
   const toolArgError = (code, message, hint = '') =>
     mcpResult(id, {
       content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { code, message, hint, toolId: null } }) }],
       isError: true,
     });
+
+  if (toolName === EXPORT_TOOL.name) {
+    if (id != null && typeof id !== 'string' && !Number.isSafeInteger(id)) {
+      return mcpError(null, -32600, 'Invalid export request id.');
+    }
+    if (params.arguments != null && !isPlainObject(params.arguments)) {
+      return mcpError(id, -32602, 'Invalid params: arguments must be an object.');
+    }
+    return dispatchExport(request, env, sessionId, token,
+      params.arguments === undefined ? {} : params.arguments, (_status, data, byteLength) => {
+        if (!data.success) return toolArgError(data.error.code, data.error.message);
+        const { format, isBase64, content, compressionStats } = data;
+        const sizeKb = (byteLength ?? content.length) / 1024;
+        const out = { format, isBase64, sizeKb: Number(sizeKb.toFixed(1)), content, compressionStats };
+        return mcpResult(id, { content: [{ type: 'text', text: JSON.stringify(out) }] });
+      }, worker, false, id);
+  }
 
   const requireAgentIdArg = (val, field = 'agent_id') => {
     if (typeof val !== 'string' || !val.trim() || val.length > 200) {
@@ -672,9 +799,6 @@ export async function handleMcpEndpoint(request, env, url) {
         break;
       case 'studio_capture_viewport':
         commandPayload = { action: 'screenshot' };
-        break;
-      case 'studio_export_model':
-        commandPayload = buildExportCommand(args);
         break;
       case 'studio_select_object':
         commandPayload = { action: 'select', name: String(args.name || '') };
@@ -1093,18 +1217,6 @@ export async function handleMcpEndpoint(request, env, url) {
         { type: 'image', data: base64, mimeType: 'image/png' },
         { type: 'text', text: `Captured viewport (${data.width || 0}x${data.height || 0})` },
       ],
-    });
-  }
-  if (toolName === 'studio_export_model') {
-    const fmt = String(args.format || 'glb').toLowerCase();
-    const content = String(data.content || '');
-    const sizeKb = (data.isBase64 ? (content.length * 0.75) : content.length) / 1024;
-    const out = { format: fmt, isBase64: Boolean(data.isBase64), sizeKb: Number(sizeKb.toFixed(1)), content };
-    if (data.compressionStats !== undefined) {
-      out.compressionStats = data.compressionStats;
-    }
-    return mcpResult(id, {
-      content: [{ type: 'text', text: JSON.stringify(out) }],
     });
   }
 

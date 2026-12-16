@@ -1,3 +1,4 @@
+import { glb1024 } from './track4/glb-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -113,7 +114,7 @@ await test('Cloudflare /mcp routes all expanded Wave D tools cleanly via BRIDGE_
               return Response.json({
                 success: true,
                 format: payload.format,
-                content: 'Z2xURg==',
+                content: glb1024,
                 isBase64: true,
                 compressionStats: { rawBytes: 2048, compressedBytes: 1024, savingsPct: 50 },
               });

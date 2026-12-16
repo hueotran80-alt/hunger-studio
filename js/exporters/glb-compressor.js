@@ -8,6 +8,8 @@
  * - Binary bufferView compaction & 4-byte alignment
  */
 
+import { assertExportActive, runExportStage } from './export-lifecycle.js';
+
 const GLB_MAGIC = 0x46546C67; // 'glTF'
 const GLB_VERSION = 2;
 const CHUNK_JSON = 0x4E4F534A; // 'JSON'
@@ -137,14 +139,16 @@ export function packGlb(json, binBytes = null) {
  * Default browser WebP encoder using ImageBitmap + OffscreenCanvas (with HTMLCanvasElement fallback).
  * Returns null gracefully when WebP encoding is unsupported or unavailable (e.g. Node.js without hook).
  */
-async function defaultEncodeWebp(bytes, mimeType, quality) {
+async function defaultEncodeWebp(bytes, mimeType, quality, options) {
   if (typeof createImageBitmap !== 'function' || typeof Blob === 'undefined') {
     return null;
   }
   let bitmap = null;
   try {
     const srcBlob = new Blob([bytes], { type: mimeType || 'image/png' });
+    // Keep ownership of the actual decode even if the outer caller has left.
     bitmap = await createImageBitmap(srcBlob);
+    assertExportActive(options);
     const width = bitmap.width;
     const height = bitmap.height;
     if (!width || !height) return null;
@@ -156,7 +160,7 @@ async function defaultEncodeWebp(bytes, mimeType, quality) {
       if (!ctx) return null;
       ctx.drawImage(bitmap, 0, 0);
       if (typeof canvas.convertToBlob === 'function') {
-        outBlob = await canvas.convertToBlob({ type: 'image/webp', quality });
+        outBlob = await runExportStage(options, () => canvas.convertToBlob({ type: 'image/webp', quality }));
       }
     } else if (typeof document !== 'undefined') {
       const canvas = document.createElement('canvas');
@@ -165,13 +169,14 @@ async function defaultEncodeWebp(bytes, mimeType, quality) {
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       ctx.drawImage(bitmap, 0, 0);
-      outBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', quality));
+      outBlob = await runExportStage(options, () => new Promise(resolve => canvas.toBlob(resolve, 'image/webp', quality)));
     }
 
+    assertExportActive(options);
     if (!outBlob || outBlob.type !== 'image/webp') return null;
-    return new Uint8Array(await outBlob.arrayBuffer());
-  } catch (_) {
-    return null;
+    const data = await runExportStage(options, () => outBlob.arrayBuffer());
+    assertExportActive(options);
+    return new Uint8Array(data);
   } finally {
     try { bitmap?.close?.(); } catch (_) {}
   }
@@ -288,7 +293,8 @@ function hasInterleavedStride(acc, bufferViews) {
  * Optimize & compress a binary GLB using @gltf-transform + meshoptimizer (lazy-loaded).
  */
 export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
-  const mod = await import('./gltf-transform-pipeline.js');
+  const mod = await runExportStage(options, () => import('./gltf-transform-pipeline.js'));
+  assertExportActive(options);
   return mod.optimizeGlbWithTransform(arrayBuffer, options);
 }
 
@@ -307,7 +313,9 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
  * @returns {Promise<{ buffer: ArrayBuffer, stats: { rawBytes: number, compressedBytes: number, savingsPct: number, quantizedMeshes: number, quantizedNormals: number, quantizedUvs: number, webpImages: number, meshoptCompressed?: boolean } }>}
  */
 export async function compressGlbBuffer(arrayBuffer, options = {}) {
+  assertExportActive(options);
   const {
+    signal, deadlineAtMs,
     quantize = true,
     meshopt = false,
     meshoptLevel = 'medium',
@@ -335,7 +343,9 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
         webpQuality,
         lossyDataMaps,
         encodeWebp,
+        signal, deadlineAtMs,
       });
+      assertExportActive(options);
       stageBuf = webpPass.buffer;
       encodedWebpCount = webpPass.stats?.webpImages || 0;
     }
@@ -347,7 +357,9 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
       meshoptLevel,
       simplifyRatio,
       simplifyError,
+      signal, deadlineAtMs,
     });
+    assertExportActive(options);
     const compressedBytes = buffer.byteLength;
     const savingsPct = rawBytes > 0 ? ((rawBytes - compressedBytes) / rawBytes) * 100 : 0;
     return {
@@ -777,7 +789,8 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
       const imgBytes = bvSlices[img.bufferView];
       if (!imgBytes || imgBytes.byteLength === 0) continue;
 
-      const webpBytes = await webpFn(imgBytes, img.mimeType, webpQuality);
+      const webpBytes = await runExportStage(options, () => webpFn(imgBytes, img.mimeType, webpQuality, options));
+      assertExportActive(options);
       if (webpBytes && webpBytes.byteLength > 0 && webpBytes.byteLength < imgBytes.byteLength) {
         const webpU8 = webpBytes instanceof Uint8Array ? webpBytes : toUint8Array(webpBytes);
         img.bufferView = allocBufferView(webpU8);
@@ -867,7 +880,9 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
   gltf.bufferViews = newBufferViews;
   gltf.buffers = [{ byteLength: newBin.byteLength }];
 
+  assertExportActive(options);
   const outBuf = packGlb(gltf, newBin);
+  assertExportActive(options);
   const compressedBytes = outBuf.byteLength;
   const savingsPct = rawBytes > 0 ? ((rawBytes - compressedBytes) / rawBytes) * 100 : 0;
 

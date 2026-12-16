@@ -12,6 +12,7 @@ import { shouldBlockViewportShortcut } from './interaction-guard.js';
 import * as ModifierStack from './modifier-stack.js';
 import { setCutterDisplayMode, syncBooleanCuttersInScene } from './modifiers.js';
 import { dataBlockRegistry } from './data-blocks.js';
+import { editableMaterial } from './editable-material.js';
 import {
   userPreferences,
   DEFAULT_KEYBINDINGS,
@@ -1423,7 +1424,7 @@ export class BlenderProTools {
     }
     if (src.isMesh && !src.isSkinnedMesh) {
       const baseGeom = src.userData?.baseGeometry || src.geometry;
-      const clone = new THREE.Mesh(baseGeom, src.material);
+      const clone = new THREE.Mesh(baseGeom, editableMaterial(src));
       clone.name = isRoot ? `${this._cleanLinkedBaseName(src.name, 'Object')}_Linked` : (src.name || 'Part');
       clone.position.copy(src.position);
       clone.quaternion.copy(src.quaternion);
@@ -1454,6 +1455,17 @@ export class BlenderProTools {
       const cleanRoot = `${this._cleanLinkedBaseName(src.name, 'Group')}_Linked`;
       if (hasSkinned) {
         const clonedGroup = src.clone(true);
+        // For this linked copy, preserve shared source materials, not a
+        // cached preview or JSON-decoded snapshot of the source's backup.
+        const originals = [];
+        src.traverse(node => originals.push(node));
+        let index = 0;
+        clonedGroup.traverse(node => {
+          const original = originals[index++];
+          if (!node.isMesh) return;
+          node.material = editableMaterial(original);
+          delete node.userData.__originalMaterial;
+        });
         clonedGroup.name = isRoot ? cleanRoot : (src.name || 'Group');
         return clonedGroup;
       }

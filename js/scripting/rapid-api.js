@@ -40,7 +40,11 @@ import { renderLightStudy } from '../core/light-study.js';
 import { LookDevRuntime } from '../core/lookdev-runtime.js';
 import { LOOKDEV_PRESETS, normalizeLookDevContract, validateLookDevContract } from '../core/lookdev-contract.js';
 import { ProceduralTextureClient } from '../render/procedural-texture-client.js';
+import { capturePbrTargets, commitPbrEdit } from './procedural-material-edit.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
+import { editableMaterial, setEditableMaterial } from '../core/editable-material.js';
+import { materialHistoryResources } from '../core/history-resource-budget.js';
+import { assertExportActive } from '../exporters/export-lifecycle.js';
 
 const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object || {}, key);
 const clampFinite = (value, min, max, fallback) => {
@@ -495,6 +499,7 @@ export class RapidStudio {
   }
 
   async exportModel(options = {}) {
+    assertExportActive(options);
     const exporter = (typeof window !== 'undefined' && (window.app?.exporter || window.exporter)) || null;
     if (!exporter || typeof exporter.exportGLTF !== 'function') {
       throw Object.assign(new Error('StudioExporter is unavailable in this environment.'), { code: 'E_UNSUPPORTED' });
@@ -505,9 +510,11 @@ export class RapidStudio {
       optimize: options.optimize !== false,
       ...options,
     });
+    assertExportActive(options);
     return {
       ok: true,
       filename: res?.filename || (options.binary === false ? 'model.gltf' : 'model.glb'),
+      ...(res?.compressionStats ? { compressionStats: res.compressionStats } : {}),
       bytes: res?.blob?.size || res?.buffer?.byteLength || 0,
       blob: res?.blob || null,
       buffer: res?.buffer || null,
@@ -758,64 +765,71 @@ export class RapidStudio {
     return this.scene?.getObjectByName?.(String(nameOrUuid)) || this.scene?.getObjectByProperty?.('uuid', String(nameOrUuid)) || null;
   }
 
-  _applyMaterialPatch(target, needsPatch, applyFn) {
+  _applyMaterialPatch(target, description, needsPatch, applyFn) {
     const isPlainWithMat = target && typeof target === 'object' && !target.isObject3D && 'material' in target;
     const obj = isPlainWithMat ? target : this.getObject(target);
     if (!obj) return null;
 
-    const targets = [];
-    const targetSet = new Set();
-    if (typeof obj.traverse === 'function') {
-      obj.traverse((c) => {
-        targetSet.add(c);
-        if (c.material) targets.push(c);
-      });
-    } else if (obj.material) {
-      targetSet.add(obj);
-      targets.push(obj);
-    }
-
-    const externalMats = new Set();
-    this.scene?.traverse?.((n) => {
-      if (targetSet.has(n) || !n.material) return;
-      for (const m of Array.isArray(n.material) ? n.material : [n.material]) {
-        if (m) externalMats.add(m);
-      }
-    });
-
+    const sm = this._sceneManager || globalThis.window?.sceneManager;
+    // Copy on write once per changed material, not once per mesh/slot.
+    // Other holders (including history-only objects) keep their original.
+    // Three's material clone preserves texture references and existing leases.
     const patched = new Map();
-    const resolvePatched = (m) => {
+    const changes = [];
+    const resolvePatched = m => {
       if (patched.has(m)) return patched.get(m);
-      if (!m || !needsPatch(m)) return m;
-      const next = externalMats.has(m) && typeof m.clone === 'function' ? m.clone() : m;
-      applyFn(next);
+      if (!m || m.isMatCapPreview || !needsPatch(m)) return m;
+      const next = m.clone();
       patched.set(m, next);
+      applyFn(next);
       return next;
     };
-
-    for (const node of targets) {
-      if (Array.isArray(node.material)) {
-        const next = node.material.map(resolvePatched);
-        if (next.some((m, i) => m !== node.material[i])) node.material = next;
-      } else {
-        node.material = resolvePatched(node.material);
+    const stage = node => {
+      const before = editableMaterial(node);
+      const after = Array.isArray(before) ? before.map(resolvePatched) : resolvePatched(before);
+      if (Array.isArray(before) ? after.some((m, i) => m !== before[i]) : after !== before) {
+        changes.push({ node, before, after });
       }
+    };
+    // Resolve the slot at replay time: the user may toggle MatCap between
+    // execute, undo and redo. Never store a viewport variant in history.
+    const swap = key => {
+      for (const change of changes) setEditableMaterial(change.node, change[key]);
+    };
+    try {
+      if (typeof obj.traverse === 'function') obj.traverse(stage);
+      else stage(obj);
+      if (!changes.length) return obj;
+      swap('after');
+      if (sm?._isAttachedToScene?.(obj)) {
+        sm.recordExecutedCommand({
+          description, objects: changes.map(c => c.node),
+          ...materialHistoryResources(sm, changes.map(c => c.before), changes.map(c => c.after)),
+          execute: () => swap('after'),
+          undo: () => swap('before'),
+        });
+        if (sm._batchStack?.length) sm.markEdited(obj);
+      } else {
+        sm?.markEdited?.(obj);
+      }
+    } catch (error) {
+      swap('before');
+      for (const clone of patched.values()) clone.dispose();
+      throw error;
     }
-    const sm = this._sceneManager || globalThis.window?.sceneManager;
-    if (patched.size) sm?.markEdited?.(obj);
     return obj;
   }
 
   setColor(target, color) {
     const parsed = this._parseColor(color, 0x95a5a6);
-    return this._applyMaterialPatch(target,
+    return this._applyMaterialPatch(target, 'Set Color',
       m => m.color?.copy && !m.color.equals?.(parsed),
       m => m.color.copy(parsed));
   }
 
   setEmissive(target, color, intensity = 1.0) {
     const parsed = this._parseColor(color, 0x000000);
-    return this._applyMaterialPatch(target,
+    return this._applyMaterialPatch(target, 'Set Emissive',
       m => m.emissive?.copy && (!m.emissive.equals?.(parsed) || m.emissiveIntensity !== intensity),
       m => {
         m.emissive.copy(parsed);
@@ -841,9 +855,6 @@ export class RapidStudio {
     };
     const pattern = options.pattern || options.type || 'ashlar_stone';
     const resolution = Math.round(finiteNum(options.resolution ?? options.width, 1024, 64, 2048));
-    const maps = await this._procTexClient.generateTextureMaps(pattern, resolution, resolution, options);
-    if (!this._matProcLeases) this._matProcLeases = new WeakMap();
-
     const repeatX = finiteNum(options.repeatX ?? (Array.isArray(options.repeat) ? options.repeat[0] : options.repeat), 1, 0.01, 256);
     const repeatY = finiteNum(options.repeatY ?? (Array.isArray(options.repeat) ? options.repeat[1] : options.repeat), 1, 0.01, 256);
     const cloneTex = (baseTex) => {
@@ -876,7 +887,7 @@ export class RapidStudio {
       else {
         const needle = target.toLowerCase();
         this.scene.traverse((c) => {
-          if (c.isMesh && (c.name?.toLowerCase().includes(needle) || c.material?.name?.toLowerCase() === needle)) {
+          if (c.isMesh && (c.name?.toLowerCase().includes(needle) || editableMaterial(c)?.name?.toLowerCase() === needle)) {
             roots.push(c);
           }
         });
@@ -885,61 +896,37 @@ export class RapidStudio {
       roots.push(target);
     }
 
+    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    const slot = Number.isInteger(options.slotIndex) && options.slotIndex >= 0 ? options.slotIndex : null;
+    const { targets, assertActive } = capturePbrTargets(roots, slot, sm, this.scene);
+    if (!targets.size) return { ok: true, pattern, resolution, updatedMeshes: 0 };
+
+    const procClient = this._procTexClient;
+    const maps = await procClient.generateTextureMaps(pattern, resolution, resolution, options);
+    assertActive(this.scene, options.signal);
     const normalStrength = finiteNum(options.normalScale, 0.85, 0, 10);
     const diffTex = options.useDiffuseMap === false ? null : cloneTex(maps.diffuseTexture);
     const normTex = normalStrength === 0 ? null : cloneTex(maps.normalTexture);
     const roughTex = options.useRoughnessMap === false ? null : cloneTex(maps.roughnessTexture);
     const uvMeters = finiteNum(options.uvScale, 2.0, 0.01, 1000);
-    const slotIndex = Number.isInteger(options.slotIndex) && options.slotIndex >= 0 ? options.slotIndex : null;
-    let updatedCount = 0;
-
-    const procClient = this._procTexClient;
     const leasedExtras = [diffTex, normTex, roughTex].filter(Boolean);
-
-    const targetMeshSet = new Set();
-    for (const root of roots) {
-      root.traverse((m) => { if (m.isMesh || m.isInstancedMesh) targetMeshSet.add(m); });
-    }
-    const isMaterialUsedElsewhere = (candidate, excludeMeshes = targetMeshSet) => {
-      if (!candidate || !this.scene) return false;
-      let used = false;
-      this.scene.traverse((obj) => {
-        if (used || excludeMeshes.has(obj) || (!obj.isMesh && !obj.isInstancedMesh)) return;
-        const ms = Array.isArray(obj.material) ? obj.material : [obj.material];
-        if (ms.includes(candidate)) used = true;
-      });
-      return used;
-    };
-
     const sharedMatCacheVC1 = new WeakMap();
     const sharedMatCacheVC0 = new WeakMap();
-    const undoRecords = [];
-    const replacedOldMats = new Map(); // srcMat -> prevLeaseInfo snapshot
-
-    for (const mesh of targetMeshSet) {
-      const hadUv = Boolean(mesh.geometry?.attributes?.uv);
-      if (!hadUv) {
-        applyTriplanarUV(mesh.geometry, { metersPerTile: uvMeters }, THREE);
-      }
-      const generatedUvAttr = !hadUv ? (mesh.geometry?.attributes?.uv || null) : null;
+    const staged = new Set();
+    const prepare = (mesh, prevMaterial) => {
       const hasVC = Boolean(mesh.geometry?.attributes?.color);
       const cacheMap = hasVC ? sharedMatCacheVC1 : sharedMatCacheVC0;
       const upgradeMat = (srcMat) => {
         if (srcMat && cacheMap.has(srcMat)) return cacheMap.get(srcMat);
-        const usePhysical = Boolean(
-          srcMat?.isMeshPhysicalMaterial ||
-          options.clearcoat !== undefined ||
-          options.sheen !== undefined ||
-          options.transmission !== undefined ||
-          options.iridescence !== undefined ||
-          options.anisotropy !== undefined
-        );
+        const usePhysical = srcMat?.isMeshPhysicalMaterial || hasPhysicalOverrideKeys(options);
 
         let next;
         if (srcMat && ((usePhysical && srcMat.isMeshPhysicalMaterial) || (!usePhysical && srcMat.isMeshStandardMaterial))) {
           // Full clone preserves every Three.js flag/map (clearcoatNormalScale, normalMapType,
           // alphaHash, depthWrite, depthTest, polygonOffset, blending, dithering, toneMapped, etc.)
           next = srcMat.clone();
+          // A clone inherits the source lease, including its old texture views.
+          textureLeaseRegistry.release(next);
         } else if (srcMat && usePhysical && srcMat.isMeshStandardMaterial) {
           next = new THREE.MeshPhysicalMaterial();
           THREE.MeshStandardMaterial.prototype.copy.call(next, srcMat);
@@ -956,6 +943,7 @@ export class RapidStudio {
             }
           }
         }
+        staged.add(next);
         // Detach userData object reference so srcMat and next never share mutable metadata
         next.userData = srcMat?.userData ? { ...srcMat.userData } : {};
 
@@ -996,16 +984,7 @@ export class RapidStudio {
         if (options.transparent !== undefined) next.transparent = Boolean(options.transparent);
         if (options.opacity !== undefined) next.opacity = finiteNum(options.opacity, 1.0, 0, 1);
 
-        if (!next.isMeshPhysicalMaterial && hasPhysicalOverrideKeys(options)) {
-          const upgraded = new THREE.MeshPhysicalMaterial();
-          if (THREE.MeshStandardMaterial?.prototype?.copy) {
-            THREE.MeshStandardMaterial.prototype.copy.call(upgraded, next);
-          }
-          if (next.userData) upgraded.userData = { ...next.userData };
-          rehydrateShaderGraphIfPresent(upgraded, next);
-          next = upgraded;
-        }
-        if (usePhysical || next.isMeshPhysicalMaterial) {
+        if (next.isMeshPhysicalMaterial) {
           if (options.clearcoat !== undefined) next.clearcoat = finiteNum(options.clearcoat, next.clearcoat ?? 0, 0, 1);
           if (options.clearcoatRoughness !== undefined) next.clearcoatRoughness = finiteNum(options.clearcoatRoughness, next.clearcoatRoughness ?? 0, 0, 1);
           if (options.sheen !== undefined) next.sheen = finiteNum(options.sheen, next.sheen ?? 0, 0, 1);
@@ -1025,105 +1004,30 @@ export class RapidStudio {
         }
         rehydrateShaderGraphIfPresent(next, srcMat);
 
-        if (srcMat && !replacedOldMats.has(srcMat)) {
-          const prevLease = textureLeaseRegistry.getLease(srcMat);
-          replacedOldMats.set(srcMat, prevLease ? { entry: prevLease.entry, client: prevLease.client, textures: [...prevLease.textures] } : null);
-        }
         textureLeaseRegistry.bind(next, maps, procClient, leasedExtras);
         next.needsUpdate = true;
         if (srcMat) cacheMap.set(srcMat, next);
         return next;
       };
 
-      const prevMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
-      if (Array.isArray(mesh.material)) {
-        if (slotIndex !== null && slotIndex < mesh.material.length) {
-          const nextArr = mesh.material.slice();
-          nextArr[slotIndex] = upgradeMat(mesh.material[slotIndex]);
-          mesh.material = nextArr;
-        } else {
-          mesh.material = mesh.material.map(upgradeMat);
-        }
-      } else {
-        mesh.material = upgradeMat(mesh.material);
-      }
-      const nextMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
-      undoRecords.push({ mesh, prevMaterial, nextMaterial, addedUv: !hadUv, generatedUvAttr });
-      updatedCount++;
+      const nextMaterial = Array.isArray(prevMaterial)
+        ? prevMaterial.map((m, i) => slot === null || slot === i ? upgradeMat(m) : m)
+        : upgradeMat(prevMaterial);
+      return { mesh, prevMaterial, nextMaterial };
+    };
+    let notify;
+    try {
+      const records = Array.from(targets, ([mesh, before]) => prepare(mesh, before.material));
+      notify = commitPbrEdit({ records, uvMeters, THREE, scene: this.scene, sm, eng, pattern,
+        recordHistory: options.recordHistory });
+    } catch (error) {
+      for (const material of staged) material.dispose();
+      for (const texture of leasedExtras) texture.dispose();
+      throw error;
     }
-
-    // Release replaced source materials' leases ONLY if no mesh anywhere in the scene still references them
-    const emptyExcl = new Set();
-    for (const [srcMat] of replacedOldMats) {
-      if (!isMaterialUsedElsewhere(srcMat, emptyExcl)) {
-        textureLeaseRegistry.release(srcMat);
-      }
-    }
-
-    const sm = this._sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
-    if (options.recordHistory !== false && sm && typeof sm.recordExecutedCommand === 'function' && undoRecords.length > 0) {
-      const nextMatSet = new Set();
-      for (const rec of undoRecords) {
-        const list = Array.isArray(rec.nextMaterial) ? rec.nextMaterial : [rec.nextMaterial];
-        for (const m of list) if (m) nextMatSet.add(m);
-      }
-      const syncLeasesAfterSwap = (restoredMats, removedMats) => {
-        for (const m of restoredMats) {
-          const snap = replacedOldMats.get(m);
-          if (snap?.entry && (!snap.client || [...snap.client.cache.values()].includes(snap.entry))) {
-            textureLeaseRegistry.bind(m, snap.entry, snap.client, snap.textures);
-          } else if (nextMatSet.has(m) && [...procClient.cache.values()].includes(maps)) {
-            textureLeaseRegistry.bind(m, maps, procClient, leasedExtras);
-          }
-        }
-        for (const m of removedMats) {
-          if (!isMaterialUsedElsewhere(m, emptyExcl)) {
-            textureLeaseRegistry.release(m);
-          }
-        }
-      };
-      sm.recordExecutedCommand({
-        description: `Apply Procedural PBR (${pattern})`,
-        execute() {
-          const restored = new Set();
-          const removed = new Set();
-          for (const rec of undoRecords) {
-            if (rec.addedUv && rec.generatedUvAttr && rec.mesh.geometry && !rec.mesh.geometry.attributes?.uv) {
-              rec.mesh.geometry.setAttribute('uv', rec.generatedUvAttr);
-            }
-            for (const m of (Array.isArray(rec.prevMaterial) ? rec.prevMaterial : [rec.prevMaterial])) if (m) removed.add(m);
-            rec.mesh.material = Array.isArray(rec.nextMaterial) ? rec.nextMaterial.slice() : rec.nextMaterial;
-            for (const m of (Array.isArray(rec.nextMaterial) ? rec.nextMaterial : [rec.nextMaterial])) if (m) restored.add(m);
-          }
-          syncLeasesAfterSwap(restored, removed);
-          eng?.markShadowDirty?.();
-          eng?.requestRender?.();
-          sm?.emit?.('sceneChanged', { source: 'applyProceduralPBR', pattern, updatedMeshes: undoRecords.length });
-        },
-        undo() {
-          const restored = new Set();
-          const removed = new Set();
-          for (const rec of undoRecords) {
-            if (rec.addedUv && rec.mesh.geometry?.attributes?.uv === rec.generatedUvAttr) {
-              rec.mesh.geometry.deleteAttribute('uv');
-            }
-            for (const m of (Array.isArray(rec.nextMaterial) ? rec.nextMaterial : [rec.nextMaterial])) if (m) removed.add(m);
-            rec.mesh.material = Array.isArray(rec.prevMaterial) ? rec.prevMaterial.slice() : rec.prevMaterial;
-            for (const m of (Array.isArray(rec.prevMaterial) ? rec.prevMaterial : [rec.prevMaterial])) if (m) restored.add(m);
-          }
-          syncLeasesAfterSwap(restored, removed);
-          eng?.markShadowDirty?.();
-          eng?.requestRender?.();
-          sm?.emit?.('sceneChanged', { source: 'applyProceduralPBR:undo', pattern, updatedMeshes: undoRecords.length });
-        },
-      });
-    }
-
-    eng?.markShadowDirty?.();
-    eng?.requestRender?.();
-    sm?.emit?.('sceneChanged', { source: 'applyProceduralPBR', pattern, updatedMeshes: updatedCount });
+    notify();
     if (typeof window !== 'undefined') window.app?.budgetHud?.refresh?.();
-    return { ok: true, pattern, resolution, updatedMeshes: updatedCount };
+    return { ok: true, pattern, resolution, updatedMeshes: targets.size };
   }
 
   /**

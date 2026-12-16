@@ -443,12 +443,16 @@ CUSTOM_MIME_TYPES = {
 # BRIDGE STATE & WEBSOCKET HUB (PORT 8082)
 # =============================================================================
 
+_EXPORT_CANCELLED = object()
+
+
 class StudioBridgeHub:
     def __init__(self):
         # Ordered: the last registered client is the active studio tab.
         self.connected_clients = []
         self._clients_lock = threading.Lock()
         self.pending_futures = {}
+        self.pending_exports = {}
         self.pending_ws = {}
         self.active_request_ids = set()
         self.loop = None
@@ -606,6 +610,14 @@ class StudioBridgeHub:
         except BaseException:
             pass
 
+    async def cancel_export(self, session, request_id):
+        # This and WS replies run on the same event loop. Only the first wins.
+        future = self.pending_exports.get((session, request_id))
+        if not future or future.done():
+            return False
+        future.set_result(_EXPORT_CANCELLED)
+        return True
+
     async def _dispatch_to_browser(self, action_data, timeout=30.0, deadline_mono=None):
         if not self.connected_clients:
             return self._bridge_error(
@@ -645,6 +657,10 @@ class StudioBridgeHub:
         pending_ws = self.__dict__.setdefault("pending_ws", {})
         self.pending_futures[ws_msg_id] = future
         pending_ws[ws_msg_id] = target_ws
+        export_key = None
+        if action_data.get("action") == "export" and ext_req_id:
+            export_key = (action_data.pop("_export_session", "default"), ext_req_id)
+            self.pending_exports[export_key] = future
 
         try:
             async def dispatch():
@@ -655,7 +671,11 @@ class StudioBridgeHub:
                     raise
                 return await future
             remaining = max(0.001, deadline - time.monotonic())
-            return await asyncio.wait_for(dispatch(), timeout=remaining)
+            reply = await asyncio.wait_for(dispatch(), timeout=remaining)
+            if reply is _EXPORT_CANCELLED:
+                await self._send_cancel_packet(target_ws, ws_msg_id, ext_req_id, "cancelled")
+                return self._bridge_error("E_CANCELLED", "Export cancelled.")
+            return reply
         except asyncio.TimeoutError:
             await self._send_cancel_packet(target_ws, ws_msg_id, ext_req_id, "timeout")
             return self._bridge_error("E_TIMEOUT", f"Browser response timeout ({timeout_val:g}s)")
@@ -666,6 +686,8 @@ class StudioBridgeHub:
             return self._bridge_error("E_DISABLED", str(e))
         finally:
             self.pending_futures.pop(ws_msg_id, None)
+            if export_key:
+                self.pending_exports.pop(export_key, None)
             pending_ws.pop(ws_msg_id, None)
             if ext_req_id:
                 active_ids.discard(ext_req_id)
@@ -2830,13 +2852,28 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             res = bridge_hub.send_and_wait({"action": "generate", "prompt": prompt, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
             return self._send_json(200 if res.get("success") else 500, res)
 
-        # REST API: Export Scene (OBJ, STL, JSON)
+        if path == '/api/export/cancel':
+            req_id = body.get("requestId")
+            if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
+                return self._send_json(400, {"success": False})
+            if not bridge_hub.loop or not bridge_hub.loop.is_running():
+                return self._send_json(503, {"success": False})
+            session = self.headers.get("X-Studio-Session") or "default"
+            future = asyncio.run_coroutine_threadsafe(bridge_hub.cancel_export(session, req_id), bridge_hub.loop)
+            try:
+                return self._send_json(200, {"success": True, "cancelled": future.result(timeout=1)})
+            except TimeoutError:
+                future.cancel()
+                return self._send_json(504, {"success": False})
+
+        # REST API: Export Scene
         if path == '/api/export':
             fmt = body.get("format", "obj")
             t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=90.0)
             t_ms = max(1, int(round(t_s * 1000)))
             req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
             payload = {"action": "export", "format": fmt, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}
+            payload["_export_session"] = self.headers.get("X-Studio-Session") or "default"
             for opt_key in ("compression", "webpQuality", "maxTextureSize"):
                 if opt_key in body and body[opt_key] is not None:
                     payload[opt_key] = body[opt_key]

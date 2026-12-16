@@ -4,6 +4,7 @@
  * and optional mesh simplification for GLB exports & project assets.
  * File: js/exporters/gltf-transform-pipeline.js
  */
+import { assertExportActive, runExportStage } from './export-lifecycle.js';
 import { WebIO } from '@gltf-transform/core';
 import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import { dedup, prune, quantize, meshopt, simplify } from '@gltf-transform/functions';
@@ -23,11 +24,12 @@ function _toUint8Array(input) {
  * pre-configured with ALL_EXTENSIONS + MeshoptDecoder/MeshoptEncoder.
  * @returns {Promise<WebIO>}
  */
-export async function createGlbWebIO() {
-  await Promise.all([
+export async function createGlbWebIO(options = {}) {
+  await runExportStage(options, () => Promise.all([
     MeshoptDecoder.ready,
     MeshoptEncoder.ready,
-  ]);
+  ]));
+  assertExportActive(options);
   const io = new WebIO().registerExtensions(ALL_EXTENSIONS);
   io.registerDependencies({
     'meshopt.decoder': MeshoptDecoder,
@@ -62,10 +64,12 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
     keepSparse = false,
   } = options || {};
 
+  assertExportActive(options);
   const rawView = _toUint8Array(arrayBuffer);
   const rawBytes = rawView.byteLength;
-  const io = await createGlbWebIO();
-  const doc = await io.readBinary(rawView);
+  const io = await createGlbWebIO(options);
+  const doc = await runExportStage(options, () => io.readBinary(rawView));
+  assertExportActive(options);
 
   if (!keepSparse) {
     for (const acc of doc.getRoot().listAccessors()) {
@@ -78,7 +82,8 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
   if (doPrune) transforms.push(prune({ keepAttributes: true }));
 
   if (Number.isFinite(simplifyRatio) && simplifyRatio > 0 && simplifyRatio < 1) {
-    await MeshoptSimplifier.ready;
+    await runExportStage(options, () => MeshoptSimplifier.ready);
+    assertExportActive(options);
     transforms.push(simplify({
       simplifier: MeshoptSimplifier,
       ratio: simplifyRatio,
@@ -99,14 +104,18 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
   }
 
   if (transforms.length > 0) {
-    await doc.transform(...transforms);
+    // Keep Transform's shared stack and insert checkpoints between operations.
+    const checkpoint = () => assertExportActive(options);
+    await runExportStage(options, () => doc.transform(...transforms.flatMap(fn => [fn, checkpoint])));
   }
 
-  const outBytes = await io.writeBinary(doc);
+  const outBytes = await runExportStage(options, () => io.writeBinary(doc));
+  assertExportActive(options);
   const buffer = outBytes.buffer.slice(outBytes.byteOffset, outBytes.byteOffset + outBytes.byteLength);
   const compressedBytes = buffer.byteLength;
   const savingsPct = rawBytes > 0 ? ((rawBytes - compressedBytes) / rawBytes) * 100 : 0;
   const extensionsUsed = doc.getRoot().listExtensionsUsed().map((ext) => ext.extensionName);
+  assertExportActive(options);
 
   return {
     buffer,

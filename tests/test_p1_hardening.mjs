@@ -148,6 +148,10 @@ await test('7. TextureLeaseRegistry protects pooled textures across SceneManager
   // Even after disposing m2, texture remains owned by cache until clearCache/eviction
   sm.disposeMaterial(m2.material, m2);
   assert.equal(diffuseDisposed, false, 'cached entry textures stay alive until cache eviction/clear');
+  assert.equal(entry.leases, 1, 'Undo still retains the second material');
+  sm.clearHistory();
+  assert.equal(entry.leases, 1, 'live mesh still owns the lease after history eviction');
+  sm.disposeMaterial(m2.material, m2);
   assert.equal(entry.leases, 0, 'all material leases returned to 0 cleanly');
   rapid._procTexClient.clearCache({ force: true });
   assert.equal(diffuseDisposed, true, 'clearCache disposes textures once unregistered from registry');

@@ -759,6 +759,11 @@ async function dispatchLiveCommands(commands, context, objects) {
     if (signal && (command.method === 'studio.applyProceduralPBR' || command.method === 'studio.exportModel' || command.method === 'studio.renderVideo')) {
       const optIdx = command.method === 'studio.applyProceduralPBR' ? 1 : 0;
       args[optIdx] = { ...(args[optIdx] && typeof args[optIdx] === 'object' ? args[optIdx] : {}), signal };
+      if (command.method === 'studio.exportModel') {
+        // Stop() aborts the session signal; the live timer owns the deadline.
+        args[optIdx].signal = AbortSignal.any([signal, context.assetSignal]);
+        args[optIdx].deadlineAtMs = context.liveDeadlineAtMs;
+      }
     }
     if (command.method.startsWith('studio.modifiers.')) {
       const mesh = args[2] || sm?.getActiveObject?.();
@@ -1268,6 +1273,7 @@ export class CopilotRuntime {
       THREE: this.THREE,
       assetSignal: assetAbort.signal,
       liveSignal: liveAbort.signal,
+      liveDeadlineAtMs: Date.now() + (deadlineAt - nowMs()),
     };
 
     try {
@@ -1451,8 +1457,9 @@ export class CopilotRuntime {
           const livePromise = dispatchLiveCommands(response.commands || [], context, liveObjects);
           const timeoutPromise = new Promise((_, reject) => {
             liveTimer = setTimeout(() => {
-              liveAbort.abort();
-              reject(runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`));
+              const error = runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`);
+              liveAbort.abort(error);
+              reject(error);
             }, remainingMs);
           });
           dispatched = await Promise.race([livePromise, timeoutPromise]);
