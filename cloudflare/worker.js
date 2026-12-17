@@ -14,6 +14,7 @@
  *     and strict isolated Worker CSP on `/assets/*-exec-worker-*.js`).
  */
 
+import shipPolicy from '../assets/asset-ship-policy.json' with { type: 'json' };
 import { handleCloudBff } from './cloud-bff.js';
 import { handleBridgeRoute, handleMcpEndpoint } from './mcp-endpoint.js';
 export { StudioBridgeHub } from './bridge-do.js';
@@ -286,6 +287,8 @@ async function serveFromR2(request, env, pathname) {
   const key = normalizeR2Key(pathname);
   if (!key) return new Response('Bad Request', { status: 400 });
 
+  // A stale or manually uploaded bucket object is not a release asset.
+  if (!Object.hasOwn(shipPolicy.runtimeSha256, key)) return null;
   const rangeHeader = request.headers.get('Range');
   let object;
   let rangeInfo = null;
