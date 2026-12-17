@@ -10,7 +10,7 @@
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 > **Bản sửa PR #16 ngày 17/12/2026** — Giữ Draft. Đã tách sửa Director WebM, danh mục runtime/R2 và kiểm tra CI trước triển khai từ `cd02ae6`. Kết quả phía dưới ngày 14/12 là lịch sử. Cần kiểm định lại trên SHA tích hợp và giải quyết các điều kiện phân phối ở [quy trình phát hành](docs/RELEASE_AND_GIT_WORKFLOW.md).
 > `node tests/test_release_boundaries.mjs`, `node tests/test_cloudflare_worker.mjs`, `npm run build:cdn`, Docker runtime 17/17 và `actionlint` PASS local. Trên bản ghép thử với `68acc39`, 15/15 thay đổi cố ý làm hỏng điều kiện phát hành đã bị test phát hiện. Test WebM phát hiện thêm trường hợp bỏ chờ MediaRecorder.
-> `REQUIRE_NO_SKIPS=1 STUDIO_TRACK3_GPU=1 bash tests/run_all.sh` PASS ngày 17/12/2026 trên nền #16, exit 0, không skip. Trên bản ghép #17, chỉ chạy lại các nhóm Worker, phát hành, Director 3.9.2 và đồng bộ tài liệu. Cả hai lượt WebM có 4/3 frame ở ca trì hoãn 420 ms, báo đúng chế độ dự phòng. Chưa push hoặc triển khai.
+> `REQUIRE_NO_SKIPS=1 STUDIO_TRACK3_GPU=1 bash tests/run_all.sh` PASS ngày 17/12/2026 trên nền #16, exit 0, không skip. Trên bản ghép #17, chỉ chạy lại các nhóm Worker, phát hành, Director 3.9.2 và đồng bộ tài liệu. Cả hai lượt WebM có 4/3 frame ở ca trì hoãn 420 ms, báo đúng chế độ dự phòng. CI kiểm tra cả PR nhắm vào nhánh tính năng để tách bản sửa khỏi diff tích lũy. Chưa triển khai.
 
 
 - **Ngày cập nhật:** `14/12/2026`
@@ -30,7 +30,7 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
-> 17/12/2026 — Bản sửa PR #16 giữ nguyên bộ đếm của nhánh. Điều kiện phân phối và kiểm định tích hợp được theo dõi tại §0.
+> 17/12/2026 — Mở rộng CI cho bản sửa PR #16, giữ nguyên bộ đếm của nhánh. Điều kiện phân phối và kiểm định tích hợp được theo dõi tại §0.
 
 
 Đối chiếu ngày 14/12/2026. Bản vá bổ sung thuộc `AUD-RND-12`, giữ nguyên số mục.
