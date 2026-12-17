@@ -61,9 +61,9 @@ export function buildChatMutations() {
   }
   copilot('M05', 'CHAT-SSE-02', CrashBeforeDispatch, 'ERROR', /^Error: pre_dispatch_crash$/);
   // Keep the real raw streaming path, removing only the callback in place of the bridge.
-  copilot('M06', 'CHAT-SSE-02', NoDeltaCallback, 'ERROR', /Bridged SSE preserved stream=true but dropped onTextDelta callbacks/,
+  copilot('M06', 'CHAT-SSE-02', NoDeltaCallback, 'FAIL', /Bridged SSE preserved stream=true but dropped onTextDelta callbacks/,
     { installToolCalling: async () => {} });
-  copilot('M06', 'CHAT-SSE-02', AICopilot, 'ERROR', /Malformed request body.stream type: "invalid"/, {
+  copilot('M06', 'CHAT-SSE-02', AICopilot, 'FAIL', /Malformed request body.stream type: "invalid"/, {
     installToolCalling: async copilot => {
       copilot._callProxyAPI = async () => {
         await fetch('/api/ai/chat', { method: 'POST', body: JSON.stringify({

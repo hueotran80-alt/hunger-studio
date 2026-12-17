@@ -175,7 +175,7 @@ export function createTrack430ProviderProbes(deps = {}) {
       suite: 'sse',
       category: 'provider_contract',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-05a',
         'anthropic_text_delta_ignored',
@@ -218,7 +218,7 @@ export function createTrack430ProviderProbes(deps = {}) {
       suite: 'sse',
       category: 'provider_contract',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-05b',
         'anthropic_message_stop_ignored',
@@ -316,9 +316,10 @@ export function createTrack430ProviderProbes(deps = {}) {
           caught && caught.constructor === Error && caught.message === 'anth_after_delta',
           `Expected Error("anth_after_delta") on native Anthropic error after delta, got ${caught?.constructor?.name}: ${caught?.message}`,
         );
-        assert.ok(
-          deltas.length === 0,
-          `Unexpected Anthropic delta observation: ${JSON.stringify(deltas)}`,
+        assert.deepEqual(
+          deltas,
+          ['AnthPartial'],
+          `Expected native Anthropic partial delta before error, got: ${JSON.stringify(deltas)}`,
         );
       },
     }),
@@ -329,43 +330,65 @@ export function createTrack430ProviderProbes(deps = {}) {
       suite: 'sse',
       category: 'provider_contract',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-05e',
         'edge_provider_unsupported',
         (d) => d.status === 400 && d.errorCode === 'E_INVALID_ARG' && d.upstreamFetchCount === 0,
       ),
       async run() {
-        await withNoExternalNetworkFetch(null, async ({ getBlockedAttemptCount }) => {
-          const req = new Request('https://edge.test/api/ai/chat', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', 'x-ai-provider-key': 'sk-ant-dummy' },
-            body: JSON.stringify({ provider: 'anthropic', messages: [{ role: 'user', content: 'hi' }], stream: false }),
-          });
-          const res = await edgeHandler(req, {}, new URL(req.url));
-          assert.equal(getBlockedAttemptCount(), 0);
-          if (res.status === 200) {
-            const data = await res.json();
-            assert.equal(typeof data.choices?.[0]?.message?.content, 'string');
-            return;
-          }
+        const origFetch = globalThis.fetch;
+        const anthCalls = [];
+        globalThis.fetch = async (url, init) => {
+          anthCalls.push({ url: String(url), init });
+          const hdrs = Object.fromEntries(Object.entries(init?.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
+          assert.equal(hdrs['x-api-key'], 'sk-ant-dummy', 'Edge Anthropic adapter must send x-api-key');
+          assert.equal(hdrs['anthropic-version'], '2023-06-01', 'Edge Anthropic adapter must send anthropic-version');
+          assert.equal(hdrs.authorization, undefined, 'Edge Anthropic adapter must not send Authorization Bearer');
+          return new Response(JSON.stringify({
+            id: 'msg_05e',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'AnthropicEdgeOK' }],
+            stop_reason: 'end_turn',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        };
+        try {
+          await withNoExternalNetworkFetch('https://api.anthropic.com/v1/messages', async ({ getBlockedAttemptCount }) => {
+            const req = new Request('https://edge.test/api/ai/chat', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', 'x-ai-provider-key': 'sk-ant-dummy' },
+              body: JSON.stringify({ provider: 'anthropic', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+            });
+            const res = await edgeHandler(req, {}, new URL(req.url));
+            assert.equal(getBlockedAttemptCount(), 0);
+            if (res.status === 200) {
+              const data = await res.json();
+              assert.equal(data.choices?.[0]?.message?.content, 'AnthropicEdgeOK');
+              assert.equal(anthCalls.length, 1, 'Edge must dispatch to api.anthropic.com/v1/messages');
+              return;
+            }
 
-          // Precondition (regular AssertionError -> HTTP 500 or schema drift becomes ERROR, never EXPECTED_RED).
-          const body = await res.json();
-          assert.equal(res.status, 400, `Unexpected Edge HTTP status ${res.status} (expected 400 E_INVALID_ARG)`);
-          assert.equal(body?.error?.message, 'Nguồn AI không hợp lệ.', 'Edge rejected a different argument');
-          assert.equal(body?.success, false, 'Expected { success: false } Edge error response');
-          assert.equal(body?.error?.code, 'E_INVALID_ARG', `Unexpected Edge error code ${body?.error?.code}`);
+            // Precondition (regular AssertionError -> HTTP 500 or schema drift becomes ERROR/FAIL).
+            const body = await res.json();
+            assert.equal(res.status, 400, `Unexpected Edge HTTP status ${res.status} (expected 400 E_INVALID_ARG)`);
+            assert.equal(body?.error?.message, 'Nguồn AI không hợp lệ.', 'Edge rejected a different argument');
+            assert.equal(body?.success, false, 'Expected { success: false } Edge error response');
+            assert.equal(body?.error?.code, 'E_INVALID_ARG', `Unexpected Edge error code ${body?.error?.code}`);
 
-          throw createCharacterizedFailure({
-            probeId: 'SSE-PRV-05e',
-            kind: 'edge_provider_unsupported',
-            message: `Edge handleCloudBff rejected anthropic with HTTP ${res.status} (${body.error.code})`,
-            actual: { status: res.status, errorCode: body.error.code },
-            expected: { status: 200 },
-            details: { status: res.status, errorCode: body.error.code, upstreamFetchCount: getBlockedAttemptCount() },
+            throw createCharacterizedFailure({
+              probeId: 'SSE-PRV-05e',
+              kind: 'edge_provider_unsupported',
+              message: `Edge handleCloudBff rejected anthropic with HTTP ${res.status} (${body.error.code})`,
+              actual: { status: res.status, errorCode: body.error.code },
+              expected: { status: 200 },
+              details: { status: res.status, errorCode: body.error.code, upstreamFetchCount: getBlockedAttemptCount() },
+            });
           });
-        });
+        } finally {
+          globalThis.fetch = origFetch;
+        }
       },
     }),
 

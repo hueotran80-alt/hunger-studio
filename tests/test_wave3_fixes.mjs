@@ -454,7 +454,9 @@ await test('v1.0 Stage 1 removes three-gpu-pathtracer wrappers and defaults path
 await test('single-source AI provider catalog exposes official Gemini/OpenAI models with zero motapis', () => {
   const catalog = JSON.parse(fs.readFileSync(new URL('../js/ai/ai-provider-catalog.json', import.meta.url), 'utf8'));
   assert.strictEqual(catalog.providers.motapis, undefined);
-  assert.strictEqual(catalog.providers.anthropic.available, false);
+  assert.strictEqual(catalog.providers.anthropic.available, true);
+  assert.strictEqual(catalog.providers.anthropic.byokAllowed, true);
+  assert.ok(catalog.providers.anthropic.models.some((m) => m.id === 'claude-sonnet-4-6'));
   assert.strictEqual(catalog.providers.custom.byokAllowed, false);
   const geminiIds = catalog.providers.gemini.models.map((m) => m.id);
   const openaiIds = catalog.providers.openai.models.map((m) => m.id);

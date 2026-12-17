@@ -21,8 +21,14 @@ import {
   validateAiChatRequest,
 } from '../js/ai/provider-config.js';
 import {
+  buildAnthropicUpstreamHeaders,
+  buildAnthropicMessagesPayload,
+  normalizeAnthropicJsonResponse,
+} from '../js/ai/anthropic-adapter.js';
+import {
   createSecretRedactingStream,
   redactJsonText,
+  redactJsonValue,
 } from '../js/ai/secret-stream-redactor.js';
 
 const COMMUNITY_CATEGORIES = Object.freeze([
@@ -627,6 +633,14 @@ async function handleAiChat(request, env, cfg, user) {
   }
   const messages = validateAiMessages(body.messages);
   const { provider, model, authMode, byokKey, endpoint, keys, temperature, maxTokens } = validated;
+  let anthropicPayload = validated.anthropicPayload || null;
+  if (provider === 'anthropic' && !anthropicPayload) {
+    const built = buildAnthropicMessagesPayload({ model, messages, temperature, maxTokens, stream: body.stream === true });
+    if (!built.ok) {
+      throw new CloudError(built.code, built.message, built.status, '', { category: 'validation', retryableSafe: false });
+    }
+    anthropicPayload = built.payload;
+  }
 
   const aiCost = authMode === 'byok' ? 0 : cfg.costs.ai_chat;
   if (!user && aiCost > 0) {
@@ -666,6 +680,7 @@ async function handleAiChat(request, env, cfg, user) {
     ...parseKeyPool(
       env.OPENAI_API_KEYS, env.OPENAI_API_KEY,
       env.GEMINI_API_KEYS, env.GEMINI_API_KEY,
+      env.ANTHROPIC_API_KEYS, env.ANTHROPIC_API_KEY,
       env.CUSTOM_API_KEYS, env.CUSTOM_API_KEY,
     ),
   ];
@@ -673,26 +688,33 @@ async function handleAiChat(request, env, cfg, user) {
   let upstreamErrorMeta = null;
   try {
     const wantStream = body.stream === true;
-    const reqPayload = JSON.stringify({
-      model,
-      messages,
-      temperature,
-      max_tokens: maxTokens,
-      ...(wantStream ? { stream: true } : {}),
-    });
+    const reqPayload = JSON.stringify(
+      provider === 'anthropic'
+        ? anthropicPayload
+        : {
+            model,
+            messages,
+            temperature,
+            max_tokens: maxTokens,
+            ...(wantStream ? { stream: true } : {}),
+          },
+    );
     let lastOutcome = null;
     let isRedirect = false;
     for (const apiKey of keys) {
       try {
+        const reqHeaders = provider === 'anthropic'
+          ? { ...buildAnthropicUpstreamHeaders(apiKey, wantStream), 'User-Agent': 'HungerStudio/2.0' }
+          : {
+              'Content-Type': 'application/json',
+              ...(wantStream ? { Accept: 'text/event-stream, application/json' } : {}),
+              Authorization: `Bearer ${apiKey}`,
+              'User-Agent': 'HungerStudio/2.0',
+            };
         const upstream = await fetch(endpoint, {
           method: 'POST',
           redirect: 'manual',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(wantStream ? { Accept: 'text/event-stream, application/json' } : {}),
-            Authorization: `Bearer ${apiKey}`,
-            'User-Agent': 'HungerStudio/2.0',
-          },
+          headers: reqHeaders,
           body: reqPayload,
         });
         if (upstream.status >= 300 && upstream.status < 400) {
@@ -716,6 +738,22 @@ async function handleAiChat(request, env, cfg, user) {
           }
           const rawText = await upstream.text();
           const safeText = redactJsonText(rawText, allSecrets);
+          if (provider === 'anthropic') {
+            let parsedAnt;
+            try { parsedAnt = JSON.parse(safeText); } catch { parsedAnt = null; }
+            const norm = normalizeAnthropicJsonResponse(parsedAnt, model);
+            if (!norm.ok) {
+              throw new CloudError(norm.code, norm.message, norm.status, '', {
+                category: 'upstream_stream_error',
+                retryableSafe: false,
+              });
+            }
+            const safeNorm = redactJsonValue(norm.body, allSecrets);
+            return new Response(JSON.stringify(safeNorm), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          }
           return new Response(safeText, {
             status: 200,
             headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
@@ -723,11 +761,12 @@ async function handleAiChat(request, env, cfg, user) {
         }
         const rawErrText = await upstream.text();
         const safeErrText = redactSecrets(rawErrText, allSecrets);
-        const classified = classifyUpstreamHttpError(upstream.status, safeErrText);
+        const classified = classifyUpstreamHttpError(upstream.status, safeErrText, provider);
         lastOutcome = classified;
         // Only rotate managed keys on eligible pre-stream transient 429 (non-quota) or 5xx (non-504).
         if (authMode === 'byok' || !classified.canRotateKey) break;
-      } catch (_fetchErr) {
+      } catch (fetchErr) {
+        if (fetchErr instanceof CloudError) throw fetchErr;
         // Transport / timeout / lost response / body read failure: outcome on upstream is uncertain.
         // Stop immediately (0 rotation, retryableSafe=false).
         lastOutcome = {

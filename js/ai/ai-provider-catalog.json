@@ -39,11 +39,15 @@
     },
     "anthropic": {
       "displayName": "Anthropic Claude",
-      "available": false,
-      "endpoint": null,
-      "defaultModel": "",
-      "byokAllowed": false,
-      "models": []
+      "available": true,
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "defaultModel": "claude-sonnet-4-6",
+      "byokAllowed": true,
+      "models": [
+        { "id": "claude-sonnet-4-6", "vision": true, "streaming": true, "maxOutputTokens": 128000 },
+        { "id": "claude-haiku-4-5-20251001", "vision": true, "streaming": true, "maxOutputTokens": 64000 },
+        { "id": "claude-opus-4-6", "vision": true, "streaming": true, "maxOutputTokens": 128000 }
+      ]
     }
   }
 }

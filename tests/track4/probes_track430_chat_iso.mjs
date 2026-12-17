@@ -88,7 +88,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
       suite: 'chat',
       category: 'integration_bug',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'CHAT-SSE-02',
         'bridge_stripped_sse',

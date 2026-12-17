@@ -8,8 +8,8 @@ export function buildSseMutations() {
   function parser(id, target, parseOpenAiSseStream, status, reason) {
     cases.push({ id, target, deps: { parseOpenAiSseStream }, status, reason });
   }
-  function edge(id, handleCloudBff, reason) {
-    cases.push({ id, target: 'SSE-PRV-05e', deps: { handleCloudBff }, status: 'ERROR', reason });
+  function edge(id, handleCloudBff, status, reason) {
+    cases.push({ id, target: 'SSE-PRV-05e', deps: { handleCloudBff }, status, reason });
   }
   const crash = err => async () => { throw err; };
   function afterControl(fault) {
@@ -38,7 +38,7 @@ export function buildSseMutations() {
   parser('M02', 'SSE-FRM-08', afterControl(crash(new assert.AssertionError({ message: sentinel }))),
     'FAIL', /^unbounded SSE lineBuffer/);
   for (const [suffix, message, status] of [
-    ['02', 'boom_after', 'FAIL_ASSERT'], ['05b', 'trailing_after_stop', 'ERROR'],
+    ['02', 'boom_after', 'FAIL_ASSERT'], ['05b', 'trailing_after_stop', 'FAIL_ASSERT'],
     ['05c', 'anth_before_delta', 'FAIL'], ['05d', 'anth_after_delta', 'FAIL'],
   ]) {
     for (const err of [new TypeError(message), new assert.AssertionError({ message })]) {
@@ -56,9 +56,9 @@ export function buildSseMutations() {
   const reject = (status, message) => async () => Response.json({
     success: false, error: { code: status === 500 ? 'E_INTERNAL' : 'E_INVALID_ARG', message },
   }, { status });
-  edge('M03', reject(500, 'Internal failure'), /Unexpected Edge HTTP status 500/);
-  edge('M03', reject(400, 'Invalid messages'), /Edge rejected a different argument/);
-  edge('M04', async () => fetch('https://blocked.invalid/messages'), /^UnexpectedExternalFetchError: Unexpected outbound fetch blocked/);
+  edge('M03', reject(500, 'Internal failure'), 'FAIL', /Unexpected Edge HTTP status 500/);
+  edge('M03', reject(400, 'Invalid messages'), 'FAIL', /Edge rejected a different argument/);
+  edge('M04', async () => fetch('https://blocked.invalid/messages'), 'ERROR', /^UnexpectedExternalFetchError: Unexpected outbound fetch blocked/);
 
   parser('M12', 'SSE-PRV-03', crash(new TypeError('eof_crash')), 'ERROR', /^TypeError: eof_crash$/);
   parser('M13', 'SSE-ABT-01b', crash(new Error('generic_non_abort')), 'FAIL', /^Expected AbortError, got Error: generic_non_abort$/);
