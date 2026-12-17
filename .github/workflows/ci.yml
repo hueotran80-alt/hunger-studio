@@ -111,5 +111,10 @@ jobs:
           SUITE_TIMEOUT_SEC: "240"
           PATHTRACE_TIMEOUT_SEC: "900"
         run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          REQUIRE_HARDWARE_GPU=1 node tests/test_track392_closeout.mjs
           npm run test:browser
           npm run test:dist
