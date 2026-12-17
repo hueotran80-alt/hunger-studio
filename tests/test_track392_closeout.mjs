@@ -95,7 +95,10 @@ try {
     for (let i = 0; i < 120 && !(window.app && window.studio && window.mocapUI && window.engine); i++) {
       await new Promise((r) => setTimeout(r, 100));
     }
-    return Boolean(window.mocapUI);
+    if (!(window.app && window.studio && window.mocapUI && window.engine)) throw Error('Studio startup timed out');
+    await window.engine.rendererReadyPromise;
+    if (!window.engine._rendererReady) throw Error('Renderer backend did not initialize');
+    return true;
   })()`, 30000);
 
   const e2e = await browser.evalAsync(`(async () => {
@@ -218,6 +221,30 @@ try {
     engine.scene.add(movCube);
     const origVE = window.VideoEncoder;
     window.VideoEncoder = undefined;
+    const originalReady = engine.rendererReadyPromise;
+    let earlyDraw = false;
+    const startupProbe = signal => window.studio.recordDirectorWebM({
+      duration: 0.25, fps: 12, width: 240, height: 320, fileName: 'never_startup.webm', signal,
+      onFrame: () => { earlyDraw = true; throw Error('Drew before renderer initialization'); },
+    });
+    try {
+      engine._rendererReady = false;
+      engine.rendererReadyPromise = new Promise(() => {});
+      const controller = new AbortController();
+      const interrupted = startupProbe(controller.signal);
+      controller.abort();
+      await interrupted.then(() => { throw Error('Expected startup abort'); }, err => {
+        if (err.name !== 'AbortError') throw err;
+      });
+      engine.rendererReadyPromise = Promise.resolve();
+      await startupProbe().then(() => { throw Error('Expected initialization failure'); }, err => {
+        if (!err.message.includes('renderer initialization failed')) throw err;
+      });
+      if (earlyDraw) throw Error('Renderer startup guard bypassed');
+    } finally {
+      engine._rendererReady = true;
+      engine.rendererReadyPromise = originalReady;
+    }
     const dirRuns = [];
     const nativeRecorder = window.MediaRecorder;
     let ready = true;
@@ -242,9 +269,17 @@ try {
         if (dCfg.ortho && !engine.camera.isOrthographicCamera) engine.toggleProjection();
         if (!dCfg.ortho && engine.camera.isOrthographicCamera) engine.toggleProjection();
         let frameCallbacks = 0;
+        if (dCfg.slow) {
+          engine._rendererReady = false;
+          engine.rendererReadyPromise = new Promise(resolve => setTimeout(() => {
+            engine._rendererReady = true;
+            resolve();
+          }, 120));
+        }
         const r = await window.studio.recordDirectorWebM({
           duration: dCfg.duration, fps: dCfg.fps, width: dCfg.width, height: dCfg.height, fileName: dCfg.name,
           onFrame: (t) => {
+            if (!engine._rendererReady) throw Error('Drew before delayed backend was ready');
             if (t > 0 && !ready) throw Error('Director advanced before MediaRecorder startup');
             frameCallbacks++;
             movCube.position.set(-1.2 + (2.4 * t) / dCfg.duration, 0, 0);
@@ -255,6 +290,7 @@ try {
         dirRuns.push({ ...dCfg, res: r });
       }
     } finally {
+      engine.rendererReadyPromise = originalReady;
       window.MediaRecorder = nativeRecorder;
       window.VideoEncoder = origVE;
     }
@@ -401,6 +437,7 @@ try {
     'dir_fb_cold_portrait.webm', 'dir_fb_warm_landscape.webm', 'dir_fb_ortho_portrait.webm',
     'dir_fb_long_landscape.webm', 'dir_fb_slow.webm',
   ]);
+  assert.ok(!uploadedNames.has('never_startup.webm'));
   const dirSummary = [];
   for (const d of e2e.dirRuns) {
     const probe = JSON.parse(execFileSync(ffprobeBin, ['-v', 'error', '-show_streams', '-show_frames', '-of', 'json', path.join(outDir, d.name)], { encoding: 'utf8' }));
