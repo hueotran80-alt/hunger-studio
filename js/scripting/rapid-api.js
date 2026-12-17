@@ -3910,26 +3910,40 @@ export class RapidStudio {
         recorder.ondataavailable = (e) => {
           if (e.data && e.data.size > 0) chunks.push(e.data);
         };
-        let onStartTimer = null;
-        const startedPromise = new Promise((resolve) => {
-          recorder.onstart = () => {
-            if (onStartTimer !== null) clearTimeout(onStartTimer);
-            resolve();
-          };
-          onStartTimer = setTimeout(resolve, 250);
-        });
+        let started = false;
+        recorder.onstart = () => { started = true; };
         const donePromise = new Promise((resolve, reject) => {
           recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
           recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
         });
+        donePromise.catch(() => {}); // May reject during startup, before the final await.
         recorder.start(100);
-        await startedPromise;
+        // Some browsers defer onstart until the first captured frame. Request it
+        // before advancing the scene clock. Repaint pixels without replaying onFrame.
+        const primeDeadline = performance.now() + 3000;
+        const repaint = () => {
+          videoTrack?.requestFrame?.();
+          compCtx.save();
+          compCtx.globalCompositeOperation = 'copy';
+          compCtx.drawImage(compCanvas, 0, 0);
+          compCtx.restore();
+        };
+        let nextPrime = 0;
+        while (!started && recorder.state === 'recording') {
+          checkAbort();
+          if (performance.now() >= primeDeadline) throw new Error('MediaRecorder failed to start capture');
+          if (performance.now() >= nextPrime) {
+            repaint();
+            nextPrime = performance.now() + 250;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
         const frameIntervalMs = Math.max(16, Math.round(1000 / safeFps));
         for (let i = 0; i < totalFrames; i++) {
           checkAbort();
           const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
-          drawCompositedFrame(t);
-          if (typeof videoTrack?.requestFrame === 'function') {
+          if (i !== 0) drawCompositedFrame(t);
+          if (i !== 0 && typeof videoTrack?.requestFrame === 'function') {
             try { videoTrack.requestFrame(); } catch (_) {}
           }
           frameCount += 1;
@@ -3937,14 +3951,11 @@ export class RapidStudio {
         }
         const flushDeadline = performance.now() + 2000;
         while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline && !signal?.aborted) {
-          drawCompositedFrame(duration);
-          try { videoTrack?.requestFrame?.(); } catch (_) {}
-          try { recorder.requestData(); } catch (_) {}
+          repaint();
           await new Promise((r) => setTimeout(r, 60));
         }
         checkAbort();
         if (recorder.state === 'recording') {
-          try { recorder.requestData(); } catch (_) {}
           recorder.stop();
         }
         let stopTimer = null;

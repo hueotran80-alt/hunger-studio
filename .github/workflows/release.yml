@@ -30,6 +30,7 @@ jobs:
             echo "::error::CLOUDFLARE_API_TOKEN secret is not configured; refusing fake-green release deploy." >&2
             exit 1
           fi
+          node scripts/check_publication.mjs
           npm ci
           npm run check:docs
           npm run build:cdn
@@ -50,9 +51,8 @@ jobs:
         run: |
           EXPECTED_RELEASE="hunger-motion@$(node -p "require('./package.json').version")"
           for attempt in 1 2 3 4 5; do
-            HEALTH="$(curl -fsS https://hunger-studio.hunger-studio-vn.workers.dev/healthz)"
-            echo "Production /healthz attempt $attempt: $HEALTH"
-            if node -e 'const h=JSON.parse(process.argv[1]); if(h.ok===true && h.sentryConfigured===true && h.release===process.argv[2]) process.exit(0); process.exit(1);' "$HEALTH" "$EXPECTED_RELEASE"; then
+            if HEALTH="$(curl -fsS --max-time 15 https://hunger-studio.hunger-studio-vn.workers.dev/healthz)" &&
+              node scripts/staging_gate.mjs production "$HEALTH" "$EXPECTED_RELEASE"; then
               exit 0
             fi
             sleep 3

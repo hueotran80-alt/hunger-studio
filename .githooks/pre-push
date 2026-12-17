@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local safety guard complementing GitHub branch protection on `main`
-CURRENT_BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo '')"
-if [ "$CURRENT_BRANCH" = "main" ] && [ "${ALLOW_MAIN_PUSH:-0}" != "1" ]; then
-  echo "GUARD: Direct push to 'main' is discouraged. Open a PR from feat/* or fix/* (or override intentionally with ALLOW_MAIN_PUSH=1)."
-  exit 1
-fi
+# Git supplies one line per update, including deletes and explicit refspecs.
+while read -r local_ref local_oid remote_ref remote_oid; do
+  if [[ "$remote_ref" == refs/heads/main && "${ALLOW_MAIN_PUSH:-0}" != 1 ]]; then
+    echo "GUARD: Push to main blocked. Open a PR." >&2
+    exit 1
+  fi
+done

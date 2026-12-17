@@ -219,22 +219,43 @@ try {
     const origVE = window.VideoEncoder;
     window.VideoEncoder = undefined;
     const dirRuns = [];
+    const nativeRecorder = window.MediaRecorder;
+    let ready = true;
+    // Reproduce a cold startup longer than the previous 250 ms timeout.
+    class DelayedRecorder extends nativeRecorder {
+      set onstart(callback) {
+        super.onstart = event => setTimeout(() => { ready = true; callback(event); }, 420);
+      }
+    }
     try {
       for (const dCfg of [
         { name: 'dir_fb_cold_portrait.webm', duration: 0.25, fps: 12, width: 240, height: 320, ortho: false },
         { name: 'dir_fb_warm_landscape.webm', duration: 0.25, fps: 12, width: 320, height: 240, ortho: false },
         { name: 'dir_fb_ortho_portrait.webm', duration: 0.25, fps: 12, width: 240, height: 320, ortho: true },
         { name: 'dir_fb_long_landscape.webm', duration: 0.6, fps: 15, width: 320, height: 240, ortho: false },
+        { name: 'dir_fb_slow.webm', duration: 0.25, fps: 12, width: 320, height: 240, ortho: false, slow: true },
       ]) {
+        if (dCfg.slow) {
+          ready = false;
+          window.MediaRecorder = DelayedRecorder;
+        }
         if (dCfg.ortho && !engine.camera.isOrthographicCamera) engine.toggleProjection();
         if (!dCfg.ortho && engine.camera.isOrthographicCamera) engine.toggleProjection();
+        let frameCallbacks = 0;
         const r = await window.studio.recordDirectorWebM({
           duration: dCfg.duration, fps: dCfg.fps, width: dCfg.width, height: dCfg.height, fileName: dCfg.name,
-          onFrame: (t) => { movCube.position.set(-1.2 + (2.4 * t) / dCfg.duration, 0, 0); },
+          onFrame: (t) => {
+            if (t > 0 && !ready) throw Error('Director advanced before MediaRecorder startup');
+            frameCallbacks++;
+            movCube.position.set(-1.2 + (2.4 * t) / dCfg.duration, 0, 0);
+          },
         });
+        if (frameCallbacks !== Math.round(dCfg.duration * dCfg.fps)) throw Error('Unexpected Director callback count');
+        window.MediaRecorder = nativeRecorder;
         dirRuns.push({ ...dCfg, res: r });
       }
     } finally {
+      window.MediaRecorder = nativeRecorder;
       window.VideoEncoder = origVE;
     }
 
@@ -376,6 +397,10 @@ try {
   const uploadedNames = new Set(uploads.map((u) => u.name));
   assert.ok(!uploadedNames.has('never_exact.webm') && !uploadedNames.has('never_boom.webm') && !uploadedNames.has('never_pre.webm') && !uploadedNames.has('never_mid.webm'));
 
+  assert.deepEqual(e2e.dirRuns.map(d => d.name), [
+    'dir_fb_cold_portrait.webm', 'dir_fb_warm_landscape.webm', 'dir_fb_ortho_portrait.webm',
+    'dir_fb_long_landscape.webm', 'dir_fb_slow.webm',
+  ]);
   const dirSummary = [];
   for (const d of e2e.dirRuns) {
     const probe = JSON.parse(execFileSync(ffprobeBin, ['-v', 'error', '-show_streams', '-show_frames', '-of', 'json', path.join(outDir, d.name)], { encoding: 'utf8' }));

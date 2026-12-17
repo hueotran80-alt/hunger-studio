@@ -97,6 +97,7 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
       SENTRY_DSN: bindings.secret(),
       TELEMETRY_ADMIN_TOKEN: bindings.secret(),
       // Public non-secret AI defaults, environment tag & credit pricing
+      BUILD_SHA: bindings.text(process.env.GITHUB_SHA || 'local'),
       STUDIO_ENV: bindings.text(isStaging ? 'staging' : 'production'),
       AI_RATE_LIMIT_PER_MIN: bindings.text(isStaging ? '60' : '30'),
       AI_PROVIDER: bindings.text('motapis'),

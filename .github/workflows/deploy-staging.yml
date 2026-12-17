@@ -1,14 +1,21 @@
 name: Deploy Staging (Cloudflare Edge + R2 + Supabase)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
 
 jobs:
   deploy-staging:
     name: Deploy hunger-studio-staging
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     environment: staging
     steps:
       - uses: actions/checkout@v4
@@ -18,8 +25,15 @@ jobs:
           node-version: "24"
           cache: "npm"
 
+      - name: Verify publication evidence and dependencies
+        run: |
+          node scripts/check_publication.mjs
+          npm ci
+          npm run check:docs
+
       - name: Verify credentials, docs & deploy Cloudflare Staging Worker
         env:
+          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           STAGING_SUPABASE_URL: ${{ vars.STAGING_SUPABASE_URL }}
           STAGING_SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
@@ -45,17 +59,16 @@ jobs:
             echo "::error::STAGING_R2_BUCKET cannot use production bucket hunger-assets." >&2
             exit 1
           fi
-          npm ci
-          npm run check:docs
+          node scripts/staging_gate.mjs ci
+          unset GH_TOKEN
           npx cf deploy -m staging --force
 
       - name: Smoke-check staging healthz release & Motion landing
         run: |
           EXPECTED_RELEASE="hunger-motion@$(node -p "require('./package.json').version")"
           for attempt in 1 2 3 4 5; do
-            HEALTH="$(curl -fsS https://hunger-studio-staging.hunger-studio-vn.workers.dev/healthz)"
-            echo "Staging /healthz attempt $attempt: $HEALTH"
-            if node -e 'const h=JSON.parse(process.argv[1]); if(h.ok===true && h.sentryConfigured===true && h.release===process.argv[2]) process.exit(0); process.exit(1);' "$HEALTH" "$EXPECTED_RELEASE"; then
+            if HEALTH="$(curl -fsS --max-time 15 https://hunger-studio-staging.hunger-studio-vn.workers.dev/healthz)" &&
+              node scripts/staging_gate.mjs health "$HEALTH" "$EXPECTED_RELEASE"; then
               break
             fi
             [ "$attempt" -eq 5 ] && { echo "::error::Staging /healthz release mismatch (expected $EXPECTED_RELEASE)" >&2; exit 1; }

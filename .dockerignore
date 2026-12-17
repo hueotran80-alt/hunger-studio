@@ -25,6 +25,7 @@ audit
 !PRIVACY.md
 !TERMS.md
 !THIRD_PARTY_LICENSES.md
+!vendor/**/LICENSE.md
 models/pose_landmarker_heavy.task
 models/hunyuan_inputs
 models/hunyuan_outputs
