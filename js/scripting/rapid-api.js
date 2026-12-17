@@ -3712,6 +3712,25 @@ export class RapidStudio {
       throw new Error('3D Engine renderer/camera not initialized');
     }
 
+    // Engine construction publishes the renderer before its backend is ready.
+    // Wait before changing camera, controls or canvas state, even for fallback.
+    if (engine._rendererReady === false) {
+      let cancelled;
+      try {
+        const pending = [engine.rendererReadyPromise];
+        if (signal) pending.push(new Promise((_, reject) => {
+          cancelled = () => reject(new DOMException('Director WebM recording cancelled', 'AbortError'));
+          signal.addEventListener('abort', cancelled, { once: true });
+        }));
+        await Promise.race(pending);
+      } finally {
+        if (cancelled) signal.removeEventListener('abort', cancelled);
+      }
+      checkAbort();
+      // Engine.init logs backend failures and resolves its promise.
+      if (!engine._rendererReady) throw new Error('Director WebM renderer initialization failed');
+    }
+
     const camera = engine.camera;
     const glCanvas = engine.renderer.domElement;
     const prevRatio = engine.renderer.getPixelRatio();
