@@ -194,14 +194,14 @@ Mặc định server chỉ nghe `127.0.0.1`; API kiểm tra Host/Origin và khô
 ## Build production & thu gọn asset
 
 ```bash
-npm run build                     # dist/ đầy đủ theo chính sách ship mặc định (79,7 MB / 134 file)
-npm run build:cdn                 # dist/ CDN R2 (STUDIO_R2_CDN=1: 14,6 MB / 104 file, đẩy media sang R2)
+npm run build                     # dist/ để kiểm thử cùng tài nguyên local
+npm run build:cdn                 # dist/ dùng R2, không tự upload
 STUDIO_SHIP_ALL=1 npm run build   # self-host/LAN: ship toàn bộ asset như cũ
 ```
 
 `assets/asset-ship-policy.json` quyết định bản public ship gì — **không xoá file gốc** trong `assets/`, `models/`:
 
-- `library.maxAssetMB: 5` — chỉ ship asset Studio đủ điều kiện (**6/45 asset, 5,9 MB**) và **tự lọc `assets/library/studio-catalog.json` trong `dist/`** để Asset Library không bao giờ trỏ tới file không tồn tại.
+- `runtimeSha256` liệt kê tài nguyên runtime dùng chung giữa Vite và R2. GLB phải thuộc `library.include`. Bản build dành cho kiểm thử. Trước khi phân phối cần xác minh quyền với [quy trình phát hành](docs/RELEASE_AND_GIT_WORKFLOW.md) và chạy `node scripts/check_publication.mjs`.
 - `models.excludeDirs: hunyuan_inputs, hunyuan_outputs` — dữ liệu upload/xuất của server, không thuộc gói client (tiết kiệm 68 MB).
 - `models.excludeFiles: pose_landmarker_heavy.task` — 29 MB, vượt giới hạn 25 MB/file của một số host; engine tự fallback `heavy → full` (9 MB) local hoặc R2 CDN.
 - `vendor.excludeFiles: rapier/rapier.mjs` — bản build đã bundle Rapier (WASM base64) nên bản copy trong `vendor/` là dư 4,1 MB.
