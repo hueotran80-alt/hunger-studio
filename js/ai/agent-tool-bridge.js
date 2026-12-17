@@ -25,6 +25,12 @@
  */
 
 import { stripThinkingTags } from './scene-digest.js';
+import {
+  executeAuthorizedAiFetch,
+  parseClientErrorMetadata,
+  redactSecrets,
+  resolveTrustedAiApiUrl,
+} from './provider-config.js';
 
 export const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete']);
 export const TOOL_RESULT_PREFIX = 'TOOL_RESULT';
@@ -537,17 +543,25 @@ export async function installToolCalling(copilot, options = {}) {
   // Giữ đúng tham chiếu gốc (không bind) để uninstall phục hồi y nguyên.
   const original = copilot._callProxyAPI;
 
-  const patched = async function toolCallingProxy(provider, userPrompt, images = []) {
+  const patched = async function toolCallingProxy(provider, userPrompt, images = [], _streamHooks = null, callOpts = null) {
+    const turnPlan = callOpts?.turnPlan || copilot._activeTurnPlan || null;
+    const lockedProvider = turnPlan?.provider || provider;
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
       ? copilot._buildOpenAIMessages(userPrompt, images)
       : [{ role: 'system', content: '' }, { role: 'user', content: String(userPrompt) }];
     const signal = copilot._activeAbortController?.signal || null;
+    const guardedExecutor = {
+      execute: async (call) => {
+        if (turnPlan) turnPlan.toolDispatched = true;
+        return await executor.execute(call);
+      },
+    };
 
     const loop = await runToolLoop({
-      chat: (messages) => transport(messages, provider),
+      chat: (messages) => transport(messages, lockedProvider, turnPlan),
       messages: baseMessages,
       catalog,
-      executor,
+      executor: guardedExecutor,
       maxSteps,
       onEvent: options.onEvent,
       signal
@@ -561,6 +575,8 @@ export async function installToolCalling(copilot, options = {}) {
       : { explanation: stripThinkingTags(loop.text), code: null };
     return {
       ...parsed,
+      _usedProvider: lockedProvider,
+      _usedModel: turnPlan?.model || (typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(lockedProvider) : undefined),
       _toolCallsCount: loop.toolCalls.length,
       toolCommitId: loop.observations.find(obs => obs.ok === true && obs.committedTxId)?.committedTxId,
       toolCalls: loop.toolCalls
@@ -591,67 +607,106 @@ export function uninstallToolCalling(copilot) {
 }
 
 function defaultTransport(copilot) {
-  return async (messages, provider) => {
+  return async (messages, provider, turnPlan = null) => {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const parentSignal = copilot._activeAbortController?.signal || null;
     if (parentSignal?.aborted && controller) controller.abort();
     const onParentAbort = () => controller?.abort();
     parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
     const timer = controller ? setTimeout(() => controller.abort(), 150000) : null;
-    const byokKey = typeof copilot._getByokKey === 'function' ? copilot._getByokKey() : '';
     const cloudClient = (typeof window !== 'undefined' && (window.app?.cloud || window.cloudClient)) || null;
-    const useCloudRoute = Boolean(cloudClient?.isSignedIn?.());
-    const url = useCloudRoute
-      ? (cloudClient.absoluteUrl ? cloudClient.absoluteUrl('/api/cloud/ai/chat') : '/api/cloud/ai/chat')
-      : '/api/ai/chat';
-    let resp;
-    try {
-      if (useCloudRoute && typeof cloudClient._ensureFresh === 'function') {
-        await cloudClient._ensureFresh();
-      }
-      const headers = { 'Content-Type': 'application/json' };
-      if (useCloudRoute && cloudClient?.session?.accessToken) {
-        headers.Authorization = `Bearer ${cloudClient.session.accessToken}`;
-      }
-      if (byokKey) {
-        headers['X-AI-Provider-Key'] = byokKey;
-      }
-      resp = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
+    const loc = typeof window !== 'undefined' ? window.location : null;
+    let plan = turnPlan;
+    if (!plan) {
+      if (typeof copilot._createTurnExecutionPlan === 'function') {
+        try {
+          plan = copilot._createTurnExecutionPlan([], provider);
+        } catch (planErr) {
+          if (timer) clearTimeout(timer);
+          parentSignal?.removeEventListener?.('abort', onParentAbort);
+          throw planErr;
+        }
+      } else {
+        const useCloudRoute = Boolean(cloudClient?.isSignedIn?.());
+        const apiPath = useCloudRoute ? '/api/cloud/ai/chat' : '/api/ai/chat';
+        const effectiveModel = typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(provider) : undefined;
+        const byokKey = typeof copilot._getByokKey === 'function' ? copilot._getByokKey(provider) : '';
+        plan = {
           provider,
-          model: typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(provider) : undefined,
-          messages,
-          temperature: 0.35,
-          max_tokens: 12288,
-        }),
-        signal: controller ? controller.signal : undefined
+          model: effectiveModel,
+          authMode: byokKey ? 'byok' : 'managed',
+          useCloudRoute,
+          apiPath,
+          expectedAccountId: (useCloudRoute && cloudClient?.session?.user?.id) ? String(cloudClient.session.user.id) : 'anon',
+          expectedSessionVersion: typeof cloudClient?.sessionVersion === 'number' ? cloudClient.sessionVersion : 0,
+          trustedUrl: resolveTrustedAiApiUrl({ path: apiPath, cloudClient: useCloudRoute ? cloudClient : null, location: loc }),
+          credentialRef: byokKey ? { readKey: () => (typeof copilot._getByokKey === 'function' ? copilot._getByokKey(provider) || null : null) } : null,
+        };
+      }
+    }
+    const effectiveProvider = plan.provider || provider;
+    const effectiveModel = plan.model
+      || (typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(effectiveProvider) : undefined);
+    const authMode = plan.authMode || 'managed';
+    let resp;
+    let url = plan.trustedUrl || '';
+    let activeSecrets = [];
+    try {
+      const bodyJson = JSON.stringify({
+        provider: effectiveProvider,
+        model: effectiveModel,
+        authMode,
+        messages,
+        temperature: 0.35,
+        max_tokens: 12288,
       });
+      const executed = await executeAuthorizedAiFetch({
+        turnPlan: plan,
+        copilot,
+        cloudClient,
+        location: loc,
+        signal: controller ? controller.signal : parentSignal,
+        body: bodyJson,
+      });
+      url = executed.url;
+      activeSecrets = executed.activeSecrets;
+      resp = executed.resp;
     } catch (err) {
       if (err && err.name === 'AbortError') {
         if (copilot._userAborted || parentSignal?.aborted) {
-          throw new Error('Đã dừng yêu cầu AI theo thao tác của bạn.');
+          throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', category: 'aborted', retryableSafe: false });
         }
-        throw new Error('AI không phản hồi sau 60 giây. Hãy thử lại hoặc chọn model khác.');
+        throw Object.assign(new Error('AI không phản hồi sau 60 giây. Hãy thử lại hoặc chọn model khác.'), { code: 'E_TIMEOUT', category: 'upstream_uncertain', retryableSafe: false });
       }
       if (err && (err.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(String(err.message || '')))) {
-        throw new Error(`Không kết nối được backend AI (${url}). Hãy kiểm tra server.py đang chạy trên cổng 8080 và tải lại trang.`);
+        throw Object.assign(
+          new Error(`Không kết nối được backend AI (${url}). Hãy kiểm tra server.py đang chạy trên cổng 8080 và tải lại trang.`),
+          { code: 'E_NETWORK', category: 'upstream_uncertain', retryableSafe: false },
+        );
       }
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
       parentSignal?.removeEventListener?.('abort', onParentAbort);
     }
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      throw Object.assign(
+        new Error('Đích máy chủ AI trả về chuyển hướng không được phép.'),
+        { code: 'E_UPSTREAM_REDIRECT', status: resp.status, category: 'upstream_redirect', retryableSafe: false },
+      );
+    }
     if (!resp.ok) {
       const error = await resp.json().catch(() => ({}));
-      const msg = error?.error?.message || (typeof error?.error === 'string' ? error.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
-      const hint = error?.error?.hint ? ` ${error.error.hint}` : '';
-      throw new Error(`${msg}${hint}`);
+      const errObj = error?.error && typeof error.error === 'object' ? error.error : {};
+      const rawMsg = errObj.message || (typeof error?.error === 'string' ? error.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
+      const hint = errObj.hint ? ` ${errObj.hint}` : '';
+      const cleanMsg = redactSecrets(`${rawMsg}${hint}`, activeSecrets);
+      const meta = parseClientErrorMetadata(resp.status, errObj);
+      throw Object.assign(new Error(cleanMsg), meta);
     }
     const data = await resp.json();
     const text = data?.choices?.[0]?.message?.content;
-    if (!text) throw new Error('Model AI trả về nội dung rỗng.');
+    if (!text) throw Object.assign(new Error('Model AI trả về nội dung rỗng.'), { code: 'E_EMPTY_RESPONSE', retryableSafe: false });
     return text;
   };
 }

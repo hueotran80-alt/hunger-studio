@@ -68,16 +68,37 @@ export const AI_SKILLS_PROBES = [
   defineProbe({
     id: 'RED-09d',
     phase: '4.3',
-    expectedFailureMatch: /motapis|fake model/i,
+    expectRed: false,
+    expectedFailureMatch: /motapis|fake model|catalog/i,
     run() {
       const badFiles = [];
-      for (const rel of ['cloudflare.config.ts', 'cloudflare/cloud-bff.js', 'server.py', 'js/ai/ai-copilot.js']) {
-        const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-        if (/motapis|gpt-6-astra|claude-sonnet-5|deepseek-v4-flash|gemini-4-hydrogen/i.test(src)) {
+      const forbiddenRe = /motapis|MOTAPIS_|_callMotapisAPI|get_motapis_keys|settings-motapis-model|gpt-6-astra|claude-sonnet-5|deepseek-v4-flash/i;
+      const allowedNonCallable = {
+        'server.py': /if h == "motapis\.com" or h\.endswith\("\.motapis\.com"\)/,
+        'js/ai/provider-config.js': /(?:'motapis_api_key', 'motapis_key'|FORBIDDEN_HOST_RE = .*motapis\\\.com)/,
+      };
+      for (const rel of [
+        'cloudflare.config.ts',
+        'cloudflare/cloud-bff.js',
+        'server.py',
+        'js/ai/ai-copilot.js',
+        'js/ai/provider-config.js',
+        'js/ai/ai-provider-catalog.json',
+      ]) {
+        const lines = fs.readFileSync(path.join(ROOT, rel), 'utf8').split(/\r?\n/);
+        const allowRe = allowedNonCallable[rel] || null;
+        if (lines.some((line) => forbiddenRe.test(line) && !(allowRe && allowRe.test(line)))) {
           badFiles.push(rel);
         }
       }
       assert.equal(badFiles.length, 0, `Files contain motapis or fake model strings: ${badFiles.join(', ')}`);
+      const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, 'js/ai/ai-provider-catalog.json'), 'utf8'));
+      assert.equal(catalog.providers?.motapis, undefined, 'Catalog must not contain motapis');
+      assert.ok(
+        catalog.providers?.gemini?.models?.some((m) => m.id === 'gemini-4-hydrogen'),
+        'Official gemini-4-hydrogen belongs strictly in gemini catalog',
+      );
+      assert.equal(catalog.providers?.anthropic?.available, false, 'Anthropic remains unavailable until 4.3.1C');
     },
   }),
 

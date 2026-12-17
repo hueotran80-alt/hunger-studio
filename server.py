@@ -33,6 +33,7 @@ import asyncio
 import uuid
 import base64
 import binascii
+import codecs
 import ipaddress
 import re
 import ssl
@@ -42,6 +43,8 @@ import hashlib
 import secrets
 import posixpath
 import traceback
+import urllib.request
+import urllib.error
 from collections import OrderedDict, deque
 from functools import partial
 from http import HTTPStatus
@@ -397,13 +400,386 @@ def _env_csv_set(name):
     raw = os.environ.get(name, "") or ""
     return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
+def _load_ai_provider_catalog():
+    catalog_path = os.path.join(BASE_DIR, "js", "ai", "ai-provider-catalog.json")
+    with open(catalog_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
+        raise RuntimeError("Invalid js/ai/ai-provider-catalog.json")
+    return data
+
+
+AI_PROVIDER_CATALOG = _load_ai_provider_catalog()
+MAX_MANAGED_KEY_ATTEMPTS = 3
+MAX_MODEL_ID_LEN = 128
+
 AI_PROVIDER_ENDPOINTS = {
-    'openai': 'https://api.openai.com/v1',
-    'gemini': 'https://generativelanguage.googleapis.com/v1beta/openai',
+    'openai': AI_PROVIDER_CATALOG['providers']['openai']['endpoint'],
+    'gemini': AI_PROVIDER_CATALOG['providers']['gemini']['endpoint'],
 }
 AI_FORBIDDEN_HOSTS = frozenset((
     '169.254.169.254', 'metadata.google.internal', 'metadata.goog', '100.100.100.200',
+    'localhost', '127.0.0.1', '0.0.0.0', '::1',
 ))
+
+
+def _is_forbidden_ai_host(host):
+    h = str(host or "").strip().lower()
+    if not h or h in AI_FORBIDDEN_HOSTS:
+        return True
+    if h == "motapis.com" or h.endswith(".motapis.com") or h.endswith(".internal") or h.endswith(".local"):
+        return True
+    if re.match(r"^(?:127\.|10\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)", h):
+        return True
+    return False
+
+
+def _parse_key_pool(*sources):
+    seen = set()
+    out = []
+    for src in sources:
+        if not src:
+            continue
+        if isinstance(src, (list, tuple)):
+            items = src
+        else:
+            s = str(src).strip()
+            if not s:
+                continue
+            if s.startswith("["):
+                try:
+                    parsed = json.loads(s)
+                    items = parsed if isinstance(parsed, list) else [s]
+                except Exception:
+                    items = re.split(r"[\n,;]+", s)
+            else:
+                items = re.split(r"[\n,;]+", s)
+        for raw in items:
+            k = str(raw or "").strip()
+            if not k or len(k) < 6 or len(k) > 2048 or k.startswith("sk-DIEN_") or k.startswith("sk-YOUR_") or k in seen:
+                continue
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _parse_model_list(raw):
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else re.split(r"[\n,;]+", str(raw))
+    seen = set()
+    out = []
+    for item in items:
+        mid = str(item or "").strip()
+        if not mid or len(mid) > MAX_MODEL_ID_LEN or mid in seen:
+            continue
+        seen.add(mid)
+        out.append(mid)
+    return out
+
+
+_TAIL_SECRET_PATTERN_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._-]*|sk-[A-Za-z0-9._-]*|AIza[0-9A-Za-z_-]*|Bear(?:er)?|sk|AIz?|\\u[0-9a-fA-F]{0,3}|\\)$",
+    flags=re.IGNORECASE,
+)
+_TRANSIENT_429_CODES = {
+    "rate_limit_exceeded", "rate_limit", "too_many_requests", "tokens_per_minute", "requests_per_minute",
+}
+_ALLOWED_429_WRAPPER_TYPES = _TRANSIENT_429_CODES | {"rate_limit_error", "requests", "tokens"}
+_QUOTA_ERROR_CODES = {
+    "insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
+    "account_quota_exceeded", "billing_not_active", "credit_balance_too_low",
+}
+_AUTH_ERROR_CODES = {
+    "invalid_api_key", "authentication_error", "permission_error", "permission_denied",
+    "unauthenticated", "unauthorized", "forbidden", "account_deactivated", "invalid_auth",
+}
+_VALIDATION_ERROR_CODES = {
+    "invalid_request_error", "invalid_argument", "bad_request", "model_not_found",
+    "context_length_exceeded", "content_policy_violation", "unsupported_parameter", "failed_precondition",
+}
+_TRANSIENT_503_CODES = {
+    "service_unavailable", "overloaded", "overloaded_error", "unavailable",
+    "capacity_exceeded", "engine_overloaded_error", "model_overloaded",
+    "server_overloaded", "temporarily_unavailable",
+}
+_ALLOWED_503_WRAPPER_TYPES = _TRANSIENT_503_CODES | {"server_error", "api_error"}
+_MAX_SSE_JSON_LINE_CHARS = 65536
+_SSE_DATA_LINE_RE = re.compile(r"^(data:[ \t]*)(.*)$")
+_JSON_ESCAPE_SCAN_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|/)")
+_MALFORMED_REDACTED_ENVELOPE = '{"error":{"code":"E_UPSTREAM_REDACTED","message":"[REDACTED]"}}'
+
+
+def _normalize_secret_list(secrets=()):
+    out = []
+    seen = set()
+    for s in secrets or ():
+        clean = str(s or "").strip()
+        if 6 <= len(clean) <= 4096 and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _redact_secrets(text, secrets=()):
+    out = str(text or "")
+    for clean in _normalize_secret_list(secrets):
+        out = out.replace(clean, "[REDACTED]")
+    out = re.sub(r"Bearer\s+[A-Za-z0-9._-]{8,}", "Bearer [REDACTED]", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:sk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{12,})\b", "[REDACTED]", out)
+    return out
+
+
+def _redact_json_value_tracked(value, secrets, state):
+    if isinstance(value, str):
+        safe = _redact_secrets(value, secrets)
+        if safe != value:
+            state["changed"] = True
+        return safe
+    if isinstance(value, list):
+        return [_redact_json_value_tracked(item, secrets, state) for item in value]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            k_str = str(k)
+            safe_k = _redact_secrets(k_str, secrets)
+            if safe_k != k_str:
+                state["changed"] = True
+            out[safe_k] = _redact_json_value_tracked(v, secrets, state)
+        return out
+    return value
+
+
+def _redact_json_value(value, secrets=()):
+    if isinstance(value, str):
+        return _redact_secrets(value, secrets)
+    if isinstance(value, list):
+        return [_redact_json_value(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {_redact_secrets(str(k), secrets): _redact_json_value(v, secrets) for k, v in value.items()}
+    return value
+
+
+def _decode_json_escapes_for_scan(raw):
+    def _repl(match):
+        hx = match.group(1)
+        return chr(int(hx, 16)) if hx else "/"
+    return _JSON_ESCAPE_SCAN_RE.sub(_repl, str(raw or ""))
+
+
+def _redact_sse_data_line(line, secret_list):
+    match = _SSE_DATA_LINE_RE.match(line)
+    if not match:
+        return _redact_secrets(line, secret_list)
+    prefix, payload = match.group(1), match.group(2)
+    trimmed = payload.strip()
+    if not trimmed or trimmed == "[DONE]":
+        return line
+    if trimmed[0] in '{["':
+        try:
+            parsed = json.loads(payload)
+            state = {"changed": False}
+            redacted = _redact_json_value_tracked(parsed, secret_list, state)
+            if state["changed"]:
+                return prefix + json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+            return _redact_secrets(line, secret_list)
+        except Exception:
+            decoded = _decode_json_escapes_for_scan(payload)
+            if _redact_secrets(decoded, secret_list) != decoded:
+                return prefix + _MALFORMED_REDACTED_ENVELOPE
+            return _redact_secrets(line, secret_list)
+    decoded = _decode_json_escapes_for_scan(payload)
+    if _redact_secrets(decoded, secret_list) != decoded:
+        return prefix + _MALFORMED_REDACTED_ENVELOPE
+    return _redact_secrets(line, secret_list)
+
+
+# Do not forward a partial JSON string whose decoded value can span chunks.
+_OVERSIZED_DATA = 'data: {"error":{"code":"E_SSE_LINE_TOO_LONG","message":"SSE data line too long"}}'
+
+
+def _compute_stream_tail_hold(raw_text, secret_list):
+    hold = 0
+    for secret in secret_list:
+        max_check = min(len(raw_text), len(secret))
+        for length in range(max_check, hold, -1):
+            if raw_text.endswith(secret[:length]):
+                hold = length
+                break
+    m = _TAIL_SECRET_PATTERN_RE.search(raw_text)
+    if m and len(m.group(0)) > hold:
+        hold = len(m.group(0))
+    return min(hold, 4096)
+
+
+def _iter_redacted_sse_chunks(resp, secrets=()):
+    secret_list = _normalize_secret_list(secrets)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    carry = ""
+    discarding_data = False
+    while True:
+        chunk = resp.readline(16384)
+        if not chunk:
+            break
+        decoded = decoder.decode(chunk, final=False)
+        combined = carry + decoded
+        if not combined:
+            continue
+        nl_idx = combined.find("\n")
+        while nl_idx != -1:
+            has_cr = nl_idx > 0 and combined[nl_idx - 1] == "\r"
+            line = combined[: nl_idx - 1 if has_cr else nl_idx]
+            eol = "\r\n" if has_cr else "\n"
+            combined = combined[nl_idx + 1 :]
+            if not discarding_data:
+                oversized = line.startswith("data:") and len(line) > _MAX_SSE_JSON_LINE_CHARS
+                safe = _OVERSIZED_DATA if oversized else _redact_sse_data_line(line, secret_list)
+                yield (safe + eol).encode("utf-8")
+            discarding_data = False
+            nl_idx = combined.find("\n")
+        if not combined:
+            carry = ""
+            continue
+        if discarding_data:
+            continue
+        if combined.startswith("data:") or "data:".startswith(combined):
+            if len(combined) > _MAX_SSE_JSON_LINE_CHARS:
+                yield (_OVERSIZED_DATA + "\n").encode("utf-8")
+                discarding_data = True
+                carry = ""
+            else:
+                carry = combined
+            continue
+        hold = _compute_stream_tail_hold(combined, secret_list)
+        emit_end = max(0, len(combined) - hold)
+        if emit_end > 0:
+            prefix = combined[:emit_end]
+            safe_prefix = _redact_secrets(prefix, secret_list)
+            yield safe_prefix.encode("utf-8")
+        carry = combined[emit_end:]
+    tail = carry + decoder.decode(b"", final=True)
+    if tail and not discarding_data:
+        yield _redact_sse_data_line(tail, secret_list).encode("utf-8")
+
+
+def _classify_upstream_http_error(status, body_text=""):
+    parsed = None
+    try:
+        parsed = json.loads(str(body_text or ""))
+    except Exception:
+        parsed = None
+    has_err_obj = isinstance(parsed, dict) and isinstance(parsed.get("error"), dict)
+    err_obj = parsed.get("error") if has_err_obj else {}
+    err_type = str(err_obj.get("type") or "").strip().lower()
+    raw_code = err_obj.get("code")
+    err_code = str("" if raw_code is None else raw_code).strip().lower()
+    err_status = str(err_obj.get("status") or "").strip().lower()
+    err_msg = str(err_obj.get("message") or "").lower()
+    raw_lower = str(body_text or "").lower()
+    fields = [f for f in (err_type, err_code, err_status) if f]
+    status_str = str(status)
+
+    is_quota = (
+        any(f in _QUOTA_ERROR_CODES for f in fields)
+        or any(w in (err_msg or raw_lower) for w in ("insufficient_quota", "quota", "billing", "credit", "payment", "plan limit"))
+    )
+    is_auth = (
+        any(f in _AUTH_ERROR_CODES for f in fields)
+        or any(w in err_msg for w in ("invalid_api_key", "invalid api key", "unauthorized", "forbidden", "permission denied", "unauthenticated"))
+    )
+    is_validation = any(f in _VALIDATION_ERROR_CODES for f in fields)
+
+    if status in (401, 403):
+        return {"status": status, "out_status": status, "code": "E_PROVIDER_AUTH", "category": "auth", "can_rotate": False, "retryable_safe": False}
+    if status == 404:
+        return {"status": status, "out_status": 404, "code": "E_PROVIDER", "category": "upstream_rejected", "can_rotate": False, "retryable_safe": False}
+    if status == 429:
+        if is_quota:
+            return {"status": status, "out_status": 429, "code": "E_PROVIDER_QUOTA", "category": "provider_quota", "can_rotate": False, "retryable_safe": False}
+        if is_auth:
+            return {"status": status, "out_status": 429, "code": "E_PROVIDER_AUTH", "category": "auth", "can_rotate": False, "retryable_safe": False}
+        if is_validation:
+            return {"status": status, "out_status": 429, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+        no_conflict_429 = (
+            (not err_code or err_code == status_str or err_code in _TRANSIENT_429_CODES)
+            and (not err_type or err_type in _ALLOWED_429_WRAPPER_TYPES)
+            and (not err_status or err_status == "resource_exhausted" or err_status in _TRANSIENT_429_CODES)
+        )
+        is_structured_rate = has_err_obj and no_conflict_429 and (
+            err_type in _TRANSIENT_429_CODES
+            or err_code in _TRANSIENT_429_CODES
+            or (err_status == "resource_exhausted" and any(w in err_msg for w in ("rate", "rpm", "tpm", "limit", "too many")))
+        )
+        if is_structured_rate:
+            return {"status": status, "out_status": 429, "code": "E_PROVIDER_TRANSIENT", "category": "upstream_transient", "can_rotate": True, "retryable_safe": True}
+        return {"status": status, "out_status": 429, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+    if status == 503:
+        if is_quota:
+            return {"status": status, "out_status": 502, "code": "E_PROVIDER_QUOTA", "category": "provider_quota", "can_rotate": False, "retryable_safe": False}
+        if is_auth:
+            return {"status": status, "out_status": 502, "code": "E_PROVIDER_AUTH", "category": "auth", "can_rotate": False, "retryable_safe": False}
+        if is_validation:
+            return {"status": status, "out_status": 502, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+        no_conflict_503 = (
+            (not err_code or err_code == status_str or err_code in _TRANSIENT_503_CODES)
+            and (not err_type or err_type in _ALLOWED_503_WRAPPER_TYPES)
+            and (not err_status or err_status in _TRANSIENT_503_CODES)
+        )
+        is_structured_503 = has_err_obj and no_conflict_503 and (
+            err_code in _TRANSIENT_503_CODES
+            or err_type in _TRANSIENT_503_CODES
+            or err_status in _TRANSIENT_503_CODES
+        )
+        if is_structured_503:
+            return {"status": status, "out_status": 502, "code": "E_PROVIDER_TRANSIENT", "category": "upstream_transient", "can_rotate": True, "retryable_safe": True}
+        return {"status": status, "out_status": 502, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+    if status >= 500:
+        return {"status": status, "out_status": 502, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+    return {"status": status, "out_status": 400 if status == 400 else 502, "code": "E_PROVIDER", "category": "upstream_rejected", "can_rotate": False, "retryable_safe": False}
+
+
+def _messages_contain_image(messages):
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and (part.get("type") == "image_url" or part.get("image_url")):
+                    return True
+    return False
+
+
+def _validate_custom_endpoint_url(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname.lower()
+    if _is_forbidden_ai_host(host):
+        return None
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path += "/chat/completions"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"https://{host}{port}{path}"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
+def _ai_urlopen(req, timeout=95):
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 
 # Custom MIME types mapping
@@ -447,7 +823,7 @@ _EXPORT_CANCELLED = object()
 
 
 class StudioBridgeHub:
-    def __init__(self):
+    def __init__(self, config_file=None):
         # Ordered: the last registered client is the active studio tab.
         self.connected_clients = []
         self._clients_lock = threading.Lock()
@@ -458,21 +834,45 @@ class StudioBridgeHub:
         self.loop = None
         self._config_lock = threading.RLock()
         self._config_file_stat = None
-        self.config_file = os.path.join(BASE_DIR, "ai_config.json")
+        self.config_file = config_file or os.path.join(BASE_DIR, "ai_config.json")
+        env_custom_ep = _validate_custom_endpoint_url(os.environ.get("CUSTOM_API_ENDPOINT", ""))
+        # Mandatory independent endpoint binding: never infer bound endpoint from CUSTOM_API_ENDPOINT.
+        env_custom_bound = _validate_custom_endpoint_url(os.environ.get("CUSTOM_API_BOUND_ENDPOINT", ""))
+        env_custom_keys = (
+            _parse_key_pool(os.environ.get("CUSTOM_API_KEYS", ""), os.environ.get("CUSTOM_API_KEY", ""))
+            if (env_custom_ep and env_custom_bound and env_custom_ep == env_custom_bound)
+            else []
+        )
+        env_custom_models = _parse_model_list(os.environ.get("CUSTOM_ALLOWED_MODELS", "")) if env_custom_ep else []
+        env_custom_vision = _parse_model_list(os.environ.get("CUSTOM_VISION_MODELS", "")) if env_custom_ep else []
+        env_gemini_keys = _parse_key_pool(os.environ.get("GEMINI_API_KEYS", ""), os.environ.get("GEMINI_API_KEY", ""))
+        env_openai_keys = _parse_key_pool(os.environ.get("OPENAI_API_KEYS", ""), os.environ.get("OPENAI_API_KEY", ""))
+        raw_env_provider = str(os.environ.get("AI_PROVIDER", "")).strip().lower()
+        default_provider = raw_env_provider if raw_env_provider in ("gemini", "openai") else (
+            "custom" if (raw_env_provider == "custom" and env_custom_ep and env_custom_keys and env_custom_models) else (
+                "gemini" if env_gemini_keys else ("openai" if env_openai_keys else ("custom" if (env_custom_ep and env_custom_keys and env_custom_models) else "gemini"))
+            )
+        )
         self.config = {
-            "geminiKey": os.environ.get("GEMINI_API_KEY", ""),
-            "geminiModel": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-            "openAiKey": os.environ.get("OPENAI_API_KEY", ""),
-            "openAiModel": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-            "customKey": os.environ.get("MOTAPIS_API_KEY", os.environ.get("CUSTOM_API_KEY", "")),
-            "customEndpoint": os.environ.get("MOTAPIS_ENDPOINT", os.environ.get("CUSTOM_API_ENDPOINT", "https://motapis.com/v1")),
-            "customModel": os.environ.get("MOTAPIS_MODEL", os.environ.get("CUSTOM_MODEL", "claude-sonnet-4-6")),
-            "provider": "motapis" if (os.environ.get("MOTAPIS_API_KEY") or os.environ.get("CUSTOM_API_KEY")) else ("gemini" if os.environ.get("GEMINI_API_KEY") else ("openai" if os.environ.get("OPENAI_API_KEY") else "gemini"))
+            "geminiKey": env_gemini_keys[0] if env_gemini_keys else "",
+            "geminiKeys": env_gemini_keys,
+            "geminiModel": os.environ.get("GEMINI_MODEL", AI_PROVIDER_CATALOG["providers"]["gemini"]["defaultModel"]),
+            "openAiKey": env_openai_keys[0] if env_openai_keys else "",
+            "openAiKeys": env_openai_keys,
+            "openAiModel": os.environ.get("OPENAI_MODEL", AI_PROVIDER_CATALOG["providers"]["openai"]["defaultModel"]),
+            "customEndpoint": env_custom_ep or "",
+            "customBoundEndpoint": env_custom_ep if env_custom_keys else "",
+            "customApiKeys": env_custom_keys,
+            "customAllowedModels": env_custom_models,
+            "customVisionModels": env_custom_vision,
+            "customModel": os.environ.get("CUSTOM_MODEL", env_custom_models[0] if env_custom_models else ""),
+            "provider": default_provider,
         }
         self._deprioritized_keys = set()
         self._reload_config_if_changed(force=True)
-        if str(self.config.get("provider") or "").strip().lower() in ("", "offline"):
-            self.config["provider"] = "motapis" if self.get_motapis_keys() else "gemini"
+        cur_p = str(self.config.get("provider") or "").strip().lower()
+        if cur_p not in ("gemini", "openai", "custom"):
+            self.config["provider"] = "gemini" if self.get_provider_keys("gemini") else ("openai" if self.get_provider_keys("openai") else "gemini")
 
     def _reload_config_if_changed(self, force=False):
         with self._config_lock:
@@ -488,7 +888,25 @@ class StudioBridgeHub:
                 with open(self.config_file, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                 if isinstance(saved, dict):
-                    self.config.update(saved)
+                    # Strip legacy unbound custom proxy credentials so old proxy keys can never be sent to a new host.
+                    sanitized = {k: v for k, v in saved.items() if k not in ("customKey", "customKeys")}
+                    if "customEndpoint" in sanitized and not _validate_custom_endpoint_url(sanitized["customEndpoint"]):
+                        sanitized.pop("customEndpoint", None)
+                        sanitized.pop("customBoundEndpoint", None)
+                        sanitized.pop("customApiKeys", None)
+                    if str(sanitized.get("provider") or "").strip().lower() not in ("gemini", "openai", "custom"):
+                        sanitized.pop("provider", None)
+                    # Env vars take precedence over ai_config.json for server-managed credentials/endpoints.
+                    if os.environ.get("CUSTOM_API_ENDPOINT"):
+                        for ek in ("customEndpoint", "customBoundEndpoint", "customApiKeys", "customAllowedModels", "customVisionModels"):
+                            sanitized.pop(ek, None)
+                    if os.environ.get("OPENAI_API_KEYS") or os.environ.get("OPENAI_API_KEY"):
+                        sanitized.pop("openAiKey", None)
+                        sanitized.pop("openAiKeys", None)
+                    if os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY"):
+                        sanitized.pop("geminiKey", None)
+                        sanitized.pop("geminiKeys", None)
+                    self.config.update(sanitized)
                 self._config_file_stat = sig
             except Exception as e:
                 if force:
@@ -577,20 +995,21 @@ class StudioBridgeHub:
             self._prune_closed_locked()
             return len(self.connected_clients)
 
-    def get_motapis_keys(self):
+    def get_provider_keys(self, provider):
         self._reload_config_if_changed()
         with self._config_lock:
-            keys = []
-            custom_keys = self.config.get("customKeys")
-            if isinstance(custom_keys, list):
-                for k in custom_keys:
-                    k_str = str(k).strip()
-                    if k_str and not k_str.startswith("sk-DIEN_") and not k_str.startswith("sk-YOUR_"):
-                        keys.append(k_str)
-            single_key = str(self.config.get("customKey", "")).strip()
-            if single_key and single_key not in keys and not single_key.startswith("sk-DIEN_") and not single_key.startswith("sk-YOUR_"):
-                keys.append(single_key)
-            return keys
+            p = str(provider or "").strip().lower()
+            if p == "gemini":
+                return _parse_key_pool(self.config.get("geminiKeys"), self.config.get("geminiKey"))
+            if p == "openai":
+                return _parse_key_pool(self.config.get("openAiKeys"), self.config.get("openAiKey"))
+            if p == "custom":
+                ep = _validate_custom_endpoint_url(self.config.get("customEndpoint"))
+                bound = _validate_custom_endpoint_url(self.config.get("customBoundEndpoint"))
+                if not ep or not bound or ep != bound:
+                    return []
+                return _parse_key_pool(self.config.get("customApiKeys"))
+            return []
 
     @staticmethod
     def _bridge_error(code, message, hint=''):
@@ -1113,65 +1532,114 @@ def _mask_secret(value):
     return f"{text[:4]}...{text[-4:]}"
 
 
-FREE_TIER_MODELS = {
-    "motapis": [
-        "claude-sonnet-4-6",
-        "claude-sonnet-5-5",
-        "gpt-6-luna",
-        "gpt-6-astra",
-        "gpt-5.6-sol",
-        "deepseek-v4-flash",
-        "DeepSeek-V4-Flash-0731",
-        "deepseek-v4.1-flash-1017",
-        "gemini-4-hydrogen",
-        "grok-4.5",
-        "glm-5.3-flash",
-        "minimax-m3",
-        "minimax-m2.7",
-        "kimi-k3.1-pro",
-        "hy4-preview",
-    ],
-    "gemini": [
-        "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-3.8-flash",
-        "gemma-4-31b-it",
-    ],
-}
+def _resolve_custom_runtime_config(cfg=None):
+    cfg = bridge_hub.config if cfg is None else cfg
+    ep = _validate_custom_endpoint_url(cfg.get("customEndpoint"))
+    bound = _validate_custom_endpoint_url(cfg.get("customBoundEndpoint"))
+    keys = _parse_key_pool(cfg.get("customApiKeys")) if (ep and bound and ep == bound) else []
+    allowed_ids = _parse_model_list(cfg.get("customAllowedModels")) if ep else []
+    vision_set = set(_parse_model_list(cfg.get("customVisionModels"))) if ep else set()
+    explicit_def = str(cfg.get("customModel") or "").strip()
+    default_model = explicit_def if explicit_def in allowed_ids else (allowed_ids[0] if allowed_ids else "")
+    available = bool(ep and keys and allowed_ids)
+    models = [
+        {"id": mid, "vision": mid in vision_set, "streaming": True, "maxOutputTokens": 16384}
+        for mid in allowed_ids
+    ] if available else []
+    return {
+        "available": available,
+        "endpoint": ep,
+        "keys": keys,
+        "defaultModel": default_model if available else "",
+        "models": models,
+        "byokAllowed": False,
+    }
 
 
 def public_config(cfg=None):
     """A browser-safe view of the AI configuration. Never includes key material."""
-    cfg = bridge_hub.config if cfg is None else cfg
-    keys = bridge_hub.get_motapis_keys()
-    provider = str(cfg.get("provider") or "motapis").strip().lower()
-    if provider == "offline" or provider not in ("motapis", "custom", "gemini", "openai"):
-        provider = "motapis" if keys else "gemini"
+    if cfg is None:
+        bridge_hub._reload_config_if_changed()
+        cfg = bridge_hub.config
+    custom = _resolve_custom_runtime_config(cfg)
+    gemini_keys = _parse_key_pool(cfg.get("geminiKeys"), cfg.get("geminiKey"))
+    openai_keys = _parse_key_pool(cfg.get("openAiKeys"), cfg.get("openAiKey"))
+    gemini_entry = AI_PROVIDER_CATALOG["providers"]["gemini"]
+    openai_entry = AI_PROVIDER_CATALOG["providers"]["openai"]
+    gemini_ids = {m["id"] for m in gemini_entry["models"]}
+    openai_ids = {m["id"] for m in openai_entry["models"]}
+    gemini_model = cfg.get("geminiModel") if cfg.get("geminiModel") in gemini_ids else gemini_entry["defaultModel"]
+    openai_model = cfg.get("openAiModel") if cfg.get("openAiModel") in openai_ids else openai_entry["defaultModel"]
+
+    raw_p = str(cfg.get("provider") or "").strip().lower()
+    if raw_p in ("gemini", "openai") or (raw_p == "custom" and custom["available"]):
+        provider = raw_p
+    elif gemini_keys:
+        provider = "gemini"
+    elif openai_keys:
+        provider = "openai"
+    elif custom["available"]:
+        provider = "custom"
+    else:
+        provider = AI_PROVIDER_CATALOG["defaultProvider"]
+
     return {
         "provider": provider,
-        "geminiModel": cfg.get("geminiModel") or "gemini-3.5-flash-lite",
-        "customModel": cfg.get("customModel") or "claude-sonnet-4-6",
-        "openAiModel": cfg.get("openAiModel") or "gpt-4o-mini",
-        "geminiConfigured": bool(str(cfg.get("geminiKey") or "").strip()),
-        "openAiConfigured": bool(str(cfg.get("openAiKey") or "").strip()),
-        "hasCustomKeys": bool(keys),
-        "customKeysCount": len(keys),
-        "maskedKeys": [_mask_secret(k) for k in keys],
-        "freeModels": FREE_TIER_MODELS,
+        "geminiModel": gemini_model,
+        "openAiModel": openai_model,
+        "customModel": custom["defaultModel"],
+        "geminiConfigured": bool(gemini_keys),
+        "openAiConfigured": bool(openai_keys),
+        "customConfigured": custom["available"],
+        "providers": {
+            "gemini": {
+                "displayName": gemini_entry["displayName"],
+                "available": True,
+                "byokAllowed": True,
+                "serverKeysAvailable": bool(gemini_keys),
+                "defaultModel": gemini_model,
+                "models": gemini_entry["models"],
+            },
+            "openai": {
+                "displayName": openai_entry["displayName"],
+                "available": True,
+                "byokAllowed": True,
+                "serverKeysAvailable": bool(openai_keys),
+                "defaultModel": openai_model,
+                "models": openai_entry["models"],
+            },
+            "custom": {
+                "displayName": AI_PROVIDER_CATALOG["providers"]["custom"]["displayName"],
+                "available": custom["available"],
+                "byokAllowed": False,
+                "serverKeysAvailable": custom["available"],
+                "defaultModel": custom["defaultModel"],
+                "models": custom["models"],
+            },
+            "anthropic": {
+                "displayName": AI_PROVIDER_CATALOG["providers"]["anthropic"]["displayName"],
+                "available": False,
+                "byokAllowed": False,
+                "serverKeysAvailable": False,
+                "defaultModel": "",
+                "models": [],
+            },
+        },
     }
 
 
 def _ai_endpoint_for(provider):
     """Resolve the upstream base URL from trusted server config only."""
     cfg = bridge_hub.config
+    pub = public_config(cfg)
     if provider == "openai":
-        return AI_PROVIDER_ENDPOINTS["openai"], [str(cfg.get("openAiKey") or "").strip()], cfg.get("openAiModel") or "gpt-4o-mini"
+        return AI_PROVIDER_ENDPOINTS["openai"], bridge_hub.get_provider_keys("openai"), pub["openAiModel"]
     if provider == "gemini":
-        return AI_PROVIDER_ENDPOINTS["gemini"], [str(cfg.get("geminiKey") or "").strip()], cfg.get("geminiModel") or "gemini-3.5-flash-lite"
-    base = str(cfg.get("customEndpoint") or "https://motapis.com/v1").strip().rstrip("/")
-    return base, bridge_hub.get_motapis_keys(), cfg.get("customModel") or "claude-sonnet-4-6"
+        return AI_PROVIDER_ENDPOINTS["gemini"], bridge_hub.get_provider_keys("gemini"), pub["geminiModel"]
+    if provider == "custom":
+        custom = _resolve_custom_runtime_config(cfg)
+        return custom["endpoint"] or "", custom["keys"], custom["defaultModel"]
+    return "", [], ""
 
 
 def _validated_ai_url(base):
@@ -1179,18 +1647,18 @@ def _validated_ai_url(base):
         parsed = urlsplit(base if "://" in base else "https://" + base)
     except ValueError:
         raise AgentRequestError('E_INVALID_ARG', 'Configured AI endpoint is invalid.', 400) from None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise AgentRequestError('E_INVALID_ARG', 'Configured AI endpoint must be HTTP(S).', 400)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise AgentRequestError('E_INVALID_ARG', 'Configured AI endpoint must be HTTPS.', 400)
     if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise AgentRequestError('E_INVALID_ARG', 'Configured AI endpoint contains unsupported parts.', 400)
     host = parsed.hostname.lower()
-    if host in AI_FORBIDDEN_HOSTS:
+    if _is_forbidden_ai_host(host):
         raise AgentRequestError('E_PERMISSION', 'Configured AI endpoint host is not allowed.', 403)
     path = parsed.path.rstrip('/')
     if not path.endswith('/chat/completions'):
         path += '/chat/completions'
     port = f":{parsed.port}" if parsed.port else ""
-    return f"{parsed.scheme}://{host}{port}{path}"
+    return f"https://{host}{port}{path}"
 
 
 def _validate_messages(messages):
@@ -2900,39 +3368,32 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             status_code = 200 if res.get("success") else (403 if err.get("code") in ("E_CONFIRM_REQUIRED", "E_PERMISSION") else 500)
             return self._send_json(status_code, res)
 
-        # REST API: Update Config
+        # REST API: Update Config (customEndpoint & bound customApiKeys are strictly locked to server env/admin file)
         if path == '/api/config':
-            secret_fields = {"geminiKey", "openAiKey", "customKey"}
-            for k in ["geminiKey", "geminiModel", "openAiKey", "openAiModel", "customKey", "customModel", "provider"]:
+            secret_fields = {"geminiKey", "openAiKey"}
+            for k in ["geminiKey", "geminiModel", "openAiKey", "openAiModel", "customModel", "provider"]:
                 if k in body:
                     value = str(body[k]).strip()
                     if k in secret_fields and not value:
                         continue  # empty means "keep the stored secret"
                     bridge_hub.config[k] = value
-            if "customKeys" in body:
-                raw_keys = body["customKeys"]
-                if isinstance(raw_keys, str):
-                    raw_keys = [k.strip() for k in raw_keys.replace(',', '\n').split('\n')]
-                if isinstance(raw_keys, list):
-                    clean_keys = [str(k).strip() for k in raw_keys if str(k).strip() and not str(k).strip().startswith("sk-DIEN_")]
-                    if clean_keys:
-                        existing = bridge_hub.get_motapis_keys()
-                        for ck in clean_keys:
-                            if ck not in existing:
-                                existing.append(ck)
-                        bridge_hub.config["customKeys"] = existing
-            provider = str(bridge_hub.config.get("provider") or "motapis").strip().lower()
-            if provider == "offline" or provider not in ("motapis", "custom", "gemini", "openai"):
-                bridge_hub.config["provider"] = "motapis" if bridge_hub.get_motapis_keys() else "gemini"
+                    if k == "geminiKey":
+                        bridge_hub.config["geminiKeys"] = _parse_key_pool(value)
+                    elif k == "openAiKey":
+                        bridge_hub.config["openAiKeys"] = _parse_key_pool(value)
+            provider = str(bridge_hub.config.get("provider") or "").strip().lower()
+            if provider not in ("gemini", "openai", "custom") or (provider == "custom" and not _resolve_custom_runtime_config()["available"]):
+                bridge_hub.config["provider"] = "gemini" if bridge_hub.get_provider_keys("gemini") else ("openai" if bridge_hub.get_provider_keys("openai") else "gemini")
             bridge_hub.save_config()
             return self._send_json(200, {"success": True, "config": public_config()})
 
         if path == '/api/ai/chat':
             if not self._enforce_rate_limit('ai_chat', 'STUDIO_RL_AI_CHAT_PER_MIN', 30):
                 return
-            byok_key = str(self.headers.get('X-AI-Provider-Key') or '').strip()
+            byok_present = 'X-AI-Provider-Key' in self.headers
+            byok_key = str(self.headers.get('X-AI-Provider-Key') or '')
             ok, status_code, payload_dict = self._execute_ai_proxy(
-                body, byok_key=byok_key, stream_response=True
+                body, byok_key=byok_key, byok_header_present=byok_present, stream_response=True
             )
             if ok and payload_dict is None:
                 return
@@ -2947,33 +3408,100 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         return self._send_json(404, {"success": False, "error": f"Endpoint not found: {path}"})
 
-    def _execute_ai_proxy(self, body, byok_key='', stream_response=False):
+    def _execute_ai_proxy(self, body, byok_key='', byok_header_present=None, stream_response=False):
+        if not isinstance(body, dict):
+            raise AgentRequestError('E_INVALID_ARG', 'Request body must be a JSON object.', 400)
         if 'endpoint' in body:
             raise AgentRequestError(
-                'E_INVALID_ARG',
-                'endpoint cannot be overridden; configure it server-side (ai_config.json).', 400)
+                'E_ENDPOINT_OVERRIDE_FORBIDDEN',
+                'endpoint cannot be overridden; configure it server-side.', 400)
 
-        provider = str(body.get("provider") or bridge_hub.config.get("provider") or "motapis").strip().lower()
+        pub = public_config()
+        raw_provider = body.get("provider")
+        if raw_provider is None or raw_provider == "":
+            raw_provider = pub["provider"]
+        if not isinstance(raw_provider, str):
+            raise AgentRequestError('E_INVALID_PROVIDER', 'Unknown AI provider.', 400)
+        provider = raw_provider.strip().lower()
+        if provider == "anthropic":
+            raise AgentRequestError('E_PROVIDER_UNSUPPORTED', 'Anthropic provider is not supported in this release.', 400)
+        if provider not in ("openai", "gemini", "custom"):
+            raise AgentRequestError('E_INVALID_PROVIDER', 'Unknown AI provider.', 400)
+
+        header_present = bool(byok_header_present) if byok_header_present is not None else bool(str(byok_key or ""))
+        byok_clean = str(byok_key or "").strip()
+        if header_present and not byok_clean:
+            raise AgentRequestError('E_BYOK_KEY_MISSING', 'X-AI-Provider-Key header must not be blank.', 400)
+        if byok_clean and (len(byok_clean) < 6 or len(byok_clean) > 2048):
+            raise AgentRequestError('E_INVALID_BYOK_KEY', 'BYOK key length is out of allowed bounds.', 400)
+
+        raw_auth_mode = body.get("authMode")
+        if raw_auth_mode is None or raw_auth_mode == "":
+            auth_mode = "byok" if header_present else "managed"
+        elif isinstance(raw_auth_mode, str) and raw_auth_mode.strip().lower() in ("byok", "managed"):
+            auth_mode = raw_auth_mode.strip().lower()
+        else:
+            raise AgentRequestError('E_INVALID_AUTH_MODE', 'Invalid authMode.', 400)
+
+        if auth_mode == "byok" and provider == "custom":
+            raise AgentRequestError('E_BYOK_FORBIDDEN', 'BYOK is forbidden for custom provider.', 400)
+        if auth_mode == "byok" and not byok_clean:
+            raise AgentRequestError('E_BYOK_KEY_MISSING', 'BYOK key is required for authMode=byok.', 400)
+        if auth_mode == "managed" and header_present:
+            raise AgentRequestError('E_AUTH_MODE_CONFLICT', 'Managed request must not include X-AI-Provider-Key.', 400)
+
         if provider == "custom":
-            provider = "motapis"
-        if provider not in ("motapis", "openai", "gemini"):
-            raise AgentRequestError('E_INVALID_ARG', 'Unknown AI provider.', 400)
+            custom_cfg = _resolve_custom_runtime_config()
+            if not custom_cfg["available"]:
+                return False, 503, {
+                    "success": False,
+                    "error": {"code": "E_PROVIDER_UNCONFIGURED", "message": "Custom AI provider is not configured.", "category": "configuration", "retryableSafe": False},
+                }
+            models_list = custom_cfg["models"]
+            default_model = custom_cfg["defaultModel"]
+            base = custom_cfg["endpoint"]
+            raw_keys = custom_cfg["keys"]
+        else:
+            entry = AI_PROVIDER_CATALOG["providers"][provider]
+            models_list = entry["models"]
+            base, raw_keys, default_model = _ai_endpoint_for(provider)
+
+        raw_model = body.get("model")
+        if raw_model is None or raw_model == "":
+            model = default_model
+        elif not isinstance(raw_model, str):
+            raise AgentRequestError('E_INVALID_MODEL', 'model must be a string.', 400)
+        else:
+            model = raw_model.strip()
+            if not model or len(model) > MAX_MODEL_ID_LEN:
+                raise AgentRequestError('E_INVALID_MODEL', 'Invalid or overlong model identifier.', 400)
+
+        model_spec = next((m for m in models_list if m["id"] == model), None)
+        if model_spec is None:
+            raise AgentRequestError('E_INVALID_MODEL', f"Model '{model}' is not valid for provider '{provider}'.", 400)
 
         messages = _validate_messages(body.get("messages"))
+        if _messages_contain_image(messages) and not model_spec.get("vision"):
+            raise AgentRequestError('E_CAPABILITY_UNSUPPORTED', f"Model '{model}' does not support image inputs.", 400)
+
         temperature = self._num(body, "temperature", 0.35, 0.0, 2.0)
-        max_tokens = int(self._num(body, "max_tokens", 12288, 256, 16384))
+        max_limit = min(16384, int(model_spec.get("maxOutputTokens") or 16384))
+        max_tokens = int(self._num(body, "max_tokens", min(12288, max_limit), 256, max_limit))
         want_stream = bool(body.get("stream"))
 
-        base, raw_keys, default_model = _ai_endpoint_for(provider)
-        byok_clean = str(byok_key or '').strip()
-        keys = [byok_clean] if byok_clean else [str(k).strip() for k in raw_keys if str(k).strip()]
+        keys = [byok_clean] if auth_mode == "byok" else _parse_key_pool(raw_keys)
         if not keys:
-            raise AgentRequestError(
-                'E_INVALID_ARG',
-                'Nguồn AI đã chọn hiện chưa sẵn sàng trên máy chủ. Vui lòng chọn nguồn AI khác trong Cài đặt hoặc nhập BYOK key.', 400)
+            return False, 503, {
+                "success": False,
+                "error": {
+                    "code": "E_PROVIDER_KEY_MISSING",
+                    "message": 'Nguồn AI đã chọn hiện chưa sẵn sàng trên máy chủ. Vui lòng chọn nguồn AI khác trong Cài đặt hoặc nhập BYOK key.',
+                    "category": "configuration",
+                    "retryableSafe": False,
+                },
+            }
 
         endpoint = _validated_ai_url(base)
-        model = str(body.get("model") or default_model).strip()[:120] or default_model
         req_body = {
             "model": model,
             "messages": messages,
@@ -2987,22 +3515,18 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         if not _AI_CHAT_SEMAPHORE.acquire(timeout=0.5):
             return False, 503, {
                 "success": False,
-                "error": "Máy chủ AI đang quá tải kết nối đồng thời. Vui lòng thử lại sau vài giây.",
+                "error": {"code": "E_RATE_LIMIT", "message": "Máy chủ AI đang quá tải kết nối đồng thời.", "category": "app_rate_limit", "retryableSafe": False},
             }
-
-        import urllib.request
-        import urllib.error
 
         now_mono = time.monotonic()
         if not hasattr(bridge_hub, "_key_cooldowns") or not isinstance(bridge_hub._key_cooldowns, dict):
             bridge_hub._key_cooldowns = {}
         cooldowns = bridge_hub._key_cooldowns
-        deprioritized = set() if byok_clean else getattr(bridge_hub, "_deprioritized_keys", set())
+        deprioritized = set() if auth_mode == "byok" else getattr(bridge_hub, "_deprioritized_keys", set())
 
-        if byok_clean:
-            ordered_keys = keys
+        if auth_mode == "byok":
+            ordered_keys = keys[:1]
         else:
-            # Prune expired cooldowns and always try healthy keys first.
             for k in list(cooldowns.keys()):
                 if cooldowns[k] <= now_mono:
                     del cooldowns[k]
@@ -3015,17 +3539,18 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                         item[0],
                     ),
                 )
-            ]
+            ][:MAX_MANAGED_KEY_ATTEMPTS]
 
         req_timeout = 95 if len(ordered_keys) > 1 else 135
-        primary_code = None
-        primary_detail = ""
-        last_code = 502
-        last_detail = "Unknown error"
+        all_secrets = list(keys) + ([byok_key] if byok_key else [])
+        for _p in ("openai", "gemini", "custom"):
+            all_secrets.extend(bridge_hub.get_provider_keys(_p))
+        last_outcome = None
+        is_redirect = False
 
         try:
             for idx, key in enumerate(ordered_keys):
-                key_label = "BYOK" if byok_clean else f"key #{idx + 1}"
+                key_label = "BYOK" if auth_mode == "byok" else f"key #{idx + 1}"
                 _safe_log(f"[AI Proxy] {provider} {key_label} -> {endpoint} (model {model})")
                 req_headers = {
                     "Content-Type": "application/json",
@@ -3034,17 +3559,13 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 }
                 if want_stream:
                     req_headers["Accept"] = "text/event-stream, application/json"
-                req = urllib.request.Request(
-                    endpoint,
-                    data=payload,
-                    headers=req_headers,
-                )
+                req = urllib.request.Request(endpoint, data=payload, headers=req_headers)
                 try:
-                    with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    with _ai_urlopen(req, timeout=req_timeout) as resp:
                         resp_headers = getattr(resp, 'headers', None)
                         ctype = str((resp_headers.get('Content-Type') if hasattr(resp_headers, 'get') else '') or '').lower()
                         if stream_response and want_stream and 'text/event-stream' in ctype:
-                            if not byok_clean:
+                            if auth_mode == "managed":
                                 deprioritized.discard(key)
                                 cooldowns.pop(key, None)
                             self.close_connection = True
@@ -3057,66 +3578,99 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                             self.end_headers()
                             try:
                                 self.wfile.flush()
-                                while True:
-                                    chunk = resp.readline(16384)
-                                    if not chunk:
-                                        break
-                                    self.wfile.write(chunk)
+                                for safe_chunk in _iter_redacted_sse_chunks(resp, all_secrets):
+                                    self.wfile.write(safe_chunk)
                                     self.wfile.flush()
                             except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                                 pass
                             return True, 200, None
 
-                        resp_data = json.loads(resp.read().decode('utf-8'))
-                    if not byok_clean:
+                        raw_resp_text = resp.read().decode('utf-8', errors='replace')
+                        resp_data = _redact_json_value(json.loads(raw_resp_text), all_secrets)
+                    if auth_mode == "managed":
                         deprioritized.discard(key)
                         cooldowns.pop(key, None)
                     return True, 200, resp_data
                 except urllib.error.HTTPError as err:
-                    last_code = err.code
                     try:
-                        detail = err.read().decode('utf-8', errors='replace')[:400]
+                        raw_detail = err.read().decode('utf-8', errors='replace')[:800]
                     except Exception:
-                        detail = ''
-                    last_detail = f"HTTP {err.code}: {detail}"
-                    if primary_code is None:
-                        primary_code = err.code
-                        primary_detail = detail
-                    low = detail.lower()
-                    if not byok_clean:
-                        if err.code in (401, 403) or "insufficient_user_quota" in low or "remaining $0.000000" in low:
-                            deprioritized.add(key)
-                            cooldowns[key] = time.monotonic() + 1800.0
-                        elif err.code == 429 or "rate" in low:
+                        raw_detail = ''
+                    detail = _redact_secrets(raw_detail, all_secrets)
+                    if 300 <= err.code < 400:
+                        is_redirect = True
+                        last_outcome = {"status": err.code, "out_status": 502, "code": "E_UPSTREAM_REDIRECT", "category": "upstream_redirect", "can_rotate": False, "retryable_safe": False}
+                        _safe_log(f"[AI Proxy] {key_label} blocked redirect HTTP {err.code}")
+                        break
+                    classified = _classify_upstream_http_error(err.code, detail)
+                    last_outcome = classified
+                    if auth_mode == "managed" and classified["can_rotate"]:
+                        if err.code == 429:
                             cooldowns[key] = time.monotonic() + 90.0
                         elif err.code >= 500:
                             cooldowns[key] = time.monotonic() + 30.0
-                    _safe_log(f"[AI Proxy] {key_label} failed: {last_detail}")
+                    _safe_log(f"[AI Proxy] {key_label} failed: HTTP {err.code}: {detail[:300]}")
+                    # Rotate managed keys ONLY on eligible pre-stream transient 429 (non-quota) or 5xx (non-504).
+                    if auth_mode == "byok" or not classified["can_rotate"]:
+                        break
                 except Exception as error:
-                    last_code = 502
-                    last_detail = str(error)[:300]
-                    if primary_code is None:
-                        primary_code = 502
-                        primary_detail = last_detail
-                    if not byok_clean and len(ordered_keys) > 1:
-                        cooldowns[key] = time.monotonic() + 30.0
-                    _safe_log(f"[AI Proxy] {key_label} failed: {last_detail}")
+                    # Transport / timeout / lost response / body read failure: upstream execution is uncertain.
+                    # Stop immediately (0 rotation, retryableSafe=false).
+                    safe_err = _redact_secrets(str(error), all_secrets)[:300]
+                    last_outcome = {
+                        "status": 502,
+                        "out_status": 502,
+                        "code": "E_UPSTREAM_UNCERTAIN",
+                        "category": "upstream_uncertain",
+                        "can_rotate": False,
+                        "retryable_safe": False,
+                    }
+                    _safe_log(f"[AI Proxy] {key_label} uncertain failure: {safe_err}")
+                    break
         finally:
             _AI_CHAT_SEMAPHORE.release()
 
-        rep_code = primary_code if primary_code is not None else last_code
-        rep_low = (primary_detail or last_detail).lower()
+        if is_redirect:
+            return False, 502, {
+                "success": False,
+                "error": {
+                    "code": "E_UPSTREAM_REDIRECT",
+                    "message": "Đích AI phản hồi chuyển hướng không được phép.",
+                    "category": "upstream_redirect",
+                    "retryableSafe": False,
+                },
+            }
+
+        final_out = last_outcome or {
+            "status": 502,
+            "out_status": 502,
+            "code": "E_UPSTREAM_UNCERTAIN",
+            "category": "upstream_uncertain",
+            "retryable_safe": False,
+        }
+        rep_code = final_out["status"]
         if rep_code == 404:
             friendly = f"Model '{model}' không còn khả dụng. Vui lòng chọn model khác trong Cài đặt AI."
-        elif rep_code == 429 or "quota" in rep_low or "rate" in rep_low or "insufficient" in rep_low:
-            friendly = f"Model '{model}' đang chạm giới hạn gói miễn phí hoặc hết hạn mức. Vui lòng thử lại sau hoặc đổi sang Gemini 3.5 Flash-Lite / Claude Sonnet 4.6."
+        elif final_out["category"] == "provider_quota":
+            friendly = f"Nguồn AI đã chạm hạn mức tài khoản (quota) cho model '{model}'. Vui lòng kiểm tra hạn mức hoặc đổi nguồn AI."
+        elif rep_code == 429:
+            friendly = f"Model '{model}' đang chạm giới hạn tốc độ. Vui lòng thử lại sau."
         elif rep_code in (401, 403):
-            friendly = f"Nguồn AI hiện tại không hỗ trợ hoặc chưa cấp quyền cho model '{model}'. Vui lòng đổi sang model hoặc nguồn AI khác."
+            friendly = f"Nguồn AI hiện tại chưa cấp quyền cho model '{model}'. Vui lòng kiểm tra API key."
+        elif final_out["category"] == "upstream_uncertain":
+            friendly = f"Mất kết nối hoặc phản hồi không xác định từ máy chủ AI cho model '{model}'."
         else:
-            friendly = f"Máy chủ AI đang bận hoặc phản hồi chậm cho model '{model}'. Vui lòng thử lại sau hoặc chọn model nhanh hơn."
+            friendly = f"Máy chủ AI đang bận hoặc phản hồi lỗi cho model '{model}'. Vui lòng thử lại sau."
 
-        out_status = rep_code if rep_code in (400, 401, 403, 404, 429) else 502
-        return False, out_status, {"success": False, "error": friendly}
+        return False, final_out["out_status"], {
+            "success": False,
+            "error": {
+                "code": final_out["code"],
+                "message": friendly,
+                "category": final_out["category"],
+                "retryableSafe": bool(final_out["retryable_safe"]),
+            },
+        }
 
     def log_error(self, format, *args):
         if getattr(self, '_awaiting_keepalive_next', False) and 'timed out' in str(format).lower():

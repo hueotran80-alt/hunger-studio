@@ -154,6 +154,7 @@ await test('6. Dockerfile + isolated local runtime staging probe serves /healthz
   const dockerignore = read('.dockerignore');
   assert.ok(dockerfile.includes('blend_converter.py'), 'Dockerfile must COPY blend_converter.py');
   assert.ok(dockerfile.includes('scripts/blend_to_glb.py'), 'Dockerfile must COPY scripts/blend_to_glb.py');
+  assert.ok(dockerfile.includes('js/ai/ai-provider-catalog.json'), 'Dockerfile must COPY js/ai/ai-provider-catalog.json');
   assert.equal(dockerfile.includes('cloud_config.example.json'), false, 'Dockerfile must not copy deleted cloud_config.example.json');
   assert.ok(dockerignore.includes('!scripts/blend_to_glb.py'), '.dockerignore must un-ignore scripts/blend_to_glb.py');
 
@@ -169,6 +170,8 @@ await test('6. Dockerfile + isolated local runtime staging probe serves /healthz
     }
     fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'scripts/blend_to_glb.py'), path.join(tmpDir, 'scripts/blend_to_glb.py'));
+    fs.mkdirSync(path.join(tmpDir, 'js/ai'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'js/ai/ai-provider-catalog.json'), path.join(tmpDir, 'js/ai/ai-provider-catalog.json'));
     fs.mkdirSync(path.join(tmpDir, 'dist/assets'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'dist/models'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'dist/vendor/occt-worker'), { recursive: true });

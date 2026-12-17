@@ -239,7 +239,10 @@ await test('C2 Cloudflare Worker /api/ai/chat SSE streaming + failover + JSON fa
     const body = JSON.parse(init.body);
     assert.equal(body.stream, true);
     if (callIndex === 1) {
-      return new Response('rate limit', { status: 429, headers: { 'Content-Type': 'text/plain' } });
+      return new Response(
+        JSON.stringify({ error: { type: 'rate_limit_exceeded', code: 'rate_limit_exceeded', message: 'rpm' } }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
+      );
     }
     const sse = 'data: {"choices":[{"delta":{"content":"Streamed OK"}}]}\n\ndata: [DONE]\n';
     return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
@@ -250,15 +253,14 @@ await test('C2 Cloudflare Worker /api/ai/chat SSE streaming + failover + JSON fa
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        provider: 'motapis',
+        provider: 'openai',
         stream: true,
         messages: [{ role: 'user', content: 'Tao khoi lap phuong' }],
       }),
     });
     const env = {
       ENVIRONMENT: 'staging',
-      MOTAPIS_API_KEYS: 'key-bad,key-good',
-      MOTAPIS_ENDPOINT: 'https://motapis.com/v1',
+      OPENAI_API_KEYS: 'key-bad,key-good',
       ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
     };
     const resp = await worker.fetch(req, env, {});

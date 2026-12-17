@@ -47,10 +47,10 @@ export function buildTrack431a1Mutations() {
 
     // M-A1-04: Retry / Repair prompt contamination in turns
     mut('M-A1-04a', CP, 'DUP-TURN-03', 'FAIL', /fixPrompt must not appear in committed turns/,
-      /const retryRes = await this\._callWithFailover\(this\.settings\.provider, fixPrompt, \[\]\);/,
+      /const retryRes = await this\._callWithFailover\(turnPlan\.provider, fixPrompt, \[\], null, turnPlan\);/,
       (hit, full) => `pendingTurn.text = fixPrompt; (${hit}); ${full}`),
     mut('M-A1-04b', CP, 'DUP-TURN-08b', 'FAIL', /repairPrompt must not appear in committed turns/,
-      /const repaired = await this\._callWithFailover\(this\.settings\.provider, repairPrompt, \[\]\);/,
+      /const repaired = await this\._callWithFailover\(turnPlan\.provider, repairPrompt, \[\], null, turnPlan\);/,
       (hit, full) => `pendingTurn.text = repairPrompt; (${hit}); ${full}`),
 
     // M-A1-05: Image-only empty user text & stale image leak
@@ -75,19 +75,19 @@ export function buildTrack431a1Mutations() {
 
     // M-A1-07: Error/abort/empty contamination & failure history reset
     mut('M-A1-07a', CP, 'DUP-TURN-05a', 'FAIL', /history mutated after HTTP 500 failure/,
-      /return \{\n\s*ok: false,\n\s*error: this\._lastExecutionError\?\.message \|\| err\.message \|\| 'AI request failed',/,
+      /return \{\n\s*ok: false,\n\s*error: redactSecrets\(this\._lastExecutionError\?\.message \|\| safeErrMsg \|\| 'AI request failed'\),/,
       (hit, full) => `(${hit}); this.conversationContext.turns.push({ role: 'user', text: pendingTurn.text, timestamp: Date.now() }); ${full}`),
     mut('M-A1-07b', CP, 'DUP-TURN-05b', 'FAIL', /history mutated after user abort/,
       /return \{ ok: false, aborted: true, error: 'Aborted by user', explanation: null, code: null, executed: false, executionStatus: 'aborted' \};/,
       (hit, full) => `(${hit}); this.conversationContext.turns.push({ role: 'user', text: pendingTurn.text, timestamp: Date.now() }); ${full}`),
     mut('M-A1-07c', CP, 'DUP-TURN-05c', 'FAIL', /history mutated after transport-empty failure/,
-      /console\.error\('\[AICopilot Error\]', err\);/,
+      /console\.error\('\[AICopilot Error\]', safeErrMsg\);/,
       (hit, full) => `if (/nội dung rỗng/.test(err?.message || '')) { (${hit}); this.conversationContext.turns.push({ role: 'user', text: pendingTurn.text, timestamp: Date.now() }); } ${full}`),
     mut('M-A1-07d', CP, 'DUP-TURN-05d', 'FAIL', /history mutated after parsed-empty response/,
       /const emptyMsg = 'AI chưa tạo được mã cho yêu cầu này\. Hãy thử mô tả chi tiết hơn\.';/,
       (hit, full) => `(${hit}); this.conversationContext.turns.push({ role: 'user', text: pendingTurn.text, timestamp: Date.now() }); ${full}`),
     mut('M-A1-07e', CP, 'DUP-TURN-05a', 'FAIL', /history mutated after HTTP 500 failure/,
-      /console\.error\('\[AICopilot Error\]', err\);/,
+      /console\.error\('\[AICopilot Error\]', safeErrMsg\);/,
       (hit, full) => `if (/Injected 500/.test(err?.message || '')) { (${hit}); this.conversationContext.turns = []; } ${full}`),
 
     // M-A1-08: Sliding window wrong direction & boundary leading assistant leak

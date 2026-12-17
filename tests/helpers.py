@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 FAKE_GEMINI = "AIzaFAKE-gemini-key-0123456789abcdef"
 FAKE_OPENAI = "sk-FAKE-openai-key-0123456789abcdef"
-FAKE_CUSTOM = "sk-FAKE-motapis-key-0123456789abcdef"
+FAKE_CUSTOM = "sk-FAKE-custom-key-0123456789abcdef"
 FAKE_HF = "hf_FAKEhuggingfacetoken0123456789abcdef"
 
 

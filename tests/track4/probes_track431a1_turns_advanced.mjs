@@ -61,23 +61,47 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
   return [
     probe('DUP-TURN-08a', async (mode) => {
       const srv = await startSseLoopbackServer(async (_req, res, { body }) => {
-        if (body.provider === 'motapis') {
+        if (body.provider === 'openai') {
           res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'Primary busy' } }));
+          res.end(JSON.stringify({
+            success: false,
+            error: { code: 'E_PROVIDER_TRANSIENT', message: 'Primary busy', category: 'upstream_transient', retryableSafe: true, refunded: true },
+          }));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(jsonChat('GeminiOK', 'gemini-3.5-flash-lite')));
       });
       try {
+        // 1. Default allowAutoFailover=false must NOT failover across providers
         await withCopilotMode(mode, { deps }, async ({ copilot }) => {
           copilot.settings.provider = 'openai';
-          copilot.serverCapabilities = { custom: true, gemini: true };
+          copilot.settings.openAiModel = 'gpt-4o-mini';
+          copilot.settings.allowAutoFailover = false;
+          copilot.serverCapabilities = { openai: true, gemini: true };
+          await withLoopbackFetch(srv.baseUrl, async () => {
+            const resOff = await withBoundedTimeout(copilot.sendPrompt('Giải thích PBR'), 2000);
+            assert.equal(resOff.ok, false, 'default OFF failover must not switch providers');
+            assert.equal(srv.requests.length, 1, 'OFF failover must issue exactly 1 request');
+            assert.equal(srv.requests[0].body.provider, 'openai');
+            assert.equal(copilot.conversationContext.turns.length, 0);
+          });
+        });
+        srv.requests.length = 0;
+        // 2. Explicit opt-in allowAutoFailover=true in managed mode fails over openai -> gemini cleanly
+        await withCopilotMode(mode, { deps }, async ({ copilot }) => {
+          copilot.settings.provider = 'openai';
+          copilot.settings.openAiModel = 'gpt-4o-mini';
+          copilot.settings.geminiModel = 'gemini-3.5-flash-lite';
+          copilot.settings.allowAutoFailover = true;
+          copilot.serverCapabilities = { openai: true, gemini: true };
           await withLoopbackFetch(srv.baseUrl, async () => {
             const res = await withBoundedTimeout(copilot.sendPrompt('Giải thích PBR'), 2000);
             assert.equal(res.ok, true);
-            assert.equal(srv.requests.length, 2, 'failover must dispatch 2 requests');
-            assert.deepEqual(srv.requests.map(r => r.body.provider), ['motapis', 'gemini']);
+            assert.equal(srv.requests.length, 2, 'opt-in managed failover must dispatch 2 requests');
+            assert.deepEqual(srv.requests.map(r => r.body.provider), ['openai', 'gemini']);
+            assert.deepEqual(srv.requests.map(r => r.body.model), ['gpt-4o-mini', 'gemini-3.5-flash-lite']);
+            assert.deepEqual(srv.requests.map(r => r.body.authMode), ['managed', 'managed']);
             assert.equal(countUserMessages(srv.requests[0].body.messages).length, 1);
             assert.equal(countUserMessages(srv.requests[1].body.messages).length, 1);
             assert.equal(copilot.conversationContext.turns.length, 2);

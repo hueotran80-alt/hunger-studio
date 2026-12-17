@@ -4045,7 +4045,7 @@ export class RapidStudio {
 
   // ==========================================
   // 1-ON-1 AI TUTOR & UI POINTER CONTROL API (studio.tutor.*)
-  // Allows user's AI Model (Motapis / Gemini / OpenAI / Copilot / DSL)
+  // Allows user's AI Model (Gemini / OpenAI / Custom / Copilot / DSL)
   // to directly fly the Tutor pointer icon, speak Vietnamese instructions,
   // switch viewport modes, open panels, and grade 3D modeling tasks!
   // ==========================================

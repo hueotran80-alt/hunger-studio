@@ -28,13 +28,17 @@ class ApiTestBase(unittest.TestCase):
         SERVER.bridge_hub.config_file = os.path.join(self.tmp.name, "ai_config.json")
         SERVER.bridge_hub.config.update({
             "geminiKey": helpers.FAKE_GEMINI,
+            "geminiKeys": [helpers.FAKE_GEMINI],
             "openAiKey": helpers.FAKE_OPENAI,
-            "customKey": helpers.FAKE_CUSTOM,
-            "customKeys": [helpers.FAKE_CUSTOM],
-            "geminiModel": "gemini-test",
+            "openAiKeys": [helpers.FAKE_OPENAI],
+            "customApiKeys": [helpers.FAKE_CUSTOM],
+            "customBoundEndpoint": "https://gateway.example.test/v1",
+            "customEndpoint": "https://gateway.example.test/v1",
+            "customAllowedModels": ["custom-test"],
             "customModel": "custom-test",
-            "customEndpoint": "https://motapis.com/v1",
-            "provider": "motapis",
+            "geminiModel": "gemini-3.5-flash-lite",
+            "openAiModel": "gpt-4o-mini",
+            "provider": "openai",
         })
         SERVER.STUDIO_TOKEN = ""
         SERVER.MODELS_DIR = self.tmp.name
@@ -73,10 +77,9 @@ class ConfigRedactionTests(ApiTestBase):
             self.assertNotIn(key, data, f"{key} must never be sent to the browser")
         self.assertTrue(data["geminiConfigured"])
         self.assertTrue(data["openAiConfigured"])
-        self.assertEqual(data["customKeysCount"], 1)
-        # Masked previews are allowed but must not contain the full key.
-        for masked in data["maskedKeys"]:
-            self.assertNotEqual(masked, helpers.FAKE_CUSTOM)
+        self.assertTrue(data["customConfigured"])
+        self.assertNotIn("customApiKeys", data)
+        self.assertEqual(data["providers"]["anthropic"]["available"], False)
 
     def test_post_config_never_returns_secrets(self):
         status, _, data = self.call("POST", "/api/config", {"geminiModel": "gemini-test-2"})
@@ -98,12 +101,14 @@ class ConfigRedactionTests(ApiTestBase):
         self.assertEqual(status, 200)
         cfg = data.get("config", {})
         self.assertNotEqual(cfg.get("provider"), "offline")
+        self.assertNotEqual(cfg.get("provider"), "motapis")
         self.assertNotIn("customEndpoint", cfg)
-        self.assertEqual(SERVER.bridge_hub.config.get("customEndpoint"), "https://motapis.com/v1")
-        free = cfg.get("freeModels") or {}
-        self.assertIn("gemini-3.5-flash-lite", free.get("gemini", []))
-        self.assertNotIn("gemini-4-argon", free.get("gemini", []))
-        self.assertIn("claude-sonnet-4-6", free.get("motapis", []))
+        self.assertEqual(SERVER.bridge_hub.config.get("customEndpoint"), "https://gateway.example.test/v1")
+        gemini_models = [m["id"] for m in cfg.get("providers", {}).get("gemini", {}).get("models", [])]
+        self.assertIn("gemini-3.5-flash-lite", gemini_models)
+        self.assertIn("gemini-4-hydrogen", gemini_models)
+        self.assertNotIn("gemini-4-argon", gemini_models)
+        self.assertNotIn("motapis", cfg.get("providers", {}))
 
 
 class OriginAndTokenTests(ApiTestBase):
@@ -157,6 +162,10 @@ class AiChatSsrfTests(ApiTestBase):
 
     def test_uses_server_configured_endpoint_only(self):
         SERVER.bridge_hub.config["customEndpoint"] = "https://api.example.test/v1"
+        SERVER.bridge_hub.config["customBoundEndpoint"] = "https://api.example.test/v1"
+        SERVER.bridge_hub.config["customApiKeys"] = [helpers.FAKE_CUSTOM]
+        SERVER.bridge_hub.config["customAllowedModels"] = ["custom-test"]
+        SERVER.bridge_hub.config["customModel"] = "custom-test"
         calls = []
 
         class FakeResponse:
@@ -175,8 +184,10 @@ class AiChatSsrfTests(ApiTestBase):
             calls.append(req.full_url)
             return FakeResponse()
 
-        with patch("urllib.request.urlopen", fake_urlopen):
+        with patch.object(SERVER, "_ai_urlopen", fake_urlopen):
             status, _, data = self.call("POST", "/api/ai/chat", {
+                "provider": "custom",
+                "model": "custom-test",
                 "messages": [{"role": "user", "content": "hi"}],
             })
         self.assertEqual(status, 200)
@@ -396,7 +407,7 @@ class Wave1HardeningTests(ApiTestBase):
             proxy_ai_status, _, _ = self.call(
                 "POST",
                 "/api/ai/chat",
-                {"provider": "motapis", "messages": [{"role": "user", "content": "hi"}]},
+                {"provider": "openai", "messages": [{"role": "user", "content": "hi"}]},
                 headers={
                     "Host": "studio.example.com",
                     "Origin": "https://studio.example.com",
@@ -470,16 +481,16 @@ class Wave1HardeningTests(ApiTestBase):
         self.assertEqual(st_chat, 503)
         self.assertEqual(data_chat["error"]["code"], "E_CLOUD_EDGE_ONLY")
 
-    def test_ai_proxy_deprioritizes_403_and_cools_down_429_keys(self):
+    def test_ai_proxy_rotates_on_429_5xx_and_stops_on_403(self):
         from urllib.error import HTTPError
         import io
-        prev_keys = list(SERVER.bridge_hub.config.get("customKeys") or [])
-        prev_endpoint = SERVER.bridge_hub.config.get("customEndpoint")
+        prev_keys = list(SERVER.bridge_hub.config.get("openAiKeys") or [])
+        prev_key = SERVER.bridge_hub.config.get("openAiKey")
         prev_cooldowns = getattr(SERVER.bridge_hub, "_key_cooldowns", {})
         prev_dep = set(getattr(SERVER.bridge_hub, "_deprioritized_keys", set()))
         try:
-            SERVER.bridge_hub.config["customEndpoint"] = "https://api.example.test/v1"
-            SERVER.bridge_hub.config["customKeys"] = ["k_429", "k_403", "k_good"]
+            SERVER.bridge_hub.config["openAiKeys"] = ["key_429_01", "key_503_02", "key_good_03"]
+            SERVER.bridge_hub.config["openAiKey"] = ""
             SERVER.bridge_hub._key_cooldowns = {}
             SERVER.bridge_hub._deprioritized_keys = set()
 
@@ -487,33 +498,33 @@ class Wave1HardeningTests(ApiTestBase):
             def fake_urlopen(req, timeout=45):
                 auth = req.headers.get("Authorization")
                 seen_auth.append(auth)
-                if auth == "Bearer k_429":
-                    raise HTTPError(req.full_url, 429, "Too Many", {}, io.BytesIO(b'{"error":"rate"}'))
-                if auth == "Bearer k_403":
-                    raise HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"forbidden"}'))
+                if auth == "Bearer key_429_01":
+                    raise HTTPError(req.full_url, 429, "Too Many", {}, io.BytesIO(b'{"error":{"type":"rate_limit_exceeded","code":"rate_limit_exceeded","message":"rpm"}}'))
+                if auth == "Bearer key_503_02":
+                    raise HTTPError(req.full_url, 503, "Unavailable", {}, io.BytesIO(b'{"error":{"code":"service_unavailable","type":"server_error","message":"overloaded"}}'))
                 class Resp:
                     def __enter__(self): return self
                     def __exit__(self, *a): return False
                     def read(self): return b'{"choices":[{"message":{"content":"ok"}}]}'
                 return Resp()
 
-            body = {"provider": "motapis", "model": "gpt-6-astra", "messages": [{"role": "user", "content": "hi"}]}
-            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            body = {"provider": "openai", "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+            with patch.object(SERVER, "_ai_urlopen", side_effect=fake_urlopen):
                 h = object.__new__(SERVER.BlenderStudioHTTPRequestHandler)
                 ok1, st1, _ = h._execute_ai_proxy(body)
                 self.assertTrue(ok1)
                 self.assertEqual(st1, 200)
-                self.assertEqual(seen_auth, ["Bearer k_429", "Bearer k_403", "Bearer k_good"])
+                self.assertEqual(seen_auth, ["Bearer key_429_01", "Bearer key_503_02", "Bearer key_good_03"])
 
                 seen_auth.clear()
                 ok2, st2, _ = h._execute_ai_proxy(body)
                 self.assertTrue(ok2)
                 self.assertEqual(st2, 200)
-                # Second call MUST go directly to k_good first instead of hitting 429/403 keys again
-                self.assertEqual(seen_auth, ["Bearer k_good"])
+                # Second call MUST go directly to key_good_03 first instead of hitting cooled-down keys again
+                self.assertEqual(seen_auth, ["Bearer key_good_03"])
         finally:
-            SERVER.bridge_hub.config["customKeys"] = prev_keys
-            SERVER.bridge_hub.config["customEndpoint"] = prev_endpoint
+            SERVER.bridge_hub.config["openAiKeys"] = prev_keys
+            SERVER.bridge_hub.config["openAiKey"] = prev_key
             SERVER.bridge_hub._key_cooldowns = prev_cooldowns
             SERVER.bridge_hub._deprioritized_keys = prev_dep
 

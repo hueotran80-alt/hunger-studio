@@ -33,6 +33,20 @@ import { prefabLibrary } from '../scripting/prefab-library.js';
 import { buildSceneDigest, formatSceneDigestForPrompt, stripThinkingTags } from './scene-digest.js';
 import { escapeHtml } from '../core/escape-html.js';
 import {
+  AI_PROVIDER_CATALOG,
+  LEGACY_STORAGE_KEYS,
+  SETTINGS_SECRET_FIELDS,
+  canManagedCrossProviderFailover,
+  executeAuthorizedAiFetch,
+  getProviderModels,
+  modelSupportsVision,
+  normalizeClientModel,
+  normalizeClientProvider,
+  parseClientErrorMetadata,
+  redactSecrets,
+  resolveTrustedAiApiUrl,
+} from './provider-config.js';
+import {
   scanGeneratedCode,
   describeViolations
 } from './copilot-guard.js';
@@ -101,35 +115,6 @@ export class AICopilot {
       turns: []                 // Multi-turn transcript: array of { role, text, code, timestamp }
     };
 
-    // Verified model allowlists (tested live against active endpoints)
-    this._verifiedModels = {
-      motapis: new Set([
-        'claude-sonnet-4-6',
-        'claude-sonnet-5-5',
-        'gpt-6-luna',
-        'gpt-6-astra',
-        'gpt-5.6-sol',
-        'deepseek-v4-flash',
-        'DeepSeek-V4-Flash-0731',
-        'deepseek-v4.1-flash-1017',
-        'gemini-4-hydrogen',
-        'grok-4.5',
-        'glm-5.3-flash',
-        'minimax-m3',
-        'minimax-m2.7',
-        'kimi-k3.1-pro',
-        'hy4-preview',
-      ]),
-      gemini: new Set([
-        'gemini-3.5-flash-lite',
-        'gemini-3-flash-preview',
-        'gemini-3.1-flash-lite',
-        'gemini-3.1-flash-lite-preview',
-        'gemini-3.8-flash',
-        'gemma-4-31b-it',
-      ]),
-    };
-
     // Web Speech API State
     this.recognition = null;
     this.isListening = false;
@@ -137,10 +122,11 @@ export class AICopilot {
 
     // Settings (persisted as UI preferences in localStorage — keys never stored client-side)
     this.settings = {
-      provider: 'motapis', // 'motapis' | 'gemini'
-      customModel: 'claude-sonnet-4-6',
-      geminiModel: 'gemini-3.5-flash-lite',
-      openAiModel: 'gpt-4o-mini',
+      provider: AI_PROVIDER_CATALOG.defaultProvider, // 'gemini' | 'openai' | 'custom'
+      geminiModel: AI_PROVIDER_CATALOG.providers.gemini.defaultModel,
+      openAiModel: AI_PROVIDER_CATALOG.providers.openai.defaultModel,
+      customModel: '',
+      allowAutoFailover: false,
       voiceLang: 'vi-VN',
       autoRunCode: true,
       humanConstructionMode: true,
@@ -150,15 +136,14 @@ export class AICopilot {
 
     // Server-side provider availability state (never key material itself)
     this.serverCapabilities = { gemini: false, openai: false, custom: false };
+    this._serverCustomModels = [];
+    this._userSelectionVersion = 0;
+    this._hasPersistedProvider = false;
+    this._byokEpoch = 0;
+    this._byokMemCache = new Map();
+    this._activeTurnPlan = null;
 
     this._loadSettings();
-    // Clear any legacy API keys from frontend localStorage
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.removeItem('motapis_key');
-        localStorage.removeItem('custom_key');
-      } catch (_) {}
-    }
 
     if (typeof document !== 'undefined') {
       const initUI = () => {
@@ -185,120 +170,132 @@ export class AICopilot {
   }
 
   _normalizeProviderAndModels() {
-    if (!['motapis', 'gemini'].includes(this.settings.provider)) {
-      this.settings.provider = 'motapis';
-    }
-    if (!this._verifiedModels.motapis.has(this.settings.customModel)) {
-      this.settings.customModel = 'claude-sonnet-4-6';
-    }
-    if (!this._verifiedModels.gemini.has(this.settings.geminiModel)) {
-      this.settings.geminiModel = 'gemini-3.5-flash-lite';
-    }
+    this.settings.provider = normalizeClientProvider(this.settings.provider, this.serverCapabilities);
+    this.settings.geminiModel = normalizeClientModel('gemini', this.settings.geminiModel);
+    this.settings.openAiModel = normalizeClientModel('openai', this.settings.openAiModel);
+    this.settings.customModel = normalizeClientModel('custom', this.settings.customModel, this._serverCustomModels);
+    this.settings.allowAutoFailover = this.settings.allowAutoFailover === true;
   }
 
   _syncServerModelsToDom() {
-    const free = this.serverFreeModels;
-    if (!free || !this.panel) return;
-    const syncSelect = (selector, list) => {
+    if (!this.panel) return;
+    const populateSelect = (selector, models) => {
       const selectEl = this.panel.querySelector(selector);
-      if (!selectEl || !Array.isArray(list)) return;
-      const existing = new Set([...selectEl.options].map((o) => o.value));
-      const extras = list.filter((m) => typeof m === 'string' && m.trim() && !existing.has(m.trim()));
-      if (!extras.length) return;
-      let extraGroup = selectEl.querySelector('optgroup[data-server-extra="1"]');
-      if (!extraGroup) {
-        extraGroup = document.createElement('optgroup');
-        extraGroup.dataset.serverExtra = '1';
-        extraGroup.label = '🌐 Server Extra Models';
-        selectEl.appendChild(extraGroup);
-      }
-      for (const m of extras) {
-        const opt = document.createElement('option');
-        opt.value = m.trim();
-        opt.textContent = m.trim();
-        opt.style.color = '#fff';
-        extraGroup.appendChild(opt);
+      if (!selectEl || !Array.isArray(models)) return;
+      const existing = new Set([...(selectEl.options || [])].map((o) => o.value));
+      for (const m of models) {
+        const id = typeof m === 'string' ? m.trim() : String(m?.id || '').trim();
+        if (!id || existing.has(id)) continue;
+        const opt = typeof document !== 'undefined' && document.createElement ? document.createElement('option') : null;
+        if (!opt) continue;
+        opt.value = id;
+        opt.textContent = m?.vision === false ? `${id} (Text only)` : id;
+        if (opt.style) opt.style.color = '#fff';
+        selectEl.appendChild(opt);
+        existing.add(id);
       }
     };
-    syncSelect('#settings-motapis-model', free.motapis);
-    syncSelect('#settings-gemini-model', free.gemini);
+    populateSelect('#settings-gemini-model', getProviderModels('gemini'));
+    populateSelect('#settings-openai-model', getProviderModels('openai'));
+    populateSelect('#settings-custom-model', this._serverCustomModels);
+    const selProvider = this.panel.querySelector('#settings-provider');
+    if (selProvider && Array.isArray(selProvider.options)) {
+      const customOpt = selProvider.options.find((o) => o.value === 'custom');
+      if (customOpt) {
+        customOpt.disabled = !this.serverCapabilities?.custom;
+        customOpt.hidden = !this.serverCapabilities?.custom;
+      }
+    }
   }
 
   // =========================================================================
   // SETTINGS & STORAGE
   // =========================================================================
 
+  _applyServerConfig(cfg, capturedVersion = 0) {
+    if (!cfg || typeof cfg !== 'object') return;
+    const providers = cfg.providers && typeof cfg.providers === 'object' ? cfg.providers : null;
+    this.serverCapabilities = {
+      gemini: Boolean(providers ? providers.gemini?.serverKeysAvailable : cfg.geminiConfigured),
+      openai: Boolean(providers ? providers.openai?.serverKeysAvailable : cfg.openAiConfigured),
+      custom: Boolean(providers ? providers.custom?.available : cfg.customConfigured),
+    };
+    this._serverCustomModels = Array.isArray(providers?.custom?.models) ? providers.custom.models : [];
+
+    const userLocked = (this._userSelectionVersion || 0) !== capturedVersion
+      || this._hasPersistedProvider;
+    const customLost = this.settings.provider === 'custom' && !this.serverCapabilities.custom;
+
+    if (!userLocked || customLost) {
+      if (cfg.geminiModel) this.settings.geminiModel = cfg.geminiModel;
+      if (cfg.openAiModel) this.settings.openAiModel = cfg.openAiModel;
+      if (cfg.customModel) this.settings.customModel = cfg.customModel;
+      if (cfg.provider && cfg.provider !== 'offline') {
+        this.settings.provider = normalizeClientProvider(cfg.provider, this.serverCapabilities);
+      }
+    }
+    this._normalizeProviderAndModels();
+    this._syncServerModelsToDom();
+    if (this.badge) this._updateBadge();
+  }
+
   _loadSettings() {
     try {
+      this._hasPersistedProvider = false;
       if (typeof localStorage !== 'undefined') {
         const savedRaw = localStorage.getItem('blender_ai_copilot_settings');
         if (savedRaw) {
           try {
             const saved = JSON.parse(savedRaw);
-            // Never resurrect credential material or custom endpoints from browser storage.
-            ['geminiKey', 'openAiKey', 'customKey', 'customEndpoint'].forEach(k => delete saved[k]);
-            this.settings = { ...this.settings, ...saved };
-          } catch (_) {}
+            if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+              let hadSecretsOrLegacy = false;
+              for (const k of SETTINGS_SECRET_FIELDS) {
+                if (k in saved) {
+                  delete saved[k];
+                  hadSecretsOrLegacy = true;
+                }
+              }
+              if (typeof saved.provider === 'string' && ['gemini', 'openai', 'custom'].includes(saved.provider.trim().toLowerCase())) {
+                this._hasPersistedProvider = true;
+              } else if ('provider' in saved) {
+                hadSecretsOrLegacy = true;
+              }
+              const hadAllowFailover = saved.allowAutoFailover === true;
+              this.settings = { ...this.settings, ...saved, allowAutoFailover: hadAllowFailover };
+              if (hadSecretsOrLegacy) {
+                this._normalizeProviderAndModels();
+                try {
+                  const clean = { ...this.settings };
+                  for (const k of SETTINGS_SECRET_FIELDS) delete clean[k];
+                  localStorage.setItem('blender_ai_copilot_settings', JSON.stringify(clean));
+                } catch (_) {}
+              }
+            }
+          } catch (_) {
+            // Preserve corrupt raw storage untouched; fall back safely to defaults.
+          }
         }
-        // One-time cleanup of legacy plaintext key storage.
-        ['gemini_api_key', 'copilot_gemini_key', 'openai_api_key', 'copilot_openai_key',
-         'motapis_api_key', 'custom_api_key'].forEach(k => {
+        // Idempotent cleanup of all legacy plaintext key names (never transfer across providers).
+        for (const k of LEGACY_STORAGE_KEYS) {
           try { localStorage.removeItem(k); } catch (_) {}
-        });
+        }
+      }
+      if (typeof sessionStorage !== 'undefined') {
+        for (const k of LEGACY_STORAGE_KEYS) {
+          try { sessionStorage.removeItem(k); } catch (_) {}
+        }
       }
 
-      if (typeof window !== 'undefined' && window.location) {
-        const params = new URLSearchParams(window.location.search);
-        if (params.get('geminiModel')) this.settings.geminiModel = params.get('geminiModel');
-        if (params.get('motapisModel') || params.get('customModel') || params.get('model')) {
-          this.settings.customModel = params.get('motapisModel') || params.get('customModel') || params.get('model');
-        }
-        if (params.get('provider')) this.settings.provider = params.get('provider');
-      }
+      // URL query parameters must never override saved provider/model or authorize BYOK/billing routes.
       this._normalizeProviderAndModels();
 
       // The backend tells us which providers are configured; defer off initial critical boot path.
       if (typeof fetch === 'function') {
+        const capturedVersion = this._userSelectionVersion || 0;
         const loadServerCfg = () => {
           fetch('/api/config')
             .then(res => res.ok ? res.json() : null)
-            .then(cfg => {
-              if (!cfg) return;
-              this.serverCapabilities = {
-                gemini: !!cfg.geminiConfigured,
-                openai: !!cfg.openAiConfigured,
-                custom: !!cfg.hasCustomKeys,
-              };
-              this.serverFreeModels = cfg.freeModels || null;
-              if (Array.isArray(cfg.freeModels?.motapis)) {
-                cfg.freeModels.motapis.forEach((m) => {
-                  if (typeof m === 'string' && m.trim()) this._verifiedModels.motapis.add(m.trim());
-                });
-              }
-              if (Array.isArray(cfg.freeModels?.gemini)) {
-                cfg.freeModels.gemini.forEach((m) => {
-                  if (typeof m === 'string' && m.trim()) this._verifiedModels.gemini.add(m.trim());
-                });
-              }
-              if (cfg.customModel) {
-                this._verifiedModels.motapis.add(cfg.customModel);
-                this.settings.customModel = cfg.customModel;
-              }
-              if (cfg.geminiModel) {
-                this._verifiedModels.gemini.add(cfg.geminiModel);
-                this.settings.geminiModel = cfg.geminiModel;
-              }
-              if (cfg.provider && cfg.provider !== 'offline') this.settings.provider = cfg.provider;
-              if (!this.settings.provider || this.settings.provider === 'offline' || this.settings.provider === 'openai') {
-                this.settings.provider = cfg.hasCustomKeys ? 'motapis' : (cfg.geminiConfigured ? 'gemini' : 'motapis');
-              }
-              if (this.settings.provider === 'motapis' && !cfg.hasCustomKeys && cfg.geminiConfigured) {
-                this.settings.provider = 'gemini';
-              }
-              this._normalizeProviderAndModels();
-              this._syncServerModelsToDom();
-              this._updateBadge();
-            })
+            .then(cfg => this._applyServerConfig(cfg, capturedVersion))
             .catch(() => {});
         };
         if (typeof requestIdleCallback === 'function') {
@@ -316,14 +313,16 @@ export class AICopilot {
     try {
       this._normalizeProviderAndModels();
       if (typeof localStorage !== 'undefined') {
-        const { geminiKey, openAiKey, customKey, customEndpoint, ...safe } = this.settings;
+        const safe = { ...this.settings };
+        for (const k of SETTINGS_SECRET_FIELDS) delete safe[k];
         localStorage.setItem('blender_ai_copilot_settings', JSON.stringify(safe));
       }
       if (typeof fetch === 'function') {
         const payload = {
           provider: this.settings.provider,
-          customModel: this.settings.customModel,
           geminiModel: this.settings.geminiModel,
+          openAiModel: this.settings.openAiModel,
+          customModel: this.settings.customModel,
         };
         fetch('/api/config', {
           method: 'POST',
@@ -1375,72 +1374,51 @@ export class AICopilot {
         <button class="copilot-send-btn" id="copilot-stop-btn" title="Stop AI Generation" hidden style="background:#991b1b;">■</button>
       </div>
 
-      <!-- Settings Overlay Modal (End-User Safe: Verified Free-Tier Models & Behavior Only) -->
+      <!-- Settings Overlay Modal (Official Verified Providers & Behavior) -->
       <div class="copilot-settings-modal hidden" id="copilot-settings-modal">
         <div class="settings-title">AI Copilot 3D — Cài đặt Mô hình</div>
         <div class="settings-row">
           <label class="settings-label">Nguồn AI (Cloud Provider)</label>
           <select class="settings-select" id="settings-provider">
-            <option value="motapis">🚀 Cloud Multi-Model (Claude / GPT / DeepSeek / Grok)</option>
             <option value="gemini">✨ Google Gemini (Nhanh &amp; Multimodal)</option>
+            <option value="openai">🤖 OpenAI (GPT-4o / GPT-4.1)</option>
+            <option value="custom" hidden disabled>🏢 Custom (Server OpenAI-Compatible)</option>
           </select>
         </div>
 
-        <!-- Multi-Model Verified List -->
-        <div class="settings-group" id="group-motapis-settings">
-          <div class="settings-row">
-            <label class="settings-label" style="font-weight: 600; color: #2ecc71; display: flex; justify-content: space-between;">
-              <span>🤖 Chọn Model Cloud (15 Model ổn định)</span>
-              <span style="font-size: 11px; color: #888;">(Đã xác thực live)</span>
-            </label>
-            <select class="settings-input" id="settings-motapis-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
-              <optgroup label="🌟 Khuyên dùng cho Three.js 3D" style="background: #1e2022; color: #f39c12; font-weight: bold;">
-                <option value="claude-sonnet-4-6" selected style="color: #fff;">claude-sonnet-4-6 (Khuyên dùng — Chuẩn 3D nhất)</option>
-                <option value="claude-sonnet-5-5" style="color: #fff;">claude-sonnet-5-5 (Claude 5.5 mới)</option>
-              </optgroup>
-              <optgroup label="⚡ OpenAI Series (Cloud Pool)" style="background: #1e2022; color: #1abc9c; font-weight: bold;">
-                <option value="gpt-6-luna" style="color: #fff;">gpt-6-luna (Nhanh &amp; ổn định)</option>
-                <option value="gpt-6-astra" style="color: #fff;">gpt-6-astra (Cân bằng)</option>
-                <option value="gpt-5.6-sol" style="color: #fff;">gpt-5.6-sol (Suy luận sâu — chậm hơn)</option>
-              </optgroup>
-              <optgroup label="🚀 DeepSeek, GLM &amp; MiniMax (Tốc độ cao)" style="background: #1e2022; color: #3498db; font-weight: bold;">
-                <option value="deepseek-v4-flash" style="color: #fff;">deepseek-v4-flash (DeepSeek Nhanh)</option>
-                <option value="DeepSeek-V4-Flash-0731" style="color: #fff;">DeepSeek-V4-Flash-0731 (DeepSeek 0731)</option>
-                <option value="deepseek-v4.1-flash-1017" style="color: #fff;">deepseek-v4.1-flash-1017 (DeepSeek 4.1 Flash)</option>
-                <option value="glm-5.3-flash" style="color: #fff;">glm-5.3-flash (GLM 5.3 Flash)</option>
-                <option value="minimax-m3" style="color: #fff;">minimax-m3 (MiniMax M3 — Cực nhanh)</option>
-                <option value="minimax-m2.7" style="color: #fff;">minimax-m2.7 (MiniMax M2.7)</option>
-              </optgroup>
-              <optgroup label="🌐 Gemini / Grok / Kimi / Hunyuan" style="background: #1e2022; color: #9b59b6; font-weight: bold;">
-                <option value="gemini-4-hydrogen" style="color: #fff;">gemini-4-hydrogen (Gemini 4 Hydrogen)</option>
-                <option value="grok-4.5" style="color: #fff;">grok-4.5 (xAI Grok 4.5)</option>
-                <option value="kimi-k3.1-pro" style="color: #fff;">kimi-k3.1-pro (Moonshot Kimi K3.1)</option>
-                <option value="hy4-preview" style="color: #fff;">hy4-preview (Hunyuan 4 Reasoning)</option>
-              </optgroup>
-            </select>
-            <div class="settings-hint">Các model được giữ lại sau khi kiểm tra live với endpoint Motapis.</div>
-          </div>
-        </div>
-
-        <!-- Google Gemini Verified Free-Tier List -->
         <div class="settings-row" id="group-gemini-model">
           <label class="settings-label" style="font-weight: 600; color: #4285f4; display: flex; justify-content: space-between;">
-            <span>✨ Chọn Model Gemini (6 Model Free Tier)</span>
+            <span>✨ Chọn Model Gemini</span>
             <span style="font-size: 11px; color: #888;">(Google AI)</span>
           </label>
           <select class="settings-input" id="settings-gemini-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
-            <optgroup label="⚡ Nhanh &amp; Ổn định nhất (Free Tier)" style="background: #1e2022; color: #4285f4; font-weight: bold;">
-              <option value="gemini-3.5-flash-lite" selected style="color: #fff;">gemini-3.5-flash-lite (Khuyên dùng — ~1s, ổn định nhất)</option>
-              <option value="gemini-3-flash-preview" style="color: #fff;">gemini-3-flash-preview (Nhanh ~1.5s)</option>
-              <option value="gemini-3.1-flash-lite" style="color: #fff;">gemini-3.1-flash-lite (Cân bằng ~5s)</option>
-              <option value="gemini-3.1-flash-lite-preview" style="color: #fff;">gemini-3.1-flash-lite-preview (Flash-Lite Preview)</option>
-            </optgroup>
-            <optgroup label="🧠 Suy luận / Mở rộng (Free Tier)" style="background: #1e2022; color: #9b59b6; font-weight: bold;">
-              <option value="gemini-3.8-flash" style="color: #fff;">gemini-3.8-flash (Thông minh — dễ bận giờ cao điểm)</option>
-              <option value="gemma-4-31b-it" style="color: #fff;">gemma-4-31b-it (Gemma 4 31B Open Model)</option>
-            </optgroup>
+            <option value="gemini-3.5-flash-lite" selected style="color: #fff;">gemini-3.5-flash-lite (Khuyên dùng — Nhanh &amp; Vision)</option>
+            <option value="gemini-3.1-flash-lite" style="color: #fff;">gemini-3.1-flash-lite (Ổn định &amp; Vision)</option>
+            <option value="gemini-3.8-flash" style="color: #fff;">gemini-3.8-flash (Suy luận &amp; Vision)</option>
+            <option value="gemini-3-flash-preview" style="color: #fff;">gemini-3-flash-preview (Preview &amp; Vision)</option>
+            <option value="gemini-4-hydrogen" style="color: #fff;">gemini-4-hydrogen (Gemini 4 Hydrogen &amp; Vision)</option>
+            <option value="gemma-4-31b-it" style="color: #fff;">gemma-4-31b-it (Text only)</option>
           </select>
-          <div class="settings-hint">Đã lọc bỏ các model ngừng hỗ trợ hoặc yêu cầu gói trả phí.</div>
+        </div>
+
+        <div class="settings-row" id="group-openai-model" style="display: none;">
+          <label class="settings-label" style="font-weight: 600; color: #1abc9c; display: flex; justify-content: space-between;">
+            <span>🤖 Chọn Model OpenAI</span>
+            <span style="font-size: 11px; color: #888;">(OpenAI API)</span>
+          </label>
+          <select class="settings-input" id="settings-openai-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
+            <option value="gpt-4o-mini" selected style="color: #fff;">gpt-4o-mini (Khuyên dùng — Nhanh &amp; Vision)</option>
+            <option value="gpt-4.1-mini" style="color: #fff;">gpt-4.1-mini (1M Context &amp; Vision)</option>
+            <option value="gpt-4.1" style="color: #fff;">gpt-4.1 (Coding &amp; Vision)</option>
+          </select>
+        </div>
+
+        <div class="settings-row" id="group-custom-model" style="display: none;">
+          <label class="settings-label" style="font-weight: 600; color: #f39c12; display: flex; justify-content: space-between;">
+            <span>🏢 Chọn Model Custom (Quản trị viên cấu hình)</span>
+          </label>
+          <select class="settings-input" id="settings-custom-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;"></select>
+          <div class="settings-hint">Chỉ dùng endpoint HTTPS &amp; khóa vận hành do quản trị viên cấu hình (không hỗ trợ BYOK).</div>
         </div>
 
         <div class="settings-row">
@@ -1484,8 +1462,18 @@ export class AICopilot {
           </select>
         </div>
         <div class="settings-row">
-          <label class="settings-label" for="settings-byok-key">🔑 BYOK API Key (tuỳ chọn — miễn trừ credit AI, chỉ giữ trong phiên hiện tại)</label>
-          <input class="settings-input" id="settings-byok-key" type="password" autocomplete="off" placeholder="Để trống nếu dùng quota / credit của Studio..." />
+          <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+            <input type="checkbox" id="settings-allow-failover" />
+            🔄 Cho phép tự chuyển dự phòng OpenAI ↔ Gemini khi nguồn managed tạm bận (gửi nội dung gồm ảnh sang nguồn thứ hai; không áp dụng cho BYOK)
+          </label>
+        </div>
+        <div class="settings-row" id="group-byok-key">
+          <label class="settings-label" for="settings-byok-key">🔑 BYOK API Key (theo từng nguồn — miễn trừ credit, chỉ giữ trong phiên hiện tại)</label>
+          <div style="display: flex; gap: 6px;">
+            <input class="settings-input" id="settings-byok-key" type="password" autocomplete="off" placeholder="Nhập key mới cho nguồn đang chọn (để trống để giữ nguyên)..." style="flex: 1;" />
+            <button type="button" class="settings-btn" id="btn-clear-byok">Xóa key</button>
+          </div>
+          <div class="settings-hint" id="settings-byok-status"></div>
         </div>
         <div class="settings-footer">
           <button class="settings-btn" id="settings-cancel">Cancel</button>
@@ -1930,15 +1918,17 @@ export class AICopilot {
 
   _updateBadge() {
     this._normalizeProviderAndModels();
-    if (this.settings.provider === 'gemini') {
-      const gModel = this.settings.geminiModel || 'gemini-3.5-flash-lite';
-      this.badge.textContent = `✨ Gemini: ${gModel}`;
-      this.badge.classList.add('cloud');
+    const p = this.settings.provider;
+    const model = this._modelForProvider(p);
+    if (!this.badge) return;
+    if (p === 'gemini') {
+      this.badge.textContent = `✨ Gemini: ${model}`;
+    } else if (p === 'openai') {
+      this.badge.textContent = `🤖 OpenAI: ${model}`;
     } else {
-      const model = this.settings.customModel || 'claude-sonnet-4-6';
-      this.badge.textContent = `🚀 Cloud: ${model}`;
-      this.badge.classList.add('cloud');
+      this.badge.textContent = `🏢 Custom: ${model || 'Server'}`;
     }
+    this.badge.classList.add('cloud');
   }
 
   _updateContextBadge() {
@@ -1974,35 +1964,70 @@ export class AICopilot {
     this._normalizeProviderAndModels();
     this._syncServerModelsToDom();
     const selProvider = this.panel.querySelector('#settings-provider');
-    const selMotapisModel = this.panel.querySelector('#settings-motapis-model');
     const selGeminiModel = this.panel.querySelector('#settings-gemini-model');
+    const selOpenAiModel = this.panel.querySelector('#settings-openai-model');
+    const selCustomModel = this.panel.querySelector('#settings-custom-model');
     const selVoiceLang = this.panel.querySelector('#settings-voice-lang');
     const chkAutoRun = this.panel.querySelector('#settings-autorun');
     const chkVision = this.panel.querySelector('#settings-visual-critique');
     const chkHumanMode = this.panel.querySelector('#settings-human-mode');
     const chkWakeListen = this.panel.querySelector('#settings-wake-listen');
+    const chkFailover = this.panel.querySelector('#settings-allow-failover');
     const selSpeed = this.panel.querySelector('#settings-construction-speed');
+    const inpByok = this.panel.querySelector('#settings-byok-key');
+    const byokStatus = this.panel.querySelector('#settings-byok-status');
+    const btnClearByok = this.panel.querySelector('#btn-clear-byok');
 
-    if (selProvider) selProvider.value = this.settings.provider || 'motapis';
-    if (selMotapisModel) selMotapisModel.value = this.settings.customModel || 'claude-sonnet-4-6';
-    if (selGeminiModel) selGeminiModel.value = this.settings.geminiModel || 'gemini-3.5-flash-lite';
+    if (selProvider) selProvider.value = this.settings.provider || 'gemini';
+    if (selGeminiModel) selGeminiModel.value = this.settings.geminiModel;
+    if (selOpenAiModel) selOpenAiModel.value = this.settings.openAiModel;
+    if (selCustomModel) selCustomModel.value = this.settings.customModel;
     if (selVoiceLang) selVoiceLang.value = this.settings.voiceLang || 'vi-VN';
     if (chkAutoRun) chkAutoRun.checked = this.settings.autoRunCode !== false;
     if (chkVision) chkVision.checked = this.settings.visualCritique !== false;
     if (chkHumanMode) chkHumanMode.checked = this.settings.humanConstructionMode !== false;
-    if (chkWakeListen) chkWakeListen.checked = Boolean(this._getVoiceCoordinator().wakeEnabled);
+    if (chkWakeListen) chkWakeListen.checked = Boolean(this._getVoiceCoordinator?.()?.wakeEnabled);
+    if (chkFailover) chkFailover.checked = this.settings.allowAutoFailover === true;
     if (selSpeed) selSpeed.value = String(this.settings.constructionSpeed || 130);
-    const inpByok = this.panel.querySelector('#settings-byok-key');
-    if (inpByok) inpByok.value = this._getByokKey();
+    // NEVER prefill raw BYOK secret back into the modal input.
+    if (inpByok) inpByok.value = '';
 
-    const updateVisibility = () => {
-      const p = selProvider?.value || 'motapis';
-      const groupMotapis = this.panel.querySelector('#group-motapis-settings');
-      const groupGeminiModel = this.panel.querySelector('#group-gemini-model');
-      if (groupMotapis) groupMotapis.style.display = p === 'motapis' ? 'flex' : 'none';
-      if (groupGeminiModel) groupGeminiModel.style.display = p === 'gemini' ? 'flex' : 'none';
+    const refreshByokUi = (provider) => {
+      const grpByok = this.panel.querySelector('#group-byok-key');
+      const allowed = provider === 'gemini' || provider === 'openai';
+      if (grpByok) grpByok.style.display = allowed ? 'flex' : 'none';
+      if (inpByok) {
+        inpByok.disabled = !allowed;
+        inpByok.value = '';
+      }
+      if (byokStatus) {
+        const hasKey = allowed && Boolean(this._getByokKey(provider));
+        byokStatus.textContent = !allowed
+          ? 'BYOK bị vô hiệu hóa cho nguồn Custom.'
+          : (hasKey
+            ? `Đã lưu khóa BYOK trong phiên cho ${provider} (không hiển thị key thô).`
+            : `Chưa có khóa BYOK cho ${provider} (đang dùng chế độ managed).`);
+      }
     };
 
+    const updateVisibility = () => {
+      const p = selProvider?.value || 'gemini';
+      const groupGemini = this.panel.querySelector('#group-gemini-model');
+      const groupOpenAi = this.panel.querySelector('#group-openai-model');
+      const groupCustom = this.panel.querySelector('#group-custom-model');
+      if (groupGemini) groupGemini.style.display = p === 'gemini' ? 'flex' : 'none';
+      if (groupOpenAi) groupOpenAi.style.display = p === 'openai' ? 'flex' : 'none';
+      if (groupCustom) groupCustom.style.display = p === 'custom' ? 'flex' : 'none';
+      refreshByokUi(p);
+    };
+
+    if (btnClearByok) {
+      btnClearByok.onclick = () => {
+        const p = selProvider?.value || this.settings.provider;
+        this._setByokKey(p, '');
+        refreshByokUi(p);
+      };
+    }
     if (selProvider) selProvider.onchange = updateVisibility;
     updateVisibility();
     this.settingsModal.classList.remove('hidden');
@@ -2010,46 +2035,60 @@ export class AICopilot {
 
   _saveSettingsFromModal() {
     const selProvider = this.panel.querySelector('#settings-provider');
-    const selMotapisModel = this.panel.querySelector('#settings-motapis-model');
     const selGeminiModel = this.panel.querySelector('#settings-gemini-model');
+    const selOpenAiModel = this.panel.querySelector('#settings-openai-model');
+    const selCustomModel = this.panel.querySelector('#settings-custom-model');
     const selVoiceLang = this.panel.querySelector('#settings-voice-lang');
     const chkAutoRun = this.panel.querySelector('#settings-autorun');
     const chkVision = this.panel.querySelector('#settings-visual-critique');
     const chkHumanMode = this.panel.querySelector('#settings-human-mode');
     const chkWakeListen = this.panel.querySelector('#settings-wake-listen');
+    const chkFailover = this.panel.querySelector('#settings-allow-failover');
     const selSpeed = this.panel.querySelector('#settings-construction-speed');
 
-    if (selProvider) this.settings.provider = selProvider.value || 'motapis';
-    if (selMotapisModel) this.settings.customModel = selMotapisModel.value || 'claude-sonnet-4-6';
-    if (selGeminiModel) this.settings.geminiModel = selGeminiModel.value || 'gemini-3.5-flash-lite';
-    if (selVoiceLang) {
+    this._userSelectionVersion = (this._userSelectionVersion || 0) + 1;
+    this._hasPersistedProvider = true;
+
+    if (selProvider) this.settings.provider = selProvider.value || 'gemini';
+    if (selGeminiModel && selGeminiModel.value) this.settings.geminiModel = selGeminiModel.value;
+    if (selOpenAiModel && selOpenAiModel.value) this.settings.openAiModel = selOpenAiModel.value;
+    if (selCustomModel && selCustomModel.value) this.settings.customModel = selCustomModel.value;
+    if (chkFailover) this.settings.allowAutoFailover = Boolean(chkFailover.checked);
+    if (selVoiceLang && selVoiceLang.value) {
       this.settings.voiceLang = selVoiceLang.value || 'vi-VN';
-      this._getVoiceCoordinator().setLang(this.settings.voiceLang);
+      this._getVoiceCoordinator?.()?.setLang?.(this.settings.voiceLang);
     }
     if (chkAutoRun) this.settings.autoRunCode = chkAutoRun.checked;
     if (chkVision) this.settings.visualCritique = chkVision.checked;
     if (chkHumanMode) this.settings.humanConstructionMode = chkHumanMode.checked;
-    if (chkWakeListen) {
+    if (chkWakeListen && typeof this._getVoiceCoordinator === 'function') {
       const coord = this._getVoiceCoordinator();
       if (chkWakeListen.checked && coord.mode !== 'wake') {
         coord.startWakeMode({ persist: true, silentError: false });
       } else if (!chkWakeListen.checked && coord.wakeEnabled) {
         coord.stopAll({ persistWakeOff: true });
       }
-      this._syncVoiceUI();
+      this._syncVoiceUI?.();
     }
     if (selSpeed) this.settings.constructionSpeed = parseInt(selSpeed.value, 10) || 130;
-    const inpByok = this.panel.querySelector('#settings-byok-key');
-    if (inpByok) this._setByokKey(inpByok.value);
 
     this._normalizeProviderAndModels();
+    const inpByok = this.panel.querySelector('#settings-byok-key');
+    if (inpByok) {
+      const typed = String(inpByok.value || '').trim();
+      if (typed && (this.settings.provider === 'gemini' || this.settings.provider === 'openai')) {
+        this._setByokKey(this.settings.provider, typed);
+      }
+      inpByok.value = '';
+    }
+
     this._updateVisionQaToggleBtn();
     this._updateHumanModeToggleBtn();
     this._saveSettings();
     this._updateBadge();
     this.settingsModal.classList.add('hidden');
 
-    this._addBotMessage(`✓ Đã lưu cài đặt AI. Mô hình đang dùng: **${this.badge.textContent}**.`);
+    this._addBotMessage(`✓ Đã lưu cài đặt AI. Mô hình đang dùng: **${this.badge?.textContent || this.settings.provider}**.`);
   }
 
   // =========================================================================
@@ -2561,8 +2600,29 @@ export class AICopilot {
     if (this.stopBtn) this.stopBtn.hidden = false;
 
     this._normalizeProviderAndModels();
-    const provName = this.settings.provider === 'gemini' ? 'Google Gemini' : 'Cloud AI';
-    const modelTag = this._modelForProvider(this.settings.provider);
+    let turnPlan;
+    try {
+      turnPlan = this._createTurnExecutionPlan(currentImages);
+    } catch (planErr) {
+      this._activeAbortController = null;
+      this.isGenerating = false;
+      this.sendBtn.disabled = false;
+      if (this.stopBtn) this.stopBtn.hidden = true;
+      const cleanErr = redactSecrets(planErr?.message || 'Cấu hình AI không hợp lệ.');
+      this._addBotMessage(`❌ **Không thể gửi yêu cầu AI**: ${cleanErr}`);
+      return {
+        ok: false,
+        error: cleanErr,
+        code: planErr?.code || 'E_INVALID_ARG',
+        explanation: null,
+        codeBlock: null,
+        executed: false,
+        executionStatus: 'failed',
+      };
+    }
+    this._activeTurnPlan = turnPlan;
+    const provName = AI_PROVIDER_CATALOG.providers[turnPlan.provider]?.displayName || turnPlan.provider;
+    const modelTag = turnPlan.model;
     const activeSkills = this.selectSkills(effectivePrompt, { images: currentImages });
     const skillTag = activeSkills.length
       ? ` · 🧩 ${activeSkills.map((s) => `${s.icon} ${s.label}`).join(', ')}`
@@ -2573,7 +2633,7 @@ export class AICopilot {
       const streamUi = this._createStreamUiController();
       let result;
       try {
-        result = await this._callWithFailover(this.settings.provider, effectivePrompt, currentImages, streamUi.hooks);
+        result = await this._callWithFailover(turnPlan.provider, effectivePrompt, currentImages, streamUi.hooks, turnPlan);
       } finally {
         this._destroyLiveStreamBubble();
       }
@@ -2591,7 +2651,7 @@ export class AICopilot {
           `Yêu cầu người dùng: "${effectivePrompt}"\n` +
           `Bạn vừa trả lời bằng chữ nhưng CHƯA có mã JavaScript hoặc JSON tool call nên màn hình chưa thay đổi.\n` +
           `Hãy trả về DUY NHẤT 1 khối \`\`\`javascript ... \`\`\` dùng API \`studio\` (ví dụ \`studio.addCube(...)\`, \`studio.clearScene()\`, \`window.scene.getObjectByName(...)\`). KHÔNG giải thích suông.`;
-        const retryRes = await this._callWithFailover(this.settings.provider, fixPrompt, []);
+        const retryRes = await this._callWithFailover(turnPlan.provider, fixPrompt, [], null, turnPlan);
         if (this._userAborted || this._activeAbortController?.signal?.aborted) {
           this._hideThinking();
           return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
@@ -2643,7 +2703,7 @@ export class AICopilot {
                 `Lỗi: "${errDetail}"\n` +
                 `Đoạn mã gây lỗi:\n\`\`\`javascript\n${String(finalCode || '').slice(0, 6000)}\n\`\`\`\n` +
                 `Yêu cầu gốc: "${effectivePrompt}"\nHãy sửa lỗi cụ thể dựa trên lỗi/code trên và trả về DUY NHẤT 1 khối \`\`\`javascript ... \`\`\` chạy hoàn chỉnh.`;
-              const repaired = await this._callWithFailover(this.settings.provider, repairPrompt, []);
+              const repaired = await this._callWithFailover(turnPlan.provider, repairPrompt, [], null, turnPlan);
               if (this._userAborted || this._activeAbortController?.signal?.aborted) {
                 this._hideThinking();
                 return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
@@ -2707,6 +2767,7 @@ export class AICopilot {
                   originalPrompt: effectivePrompt,
                   referenceImages: currentImages,
                   previousCode: finalCode,
+                  turnPlan,
                 });
                 if (this._userAborted || this._activeAbortController?.signal?.aborted) {
                   this._hideThinking();
@@ -2834,8 +2895,25 @@ export class AICopilot {
         this._addBotMessage('⏹ Đã dừng tạo phản hồi AI theo yêu cầu của bạn.');
         return { ok: false, aborted: true, error: 'Aborted by user', explanation: null, code: null, executed: false, executionStatus: 'aborted' };
       }
+      // Local fallbacks are strictly forbidden for BYOK turns, post-tool/post-stream failures,
+      // uncertain transport/network/timeout failures, or auth/validation/quota/policy errors.
+      const allowLocalFallback = turnPlan?.authMode === 'managed'
+        && !turnPlan?.toolDispatched
+        && !turnPlan?.streamStarted
+        && !['validation', 'auth', 'upstream_redirect', 'upstream_uncertain', 'provider_quota', 'aborted'].includes(err?.category)
+        && !String(err?.code || '').startsWith('E_BYOK')
+        && err?.code !== 'E_AUTH_SESSION_CHANGED'
+        && err?.code !== 'E_UNTRUSTED_DESTINATION'
+        && err?.code !== 'E_CAPABILITY_UNSUPPORTED'
+        && err?.code !== 'E_INVALID_MODEL'
+        && err?.code !== 'E_INVALID_PROVIDER'
+        && err?.code !== 'E_PROVIDER_UNSUPPORTED'
+        && err?.code !== 'E_UPSTREAM_UNCERTAIN'
+        && err?.code !== 'E_NETWORK'
+        && err?.code !== 'E_TIMEOUT';
+
       // Fallback 1: Nếu là câu hỏi hướng dẫn -> tự động kích hoạt Giáo viên AI Nội bộ đa bước (không bao giờ chết ở 502)
-      const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
+      const tutorInst = allowLocalFallback && typeof window !== 'undefined' ? window.stemTutor : null;
       if (tutorInst && /(hướng\s+dẫn|chỉ\s+(?:tôi|mình)|dạy\s+(?:tôi|mình)|từng\s+bước|cách\s+làm)/i.test(effectivePrompt)) {
         try {
           const localCoach = tutorInst._buildSmartLocalModelingCoachPlan?.(effectivePrompt, { meshCount: 0, totalVertices: 0, activeMode: 'object' });
@@ -2850,8 +2928,8 @@ export class AICopilot {
         } catch (_) {}
       }
 
-      // Fallback 2: Nếu là yêu cầu dựng hình 3D -> chạy bộ dựng hình Procedural nội bộ thay vì màn hình lỗi cụt
-      const localPlan = this._buildLocalProceduralFallback(effectivePrompt);
+      // Fallback 2: Nếu là yêu cầu dựng hình 3D (chỉ ở managed mode) -> chạy bộ dựng hình Procedural nội bộ
+      const localPlan = allowLocalFallback ? this._buildLocalProceduralFallback(effectivePrompt) : null;
       if (localPlan && localPlan.code) {
         if (!this.settings.autoRunCode) {
           this._hideThinking();
@@ -2900,20 +2978,22 @@ export class AICopilot {
       }
 
       this._hideThinking();
-      console.error('[AICopilot Error]', err);
+      const safeErrMsg = redactSecrets(err?.message || 'Lỗi kết nối máy chủ AI');
+      console.error('[AICopilot Error]', safeErrMsg);
       this._addBotMessage(
-        `❌ **Không thể tạo phản hồi AI**:\n\n> \`${err.message || 'Lỗi kết nối máy chủ AI'}\`\n\n` +
-        `💡 Hãy thử lại sau vài giây hoặc mở **⚙️ Cài đặt** để chuyển sang model nhanh/ổn định như **gemini-3.5-flash-lite** hoặc **claude-sonnet-4-6**.`
+        `❌ **Không thể tạo phản hồi AI**:\n\n> \`${safeErrMsg}\`\n\n` +
+        `💡 Hãy thử lại sau vài giây hoặc mở **⚙️ Cài đặt** để chuyển sang model nhanh/ổn định như **gemini-3.5-flash-lite** hoặc **gpt-4o-mini**.`
       );
       return {
         ok: false,
-        error: this._lastExecutionError?.message || err.message || 'AI request failed',
+        error: redactSecrets(this._lastExecutionError?.message || safeErrMsg || 'AI request failed'),
         explanation: null,
         code: null,
         executed: false,
         executionStatus: this._lastExecutionError?.blocked ? 'blocked' : 'failed',
       };
     } finally {
+      this._activeTurnPlan = null;
       this._destroyLiveStreamBubble();
       this._activeAbortController = null;
       this.isGenerating = false;
@@ -3048,7 +3128,7 @@ export class AICopilot {
     return dataUrl ? { dataUrl, metrics } : null;
   }
 
-  async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '' } = {}) {
+  async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null } = {}) {
     const snap = this._captureDiagnosticSnapshot();
     if (!snap?.dataUrl) return { ok: false, reason: 'Viewport snapshot unavailable' };
     const m = snap.metrics;
@@ -3071,7 +3151,8 @@ export class AICopilot {
       `Current code snippet (Pass 1):\n\`\`\`javascript\n${String(previousCode || '').slice(0, 5000)}\n\`\`\`\n` +
       `Critique what looks blocky, misaligned, floating, untextured, or under-detailed in the attached 3D viewport render, then output ONE complete upgraded \`\`\`javascript ... \`\`\` script starting with \`studio.clearScene();\` that significantly elevates silhouette accuracy, CAD curvature/recesses (\`addExtrude\` with \`holes\`, \`addSweep\`, \`addLoft\`, \`addLathe\`, \`addInstancedMesh\`), procedural PBR (\`await studio.applyProceduralPBR(...)\`), grounding at \`y=0\`, and 4K lighting (\`studio.setupSunLight\`).`;
 
-    const upgraded = await this._callWithFailover(this.settings.provider, critiquePrompt, visionImages);
+    const plan = turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(visionImages);
+    const upgraded = await this._callWithFailover(plan.provider, critiquePrompt, visionImages, null, plan);
     if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
     const prevHuman = this.settings.humanConstructionMode;
     this.settings.humanConstructionMode = false; // Pass 2 applies instantaneously without replaying bounce animation
@@ -3134,24 +3215,42 @@ export class AICopilot {
     this._hideThinking();
   }
 
-  async _callWithFailover(primaryProvider, userPrompt, images = [], streamHooks = null) {
-    const primary = primaryProvider === 'gemini' ? 'gemini' : 'motapis';
+  async _callWithFailover(primaryProvider, userPrompt, images = [], streamHooks = null, turnPlan = null) {
+    const activePlan = turnPlan || this._createTurnExecutionPlan(images, primaryProvider);
+    const primary = normalizeClientProvider(activePlan.provider || primaryProvider, this.serverCapabilities);
     try {
-      return await this._callProxyAPI(primary, userPrompt, images, streamHooks);
+      return await this._callProxyAPI(primary, userPrompt, images, streamHooks, { turnPlan: activePlan });
     } catch (primaryErr) {
       if (this._userAborted || this._activeAbortController?.signal?.aborted) {
         throw primaryErr;
       }
-      const caps = this.serverCapabilities || {};
-      const alt = primary === 'gemini'
-        ? (caps.custom ? 'motapis' : null)
-        : (caps.gemini ? 'gemini' : null);
-      if (!alt) throw primaryErr;
+      const lockedAlt = activePlan.failoverTarget;
+      const alt = lockedAlt?.provider || (primary === 'gemini' ? 'openai' : (primary === 'openai' ? 'gemini' : null));
+      const altModel = lockedAlt?.model || (alt ? this._modelForProvider(alt) : '');
+      if (!canManagedCrossProviderFailover({
+        turnCtx: activePlan,
+        error: primaryErr,
+        images,
+        secondaryProvider: alt,
+        secondaryModel: altModel,
+        serverCapabilities: this.serverCapabilities,
+      })) {
+        throw primaryErr;
+      }
 
-      const altName = alt === 'gemini' ? 'Google Gemini dự phòng' : 'Cloud Multi-Model dự phòng';
+      // Mutate the single shared turn plan in place so failoverUsed, effective provider/model,
+      // toolDispatched, and streamStarted remain authoritative for retry, repair, and Vision QA.
+      activePlan.failoverUsed = true;
+      activePlan.allowAutoFailover = false;
+      activePlan.provider = alt;
+      activePlan.model = altModel;
+      activePlan.authMode = 'managed';
+      activePlan.credentialRef = null;
+
+      const altName = AI_PROVIDER_CATALOG.providers[alt]?.displayName || alt;
       this._destroyLiveStreamBubble();
-      this._updateThinkingStep(`🔄 Nguồn chính tạm bận (${this._escapeHTML(primaryErr.message || '')}). Đang chuyển sang **${this._escapeHTML(altName)}**...`, 45);
-      return await this._callProxyAPI(alt, userPrompt, images, streamHooks);
+      this._updateThinkingStep(`🔄 Nguồn chính tạm bận (${this._escapeHTML(redactSecrets(primaryErr.message || ''))}). Đang chuyển sang **${this._escapeHTML(altName)}**...`, 45);
+      return await this._callProxyAPI(alt, userPrompt, images, streamHooks, { turnPlan: activePlan });
     }
   }
 
@@ -3636,29 +3735,215 @@ ${skillsSection}
   }
 
   _modelForProvider(provider) {
-    if (provider === 'gemini') return this.settings.geminiModel || 'gemini-3.5-flash-lite';
-    return this.settings.customModel || 'claude-sonnet-4-6';
+    const p = normalizeClientProvider(provider, this.serverCapabilities);
+    if (p === 'gemini') return normalizeClientModel('gemini', this.settings.geminiModel);
+    if (p === 'openai') return normalizeClientModel('openai', this.settings.openAiModel);
+    return normalizeClientModel('custom', this.settings.customModel, this._serverCustomModels);
   }
 
-  _getByokKey() {
-    if (this._byokKey) return this._byokKey;
+  _getByokScope() {
+    const origin = (typeof window !== 'undefined' && window.location?.origin) ? String(window.location.origin) : 'local';
+    const cloudClient = (typeof window !== 'undefined' && (window.app?.cloud || window.cloudClient)) || null;
+    const signedIn = Boolean(cloudClient?.isSignedIn?.());
+    const accountId = (signedIn && cloudClient?.session?.user?.id)
+      ? String(cloudClient.session.user.id)
+      : 'anon';
+    const sessionVersion = typeof cloudClient?.sessionVersion === 'number' ? cloudClient.sessionVersion : 0;
+    let apiOrigin = origin;
+    if (signedIn && typeof cloudClient?.absoluteUrl === 'function') {
+      try {
+        const u = new URL(cloudClient.absoluteUrl('/api/cloud/ai/chat'), origin.startsWith('http') ? origin : 'http://localhost');
+        apiOrigin = u.origin;
+      } catch (_) {}
+    }
+    return { origin, apiOrigin, accountId, sessionVersion };
+  }
+
+  _byokStorageKey(provider) {
+    const { origin, apiOrigin, accountId } = this._getByokScope();
+    return `wbs_ai_byok_v2:${origin}:${apiOrigin}:${accountId}:${provider}`;
+  }
+
+  _getByokKey(provider = null) {
+    const p = String(provider || this.settings.provider || '').trim().toLowerCase();
+    if (p !== 'gemini' && p !== 'openai') return '';
+    const scope = this._getByokScope();
+    const provVer = this._byokProviderVersions?.[p] || 0;
+    const cached = this._byokMemCache?.get(p);
+    if (cached) {
+      if (
+        cached.origin === scope.origin
+        && cached.apiOrigin === scope.apiOrigin
+        && cached.accountId === scope.accountId
+        && cached.sessionVersion === scope.sessionVersion
+        && cached.epoch === (this._byokEpoch || 0)
+        && cached.provVer === provVer
+      ) {
+        return cached.key;
+      }
+      this._byokMemCache.delete(p);
+    }
     try {
       if (typeof sessionStorage !== 'undefined') {
-        return String(sessionStorage.getItem('wbs_ai_byok_key') || '').trim();
+        const stored = String(sessionStorage.getItem(this._byokStorageKey(p)) || '').trim();
+        if (stored) {
+          this._byokMemCache?.set(p, {
+            key: stored,
+            origin: scope.origin,
+            apiOrigin: scope.apiOrigin,
+            accountId: scope.accountId,
+            sessionVersion: scope.sessionVersion,
+            epoch: this._byokEpoch || 0,
+            provVer,
+          });
+          return stored;
+        }
       }
     } catch (_) {}
     return '';
   }
 
-  _setByokKey(value) {
+  _setByokKey(provider, value) {
+    const p = String(provider || '').trim().toLowerCase();
+    if (p !== 'gemini' && p !== 'openai') return;
     const clean = String(value || '').trim();
-    this._byokKey = clean;
+    const scope = this._getByokScope();
+    if (!this._byokMemCache) this._byokMemCache = new Map();
+    if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0 };
+    this._byokProviderVersions[p] = (this._byokProviderVersions[p] || 0) + 1;
+    const provVer = this._byokProviderVersions[p];
+    if (this._activeTurnPlan?.authMode === 'byok' && this._activeTurnPlan.provider === p) {
+      this._activeTurnPlan.credentialRef?.revoke?.();
+      try { this._activeAbortController?.abort(); } catch (_) {}
+    }
+    if (clean) {
+      this._byokMemCache.set(p, {
+        key: clean,
+        origin: scope.origin,
+        apiOrigin: scope.apiOrigin,
+        accountId: scope.accountId,
+        sessionVersion: scope.sessionVersion,
+        epoch: this._byokEpoch || 0,
+        provVer,
+      });
+    } else {
+      this._byokMemCache.delete(p);
+    }
     try {
       if (typeof sessionStorage !== 'undefined') {
-        if (clean) sessionStorage.setItem('wbs_ai_byok_key', clean);
-        else sessionStorage.removeItem('wbs_ai_byok_key');
+        const keyName = this._byokStorageKey(p);
+        if (clean) sessionStorage.setItem(keyName, clean);
+        else sessionStorage.removeItem(keyName);
       }
     } catch (_) {}
+  }
+
+  invalidateByokSession() {
+    this._byokEpoch = (this._byokEpoch || 0) + 1;
+    if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0 };
+    this._byokProviderVersions.gemini = (this._byokProviderVersions.gemini || 0) + 1;
+    this._byokProviderVersions.openai = (this._byokProviderVersions.openai || 0) + 1;
+    this._byokMemCache?.clear?.();
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const toRemove = [];
+        for (let i = 0; i < sessionStorage.length; i += 1) {
+          const k = sessionStorage.key(i);
+          if (k && (k === 'wbs_ai_byok_key' || k.startsWith('wbs_ai_byok_'))) toRemove.push(k);
+        }
+        toRemove.forEach((k) => sessionStorage.removeItem(k));
+      }
+    } catch (_) {}
+    try {
+      const inp = this.panel?.querySelector?.('#settings-byok-key');
+      if (inp) inp.value = '';
+    } catch (_) {}
+    this._activeTurnPlan?.credentialRef?.revoke?.();
+    if (this._activeTurnPlan?.authMode === 'byok') {
+      try { this._activeAbortController?.abort(); } catch (_) {}
+    }
+  }
+
+  _createTurnExecutionPlan(images = [], explicitProvider = null) {
+    const provider = normalizeClientProvider(explicitProvider || this.settings.provider, this.serverCapabilities);
+    const model = this._modelForProvider(provider);
+    if (Array.isArray(images) && images.length > 0 && !modelSupportsVision(provider, model, this._serverCustomModels)) {
+      throw Object.assign(
+        new Error(`Model "${model}" không hỗ trợ đầu vào hình ảnh. Hãy chọn model hỗ trợ Vision.`),
+        { code: 'E_CAPABILITY_UNSUPPORTED', category: 'validation', retryableSafe: false },
+      );
+    }
+    const cloudClient = (typeof window !== 'undefined' && (window.app?.cloud || window.cloudClient)) || null;
+    const useCloudRoute = Boolean(cloudClient?.isSignedIn?.());
+    const apiPath = useCloudRoute ? '/api/cloud/ai/chat' : '/api/ai/chat';
+    const trustedUrl = resolveTrustedAiApiUrl({
+      path: apiPath,
+      cloudClient: useCloudRoute ? cloudClient : null,
+      location: typeof window !== 'undefined' ? window.location : null,
+    });
+    const byokAllowed = provider === 'gemini' || provider === 'openai';
+    const hasByok = byokAllowed && Boolean(this._getByokKey(provider));
+    const authMode = hasByok ? 'byok' : 'managed';
+    const scope = this._getByokScope();
+    const epoch = this._byokEpoch || 0;
+    const provVer = this._byokProviderVersions?.[provider] || 0;
+    let revoked = false;
+    const credentialRef = hasByok
+      ? {
+          epoch,
+          provVer,
+          origin: scope.origin,
+          apiOrigin: scope.apiOrigin,
+          accountId: scope.accountId,
+          sessionVersion: scope.sessionVersion,
+          provider,
+          revoke: () => { revoked = true; },
+          readKey: () => {
+            if (revoked) return null;
+            if ((this._byokEpoch || 0) !== epoch || (this._byokProviderVersions?.[provider] || 0) !== provVer) {
+              revoked = true;
+              return null;
+            }
+            const cur = this._getByokScope();
+            if (
+              cur.origin !== scope.origin
+              || cur.apiOrigin !== scope.apiOrigin
+              || cur.accountId !== scope.accountId
+              || cur.sessionVersion !== scope.sessionVersion
+            ) {
+              revoked = true;
+              return null;
+            }
+            const k = this._getByokKey(provider) || null;
+            if (!k) revoked = true;
+            return k;
+          },
+          toJSON: () => '[RevocableCredentialRef]',
+        }
+      : null;
+
+    const allowAutoFailover = authMode === 'managed' && this.settings.allowAutoFailover === true;
+    const altProvider = provider === 'gemini' ? 'openai' : (provider === 'openai' ? 'gemini' : null);
+    const failoverTarget = allowAutoFailover && altProvider
+      ? { provider: altProvider, model: this._modelForProvider(altProvider) }
+      : null;
+
+    return {
+      provider,
+      model,
+      authMode,
+      useCloudRoute,
+      apiPath,
+      expectedAccountId: scope.accountId,
+      expectedSessionVersion: scope.sessionVersion,
+      trustedUrl,
+      credentialRef,
+      allowAutoFailover,
+      failoverUsed: false,
+      failoverTarget,
+      streamStarted: false,
+      toolDispatched: false,
+    };
   }
 
   /**
@@ -3666,72 +3951,91 @@ ${skillsSection}
    * /api/cloud/ai/chat (supporting credit metering + optional BYOK), while
    * local dev falls back to /api/ai/chat.
    */
-  async _callProxyAPI(provider, userPrompt, images = [], streamHooks = null) {
+  async _callProxyAPI(provider, userPrompt, images = [], streamHooks = null, callOpts = null) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const parentSignal = this._activeAbortController?.signal || null;
     if (parentSignal?.aborted && controller) controller.abort();
     const onParentAbort = () => controller?.abort();
     parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
     const timer = controller ? setTimeout(() => controller.abort(), 150000) : null;
-    const usedModel = this._modelForProvider(provider);
-    const byokKey = this._getByokKey();
+    const turnPlan = callOpts?.turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(images, provider);
+    const effectiveProvider = turnPlan.provider;
+    const usedModel = turnPlan.model;
+    const authMode = turnPlan.authMode;
     const cloudClient = (typeof window !== 'undefined' && (window.app?.cloud || window.cloudClient)) || null;
-    const useCloudRoute = Boolean(cloudClient?.isSignedIn?.());
-    const url = useCloudRoute
-      ? (cloudClient.absoluteUrl ? cloudClient.absoluteUrl('/api/cloud/ai/chat') : '/api/cloud/ai/chat')
-      : '/api/ai/chat';
+    let activeSecrets = [];
+    let url = turnPlan.trustedUrl;
     try {
-      if (useCloudRoute && typeof cloudClient._ensureFresh === 'function') {
-        await cloudClient._ensureFresh();
-      }
-      const headers = {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream, application/json',
-      };
-      if (useCloudRoute && cloudClient?.session?.accessToken) {
-        headers.Authorization = `Bearer ${cloudClient.session.accessToken}`;
-      }
-      if (byokKey) {
-        headers['X-AI-Provider-Key'] = byokKey;
-      }
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          provider,
-          model: usedModel,
-          messages: this._buildOpenAIMessages(userPrompt, images),
-          temperature: 0.35,
-          max_tokens: 12288,
-          stream: true,
-        }),
-        signal: controller ? controller.signal : undefined
+      const bodyJson = JSON.stringify({
+        provider: effectiveProvider,
+        model: usedModel,
+        authMode,
+        messages: this._buildOpenAIMessages(userPrompt, images),
+        temperature: 0.35,
+        max_tokens: 12288,
+        stream: true,
       });
+      const executed = await executeAuthorizedAiFetch({
+        turnPlan,
+        copilot: this,
+        cloudClient,
+        location: typeof window !== 'undefined' ? window.location : null,
+        signal: controller ? controller.signal : parentSignal,
+        acceptHeader: 'text/event-stream, application/json',
+        body: bodyJson,
+      });
+      url = executed.url;
+      activeSecrets = executed.activeSecrets;
+      const resp = executed.resp;
+
+      if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+        throw Object.assign(
+          new Error('Đích máy chủ AI trả về chuyển hướng không được phép.'),
+          { code: 'E_UPSTREAM_REDIRECT', status: resp.status, category: 'upstream_redirect', retryableSafe: false },
+        );
+      }
 
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
-        const msg = err?.error?.message || (typeof err?.error === 'string' ? err.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
-        const hint = err?.error?.hint ? ` ${err.error.hint}` : '';
-        throw new Error(`${msg}${hint}`);
+        const errObj = err?.error && typeof err.error === 'object' ? err.error : {};
+        const rawMsg = errObj.message || (typeof err?.error === 'string' ? err.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
+        const hint = errObj.hint ? ` ${errObj.hint}` : '';
+        const cleanMsg = redactSecrets(`${rawMsg}${hint}`, activeSecrets);
+        const meta = parseClientErrorMetadata(resp.status, errObj);
+        throw Object.assign(new Error(cleanMsg), meta);
       }
 
       const respCtype = String(resp.headers?.get?.('content-type') || '').toLowerCase();
       if (respCtype.includes('text/event-stream') && resp.body) {
-        const streamed = await parseOpenAiSseStream(resp.body, {
+        const byteTrackingBody = typeof TransformStream === 'function' && typeof resp.body.pipeThrough === 'function'
+          ? resp.body.pipeThrough(new TransformStream({
+              transform(chunk, ctrl) {
+                if (chunk && chunk.byteLength > 0) turnPlan.streamStarted = true;
+                ctrl.enqueue(chunk);
+              },
+            }))
+          : resp.body;
+        const streamed = await parseOpenAiSseStream(byteTrackingBody, {
           signal: controller ? controller.signal : parentSignal || undefined,
-          onTextDelta: streamHooks?.onTextDelta,
+          onTextDelta: (delta) => {
+            if (delta) turnPlan.streamStarted = true;
+            streamHooks?.onTextDelta?.(delta);
+          },
           onThinkingState: streamHooks?.onThinkingState,
           onCodeProgress: streamHooks?.onCodeProgress,
           onModel: streamHooks?.onModel,
         });
         const rawText = String(streamed?.rawText || '');
         if (!rawText.trim()) {
-          throw new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.');
+          throw Object.assign(
+            new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.'),
+            { code: 'E_EMPTY_RESPONSE', retryableSafe: false },
+          );
         }
         return {
           ...this._parseLLMResponse(rawText),
           _usedModel: streamed?.model || usedModel,
-          _usedProvider: provider,
+          _usedProvider: effectiveProvider,
           _streamed: true,
         };
       }
@@ -3739,32 +4043,34 @@ ${skillsSection}
       const data = await resp.json();
       const text = data?.choices?.[0]?.message?.content;
       if (!text) {
-        throw new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.');
+        throw Object.assign(
+          new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.'),
+          { code: 'E_EMPTY_RESPONSE', retryableSafe: false },
+        );
       }
       return {
         ...this._parseLLMResponse(text),
         _usedModel: data?.model || usedModel,
-        _usedProvider: provider,
+        _usedProvider: effectiveProvider,
       };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         if (this._userAborted || parentSignal?.aborted) {
-          throw new Error('Đã dừng yêu cầu AI theo thao tác của bạn.');
+          throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', retryableSafe: false });
         }
-        throw new Error('AI không phản hồi sau 60 giây. Hãy thử lại hoặc chọn model khác.');
+        throw Object.assign(new Error('AI không phản hồi sau 60 giây. Hãy thử lại hoặc chọn model khác.'), { code: 'E_TIMEOUT', retryableSafe: false });
       }
       if (err && (err.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(String(err.message || '')))) {
-        throw new Error(`Không kết nối được backend AI (${url}). Hãy kiểm tra server đang chạy và tải lại trang.`);
+        throw Object.assign(
+          new Error(`Không kết nối được backend AI (${url}). Hãy kiểm tra server đang chạy và tải lại trang.`),
+          { code: 'E_NETWORK', retryableSafe: false },
+        );
       }
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
       parentSignal?.removeEventListener?.('abort', onParentAbort);
     }
-  }
-
-  _callMotapisAPI(userPrompt, images = [], streamHooks = null) {
-    return this._callProxyAPI('motapis', userPrompt, images, streamHooks);
   }
 
   _callGeminiAPI(userPrompt, images = [], streamHooks = null) {

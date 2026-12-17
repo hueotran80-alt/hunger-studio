@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const MUTATABLE_SUFFIXES = [
+const DEFAULT_MUTATABLE_SUFFIXES = [
   '/js/ai/ai-copilot.js',
   '/js/ai/conversation-turns.js',
   '/js/core/studio-bridge.js',
@@ -37,8 +37,10 @@ function ensureHook() {
       const parentParams = new URLSearchParams(context.parentURL.slice(qIdx + 1));
       const mutToken = parentParams.get('mut');
       if (!mutToken || !activeSpecs.has(mutToken)) return resolved;
+      const spec = activeSpecs.get(mutToken);
+      const suffixes = spec._mutatableSuffixes || DEFAULT_MUTATABLE_SUFFIXES;
       const cleanResolved = resolved.url.split('?')[0];
-      if (!MUTATABLE_SUFFIXES.some((s) => cleanResolved.endsWith(s))) return resolved;
+      if (!suffixes.some((s) => cleanResolved.endsWith(s))) return resolved;
       return { ...resolved, url: `${cleanResolved}?mut=${encodeURIComponent(mutToken)}` };
     },
     load(url, context, nextLoad) {
@@ -70,26 +72,30 @@ function ensureHook() {
   });
 }
 
-export async function withMutatedEsmCase(caseSpec, fn) {
+export async function withMutatedEsmCase(caseSpec, fn, options = {}) {
   ensureHook();
   const token = `${caseSpec.id}_${++sequence}`;
-  activeSpecs.set(token, caseSpec);
+  const suffixes = options.mutatableSuffixes || DEFAULT_MUTATABLE_SUFFIXES;
+  activeSpecs.set(token, { ...caseSpec, _mutatableSuffixes: suffixes });
   activationCounts.set(token, 0);
   const q = `?mut=${encodeURIComponent(token)}`;
+  const importMut = (relPath) => import(`${pathToFileURL(path.join(ROOT, relPath)).href}${q}`);
   try {
-    const copilotUrl = `${pathToFileURL(path.join(ROOT, 'js/ai/ai-copilot.js')).href}${q}`;
-    const turnsUrl = `${pathToFileURL(path.join(ROOT, 'js/ai/conversation-turns.js')).href}${q}`;
-    const bridgeUrl = `${pathToFileURL(path.join(ROOT, 'js/core/studio-bridge.js')).href}${q}`;
-    const [copilotMod, turnsMod, bridgeMod] = await Promise.all([
-      import(copilotUrl),
-      import(turnsUrl),
-      import(bridgeUrl),
-    ]);
-    const deps = {
-      AICopilot: copilotMod.AICopilot,
-      conversationTurns: turnsMod,
-      StudioBridge: bridgeMod.StudioBridge,
-    };
+    let deps;
+    if (typeof options.loadDeps === 'function') {
+      deps = await options.loadDeps(importMut);
+    } else {
+      const [copilotMod, turnsMod, bridgeMod] = await Promise.all([
+        importMut('js/ai/ai-copilot.js'),
+        importMut('js/ai/conversation-turns.js'),
+        importMut('js/core/studio-bridge.js'),
+      ]);
+      deps = {
+        AICopilot: copilotMod.AICopilot,
+        conversationTurns: turnsMod,
+        StudioBridge: bridgeMod.StudioBridge,
+      };
+    }
     return await fn({ deps, getActivationCount: () => activationCounts.get(token) || 0 });
   } finally {
     activeSpecs.delete(token);

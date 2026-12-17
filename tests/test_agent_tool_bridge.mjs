@@ -328,14 +328,14 @@ await testAsync('installToolCalling: chạy tool thật rồi trả {explanation
   });
 
   assert.ok(handle.ids.includes('scene.tree'));
-  const parsed = await copilot._callProxyAPI('motapis', 'kiểm tra cảnh rồi dựng cube');
+  const parsed = await copilot._callProxyAPI('openai', 'kiểm tra cảnh rồi dựng cube');
   assert.match(parsed.explanation, /Xong/);
   assert.match(parsed.code, /studio\.addCube/);
   assert.equal(calls.length, 1, 'tool đã chạy qua agent thật');
 
   uninstallToolCalling(copilot);
   assert.equal(copilot._callProxyAPI, original);
-  const restored = await copilot._callProxyAPI('motapis', 'x');
+  const restored = await copilot._callProxyAPI('openai', 'x');
   assert.equal(restored.explanation, 'ORIGINAL');
 });
 
@@ -396,7 +396,7 @@ await testAsync('defaultTransport báo lỗi rõ khi fetch(/api/ai/chat) mất k
   try {
     await installToolCalling(copilot, { agent, definitions: DEFS });
     await assert.rejects(
-      () => copilot._callProxyAPI('motapis', 'hi'),
+      () => copilot._callProxyAPI('openai', 'hi'),
       /\/api\/ai\/chat.*server\.py/
     );
   } finally {
@@ -438,6 +438,7 @@ await testAsync('defaultTransport định tuyến qua /api/cloud/ai/chat + Beare
   let capturedUrl = '';
   let capturedHeaders = {};
   globalThis.window = {
+    location: { origin: 'http://127.0.0.1:8080' },
     cloudClient: {
       isSignedIn: () => true,
       _ensureFresh: async () => {},
@@ -455,7 +456,7 @@ await testAsync('defaultTransport định tuyến qua /api/cloud/ai/chat + Beare
   };
   try {
     await installToolCalling(copilot, { agent, definitions: DEFS });
-    const out = await copilot._callProxyAPI('motapis', 'hi');
+    const out = await copilot._callProxyAPI('openai', 'hi');
     assert.equal(out.explanation, 'Xong!');
     assert.equal(capturedUrl, 'http://127.0.0.1:8080/api/cloud/ai/chat');
     assert.equal(capturedHeaders.Authorization, 'Bearer tok_cloud_123');

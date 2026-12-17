@@ -89,7 +89,6 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
       // Staging binds `SENTRY_DSN` directly so future deploys preserve Sentry Envelope v7 forwarding.
       SUPABASE_SERVICE_KEY: bindings.secret(),
       STUDIO_BRIDGE_TOKEN: bindings.secret(),
-      MOTAPIS_API_KEYS: bindings.secret(),
       GEMINI_API_KEY: bindings.secret(),
       OPENAI_API_KEY: bindings.secret(),
       // Bind SENTRY_DSN & TELEMETRY_ADMIN_TOKEN in both staging and production so
@@ -99,11 +98,14 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
       // Public non-secret AI defaults, environment tag & credit pricing
       STUDIO_ENV: bindings.text(isStaging ? 'staging' : 'production'),
       AI_RATE_LIMIT_PER_MIN: bindings.text(isStaging ? '60' : '30'),
-      AI_PROVIDER: bindings.text('motapis'),
-      MOTAPIS_ENDPOINT: bindings.text('https://motapis.com/v1'),
-      MOTAPIS_MODEL: bindings.text('gpt-6-astra'),
+      AI_PROVIDER: bindings.text('gemini'),
       GEMINI_MODEL: bindings.text('gemini-3.5-flash-lite'),
       OPENAI_MODEL: bindings.text('gpt-4o-mini'),
+      CUSTOM_API_ENDPOINT: bindings.text(''),
+      CUSTOM_API_BOUND_ENDPOINT: bindings.text(''),
+      CUSTOM_MODEL: bindings.text(''),
+      CUSTOM_ALLOWED_MODELS: bindings.text(''),
+      CUSTOM_VISION_MODELS: bindings.text(''),
       // Credit pricing defaults to free-beta ("0") until live billing secrets & pricing are activated
       COST_SAVE_PROJECT: bindings.text(process.env.COST_SAVE_PROJECT || '0'),
       COST_UPLOAD_ASSET: bindings.text(process.env.COST_UPLOAD_ASSET || '0'),

@@ -747,6 +747,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track430_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_turn_integrity.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a2_provider_config.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a2_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
 else
   echo "FAIL: node not found"
@@ -761,6 +763,10 @@ if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
   node tests/test_dist_production.mjs --build || status=1
+
+  echo
+  echo "== 68c/68  Track 4.3.1A2 Post-Build dist/, Bundled Worker & Live Chromium UI/BYOK Smoke =="
+  node tests/test_track431a2_dist_worker_smoke.mjs || status=1
 
   echo
   echo "== 68b/68  Track 4.1 Real Parity E2E (Python MCP stdio + Miniflare DO + Chrome) =="

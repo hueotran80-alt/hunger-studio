@@ -141,7 +141,12 @@ export class CloudClient {
     this._status = null;
     this._statusAt = 0;
     this._refreshPromise = null;
+    this._sessionVersion = 0;
     this._session = this._loadSession();
+  }
+
+  get sessionVersion() {
+    return this._sessionVersion;
   }
 
   get session() {
@@ -171,18 +176,53 @@ export class CloudClient {
     }
   }
 
-  _saveSession(session) {
+  _wipeSessionByok() {
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const toRemove = [];
+        for (let i = 0; i < sessionStorage.length; i += 1) {
+          const k = sessionStorage.key(i);
+          if (k && (k === 'wbs_ai_byok_key' || k.startsWith('wbs_ai_byok_'))) toRemove.push(k);
+        }
+        toRemove.forEach((k) => sessionStorage.removeItem(k));
+      }
+    } catch (_) {}
+    try {
+      globalThis.window?.aiCopilot?.invalidateByokSession?.();
+    } catch (_) {}
+  }
+
+  _saveSession(session, { isTokenRefresh = false } = {}) {
+    const prev = this._session;
+    const prevId = prev?.user?.id ? String(prev.user.id) : '';
+    const nextId = session?.user?.id ? String(session.user.id) : '';
+    const sameSessionRefresh = Boolean(isTokenRefresh && prev && prevId && nextId && prevId === nextId);
+    if (!sameSessionRefresh) {
+      this._sessionVersion += 1;
+      this._refreshPromise = null;
+    }
     this._session = session;
     try {
       this.storage.setItem(SESSION_KEY, JSON.stringify(session));
     } catch (_) { /* storage may be full or disabled */ }
+    if (!sameSessionRefresh) {
+      this._wipeSessionByok();
+    }
     return session;
   }
 
   logout({ remote = false } = {}) {
     const session = this._session;
+    this._sessionVersion += 1;
+    this._refreshPromise = null;
     this._session = null;
     try { this.storage.removeItem(SESSION_KEY); } catch (_) {}
+    this._wipeSessionByok();
+    try {
+      if (typeof globalThis.window?.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        globalThis.window.dispatchEvent(new CustomEvent('wbs:auth-changed', { detail: { signedIn: false } }));
+      }
+    } catch (_) {}
     this.clearCookieSession();
     if (remote && session && session.provider === 'supabase' && this._status?.supabase?.url) {
       const url = `${this._status.supabase.url}/auth/v1/logout`;
@@ -419,7 +459,10 @@ export class CloudClient {
 
   async refreshSession() {
     if (this._refreshPromise) return this._refreshPromise;
-    this._refreshPromise = (async () => {
+    const expectedVersion = this._sessionVersion;
+    const expectedUserId = this._session?.user?.id ? String(this._session.user.id) : '';
+    const expectedRefreshToken = this._session?.refreshToken || '';
+    const ownPromise = (async () => {
       const session = this._session;
       if (!session || session.provider !== 'supabase' || !session.refreshToken) {
         throw new CloudApiError('Session has expired.', { code: 'E_AUTH_EXPIRED', status: 401 });
@@ -427,14 +470,29 @@ export class CloudClient {
       const data = await this._supabase('/auth/v1/token?grant_type=refresh_token', {
         refresh_token: session.refreshToken
       });
+      if (
+        this._sessionVersion !== expectedVersion
+        || !this._session
+        || String(this._session.user?.id || '') !== expectedUserId
+        || (expectedRefreshToken && this._session.refreshToken !== expectedRefreshToken)
+      ) {
+        throw new CloudApiError('Session changed during refresh.', { code: 'E_AUTH_SESSION_CHANGED', status: 401 });
+      }
       const next = this._sessionFromSupabase(data);
       if (!next) throw new CloudApiError('Unable to refresh session.', { code: 'E_AUTH_EXPIRED', status: 401 });
-      return this._saveSession(next);
+      if (expectedUserId && next.user?.id && String(next.user.id) !== expectedUserId) {
+        this.logout({ remote: false });
+        throw new CloudApiError('Refreshed token belongs to a different account.', { code: 'E_AUTH_SESSION_CHANGED', status: 401 });
+      }
+      return this._saveSession(next, { isTokenRefresh: true });
     })();
+    this._refreshPromise = ownPromise;
     try {
-      return await this._refreshPromise;
+      return await ownPromise;
     } finally {
-      this._refreshPromise = null;
+      if (this._refreshPromise === ownPromise) {
+        this._refreshPromise = null;
+      }
     }
   }
 

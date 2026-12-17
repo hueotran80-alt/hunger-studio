@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "defaultProvider": "gemini",
+  "providers": {
+    "gemini": {
+      "displayName": "Google Gemini",
+      "available": true,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "defaultModel": "gemini-3.5-flash-lite",
+      "byokAllowed": true,
+      "models": [
+        { "id": "gemini-3.5-flash-lite", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
+        { "id": "gemini-3.1-flash-lite", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
+        { "id": "gemini-3.8-flash", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
+        { "id": "gemini-3-flash-preview", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
+        { "id": "gemini-4-hydrogen", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
+        { "id": "gemma-4-31b-it", "vision": false, "streaming": true, "maxOutputTokens": 8192 }
+      ]
+    },
+    "openai": {
+      "displayName": "OpenAI",
+      "available": true,
+      "endpoint": "https://api.openai.com/v1",
+      "defaultModel": "gpt-4o-mini",
+      "byokAllowed": true,
+      "models": [
+        { "id": "gpt-4o-mini", "vision": true, "streaming": true, "maxOutputTokens": 16384 },
+        { "id": "gpt-4.1-mini", "vision": true, "streaming": true, "maxOutputTokens": 32768 },
+        { "id": "gpt-4.1", "vision": true, "streaming": true, "maxOutputTokens": 32768 }
+      ]
+    },
+    "custom": {
+      "displayName": "Custom (Server OpenAI-Compatible)",
+      "available": false,
+      "endpoint": null,
+      "defaultModel": "",
+      "byokAllowed": false,
+      "models": []
+    },
+    "anthropic": {
+      "displayName": "Anthropic Claude",
+      "available": false,
+      "endpoint": null,
+      "defaultModel": "",
+      "byokAllowed": false,
+      "models": []
+    }
+  }
+}
