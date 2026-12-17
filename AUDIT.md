@@ -8,6 +8,11 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **Tích hợp ngày 17/12/2026** — [PR #18](https://github.com/hueotran80-alt/hunger-studio/pull/18) đã ghép vào nhánh #16 bằng `84201ba`. Cây mã trùng `a980f8f` đã qua [CI 4/4](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50022837096), gồm WebM, 206 kiểm tra trình duyệt và 11 kiểm tra dist. Giữ #16 ở Draft. Chưa merge vào main hay triển khai.
+> **Bản sửa PR #16 ngày 17/12/2026** — Giữ Draft. Đã tách sửa Director WebM, danh mục runtime/R2 và kiểm tra CI trước triển khai từ `cd02ae6`. Kết quả phía dưới ngày 14/12 là lịch sử. Cần kiểm định lại trên SHA tích hợp và giải quyết các điều kiện phân phối ở [quy trình phát hành](docs/RELEASE_AND_GIT_WORKFLOW.md).
+> `node tests/test_release_boundaries.mjs`, `node tests/test_cloudflare_worker.mjs`, `npm run build:cdn`, Docker runtime 17/17 và `actionlint` PASS local. Trên bản ghép thử với `68acc39`, 15/15 thay đổi cố ý làm hỏng điều kiện phát hành đã bị test phát hiện. Test WebM phát hiện thêm trường hợp bỏ chờ MediaRecorder.
+> `REQUIRE_NO_SKIPS=1 STUDIO_TRACK3_GPU=1 bash tests/run_all.sh` PASS ngày 17/12/2026 trên nền #16, exit 0, không skip. Trên bản ghép #17, chỉ chạy lại các nhóm Worker, phát hành, Director 3.9.2 và đồng bộ tài liệu. Cả hai lượt WebM có 4/3 frame ở ca trì hoãn 420 ms, báo đúng chế độ dự phòng. CI kiểm tra cả PR nhắm vào nhánh tính năng để tách bản sửa khỏi diff tích lũy. Chưa triển khai.
+
 
 - **Ngày cập nhật:** `17/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
@@ -74,6 +79,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 17/12/2026 — Tích hợp #18 vào #16 giữ nguyên bộ đếm của nhánh. Điều kiện phân phối và kiểm định tích hợp được theo dõi tại §0.
+
 
 Bàn giao 4.3.1B lên PR #17 ngày 17/12/2026 giữ nguyên bộ đếm. `AUD-HYG-01` vẫn PARTIAL đến 4.3.1C. Đối chiếu ngày 16/12/2026 cho Track 4.2.9H. Bổ sung kiểm chứng cho các mục đã đóng ở 4.2, giữ nguyên bộ đếm.
 - `AUDIT_TOTAL`: 87

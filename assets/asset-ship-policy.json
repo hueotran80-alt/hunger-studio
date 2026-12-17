@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "note": "Filter for the PUBLIC commercial build (npm run build -> dist/). Only CC0-1.0 and attributed CC-BY-3.0/4.0 assets ship to dist/. Non-commercial (CC-BY-NC*), Mixamo, Ready Player Me, and unverified assets remain dev-only on disk unless STUDIO_SHIP_ALL=1.",
   "library": {
     "maxAssetMB": 5,
@@ -111,5 +111,39 @@
   },
   "host": {
     "maxFileMB": 25
+  },
+  "runtimeSha256": {
+    "assets/characters/CesiumMan.glb": "b7001eaeea8254bd44773bcd247e78696d94169388fbb2a1800fc69434e777d9",
+    "assets/characters/nemetona.glb": "09a0740838bfed0cebccce99d159b0ce1f27441f788d732bb3412f82bf3797b2",
+    "assets/characters/preview_nemetona.png": "94d47e946a9e8ade33e2e3a8c334729162d83537bac827335394a301d4043ccb",
+    "assets/environments/Southwark_Stained_Glass.glb": "6007991395804405ab829d92141148e44a40f3df23fb84e996b8a4f1d61b4bff",
+    "models/Bot_CC0.glb": "ade5b357a975f9560a56b9f410bec6dc333579c2eabf7f40384036b3e096d2c9",
+    "models/Horse_CC0.glb": "3dd1e99d9934f937c3bd3ffcfe692a5a5cd08d9c1a093849d10ada259f4cc3d4",
+    "models/Infinite-Level_02_Tangent_SmoothUV.jpg": "36925e51ad9b324b94e8faf4692da1b4132809f2762bb8d5bd549ffd215d4ca6",
+    "models/LeePerrySmith.glb": "402b8a8ac9f03232e6d64b5962929703a069daf99d3c49ac8eb0e48bedc9c576",
+    "models/Mannequin_CC0.glb": "a5d17a5b0d2151a63999b5db414a38d8b4d568e23f38941e76f50e8419c72d02",
+    "models/Map-COL.jpg": "e976d73b31407f8d0967412bf468019ed26a5d5a32cf5811aabff7e816458a65",
+    "models/Map-SPEC.jpg": "cbb96b60e355b804d9b6c7338372d13ec8cc7adf664f50a00a3d32c66afd293a",
+    "models/aerobics_exercise.webm": "f2f70c71809fd26d11b77ca676b252492e3dc33287c0d9bf5fdb4293897fa0b0",
+    "models/face_landmarker.task": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+    "models/hand_landmarker.task": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
+    "models/pose_landmarker_full.task": "4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad",
+    "models/pose_landmarker_lite.task": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+    "models/sample_human_motion.webm": "f2898c69ce762d941da35af663f03b68ebf624f7b4cff0f3df25fc8c1a10643e",
+    "models/shuffle_dance.mp4": "247bf792bc769c110e7de968f8d932b53773d4e95f59a8074ddbd8bfda3030df",
+    "models/shuffle_dance_mocap.json": "6815ecb2c29c4186662b588252130c77d39b2ccfd4f92d3d4257e850b648250d",
+    "vendor/mediapipe/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "vendor/mediapipe/package.json": "20120384b2b0c1300d27ba769fff3cacfdbc964d5eb4cc12dda37a68d6c3885b",
+    "vendor/mediapipe/vision_bundle.mjs": "e77f281f9619150d937023c355bae170e9120e3b9e43f1e23a2a7bee07197669",
+    "vendor/mediapipe/wasm/vision_wasm_internal.js": "9440cf0cc0cea21800e31581ec32aeedcc5fbf9df4509796bbc7d3f99e52ab9c",
+    "vendor/mediapipe/wasm/vision_wasm_internal.wasm": "f82a8e6c05e08a44cc9f9e7ec5f845935bcbb1b1500ebe8c2f4812fb4e2917dc",
+    "vendor/mediapipe/wasm/vision_wasm_nosimd_internal.js": "abe9b6fbeaf86fcb53a5edce3926c82ccb0619e18fed4d9d9ce561ee7f55e054",
+    "vendor/mediapipe/wasm/vision_wasm_nosimd_internal.wasm": "38b61feab2fd7934e05cbe9f68baa308978a5e3b7f85c1913bb8ae89b8ef8b97"
+  },
+  "publicationEvidence": {
+    "models/aerobics_exercise.webm": null,
+    "models/sample_human_motion.webm": null,
+    "models/shuffle_dance.mp4": null,
+    "vendor/opensubdiv/LICENSE.txt": null
   }
 }

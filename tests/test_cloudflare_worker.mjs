@@ -154,9 +154,10 @@ await test('R2 serves /models/* with Range 206, ETag 304, CORP cross-origin, and
   const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
   const env = {
     HUNGER_ASSETS: makeFakeR2({
+      'models/fallback.glb': { bytes: payload, contentType: 'model/gltf-binary' },
       'models/Bot_CC0.glb': { bytes: payload, contentType: 'model/gltf-binary', etag: '"bot-v1"' },
     }),
-    ASSETS: makeFakeAssets({ '/models/fallback.glb': 'from-assets' }),
+    ASSETS: makeFakeAssets({ '/models/fallback.glb': 'from-assets', '/models/Horse_CC0.glb': 'approved' }),
   };
 
   const res = await worker.fetch(new Request('https://hunger.example/models/Bot_CC0.glb'), env);
@@ -183,6 +184,8 @@ await test('R2 serves /models/* with Range 206, ETag 304, CORP cross-origin, and
   const fb = await worker.fetch(new Request('https://hunger.example/models/fallback.glb'), env);
   assert.equal(fb.status, 200);
   assert.equal(await fb.text(), 'from-assets');
+  const miss = await worker.fetch(new Request('https://hunger.example/models/Horse_CC0.glb'), env);
+  assert.equal(await miss.text(), 'approved');
 });
 
 await test('R2 key normalization blocks traversal and malformed paths', () => {

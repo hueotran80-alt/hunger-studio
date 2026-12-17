@@ -1299,6 +1299,7 @@ export async function handleCloudBff(request, env, url) {
       return jsonResponse({
         ok: true,
         service: 'hunger-studio',
+        buildSha: env?.BUILD_SHA || null,
         environment: String(env?.STUDIO_ENV || 'production'),
         release: TELEMETRY_RELEASE,
         runtime: 'cloudflare-worker',
