@@ -79,7 +79,7 @@ export function createTrack430ProviderProbes(deps = {}) {
       suite: 'sse',
       category: 'provider_contract',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-02',
         'openai_error_after_delta_swallowed',
@@ -119,7 +119,7 @@ export function createTrack430ProviderProbes(deps = {}) {
       suite: 'sse',
       category: 'provider_contract',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-03',
         'eof_missing_completion',
@@ -375,7 +375,7 @@ export function createTrack430ProviderProbes(deps = {}) {
       suite: 'sse',
       category: 'abort_lifecycle',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-PRV-06',
         'token_leaked_after_abort',

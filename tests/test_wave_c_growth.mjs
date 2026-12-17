@@ -189,12 +189,12 @@ await test('C2 SSE Parser: handles split chunks, <think> tag stripping, code fen
   assert.equal(fullExplanation.includes('studio.addCube'), false);
   assert.ok(c4.codeLineCount >= 2);
 
-  // Full ReadableStream SSE parse with split lines + reasoning_content + malformed line tolerance
+  // Full ReadableStream WHATWG SSE parse with split lines + reasoning_content + comments + [DONE]
   const sseChunks = [
     'data: {"model":"gemini-3.5-flash","choices":[{"delta":{"reasoning_content":"hidden thoughts"}}]}\n\n',
-    'data: {"choices":[{"delta":{"content":"<think>sup"}}]}\ndata: {"choices":[{"delta":{"con',
-    'tent":"pressed</think>Hello "}}]}\n: keepalive comment\ndata: {bad_json}\n',
-    'data: {"choices":[{"delta":{"content":"World!\\n```js\\nconst a = 1;\\n```"}}]}\n\ndata: [DONE]\n',
+    'data: {"choices":[{"delta":{"content":"<think>sup"}}]}\n\ndata: {"choices":[{"delta":{"con',
+    'tent":"pressed</think>Hello "}}]}\n\n: keepalive comment\n\n',
+    'data: {"choices":[{"delta":{"content":"World!\\n```js\\nconst a = 1;\\n```"}}]}\n\ndata: [DONE]\n\n',
   ];
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -212,12 +212,25 @@ await test('C2 SSE Parser: handles split chunks, <think> tag stripping, code fen
     onThinkingState: (t) => { if (t) thinkingSeen = true; },
     onCodeProgress: (n) => { codeLines = Math.max(codeLines, n); },
   });
+  assert.equal(parsed.completed, true);
   assert.equal(thinkingSeen, true);
   assert.equal(prose.trim(), 'Hello World!');
   assert.ok(parsed.cleanText.includes('Hello World!'));
   assert.ok(parsed.cleanText.includes('const a = 1;'));
   assert.equal(parsed.cleanText.includes('suppressed'), false);
   assert.ok(codeLines >= 1);
+
+  // Malformed JSON data event between valid deltas MUST fail closed with E_SSE_MALFORMED_JSON
+  const malformedStream = new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"A"}}]}\n\ndata: {bad_json}\n\ndata: [DONE]\n\n'));
+      ctrl.close();
+    },
+  });
+  await assert.rejects(
+    () => parseOpenAiSseStream(malformedStream),
+    (err) => err?.code === 'E_SSE_MALFORMED_JSON',
+  );
 
   // AbortSignal cancels stream cleanly
   const ac = new AbortController();

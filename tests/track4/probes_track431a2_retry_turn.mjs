@@ -193,11 +193,11 @@ export function createTrack431a2RetryTurnProbes(deps = {}) {
             } finally { cleanup(); }
           });
 
-          // Byte-before-text SSE lock: first SSE byte (: keepalive-byte\n\n) before EOF locks streamStarted=true -> 0 failover, 0 local fallback
+          // Byte-before-text SSE lock: first SSE byte (: keepalive-byte\n\n) before completed empty [DONE] locks streamStarted=true -> 0 failover, 0 local fallback
           await withMockLoopback(async (req, res, state) => {
             state.requests.push(JSON.parse(req.rawBody));
             res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-            res.write(': keepalive-byte\n\n');
+            res.write(': keepalive-byte\n\ndata: [DONE]\n\n');
             res.end();
           }, async (srv) => {
             const { copilot, cleanup } = await setupCopilot('raw', deps, { provider: 'openai' });

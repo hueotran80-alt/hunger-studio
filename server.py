@@ -48,7 +48,7 @@ import urllib.error
 from collections import OrderedDict, deque
 from functools import partial
 from http import HTTPStatus
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit, urljoin, parse_qs, quote, unquote
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
@@ -612,31 +612,66 @@ def _compute_stream_tail_hold(raw_text, secret_list):
     return min(hold, 4096)
 
 
+def _find_next_sse_eol(text):
+    length = len(text)
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            return i, "\n", 1
+        if ch == "\r":
+            if i + 1 < length and text[i + 1] == "\n":
+                return i, "\r\n", 2
+            return i, "\n", 1
+    return None
+
+
 def _iter_redacted_sse_chunks(resp, secrets=()):
     secret_list = _normalize_secret_list(secrets)
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    decoder = codecs.getincrementaldecoder("utf-8-sig")("replace")
     carry = ""
-    discarding_data = False
+    discarding_data = skip_lf = pending_done = raw_line_open = False
+    read_chunk = getattr(resp, "read1", None) or resp.readline
+
+    def overflow():
+        nonlocal pending_done
+        # A synthetic blank line must never complete an unterminated [DONE].
+        lead = "event: error\n\n" if pending_done else "\r\n"
+        pending_done = False
+        return f"{lead}{_OVERSIZED_DATA}\n\n".encode("utf-8")
+
     while True:
-        chunk = resp.readline(16384)
+        try:
+            chunk = read_chunk(16384)
+        except (OSError, HTTPException):
+            # Headers are already sent. Never translate an upstream reset into clean EOF.
+            yield b'event: error\ndata: {"error":{"code":"E_SSE_INTERRUPTED","message":"AI stream interrupted"}}\n\n'
+            return
         if not chunk:
             break
         decoded = decoder.decode(chunk, final=False)
-        combined = carry + decoded
+        if not decoded:
+            continue
+        combined = carry + (decoded[1:] if skip_lf and decoded.startswith("\n") else decoded)
+        skip_lf = combined.endswith("\r")
         if not combined:
             continue
-        nl_idx = combined.find("\n")
-        while nl_idx != -1:
-            has_cr = nl_idx > 0 and combined[nl_idx - 1] == "\r"
-            line = combined[: nl_idx - 1 if has_cr else nl_idx]
-            eol = "\r\n" if has_cr else "\n"
-            combined = combined[nl_idx + 1 :]
+        eol_match = _find_next_sse_eol(combined)
+        while eol_match is not None:
+            idx, eol, adv = eol_match
+            line = combined[:idx]
+            combined = combined[idx + adv :]
             if not discarding_data:
-                oversized = line.startswith("data:") and len(line) > _MAX_SSE_JSON_LINE_CHARS
-                safe = _OVERSIZED_DATA if oversized else _redact_sse_data_line(line, secret_list)
-                yield (safe + eol).encode("utf-8")
+                if line.startswith("data:") and len(line) > _MAX_SSE_JSON_LINE_CHARS:
+                    yield overflow()
+                else:
+                    safe = _redact_sse_data_line(line, secret_list)
+                    if not line and not raw_line_open:
+                        pending_done = False
+                    if safe.startswith("data:") and "[DONE]" in safe:
+                        pending_done = True
+                    yield (safe + eol).encode("utf-8")
+            raw_line_open = False
             discarding_data = False
-            nl_idx = combined.find("\n")
+            eol_match = _find_next_sse_eol(combined)
         if not combined:
             carry = ""
             continue
@@ -644,7 +679,7 @@ def _iter_redacted_sse_chunks(resp, secrets=()):
             continue
         if combined.startswith("data:") or "data:".startswith(combined):
             if len(combined) > _MAX_SSE_JSON_LINE_CHARS:
-                yield (_OVERSIZED_DATA + "\n").encode("utf-8")
+                yield overflow()
                 discarding_data = True
                 carry = ""
             else:
@@ -653,13 +688,17 @@ def _iter_redacted_sse_chunks(resp, secrets=()):
         hold = _compute_stream_tail_hold(combined, secret_list)
         emit_end = max(0, len(combined) - hold)
         if emit_end > 0:
+            raw_line_open = True
             prefix = combined[:emit_end]
             safe_prefix = _redact_secrets(prefix, secret_list)
             yield safe_prefix.encode("utf-8")
         carry = combined[emit_end:]
     tail = carry + decoder.decode(b"", final=True)
     if tail and not discarding_data:
-        yield _redact_sse_data_line(tail, secret_list).encode("utf-8")
+        if tail.startswith("data:") and len(tail) > _MAX_SSE_JSON_LINE_CHARS:
+            yield overflow()
+        else:
+            yield _redact_sse_data_line(tail, secret_list).encode("utf-8")
 
 
 def _classify_upstream_http_error(status, body_text=""):

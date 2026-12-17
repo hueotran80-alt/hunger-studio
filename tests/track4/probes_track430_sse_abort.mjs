@@ -107,7 +107,7 @@ export function createTrack430AbortHttpProbes(deps = {}) {
       suite: 'sse',
       category: 'abort_lifecycle',
       classification: 'preventive',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-ABT-01c',
         'adversarial_reader_pending_window',

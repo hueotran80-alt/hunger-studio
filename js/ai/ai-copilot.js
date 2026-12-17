@@ -2900,7 +2900,7 @@ export class AICopilot {
       const allowLocalFallback = turnPlan?.authMode === 'managed'
         && !turnPlan?.toolDispatched
         && !turnPlan?.streamStarted
-        && !['validation', 'auth', 'upstream_redirect', 'upstream_uncertain', 'provider_quota', 'aborted'].includes(err?.category)
+        && !['validation', 'auth', 'upstream_redirect', 'upstream_uncertain', 'upstream_stream_error', 'provider_quota', 'aborted'].includes(err?.category)
         && !String(err?.code || '').startsWith('E_BYOK')
         && err?.code !== 'E_AUTH_SESSION_CHANGED'
         && err?.code !== 'E_UNTRUSTED_DESTINATION'
@@ -4006,7 +4006,12 @@ ${skillsSection}
       }
 
       const respCtype = String(resp.headers?.get?.('content-type') || '').toLowerCase();
-      if (respCtype.includes('text/event-stream') && resp.body) {
+      if (respCtype.includes('text/event-stream')) {
+        if (!resp.body) {
+          throw Object.assign(new Error('Phản hồi AI không có luồng dữ liệu.'), {
+            code: 'E_STREAM_INCOMPLETE', category: 'upstream_stream_error', retryableSafe: false,
+          });
+        }
         const byteTrackingBody = typeof TransformStream === 'function' && typeof resp.body.pipeThrough === 'function'
           ? resp.body.pipeThrough(new TransformStream({
               transform(chunk, ctrl) {
@@ -4024,7 +4029,27 @@ ${skillsSection}
           onThinkingState: streamHooks?.onThinkingState,
           onCodeProgress: streamHooks?.onCodeProgress,
           onModel: streamHooks?.onModel,
+        }).catch((err) => {
+          if (err?.name === 'AbortError' || err?.category === 'upstream_stream_error') throw err;
+          throw Object.assign(new Error('Luồng dữ liệu AI bị gián đoạn.'), {
+            code: 'E_SSE_INTERRUPTED', category: 'upstream_stream_error', retryableSafe: false,
+          });
         });
+        if (streamed?.completed !== true) {
+          const isTruncated = Boolean(streamed?.finishReason && streamed.finishReason !== 'stop');
+          throw Object.assign(
+            new Error(isTruncated
+              ? `Phản hồi AI bị cắt giữa chừng (${streamed.finishReason}). Hãy thử lại.`
+              : 'Phản hồi AI bị ngắt trước khi hoàn tất. Hãy thử lại.'),
+            {
+              code: isTruncated ? 'E_STREAM_TRUNCATED' : 'E_STREAM_INCOMPLETE',
+              category: 'upstream_stream_error',
+              retryableSafe: false,
+              finishReason: streamed?.finishReason || null,
+              completionReason: streamed?.completionReason || 'eof_missing_completion',
+            },
+          );
+        }
         const rawText = String(streamed?.rawText || '');
         if (!rawText.trim()) {
           throw Object.assign(

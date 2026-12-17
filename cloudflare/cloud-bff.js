@@ -702,7 +702,8 @@ async function handleAiChat(request, env, cfg, user) {
         }
         if (upstream.ok) {
           const ctype = String(upstream.headers.get('content-type') || '').toLowerCase();
-          if (wantStream && ctype.includes('text/event-stream') && upstream.body) {
+          if (wantStream && ctype.includes('text/event-stream')) {
+            if (!upstream.body) throw new Error('Missing SSE body');
             const safeBody = createSecretRedactingStream(upstream.body, allSecrets);
             return new Response(safeBody, {
               status: 200,

@@ -32,19 +32,25 @@ export function buildSseMutations() {
     parser('M01', 'SSE-FRM-' + suffix, async source => {
       if (suffix === '06' && calls++ === 0) return parseOpenAiSseStream(source);
       return { rawText: 'CORRUPT' };
-    }, 'ERROR', /unexpected reason: .*CORRUPT/);
+    }, 'FAIL', /(?:dropped|broke).*CORRUPT/);
   }
   const sentinel = 'unbounded SSE lineBuffer accepted 1 MiB unterminated line without explicit cap';
   parser('M02', 'SSE-FRM-08', afterControl(crash(new assert.AssertionError({ message: sentinel }))),
-    'ERROR', /unexpected reason: unbounded SSE lineBuffer/);
+    'FAIL', /^unbounded SSE lineBuffer/);
   for (const [suffix, message, status] of [
-    ['02', 'boom_after', 'ERROR'], ['05b', 'trailing_after_stop', 'ERROR'],
+    ['02', 'boom_after', 'FAIL_ASSERT'], ['05b', 'trailing_after_stop', 'ERROR'],
     ['05c', 'anth_before_delta', 'FAIL'], ['05d', 'anth_after_delta', 'FAIL'],
   ]) {
     for (const err of [new TypeError(message), new assert.AssertionError({ message })]) {
-      const expected = status === 'FAIL' ? 'Expected Error.*got ' + err.constructor.name + ':? ?.*' + message
-        : (err instanceof TypeError ? 'TypeError: ' : 'unexpected reason: ') + message;
-      parser('M02', 'SSE-PRV-' + suffix, crash(err), status, new RegExp(expected));
+      const actualStatus = status === 'FAIL_ASSERT'
+        ? (err instanceof TypeError ? 'ERROR' : 'FAIL')
+        : status;
+      const expected = status === 'FAIL'
+        ? 'Expected Error.*got ' + err.constructor.name + ':? ?.*' + message
+        : (status === 'FAIL_ASSERT'
+            ? (err instanceof TypeError ? '^TypeError: ' + message + '$' : '^' + message + '$')
+            : (err instanceof TypeError ? 'TypeError: ' : 'unexpected reason: ') + message);
+      parser('M02', 'SSE-PRV-' + suffix, crash(err), actualStatus, new RegExp(expected));
     }
   }
   const reject = (status, message) => async () => Response.json({
@@ -57,7 +63,7 @@ export function buildSseMutations() {
   parser('M12', 'SSE-PRV-03', crash(new TypeError('eof_crash')), 'ERROR', /^TypeError: eof_crash$/);
   parser('M13', 'SSE-ABT-01b', crash(new Error('generic_non_abort')), 'FAIL', /^Expected AbortError, got Error: generic_non_abort$/);
   parser('M14', 'SSE-PRV-06', crash(new Error('wrong_abort_exception_in_prv06')), 'ERROR', /^Error: wrong_abort_exception_in_prv06$/);
-  parser('M14', 'SSE-PRV-06', async (_, h) => { h.onTextDelta('t1'); }, 'ERROR', /Parser did not reject with AbortError/);
+  parser('M14', 'SSE-PRV-06', async (_, h) => { h.onTextDelta('t1'); }, 'FAIL', /Parser did not reject with AbortError/);
   parser('M15', 'SSE-ABT-01b', async (_, h) => {
     h.onTextDelta('first');
     assert.equal(h.signal.aborted, true);

@@ -14,7 +14,7 @@ const MAX_SSE_JSON_LINE_CHARS = 65536;
 const GENERIC_SECRET_RE = /\b(?:sk-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{12,})\b/g;
 const BEARER_SECRET_RE = /Bearer\s+[A-Za-z0-9._-]{8,}/gi;
 const RAW_TAIL_PATTERN_RE = /(?:Bearer\s+[A-Za-z0-9._-]*|sk-[A-Za-z0-9._-]*|AIza[0-9A-Za-z_-]*|Bear(?:er)?|sk|AIz?|\\u[0-9a-fA-F]{0,3}|\\)$/i;
-const SSE_DATA_LINE_RE = /^(data:[ \t]*)(.*)$/;
+const SSE_DATA_LINE_RE = /^(data:[ \t]*)(.*)$/s;
 const MALFORMED_REDACTED_ENVELOPE = '{"error":{"code":"E_UPSTREAM_REDACTED","message":"[REDACTED]"}}';
 
 export function normalizeSecretList(secrets = []) {
@@ -151,10 +151,23 @@ function computeRawTailHoldLength(rawText, secretList) {
 // Never forward a partial JSON string: its decoded value can span multiple chunks.
 const OVERSIZED_DATA = 'data: {"error":{"code":"E_SSE_LINE_TOO_LONG","message":"SSE data line too long"}}';
 
+function findNextEol(str) {
+  const len = str.length;
+  for (let i = 0; i < len; i += 1) {
+    const cc = str.charCodeAt(i);
+    if (cc === 0x0A) return { idx: i, eol: '\n', advance: 1 };
+    if (cc === 0x0D) {
+      if (str.charCodeAt(i + 1) === 0x0A) return { idx: i, eol: '\r\n', advance: 2 };
+      return { idx: i, eol: '\n', advance: 1 };
+    }
+  }
+  return null;
+}
+
 /**
  * Wraps a ReadableStream<Uint8Array> with incremental UTF-8 decoding, bounded
- * SSE `data:` JSON-decoded secret redaction, and raw-first sliding-window
- * redaction for non-`data:` lines without buffering the whole stream.
+ * SSE `data:` JSON-decoded secret redaction, CR/LF/CRLF line awareness, and
+ * raw-first sliding-window redaction for non-`data:` lines without buffering the whole stream.
  */
 export function createSecretRedactingStream(upstreamBody, secrets = []) {
   const secretList = normalizeSecretList(secrets);
@@ -162,27 +175,43 @@ export function createSecretRedactingStream(upstreamBody, secrets = []) {
   const encoder = new TextEncoder();
   let carry = '';
   let discardingData = false;
+  let skipLf = false;
+  let rawLineOpen = false;
+  let pendingDone = false;
+  // Do not accidentally dispatch an unfinished [DONE] when isolating the error.
+  const overflow = () => {
+    const lead = pendingDone ? 'event: error\n\n' : '\r\n';
+    pendingDone = false;
+    return encoder.encode(`${lead}${OVERSIZED_DATA}\n\n`);
+  };
 
   const transformer = new TransformStream({
     transform(chunk, controller) {
       const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
       const decoded = decoder.decode(bytes, { stream: true });
-      let combined = carry + decoded;
+      if (!decoded) return;
+      let combined = carry + (skipLf && decoded.startsWith('\n') ? decoded.slice(1) : decoded);
+      skipLf = combined.endsWith('\r');
       if (!combined) return;
 
-      let nlIdx = combined.indexOf('\n');
-      while (nlIdx !== -1) {
-        const hasCr = nlIdx > 0 && combined[nlIdx - 1] === '\r';
-        const line = combined.slice(0, hasCr ? nlIdx - 1 : nlIdx);
-        const eol = hasCr ? '\r\n' : '\n';
-        combined = combined.slice(nlIdx + 1);
+      let eolMatch = findNextEol(combined);
+      while (eolMatch !== null) {
+        const line = combined.slice(0, eolMatch.idx);
+        const eol = eolMatch.eol;
+        combined = combined.slice(eolMatch.idx + eolMatch.advance);
         if (!discardingData) {
-          const safe = line.startsWith('data:') && line.length > MAX_SSE_JSON_LINE_CHARS
-            ? OVERSIZED_DATA : redactSseDataLine(line, secretList);
-          controller.enqueue(encoder.encode(safe + eol));
+          if (line.startsWith('data:') && line.length > MAX_SSE_JSON_LINE_CHARS) {
+            controller.enqueue(overflow());
+          } else {
+            const safe = redactSseDataLine(line, secretList);
+            if (!line && !rawLineOpen) pendingDone = false;
+            if (safe.startsWith('data:') && safe.includes('[DONE]')) pendingDone = true;
+            controller.enqueue(encoder.encode(safe + eol));
+          }
         }
+        rawLineOpen = false;
         discardingData = false;
-        nlIdx = combined.indexOf('\n');
+        eolMatch = findNextEol(combined);
       }
 
       if (!combined) {
@@ -192,7 +221,7 @@ export function createSecretRedactingStream(upstreamBody, secrets = []) {
       if (discardingData) return;
       if (combined.startsWith('data:') || 'data:'.startsWith(combined)) {
         if (combined.length > MAX_SSE_JSON_LINE_CHARS) {
-          controller.enqueue(encoder.encode(OVERSIZED_DATA + '\n'));
+          controller.enqueue(overflow());
           discardingData = true;
           carry = '';
         } else {
@@ -203,6 +232,7 @@ export function createSecretRedactingStream(upstreamBody, secrets = []) {
       const holdLen = computeRawTailHoldLength(combined, secretList);
       const emitEnd = Math.max(0, combined.length - holdLen);
       if (emitEnd > 0) {
+        rawLineOpen = true;
         const prefix = combined.slice(0, emitEnd);
         const safePrefix = redactSecrets(prefix, secretList);
         controller.enqueue(encoder.encode(safePrefix));
@@ -213,7 +243,8 @@ export function createSecretRedactingStream(upstreamBody, secrets = []) {
       const tail = carry + decoder.decode();
       carry = '';
       if (!discardingData && tail) {
-        controller.enqueue(encoder.encode(redactSseDataLine(tail, secretList)));
+        controller.enqueue(tail.startsWith('data:') && tail.length > MAX_SSE_JSON_LINE_CHARS
+          ? overflow() : encoder.encode(redactSseDataLine(tail, secretList)));
       }
     },
   });

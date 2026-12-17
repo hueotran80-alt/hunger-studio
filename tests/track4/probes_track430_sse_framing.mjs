@@ -49,7 +49,7 @@ export function createTrack430FramingProbes(deps = {}) {
         const chunks = [
           ': keepalive comment\r\n',
           'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"A"}}]}\r',
-          '\ndata: {"choices":[{"delta":{"content":"B"}}]}\n',
+          '\n\r\ndata: {"choices":[{"delta":{"content":"B"}}]}\n',
           '\ndata: {"choices":[{"delta":{"content":"C"}}]}\n\ndata: {"choices":[{"delta":{"content":"D"}}]}\n\ndata: [DONE]\r\n\r\n',
         ];
         const deltas = [];
@@ -70,10 +70,10 @@ export function createTrack430FramingProbes(deps = {}) {
       suite: 'sse',
       category: 'sse_framing',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch('SSE-FRM-03', 'cr_only_delimiter_dropped', d => d.actual === ''),
       async run() {
-        const crOnly = 'data: {"choices":[{"delta":{"content":"CR_A"}}]}\rdata: {"choices":[{"delta":{"content":"CR_B"}}]}\rdata: [DONE]\r';
+        const crOnly = 'data: {"choices":[{"delta":{"content":"CR_A"}}]}\r\rdata: {"choices":[{"delta":{"content":"CR_B"}}]}\r\rdata: [DONE]\r\r';
         const res = await parseStream(makeChunkedStream([crOnly]));
         if (res.rawText !== 'CR_ACR_B') {
           throw createCharacterizedFailure({
@@ -93,7 +93,7 @@ export function createTrack430FramingProbes(deps = {}) {
       suite: 'sse',
       category: 'sse_framing',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch('SSE-FRM-04', 'multiline_data_dropped', d => d.actual === ''),
       async run() {
         const multiline = 'data: {"choices":[{"delta":\ndata: {"content":"MultiLineOK"}}]}\n\ndata: [DONE]\n\n';
@@ -133,7 +133,7 @@ export function createTrack430FramingProbes(deps = {}) {
       suite: 'sse',
       category: 'sse_framing',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch('SSE-FRM-05b', 'string_bom_broke_first_line', d => d.actual === ''),
       async run() {
         async function* strGen() {
@@ -158,7 +158,7 @@ export function createTrack430FramingProbes(deps = {}) {
       suite: 'sse',
       category: 'sse_framing',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch('SSE-FRM-06', 'empty_data_multiline_dropped', d => d.actual === ''),
       async run() {
         // Standalone empty `data:` lines must emit 0 deltas and must not throw.
@@ -169,10 +169,14 @@ export function createTrack430FramingProbes(deps = {}) {
         assert.equal(standaloneDeltas.length, 0);
         assert.equal(emptyRes.rawText, '');
 
-        // Distinguishable observability gap: current API exposes JSON-parsed delta text only, not raw WHATWG event buffer newlines.
+        // Assert exact WHATWG newline preservation BEFORE JSON.parse via onEvent hook.
         const payload = 'data: {"choices":[{"delta":\ndata:\ndata: {"content":"AfterEmpty"}}]}\n\ndata: [DONE]\n\n';
-        assert.equal(JSON.parse('{"choices":[{"delta":\n\n{"content":"AfterEmpty"}}]}').choices[0].delta.content, 'AfterEmpty');
-        const res = await parseStream(makeChunkedStream([payload]));
+        const expectedRawEventData = '{"choices":[{"delta":\n\n{"content":"AfterEmpty"}}]}';
+        assert.equal(JSON.parse(expectedRawEventData).choices[0].delta.content, 'AfterEmpty');
+        const seenEvents = [];
+        const res = await parseStream(makeChunkedStream([payload]), {
+          onEvent: (ev) => seenEvents.push(ev),
+        });
         if (res.rawText !== 'AfterEmpty') {
           throw createCharacterizedFailure({
             probeId: 'SSE-FRM-06',
@@ -180,11 +184,9 @@ export function createTrack430FramingProbes(deps = {}) {
             message: `empty data: multiline block dropped (got "${res.rawText}")`,
             actual: res.rawText,
             expected: 'AfterEmpty',
-            details: {
-              observableGap: 'parseOpenAiSseStream exposes JSON-level rawText only; WHATWG empty-data newline preservation requires framing-level event output in 4.3.2',
-            },
           });
         }
+        assert.equal(seenEvents[0]?.data, expectedRawEventData, 'WHATWG empty data: must preserve exact \\n\\n before JSON.parse');
       },
     }),
 
@@ -196,14 +198,18 @@ export function createTrack430FramingProbes(deps = {}) {
       classification: 'characterization-only',
       expectRed: false,
       async run() {
+        // WHATWG §9.2.6: unterminated EOF without blank line MUST discard pending event and never mark completed.
         const noDelim = 'data: {"choices":[{"delta":{"content":"UNTERMINATED"}}]}';
         const res = await parseStream(makeChunkedStream([noDelim]));
-        assert.equal(res.rawText, 'UNTERMINATED', 'Current parser processes unterminated EOF buffer');
+        assert.equal(res.rawText, '', 'Unterminated EOF event without blank line must be discarded');
+        assert.equal(res.completed, false, 'Unterminated EOF event must not mark completed=true');
 
-        const legacySrc = readFile(path.join(ROOT, 'tests/test_wave_c_growth.mjs'), 'utf8');
-        assert.ok(
-          legacySrc.includes(String.raw`content":"<think>sup"}}]}\ndata: {"choices":[{"delta":{"con`),
-          'Expected legacy test_wave_c_growth.mjs fixture to still contain consecutive data: lines without \\n\\n',
+        // Legacy consecutive single-\\n JSON objects without blank line must now reject as malformed JSON.
+        const legacyConsecutive = 'data: {"choices":[{"delta":{"content":"<think>sup"}}]}\ndata: {"choices":[{"delta":{"content":"pressed</think>"}}]}\n\ndata: [DONE]\n\n';
+        await assert.rejects(
+          () => parseStream(makeChunkedStream([legacyConsecutive])),
+          (err) => err?.code === 'E_SSE_MALFORMED_JSON',
+          'Consecutive single-\\n JSON without blank line must reject as E_SSE_MALFORMED_JSON',
         );
       },
     }),
@@ -214,7 +220,7 @@ export function createTrack430FramingProbes(deps = {}) {
       suite: 'sse',
       category: 'sse_framing',
       classification: 'characterization-only',
-      expectRed: true,
+      expectRed: false,
       expectedFailureMatch: strictExpectedMatch(
         'SSE-FRM-08',
         'unbounded_sse_line',
@@ -243,7 +249,8 @@ export function createTrack430FramingProbes(deps = {}) {
           }
         } catch (err) {
           if (err && (err.code === 'E_SSE_LINE_TOO_LARGE' || err.name === 'MaxBufferError')) {
-            threwExplicitCap = true;
+            assert.equal(err.code, 'E_SSE_LINE_TOO_LARGE', 'Expected explicit E_SSE_LINE_TOO_LARGE error code');
+            assert.equal(source.locked, false, 'Stream reader must be unlocked after cap rejection');
             return;
           }
           throw err;
