@@ -746,6 +746,7 @@ class BlenderApp {
         if (window.agent && this.aiCopilot) {
           await installToolCalling(this.aiCopilot, {
             agent: window.agent,
+            commandRegistry: this.commandRegistry,
             maxSteps: 5,
             maxCatalogChars: 12000,
             approve: ({ tool, args }) => {

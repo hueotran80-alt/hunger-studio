@@ -178,7 +178,12 @@ export class CommandRegistry {
 
   async invokeTool(id, args = [], ctx = undefined) {
     const cleanId = String(id || '').trim();
-    const enforce = Boolean(ctx?.enforcePolicy || ctx?.caller === 'external_mcp' || ctx?.caller === 'bridge');
+    const enforce = Boolean(
+      ctx?.enforcePolicy
+      || ctx?.caller === 'external_mcp'
+      || ctx?.caller === 'bridge'
+      || ctx?.caller === 'copilot_agent'
+    );
     if (enforce) assertSafeToolPath(cleanId);
 
     const tool = this.getTool(cleanId);
@@ -196,6 +201,9 @@ export class CommandRegistry {
         if (tool.public !== true) {
           throw createRegistryError('E_PERMISSION', `Tool "${tool.id}" is not public (allowlist enforced).`, 'Use a public tool.', tool.id);
         }
+        if (ctx?.readOnly === true && (!tool.readOnly || tool.destructive)) {
+          throw createRegistryError('E_PERMISSION', `Tool "${tool.id}" is forbidden in readOnly context.`, 'Enable write mode before running mutating tools.', tool.id);
+        }
         validateToolArgs(tool, args);
         await enforceDestructivePolicy(tool, args, ctx);
         const root = this.txManager?.stack?.[0];
@@ -209,7 +217,7 @@ export class CommandRegistry {
           groupId: ownsGroup && !tool.readOnly && !['tx.commit', 'tx.rollback'].includes(tool.id) ? root.txId : null,
           ownerToken: ownsGroup ? root.ownerToken : ctx?.ownerToken,
           toolId: tool.id,
-          readOnly: Boolean(tool.readOnly),
+          readOnly: Boolean(ctx?.readOnly || tool.readOnly),
           txMode: tool.txMode,
           sceneEpoch: ctx?.sceneEpoch ?? this.sceneManager?._sceneEpoch,
           workerCapabilities: { transferable: true, typedArrays: true },

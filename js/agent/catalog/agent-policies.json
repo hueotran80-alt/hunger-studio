@@ -21,6 +21,8 @@
   "material.create": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "material.listMaps": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "material.setMap": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
+  "object.create": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
+  "object.transform": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "observe.logs": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "observe.performance": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "observe.state": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
