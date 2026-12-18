@@ -111,7 +111,8 @@ function createVertexMarkerTexture() {
   const canvas = document.createElement('canvas');
   canvas.width = 64;
   canvas.height = 64;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext?.('2d');
+  if (!ctx) return null;
 
   ctx.clearRect(0, 0, 64, 64);
   ctx.beginPath();
@@ -261,7 +262,7 @@ export class EditMode {
   // =========================================================================
 
   _initGizmoListeners() {
-    if (!this.engine.transformControls) return;
+    if (!this.engine.transformControls || typeof this.engine.transformControls.addEventListener !== 'function') return;
 
     this.engine.transformControls.addEventListener('mouseDown', this._onGizmoMouseDown);
     this.engine.transformControls.addEventListener('objectChange', this._onGizmoChange);
@@ -5313,7 +5314,7 @@ export class EditMode {
     this._pruneOrphanVertices();
     this._commitMeshEdit(oldGeom, 'Separate Source Mesh', true, oldSnap);
 
-    this.sceneManager.addObject(sepMesh, null, false, true);
+    this.sceneManager.addObject(sepMesh, null, false, !this._suppressUndo);
     console.log(`[EditMode] Separated ${targetFaces.size} face(s) into "${sepMesh.name}".`);
     return sepMesh;
   }
@@ -5721,9 +5722,9 @@ export class EditMode {
           if (f.verts.every(v => activeV.has(v))) facesToRemove.add(f.id);
         }
       }
-    } else if (this.selectionMode === 'face') {
+    } else if (mode === 'faces' || (mode === 'auto' && this.selectionMode === 'face')) {
       facesToRemove = new Set(this.selectedFaces);
-    } else if (this.selectionMode === 'edge') {
+    } else if (mode === 'edges' || (mode === 'auto' && this.selectionMode === 'edge')) {
       const selectedLooseKeys = new Set();
       for (const eIdx of this.selectedEdges) {
         const edge = this.edges[eIdx];
@@ -5735,7 +5736,7 @@ export class EditMode {
         this.looseEdges = this.looseEdges.filter(([u, v]) => !selectedLooseKeys.has(`${Math.min(u, v)}_${Math.max(u, v)}`));
         removedLoose = true;
       }
-    } else if (this.selectionMode === 'vertex') {
+    } else if (mode === 'vertices' || (mode === 'auto' && this.selectionMode === 'vertex')) {
       const selVerts = this.selectedVertices;
       for (const f of this.faces) {
         if (f.verts && f.verts.some(v => selVerts.has(v))) {

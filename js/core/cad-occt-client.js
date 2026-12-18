@@ -70,12 +70,12 @@ function _getWorker() {
 }
 
 function _request(type, payload = {}, transfer = [], { signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('OCCT CAD operation aborted'), { name: 'AbortError' }));
+  }
   const w = _getWorker();
   if (!w) {
     return Promise.reject(new Error('Web Worker is unavailable in this runtime for OCCT CAD operations.'));
-  }
-  if (signal?.aborted) {
-    return Promise.reject(Object.assign(new Error('OCCT CAD operation aborted'), { name: 'AbortError' }));
   }
 
   const id = _nextId++;
@@ -126,7 +126,11 @@ function _buildGeometryFromTessellation(res) {
     sourceFormat: 'occt-brep',
     triangleCount: res.triangleCount || (res.indices ? res.indices.length / 3 : positions.length / 9),
     bounds: res.bounds || null,
+    valid: res.valid !== undefined ? Boolean(res.valid) : true,
     ...(res.brep ? { occtBrep: res.brep } : {}),
+    ...(Array.isArray(res.matchedEdges) ? { matchedEdges: res.matchedEdges } : {}),
+    ...(Array.isArray(res.matchedFaces) ? { matchedFaces: res.matchedFaces } : {}),
+    ...(res.validBefore !== undefined ? { validBefore: Boolean(res.validBefore), validAfter: Boolean(res.validAfter) } : {}),
   };
   return geom;
 }
@@ -174,6 +178,98 @@ export async function booleanCadBrep(brepA, brepB, op = 'cut', options = {}) {
     brepA,
     brepB,
     op,
+    ...(options.matrixB ? { matrixB: options.matrixB, affineB: Boolean(options.affineB) } : {}),
+    linearDeflection: options.linearDeflection ?? 0.08,
+    angularDeflection: options.angularDeflection ?? 0.4,
+  }, [], options);
+  return _buildGeometryFromTessellation(res);
+}
+
+/** Exact B-Rep Fillet on edges selected by index array or SOTA semantic edgeSelector. */
+export async function filletCadBrep(brep, options = {}) {
+  const res = await _request('cadFillet', {
+    brep,
+    radius: options.radius,
+    edgeSelector: options.edgeSelector ?? 'all',
+    linearDeflection: options.linearDeflection ?? 0.08,
+    angularDeflection: options.angularDeflection ?? 0.4,
+  }, [], options);
+  return _buildGeometryFromTessellation(res);
+}
+
+/** Exact B-Rep Chamfer (symmetric or distance+angle) on selected edges. */
+export async function chamferCadBrep(brep, options = {}) {
+  const res = await _request('cadChamfer', {
+    brep,
+    distance: options.distance,
+    ...(Number.isFinite(options.angleDeg) ? { angleDeg: options.angleDeg } : {}),
+    edgeSelector: options.edgeSelector ?? 'all',
+    ...(options.faceSelector !== undefined ? { faceSelector: options.faceSelector } : {}),
+    linearDeflection: options.linearDeflection ?? 0.08,
+    angularDeflection: options.angularDeflection ?? 0.4,
+  }, [], options);
+  return _buildGeometryFromTessellation(res);
+}
+
+/** Exact B-Rep Extrude from a 2D profile sketch or existing BREP face/wire. */
+export async function extrudeCadBrep(input = {}, options = {}) {
+  const res = await _request('cadExtrude', {
+    ...(input.brep ? { brep: input.brep } : {}),
+    ...(input.profile ? { profile: input.profile } : {}),
+    ...(input.vector ? { vector: input.vector } : {}),
+    ...(input.direction ? { direction: input.direction } : {}),
+    ...(Number.isFinite(input.distance) ? { distance: input.distance } : {}),
+    linearDeflection: options.linearDeflection ?? input.linearDeflection ?? 0.08,
+    angularDeflection: options.angularDeflection ?? input.angularDeflection ?? 0.4,
+  }, [], options);
+  return _buildGeometryFromTessellation(res);
+}
+
+/** Exact B-Rep Revolve from a 2D profile sketch or existing BREP face/wire around an axis. */
+export async function revolveCadBrep(input = {}, options = {}) {
+  const res = await _request('cadRevolve', {
+    ...(input.brep ? { brep: input.brep } : {}),
+    ...(input.profile ? { profile: input.profile } : {}),
+    ...(input.axis ? { axis: input.axis } : {}),
+    ...(input.axisPoint ? { axisPoint: input.axisPoint } : {}),
+    ...(input.axisDirection ? { axisDirection: input.axisDirection } : {}),
+    ...(Number.isFinite(input.angleDeg) ? { angleDeg: input.angleDeg } : {}),
+    ...(Number.isFinite(input.angleRad) ? { angleRad: input.angleRad } : {}),
+    linearDeflection: options.linearDeflection ?? input.linearDeflection ?? 0.08,
+    angularDeflection: options.angularDeflection ?? input.angularDeflection ?? 0.4,
+  }, [], options);
+  return _buildGeometryFromTessellation(res);
+}
+
+/** Exact B-Rep Shell (hollowing solid by removing faces selected via faceSelector). */
+export async function shellCadBrep(brep, options = {}) {
+  const res = await _request('cadShell', {
+    brep,
+    thickness: options.thickness,
+    faceSelector: options.faceSelector ?? null,
+    ...(Number.isFinite(options.tolerance) ? { tolerance: options.tolerance } : {}),
+    ...(options.joinType ? { joinType: options.joinType } : {}),
+    linearDeflection: options.linearDeflection ?? 0.08,
+    angularDeflection: options.angularDeflection ?? 0.4,
+  }, [], options);
+  return _buildGeometryFromTessellation(res);
+}
+
+/** Inspect exact B-Rep topology, mass properties (volume, area, CoM), validity, and edges/faces. */
+export async function inspectCadBrep(brep, options = {}) {
+  return _request('cadInspect', {
+    brep,
+    includeEdges: options.includeEdges !== false,
+    includeFaces: options.includeFaces !== false,
+    maxItems: options.maxItems ?? 64,
+  }, [], options);
+}
+
+/** Repair / heal a B-Rep shape (fixShape + optional unifySameDomain). */
+export async function healCadBrep(brep, options = {}) {
+  const res = await _request('cadHeal', {
+    brep,
+    unifySameDomain: Boolean(options.unifySameDomain),
     linearDeflection: options.linearDeflection ?? 0.08,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);

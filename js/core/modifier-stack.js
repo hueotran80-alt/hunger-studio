@@ -109,8 +109,8 @@ export async function evaluateStack(mesh, { quality = 'final', signal, onProgres
   return geometry;
 }
 
-async function record(mesh, before, after, { sceneManager, description } = {}) {
-  if (!sceneManager) return;
+async function record(mesh, before, after, { sceneManager, description, recordHistory = true } = {}) {
+  if (!sceneManager || recordHistory === false) return;
   sceneManager.executeCommand(new ModifierStackCommand({
     mesh, before, after, description,
     onApply: (m, snap) => {
@@ -122,7 +122,7 @@ async function record(mesh, before, after, { sceneManager, description } = {}) {
   }));
 }
 
-async function mutate(mesh, fn, { sceneManager, description = 'Modifier stack', quality = 'final', signal, onProgress } = {}) {
+async function mutate(mesh, fn, { sceneManager, description = 'Modifier stack', quality = 'final', signal, onProgress, recordHistory = true } = {}) {
   const before = snapshot(mesh);
   // Giữ source gốc trước khi thay geometry bằng evaluated (nguồn sự thật).
   if (!mesh.userData.baseGeometry) mesh.userData.baseGeometry = before.geometry;
@@ -146,7 +146,7 @@ async function mutate(mesh, fn, { sceneManager, description = 'Modifier stack', 
   }
   mesh.geometry = geometry;
   const after = snapshot(mesh);
-  await record(mesh, before, after, { sceneManager, description });
+  await record(mesh, before, after, { sceneManager, description, recordHistory });
   syncBooleanCuttersInScene(sceneManager);
   fireGeometryChanged(mesh);
   return geometry;

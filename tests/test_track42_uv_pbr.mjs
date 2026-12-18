@@ -100,11 +100,11 @@ await test('AUD-AGT-03 runtime: uv.unwrap generates finite [0,1] UVs, preserves 
     fx.sm.redo();
     assert.deepEqual(new Float32Array(mesh.geometry.getAttribute('uv').array), afterCubeUv, 'redo must restore unwrapped UV buffer');
 
-    // Keep xatlas deferred to 4.5A and angle/conformal returning E_UNSUPPORTED
-    await assert.rejects(
-      () => reg.invokeTool('uv.unwrap', [id, { method: 'xatlas' }], { enforcePolicy: true, caller: 'bridge' }),
-      (err) => err?.code === 'E_INVALID_ARG',
-    );
+    // Track 4.5A wires xatlas into uv.unwrap while angle (ABF++) stays E_UNSUPPORTED
+    const xatRes = await reg.invokeTool('uv.unwrap', [id, { method: 'xatlas', margin: 0.02 }], { enforcePolicy: true, caller: 'bridge' });
+    assert.equal(xatRes.ok, true, `uv.unwrap(xatlas) failed: ${JSON.stringify(xatRes)}`);
+    assert.equal(xatRes.data.method, 'xatlas');
+    assert.ok(xatRes.data.charts >= 1);
     const angRes = await reg.invokeTool('uv.unwrap', [id, { method: 'angle' }], { enforcePolicy: true, caller: 'bridge' });
     assert.equal(angRes.error?.code, 'E_UNSUPPORTED');
   });

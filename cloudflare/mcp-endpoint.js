@@ -1002,8 +1002,14 @@ export async function handleMcpEndpoint(request, env, url, worker) {
         const m = String(args.method || 'smart').trim().toLowerCase();
         if (m === 'list') {
           commandPayload = { action: 'agent', method: 'uv.list', args: [aid] };
+        } else if (m === 'diagnose') {
+          commandPayload = { action: 'agent', method: 'uv.diagnose', args: [aid, opts] };
         } else if (m === 'pack') {
           commandPayload = { action: 'agent', method: 'uv.pack', args: [aid, opts] };
+        } else if (m === 'project') {
+          commandPayload = { action: 'agent', method: 'uv.project', args: [aid, opts] };
+        } else if (m === 'transform') {
+          commandPayload = { action: 'agent', method: 'uv.transform', args: [aid, opts] };
         } else {
           const unwrapOpts = { ...opts, method: m };
           commandPayload = { action: 'agent', method: 'uv.unwrap', args: [aid, unwrapOpts] };
@@ -1125,6 +1131,155 @@ export async function handleMcpEndpoint(request, env, url, worker) {
           opts.refElevation = Number.isFinite(Number(args.ref_elevation)) ? Number(args.ref_elevation) : 4;
         }
         commandPayload = { action: 'agent', method: 'observe.inspectSheet', args: [opts] };
+        break;
+      }
+      case 'studio_edit_control': {
+        const act = String(args.action || 'status').trim().toLowerCase();
+        if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+          throw new Error('options must be a JSON object.');
+        }
+        const opts = args.options || {};
+        const aid = String(args.agent_id || '').trim() ? requireAgentIdArg(args.agent_id, 'agent_id') : '';
+        if (act === 'status') {
+          commandPayload = { action: 'agent', method: 'edit.status', args: [] };
+        } else if (act === 'enter') {
+          if (!aid) throw new Error('agent_id is required for edit enter.');
+          commandPayload = { action: 'agent', method: 'edit.enter', args: [aid] };
+        } else if (act === 'exit') {
+          commandPayload = { action: 'agent', method: 'edit.exit', args: [] };
+        } else if (act === 'set_mode') {
+          const m = String(args.mode || opts.mode || '').trim().toLowerCase();
+          if (!m) throw new Error('mode is required for edit set_mode.');
+          commandPayload = { action: 'agent', method: 'edit.setMode', args: [m] };
+        } else {
+          const methodMap = {
+            select: 'edit.select',
+            extrude: 'edit.extrude',
+            inset: 'edit.inset',
+            bevel: 'edit.bevel',
+            subdivide: 'edit.subdivide',
+            loop_cut: 'edit.loopCut',
+            merge: 'edit.merge',
+            dissolve: 'edit.dissolve',
+            fill: 'edit.fill',
+            bridge: 'edit.bridge',
+            delete: 'edit.delete',
+            translate: 'edit.translate',
+            mark_seam: 'edit.markSeam',
+            separate: 'edit.separate',
+          };
+          const method = methodMap[act];
+          if (!method) throw new Error(`Unknown edit action '${args.action}'.`);
+          const payload = { ...opts };
+          if (aid) payload.agentId = aid;
+          const mClean = String(args.mode || '').trim();
+          if (mClean) {
+            if (act === 'select' && !('selectionMode' in payload)) payload.selectionMode = mClean;
+            else if ((act === 'merge' || act === 'delete') && !('mode' in payload)) payload.mode = mClean;
+          }
+          commandPayload = { action: 'agent', method, args: [payload] };
+        }
+        break;
+      }
+      case 'studio_modifier_control': {
+        const act = String(args.action || 'list').trim().toLowerCase();
+        if (args.params !== undefined && args.params !== null && !isPlainObject(args.params)) {
+          throw new Error('params must be a JSON object.');
+        }
+        const pObj = args.params || {};
+        const aid = String(args.agent_id || '').trim() ? requireAgentIdArg(args.agent_id, 'agent_id') : '';
+        if (act === 'types') {
+          commandPayload = { action: 'agent', method: 'modifier.types', args: [] };
+        } else {
+          if (!aid) throw new Error(`agent_id is required for modifier '${act}'.`);
+          if (act === 'list') {
+            commandPayload = { action: 'agent', method: 'modifier.list', args: [aid] };
+          } else if (act === 'add') {
+            const mtype = String(args.modifier_type || '').trim();
+            if (!mtype) throw new Error('modifier_type is required for modifier add.');
+            commandPayload = { action: 'agent', method: 'modifier.add', args: [aid, mtype, pObj] };
+          } else if (act === 'update') {
+            if (args.index_or_id === undefined || args.index_or_id === null) throw new Error('index_or_id is required for modifier update.');
+            commandPayload = { action: 'agent', method: 'modifier.update', args: [aid, args.index_or_id, pObj] };
+          } else if (act === 'remove') {
+            if (args.index_or_id === undefined || args.index_or_id === null) throw new Error('index_or_id is required for modifier remove.');
+            commandPayload = { action: 'agent', method: 'modifier.remove', args: [aid, args.index_or_id] };
+          } else if (act === 'toggle') {
+            if (args.index_or_id === undefined || args.index_or_id === null) throw new Error('index_or_id is required for modifier toggle.');
+            const toggleArgs = args.enabled === undefined || args.enabled === null
+              ? [aid, args.index_or_id]
+              : [aid, args.index_or_id, Boolean(args.enabled)];
+            commandPayload = { action: 'agent', method: 'modifier.toggle', args: toggleArgs };
+          } else if (act === 'reorder') {
+            if (args.index_or_id === undefined || args.index_or_id === null || args.to_index === undefined || args.to_index === null) {
+              throw new Error('index_or_id and to_index are required for modifier reorder.');
+            }
+            if (typeof args.to_index !== 'number' || !Number.isInteger(args.to_index)) {
+              throw new Error('to_index must be a finite integer.');
+            }
+            commandPayload = { action: 'agent', method: 'modifier.reorder', args: [aid, args.index_or_id, args.to_index] };
+          } else if (act === 'bake') {
+            commandPayload = { action: 'agent', method: 'modifier.bake', args: [aid, args.index_or_id ?? null] };
+          } else if (act === 'evaluate') {
+            commandPayload = { action: 'agent', method: 'modifier.evaluate', args: [aid, pObj] };
+          } else {
+            throw new Error(`Unknown modifier action '${args.action}'.`);
+          }
+        }
+        break;
+      }
+      case 'studio_cad_control': {
+        const act = String(args.action || 'status').trim().toLowerCase();
+        if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+          throw new Error('options must be a JSON object.');
+        }
+        const opts = args.options || {};
+        const aid = String(args.agent_id || '').trim() ? requireAgentIdArg(args.agent_id, 'agent_id') : '';
+        if (act === 'status') {
+          commandPayload = { action: 'agent', method: 'cad.status', args: [] };
+        } else {
+          const methodMap = {
+            primitive: 'cad.primitive',
+            boolean: 'cad.boolean',
+            fillet: 'cad.fillet',
+            chamfer: 'cad.chamfer',
+            extrude: 'cad.extrude',
+            revolve: 'cad.revolve',
+            shell: 'cad.shell',
+            inspect: 'cad.inspect',
+            heal: 'cad.heal',
+            import_step: 'cad.importStep',
+            import_brep: 'cad.importBrep',
+            import_iges: 'cad.importIges',
+            export_step: 'cad.exportStep',
+          };
+          const method = methodMap[act];
+          if (!method) throw new Error(`Unknown CAD action '${args.action}'.`);
+          const payload = { ...opts };
+          if (aid) {
+            if (act === 'boolean' && !('targetId' in payload)) payload.targetId = aid;
+            else if (!('agentId' in payload)) payload.agentId = aid;
+          }
+          commandPayload = { action: 'agent', method, args: [payload] };
+        }
+        break;
+      }
+      case 'studio_decal_project': {
+        const aid = requireAgentIdArg(args.mesh_agent_id, 'mesh_agent_id');
+        const tid = String(args.texture_id || '').trim();
+        if (!tid) throw new Error('texture_id must be a non-empty string.');
+        if (!Array.isArray(args.position) || args.position.length !== 3) throw new Error('position must be a 3-number list.');
+        if (!Array.isArray(args.normal) || args.normal.length !== 3) throw new Error('normal must be a 3-number list.');
+        if (typeof args.size !== 'number' && !Array.isArray(args.size)) throw new Error('size must be a number or number list.');
+        if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+          throw new Error('options must be a JSON object.');
+        }
+        const opts = args.options || {};
+        commandPayload = {
+          action: 'agent',
+          method: 'decal.project',
+          args: [{ ...opts, meshAgentId: aid, textureId: tid, position: args.position, normal: args.normal, size: args.size }],
+        };
         break;
       }
       default:

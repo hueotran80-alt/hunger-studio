@@ -90,6 +90,7 @@ export const MCP_CORE_PROBES = [
   defineProbe({
     id: 'RED-03b',
     phase: '4.5A',
+    expectRed: false,
     category: 'capability_gap',
     expectedFailureMatch: /agent\.uv\.unwrap.*xatlas|E_UNSUPPORTED/,
     run: () => withDomStubs(async () => {

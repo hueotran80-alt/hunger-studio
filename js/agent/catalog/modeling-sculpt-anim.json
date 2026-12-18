@@ -47,20 +47,24 @@
   {
     "name": "studio_uv_unwrap",
     "domain": "uv",
-    "description": "Inspect, unwrap, project, or pack UVs for a mesh (smart, cube, pack, or list).",
+    "description": "Inspect, diagnose, unwrap (xatlas, lscm, conformal, smart, cube), project, transform, or pack UVs for a mesh.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "agent_id": { "type": "string", "description": "Mesh agentId" },
-        "method": { "type": "string", "description": "UV operation (smart, cube, pack, list)", "default": "smart" },
+        "method": { "type": "string", "description": "UV operation (xatlas, lscm, conformal, smart, cube, pack, list, diagnose, project, transform)", "default": "smart" },
         "options": { "type": "object", "description": "UV operation options", "default": {} }
       },
       "required": ["agent_id"]
     },
-    "target": { "kind": "agent", "methods": ["uv.list", "uv.pack", "uv.project", "uv.unwrap"], "readOnlyMethods": ["uv.list"] },
+    "target": {
+      "kind": "agent",
+      "methods": ["uv.list", "uv.diagnose", "uv.pack", "uv.project", "uv.transform", "uv.unwrap"],
+      "readOnlyMethods": ["uv.list", "uv.diagnose"]
+    },
     "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
     "timeout": { "defaultMs": 60000, "maxMs": 120000 },
-    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_UNSUPPORTED", "E_TIMEOUT", "E_CANCELLED"] }
   },
   {
     "name": "studio_physics_control",
@@ -166,5 +170,113 @@
     "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": true },
     "timeout": { "defaultMs": 90000, "maxMs": 120000 },
     "resultContract": { "contentKind": "image+text", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_edit_control",
+    "domain": "modeling",
+    "description": "Control Half-Edge Edit Mode (status, enter, exit, set_mode, select, extrude, inset, bevel, subdivide, loop_cut, merge, dissolve, fill, bridge, delete, translate, mark_seam, separate).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["status", "enter", "exit", "set_mode", "select", "extrude", "inset", "bevel", "subdivide", "loop_cut", "merge", "dissolve", "fill", "bridge", "delete", "translate", "mark_seam", "separate"],
+          "default": "status"
+        },
+        "agent_id": { "type": "string", "default": "" },
+        "mode": { "type": "string", "default": "" },
+        "options": { "type": "object", "additionalProperties": true }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "target": {
+      "kind": "agent",
+      "methods": ["edit.status", "edit.enter", "edit.exit", "edit.setMode", "edit.select", "edit.extrude", "edit.inset", "edit.bevel", "edit.subdivide", "edit.loopCut", "edit.merge", "edit.dissolve", "edit.fill", "edit.bridge", "edit.delete", "edit.translate", "edit.markSeam", "edit.separate"],
+      "readOnlyMethods": ["edit.status"]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 30000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_modifier_control",
+    "domain": "modeling",
+    "description": "Manage non-destructive Modifier Stack (types, list, add, update, remove, toggle, reorder, bake, evaluate) including Manifold-3D Boolean and OpenSubdiv.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["types", "list", "add", "update", "remove", "toggle", "reorder", "bake", "evaluate"],
+          "default": "list"
+        },
+        "agent_id": { "type": "string", "default": "" },
+        "modifier_type": { "type": "string", "default": "" },
+        "index_or_id": { "type": ["integer", "string", "null"] },
+        "to_index": { "type": ["integer", "null"] },
+        "enabled": { "type": ["boolean", "null"] },
+        "params": { "type": "object", "additionalProperties": true }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "target": {
+      "kind": "agent",
+      "methods": ["modifier.types", "modifier.list", "modifier.add", "modifier.update", "modifier.remove", "modifier.toggle", "modifier.reorder", "modifier.bake", "modifier.evaluate"],
+      "readOnlyMethods": ["modifier.types", "modifier.list", "modifier.evaluate"]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TOO_LARGE", "E_MODIFIER_OP", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_cad_control",
+    "domain": "cad",
+    "description": "Run exact B-Rep Engineering CAD operations in the isolated LGPL-2.1 OpenCASCADE Worker (status, primitive, boolean, fillet, chamfer, extrude, revolve, shell, inspect, heal, import_step, import_brep, import_iges, export_step).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["status", "primitive", "boolean", "fillet", "chamfer", "extrude", "revolve", "shell", "inspect", "heal", "import_step", "import_brep", "import_iges", "export_step"],
+          "default": "status"
+        },
+        "agent_id": { "type": "string", "default": "" },
+        "options": { "type": "object", "additionalProperties": true }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "target": {
+      "kind": "agent",
+      "methods": ["cad.status", "cad.primitive", "cad.boolean", "cad.fillet", "cad.chamfer", "cad.extrude", "cad.revolve", "cad.shell", "cad.inspect", "cad.heal", "cad.importStep", "cad.importBrep", "cad.importIges", "cad.exportStep"],
+      "readOnlyMethods": ["cad.status", "cad.inspect", "cad.exportStep"]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 90000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_CAD_OP", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_decal_project",
+    "domain": "uv",
+    "description": "Project or bake an image decal onto a target mesh surface.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mesh_agent_id": { "type": "string", "description": "Target mesh agentId" },
+        "texture_id": { "type": "string", "description": "Registered texture ID" },
+        "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "size": { "type": ["number", "array"] },
+        "options": { "type": "object", "additionalProperties": true }
+      },
+      "required": ["mesh_agent_id", "texture_id", "position", "normal", "size"],
+      "additionalProperties": false
+    },
+    "target": { "kind": "agent", "methods": ["decal.project"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 45000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_UNSUPPORTED", "E_TIMEOUT", "E_CANCELLED"] }
   }
 ]

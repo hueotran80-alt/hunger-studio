@@ -28,7 +28,7 @@ async function test(name, fn) {
   }
 }
 
-await test('Catalog JSON chunks stay <= 500 lines and contain exact 30 valid unique tools', () => {
+await test('Catalog JSON chunks stay <= 500 lines and contain exact 34 valid unique tools', () => {
   const dir = path.join(ROOT, 'js/agent/catalog');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
   assert.deepEqual(files, ['agent-policies.json', 'core.json', 'material-render.json', 'modeling-sculpt-anim.json']);
@@ -36,9 +36,9 @@ await test('Catalog JSON chunks stay <= 500 lines and contain exact 30 valid uni
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
     assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
   }
-  assert.equal(MCP_CATALOG.length, 30);
-  assert.equal(MCP_TOOL_MAP.size, 30);
-  assert.equal(MCP_TOOLS.length, 30);
+  assert.equal(MCP_CATALOG.length, 34);
+  assert.equal(MCP_TOOL_MAP.size, 34);
+  assert.equal(MCP_TOOLS.length, 34);
   assert.deepEqual(MCP_TOOLS.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
   assert.deepEqual(toMcpToolDefinitions().map((t) => t.name), MCP_CATALOG.map((t) => t.name));
 });
@@ -82,6 +82,13 @@ await test('Mapped agent methods in catalog exist in AgentManifest and resolve c
   assert.equal(getPolicyByAgentMethod('history.clear')?.destructive, true);
   assert.equal(getPolicyByAgentMethod('sculpt.diagnose')?.readOnly, true);
   assert.equal(getPolicyByAgentMethod('sculpt.voxelRemesh')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('uv.diagnose')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('edit.status')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('edit.extrude')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('modifier.types')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('modifier.add')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('cad.inspect')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('cad.fillet')?.readOnly, false);
 });
 
 await test('Negative controls: duplicate ID, bad txMode, timeout > 120000, missing target throw', () => {

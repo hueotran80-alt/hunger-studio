@@ -902,7 +902,7 @@ def studio_animation_control(
 
 @mcp.tool()
 def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None) -> str:
-    """Inspect, unwrap, or pack UVs for a mesh ('smart', 'cube', 'pack', or 'list')."""
+    """Inspect, diagnose, unwrap (xatlas, lscm, conformal, smart, cube), project, transform, or pack UVs for a mesh."""
     try:
         aid = _validate_agent_id(agent_id, "agent_id")
         opts = _require_object({} if options is None else options, "options")
@@ -911,8 +911,14 @@ def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None)
     m = str(method or "smart").strip().lower()
     if m == "list":
         return studio_agent_call("uv.list", [aid])
+    if m == "diagnose":
+        return studio_agent_call("uv.diagnose", [aid, opts])
     if m == "pack":
         return studio_agent_call("uv.pack", [aid, opts])
+    if m == "project":
+        return studio_agent_call("uv.project", [aid, opts])
+    if m == "transform":
+        return studio_agent_call("uv.transform", [aid, opts])
     unwrap_opts = {**opts, "method": m}
     return studio_agent_call("uv.unwrap", [aid, unwrap_opts])
 
@@ -1162,6 +1168,198 @@ def studio_inspect_visual(
     if b64:
         return _make_image_response(b64, meta)
     return json.dumps(meta, ensure_ascii=False)
+
+
+_EDIT_ACTION_METHODS = {
+    "select": "edit.select",
+    "extrude": "edit.extrude",
+    "inset": "edit.inset",
+    "bevel": "edit.bevel",
+    "subdivide": "edit.subdivide",
+    "loop_cut": "edit.loopCut",
+    "merge": "edit.merge",
+    "dissolve": "edit.dissolve",
+    "fill": "edit.fill",
+    "bridge": "edit.bridge",
+    "delete": "edit.delete",
+    "translate": "edit.translate",
+    "mark_seam": "edit.markSeam",
+    "separate": "edit.separate",
+}
+
+_CAD_ACTION_METHODS = {
+    "primitive": "cad.primitive",
+    "boolean": "cad.boolean",
+    "fillet": "cad.fillet",
+    "chamfer": "cad.chamfer",
+    "extrude": "cad.extrude",
+    "revolve": "cad.revolve",
+    "shell": "cad.shell",
+    "inspect": "cad.inspect",
+    "heal": "cad.heal",
+    "import_step": "cad.importStep",
+    "import_brep": "cad.importBrep",
+    "import_iges": "cad.importIges",
+    "export_step": "cad.exportStep",
+}
+
+
+@mcp.tool()
+def studio_edit_control(
+    action: str = "status",
+    agent_id: str = "",
+    mode: str = "",
+    options: dict = None,
+) -> str:
+    """Control Half-Edge Edit Mode (status, enter, exit, set_mode, select, extrude, inset, bevel, subdivide, loop_cut, merge, dissolve, fill, bridge, delete, translate, mark_seam, separate)."""
+    act = str(action or "status").strip().lower()
+    try:
+        opts = _require_object({} if options is None else options, "options")
+        aid = _validate_agent_id(agent_id, "agent_id") if str(agent_id or "").strip() else ""
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "status":
+        return studio_agent_call("edit.status", [])
+    if act == "enter":
+        if not aid:
+            return _json_error("E_INVALID_ARG", "agent_id is required for edit enter.")
+        return studio_agent_call("edit.enter", [aid])
+    if act == "exit":
+        return studio_agent_call("edit.exit", [])
+    if act == "set_mode":
+        m = str(mode or opts.get("mode") or "").strip().lower()
+        if not m:
+            return _json_error("E_INVALID_ARG", "mode is required for edit set_mode.")
+        return studio_agent_call("edit.setMode", [m])
+    method = _EDIT_ACTION_METHODS.get(act)
+    if not method:
+        return _json_error("E_INVALID_ARG", f"Unknown edit action '{action}'.")
+    payload = dict(opts)
+    if aid:
+        payload["agentId"] = aid
+    m_clean = str(mode or "").strip()
+    if m_clean:
+        if act == "select" and "selectionMode" not in payload:
+            payload["selectionMode"] = m_clean
+        elif act in ("merge", "delete") and "mode" not in payload:
+            payload["mode"] = m_clean
+    return studio_agent_call(method, [payload])
+
+
+@mcp.tool()
+def studio_modifier_control(
+    action: str = "list",
+    agent_id: str = "",
+    modifier_type: str = "",
+    index_or_id=None,
+    to_index: int = None,
+    enabled: bool = None,
+    params: dict = None,
+) -> str:
+    """Manage non-destructive Modifier Stack (types, list, add, update, remove, toggle, reorder, bake, evaluate)."""
+    act = str(action or "list").strip().lower()
+    try:
+        p_obj = _require_object({} if params is None else params, "params")
+        aid = _validate_agent_id(agent_id, "agent_id") if str(agent_id or "").strip() else ""
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "types":
+        return studio_agent_call("modifier.types", [])
+    if not aid:
+        return _json_error("E_INVALID_ARG", f"agent_id is required for modifier '{act}'.")
+    if act == "list":
+        return studio_agent_call("modifier.list", [aid])
+    if act == "add":
+        mtype = str(modifier_type or "").strip()
+        if not mtype:
+            return _json_error("E_INVALID_ARG", "modifier_type is required for modifier add.")
+        return studio_agent_call("modifier.add", [aid, mtype, p_obj])
+    if act == "update":
+        if index_or_id is None:
+            return _json_error("E_INVALID_ARG", "index_or_id is required for modifier update.")
+        return studio_agent_call("modifier.update", [aid, index_or_id, p_obj])
+    if act == "remove":
+        if index_or_id is None:
+            return _json_error("E_INVALID_ARG", "index_or_id is required for modifier remove.")
+        return studio_agent_call("modifier.remove", [aid, index_or_id])
+    if act == "toggle":
+        if index_or_id is None:
+            return _json_error("E_INVALID_ARG", "index_or_id is required for modifier toggle.")
+        args = [aid, index_or_id] if enabled is None else [aid, index_or_id, bool(enabled)]
+        return studio_agent_call("modifier.toggle", args)
+    if act == "reorder":
+        if index_or_id is None or to_index is None:
+            return _json_error("E_INVALID_ARG", "index_or_id and to_index are required for modifier reorder.")
+        if isinstance(to_index, bool) or not isinstance(to_index, int):
+            return _json_error("E_INVALID_ARG", "to_index must be a finite integer.")
+        return studio_agent_call("modifier.reorder", [aid, index_or_id, to_index])
+    if act == "bake":
+        return studio_agent_call("modifier.bake", [aid, index_or_id])
+    if act == "evaluate":
+        return studio_agent_call("modifier.evaluate", [aid, p_obj])
+    return _json_error("E_INVALID_ARG", f"Unknown modifier action '{action}'.")
+
+
+@mcp.tool()
+def studio_cad_control(
+    action: str = "status",
+    agent_id: str = "",
+    options: dict = None,
+) -> str:
+    """Run exact B-Rep Engineering CAD operations in the isolated LGPL-2.1 OpenCASCADE Worker."""
+    act = str(action or "status").strip().lower()
+    try:
+        opts = _require_object({} if options is None else options, "options")
+        aid = _validate_agent_id(agent_id, "agent_id") if str(agent_id or "").strip() else ""
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "status":
+        return studio_agent_call("cad.status", [])
+    method = _CAD_ACTION_METHODS.get(act)
+    if not method:
+        return _json_error("E_INVALID_ARG", f"Unknown CAD action '{action}'.")
+    payload = dict(opts)
+    if aid:
+        if act == "boolean" and "targetId" not in payload:
+            payload["targetId"] = aid
+        elif "agentId" not in payload:
+            payload["agentId"] = aid
+    return studio_agent_call(method, [payload])
+
+
+@mcp.tool()
+def studio_decal_project(
+    mesh_agent_id: str,
+    texture_id: str,
+    position: list,
+    normal: list,
+    size,
+    options: dict = None,
+) -> str:
+    """Project or bake an image decal onto a target mesh surface."""
+    try:
+        aid = _validate_agent_id(mesh_agent_id, "mesh_agent_id")
+        tid = str(texture_id or "").strip()
+        if not tid:
+            raise ValueError("texture_id must be a non-empty string.")
+        if not isinstance(position, list) or len(position) != 3:
+            raise ValueError("position must be a 3-number list.")
+        if not isinstance(normal, list) or len(normal) != 3:
+            raise ValueError("normal must be a 3-number list.")
+        if isinstance(size, bool) or not isinstance(size, (int, float, list)):
+            raise ValueError("size must be a number or number list.")
+        opts = _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    payload = {
+        **opts,
+        "meshAgentId": aid,
+        "textureId": tid,
+        "position": position,
+        "normal": normal,
+        "size": size,
+    }
+    return studio_agent_call("decal.project", [payload])
 
 def _apply_shared_catalog_schemas() -> None:
     """Bind shared JSON catalog inputSchemas (plus explicit localOnlyProperties) to FastMCP tools."""

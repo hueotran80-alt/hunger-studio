@@ -8,7 +8,9 @@ import { normalizeTxMode, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSyn
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-  'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT', 'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
+  'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
+  'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT',
+  'E_CAD_OP', 'E_MODIFIER_OP'
 ]);
 
 export class AgentError extends Error {
@@ -273,6 +275,7 @@ function captureGeometry(g, deepCopies) {
     attrs, index: g.index || null, morph,
     groups: JSON.stringify(g.groups || []),
     drawRange: [g.drawRange.start, g.drawRange.count],
+    uvSeams: Array.isArray(g.userData?._uvSeams) ? JSON.stringify(g.userData._uvSeams) : null,
     copies: null
   };
   if (deepCopies) {
@@ -305,6 +308,10 @@ function captureNode(o, sm) {
     shadow: [o.castShadow, o.receiveShadow],
     registered: !!(o.userData?.id && sm.objects.get(o.userData.id) === o),
     tags: o.userData?.tags ? JSON.stringify(o.userData.tags) : null,
+    modifierStack: Array.isArray(o.userData?.modifierStack) ? JSON.stringify(o.userData.modifierStack) : null,
+    baseGeometry: o.userData?.baseGeometry || null,
+    stackRevision: typeof o.userData?.stackRevision === 'number' ? o.userData.stackRevision : null,
+    cadMeta: o.userData?.cadMeta ? JSON.stringify(o.userData.cadMeta) : null,
     extra: null
   };
   if (o.isLight) {
@@ -329,7 +336,8 @@ function nodeEqual(a, b) {
     sameArr(a.s, b.s) && a.visible === b.visible && a.name === b.name && a.material === b.material &&
     a.origMaterial === b.origMaterial && a.geometry === b.geometry && a.locked === b.locked &&
     sameArr(a.morph, b.morph) && sameArr(a.shadow, b.shadow) && a.registered === b.registered &&
-    a.tags === b.tags && JSON.stringify(a.extra) === JSON.stringify(b.extra);
+    a.tags === b.tags && a.modifierStack === b.modifierStack && a.baseGeometry === b.baseGeometry &&
+    a.stackRevision === b.stackRevision && a.cadMeta === b.cadMeta && JSON.stringify(a.extra) === JSON.stringify(b.extra);
 }
 
 function materialEqual(a, b) {
@@ -427,7 +435,7 @@ export class SceneSnapshotter {
 
     before.geos.forEach((b, g) => {
       const a = now.geos.get(g) || captureGeometry(g, null);
-      let changed = b.index !== a.index || b.groups !== a.groups || !sameArr(b.drawRange, a.drawRange);
+      let changed = b.index !== a.index || b.groups !== a.groups || !sameArr(b.drawRange, a.drawRange) || b.uvSeams !== a.uvSeams;
       const names = new Set([...Object.keys(b.attrs), ...Object.keys(a.attrs)]);
       names.forEach(n => { if (b.attrs[n] !== a.attrs[n]) changed = true; });
       const mk = new Set([...Object.keys(b.morph), ...Object.keys(a.morph)]);
@@ -545,6 +553,14 @@ export class SceneSnapshotter {
         else delete o.userData.__originalMaterial;
         o.userData.locked = t.locked;
         if (t.tags) o.userData.tags = JSON.parse(t.tags); else delete o.userData.tags;
+        if (t.modifierStack !== null && t.modifierStack !== undefined) o.userData.modifierStack = JSON.parse(t.modifierStack);
+        else delete o.userData.modifierStack;
+        if (t.baseGeometry) o.userData.baseGeometry = t.baseGeometry;
+        else delete o.userData.baseGeometry;
+        if (t.stackRevision !== null && t.stackRevision !== undefined) o.userData.stackRevision = t.stackRevision;
+        else delete o.userData.stackRevision;
+        if (t.cadMeta !== null && t.cadMeta !== undefined) o.userData.cadMeta = JSON.parse(t.cadMeta);
+        else delete o.userData.cadMeta;
       }
       if (t.geometry && o.geometry !== t.geometry) o.geometry = t.geometry;
       if (t.morph && o.morphTargetInfluences) t.morph.forEach((v, i) => { o.morphTargetInfluences[i] = v; });
@@ -596,6 +612,10 @@ export class SceneSnapshotter {
       Object.entries(t.morph).forEach(([k, arr]) => { g.morphAttributes[k] = [...arr]; });
       g.groups = JSON.parse(t.groups);
       g.setDrawRange(t.drawRange[0], t.drawRange[1]);
+      if (g.userData) {
+        if (t.uvSeams !== null && t.uvSeams !== undefined) g.userData._uvSeams = JSON.parse(t.uvSeams);
+        else delete g.userData._uvSeams;
+      }
       if (t.copies) {
         t.copies.forEach((copy, attr) => {
           if (attr.array && attr.array.length === copy.length) attr.array.set(copy);
