@@ -3817,14 +3817,17 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             res = bridge_hub.send_and_wait(payload, timeout=timeout)
             return self._send_json(200 if res.get("success") else 500, res)
 
-        # REST API: Generate 3D Model via Copilot
+        # REST API: Generate 3D Model via Copilot (temporarily disabled until Track 4.11)
         if path == '/api/generate':
-            prompt = body.get("prompt", "")
-            t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=105.0)
-            t_ms = max(1, int(round(t_s * 1000)))
-            req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
-            res = bridge_hub.send_and_wait({"action": "generate", "prompt": prompt, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}, timeout=t_s)
-            return self._send_json(200 if res.get("success") else 500, res)
+            return self._send_json(503, {
+                "success": False,
+                "ok": False,
+                "code": "E_DISABLED",
+                "error": {
+                    "code": "E_DISABLED",
+                    "message": "studio_generate_3d / /api/generate is temporarily disabled (E_DISABLED) until Track 4.11 Unified Generative Pipeline.",
+                },
+            })
 
         if path == '/api/export/cancel':
             req_id = body.get("requestId")

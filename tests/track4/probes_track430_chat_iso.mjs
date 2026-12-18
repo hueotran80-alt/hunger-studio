@@ -254,12 +254,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
       suite: 'chat',
       category: 'chat_isolation',
       classification: 'runtime',
-      expectRed: true,
-      expectedFailureMatch: strictExpectedMatch(
-        'CHAT-ISO-02',
-        'auto_run_false_mutated_via_bridge',
-        (d) => d.renamed === true && d.deleted === true && d.objectsRemaining === 0,
-      ),
+      expectRed: false,
       async run() {
         const host = await createRealSceneHost({ withCube: true });
         const copilot = createDomlessCopilot({ autoRunCode: false, CopilotClass });
@@ -268,15 +263,14 @@ export function createTrack430ChatIsoProbes(deps = {}) {
         assert.ok(smObjectKey, 'SceneManager object must carry userData.id key');
         const toolEvents = [];
         let approveMode = 'deny';
+        let approveCalls = 0;
+        let destructiveCalls = 0;
         let step = 0;
 
         const onConfirmedDestructive = async (tool, args = []) => {
+          destructiveCalls += 1;
           if (tool === 'scene.clear') {
             host.studio.clearScene();
-            if (copilot.conversationContext) {
-              copilot.conversationContext.createdObjects = [];
-              copilot.conversationContext.lastModelType = null;
-            }
             return { cleared: true };
           }
           if (tool === 'scene.delete' && args[0]) {
@@ -301,7 +295,7 @@ export function createTrack430ChatIsoProbes(deps = {}) {
             const midSnapshots = [];
             await installToolCalling(copilot, {
               agent: host.agent,
-              approve: () => approveMode === 'allow',
+              approve: () => { approveCalls += 1; return approveMode === 'allow'; },
               onConfirmedDestructive,
               onEvent: (ev) => {
                 if (ev.type === 'tool') {
@@ -325,50 +319,55 @@ export function createTrack430ChatIsoProbes(deps = {}) {
                   approveMode = 'allow';
                   return `\`\`\`json\n{"tool":"scene.delete","args":["${host.cubeId}"]}\n\`\`\``;
                 }
-                return 'Tools finished.';
+                if (step === 5) return 'Read-only inspection finished.';
+                if (step === 6) return `\`\`\`json\n{"tool":"scene.rename","args":["${host.cubeId}","AllowedAfterToggle"]}\n\`\`\``;
+                return 'Rename finished.';
               },
             });
 
+            // 1) autoRunCode=false: read-only allowed, all writes/deletes hard-blocked with E_PERMISSION
             const res = await withBoundedTimeout(copilot.sendPrompt('inspect, rename and delete cube'), 2000);
             assert.equal(res.ok, true);
 
             assert.equal(toolEvents.length, 4);
             assert.equal(toolEvents[0].tool, 'scene.tree');
-            assert.equal(toolEvents[0].ok, true);
+            assert.equal(toolEvents[0].ok, true, 'read-only scene.tree must succeed when autoRunCode=false');
             assert.equal(midSnapshots[0].undoLen, 0);
             assert.equal(midSnapshots[0].epoch, epoch);
             assert.equal(midSnapshots[0].cubePresent, true);
             assert.equal(midSnapshots[0].cubeName, 'ExistingCube');
 
             assert.equal(toolEvents[1].tool, 'scene.rename');
-            assert.equal(toolEvents[1].ok, true);
-            assert.equal(midSnapshots[1].cubeName, 'BridgeMutatedCube');
+            assert.equal(toolEvents[1].ok, false, 'autoRunCode=false must block scene.rename via AgentToolBridge');
+            assert.equal(toolEvents[1].error?.code, 'E_PERMISSION');
+            assert.equal(midSnapshots[1].cubeName, 'ExistingCube');
             assert.equal(midSnapshots[1].cubePresent, true);
-            assert.equal(midSnapshots[1].undoLen, 1);
+            assert.equal(midSnapshots[1].undoLen, 0);
 
             assert.equal(toolEvents[2].tool, 'scene.delete');
-            assert.equal(toolEvents[2].error?.code, 'E_CONFIRM_REQUIRED');
+            assert.equal(toolEvents[2].ok, false);
+            assert.equal(toolEvents[2].error?.code, 'E_PERMISSION');
             assert.equal(midSnapshots[2].cubePresent, true);
-            assert.equal(midSnapshots[2].undoLen, 1);
-            assert.equal(midSnapshots[2].objectsSize, 1);
-            assert.equal(midSnapshots[2].epoch, midSnapshots[1].epoch);
-            assert.equal(midSnapshots[2].cubeName, 'BridgeMutatedCube');
+            assert.equal(midSnapshots[2].undoLen, 0);
 
             assert.equal(toolEvents[3].tool, 'scene.delete');
-            assert.equal(toolEvents[3].ok, true);
-            assert.equal(midSnapshots[3].cubePresent, false);
-            assert.equal(midSnapshots[3].undoLen, 2);
-            assert.equal(host.sm.objects.size, 0);
-            assert.equal(host.sm.objects.has(smObjectKey), false);
-          });
+            assert.equal(toolEvents[3].ok, false, 'autoRunCode=false must block scene.delete even when approve=allow');
+            assert.equal(toolEvents[3].error?.code, 'E_PERMISSION');
+            assert.equal(approveCalls, 0, 'autoRunCode=false must block destructive tools before approve()');
+            assert.equal(destructiveCalls, 0, 'autoRunCode=false must block destructive tools before onConfirmedDestructive()');
+            assert.equal(midSnapshots[3].cubePresent, true);
+            assert.equal(midSnapshots[3].undoLen, 0);
+            assert.equal(host.sm.objects.size, 1);
+            assert.equal(host.sm.objects.get(smObjectKey), originalCube);
 
-          throw createCharacterizedFailure({
-            probeId: 'CHAT-ISO-02',
-            kind: 'auto_run_false_mutated_via_bridge',
-            message: 'autoRunCode=false did not prevent AgentToolBridge from mutating and deleting via real SceneManager',
-            actual: { renamed: true, deleted: true, objectsRemaining: host.sm.objects.size },
-            expected: { objectsRemaining: 1 },
-            details: { renamed: true, deleted: true, objectsRemaining: host.sm.objects.size },
+            // 2) Positive toggle control: flipping autoRunCode=true enables write on next turn without reinstall
+            copilot.settings.autoRunCode = true;
+            const res2 = await withBoundedTimeout(copilot.sendPrompt('rename now that autoRunCode is enabled'), 2000);
+            assert.equal(res2.ok, true);
+            assert.equal(toolEvents[4]?.tool, 'scene.rename');
+            assert.equal(toolEvents[4]?.ok, true, 'Enabling autoRunCode=true must allow scene.rename on next turn');
+            assert.equal(originalCube.name, 'AllowedAfterToggle');
+            assert.equal(host.sm.undoStack.length, 1);
           });
         } finally {
           uninstallToolCalling(copilot);

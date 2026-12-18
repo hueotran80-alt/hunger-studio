@@ -27,6 +27,11 @@
 import { stripThinkingTags } from './scene-digest.js';
 import { createBridgeStreamTransport } from './bridge-stream-transport.js';
 import { acquireSceneWriteLease } from '../core/mutation-guard.js';
+import {
+  resolveCopilotExecutionPolicy,
+  isToolAllowedUnderPolicy,
+  filterCatalogForExecutionPolicy,
+} from './execution-policy.js';
 
 export const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete']);
 export const TOOL_RESULT_PREFIX = 'TOOL_RESULT';
@@ -470,13 +475,21 @@ export function createAgentExecutor(agent, options = {}) {
 
   const validateStatic = (call) => validateToolCallStatic(call, defs, { maxArgBytes, resolve });
 
-  const execute = async ({ tool, args } = {}, { signal = null } = {}) => {
+  const execute = async ({ tool, args } = {}, { signal = null, readOnly = false, execPolicy = null } = {}) => {
     const toolId = String(tool || '');
     const def = defs.get(toolId);
     const callArgs = Array.isArray(args) ? args : [];
     const staticErr = validateStatic({ tool: toolId, args: callArgs });
     if (staticErr) return fail(toolId, staticErr.code, staticErr.message);
     if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
+
+    const effectivePolicy = execPolicy || (readOnly ? resolveCopilotExecutionPolicy(null, { readOnly: true }) : null);
+    if (effectivePolicy?.readOnly) {
+      const decision = isToolAllowedUnderPolicy(toolId, effectivePolicy, def);
+      if (!decision.allowed) {
+        return fail(toolId, decision.code || 'E_PERMISSION', decision.message);
+      }
+    }
 
     const destructive = Boolean(def && def.requiresConfirm) || DESTRUCTIVE_TOOLS.includes(toolId);
     if (destructive) {
@@ -512,6 +525,7 @@ export function createAgentExecutor(agent, options = {}) {
               signal,
               toolId,
               ownerToken: Symbol(`bridge:${toolId}`),
+              readOnly: Boolean(effectivePolicy?.readOnly),
             });
           }
           return fn(...callArgs);
@@ -623,23 +637,30 @@ export function createConfirmedDestructiveHandler({ sceneManager, studio, aiCopi
 /* -------------------------------------------------------------------------- */
 
 export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
-  return [
+  const lines = [
     '',
     '=== 3. AGENT TOOL PROTOCOL (JSON tools — ONLY when needed) ===',
     '- Visible scene objects are already in LIVE SCENE DIGEST. Answer scene summary questions directly from it (use scene.tree / scene.info ONLY if agentId, bones, or material/UV details are needed).',
-    '- To CREATE, EDIT, or CLEAR objects (`studio.addCube`, `studio.clearScene()`), prefer replying with ONE ```javascript``` block instead of JSON tools. NEVER say "Đã thêm/xoá" without a ```javascript``` block or JSON tool call.',
+  ];
+  if (catalog?.readOnly) {
+    lines.push('- [READ-ONLY MODE] autoRunCode is disabled: ONLY read-only inspection tools are allowed; scene writes, deletions, exports, and code execution are forbidden.');
+  } else {
+    lines.push('- To CREATE, EDIT, or CLEAR objects (`studio.addCube`, `studio.clearScene()`), prefer replying with ONE ```javascript``` block instead of JSON tools. NEVER say "Đã thêm/xoá" without a ```javascript``` block or JSON tool call.');
+  }
+  lines.push(
     '- When a tool call IS needed, output ONLY ONE ```json``` block (`maxSteps=' + maxSteps + '`), e.g.: ```json\n{"tool":"scene.tree","args":[{"compact":true}]}\n```',
     '',
     'Available tools:',
-    catalog.text || '(none)'
-  ].join('\n');
+    catalog.text || '(none)',
+  );
+  return lines.join('\n');
 }
 
 /**
  * Vòng lặp model ↔ tool. `chat(messages)` trả về text thô của model.
  * @returns {Promise<{text:string, steps:number, toolCalls:object[], observations:object[], error?:string}>}
  */
-function validateToolCallBatch(calls, defs, maxArgBytes = DEFAULT_MAX_ARGS_BYTES, validateStatic = null) {
+function validateToolCallBatch(calls, defs, maxArgBytes = DEFAULT_MAX_ARGS_BYTES, validateStatic = null, execPolicy = null) {
   const seenIds = new Set();
   for (const call of calls) {
     const toolId = String(call?.tool || '');
@@ -652,6 +673,12 @@ function validateToolCallBatch(calls, defs, maxArgBytes = DEFAULT_MAX_ARGS_BYTES
     }
     if (!toolId || (toolId === 'exec' && !(defs instanceof Map && defs.has('exec')))) {
       return { code: 'E_TOOL_BATCH_INVALID', message: `Công cụ "${toolId}" không thuộc danh sách được phép trong batch.` };
+    }
+    if (execPolicy?.readOnly) {
+      const decision = isToolAllowedUnderPolicy(toolId, execPolicy, defs instanceof Map ? defs.get(toolId) : null);
+      if (!decision.allowed) {
+        return { code: decision.code || 'E_PERMISSION', message: decision.message };
+      }
     }
     const staticErr = typeof validateStatic === 'function'
       ? validateStatic(call)
@@ -674,6 +701,7 @@ export async function runToolLoop({
   streamHooks = null,
   strictBatchValidation = false,
   maxArgBytes = DEFAULT_MAX_ARGS_BYTES,
+  execPolicy = null,
 }) {
   if (typeof chat !== 'function') throw new Error('runToolLoop: chat() là bắt buộc.');
   if (!executor || typeof executor.execute !== 'function') throw new Error('runToolLoop: executor là bắt buộc.');
@@ -758,7 +786,7 @@ export async function runToolLoop({
     }
     const calls = extracted;
     if (strictBatchValidation && calls.length > 1) {
-      const batchErr = validateToolCallBatch(calls, catalog?.defs, maxArgBytes, executor.validateStatic);
+      const batchErr = validateToolCallBatch(calls, catalog?.defs, maxArgBytes, executor.validateStatic, execPolicy);
       if (batchErr) {
         throw Object.assign(new Error(batchErr.message), {
           code: batchErr.code, category: 'validation', retryableSafe: false,
@@ -851,6 +879,12 @@ export async function installToolCalling(copilot, options = {}) {
     const turnPlan = callOpts?.turnPlan || copilot._activeTurnPlan || null;
     const turn = callOpts?.turn || turnPlan?.turn || null;
     const lockedProvider = turnPlan?.provider || provider;
+    const execPolicy = callOpts?.execPolicy || turnPlan?.execPolicy || resolveCopilotExecutionPolicy(copilot, callOpts);
+    const turnCatalog = filterCatalogForExecutionPolicy(catalog, execPolicy, (allowedDefs) => buildToolCatalog(allowedDefs, {
+      ...options,
+      allowExec: false,
+      exclude: [...(options.exclude || []), 'exec'],
+    }));
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
       ? copilot._buildOpenAIMessages(userPrompt, images)
       : [{ role: 'system', content: '' }, { role: 'user', content: String(userPrompt) }];
@@ -859,7 +893,18 @@ export async function installToolCalling(copilot, options = {}) {
     const guardedExecutor = {
       execute: async (call, execOpts = null) => {
         if (turnPlan) turnPlan.toolDispatched = true;
-        return await executor.execute(call, execOpts || undefined);
+        if (execPolicy?.readOnly) {
+          const toolId = String(call?.tool || '');
+          const decision = isToolAllowedUnderPolicy(toolId, execPolicy, catalog.defs.get(toolId));
+          if (!decision.allowed) {
+            return fail(toolId, decision.code || 'E_PERMISSION', decision.message);
+          }
+        }
+        return await executor.execute(call, {
+          ...(execOpts && typeof execOpts === 'object' ? execOpts : {}),
+          readOnly: execPolicy.readOnly,
+          execPolicy,
+        });
       },
       validateStatic: executor.validateStatic,
     };
@@ -873,7 +918,7 @@ export async function installToolCalling(copilot, options = {}) {
     const loop = await runToolLoop({
       chat: (messages, stepOpts) => transport(messages, lockedProvider, turnPlan, { ...stepOpts, signal, turn }),
       messages: baseMessages,
-      catalog,
+      catalog: turnCatalog,
       executor: guardedExecutor,
       maxSteps,
       onEvent: guardedOnEvent,
@@ -881,6 +926,7 @@ export async function installToolCalling(copilot, options = {}) {
       streamHooks,
       strictBatchValidation: true,
       maxArgBytes: Number.isFinite(options.maxArgBytes) ? options.maxArgBytes : DEFAULT_MAX_ARGS_BYTES,
+      execPolicy,
     });
 
     if (loop.error === 'E_MAX_STEPS') {

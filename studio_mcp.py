@@ -116,8 +116,26 @@ def get_tool_timeout_ms(name_or_method: str, requested_ms=None) -> int:
 _export_context = ContextVar("export_context", default=None)
 
 
+_STUDIO_GENERATE_3D_DISABLED_PAYLOAD = {
+    "ok": False,
+    "success": False,
+    "code": "E_DISABLED",
+    "error": {
+        "code": "E_DISABLED",
+        "message": "studio_generate_3d is temporarily disabled (E_DISABLED) until Track 4.11 Unified Generative Pipeline.",
+    },
+}
+
+
 class _StudioMCPServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
+        if name == "studio_generate_3d":
+            from mcp.types import CallToolResult
+            return CallToolResult(
+                content=[TextContent(type="text", text=json.dumps(_STUDIO_GENERATE_3D_DISABLED_PAYLOAD))],
+                isError=True,
+                structuredContent=None,
+            )
         if name != "studio_export_model":
             return await super().call_tool(name, arguments, context)
 
@@ -424,19 +442,10 @@ def studio_execute_dsl(code: str) -> str:
 @mcp.tool()
 def studio_generate_3d(prompt: str) -> str:
     """
-    Command the AI Copilot to reason and dynamically generate a 3D model in the Web Blender Studio
-    from a natural language description (e.g., 'Thiết kế phi thuyền trinh sát không gian có động cơ phản lực').
-    Supports multi-turn context (e.g., 'đổi màu cánh sang đỏ', 'thêm 2 tháp canh').
+    [DISABLED: E_DISABLED until Track 4.11] Temporarily disabled natural-language 3D generation endpoint.
     """
-    t_ms = get_tool_timeout_ms("studio_generate_3d")
-    res = _request("/api/generate", {"prompt": prompt, "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
-    if res.get("success"):
-        out = f"AI Copilot Result:\n{res.get('explanation')}\n"
-        if res.get("code"):
-            out += f"\nGenerated Code:\n```javascript\n{res.get('code')}\n```\n"
-        out += f"\nTotal scene objects: {res.get('objectsCount')}"
-        return out
-    return f"Generation Error: {res.get('error')}"
+    _ = prompt
+    return json.dumps(_STUDIO_GENERATE_3D_DISABLED_PAYLOAD)
 
 @mcp.tool()
 def studio_get_scene() -> str:

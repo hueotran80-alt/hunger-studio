@@ -247,6 +247,7 @@ export function createTrack431a2RetryTurnProbes(deps = {}) {
             }, async (srv) => {
               const { copilot, cleanup } = await setupCopilot('bridged', deps, { provider: 'openai', agent });
               try {
+                copilot.settings.autoRunCode = true;
                 copilot.settings.allowAutoFailover = true;
                 copilot.serverCapabilities = { openai: true, gemini: true, custom: false };
                 const out = await copilot.sendPrompt('Tạo cái bàn');
