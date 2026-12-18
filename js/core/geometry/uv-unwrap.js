@@ -573,7 +573,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
   const uOut = new Float64Array(V);
   const vOut = new Float64Array(V);
 
-  if (V < 3 || localTris.length === 0) return { u: uOut, v: vOut, usedUserPins: false };
+  if (V < 3 || localTris.length === 0) return { u: uOut, v: vOut, usedUserPins: false, accelBackend: 'js' };
 
   // Special fast exact flattening for single-triangle islands
   if (localTris.length === 1) {
@@ -590,7 +590,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
     uOut[a] = 0; vOut[a] = 0;
     uOut[b] = L1; vOut[b] = 0;
     uOut[c] = e2.dot(t1); vOut[c] = e2.dot(t2);
-    return { u: uOut, v: vOut, usedUserPins: false };
+    return { u: uOut, v: vOut, usedUserPins: false, accelBackend: 'js' };
   }
 
   // Collect pinned vertices per-island, distinguishing seam-split corners when cluster keys exist
@@ -658,7 +658,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
     }
   }
 
-  if (freeVertCount === 0) return { u: uOut, v: vOut, usedUserPins };
+  if (freeVertCount === 0) return { u: uOut, v: vOut, usedUserPins, accelBackend: 'js' };
 
   if (isMeshKernelReady() && !forceJsSolver) {
     const localPos = new Float32Array(V * 3);
@@ -683,7 +683,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
       flatTris[t * 3 + 2] = tri[2];
     }
     const wasmSolved = solveLSCMIslandInWasm(localPos, flatTris, pinFlags, pinUvs, usedUserPins);
-    if (wasmSolved) return wasmSolved;
+    if (wasmSolved) return { ...wasmSolved, accelBackend: 'rust-wasm' };
   }
 
   const dim = freeVertCount * 2;
@@ -858,7 +858,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
     }
   }
 
-  return { u: uOut, v: vOut, usedUserPins };
+  return { u: uOut, v: vOut, usedUserPins, accelBackend: 'js' };
 }
 
 // ============================================================================
@@ -1204,11 +1204,16 @@ export function unwrapMeshLSCM(geometry, options = {}) {
       padding: marginPx,
       rotateCharts: options.rotate !== false,
     });
+    xatlasGeom.userData = { ...(xatlasGeom.userData || {}), _lscmAccelBackend: 'xatlas-wasm' };
     return xatlasGeom;
   }
 
   const topo = extractWeldedTopology(geometry, options.seamKeys, 180);
-  if (topo.triCount === 0) return geometry.clone();
+  if (topo.triCount === 0) {
+    const emptyClone = geometry.clone();
+    emptyClone.userData = { ...(emptyClone.userData || {}), _lscmAccelBackend: 'js' };
+    return emptyClone;
+  }
 
   const margin = Number(options.margin ?? 0.02);
   const cornerUVs = new Float32Array(topo.triCount * 6);
@@ -1217,6 +1222,9 @@ export function unwrapMeshLSCM(geometry, options = {}) {
   // Map global triangle index -> sequential index inside cornerUVs
   const solvedIslands = [];
   let anyPinnedIsland = false;
+  let wasmIslandCount = 0;
+  let jsIslandCount = 0;
+  let smartFallbackCount = 0;
 
   for (const triList of topo.islands) {
     const islandMeta = buildIslandLocalMesh(topo, triList);
@@ -1251,7 +1259,9 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     }
 
     if (islandMeta.hasBoundary || islandPinMatches >= 2) {
-      const { u, v, usedUserPins } = solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, Boolean(options.forceJsSolver));
+      const { u, v, usedUserPins, accelBackend } = solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, Boolean(options.forceJsSolver));
+      if (accelBackend === 'rust-wasm') wasmIslandCount += 1;
+      else jsIslandCount += 1;
       if (usedUserPins) anyPinnedIsland = true;
       for (const t of triList) {
         const [l0, l1, l2] = islandMeta.triLocalByGlobal.get(t);
@@ -1262,9 +1272,10 @@ export function unwrapMeshLSCM(geometry, options = {}) {
         cornerUVs[t * 6 + 4] = u[l2];
         cornerUVs[t * 6 + 5] = v[l2];
       }
-      solvedIslands.push({ triList, mode: 'lscm', pinned: usedUserPins });
+      solvedIslands.push({ triList, mode: 'lscm', pinned: usedUserPins, accelBackend });
     } else {
       // Closed seamless island: split into planar clusters via Smart UV angle threshold
+      smartFallbackCount += 1;
       const subTopo = extractIslandSmartClusters(topo, triList, 66);
       for (const cluster of subTopo) {
         const triUVs = projectIslandPlanar(topo, cluster);
@@ -1291,6 +1302,10 @@ export function unwrapMeshLSCM(geometry, options = {}) {
       averageScale: options.averageScale !== false
     });
   }
+  const actualAccelBackend = wasmIslandCount > 0 && jsIslandCount === 0 && smartFallbackCount === 0
+    ? 'rust-wasm'
+    : (wasmIslandCount > 0 ? 'mixed' : 'js');
+  rebuilt.userData = { ...(rebuilt.userData || {}), _lscmAccelBackend: actualAccelBackend };
   return rebuilt;
 }
 

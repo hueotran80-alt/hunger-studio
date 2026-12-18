@@ -211,7 +211,28 @@ function computeRelativeToolMatrix(targetMesh, toolMesh) {
   return { matrixB: matrix, affineB: affine };
 }
 
-async function commitNewCadMesh(ctx, reqCtx, toolId, geometry, input = {}, meta = {}) {
+function isDescendantOf(node, ancestor) {
+  let cur = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parent || null;
+  }
+  return false;
+}
+
+function applyTransformOverrides(mesh, input = {}) {
+  if (Array.isArray(input.position) && input.position.length === 3) {
+    mesh.position.set(Number(input.position[0]) || 0, Number(input.position[1]) || 0, Number(input.position[2]) || 0);
+  }
+  if (Array.isArray(input.rotation) && input.rotation.length === 3) {
+    mesh.rotation.set(Number(input.rotation[0]) || 0, Number(input.rotation[1]) || 0, Number(input.rotation[2]) || 0);
+  }
+  if (Array.isArray(input.scale) && input.scale.length === 3) {
+    mesh.scale.set(Number(input.scale[0]) || 1, Number(input.scale[1]) || 1, Number(input.scale[2]) || 1);
+  }
+}
+
+async function commitNewCadMesh(ctx, reqCtx, toolId, geometry, input = {}, meta = {}, commitOpts = {}) {
   let material = null;
   let committed = false;
   try {
@@ -221,13 +242,41 @@ async function commitNewCadMesh(ctx, reqCtx, toolId, geometry, input = {}, meta 
     mesh.name = String(input.name || meta.defaultName || 'CAD_Solid');
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    if (Array.isArray(input.position) && input.position.length === 3) {
-      mesh.position.set(Number(input.position[0]) || 0, Number(input.position[1]) || 0, Number(input.position[2]) || 0);
+
+    const inheritFrom = commitOpts.inheritTransformFrom || null;
+    const removeObj = commitOpts.removeObject || null;
+    const hasTransformOverride = Array.isArray(input.position)
+      || Array.isArray(input.rotation)
+      || Array.isArray(input.scale);
+
+    let targetParent = null;
+    if (inheritFrom) {
+      inheritFrom.updateWorldMatrix(true, false);
+      const origParent = inheritFrom.parent || null;
+      const rootContainer = ctx.sceneManager?.rootContainer || null;
+      const parentIsRemoved = Boolean(removeObj && origParent && isDescendantOf(origParent, removeObj));
+      if (!hasTransformOverride && !parentIsRemoved && origParent) {
+        targetParent = origParent === rootContainer ? null : origParent;
+        mesh.position.copy(inheritFrom.position);
+        mesh.quaternion.copy(inheritFrom.quaternion);
+        mesh.scale.copy(inheritFrom.scale);
+      } else {
+        targetParent = null;
+        inheritFrom.matrixWorld.decompose(mesh.position, mesh.quaternion, mesh.scale);
+        applyTransformOverrides(mesh, input);
+      }
+    } else {
+      applyTransformOverrides(mesh, input);
     }
+    mesh.updateMatrix();
+
     mesh.userData.cadMeta = { ...meta, updatedAt: Date.now() };
     const result = await reqCtx.mutate(toolId, () => {
-      ctx.sceneManager.addObject(mesh, null, false, false);
+      ctx.sceneManager.addObject(mesh, targetParent, false, false);
       const agentId = ctx.ids.assign(mesh);
+      if (removeObj) {
+        ctx.sceneManager.removeObject(removeObj, false, false);
+      }
       ctx.changed();
       return summarizeMeshGeometry(mesh, agentId, meta.extra || {});
     }, { txMode: 'deep' });
@@ -336,11 +385,15 @@ export function createCadTools(ctx) {
       }
       const replaceTarget = input.replaceTarget !== false;
       const removeTool = Boolean(input.removeTool);
+      const shouldRemoveTool = removeTool && toolMesh !== targetMesh;
       if (!replaceTarget) {
         return commitNewCadMesh(ctx, reqCtx, 'cad.boolean', geometry, input, {
           defaultName: `${targetMesh.name}_${op}`,
           lastOp: `boolean:${op}`,
-          extra: { op, targetId, toolId: toolIdArg },
+          extra: { op, targetId, toolId: toolIdArg, removedTool: shouldRemoveTool },
+        }, {
+          inheritTransformFrom: targetMesh,
+          removeObject: shouldRemoveTool ? toolMesh : null,
         });
       }
       let committed = false;
@@ -349,11 +402,11 @@ export function createCadTools(ctx) {
         const result = await reqCtx.mutate('cad.boolean', () => {
           targetMesh.geometry = geometry;
           targetMesh.userData.cadMeta = { ...(targetMesh.userData.cadMeta || {}), lastOp: `boolean:${op}`, updatedAt: Date.now() };
-          if (removeTool && toolMesh !== targetMesh) {
-            ctx.sceneManager.removeObject(toolMesh);
+          if (shouldRemoveTool) {
+            ctx.sceneManager.removeObject(toolMesh, false, false);
           }
           ctx.changed();
-          return summarizeMeshGeometry(targetMesh, targetId, { op, targetId, toolId: toolIdArg, removedTool: removeTool });
+          return summarizeMeshGeometry(targetMesh, targetId, { op, targetId, toolId: toolIdArg, removedTool: shouldRemoveTool });
         }, { txMode: 'deep' });
         committed = true;
         return result;

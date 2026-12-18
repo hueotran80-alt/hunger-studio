@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Track 4.5A Causal Mutation Gate (14 independent ESM mutations).
+ * Track 4.5A Causal Mutation Gate (15 independent ESM mutations).
  * Verifies exact causal FAIL (rejecting survivor, 0-hit, TypeError/ERROR crash).
  */
 import assert from 'node:assert/strict';
@@ -15,19 +15,22 @@ const MUTATABLE_SUFFIXES = Object.freeze([
   '/js/agent/agent-uv-decal.js',
   '/js/agent/agent-edit.js',
   '/js/core/cad-occt-client.js',
+  '/js/core/geometry/uv-unwrap.js',
   '/js/workers/cad-occt-worker.js',
   '/cloudflare/mcp-endpoint.js',
 ]);
 
 async function load45aMutatedDeps(importMut) {
-  const [apiMod, cadClientMod, mcpMod] = await Promise.all([
+  const [apiMod, cadClientMod, uvUnwrapMod, mcpMod] = await Promise.all([
     importMut('js/agent/agent-api.js'),
     importMut('js/core/cad-occt-client.js'),
+    importMut('js/core/geometry/uv-unwrap.js'),
     importMut('cloudflare/mcp-endpoint.js'),
   ]);
   return {
     createAgent: apiMod.createAgent,
     terminateOcctWorker: cadClientMod.terminateOcctWorker,
+    unwrapMeshLSCM: uvUnwrapMod.unwrapMeshLSCM,
     workerImport: () => importMut('js/workers/cad-occt-worker.js'),
     invokeEdgeMcp: async (toolName, args = {}) => {
       const dispatched = [];
@@ -118,6 +121,10 @@ const MUTATIONS = [
   esm('M-45A-14', 'js/agent/agent-uv-decal.js', 'RUST-PERF-01', /uv\.selectRegion must use rust-wasm backend/,
     /if \(!forceJs && !region\.forceJs && wasmDescriptor && isMeshKernelReady\(\)\) \{/,
     (hit) => `if ((${hit}, false) && !forceJs && !region.forceJs && wasmDescriptor && isMeshKernelReady()) {`),
+
+  esm('M-45A-15', 'js/core/geometry/uv-unwrap.js', 'UV-01', /LSCM must run through rust-wasm solver/,
+    /if \(wasmSolved\) return \{ \.\.\.wasmSolved, accelBackend: 'rust-wasm' \};/,
+    (hit) => `if ((${hit}, false) && wasmSolved) return { ...wasmSolved, accelBackend: 'rust-wasm' };`),
 ];
 
 async function runSingleProbe(targetId, deps = {}) {

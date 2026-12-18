@@ -12,8 +12,6 @@ import {
   unwrapMeshLSCM,
   computeUVStretch,
   countFlippedUVTriangles,
-  extractUVIslandsFromGeometry,
-  averageIslandsScaleInPlace,
 } from '../core/geometry/uv-unwrap.js';
 import {
   initMeshKernel,
@@ -258,6 +256,100 @@ function chartBounds(chart, uv, faces) {
   chart.height = chart.max[1] - chart.min[1];
 }
 
+function extractEdgeAdjacentUVIslands(posAttr, uvAttr, index) {
+  const triCount = index ? Math.floor(index.count / 3) : Math.floor(posAttr.count / 3);
+  if (triCount === 0) return [];
+  const parent = new Int32Array(triCount);
+  for (let t = 0; t < triCount; t++) parent[t] = t;
+  const find = (x) => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    while (parent[x] !== r) {
+      const next = parent[x];
+      parent[x] = r;
+      x = next;
+    }
+    return r;
+  };
+  const edgeOwner = new Map();
+  const keyOf = (vi) => (
+    `${Math.round(posAttr.getX(vi) * 1e4)},${Math.round(posAttr.getY(vi) * 1e4)},${Math.round(posAttr.getZ(vi) * 1e4)}|`
+    + `${Math.round(uvAttr.getX(vi) * 1e4)},${Math.round(uvAttr.getY(vi) * 1e4)}`
+  );
+  for (let t = 0; t < triCount; t++) {
+    const i0 = index ? index.getX(t * 3) : t * 3;
+    const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+    const k0 = keyOf(i0);
+    const k1 = keyOf(i1);
+    const k2 = keyOf(i2);
+    const pairs = [[k0, k1], [k1, k2], [k2, k0]];
+    for (let e = 0; e < 3; e++) {
+      const [ka, kb] = pairs[e];
+      if (ka === kb) continue;
+      const ek = ka < kb ? `${ka}#${kb}` : `${kb}#${ka}`;
+      const prev = edgeOwner.get(ek);
+      if (prev !== undefined) {
+        const ra = find(t);
+        const rb = find(prev);
+        if (ra !== rb) parent[rb] = ra;
+      } else {
+        edgeOwner.set(ek, t);
+      }
+    }
+  }
+  const byRoot = new Map();
+  for (let t = 0; t < triCount; t++) {
+    const r = find(t);
+    let list = byRoot.get(r);
+    if (!list) {
+      list = [];
+      byRoot.set(r, list);
+    }
+    list.push(t);
+  }
+  return Array.from(byRoot.values(), (tris) => ({ tris }));
+}
+
+function equalizeChartTexelDensity(charts, uv, faces) {
+  if (charts.length <= 1) return;
+  let totalArea3 = 0;
+  let totalArea2 = 0;
+  const stats = charts.map((chart) => {
+    let area3 = 0;
+    let area2 = 0;
+    const verts = new Set();
+    for (const faceIdx of chart.faces) {
+      const f = faces[faceIdx];
+      area3 += 0.5 * f.areaNormal.length();
+      const [i0, i1, i2] = f.indices;
+      verts.add(i0);
+      verts.add(i1);
+      verts.add(i2);
+      const u0 = uv.getX(i0), v0 = uv.getY(i0);
+      const u1 = uv.getX(i1), v1 = uv.getY(i1);
+      const u2 = uv.getX(i2), v2 = uv.getY(i2);
+      area2 += 0.5 * Math.abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0));
+    }
+    totalArea3 += area3;
+    totalArea2 += area2;
+    return { area3, area2, verts };
+  });
+  if (totalArea3 <= 1e-12 || totalArea2 <= 1e-12) return;
+  const targetRatio = totalArea2 / totalArea3;
+  for (const st of stats) {
+    if (st.area3 <= 1e-12 || st.area2 <= 1e-12) continue;
+    const ratio = st.area2 / st.area3;
+    const factor = Math.min(20, Math.max(0.05, Math.sqrt(targetRatio / ratio)));
+    if (Math.abs(factor - 1) > 1e-6) {
+      for (const vi of st.verts) {
+        uv.setXY(vi, uv.getX(vi) * factor, uv.getY(vi) * factor);
+      }
+    }
+  }
+  uv.needsUpdate = true;
+}
+
 function shelfPack(charts, uv, faces, margin, rotate) {
   number(margin, 'margin', 0, 0.49);
   if (typeof rotate !== 'boolean') invalid('rotate must be a boolean.');
@@ -361,7 +453,7 @@ export function diagnoseUvGeometry(geometry, channel = 0, textureResolution = 10
   const angleScores = computeUVStretch(tmpGeom, 'angle');
   const areaScores = computeUVStretch(tmpGeom, 'area');
   const flippedTriangles = countFlippedUVTriangles(tmpGeom);
-  const islandsList = extractUVIslandsFromGeometry(tmpGeom);
+  const islandsList = extractEdgeAdjacentUVIslands(posAttr, uvAttr, geometry.index);
   const triCount = angleScores.length;
 
   let minU = Infinity;
@@ -1047,13 +1139,17 @@ export function createUvDecalTools(ctx) {
         }
         try {
           reqCtx.assertActive();
+          const lscmAccelBackend = outGeom.userData?._lscmAccelBackend || 'js';
+          if (outGeom.userData && '_lscmAccelBackend' in outGeom.userData) {
+            delete outGeom.userData._lscmAccelBackend;
+          }
           remapChannelFromUv0(outGeom, channel, hadOrigUv0);
           const quality = diagnoseUvGeometry(outGeom, channel, textureResolution, { forceJs });
           return await commitUVGeometry(reqCtx, 'uv.unwrap', id, mesh, outGeom, channel, {
             method,
             charts: quality.islands,
             margin,
-            accelBackend: (!forceJs && isMeshKernelReady()) ? 'rust-wasm' : 'js',
+            accelBackend: lscmAccelBackend,
             quality,
           });
         } catch (err) {
@@ -1210,26 +1306,15 @@ export function createUvDecalTools(ctx) {
           }
         }
 
-        // Exact JS fallback
+        // Exact JS fallback (matches Rust mesh_kernel_uv_pack edge-adjacent charts + texel equalization)
         const faces = facesOf(geometry);
         const attribute = new THREE.Float32BufferAttribute(new Float32Array(source.count * 2), 2);
         for (let i = 0; i < source.count; i++) attribute.setXY(i, source.getX(i), source.getY(i));
         geometry.setAttribute(channelName(channel), attribute);
-        if (averageScale) {
-          if (channel === 0) {
-            averageIslandsScaleInPlace(geometry);
-          } else {
-            const origUv0 = geometry.getAttribute('uv') || null;
-            geometry.setAttribute('uv', attribute);
-            try {
-              averageIslandsScaleInPlace(geometry);
-            } finally {
-              if (origUv0) geometry.setAttribute('uv', origUv0);
-              else geometry.deleteAttribute('uv');
-            }
-          }
-        }
         const charts = growCharts(faces, adjacency(faces, attribute), () => true);
+        if (averageScale) {
+          equalizeChartTexelDensity(charts, attribute, faces);
+        }
         const packed = shelfPack(charts, attribute, faces, margin, rotate);
         const quality = diagnoseUvGeometry(geometry, channel, textureResolution, { forceJs });
         return await commitUVGeometry(reqCtx, 'uv.pack', id, mesh, geometry, channel, {

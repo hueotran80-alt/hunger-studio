@@ -10,10 +10,12 @@ import * as THREE from 'three';
 
 import { createAgent as defaultCreateAgent } from '../js/agent/agent-api.js';
 import { AgentError } from '../js/agent/agent-core.js';
+import { SceneManager } from '../js/core/scene-manager.js';
 import { CommandRegistry } from '../js/core/command-registry.js';
 import { syncAgentToolsToRegistry } from '../js/agent/agent-registry-sync.js';
 import { terminateOcctWorker as defaultTerminateOcctWorker } from '../js/core/cad-occt-client.js';
 import { initMeshKernel } from '../js/core/mesh-kernel-bridge.js';
+import { unwrapMeshLSCM as defaultUnwrapMeshLSCM } from '../js/core/geometry/uv-unwrap.js';
 import {
   withDomStubs,
   makeSceneFixture,
@@ -89,6 +91,7 @@ export function createTrack45aProbes(deps = {}) {
   const invokeEdgeMcp = deps.invokeEdgeMcp || defaultInvokeEdgeMcp;
   const workerImport = deps.workerImport || null;
   const terminateOcctWorker = deps.terminateOcctWorker || defaultTerminateOcctWorker;
+  const unwrapMeshLSCM = deps.unwrapMeshLSCM || defaultUnwrapMeshLSCM;
 
   return [
     {
@@ -141,15 +144,100 @@ export function createTrack45aProbes(deps = {}) {
           assert.deepEqual(selWasm.data.faceIndices, selJs.data.faceIndices, 'Spatial selection Rust vs JS exact parity');
           assert.ok(selWasm.data.faceCount > 100, `Expected >100 matching top-hemisphere faces, got ${selWasm.data.faceCount}`);
 
-          // 3. uv.pack Rust vs JS parity on box
-          const boxMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
-          boxMesh.name = 'PackBox';
-          fx.sm.addObject(boxMesh);
-          const boxId = (await agent.scene.find({ name: 'PackBox' })).data[0].agentId;
-          const packRes = await agent.uv.pack(boxId, { margin: 0.02, rotate: true, averageScale: true });
-          assert.equal(packRes.ok, true, `uv.pack failed: ${JSON.stringify(packRes)}`);
-          assert.equal(packRes.data.accelBackend, 'rust-wasm', 'uv.pack must use rust-wasm backend');
-          assert.ok(packRes.data.charts >= 1);
+          // 3. uv.pack Rust vs forceJs parity + geometric invariants on non-uniform BoxGeometry(1, 2, 3)
+          const boxRust = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 3), new THREE.MeshStandardMaterial());
+          boxRust.name = 'PackBoxRust';
+          const boxJs = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 3), new THREE.MeshStandardMaterial());
+          boxJs.name = 'PackBoxJs';
+          fx.sm.addObject(boxRust);
+          fx.sm.addObject(boxJs);
+          const boxRustId = (await agent.scene.find({ name: 'PackBoxRust' })).data[0].agentId;
+          const boxJsId = (await agent.scene.find({ name: 'PackBoxJs' })).data[0].agentId;
+
+          // Raw BoxGeometry(1,2,3) uv.diagnose parity (edge-adjacent islands must both report 6, not 3)
+          const rawDiagRust = await agent.uv.diagnose(boxRustId, { textureResolution: 1024, forceJs: false });
+          const rawDiagJs = await agent.uv.diagnose(boxJsId, { textureResolution: 1024, forceJs: true });
+          assert.equal(rawDiagRust.data.islands, 6, `Raw Box(1,2,3) Rust islands expected 6, got ${rawDiagRust.data.islands}`);
+          assert.equal(rawDiagJs.data.islands, 6, `Raw Box(1,2,3) JS islands expected 6, got ${rawDiagJs.data.islands}`);
+          assert.ok(Math.abs(rawDiagRust.data.texelDensity.minPxPerUnit - rawDiagJs.data.texelDensity.minPxPerUnit) < 0.5,
+            `Raw Box(1,2,3) minPxPerUnit Rust=${rawDiagRust.data.texelDensity.minPxPerUnit} vs JS=${rawDiagJs.data.texelDensity.minPxPerUnit}`);
+
+          const packRust = await agent.uv.pack(boxRustId, { margin: 0.02, rotate: true, averageScale: true, forceJs: false });
+          const packJs = await agent.uv.pack(boxJsId, { margin: 0.02, rotate: true, averageScale: true, forceJs: true });
+          assert.equal(packRust.ok, true, `uv.pack(rust) failed: ${JSON.stringify(packRust)}`);
+          assert.equal(packJs.ok, true, `uv.pack(js) failed: ${JSON.stringify(packJs)}`);
+          assert.equal(packRust.data.accelBackend, 'rust-wasm', 'uv.pack must use rust-wasm backend');
+          assert.equal(packJs.data.accelBackend, 'js');
+          assert.equal(packRust.data.charts, 6);
+          assert.equal(packJs.data.charts, 6);
+
+          // Exact UV coordinate parity + geometric invariants (overlap, margin, utilization, texel density)
+          const uvRust = boxRust.geometry.getAttribute('uv');
+          const uvJs = boxJs.geometry.getAttribute('uv');
+          assert.equal(uvRust.count, uvJs.count);
+          let maxPackUvDiff = 0;
+          for (let i = 0; i < uvRust.count; i++) {
+            maxPackUvDiff = Math.max(
+              maxPackUvDiff,
+              Math.abs(uvRust.getX(i) - uvJs.getX(i)),
+              Math.abs(uvRust.getY(i) - uvJs.getY(i)),
+            );
+          }
+          assert.ok(maxPackUvDiff < 1e-4, `uv.pack Rust vs forceJs max UV diff too high: ${maxPackUvDiff}`);
+          for (const [label, res, uvAttr] of [['rust', packRust.data, uvRust], ['js', packJs.data, uvJs]]) {
+            assert.equal(res.quality.flippedTriangles, 0, `${label} uv.pack must not flip triangles`);
+            assert.equal(res.quality.outOfBoundsCount, 0, `${label} uv.pack must stay in [0,1]`);
+            assert.ok(res.quality.areaStretch.max < 1e-4, `${label} averageScale areaStretch too high: ${res.quality.areaStretch.max}`);
+            const td = res.quality.texelDensity;
+            assert.ok((td.maxPxPerUnit - td.minPxPerUnit) / Math.max(1e-6, td.meanPxPerUnit) < 1e-3,
+              `${label} texelDensity not equalized: min=${td.minPxPerUnit}, max=${td.maxPxPerUnit}`);
+            const faceBoxes = [];
+            for (let f = 0; f < 6; f++) {
+              let minU = Infinity, minV = Infinity, maxU = -Infinity, maxV = -Infinity;
+              for (let k = f * 6; k < f * 6 + 6; k++) {
+                minU = Math.min(minU, uvAttr.getX(k));
+                minV = Math.min(minV, uvAttr.getY(k));
+                maxU = Math.max(maxU, uvAttr.getX(k));
+                maxV = Math.max(maxV, uvAttr.getY(k));
+              }
+              assert.ok(minU >= 0.02 - 1e-5 && minV >= 0.02 - 1e-5 && maxU <= 0.98 + 1e-5 && maxV <= 0.98 + 1e-5,
+                `${label} face ${f} violates border margin 0.02: [${minU},${minV},${maxU},${maxV}]`);
+              faceBoxes.push({ minU, minV, maxU, maxV });
+            }
+            for (let a = 0; a < faceBoxes.length; a++) {
+              for (let b = a + 1; b < faceBoxes.length; b++) {
+                const A = faceBoxes[a], B = faceBoxes[b];
+                const sepU = Math.max(A.minU - B.maxU, B.minU - A.maxU);
+                const sepV = Math.max(A.minV - B.maxV, B.minV - A.maxV);
+                const sep = Math.max(sepU, sepV);
+                assert.ok(sep >= 0.04 - 1e-4, `${label} charts ${a} & ${b} overlap or violate 2*margin (sep=${sep})`);
+              }
+            }
+          }
+          assert.ok(Math.abs(packRust.data.quality.utilization - packJs.data.quality.utilization) < 1e-4,
+            `uv.pack utilization parity: rust=${packRust.data.quality.utilization} vs js=${packJs.data.quality.utilization}`);
+
+          // 4. LSCM Rust vs forceJs direct solver parity on open curved surface
+          const openSphere = new THREE.SphereGeometry(1.5, 16, 12, 0, Math.PI * 1.5, 0.2, Math.PI * 0.7);
+          const lscmRustGeom = unwrapMeshLSCM(openSphere, { solver: 'lscm', forceJsSolver: false, pack: false });
+          const lscmJsGeom = unwrapMeshLSCM(openSphere, { solver: 'lscm', forceJsSolver: true, pack: false });
+          assert.equal(lscmRustGeom.userData._lscmAccelBackend, 'rust-wasm', 'LSCM open mesh must report rust-wasm backend');
+          assert.equal(lscmJsGeom.userData._lscmAccelBackend, 'js', 'LSCM forceJs must report js backend');
+          const luvR = lscmRustGeom.getAttribute('uv');
+          const luvJ = lscmJsGeom.getAttribute('uv');
+          assert.equal(luvR.count, luvJ.count);
+          let maxLscmDiff = 0;
+          for (let i = 0; i < luvR.count; i++) {
+            maxLscmDiff = Math.max(
+              maxLscmDiff,
+              Math.abs(luvR.getX(i) - luvJ.getX(i)),
+              Math.abs(luvR.getY(i) - luvJ.getY(i)),
+            );
+          }
+          assert.ok(maxLscmDiff < 1e-4, `LSCM Rust vs forceJs max UV diff too high: ${maxLscmDiff}`);
+          lscmRustGeom.dispose();
+          lscmJsGeom.dispose();
+          openSphere.dispose();
 
           console.log(
             `   [RUST-PERF-01] 19.8k-tri UV diagnose: Rust=${wasmDiagMs.toFixed(2)}ms vs JS=${jsDiagMs.toFixed(2)}ms (${(jsDiagMs / Math.max(0.05, wasmDiagMs)).toFixed(1)}x) | Spatial select: Rust=${wasmSelMs.toFixed(2)}ms vs JS=${jsSelMs.toFixed(2)}ms (${(jsSelMs / Math.max(0.05, wasmSelMs)).toFixed(1)}x)`,
@@ -498,6 +586,140 @@ export function createTrack45aProbes(deps = {}) {
             assert.equal(stepIn.ok, true, `cad.importStep failed: ${JSON.stringify(stepIn)}`);
             assert.equal(stepIn.data.hasBrep, true);
 
+            // 10b. Real SceneManager + Real OCCT: cad.boolean replaceTarget:false inherits world transform
+            // (including parent/rotation/scale), honors removeTool:true, and Undo/Redo in 1 atomic step
+            const realScene = new THREE.Scene();
+            const realSm = new SceneManager(realScene);
+            const realApp = {
+              sceneManager: realSm,
+              engine: fx.engine,
+              cameraManager: fx.cm,
+              currentShadingMode: 'solid',
+            };
+            const realAgent = await createAgent(realApp);
+
+            // Repro A: Box A 2x2x2 at [10,0,0], Box B 2x2x2 at [11,0,0], cut with replaceTarget:false & removeTool:true
+            const repA = await realAgent.cad.primitive({ primitive: 'box', width: 2, height: 2, depth: 2, position: [10, 0, 0], name: 'RepBoxA' });
+            const repB = await realAgent.cad.primitive({ primitive: 'box', width: 2, height: 2, depth: 2, position: [11, 0, 0], name: 'RepBoxB' });
+            const repBMesh = [...realSm.objects.values()].find((o) => o.name === 'RepBoxB');
+            const realUndoBefore = realSm.undoStack.length;
+
+            const repCut = await realAgent.cad.boolean({
+              targetId: repA.data.agentId,
+              toolId: repB.data.agentId,
+              op: 'cut',
+              replaceTarget: false,
+              removeTool: true,
+              name: 'RepCutResult',
+            });
+            assert.equal(repCut.ok, true, `cad.boolean replaceTarget:false failed: ${JSON.stringify(repCut)}`);
+            assert.equal(repCut.data.removedTool, true, 'replaceTarget:false with removeTool:true must report removedTool=true');
+            const repInsp = await realAgent.cad.inspect({ agentId: repCut.data.agentId });
+            assert.ok(Math.abs(repInsp.data.volume - 4.0) < 0.05, `Expected cut volume ~4.0, got ${repInsp.data.volume}`);
+            const repResultMesh = [...realSm.objects.values()].find((o) => o.name === 'RepCutResult');
+            assert.ok(repResultMesh, 'New boolean mesh must exist in real SceneManager');
+            repResultMesh.updateWorldMatrix(true, false);
+            const repWorldPos = new THREE.Vector3();
+            repResultMesh.getWorldPosition(repWorldPos);
+            assert.ok(Math.hypot(repWorldPos.x - 10, repWorldPos.y, repWorldPos.z) < 1e-5,
+              `New boolean mesh must inherit target position [10,0,0], got [${repWorldPos.toArray().join(',')}]`);
+            assert.equal(realSm.objects.has(repBMesh.userData.id), false, 'Tool mesh B must be removed from SceneManager when removeTool=true');
+            assert.equal(repBMesh.parent, null, 'Tool mesh B must be detached from scene graph when removeTool=true');
+            assert.equal(realSm.undoStack.length, realUndoBefore + 1, 'cad.boolean(replaceTarget:false, removeTool:true) must push exactly 1 undo step');
+
+            // 1-step Undo must remove new mesh AND restore tool B
+            realSm.undo();
+            assert.equal(realSm.objects.has(repResultMesh.userData.id), false, '1-step Undo must remove new boolean mesh');
+            assert.equal(repResultMesh.parent, null, '1-step Undo must detach new boolean mesh');
+            assert.equal(realSm.objects.has(repBMesh.userData.id), true, '1-step Undo must restore removed tool mesh B');
+            assert.ok(repBMesh.parent, '1-step Undo must re-attach tool mesh B');
+
+            // 1-step Redo must re-add new mesh at [10,0,0] AND remove tool B again
+            realSm.redo();
+            assert.equal(realSm.objects.has(repResultMesh.userData.id), true, '1-step Redo must restore new boolean mesh');
+            repResultMesh.updateWorldMatrix(true, false);
+            repResultMesh.getWorldPosition(repWorldPos);
+            assert.ok(Math.hypot(repWorldPos.x - 10, repWorldPos.y, repWorldPos.z) < 1e-5, '1-step Redo must preserve [10,0,0] position');
+            assert.equal(realSm.objects.has(repBMesh.userData.id), false, '1-step Redo must re-remove tool mesh B');
+
+            // Repro B: Nested parent with translation + rotation + non-uniform scale & child rotation/scale
+            const parentGrp = new THREE.Group();
+            parentGrp.name = 'CadParentGrp';
+            parentGrp.position.set(5, 2, -3);
+            parentGrp.rotation.set(0, Math.PI / 2, 0);
+            parentGrp.scale.set(2, 2, 2);
+            realSm.addObject(parentGrp, null, false, false);
+
+            const nestedTarget = await realAgent.cad.primitive({ primitive: 'box', width: 2, height: 2, depth: 2, name: 'NestedTarget' });
+            const nestedTargetMesh = [...realSm.objects.values()].find((o) => o.name === 'NestedTarget');
+            parentGrp.add(nestedTargetMesh);
+            nestedTargetMesh.position.set(1, 0, 0);
+            nestedTargetMesh.rotation.set(0, 0, 0.25);
+            nestedTargetMesh.scale.set(1, 1.5, 1);
+            nestedTargetMesh.updateWorldMatrix(true, false);
+
+            // Tool positioned in world space overlapping half of nestedTarget
+            const nestedTool = await realAgent.cad.primitive({ primitive: 'box', width: 6, height: 6, depth: 6, name: 'NestedTool' });
+            const nestedToolMesh = [...realSm.objects.values()].find((o) => o.name === 'NestedTool');
+            const targetWorldCenter = new THREE.Vector3(1, 1, 1).applyMatrix4(nestedTargetMesh.matrixWorld);
+            nestedToolMesh.position.copy(targetWorldCenter);
+            nestedToolMesh.updateWorldMatrix(true, false);
+
+            const nestedUndoBefore = realSm.undoStack.length;
+            const nestedCut = await realAgent.cad.boolean({
+              targetId: nestedTarget.data.agentId,
+              toolId: nestedTool.data.agentId,
+              op: 'cut',
+              replaceTarget: false,
+              removeTool: true,
+              name: 'NestedCutResult',
+            });
+            assert.equal(nestedCut.ok, true, `Nested cad.boolean failed: ${JSON.stringify(nestedCut)}`);
+            const nestedResMesh = [...realSm.objects.values()].find((o) => o.name === 'NestedCutResult');
+            assert.ok(nestedResMesh, 'NestedCutResult must exist');
+            nestedTargetMesh.updateWorldMatrix(true, false);
+            nestedResMesh.updateWorldMatrix(true, false);
+            for (let i = 0; i < 16; i++) {
+              assert.ok(Math.abs(nestedResMesh.matrixWorld.elements[i] - nestedTargetMesh.matrixWorld.elements[i]) < 1e-5,
+                `Nested boolean result world matrix mismatch at [${i}]: ${nestedResMesh.matrixWorld.elements[i]} vs ${nestedTargetMesh.matrixWorld.elements[i]}`);
+            }
+            assert.equal(realSm.objects.has(nestedToolMesh.userData.id), false, 'Nested removeTool=true must remove tool');
+            assert.equal(realSm.undoStack.length, nestedUndoBefore + 1, 'Nested replaceTarget:false + removeTool:true must push 1 undo step');
+            realSm.undo();
+            assert.equal(realSm.objects.has(nestedResMesh.userData.id), false, 'Nested 1-step undo removes result');
+            assert.equal(realSm.objects.has(nestedToolMesh.userData.id), true, 'Nested 1-step undo restores tool');
+            realSm.redo();
+            assert.equal(realSm.objects.has(nestedResMesh.userData.id), true, 'Nested 1-step redo restores result');
+            assert.equal(realSm.objects.has(nestedToolMesh.userData.id), false, 'Nested 1-step redo removes tool');
+
+            // Explicit position override keeps target world rotation & scale
+            const ovTool = await realAgent.cad.primitive({ primitive: 'box', width: 6, height: 6, depth: 6, name: 'OvTool' });
+            const ovToolMesh = [...realSm.objects.values()].find((o) => o.name === 'OvTool');
+            ovToolMesh.position.copy(targetWorldCenter);
+            ovToolMesh.updateWorldMatrix(true, false);
+            const ovCut = await realAgent.cad.boolean({
+              targetId: nestedTarget.data.agentId,
+              toolId: ovTool.data.agentId,
+              op: 'cut',
+              replaceTarget: false,
+              position: [30, 0, 0],
+              name: 'OvCutResult',
+            });
+            assert.equal(ovCut.ok, true);
+            const ovResMesh = [...realSm.objects.values()].find((o) => o.name === 'OvCutResult');
+            ovResMesh.updateWorldMatrix(true, false);
+            const ovPos = new THREE.Vector3();
+            const ovQuat = new THREE.Quaternion();
+            const ovScale = new THREE.Vector3();
+            const tgtPos = new THREE.Vector3();
+            const tgtQuat = new THREE.Quaternion();
+            const tgtScale = new THREE.Vector3();
+            ovResMesh.matrixWorld.decompose(ovPos, ovQuat, ovScale);
+            nestedTargetMesh.matrixWorld.decompose(tgtPos, tgtQuat, tgtScale);
+            assert.ok(Math.hypot(ovPos.x - 30, ovPos.y, ovPos.z) < 1e-5, 'Explicit position override must be honored');
+            assert.ok(Math.abs(ovQuat.dot(tgtQuat)) > 0.99999, 'Explicit position override must preserve target world rotation');
+            assert.ok(ovScale.distanceTo(tgtScale) < 1e-4, 'Explicit position override must preserve target world scale');
+
             // 11. AbortSignal before commit rejects with E_CANCELLED and leaves scene untouched
             const countBeforeAbort = fx.sm.objects.size;
             const ac = new AbortController();
@@ -585,6 +807,15 @@ export function createTrack45aProbes(deps = {}) {
           assert.equal(lscm.ok, true, `uv.unwrap(lscm) failed: ${JSON.stringify(lscm)}`);
           assert.equal(lscm.data.accelBackend, 'rust-wasm', 'LSCM must run through rust-wasm solver');
           assert.ok(lscm.data.quality.angleStretch.mean < 0.1, `LSCM angle stretch too high: ${lscm.data.quality.angleStretch.mean}`);
+
+          // Closed seamless mesh under method:'lscm' takes JS smart-planar fallback and must report 'js' (not 'rust-wasm')
+          const closedCube = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+          closedCube.name = 'ClosedLscmCube';
+          fx.sm.addObject(closedCube);
+          const closedId = (await agent.scene.find({ name: 'ClosedLscmCube' })).data[0].agentId;
+          const lscmClosed = await agent.uv.unwrap(closedId, { method: 'lscm', margin: 0.02 });
+          assert.equal(lscmClosed.ok, true);
+          assert.equal(lscmClosed.data.accelBackend, 'js', 'Closed seamless LSCM fallback must report accelBackend="js"');
 
           // P0-1 regression: LSCM unwrap on channel 1 must create uv1 AND preserve channel 0 'uv'
           const lscmCh1 = await agent.uv.unwrap(cylId, { method: 'lscm', channel: 1, margin: 0.02 });

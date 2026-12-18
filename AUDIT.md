@@ -8,6 +8,10 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **19/12/2026 — Track 4.5A đóng trọn 3 phát hiện review độc lập của Codex sau `e868de8`, đẩy lên PR #25 chờ CI 4/4 để merge.** (1) `cad.boolean` (`replaceTarget: false`) kế thừa đúng `targetMesh` transform (gồm parent/rotation/scale, hoặc decompose world matrix + override) và thực hiện `removeTool: true` (`removeObject(..., false, false)`) trong cùng 1 transaction `TxManager` (xác minh trên `SceneManager` thật + OCCT thật, Undo/Redo 1 bước); (2) `solveLSCMIsland` / `unwrapMeshLSCM` / `agent-uv-decal.js` báo `accelBackend` theo solver thực sự chạy (`rust-wasm`/`mixed`/`js`, không suy đoán từ `isMeshKernelReady()`), bổ sung mutation **`M-45A-15`** diệt đúng survivor bỏ qua `wasmSolved`; (3) chuyển JS fallback `uv.pack` & `uv.diagnose` sang tách UV island theo cạnh chung khớp Rust `uv_ops.rs` → lệch `uv.pack` `BoxGeometry(1,2,3)` (`margin=0.02, rotate=true, averageScale=true`) giảm từ `0.74` xuống **`5.96e-8`**, `LSCM` open sphere lệch `2.38e-7`, `test_track45a_modeling_cad_uv.mjs` **6/6 PASS**, `test_track45a_mutation_gate.mjs` **15/15 KILLED (100% causal)**.
+
+> **19/12/2026 — Review 4.5A tại e868de8, tạm hoãn merge.** Suite 6/6, mutation 14/14, Rust 16/16. Boolean tạo mesh mới mất transform target và bỏ qua removeTool. LSCM bỏ kết quả Rust vẫn qua UV-01. UV pack Box(1,2,3) lệch tọa độ giữa JS và WASM.
+
 > **18/12/2026 — Track 4.3.2 APPROVED sau review độc lập 2 vòng (subagent reviewer) trên nhánh `feat/track432-execution-policy` từ `d82fa57` (PR #20 CI 4/4 PASS `#50297112749`).** Thêm `js/ai/execution-policy.js` (`166L`, Unified Execution Policy + cap-scoped `readOnly` khóa bất biến theo `turnPlan`), khóa 4 tầng cho `autoRunCode=false` (lọc catalog prompt động, chặn executor + `guardedExecutor` trước `approve()`/`onConfirmedDestructive()`, chặn nguyên batch multi-tool, truyền `readOnly: true` xuống `agent._invokeWithContext`, và khóa mid-turn `autoRunCode` trên cả JS code / `local-3d` / `refineCurrentSceneWithVision`) → đóng `CHAT-ISO-02` đưa `4.3.0.1` lên **`35/35 PASS` (`0 EXPECTED_RED`)**; đồng thời đóng `studio_generate_3d` & `/api/generate` với mã `E_DISABLED` đồng nhất qua cả 5 biên (`core.json`, `studio_mcp.py`, `server.py`, `cloudflare/mcp-endpoint.js`, `studio-bridge.js`) với `isBridgeTokenAuthorized` fail-closed giữ nguyên `401` auth precedence kể cả khi `STUDIO_BRIDGE_TOKEN` trống và giữ parity `tools/list` 30 tool. Vòng 1 reviewer bắt 2 P0 (leo thang `autoRunCode` giữa lượt ở nhánh code/`local-3d` và fail-open auth khi `STUDIO_BRIDGE_TOKEN=""`), cả 2 đã vá dứt điểm và xác minh lại vòng 2 PASS (`4.3.2` `5/5`, gate `15/15`). Đủ điều kiện commit/mở PR & đẩy CI.
 >
 > **Backlog P2 · `observe.inspectSheet` (`compare_ref`, pre-existing):** `js/agent/agent-inspect.js:206,551` vẫn nạp trực tiếp `refImage` vào `new Image().src`; cần siết chỉ nhận `data:` hoặc same-origin URL ở track sau.
@@ -109,6 +113,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 19/12/2026 — Review 4.5A giữ nguyên bộ đếm, xem phát hiện tại §0.
+
 > 18/12/2026 — Giữ nguyên bộ đếm sau kiểm chứng D cục bộ. Theo dõi trường hợp handler tùy chỉnh tại §0.
 
 > 18/12/2026 — Giữ nguyên bộ đếm khi review D. Chưa đóng thêm mục nào.
