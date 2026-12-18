@@ -892,6 +892,7 @@ export async function installToolCalling(copilot, options = {}) {
     const isStale = () => Boolean(signal?.aborted || (turn && !turn.isActive()));
     const guardedExecutor = {
       execute: async (call, execOpts = null) => {
+        if (turnPlan) turnPlan.toolDispatched = true;
         if (execPolicy?.readOnly) {
           const toolId = String(call?.tool || '');
           const decision = isToolAllowedUnderPolicy(toolId, execPolicy, catalog.defs.get(toolId));
@@ -899,7 +900,6 @@ export async function installToolCalling(copilot, options = {}) {
             return fail(toolId, decision.code || 'E_PERMISSION', decision.message);
           }
         }
-        if (turnPlan) turnPlan.toolDispatched = true;
         return await executor.execute(call, {
           ...(execOpts && typeof execOpts === 'object' ? execOpts : {}),
           readOnly: execPolicy.readOnly,

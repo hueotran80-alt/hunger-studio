@@ -50,7 +50,7 @@ const MUTATIONS = [
     /if \(!catalog \|\| !execPolicy\?\.readOnly\) return catalog;/,
     (hit) => `(${hit}); return catalog;`),
   esm('M-432-02', 'js/ai/agent-tool-bridge.js', 'POL-01', /Mid-turn autoRunCode=true toggle must NOT escalate in-flight read_only turn/,
-    /execute: async \(call, execOpts = null\) => \{\n\s*if \(execPolicy\?\.readOnly\) \{[\s\S]*?execPolicy,\n\s*\}\);/,
+    /execute: async \(call, execOpts = null\) => \{\n\s*if \(turnPlan\) turnPlan\.toolDispatched = true;\n\s*if \(execPolicy\?\.readOnly\) \{[\s\S]*?execPolicy,\n\s*\}\);/,
     (hit) => `execute: async (call, execOpts = null) => { const livePol = ((${hit}), resolveCopilotExecutionPolicy(copilot)); if (turnPlan) turnPlan.toolDispatched = true; return await executor.execute(call, { ...(execOpts && typeof execOpts === 'object' ? execOpts : {}), readOnly: livePol.readOnly, execPolicy: livePol });`),
   esm('M-432-03', 'js/ai/agent-tool-bridge.js', 'POL-02', /readOnly must reject scene\.(rename|delete)/,
     /if \(effectivePolicy\?\.readOnly\) \{\n\s*const decision = isToolAllowedUnderPolicy\(toolId, effectivePolicy, def\);\n\s*if \(!decision\.allowed\) \{\n\s*return fail\(toolId, decision\.code \|\| 'E_PERMISSION', decision\.message\);\n\s*\}\n\s*\}/,
