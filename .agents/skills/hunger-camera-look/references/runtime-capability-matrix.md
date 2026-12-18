@@ -13,7 +13,7 @@ Last verified: 2026-11-29. Update this matrix when public APIs or Inspector cont
 | IES / gobo | Absent | No public IES profile or gobo-card authoring API | Do not claim support; use ordinary spot/blocker fallback |
 | Scene camera creation | Implemented | `studio.addCamera()`; `cameraManager.createCamera()` | Use tracked cameras and preserve user camera ownership |
 | Lens / FOV | Implemented | Configurable sensor width/height/fit and focal length; Inspector lens/sensor controls | Recompute when output aspect changes for horizontal/auto fit |
-| Sensor size / shift | Implemented | `addCamera`/`configureCamera`; view offset in raster/Three GPU and shifted forward ray in Rust/WebGPU packer | Verify straight verticals and path-tracer shift in delivery engine |
+| Sensor size / shift | Implemented | `addCamera`/`configureCamera`; view offset in raster and shifted forward ray in Rust/WebGPU packer | Verify straight verticals and path-tracer shift in delivery engine |
 | Focus / f-stop / DOF | Partial | Focus/aperture metadata, BokehPass and Rust/WebGPU aperture; DOF enables studio post when needed | Optical coherence differs across raster and path tracers |
 | Primary area/spot key | Implemented through contract | `lighting.primary:'none'` plus one `lighting.lights[]` entry with `role:'key'`; area supports position/target/width/height | Do not add a second full-energy key to imitate area shadows |
 | Negative fill / blockers | Geometry fallback only | No negative light intensity; use dark matte `studio.addCube()`/`addPlane()` with `castShadow:true` | Mark blocker as helper, exclude from hero bounds, verify it is out of frame |
@@ -33,7 +33,7 @@ Last verified: 2026-11-29. Update this matrix when public APIs or Inspector cont
 | Vignette | Partial | Video color grading supports vignette; raster post stack does not expose it | Do not claim universal viewport vignette |
 | Distance fog | Implemented | Density slider maps to `THREE.Fog` `near/far`; presets keep density synchronized | Verify `scene.fog.near/far`; do not describe as true volumetric fog |
 | True volume / god rays | Partial | Rust/WebGPU volume parameters exist; no raster authoring UI | Verify per engine; otherwise `E_UNSUPPORTED` |
-| Renderer parity | Partial | Raster, Three GPU, WebGPU and Rust differ in DOF, area lights, volumes and post | Test the actual delivery engine |
+| Renderer parity | Partial | Raster, WebGPU and Rust differ in DOF, area lights, volumes and post *(Three GPU path tracer removed in v1.0 Stage 1)* | Test the actual delivery engine |
 
 ## Public API Probe
 

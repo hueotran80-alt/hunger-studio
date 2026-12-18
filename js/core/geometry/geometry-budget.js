@@ -146,8 +146,11 @@ export function estimateBytes(encoded) {
   if (!encoded) return 0;
   let bytes = 0;
   const seen = new Set();
-  for (const key of ['position', 'normal', 'uv', 'color', 'index']) {
-    const array = encoded[key];
+  const arrays = Object.values(encoded);
+  for (const list of Object.values(encoded.morphAttributes || {})) {
+    for (const attr of list) arrays.push(attr.array);
+  }
+  for (const array of arrays) {
     if (array && array.byteLength && !seen.has(array.buffer || array)) {
       seen.add(array.buffer || array);
       bytes += array.byteLength;

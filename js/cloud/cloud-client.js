@@ -183,6 +183,7 @@ export class CloudClient {
     const session = this._session;
     this._session = null;
     try { this.storage.removeItem(SESSION_KEY); } catch (_) {}
+    this.clearCookieSession();
     if (remote && session && session.provider === 'supabase' && this._status?.supabase?.url) {
       const url = `${this._status.supabase.url}/auth/v1/logout`;
       this.fetchImpl?.(url, {
@@ -537,7 +538,14 @@ export class CloudClient {
     return this.api('/api/cloud/session', { method: 'POST', body: { token: this._session.accessToken } }).catch(() => null);
   }
   clearCookieSession() {
-    return this._fetch?.('/api/cloud/logout', { method: 'POST' })?.catch(() => null);
+    return this._fetch?.('/api/cloud/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: '{}',
+    })?.catch(() => null);
   }
   aiChat(payload, { byokKey = '' } = {}) {
     const headers = byokKey ? { 'X-AI-Provider-Key': String(byokKey).trim() } : {};

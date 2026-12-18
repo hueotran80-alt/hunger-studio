@@ -7,6 +7,7 @@
 
 import * as THREE from 'three';
 import { raycastMeshAccelerated, ensureBVH } from '../core/bvh-accelerator.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { prefabLibrary } from '../scripting/prefab-library.js';
 import { ShaderGraph, evalFbmNoiseCPU } from '../core/shader-graph.js';
 import { applyShaderGraphToMaterial } from '../core/shader-compiler-three.js';
@@ -176,6 +177,7 @@ function isSystemOrHelperObject(node) {
       cur.userData?.isCameraPart ||
       cur.userData?.selectable === false ||
       cur.isTransformControls ||
+      cur.isTransformControlsRoot ||
       cur.isTransformControlsGizmo ||
       cur.isTransformControlsPlane ||
       cur.name === 'Studio_Cyclorama_Backdrop'
@@ -1189,8 +1191,8 @@ export class AssetBrowserUI {
         } else {
           const isExr = String(resolved.hdrUrl || '').split('?')[0].toLowerCase().endsWith('.exr');
           const { EXRLoader } = isExr ? await import('three/addons/loaders/EXRLoader.js') : {};
-          const { RGBELoader } = isExr ? {} : await import('three/addons/loaders/RGBELoader.js');
-          const loader = isExr ? new EXRLoader() : new RGBELoader();
+          const { HDRLoader } = isExr ? {} : await import('three/addons/loaders/HDRLoader.js');
+          const loader = isExr ? new EXRLoader() : new HDRLoader();
           loader.setCrossOrigin('anonymous');
           const hdrTex = await loader.loadAsync(resolved.hdrUrl);
           hdrTex.mapping = THREE.EquirectangularReflectionMapping;
@@ -1314,7 +1316,6 @@ export class AssetBrowserUI {
       }
 
       if (resolved.phType === 'model') {
-        const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
         const manager = new THREE.LoadingManager();
         const include = resolved.gltfInclude || {};
         const entries = Object.entries(include);
@@ -1336,10 +1337,10 @@ export class AssetBrowserUI {
             return reqUrl;
           });
         }
-        const loader = new GLTFLoader(manager);
-        loader.setCrossOrigin('anonymous');
-        const gltf = await loader.loadAsync(resolved.gltfUrl);
-        const rootObj = gltf.scene || gltf.scenes[0];
+        const { root: rootObj } = await withGLTFLoader(async (loader) => {
+          const gltf = await loader.loadAsync(resolved.gltfUrl);
+          return finalizeLoadedGLTF(gltf);
+        }, { manager, crossOrigin: 'anonymous' });
         if (!rootObj) throw new Error('Mô hình GLTF rỗng.');
         rootObj.name = item.name || item.polyhavenId;
         let modelTris = 0;

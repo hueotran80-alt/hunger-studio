@@ -25,7 +25,6 @@
  */
 
 import * as THREE from 'three';
-import { applyFootLock } from './mocap-filters.js';
 import { median as medianOf } from './mocap-math.js';
 import {
   initMocapKernel,
@@ -35,12 +34,17 @@ import {
 } from './mocap-kernel-bridge.js';
 import { solveHandAndFingerTracks, applyTwistDistribution } from './hand-solver.js';
 import { solveFaceAndExpressionTracks, collectFaceMorphBindings } from './face-solver.js';
+import {
+  extractVRMHumanoidRig,
+  applyFaceWeightsToVRM,
+  bakeVRMNormalizedToRawTrack,
+} from './vrm-adapter.js';
 import { exportClipToBVH } from './bvh-exporter.js';
 import { exportClipToFBX } from './fbx-exporter.js';
 
 const _Y_AXIS = new THREE.Vector3(0, 1, 0);
-const _IDENTITY_Q = new THREE.Quaternion();
 const _BIND_POSE_CACHE = new WeakMap();
+const isRigBoneNode = (o) => Boolean(o && (o.isBone || o.userData?.isVRMNormalizedBone));
 
 /**
  * Convert raw MediaPipe world landmarks (+Y down, +Z away from viewer) to
@@ -102,24 +106,9 @@ function signedAngleXZ(a, b) {
   return Math.atan2(crossY, dot);
 }
 
-function basisQuaternion(side, up, fwd) {
-  const m = new THREE.Matrix4().makeBasis(side, up, fwd);
-  return new THREE.Quaternion().setFromRotationMatrix(m);
-}
-
 function v3(arr) {
   if (!arr || arr.length < 3) return new THREE.Vector3();
   return new THREE.Vector3(Number(arr[0]) || 0, Number(arr[1]) || 0, Number(arr[2]) || 0);
-}
-
-function clampQuaternionAngle(q, maxRad) {
-  const w = THREE.MathUtils.clamp(q.w, -1, 1);
-  let angle = 2 * Math.acos(Math.abs(w));
-  if (angle <= maxRad || angle < 1e-6) return q;
-  const sinHalf = Math.sqrt(Math.max(1e-10, 1 - w * w));
-  const sign = w < 0 ? -1 : 1;
-  const axis = new THREE.Vector3(q.x * sign / sinHalf, q.y * sign / sinHalf, q.z * sign / sinHalf);
-  return new THREE.Quaternion().setFromAxisAngle(axis, maxRad);
 }
 
 export class MocapRetargeter {
@@ -142,6 +131,9 @@ export class MocapRetargeter {
     this._bindCharacter = null;
     this._bindQuats = null;
     this._bindPositions = null;
+    this._vrmNormalizedToRaw = null;
+    this._vrmRawToNormalized = null;
+    this._vrmFaceData = null;
 
     // Bind update to engine render loop
     this._onEngineBeforeRender = (delta) => this._update({ delta });
@@ -158,10 +150,26 @@ export class MocapRetargeter {
    */
   _mapBones(root) {
     this.boneMap.clear();
+    this._vrmNormalizedToRaw = null;
+    this._vrmRawToNormalized = null;
+
+    if (root?.userData?.vrm) {
+      const vrmRig = extractVRMHumanoidRig(root.userData.vrm);
+      this._vrmNormalizedToRaw = vrmRig.normalizedToRaw;
+      this._vrmRawToNormalized = vrmRig.rawToNormalized;
+      if (vrmRig.bones?.hips) {
+        for (const [k, bone] of Object.entries(vrmRig.bones)) {
+          this.boneMap.set(k, bone);
+        }
+        this.extBoneMap = vrmRig.extBoneMap || { fingers: {}, twists: {}, jaw: null };
+        return vrmRig.bones;
+      }
+    }
+
     const allBones = [];
 
     root.traverse((child) => {
-      if (child.isBone) {
+      if (isRigBoneNode(child)) {
         allBones.push(child);
       }
     });
@@ -425,13 +433,14 @@ export class MocapRetargeter {
     let skinnedMeshCount = 0;
     let staticMeshCount = 0;
     character.traverse((child) => {
-      if (child.isBone) allBones.push(child);
+      if (isRigBoneNode(child)) allBones.push(child);
       if (child.isSkinnedMesh) skinnedMeshCount++;
       else if (child.isMesh) staticMeshCount++;
     });
 
     const morphBindings = collectFaceMorphBindings(character);
-    const faceMorphs = new Set(morphBindings.map((b) => b.morphName)).size;
+    const vrmExprCount = character.userData?.vrm?.expressionManager?.expressions?.length || 0;
+    const faceMorphs = Math.max(new Set(morphBindings.map((b) => b.morphName)).size, vrmExprCount);
 
     if (allBones.length === 0) {
       return {
@@ -465,14 +474,19 @@ export class MocapRetargeter {
 
     const prevMap = new Map(this.boneMap);
     const prevExt = this.extBoneMap;
+    const prevNormToRaw = this._vrmNormalizedToRaw;
+    const prevRawToNorm = this._vrmRawToNormalized;
     const mapped = this._mapBones(character);
     const ext = this.extBoneMap || { fingers: {}, twists: {}, jaw: null };
     this.boneMap = prevMap;
     this.extBoneMap = prevExt;
+    this._vrmNormalizedToRaw = prevNormToRaw;
+    this._vrmRawToNormalized = prevRawToNorm;
 
     const names = allBones.map((b) => String(b.name || ''));
     let standard = 'Custom Humanoid';
-    if (names.some((n) => /^mixamorig/i.test(n))) standard = 'Mixamo';
+    if (character.userData?.vrm) standard = character.userData.vrmVersion === '0' ? 'VRM 0.x' : 'VRM 1.0';
+    else if (names.some((n) => /^mixamorig/i.test(n))) standard = 'Mixamo';
     else if (names.some((n) => /^j_bip_/i.test(n))) standard = 'VRM / VRoid';
     else if (names.some((n) => /^cc_base_/i.test(n))) standard = 'Character Creator';
     else if (names.some((n) => /^def[-_]/i.test(n))) standard = 'Blender Rigify';
@@ -597,8 +611,11 @@ export class MocapRetargeter {
     const thighB = shinBone ? restWorldPositions.get(shinBone.name) : null;
     if (!spineA && !thighA) return defaults;
 
-    const torsoBones = new Set([bones.spine, bones.spine1, bones.spine2].filter(Boolean));
-    const thighBones = new Set([bones.leftUpLeg, bones.rightUpLeg].filter(Boolean));
+    const toRaw = (b) => (b && this._vrmNormalizedToRaw?.get(b)) || b;
+    const torsoBones = new Set([bones.spine, bones.spine1, bones.spine2].filter(Boolean).map(toRaw));
+    const leftThighRaw = toRaw(bones.leftUpLeg);
+    const rightThighRaw = toRaw(bones.rightUpLeg);
+    const thighBones = new Set([leftThighRaw, rightThighRaw].filter(Boolean));
 
     const torsoDists = [];
     const thighDists = [];
@@ -637,10 +654,10 @@ export class MocapRetargeter {
           const d = segDist(vTmp, spineA, spineB);
           if (d > 0.04 && d < 0.35) torsoDists.push(d);
         } else if (thighBones.has(bone0) && thighA && thighB) {
-          const a = bone0 === bones.rightUpLeg && bones.rightUpLeg && bones.rightLeg
+          const a = bone0 === rightThighRaw && bones.rightUpLeg && bones.rightLeg
             ? restWorldPositions.get(bones.rightUpLeg.name)
             : thighA;
-          const b = bone0 === bones.rightUpLeg && bones.rightUpLeg && bones.rightLeg
+          const b = bone0 === rightThighRaw && bones.rightUpLeg && bones.rightLeg
             ? restWorldPositions.get(bones.rightLeg.name)
             : thighB;
           if (a && b) {
@@ -667,10 +684,10 @@ export class MocapRetargeter {
   _findToeBone(footBone) {
     if (!footBone) return null;
     for (const child of footBone.children) {
-      if (child.isBone && /toe|ball/i.test(child.name)) return child;
+      if (isRigBoneNode(child) && /toe|ball/i.test(child.name)) return child;
     }
     for (const child of footBone.children) {
-      if (child.isBone) return child;
+      if (isRigBoneNode(child)) return child;
     }
     return null;
   }
@@ -684,11 +701,14 @@ export class MocapRetargeter {
     if (_BIND_POSE_CACHE.has(character)) {
       return _BIND_POSE_CACHE.get(character);
     }
+    if (character.userData?.vrm) {
+      extractVRMHumanoidRig(character.userData.vrm);
+    }
     const quats = new Map();
     const positions = new Map();
     const scales = new Map();
     character.traverse((o) => {
-      if (o.isBone) {
+      if (isRigBoneNode(o)) {
         quats.set(o.name, o.quaternion.clone());
         positions.set(o.name, o.position.clone());
         scales.set(o.name, o.scale.clone());
@@ -731,7 +751,7 @@ export class MocapRetargeter {
     this._bindPositions = entry.positions;
 
     character.traverse((o) => {
-      if (!o.isBone) return;
+      if (!isRigBoneNode(o)) return;
       const q = entry.quats.get(o.name);
       const p = entry.positions.get(o.name);
       const s = entry.scales.get(o.name);
@@ -847,11 +867,16 @@ export class MocapRetargeter {
     this.engine?.requestRender?.();
   }
 
+  async retargetAsync(character, mocapResult, options = {}) {
+    await initMocapKernel();
+    return this.retarget(character, mocapResult, options);
+  }
+
   /**
-   * High-precision Retargeting using 3D Metric Mocap Frames
+   * High-precision Retargeting using 3D Metric Mocap Frames (single-path Rust WASM).
    *
    * @param {THREE.Object3D} character target rig
-   * @param {Object} mocapResult output of /api/mocap/track
+   * @param {Object} mocapResult output of BrowserMocapEngine / mocap_kernel
    * @param {Object} options {
    *   autoAlign = true,
    *   yawOffsetDeg = 0,
@@ -876,6 +901,16 @@ export class MocapRetargeter {
       return { success: false, error: 'No 3D mocap frames available' };
     }
 
+    this._lastFps = Math.max(10, Math.min(120, Number(mocapResult?.fps) || 30));
+
+    if (!isMocapKernelReady()) {
+      initMocapKernel().catch(() => {});
+      return {
+        success: false,
+        error: 'mocap_kernel.wasm is not initialized. Call await initMocapKernel() or retargetAsync() first.',
+      };
+    }
+
     let frames = _normalizeFramesYUp(rawSourceFrames);
 
     // Foot-Lock IK: anchor planted feet so the character stops sliding.
@@ -885,25 +920,15 @@ export class MocapRetargeter {
       footLockFlags = options.footLockFlags;
     } else if (options.footLock !== false) {
       const fpsVal = Number(mocapResult.fps) || 30;
-      const wasmLock = isMocapKernelReady()
-        ? applyFootLockWasm(frames, {
-          fps: fpsVal,
-          heightTol: options.footLockHeightTol,
-          speedTol: options.footLockSpeedTol,
-        })
-        : null;
+      const wasmLock = applyFootLockWasm(frames, {
+        fps: fpsVal,
+        heightTol: options.footLockHeightTol,
+        speedTol: options.footLockSpeedTol,
+      });
       if (wasmLock) {
         frames = wasmLock.frames;
         footLockCounts = wasmLock.locked;
         footLockFlags = wasmLock.flags;
-      } else {
-        const locked = applyFootLock(frames, {
-          fps: fpsVal,
-          heightTol: options.footLockHeightTol,
-          speedTol: options.footLockSpeedTol,
-        });
-        frames = locked.frames;
-        footLockCounts = locked.locked;
       }
     }
 
@@ -952,7 +977,7 @@ export class MocapRetargeter {
     const restWorldPositions = new Map();
     const restWorldQuats = new Map();
     character.traverse((o) => {
-      if (!o.isBone) return;
+      if (!isRigBoneNode(o)) return;
       restWorldPositions.set(o.name, o.getWorldPosition(new THREE.Vector3()));
       restWorldQuats.set(o.name, o.getWorldQuaternion(new THREE.Quaternion()));
     });
@@ -977,77 +1002,6 @@ export class MocapRetargeter {
         charBasis = { side: sideXZ, up: _Y_AXIS.clone(), fwd: fwdXZ };
       }
     }
-    const qCharCanonical = basisQuaternion(charBasis.side, charBasis.up, charBasis.fwd);
-    const qCharCanonicalInv = qCharCanonical.clone().invert();
-
-    // 5. Measure rest limb directions in parent space (pure swing reference)
-    const limbPairs = [
-      { key: 'leftShoulder', bone: bones.leftShoulder, child: bones.leftArm },
-      { key: 'leftArm', bone: bones.leftArm, child: bones.leftForearm },
-      { key: 'leftForearm', bone: bones.leftForearm, child: bones.leftHand },
-      { key: 'rightShoulder', bone: bones.rightShoulder, child: bones.rightArm },
-      { key: 'rightArm', bone: bones.rightArm, child: bones.rightForearm },
-      { key: 'rightForearm', bone: bones.rightForearm, child: bones.rightHand },
-      { key: 'leftUpLeg', bone: bones.leftUpLeg, child: bones.leftLeg },
-      { key: 'leftLeg', bone: bones.leftLeg, child: bones.leftFoot },
-      { key: 'rightUpLeg', bone: bones.rightUpLeg, child: bones.rightLeg },
-      { key: 'rightLeg', bone: bones.rightLeg, child: bones.rightFoot },
-    ];
-
-    const restBoneDirs = new Map();
-    for (const pair of limbPairs) {
-      if (!pair.bone || !pair.child || !pair.bone.parent) continue;
-      const p1 = restWorldPositions.get(pair.bone.name);
-      const p2 = restWorldPositions.get(pair.child.name);
-      if (!p1 || !p2) continue;
-      const dirWorld = p2.clone().sub(p1);
-      if (dirWorld.lengthSq() < 1e-10) continue;
-      dirWorld.normalize();
-
-      const parentWorldQ = pair.bone.parent.getWorldQuaternion(new THREE.Quaternion());
-      const dirParent = dirWorld.clone().applyQuaternion(parentWorldQ.invert());
-      restBoneDirs.set(pair.bone.name, { dirParent, dirWorld });
-    }
-
-    // Hand rest directions (aligned with forearm at bind pose)
-    for (const [handKey, forearmKey] of [['leftHand', 'leftForearm'], ['rightHand', 'rightForearm']]) {
-      const handBone = bones[handKey];
-      const forearmBone = bones[forearmKey];
-      if (!handBone || !forearmBone || !handBone.parent) continue;
-      const p1 = restWorldPositions.get(forearmBone.name);
-      const p2 = restWorldPositions.get(handBone.name);
-      if (!p1 || !p2) continue;
-      const dirWorld = p2.clone().sub(p1);
-      if (dirWorld.lengthSq() < 1e-8) continue;
-      dirWorld.normalize();
-      const parentWorldQ = handBone.parent.getWorldQuaternion(new THREE.Quaternion());
-      restBoneDirs.set(handBone.name, {
-        dirParent: dirWorld.clone().applyQuaternion(parentWorldQ.invert()),
-        dirWorld,
-      });
-    }
-
-    // Foot rest directions (ankle -> toe)
-    const footPairs = [];
-    if (bones.leftFoot) footPairs.push({ key: 'leftFoot', ankle: 'leftAnkle', toe: 'leftFoot', toeBone: this._findToeBone(bones.leftFoot) });
-    if (bones.rightFoot) footPairs.push({ key: 'rightFoot', ankle: 'rightAnkle', toe: 'rightFoot', toeBone: this._findToeBone(bones.rightFoot) });
-    const footRestDirs = new Map();
-    for (const fp of footPairs) {
-      const footBone = bones[fp.key];
-      const footPos = restWorldPositions.get(footBone.name);
-      const toePos = fp.toeBone ? restWorldPositions.get(fp.toeBone.name) : null;
-      let dirWorld = (footPos && toePos) ? toePos.clone().sub(footPos) : null;
-      if (!dirWorld || dirWorld.lengthSq() < 1e-8) {
-        dirWorld = charBasis.fwd.clone().multiplyScalar(0.85).add(new THREE.Vector3(0, -0.5, 0));
-      }
-      dirWorld.normalize();
-      const parentWorldQ = footBone.parent.getWorldQuaternion(new THREE.Quaternion());
-      footRestDirs.set(fp.key, {
-        dirParent: dirWorld.clone().applyQuaternion(parentWorldQ.invert()),
-        dirWorld: dirWorld.clone(),
-      });
-    }
-
     // Measure lowest foot/toe world Y at bind pose for floor grounding
     const groundProbeBones = [
       bones.leftFoot,
@@ -1062,10 +1016,9 @@ export class MocapRetargeter {
       );
     }
 
-    // 5b. Fast Pure-Rust WASM Kernel path (22-bone FK + Pole Vector Solver + Fullbody IK + Hermite Smooth)
-    if (isMocapKernelReady() && !options.forceJS) {
-      const limbRadii = this._measureCharacterLimbRadii(character, bones, restWorldPositions);
-      const wasmRes = retargetHumanoidWasm({
+    // 5. Pure-Rust WASM Kernel path (22-bone FK + Pole Vector Solver + Fullbody IK + Hermite Smooth)
+    const limbRadii = this._measureCharacterLimbRadii(character, bones, restWorldPositions);
+    const wasmRes = retargetHumanoidWasm({
         THREE,
         character,
         bones,
@@ -1149,10 +1102,18 @@ export class MocapRetargeter {
           for (const tt of twistTracks) {
             wasmRes.tracks.push(tt);
           }
+          for (const pKey of ['leftForearm', 'rightForearm', 'leftArm', 'rightArm', 'leftUpLeg', 'rightUpLeg']) {
+            const pb = bones[pKey];
+            const buf = wasmRes.coreQuatBuffers[pKey];
+            if (!pb || !buf) continue;
+            const tr = wasmRes.tracks.find((t) => t.name === `${pb.name}.quaternion`);
+            if (tr && tr.values?.length === buf.length) tr.values.set(buf);
+          }
         }
 
         // Optional FaceLandmarker blendshapes + jaw + fine head pose refinement
         let faceTracksCount = 0;
+        this._vrmFaceData = null;
         if (options.trackFace !== false && Array.isArray(mocapResult.faceFrames) && wasmRes.coreQuatBuffers) {
           const faceRes = solveFaceAndExpressionTracks({
             faceFrames: mocapResult.faceFrames,
@@ -1172,6 +1133,21 @@ export class MocapRetargeter {
             if (htr && htr.values?.length === wasmRes.coreQuatBuffers.head.length) {
               htr.values.set(wasmRes.coreQuatBuffers.head);
             }
+          }
+          if (character.userData?.vrm && mocapResult.faceFrames.length > 0) {
+            this._vrmFaceData = {
+              vrm: character.userData.vrm,
+              frames: mocapResult.faceFrames,
+              fps: Number(mocapResult.fps) || 30,
+              times: wasmRes.times,
+            };
+            faceTracksCount += this._appendVrmExpressionMorphTracks(
+              character.userData.vrm,
+              mocapResult.faceFrames,
+              wasmRes.times,
+              wasmRes.tracks
+            );
+            this._applyVrmFaceAtTime(0);
           }
         }
 
@@ -1225,736 +1201,10 @@ export class MocapRetargeter {
           faceTracks: faceTracksCount,
         };
       }
-    }
-
-    // 6. Subject torso basis per frame (blending hip & shoulder lines for stability)
-    const frameBases = new Array(frames.length);
-    const fwdSamples = [];
-
-    for (let i = 0; i < frames.length; i++) {
-      const f = frames[i];
-      const lHip = v3(f.leftHip);
-      const rHip = v3(f.rightHip);
-      const lSh = v3(f.leftShoulder);
-      const rSh = v3(f.rightShoulder);
-      const midHipPt = v3(f.midHip);
-      const neckPt = f.neck ? v3(f.neck) : v3(f.spine);
-
-      const hipDiff = lHip.clone().sub(rHip);
-      const shDiff = lSh.clone().sub(rSh);
-      if (hipDiff.lengthSq() > 1e-8) hipDiff.normalize();
-      if (shDiff.lengthSq() > 1e-8) shDiff.normalize();
-
-      // Blend hip and shoulder lateral axes so single-hip depth noise cannot spin the pelvis
-      const pelvisSide = hipDiff.clone().multiplyScalar(0.55).addScaledVector(shDiff, 0.45);
-      const chestSide = shDiff.clone().multiplyScalar(0.80).addScaledVector(hipDiff, 0.20);
-      if (pelvisSide.lengthSq() < 1e-8) pelvisSide.set(1, 0, 0);
-      else pelvisSide.normalize();
-      if (chestSide.lengthSq() < 1e-8) chestSide.copy(pelvisSide);
-      else chestSide.normalize();
-
-      const torsoUp = neckPt.clone().sub(midHipPt);
-      if (torsoUp.lengthSq() < 1e-8) {
-        torsoUp.set(0, 1, 0);
-      } else {
-        torsoUp.normalize();
-        const t = Math.max(0, Math.min(1, (torsoUp.y + 0.22) / 0.57));
-        const smoothW = t * t * (3 - 2 * t);
-        torsoUp.lerp(_Y_AXIS, 1 - smoothW);
-        if (torsoUp.lengthSq() < 1e-8) torsoUp.set(0, 1, 0);
-        else torsoUp.normalize();
-      }
-
-      const sideXZ = new THREE.Vector3(pelvisSide.x, 0, pelvisSide.z);
-      if (sideXZ.lengthSq() > 1e-6) sideXZ.normalize();
-      else sideXZ.set(1, 0, 0);
-      const fwdXZ = new THREE.Vector3().crossVectors(sideXZ, _Y_AXIS).normalize();
-
-      frameBases[i] = { pelvisSide, chestSide, torsoUp, sideXZ, fwdXZ };
-      fwdSamples.push(fwdXZ);
-    }
-
-    // Compute canonical subject reference basis using trimmed circular average
-    // across the clip (ignores initial fade-in outlier frames).
-    let refFwd = new THREE.Vector3(0, 0, 1);
-    if (fwdSamples.length > 0) {
-      const startIdx = fwdSamples.length > 20 ? Math.floor(fwdSamples.length * 0.08) : 0;
-      const endIdx = fwdSamples.length > 20 ? Math.ceil(fwdSamples.length * 0.92) : fwdSamples.length;
-      const sumFwd = new THREE.Vector3();
-      for (let i = startIdx; i < endIdx; i++) {
-        sumFwd.add(fwdSamples[i]);
-      }
-      if (sumFwd.lengthSq() > 1e-6) {
-        refFwd.copy(sumFwd).setY(0).normalize();
-      } else {
-        refFwd.copy(fwdSamples[Math.floor(fwdSamples.length / 2)]);
-      }
-    }
-    const refSide = new THREE.Vector3().crossVectors(_Y_AXIS, refFwd).normalize();
-    const refBasis = { side: refSide, up: _Y_AXIS.clone(), fwd: refFwd };
-
-    // Reference hip position (median of clip) = model origin
-    const refMidHip = new THREE.Vector3(
-      medianOf(frames.map((f) => f.midHip?.[0])) ?? 0,
-      medianOf(frames.map((f) => f.midHip?.[1])) ?? 0,
-      medianOf(frames.map((f) => f.midHip?.[2])) ?? 0
-    );
-
-    // 7. Pure Horizontal Yaw Alignment (Camera Space -> Model Space)
-    const inferredYawDeg = THREE.MathUtils.radToDeg(signedAngleXZ(refBasis.fwd, charBasis.fwd));
-    const autoAlignQ = new THREE.Quaternion().setFromAxisAngle(
-      _Y_AXIS,
-      autoAlign ? THREE.MathUtils.degToRad(inferredYawDeg) : 0
-    );
-    const yawOffsetQ = new THREE.Quaternion().setFromAxisAngle(
-      _Y_AXIS,
-      THREE.MathUtils.degToRad(yawOffsetDeg)
-    );
-    const alignQ = yawOffsetQ.clone().multiply(autoAlignQ);
-
-    let facingLabel = 'Front-facing (facing toward camera)';
-    {
-      const fz = THREE.MathUtils.clamp(refBasis.fwd.z, -1, 1);
-      const angle = Math.round(THREE.MathUtils.radToDeg(Math.acos(fz)));
-      if (fz > 0.6) facingLabel = 'Front-facing (facing toward camera)';
-      else if (fz < -0.6) facingLabel = 'Back-facing (turned away from camera)';
-      else facingLabel = `Side-angled ~${angle}° relative to camera axis`;
-    }
-
-    // 8. Measure character height ratio vs mocap person (leg length)
-    let heightScale = 1.0;
-    if (bones.leftUpLeg && bones.leftLeg && bones.leftFoot) {
-      const p1 = restWorldPositions.get(bones.leftUpLeg.name);
-      const p2 = restWorldPositions.get(bones.leftLeg.name);
-      const p3 = restWorldPositions.get(bones.leftFoot.name);
-      if (p1 && p2 && p3) {
-        const charLegLen = p1.distanceTo(p2) + p2.distanceTo(p3);
-        const fMid = frames[Math.floor(frames.length / 2)];
-        const mocapLegLen =
-          v3(fMid.leftHip).distanceTo(v3(fMid.leftKnee)) +
-          v3(fMid.leftKnee).distanceTo(v3(fMid.leftAnkle));
-        if (mocapLegLen > 0.1 && charLegLen > 0.1) {
-          heightScale = charLegLen / mocapLegLen;
-        }
-      }
-    }
-
-    // 9. Pre-stabilize camera-depth (Z) jitter on limb vectors across frames
-    const stabilizedFrames = this._stabilizeFrameDepths(frames, depthStability);
-
-    // 10. Prepare track containers
-    const jsClipFps = Math.max(1, Number(mocapResult.fps) || 30);
-    const spineChain = [bones.spine, bones.spine1, bones.spine2].filter(Boolean);
-    const trackBoneSet = new Set([
-      bones.hips,
-      ...spineChain,
-      bones.neck,
-      bones.head,
-      ...limbPairs.map((p) => p.bone),
-      bones.leftHand,
-      bones.rightHand,
-      ...footPairs.map((fp) => bones[fp.key]),
-    ].filter(Boolean));
-    const trackBones = [...trackBoneSet];
-
-    const times = [];
-    const trackValues = {};
-    for (const b of trackBones) {
-      trackValues[`${b.name}.quaternion`] = [];
-    }
-    trackValues[`${bones.hips.name}.position`] = [];
-
-    const restHipsWorldPos = restWorldPositions.get(bones.hips.name).clone();
-    const restHipsWorldQ = restWorldQuats.get(bones.hips.name).clone();
-    const hipsParent = bones.hips.parent;
-    const hipsParentWorldQ = hipsParent
-      ? hipsParent.getWorldQuaternion(new THREE.Quaternion())
-      : new THREE.Quaternion();
-    const hipsParentWorldInv = hipsParentWorldQ.clone().invert();
-    const hipsParentMatrixWorldInv = hipsParent
-      ? hipsParent.matrixWorld.clone().invert()
-      : new THREE.Matrix4();
-
-    const qParentWorld = new THREE.Quaternion();
-    const qParentInv = new THREE.Quaternion();
-
-    /**
-     * Pure-swing parent-space bone solver.
-     * Avoids collinear T-pose child twist calculation which spins thighs/arms 180°.
-     */
-    const solveBone = (bone, targetDirWorld, weight = 1.0, maxAngleRad = Math.PI) => {
-      if (!bone || !bone.parent || !targetDirWorld || targetDirWorld.lengthSq() < 1e-10) return;
-      const info = restBoneDirs.get(bone.name);
-      if (!info) return;
-
-      bone.parent.getWorldQuaternion(qParentWorld);
-      qParentInv.copy(qParentWorld).invert();
-
-      const targetInParent = targetDirWorld.clone().normalize().applyQuaternion(qParentInv);
-      let swing = new THREE.Quaternion().setFromUnitVectors(info.dirParent, targetInParent);
-      if (weight < 0.999) {
-        swing = _IDENTITY_Q.clone().slerp(swing, weight);
-      }
-      if (maxAngleRad < Math.PI - 1e-3) {
-        swing = clampQuaternionAngle(swing, maxAngleRad);
-      }
-      const restQ = restQuats.get(bone.name);
-      bone.quaternion.copy(swing.multiply(restQ));
-      bone.updateMatrixWorld(true);
-    };
-
-    const solveFoot = (footBone, footKey, targetDirWorld, charFwdNow) => {
-      if (!footBone || !footBone.parent) return;
-      const info = footRestDirs.get(footKey);
-      if (!info) return;
-
-      const naturalFootDir = charFwdNow.clone().multiplyScalar(0.85).add(new THREE.Vector3(0, -0.5, 0)).normalize();
-      let blendedDir = naturalFootDir;
-      if (targetDirWorld && targetDirWorld.lengthSq() > 1e-8) {
-        const capDir = targetDirWorld.clone().normalize();
-        // Prevent upside-down or backward-snapped toe detections
-        if (capDir.dot(charFwdNow) < -0.15) {
-          capDir.addScaledVector(charFwdNow, -capDir.dot(charFwdNow) + 0.2).normalize();
-        }
-        blendedDir = naturalFootDir.clone().lerp(capDir, 0.55).normalize();
-      }
-
-      footBone.parent.getWorldQuaternion(qParentWorld);
-      qParentInv.copy(qParentWorld).invert();
-      const targetInParent = blendedDir.applyQuaternion(qParentInv);
-      let swing = new THREE.Quaternion().setFromUnitVectors(info.dirParent, targetInParent);
-      swing = clampQuaternionAngle(swing, THREE.MathUtils.degToRad(35));
-      footBone.quaternion.copy(swing.multiply(restQuats.get(footBone.name)));
-      footBone.updateMatrixWorld(true);
-    };
-
-    // Pass 1: Solve all bone rotations per frame and compute raw world hip positions + foot heights
-    const rawHipsWorldPositions = new Array(frames.length);
-    const rawGroundCorrections = new Float32Array(frames.length);
-
-    for (let i = 0; i < stabilizedFrames.length; i++) {
-      const f = stabilizedFrames[i];
-      const pb = frameBases[i];
-      times.push(Number.isFinite(f.time) ? f.time : Number((i / jsClipFps).toFixed(5)));
-
-      // Instantaneous subject basis mapped into model space
-      const pelvisSideM = pb.pelvisSide.clone().applyQuaternion(alignQ).normalize();
-      const chestSideM = pb.chestSide.clone().applyQuaternion(alignQ).normalize();
-      const torsoUpM = pb.torsoUp.clone().applyQuaternion(alignQ).normalize();
-
-      // A. Upright-stabilized Hips orientation (pelvis takes ~28% of torso lean & damped roll)
-      const hipsUp = _Y_AXIS.clone().lerp(torsoUpM, 0.28).normalize();
-      const hipsSide = pelvisSideM.clone();
-      hipsSide.y *= 0.35; // damp pelvic hip-hike roll
-      hipsSide.addScaledVector(hipsUp, -hipsSide.dot(hipsUp));
-      if (hipsSide.lengthSq() < 1e-6) hipsSide.copy(charBasis.side);
-      else hipsSide.normalize();
-      const hipsFwd = new THREE.Vector3().crossVectors(hipsSide, hipsUp).normalize();
-
-      const qPelvisWorld = basisQuaternion(hipsSide, hipsUp, hipsFwd);
-      const deltaPelvisWorld = qPelvisWorld.clone().multiply(qCharCanonicalInv);
-      const targetHipsWorldQ = deltaPelvisWorld.multiply(restHipsWorldQ);
-      bones.hips.quaternion.copy(hipsParentWorldInv.clone().multiply(targetHipsWorldQ));
-      bones.hips.updateMatrixWorld(true);
-
-      // B. Multi-bone Spine distribution (remaining 72% torso lean + shoulder-vs-hip twist)
-      if (spineChain.length > 0) {
-        const qRemainSwing = new THREE.Quaternion().setFromUnitVectors(hipsUp, torsoUpM);
-
-        // Axial twist between pelvisSideM and chestSideM around torsoUpM
-        const pSideProj = hipsSide.clone().addScaledVector(torsoUpM, -hipsSide.dot(torsoUpM));
-        const cSideProj = chestSideM.clone().addScaledVector(torsoUpM, -chestSideM.dot(torsoUpM));
-        let twistAngle = 0;
-        if (pSideProj.lengthSq() > 1e-6 && cSideProj.lengthSq() > 1e-6) {
-          pSideProj.normalize();
-          cSideProj.normalize();
-          const cross = new THREE.Vector3().crossVectors(pSideProj, cSideProj);
-          twistAngle = Math.atan2(cross.dot(torsoUpM), pSideProj.dot(cSideProj));
-          twistAngle = THREE.MathUtils.clamp(twistAngle, -0.65, 0.65);
-        }
-        const qTwist = new THREE.Quaternion().setFromAxisAngle(torsoUpM, twistAngle);
-        const qTotalSpine = qTwist.multiply(qRemainSwing);
-        const qStepWorld = _IDENTITY_Q.clone().slerp(qTotalSpine, 1.0 / spineChain.length);
-
-        for (const spBone of spineChain) {
-          spBone.parent.getWorldQuaternion(qParentWorld);
-          qParentInv.copy(qParentWorld).invert();
-          const curWorldQ = spBone.parent.getWorldQuaternion(new THREE.Quaternion()).multiply(restQuats.get(spBone.name));
-          const nextWorldQ = qStepWorld.clone().multiply(curWorldQ);
-          spBone.quaternion.copy(qParentInv.multiply(nextWorldQ));
-          spBone.updateMatrixWorld(true);
-        }
-      }
-
-      // C. Subtle Neck & Head orientation
-      if (f.nose && f.neck && (bones.neck || bones.head)) {
-        const headVec = v3(f.nose).sub(v3(f.neck)).applyQuaternion(alignQ);
-        if (headVec.lengthSq() > 1e-6) {
-          headVec.normalize();
-          const neutralHeadDir = torsoUpM.clone().multiplyScalar(0.65).addScaledVector(hipsFwd, 0.76).normalize();
-          let qHeadDelta = new THREE.Quaternion().setFromUnitVectors(neutralHeadDir, headVec);
-          qHeadDelta = clampQuaternionAngle(qHeadDelta, THREE.MathUtils.degToRad(22));
-          const headTargets = [bones.neck, bones.head].filter(Boolean);
-          const qHeadStep = _IDENTITY_Q.clone().slerp(qHeadDelta, 0.55 / headTargets.length);
-          for (const hb of headTargets) {
-            hb.parent.getWorldQuaternion(qParentWorld);
-            qParentInv.copy(qParentWorld).invert();
-            const curWorldQ = hb.parent.getWorldQuaternion(new THREE.Quaternion()).multiply(restQuats.get(hb.name));
-            hb.quaternion.copy(qParentInv.multiply(qHeadStep.clone().multiply(curWorldQ)));
-            hb.updateMatrixWorld(true);
-          }
-        }
-      }
-
-      // D. Stabilize & Solve Arms (with natural overhead clavicle lift)
-      {
-        const lSh = v3(f.leftShoulder).applyQuaternion(alignQ);
-        const lElb = v3(f.leftElbow).applyQuaternion(alignQ);
-        const lWri = v3(f.leftWrist).applyQuaternion(alignQ);
-        const dUpper = this._constrainArmVector(lElb.clone().sub(lSh), hipsSide, torsoUpM, hipsFwd, true);
-        const dLower = this._constrainForearmVector(lWri.clone().sub(lElb), dUpper, hipsFwd);
-
-        if (bones.leftShoulder) {
-          const elev = THREE.MathUtils.clamp(dUpper.clone().normalize().dot(torsoUpM), 0, 1);
-          const clavW = 0.16 + elev * 0.22;
-          solveBone(bones.leftShoulder, dUpper, clavW, THREE.MathUtils.degToRad(24));
-        }
-        solveBone(bones.leftArm, dUpper);
-        solveBone(bones.leftForearm, dLower);
-
-        if (bones.leftHand) {
-          const handDir = f.leftHandIndex
-            ? v3(f.leftHandIndex).applyQuaternion(alignQ).sub(lWri).normalize().lerp(dLower.clone().normalize(), 0.6)
-            : dLower;
-          solveBone(bones.leftHand, handDir, 0.5, THREE.MathUtils.degToRad(25));
-        }
-      }
-      {
-        const rSh = v3(f.rightShoulder).applyQuaternion(alignQ);
-        const rElb = v3(f.rightElbow).applyQuaternion(alignQ);
-        const rWri = v3(f.rightWrist).applyQuaternion(alignQ);
-        const dUpper = this._constrainArmVector(rElb.clone().sub(rSh), hipsSide, torsoUpM, hipsFwd, false);
-        const dLower = this._constrainForearmVector(rWri.clone().sub(rElb), dUpper, hipsFwd);
-
-        if (bones.rightShoulder) {
-          const elev = THREE.MathUtils.clamp(dUpper.clone().normalize().dot(torsoUpM), 0, 1);
-          const clavW = 0.16 + elev * 0.22;
-          solveBone(bones.rightShoulder, dUpper, clavW, THREE.MathUtils.degToRad(24));
-        }
-        solveBone(bones.rightArm, dUpper);
-        solveBone(bones.rightForearm, dLower);
-
-        if (bones.rightHand) {
-          const handDir = f.rightHandIndex
-            ? v3(f.rightHandIndex).applyQuaternion(alignQ).sub(rWri).normalize().lerp(dLower.clone().normalize(), 0.6)
-            : dLower;
-          solveBone(bones.rightHand, handDir, 0.5, THREE.MathUtils.degToRad(25));
-        }
-      }
-
-      // E. Stabilize & Solve Legs (with anti-crossover & knee hinge limits)
-      {
-        const lHip = v3(f.leftHip).applyQuaternion(alignQ);
-        const lKnee = v3(f.leftKnee).applyQuaternion(alignQ);
-        const lAnk = v3(f.leftAnkle).applyQuaternion(alignQ);
-        const dThigh = this._constrainThighVector(lKnee.clone().sub(lHip), hipsSide, _Y_AXIS, hipsFwd, true);
-        const dShin = this._constrainShinVector(lAnk.clone().sub(lKnee), dThigh, hipsSide, hipsFwd, true);
-        solveBone(bones.leftUpLeg, dThigh);
-        solveBone(bones.leftLeg, dShin);
-      }
-      {
-        const rHip = v3(f.rightHip).applyQuaternion(alignQ);
-        const rKnee = v3(f.rightKnee).applyQuaternion(alignQ);
-        const rAnk = v3(f.rightAnkle).applyQuaternion(alignQ);
-        const dThigh = this._constrainThighVector(rKnee.clone().sub(rHip), hipsSide, _Y_AXIS, hipsFwd, false);
-        const dShin = this._constrainShinVector(rAnk.clone().sub(rKnee), dThigh, hipsSide, hipsFwd, false);
-        solveBone(bones.rightUpLeg, dThigh);
-        solveBone(bones.rightLeg, dShin);
-      }
-
-      // F. Feet: ankle -> toe roll with anatomical clamping
-      for (const fp of footPairs) {
-        const targetDir = (f[fp.ankle] && f[fp.toe])
-          ? v3(f[fp.toe]).sub(v3(f[fp.ankle])).applyQuaternion(alignQ)
-          : null;
-        solveFoot(bones[fp.key], fp.key, targetDir, hipsFwd);
-      }
-
-      // G. Root translation in world space + floor grounding probe
-      const curMidHip = v3(f.midHip);
-      const deltaPosWorld = enableRootMotion
-        ? curMidHip.sub(refMidHip).multiplyScalar(heightScale * rootMotionScale).applyQuaternion(alignQ)
-        : new THREE.Vector3();
-      // Damp vertical root bob slightly to avoid camera-scale bounce
-      deltaPosWorld.y *= 0.65;
-
-      const targetHipsWorldPos = restHipsWorldPos.clone().add(deltaPosWorld);
-      rawHipsWorldPositions[i] = targetHipsWorldPos;
-
-      // Temporarily apply targetHipsWorldPos to measure lowest foot height in world space
-      const tempLocalPos = targetHipsWorldPos.clone().applyMatrix4(hipsParentMatrixWorldInv);
-      bones.hips.position.copy(tempLocalPos);
-      bones.hips.updateMatrixWorld(true);
-
-      if (groundFeet && groundProbeBones.length > 0) {
-        const curMinFootY = Math.min(
-          ...groundProbeBones.map((b) => b.getWorldPosition(new THREE.Vector3()).y)
-        );
-        rawGroundCorrections[i] = restMinFootY - curMinFootY;
-      }
-
-      // Record bone quaternions for this frame
-      for (const b of trackBones) {
-        trackValues[`${b.name}.quaternion`].push(
-          b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w
-        );
-      }
-    }
-
-    // 11. Smooth floor grounding offset & finalize parent-space Hips position track
-    const smoothedGroundY = this._smoothScalarArray(rawGroundCorrections, 3);
-    for (let i = 0; i < frames.length; i++) {
-      const worldPos = rawHipsWorldPositions[i].clone();
-      if (groundFeet) {
-        worldPos.y += smoothedGroundY[i];
-      }
-      const localPos = worldPos.applyMatrix4(hipsParentMatrixWorldInv);
-      trackValues[`${bones.hips.name}.position`].push(localPos.x, localPos.y, localPos.z);
-    }
-
-    // 12. Enforce quaternion hemisphere continuity, despike glitches & zero-phase SLERP smoothing
-    const clipFps = Number(mocapResult.fps) || 30;
-    for (const b of trackBones) {
-      const key = `${b.name}.quaternion`;
-      trackValues[key] = this._smoothQuaternionTrack(trackValues[key], smoothing, clipFps);
-    }
-
-    // 13. Reset character to bind transforms before building/playing the clip
-    character.traverse((o) => {
-      if (!o.isBone) return;
-      const q = restQuats.get(o.name);
-      const p = restPositions.get(o.name);
-      if (q) o.quaternion.copy(q);
-      if (p) o.position.copy(p);
-    });
-    character.updateMatrixWorld(true);
-
-    // 14. Build keyframe tracks
-    const tracks = [];
-    const timesArr = new Float32Array(times);
-
-    for (const [trackName, vals] of Object.entries(trackValues)) {
-      if (trackName.endsWith('.position')) {
-        tracks.push(new THREE.VectorKeyframeTrack(trackName, timesArr, new Float32Array(vals)));
-      } else if (trackName.endsWith('.quaternion')) {
-        tracks.push(new THREE.QuaternionKeyframeTrack(trackName, timesArr, new Float32Array(vals)));
-      }
-    }
-
-    const duration = times[times.length - 1] || 0;
-    const clip = new THREE.AnimationClip('Mocap_MediaPipe_Action', duration, tracks);
-
-    // 15. Bind clip to character & mixer (reusing unified cleanup/mixer binding)
-    this._bindClipToMixer(character, clip);
-
-    const jsFacing = this._computeFacingSummary(
-      frames,
-      charBasis,
-      Boolean(options.mirrorX),
-      autoAlign,
-      yawOffsetDeg,
-    );
-    this.lastAlignment = {
-      autoAlign,
-      yawOffsetDeg,
-      inferredYawDeg,
-      facingLabel,
-      cameraHint: jsFacing.cameraHint,
-      aligned: autoAlign,
-      groundFeet,
-      rootMotion: enableRootMotion,
-      smoothing,
-      depthStability,
-      footLock: footLockCounts,
-      engine: 'js',
-    };
-
-    if (typeof window !== 'undefined') {
-      try { window.rigSystem?.updateSkeletonHelper?.(); } catch (_) { /* ignore */ }
-    }
-
-    console.log(
-      `[MocapRetargeter] Retargeting complete! ${tracks.length} tracks / ${times.length} frames (${duration.toFixed(2)}s). ` +
-      `Aligned: ${this.lastAlignment.aligned}, inferred yaw ${inferredYawDeg.toFixed(1)}°, facing: ${facingLabel}.`
-    );
-
     return {
-      success: true,
-      engine: 'js',
-      duration,
-      numFrames: times.length,
-      tracksCount: tracks.length,
-      clipName: clip.name,
-      inferredYawDeg,
-      facingLabel,
-      aligned: this.lastAlignment.aligned,
-      autoAlign,
-      yawOffsetDeg,
-      footLock: footLockCounts,
+      success: false,
+      error: 'mocap_kernel.wasm retargeting failed to generate animation tracks.',
     };
-  }
-
-  // ---------------------------------------------------------------- //
-  // Anatomical & Temporal Stabilization Helpers
-  // ---------------------------------------------------------------- //
-
-  /**
-   * Damps high-frequency monocular depth (camera Z) jitter on limb joints
-   * while preserving 2D image-plane (X, Y) crispness.
-   */
-  _stabilizeFrameDepths(frames, depthStability) {
-    if (!frames || frames.length <= 2 || depthStability <= 0.01) return frames;
-    const limbKeys = [
-      'leftShoulder', 'rightShoulder',
-      'leftElbow', 'rightElbow',
-      'leftWrist', 'rightWrist',
-      'leftHandIndex', 'rightHandIndex',
-      'leftHip', 'rightHip',
-      'leftKnee', 'rightKnee',
-      'leftAnkle', 'rightAnkle',
-      'leftFoot', 'rightFoot',
-    ];
-    const cloned = frames.map((f) => {
-      const copy = { time: f.time };
-      for (const k of Object.keys(f)) {
-        if (Array.isArray(f[k])) copy[k] = f[k].slice();
-      }
-      return copy;
-    });
-
-    // Zero-phase forward-backward smoothing specifically on camera Z coordinate
-    // and damping extreme relative Z spikes.
-    const alpha = THREE.MathUtils.clamp(1.0 - depthStability * 0.78, 0.15, 0.95);
-    const zScale = 1.0 - depthStability * 0.35;
-
-    for (const key of limbKeys) {
-      // Forward pass on Z
-      for (let i = 1; i < cloned.length; i++) {
-        if (!cloned[i][key] || !cloned[i - 1][key]) continue;
-        cloned[i][key][2] = alpha * cloned[i][key][2] + (1 - alpha) * cloned[i - 1][key][2];
-      }
-      // Backward pass on Z
-      for (let i = cloned.length - 2; i >= 0; i--) {
-        if (!cloned[i][key] || !cloned[i + 1][key]) continue;
-        cloned[i][key][2] = alpha * cloned[i][key][2] + (1 - alpha) * cloned[i + 1][key][2];
-      }
-      // Compress extreme Z excursions relative to midHip.z
-      for (let i = 0; i < cloned.length; i++) {
-        if (!cloned[i][key] || !cloned[i].midHip) continue;
-        const relZ = cloned[i][key][2] - cloned[i].midHip[2];
-        cloned[i][key][2] = cloned[i].midHip[2] + relZ * zScale;
-      }
-    }
-    return cloned;
-  }
-
-  /**
-   * Prevents thigh vectors from crossing over the body midline (scissor legs)
-   * or splaying at impossible angles due to monocular depth noise.
-   */
-  _constrainThighVector(vec, sideAxis, upAxis, fwdAxis, isLeft) {
-    const len = vec.length();
-    if (len < 1e-6) return new THREE.Vector3(0, -1, 0);
-    const u = vec.clone().divideScalar(len);
-
-    let s = u.dot(sideAxis); // +s is Left, -s is Right
-    let y = u.dot(upAxis);
-    let f = u.dot(fwdAxis);
-
-    if (isLeft) {
-      // Left thigh cannot cross inward past -0.06 into right leg space
-      s = THREE.MathUtils.clamp(s, -0.06, 0.65);
-    } else {
-      // Right thigh cannot cross inward past +0.06 into left leg space
-      s = THREE.MathUtils.clamp(s, -0.65, 0.06);
-    }
-    // Prevent thigh from flipping above horizontal (> +35°)
-    y = Math.min(y, 0.55);
-
-    return new THREE.Vector3()
-      .addScaledVector(sideAxis, s)
-      .addScaledVector(upAxis, y)
-      .addScaledVector(fwdAxis, f)
-      .normalize()
-      .multiplyScalar(len);
-  }
-
-  /**
-   * Enforces anatomical knee hinge limits (no forward flamingo hyperextension)
-   * and prevents shins/ankles from crossing the midline.
-   */
-  _constrainShinVector(vec, thighVec, sideAxis, fwdAxis, isLeft) {
-    const len = vec.length();
-    if (len < 1e-6) return thighVec.clone().normalize();
-    const u = vec.clone().divideScalar(len);
-    const uThigh = thighVec.clone().normalize();
-
-    // 1. Prevent inward ankle crossover along sideAxis
-    let s = u.dot(sideAxis);
-    if (isLeft) {
-      if (s < -0.04) u.addScaledVector(sideAxis, -0.04 - s);
-    } else {
-      if (s > 0.04) u.addScaledVector(sideAxis, 0.04 - s);
-    }
-    u.normalize();
-
-    // 2. Knee hinge constraint: shin cannot bend forward (+fwdAxis) ahead of thigh direction
-    const along = u.dot(uThigh);
-    const perp = u.clone().addScaledVector(uThigh, -along);
-    const fwdComponent = perp.dot(fwdAxis);
-    if (fwdComponent > 0.03) {
-      u.addScaledVector(fwdAxis, -(fwdComponent - 0.03));
-      u.normalize();
-    }
-
-    return u.multiplyScalar(len);
-  }
-
-  /**
-   * Prevents upper arms from clipping deeply across the chest midline.
-   */
-  _constrainArmVector(vec, sideAxis, upAxis, fwdAxis, isLeft) {
-    const len = vec.length();
-    if (len < 1e-6) return sideAxis.clone().multiplyScalar(isLeft ? 1 : -1);
-    const u = vec.clone().divideScalar(len);
-
-    let s = u.dot(sideAxis);
-    const f = u.dot(fwdAxis);
-    // If arm is not reaching far forward, prevent it from penetrating inside the torso
-    if (f < 0.35) {
-      if (isLeft && s < -0.15) {
-        u.addScaledVector(sideAxis, -0.15 - s);
-      } else if (!isLeft && s > 0.15) {
-        u.addScaledVector(sideAxis, 0.15 - s);
-      }
-    }
-    return u.normalize().multiplyScalar(len);
-  }
-
-  /**
-   * Prevents elbows from hyperextending backward.
-   */
-  _constrainForearmVector(vec, upperArmVec, fwdAxis) {
-    const len = vec.length();
-    if (len < 1e-6) return upperArmVec.clone();
-    const u = vec.clone().divideScalar(len);
-    const uUpper = upperArmVec.clone().normalize();
-
-    const along = u.dot(uUpper);
-    const perp = u.clone().addScaledVector(uUpper, -along);
-    const backComponent = perp.dot(fwdAxis);
-    if (backComponent < -0.25) {
-      u.addScaledVector(fwdAxis, -0.25 - backComponent);
-      u.normalize();
-    }
-    return u.multiplyScalar(len);
-  }
-
-  _smoothScalarArray(arr, radius = 3) {
-    const n = arr.length;
-    const out = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let sum = 0;
-      let count = 0;
-      for (let k = Math.max(0, i - radius); k <= Math.min(n - 1, i + radius); k++) {
-        sum += arr[k];
-        count++;
-      }
-      out[i] = count > 0 ? sum / count : arr[i];
-    }
-    return out;
-  }
-
-  /**
-   * Enforces quaternion hemisphere continuity (q_i · q_{i-1} >= 0) so
-   * THREE.QuaternionKeyframeTrack never interpolates the long way around (360°),
-   * and applies zero-phase forward-backward SLERP smoothing.
-   */
-  _smoothQuaternionTrack(flatVals, smoothing = 0.35, fps = 30) {
-    const n = Math.floor(flatVals.length / 4);
-    if (n <= 1) return flatVals;
-
-    const quats = new Array(n);
-    for (let i = 0; i < n; i++) {
-      quats[i] = new THREE.Quaternion(
-        flatVals[i * 4],
-        flatVals[i * 4 + 1],
-        flatVals[i * 4 + 2],
-        flatVals[i * 4 + 3]
-      ).normalize();
-    }
-
-    const alignHemi = () => {
-      for (let i = 1; i < n; i++) {
-        if (quats[i - 1].dot(quats[i]) < 0) {
-          quats[i].set(-quats[i].x, -quats[i].y, -quats[i].z, -quats[i].w);
-        }
-      }
-    };
-
-    // 1. Hemisphere sign continuity pass
-    alignHemi();
-
-    // 2. Single-frame spike despiker (suppresses pole-flip or 2D glitch jumps > ~26 deg * dtScale)
-    if (n >= 5) {
-      const dtScale = 30.0 / Math.max(10, Number(fps) || 30);
-      const maxJumpRad = THREE.MathUtils.degToRad(26 * dtScale);
-      const next = quats.map((q) => q.clone());
-      for (let i = 1; i < n - 1; i++) {
-        const qMid = quats[i - 1].clone().slerp(quats[i + 1], 0.5).normalize();
-        if (qMid.dot(quats[i]) < 0) {
-          qMid.set(-qMid.x, -qMid.y, -qMid.z, -qMid.w);
-        }
-        const angMid = 2 * Math.acos(THREE.MathUtils.clamp(Math.abs(qMid.dot(quats[i])), 0, 1));
-        const spanAng = 2 * Math.acos(THREE.MathUtils.clamp(Math.abs(quats[i - 1].dot(quats[i + 1])), 0, 1));
-        if (angMid > maxJumpRad && spanAng < maxJumpRad * 1.15) {
-          next[i].copy(qMid);
-        }
-      }
-      for (let i = 0; i < n; i++) quats[i].copy(next[i]);
-      alignHemi();
-    }
-
-    // 3. Multi-pass zero-phase dt-aware SLERP smoothing
-    if (smoothing > 0.01 && n >= 3) {
-      const fpsFactor = THREE.MathUtils.clamp(30.0 / Math.max(10, Number(fps) || 30), 0.35, 1.5);
-      const alpha = THREE.MathUtils.clamp(1.0 - smoothing * 0.65 * fpsFactor, 0.18, 0.98);
-      const passes = smoothing > 0.45 ? 2 : 1;
-      for (let p = 0; p < passes; p++) {
-        for (let i = 1; i < n; i++) {
-          if (quats[i - 1].dot(quats[i]) < 0) {
-            quats[i].set(-quats[i].x, -quats[i].y, -quats[i].z, -quats[i].w);
-          }
-          quats[i].slerp(quats[i - 1], 1.0 - alpha);
-        }
-        for (let i = n - 2; i >= 0; i--) {
-          if (quats[i + 1].dot(quats[i]) < 0) {
-            quats[i].set(-quats[i].x, -quats[i].y, -quats[i].z, -quats[i].w);
-          }
-          quats[i].slerp(quats[i + 1], 1.0 - alpha);
-        }
-        alignHemi();
-      }
-    }
-
-    const out = new Array(n * 4);
-    for (let i = 0; i < n; i++) {
-      out[i * 4] = quats[i].x;
-      out[i * 4 + 1] = quats[i].y;
-      out[i * 4 + 2] = quats[i].z;
-      out[i * 4 + 3] = quats[i].w;
-    }
-    return out;
   }
 
   // ---------------------------------------------------------------- //
@@ -2009,6 +1259,7 @@ export class MocapRetargeter {
       this.action.paused = false;
       this.mixer.setTime(clamped);
       this.action.paused = prevPaused;
+      this._applyVrmFaceAtTime(clamped);
       if (this.character) {
         this.character.updateMatrixWorld(true);
         if (typeof window !== 'undefined') {
@@ -2021,10 +1272,61 @@ export class MocapRetargeter {
   _update({ delta }) {
     if (this.mixer && this.isPlaying && !this.action?.paused) {
       this.mixer.update(delta || 0.016);
+      this._applyVrmFaceAtTime(this.action?.time ?? 0);
       if (this.character && typeof window !== 'undefined') {
         try { window.rigSystem?.updateSkeletonHelper?.(); } catch (_) { /* ignore */ }
       }
     }
+  }
+
+  _applyVrmFaceAtTime(timeSec) {
+    const fd = this._vrmFaceData;
+    if (!fd?.vrm || !fd.frames?.length) return 0;
+    const idx = Math.max(0, Math.min(fd.frames.length - 1, Math.round((Number(timeSec) || 0) * fd.fps)));
+    const ff = fd.frames[idx];
+    const weights = ff?.blendshapes || ff;
+    return weights ? applyFaceWeightsToVRM(fd.vrm, weights) : 0;
+  }
+
+  _appendVrmExpressionMorphTracks(vrm, faceFrames, times, tracks) {
+    const em = vrm?.expressionManager;
+    const n = times?.length || 0;
+    if (!em?.expressions?.length || n === 0) return 0;
+    const existing = new Set(tracks.map((t) => t.name));
+    const perTarget = new Map();
+    for (let f = 0; f < n; f += 1) {
+      const ff = faceFrames[f];
+      const weights = ff?.blendshapes || ff;
+      if (!weights) continue;
+      applyFaceWeightsToVRM(vrm, weights);
+      for (const expr of em.expressions) {
+        const w = expr.weight || 0;
+        for (const bind of (expr.binds || [])) {
+          if (!bind?.primitives || bind.index == null) continue;
+          for (const mesh of bind.primitives) {
+            const dict = mesh.morphTargetDictionary;
+            if (!dict || !mesh.morphTargetInfluences) continue;
+            const morphName = Object.keys(dict).find((k) => dict[k] === bind.index);
+            const propKey = morphName && !/[\[\].]/.test(morphName) ? morphName : String(bind.index);
+            const trName = `${mesh.name || mesh.uuid}.morphTargetInfluences[${propKey}]`;
+            if (existing.has(trName)) continue;
+            let arr = perTarget.get(trName);
+            if (!arr) { arr = new Float32Array(n); perTarget.set(trName, arr); }
+            arr[f] = Math.min(1, arr[f] + w * (bind.weight ?? 1));
+          }
+        }
+      }
+    }
+    em.resetValues?.();
+    let added = 0;
+    for (const [trName, vals] of perTarget.entries()) {
+      let peak = 0;
+      for (let i = 0; i < n; i += 1) if (vals[i] > peak) peak = vals[i];
+      if (peak < 1e-4) continue;
+      tracks.push(new THREE.NumberKeyframeTrack(trName, times, vals));
+      added += 1;
+    }
+    return added;
   }
 
   /**
@@ -2075,7 +1377,10 @@ export class MocapRetargeter {
       throw new Error('No active retargeted animation clip to export as BVH.');
     }
     const fps = Number(options.fps || this._lastFps || 30);
-    return exportClipToBVH(targetChar, this.currentClip, { fps, ...options });
+    const clip = targetChar.userData?.vrm
+      ? bakeVRMNormalizedToRawTrack(targetChar.userData.vrm, this.currentClip)
+      : this.currentClip;
+    return exportClipToBVH(targetChar, clip, { fps, ...options });
   }
 
   /**
@@ -2087,7 +1392,10 @@ export class MocapRetargeter {
       throw new Error('No active retargeted animation clip to export as FBX.');
     }
     const fps = Number(options.fps || this._lastFps || 30);
-    return exportClipToFBX(targetChar, this.currentClip, { fps, ...options });
+    const clip = targetChar.userData?.vrm
+      ? bakeVRMNormalizedToRawTrack(targetChar.userData.vrm, this.currentClip)
+      : this.currentClip;
+    return exportClipToFBX(targetChar, clip, { fps, ...options });
   }
 
   dispose() {
@@ -2098,6 +1406,7 @@ export class MocapRetargeter {
     }
     this.action = null;
     this.currentClip = null;
+    this._vrmFaceData = null;
     this.isPlaying = false;
   }
 }

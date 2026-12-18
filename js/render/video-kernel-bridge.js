@@ -3,36 +3,63 @@
  * @description High-performance WebAssembly bridge connecting video frames to the Rust Video Kernel
  * (`crates/video_kernel`, compiled with +simd128) for:
  * - Zero-alloc persistent-buffer row inverting (flip_y_rgba)
- * - BT.601 RGBA -> Planar YUV420p (I420)
+ * - BT.601 & ITU-R BT.709 RGBA -> Planar YUV420p (I420) with persistent WASM scratch
  * - 64-bit FNV-1a deterministic frame hashing & frame-to-frame MAE motion diff
  * - Blender-style Metadata Burn-In Stamp (5x7 bitmap font rendered in Rust WASM)
  * - In-place color grading (exposure, contrast, saturation, vignette)
  * - Fast box-filter RGBA downscale for Render Window preview
  */
 
+import {
+  applyColorGradeJs,
+  burnInMetadataJs,
+  downscaleRgbaBoxJs,
+} from './video-kernel-fallback.js';
+
 let wasmInstance = null;
 let wasmExports = null;
 let isInitializing = false;
 let initPromise = null;
 
-// Persistent WASM frame scratch buffer to avoid alloc/dealloc churn per frame
+export const BT709_COLOR_SPACE = Object.freeze({
+  primaries: 'bt709',
+  transfer: 'bt709',
+  matrix: 'bt709',
+  fullRange: false,
+});
+
+// Persistent WASM frame scratch buffers to avoid alloc/dealloc churn per frame
 let scratchPtr = 0;
 let scratchCap = 0;
+let yuvScratchPtr = 0;
+let yuvScratchCap = 0;
 
-function ensureScratch(size) {
-  if (!wasmExports || !wasmExports.alloc_bytes || size <= 0) return 0;
-  if (scratchPtr && scratchCap >= size) return scratchPtr;
-  if (scratchPtr && wasmExports.dealloc_bytes) {
-    wasmExports.dealloc_bytes(scratchPtr, scratchCap);
-    scratchPtr = 0;
-    scratchCap = 0;
+function ensureScratchBuffer(size, currentPtr, currentCap) {
+  if (!wasmExports || !wasmExports.alloc_bytes || size <= 0) {
+    return { ptr: 0, cap: currentCap };
+  }
+  if (currentPtr && currentCap >= size) {
+    return { ptr: currentPtr, cap: currentCap };
+  }
+  if (currentPtr && wasmExports.dealloc_bytes) {
+    wasmExports.dealloc_bytes(currentPtr, currentCap);
   }
   const ptr = wasmExports.alloc_bytes(size);
-  if (ptr) {
-    scratchPtr = ptr;
-    scratchCap = size;
-  }
-  return ptr;
+  return ptr ? { ptr, cap: size } : { ptr: 0, cap: 0 };
+}
+
+function ensureScratch(size) {
+  const next = ensureScratchBuffer(size, scratchPtr, scratchCap);
+  scratchPtr = next.ptr;
+  scratchCap = next.cap;
+  return scratchPtr;
+}
+
+function ensureYuvScratch(size) {
+  const next = ensureScratchBuffer(size, yuvScratchPtr, yuvScratchCap);
+  yuvScratchPtr = next.ptr;
+  yuvScratchCap = next.cap;
+  return yuvScratchPtr;
 }
 
 /**
@@ -73,6 +100,8 @@ export async function initVideoKernel(wasmSource = null) {
       wasmExports = instance.exports;
       scratchPtr = 0;
       scratchCap = 0;
+      yuvScratchPtr = 0;
+      yuvScratchCap = 0;
 
       return true;
     } catch (err) {
@@ -130,77 +159,168 @@ export function flipYInPlace(rgba, width, height) {
   }
 }
 
+function resolvePackedI420Buffer(totalI420, outBuffer) {
+  if (outBuffer instanceof Uint8Array && outBuffer.length >= totalI420) {
+    return outBuffer.length === totalI420 ? outBuffer : outBuffer.subarray(0, totalI420);
+  }
+  if (outBuffer instanceof ArrayBuffer && outBuffer.byteLength >= totalI420) {
+    return new Uint8Array(outBuffer, 0, totalI420);
+  }
+  return new Uint8Array(totalI420);
+}
+
+function runWasmYuv420p(wasmFn, rgba, width, height, contiguous, ySize, totalI420) {
+  if (!wasmFn || !wasmExports?.alloc_bytes || width <= 0 || height <= 0 || !rgba) {
+    return false;
+  }
+  const rgbaSize = width * height * 4;
+  if (rgba.length < rgbaSize) return false;
+  const uvSize = ((width + 1) >> 1) * ((height + 1) >> 1);
+  const basePtr = ensureYuvScratch(rgbaSize + totalI420);
+  if (!basePtr) return false;
+
+  const rgbaPtr = basePtr;
+  const yPtr = basePtr + rgbaSize;
+  const uPtr = yPtr + ySize;
+  const vPtr = uPtr + uvSize;
+  const srcRgba = rgba.length === rgbaSize ? rgba : rgba.subarray(0, rgbaSize);
+  new Uint8Array(wasmExports.memory.buffer, rgbaPtr, rgbaSize).set(srcRgba);
+  wasmFn(rgbaPtr, width, height, yPtr, uPtr, vPtr);
+  contiguous.set(new Uint8Array(wasmExports.memory.buffer, yPtr, totalI420));
+  return true;
+}
+
 /**
- * Converts RGBA to Planar YUV420p (I420).
+ * Converts RGBA to Planar YUV420p (I420) using ITU-R BT.709 studio-swing
+ * (Y in 16..=235, Cb/Cr in 16..=240, matching WebCodecs BT.709 fullRange: false).
+ * Uses persistent WASM scratch pointers (zero per-frame alloc/dealloc churn).
+ * @param {Uint8Array|Uint8ClampedArray} rgba
+ * @param {number} width
+ * @param {number} height
+ * @param {Uint8Array|ArrayBuffer|null} [outBuffer=null]
+ * @returns {{ yPlane: Uint8Array, uPlane: Uint8Array, vPlane: Uint8Array, contiguous: Uint8Array }}
  */
-export function rgbaToYuv420p(rgba, width, height) {
-  const ySize = width * height;
-  const uvSize = (width / 2) * (height / 2);
+export function rgbaToYuv420pBt709(rgba, width, height, outBuffer = null) {
+  const w = Math.max(0, width | 0);
+  const h = Math.max(0, height | 0);
+  const ySize = w * h;
+  const halfW = (w + 1) >> 1;
+  const halfH = (h + 1) >> 1;
+  const uvSize = halfW * halfH;
+  const totalI420 = ySize + 2 * uvSize;
 
-  const yPlane = new Uint8Array(ySize);
-  const uPlane = new Uint8Array(uvSize);
-  const vPlane = new Uint8Array(uvSize);
+  const contiguous = resolvePackedI420Buffer(totalI420, outBuffer);
+  const yPlane = contiguous.subarray(0, ySize);
+  const uPlane = contiguous.subarray(ySize, ySize + uvSize);
+  const vPlane = contiguous.subarray(ySize + uvSize, totalI420);
 
-  if (wasmExports && wasmExports.alloc_bytes && wasmExports.rgba_to_yuv420p) {
-    const rgbaSize = width * height * 4;
-    let rgbaPtr = 0;
-    let yPtr = 0;
-    let uPtr = 0;
-    let vPtr = 0;
-    try {
-      rgbaPtr = wasmExports.alloc_bytes(rgbaSize);
-      yPtr = wasmExports.alloc_bytes(ySize);
-      uPtr = wasmExports.alloc_bytes(uvSize);
-      vPtr = wasmExports.alloc_bytes(uvSize);
+  if (!rgba || w === 0 || h === 0) {
+    return { yPlane, uPlane, vPlane, contiguous };
+  }
 
-      if (rgbaPtr && yPtr && uPtr && vPtr) {
-        new Uint8Array(wasmExports.memory.buffer, rgbaPtr, rgbaSize).set(rgba);
-        wasmExports.rgba_to_yuv420p(rgbaPtr, width, height, yPtr, uPtr, vPtr);
-        const postMemoryU8 = new Uint8Array(wasmExports.memory.buffer);
-        yPlane.set(postMemoryU8.subarray(yPtr, yPtr + ySize));
-        uPlane.set(postMemoryU8.subarray(uPtr, uPtr + uvSize));
-        vPlane.set(postMemoryU8.subarray(vPtr, vPtr + uvSize));
-        return { yPlane, uPlane, vPlane };
-      }
-    } finally {
-      if (rgbaPtr) wasmExports.dealloc_bytes(rgbaPtr, rgbaSize);
-      if (yPtr) wasmExports.dealloc_bytes(yPtr, ySize);
-      if (uPtr) wasmExports.dealloc_bytes(uPtr, uvSize);
-      if (vPtr) wasmExports.dealloc_bytes(vPtr, uvSize);
+  if (runWasmYuv420p(wasmExports?.rgba_to_yuv420p_bt709, rgba, w, h, contiguous, ySize, totalI420)) {
+    return { yPlane, uPlane, vPlane, contiguous };
+  }
+
+  for (let r = 0; r < h; r++) {
+    const rowOffset = r * w;
+    const rgbaRow = rowOffset * 4;
+    for (let c = 0; c < w; c++) {
+      const px = rgbaRow + c * 4;
+      const y = ((47 * rgba[px] + 157 * rgba[px + 1] + 16 * rgba[px + 2] + 128) >> 8) + 16;
+      yPlane[rowOffset + c] = y < 16 ? 16 : (y > 235 ? 235 : y);
     }
   }
 
-  for (let r = 0; r < height; r++) {
-    const rowOffset = r * width;
+  for (let uvY = 0; uvY < halfH; uvY++) {
+    const yTop = uvY * 2;
+    const yBot = Math.min(h - 1, yTop + 1);
+    const uvRow = uvY * halfW;
+    for (let uvX = 0; uvX < halfW; uvX++) {
+      const xLeft = uvX * 2;
+      const xRight = Math.min(w - 1, xLeft + 1);
+      const p0 = (yTop * w + xLeft) * 4;
+      const p1 = (yTop * w + xRight) * 4;
+      const p2 = (yBot * w + xLeft) * 4;
+      const p3 = (yBot * w + xRight) * 4;
+      const avgR = (rgba[p0] + rgba[p1] + rgba[p2] + rgba[p3]) >> 2;
+      const avgG = (rgba[p0 + 1] + rgba[p1 + 1] + rgba[p2 + 1] + rgba[p3 + 1]) >> 2;
+      const avgB = (rgba[p0 + 2] + rgba[p1 + 2] + rgba[p2 + 2] + rgba[p3 + 2]) >> 2;
+      const uvIdx = uvRow + uvX;
+      const u = ((-26 * avgR - 86 * avgG + 112 * avgB + 128) >> 8) + 128;
+      const v = ((112 * avgR - 102 * avgG - 10 * avgB + 128) >> 8) + 128;
+      uPlane[uvIdx] = u < 16 ? 16 : (u > 240 ? 240 : u);
+      vPlane[uvIdx] = v < 16 ? 16 : (v > 240 ? 240 : v);
+    }
+  }
+
+  return { yPlane, uPlane, vPlane, contiguous };
+}
+
+/**
+ * Converts RGBA to Planar YUV420p (I420). Defaults to BT.601; pass
+ * `{ colorStandard: 'bt709' }` for ITU-R BT.709 studio-swing.
+ * @param {Uint8Array|Uint8ClampedArray} rgba
+ * @param {number} width
+ * @param {number} height
+ * @param {{ colorStandard?: 'bt601'|'bt709', outBuffer?: Uint8Array|ArrayBuffer|null }} [options]
+ * @returns {{ yPlane: Uint8Array, uPlane: Uint8Array, vPlane: Uint8Array, contiguous: Uint8Array }}
+ */
+export function rgbaToYuv420p(rgba, width, height, options = {}) {
+  if (options?.colorStandard === 'bt709') {
+    return rgbaToYuv420pBt709(rgba, width, height, options.outBuffer ?? null);
+  }
+
+  const w = Math.max(0, width | 0);
+  const h = Math.max(0, height | 0);
+  const ySize = w * h;
+  const halfW = (w + 1) >> 1;
+  const halfH = (h + 1) >> 1;
+  const uvSize = halfW * halfH;
+  const totalI420 = ySize + 2 * uvSize;
+
+  const contiguous = resolvePackedI420Buffer(totalI420, options?.outBuffer ?? null);
+  const yPlane = contiguous.subarray(0, ySize);
+  const uPlane = contiguous.subarray(ySize, ySize + uvSize);
+  const vPlane = contiguous.subarray(ySize + uvSize, totalI420);
+
+  if (!rgba || w === 0 || h === 0) {
+    return { yPlane, uPlane, vPlane, contiguous };
+  }
+
+  if (runWasmYuv420p(wasmExports?.rgba_to_yuv420p, rgba, w, h, contiguous, ySize, totalI420)) {
+    return { yPlane, uPlane, vPlane, contiguous };
+  }
+
+  for (let r = 0; r < h; r++) {
+    const rowOffset = r * w;
     const rgbaRow = rowOffset * 4;
-    for (let c = 0; c < width; c++) {
+    for (let c = 0; c < w; c++) {
       const px = rgbaRow + c * 4;
       yPlane[rowOffset + c] = Math.min(255, Math.max(0, (77 * rgba[px] + 150 * rgba[px + 1] + 29 * rgba[px + 2]) >> 8));
     }
   }
 
-  const halfW = width / 2;
-  const halfH = height / 2;
   for (let uvY = 0; uvY < halfH; uvY++) {
     const yTop = uvY * 2;
-    const yBot = yTop + 1;
+    const yBot = Math.min(h - 1, yTop + 1);
     const uvRow = uvY * halfW;
     for (let uvX = 0; uvX < halfW; uvX++) {
       const xLeft = uvX * 2;
-      const xRight = xLeft + 1;
-      const p0 = (yTop * width + xLeft) * 4;
-      const p1 = (yTop * width + xRight) * 4;
-      const p2 = (yBot * width + xLeft) * 4;
-      const p3 = (yBot * width + xRight) * 4;
+      const xRight = Math.min(w - 1, xLeft + 1);
+      const p0 = (yTop * w + xLeft) * 4;
+      const p1 = (yTop * w + xRight) * 4;
+      const p2 = (yBot * w + xLeft) * 4;
+      const p3 = (yBot * w + xRight) * 4;
       const avgR = (rgba[p0] + rgba[p1] + rgba[p2] + rgba[p3]) >> 2;
       const avgG = (rgba[p0 + 1] + rgba[p1 + 1] + rgba[p2 + 1] + rgba[p3 + 1]) >> 2;
       const avgB = (rgba[p0 + 2] + rgba[p1 + 2] + rgba[p2 + 2] + rgba[p3 + 2]) >> 2;
       const uvIdx = uvRow + uvX;
-      uPlane[uvIdx] = Math.min(255, Math.max(0, ((-43 * avgR - 84 * avgG + 128 * avgB) >> 8) + 128));
+      uPlane[uvIdx] = Math.min(255, Math.max(0, ((-43 * avgR - 85 * avgG + 128 * avgB) >> 8) + 128));
       vPlane[uvIdx] = Math.min(255, Math.max(0, ((128 * avgR - 107 * avgG - 21 * avgB) >> 8) + 128));
     }
   }
-  return { yPlane, uPlane, vPlane };
+  return { yPlane, uPlane, vPlane, contiguous };
 }
 
 /**
@@ -285,6 +405,7 @@ export function applyColorGradeInPlace(rgba, width, height, opts = {}) {
       return;
     }
   }
+  applyColorGradeJs(rgba, width, height, exposure, contrast, saturation, vignette);
 }
 
 /**
@@ -317,6 +438,9 @@ export function burnInMetadataInPlace(rgba, width, height, text, opts = {}) {
     }
     if (tPtr) wasmExports.dealloc_bytes(tPtr, clean.length);
   }
+  const pos = opts.position === 'top' ? 1 : 0;
+  const scale = Math.max(0, Math.round(opts.scale || 0));
+  burnInMetadataJs(rgba, width, height, clean, pos, scale);
 }
 
 /**
@@ -342,5 +466,5 @@ export function downscaleRgbaBox(src, sw, sh, dw, dh) {
     if (sPtr) wasmExports.dealloc_bytes(sPtr, sBytes);
     if (dPtr) wasmExports.dealloc_bytes(dPtr, dBytes);
   }
-  return dst;
+  return downscaleRgbaBoxJs(src, sw, sh, dw, dh, dst);
 }

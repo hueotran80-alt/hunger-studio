@@ -129,17 +129,23 @@ function excluded(node, root) {
       if (data.isRenderableStage) continue;
       if (node.isLight && parent.name === 'Studio_Lighting') continue;
       if (data.isSystemObject || data.isHelper || data.isLightHelper || data.isCameraPart ||
-          data.isCameraObject || parent.isCamera || parent.isTransformControls || parent.isBone) return true;
+          data.isCameraObject || parent.isCamera || parent.isTransformControls || parent.isTransformControlsRoot || parent.isBone) return true;
     }
   }
   return false;
 }
 
-export function getTracingSize(width, height, scale) {
+export function getTracingSize(width, height, scale, limits = null) {
   if (![width, height].every((n) => Number.isFinite(n) && n > 0) || ![0.5, 1, 2].includes(scale)) {
     throw new Error('Invalid render dimensions.');
   }
-  const factor = Math.min(scale, 2048 / width, 2048 / height, Math.sqrt(2000000 / (width * height)));
+  const devMaxDim = Number(limits?.maxTextureDimension2D);
+  const devMaxSbb = Number(limits?.maxStorageBufferBindingSize);
+  const maxDim = Number.isFinite(devMaxDim) && devMaxDim > 0 ? Math.min(3840, devMaxDim) : 2048;
+  const maxPixels = Number.isFinite(devMaxSbb) && devMaxSbb > 0
+    ? Math.min(3840 * 2160, Math.floor(devMaxSbb / 16))
+    : 2000000;
+  const factor = Math.min(scale, maxDim / width, maxDim / height, Math.sqrt(maxPixels / (width * height)));
   return { width: Math.max(1, Math.floor(width * factor)), height: Math.max(1, Math.floor(height * factor)) };
 }
 
@@ -227,6 +233,8 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
         const total = geometry.index?.count ?? geometry.attributes.position.count;
         const multiple = Array.isArray(mesh.material);
         if (!multiple && geometry.drawRange.start === 0 && geometry.drawRange.count >= total) continue;
+        // Preserve InstancedMesh natively so scene-abi-adapter keeps BLAS/TLAS instancing & multi-material groups intact.
+        if (mesh.isInstancedMesh && geometry.drawRange.start === 0 && geometry.drawRange.count >= total) continue;
         // The generator ignores drawRange and assigns one material per mesh instead of per group.
         const groups = multiple ? geometry.groups : [{ start: 0, count: total }];
         for (const group of groups) {
@@ -243,7 +251,14 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
           part.clearGroups();
           part.setDrawRange(0, Infinity);
           resources.add(part);
-          const child = new THREE.Mesh(part, material);
+          let child;
+          if (mesh.isInstancedMesh) {
+            child = new THREE.InstancedMesh(part, material, mesh.count);
+            child.instanceMatrix.copy(mesh.instanceMatrix);
+            if (mesh.instanceColor) child.instanceColor = mesh.instanceColor.clone();
+          } else {
+            child = new THREE.Mesh(part, material);
+          }
           child.name = mesh.name;
           child.matrix.copy(mesh.matrix);
           child.matrixAutoUpdate = false;
@@ -331,12 +346,16 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     resources.add(clone);
     return clone;
   }
+  function refreshWorldMatrices(obj, updateChildren) {
+    for (let p = obj; p; p = p.parent) p.matrixWorldNeedsUpdate = true;
+    obj.updateWorldMatrix(true, updateChildren);
+  }
   function bakeSkin(node, geometry) {
     // updateWorldMatrix does not refresh SkinnedMesh.bindMatrixInverse in r160.
     const bindInverse = node.bindMode === THREE.AttachedBindMode
       ? node.matrixWorld.clone().invert() : node.bindMatrix.clone().invert();
     const bones = node.skeleton.bones.map((bone, i) => {
-      bone.updateWorldMatrix(true, false);
+      refreshWorldMatrices(bone, false);
       return new THREE.Matrix4().multiplyMatrices(bone.matrixWorld, node.skeleton.boneInverses[i])
         .premultiply(bindInverse).multiply(node.bindMatrix);
     });
@@ -352,6 +371,9 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     const direction = new THREE.Vector3(), baseNormal = new THREE.Vector3(), delta = new THREE.Vector3();
     const indices = new THREE.Vector4(), weights = new THREE.Vector4();
     const skin = new THREE.Matrix4(), rotation = new THREE.Matrix3();
+    const _bakeNormalMat = new THREE.Matrix3();
+    const negDet = new Uint8Array(count);
+    let hasNegDet = false;
     const morphNormals = node.geometry.morphAttributes.normal;
     for (let i = 0; i < position.count; i++) {
       THREE.Mesh.prototype.getVertexPosition.call(node, i, vertex);
@@ -367,6 +389,11 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
       posed.set(vertex.x, vertex.y, vertex.z, 1).applyMatrix4(skin);
       position.setXYZ(i, posed.x, posed.y, posed.z);
       rotation.setFromMatrix4(skin);
+      const det = skin.determinant();
+      if (det < 0) { negDet[i] = 1; hasNegDet = true; }
+      const normalMat = Math.abs(det) > 1e-12
+        ? _bakeNormalMat.getNormalMatrix(skin)
+        : rotation;
       if (normal) {
         baseNormal.fromBufferAttribute(node.geometry.attributes.normal, i);
         direction.copy(baseNormal);
@@ -379,12 +406,41 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
             direction.addScaledVector(delta, weight);
           }
         }
-        direction.applyMatrix3(rotation).normalize();
+        direction.applyMatrix3(normalMat).normalize();
         normal.setXYZ(i, direction.x, direction.y, direction.z);
       }
       if (tangent) {
         direction.fromBufferAttribute(node.geometry.attributes.tangent, i).applyMatrix3(rotation).normalize();
         tangent.setXYZW(i, direction.x, direction.y, direction.z, node.geometry.attributes.tangent.getW(i));
+      }
+    }
+    if (hasNegDet) {
+      if (geometry.index) {
+        const idxAttr = geometry.index;
+        for (let t = 0; t + 2 < idxAttr.count; t += 3) {
+          const i0 = idxAttr.getX(t);
+          if (negDet[i0]) {
+            const i1 = idxAttr.getX(t + 1);
+            const i2 = idxAttr.getX(t + 2);
+            idxAttr.setX(t + 1, i2);
+            idxAttr.setX(t + 2, i1);
+          }
+        }
+        idxAttr.needsUpdate = true;
+      } else {
+        for (let t = 0; t + 2 < count; t += 3) {
+          if (negDet[t]) {
+            const b = t + 1, c = t + 2;
+            const bx = position.getX(b), by = position.getY(b), bz = position.getZ(b);
+            position.setXYZ(b, position.getX(c), position.getY(c), position.getZ(c));
+            position.setXYZ(c, bx, by, bz);
+            if (normal) {
+              const nbx = normal.getX(b), nby = normal.getY(b), nbz = normal.getZ(b);
+              normal.setXYZ(b, normal.getX(c), normal.getY(c), normal.getZ(c));
+              normal.setXYZ(c, nbx, nby, nbz);
+            }
+          }
+        }
       }
     }
     geometry.morphAttributes = {};
@@ -596,16 +652,24 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
       result.environmentSkipped = !!scene.environment || !!rawSource;
     }
 
-    out.environmentIntensity = scene.environmentIntensity !== undefined
+    const hasExplicitSceneIntensity = Number.isFinite(scene.environmentIntensity) && scene.environmentIntensity !== 1;
+    out.environmentIntensity = hasExplicitSceneIntensity
       ? scene.environmentIntensity
-      : (scene.userData?.environmentIntensity !== undefined ? scene.userData.environmentIntensity : 1.0);
+      : (scene.userData?.environmentIntensity !== undefined
+          ? scene.userData.environmentIntensity
+          : (Number.isFinite(scene.environmentIntensity) ? scene.environmentIntensity : 1.0));
 
-    if (scene.environmentRotation instanceof THREE.Euler) {
-      out.environmentRotation = scene.environmentRotation.clone();
+    const envRot = scene.environmentRotation;
+    const hasExplicitRot = envRot instanceof THREE.Euler
+      && (Math.abs(envRot.x) > 1e-7 || Math.abs(envRot.y) > 1e-7 || Math.abs(envRot.z) > 1e-7);
+    if (hasExplicitRot) {
+      out.environmentRotation = envRot.clone();
     } else if (typeof scene.userData?.environmentRotation === 'number') {
       out.environmentRotation = new THREE.Euler(0, scene.userData.environmentRotation * Math.PI / 180, 0);
     } else if (scene.userData?.environmentRotation instanceof THREE.Euler) {
       out.environmentRotation = scene.userData.environmentRotation.clone();
+    } else if (envRot instanceof THREE.Euler) {
+      out.environmentRotation = envRot.clone();
     } else {
       out.environmentRotation = new THREE.Euler(0, 0, 0);
     }
@@ -613,10 +677,10 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     result.environmentIntensity = out.environmentIntensity;
     result.environmentRotation = out.environmentRotation;
     const root = rootContainer || scene;
-    root.updateWorldMatrix(true, true);
+    refreshWorldMatrices(root, true);
     root.traverse((node) => visit(node, root));
     if (lightsGroup) {
-      lightsGroup.updateWorldMatrix(true, true);
+      refreshWorldMatrices(lightsGroup, true);
       lightsGroup.traverse((node) => { if (node.isLight) visit(node, lightsGroup); });
     }
     if (result.lightCount === 0) {

@@ -13,6 +13,8 @@ import * as THREE from 'three';
 import { solidifyMesh, displaceMesh, smoothMesh, randomizeMesh } from './geometry/deform-ops.js';
 import { bevelMesh } from './geometry/bevel.js';
 import { subdivideCatmullClark } from './geometry/catmull-clark.js';
+import { booleanManifold, isManifoldReady } from './geometry/manifold-adapter.js';
+import { subdivideOpenSubdiv, isOpenSubdivReady } from './geometry/opensubdiv-adapter.js';
 import {
   decimateMesh,
   screwMesh,
@@ -87,13 +89,20 @@ export function mergeBufferGeometries(geometries, useGroups = false) {
       mergedPos.set(g.attributes.position.array, posOffset);
       posOffset += g.attributes.position.array.length;
     }
-    if (mergedNorm && g.attributes.normal) {
-      mergedNorm.set(g.attributes.normal.array, normOffset);
-      normOffset += g.attributes.normal.array.length;
+    if (mergedNorm) {
+      if (g.attributes.normal) {
+        mergedNorm.set(g.attributes.normal.array, normOffset);
+      } else if (vertCount > 0) {
+        // Fill missing normals rather than shifting subsequent geometries out of alignment
+        for (let vi = 0; vi < vertCount; vi += 1) mergedNorm[normOffset + vi * 3 + 1] = 1;
+      }
+      normOffset += vertCount * 3;
     }
-    if (mergedUv && g.attributes.uv) {
-      mergedUv.set(g.attributes.uv.array, uvOffset);
-      uvOffset += g.attributes.uv.array.length;
+    if (mergedUv) {
+      if (g.attributes.uv) {
+        mergedUv.set(g.attributes.uv.array, uvOffset);
+      }
+      uvOffset += vertCount * 2;
     }
     g.dispose();
   }
@@ -445,6 +454,20 @@ export class SubdivisionModifier {
     if (levels <= 0) return geometry.clone();
     const type = p.subdivisionType || (p.smooth === false ? 'simple' : 'catmull-clark');
 
+    if (type !== 'simple' && isOpenSubdivReady()) {
+      const osdOut = subdivideOpenSubdiv(geometry, {
+        levels,
+        subdivisionType: type,
+        crease: p.crease ?? 0.0,
+        uvSmooth: p.uvSmooth !== false
+      });
+      if (osdOut) return osdOut;
+    }
+
+    if (geometry.attributes.skinIndex || geometry.attributes.skinWeight ||
+        Object.values(geometry.morphAttributes).some(list => list.length)) {
+      throw new Error('Rigged subdivision requires OpenSubdiv with Catmull-Clark and no crease.');
+    }
     return subdivideCatmullClark(geometry, {
       levels,
       subdivisionType: type,
@@ -602,6 +625,21 @@ export function performBoolean(brushA, brushB, op = 'difference') {
   const geoB = brushB.geometry.clone();
   if (!geoA.attributes.normal) geoA.computeVertexNormals();
   if (!geoB.attributes.normal) geoB.computeVertexNormals();
+
+  // Primary Boolean kernel: Manifold-3D (Apache-2.0, guaranteed watertight + fast)
+  if (isManifoldReady()) {
+    const invA = new THREE.Matrix4().copy(brushA.matrixWorld).invert();
+    const relMatrix = invA.multiply(brushB.matrixWorld);
+    const localB = geoB.clone().applyMatrix4(relMatrix);
+    const manOut = booleanManifold(geoA, localB, opKey, { preserveGroups: false });
+    localB.dispose();
+    if (manOut) {
+      geoA.dispose();
+      geoB.dispose();
+      return manOut;
+    }
+  }
+
   const hasUv = Boolean(geoA.attributes.uv && geoB.attributes.uv);
 
   const a = new Brush(geoA);
@@ -1009,6 +1047,14 @@ export class BooleanModifier {
 
     if (!cutterGeom) return geometry.clone();
 
+    if (isManifoldReady() && cfg.solver !== 'bvh') {
+      const manOut = booleanManifold(geometry, cutterGeom, opKey, { preserveGroups: false });
+      if (manOut) {
+        cutterGeom.dispose();
+        return manOut;
+      }
+    }
+
     const geomA = geometry.clone();
     if (!_normalizeCSGAttributes(geomA, cutterGeom)) {
       geomA.dispose();
@@ -1063,41 +1109,6 @@ export class DecimateModifier {
 
   static execute(geometry, params = {}) {
     const merged = { ...this.defaultParams, ...params };
-    if (
-      merged.mode === 'collapse' &&
-      (!geometry.groups || geometry.groups.length <= 1) &&
-      !geometry?.attributes?.color &&
-      !geometry?.attributes?.skinIndex &&
-      !geometry?.attributes?.tangent &&
-      typeof globalThis !== 'undefined' &&
-      typeof globalThis.__WBS_MESH_KERNEL_QEM__ === 'function' &&
-      geometry?.attributes?.position
-    ) {
-      const ratio = Number.isFinite(merged.ratio) ? merged.ratio : 0.5;
-      if (ratio < 0.999) {
-        const res = globalThis.__WBS_MESH_KERNEL_QEM__(
-          geometry.attributes.position.array,
-          geometry.index ? geometry.index.array : null,
-          {
-            uvs: geometry.attributes.uv ? geometry.attributes.uv.array : null,
-            ratio,
-            lockBorders: merged.preserveBoundaries !== false,
-          }
-        );
-        if (res && res.indices.length >= 3) {
-          const out = new THREE.BufferGeometry();
-          out.setAttribute('position', new THREE.BufferAttribute(res.vertices, 3));
-          out.setAttribute('normal', new THREE.BufferAttribute(res.normals, 3));
-          if (res.uvs && res.uvs.length === (res.vertices.length / 3) * 2) {
-            out.setAttribute('uv', new THREE.BufferAttribute(res.uvs, 2));
-          }
-          out.setIndex(new THREE.BufferAttribute(res.indices, 1));
-          out.computeBoundingBox();
-          out.computeBoundingSphere();
-          return out;
-        }
-      }
-    }
     return decimateMesh(geometry, merged);
   }
 }
@@ -1323,7 +1334,17 @@ export function executeModifier(geometry, type, params = {}) {
     console.warn(`[Modifiers] Unknown modifier type: ${type}`);
     return geometry.clone();
   }
-  return ModifierClass.execute(geometry, params);
+  const result = ModifierClass.execute(geometry, params);
+  const count = result?.attributes.position?.count;
+  const lostSkin = ['skinIndex','skinWeight'].some(key =>
+    geometry.attributes[key] && result?.attributes[key]?.count !== count);
+  const lostMorph = Object.entries(geometry.morphAttributes).some(([key,list]) =>
+    list.some((_,i) => result?.morphAttributes[key]?.[i]?.count !== count));
+  if (lostSkin || lostMorph) {
+    if (result !== geometry) result?.dispose();
+    throw new Error(type + ' cannot preserve skin weights or morph targets on this mesh.');
+  }
+  return result;
 }
 
 /**
@@ -1465,17 +1486,21 @@ export function bakeModifiers(mesh, modifierId = null) {
     }
   }
 
-  // Set new base geometry
-  if (mesh.userData.baseGeometry) {
+  // Set new base geometry and remove ALL modifiers up through idx (0..idx baked in order)
+  if (mesh.userData.baseGeometry && mesh.userData.baseGeometry !== current) {
     mesh.userData.baseGeometry.dispose();
   }
   mesh.userData.baseGeometry = current;
 
-  // Remove the baked modifier
-  stack.splice(idx, 1);
+  stack.splice(0, idx + 1);
 
   if (stack.length === 0) {
+    const prevGeom = mesh.geometry;
     mesh.geometry = mesh.userData.baseGeometry.clone();
+    if (prevGeom && prevGeom !== mesh.geometry && prevGeom !== mesh.userData.baseGeometry) {
+      prevGeom.dispose();
+    }
+    mesh.userData.baseGeometry.dispose();
     delete mesh.userData.baseGeometry;
     syncBooleanCuttersInScene();
   } else {

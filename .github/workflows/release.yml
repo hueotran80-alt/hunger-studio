@@ -14,25 +14,48 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
 
-      - name: Build CDN production bundle
+      - name: Verify release tag, docs, CDN production bundle & credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
+          EXPECTED_TAG="v$(node -p "require('./package.json').version")"
+          if [ "${GITHUB_REF_NAME}" != "$EXPECTED_TAG" ]; then
+            echo "::error::Release tag ${GITHUB_REF_NAME} does not match package.json ${EXPECTED_TAG}" >&2
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN secret is not configured; refusing fake-green release deploy." >&2
+            exit 1
+          fi
+          node scripts/check_publication.mjs
           npm ci
+          npm run check:docs
           npm run build:cdn
           test -f dist/index.html
           test -f dist/motion.html
           test -f dist/embed.html
+          test -z "$(find dist -name '*.map')"
+          test -z "$(find dist -type f -size +25M)"
 
-      - name: Deploy production Worker (when CLOUDFLARE_API_TOKEN is configured)
+      - name: Deploy production Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           STUDIO_R2_CDN: "1"
           HUNGER_ENV: "production"
+        run: npx cf deploy -m production --tag "${GITHUB_REF_NAME}" --force
+
+      - name: Smoke-check production /healthz & release version
         run: |
-          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
-            npx cf deploy -m production --tag "${GITHUB_REF_NAME}" --force
-          else
-            echo "CLOUDFLARE_API_TOKEN secret not configured on GitHub; skipping automatic production deploy."
-          fi
+          EXPECTED_RELEASE="hunger-motion@$(node -p "require('./package.json').version")"
+          for attempt in 1 2 3 4 5; do
+            if HEALTH="$(curl -fsS --max-time 15 https://hunger-studio.hunger-studio-vn.workers.dev/healthz)" &&
+              node scripts/staging_gate.mjs production "$HEALTH" "$EXPECTED_RELEASE"; then
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Production /healthz failed verification for $EXPECTED_RELEASE" >&2
+          exit 1

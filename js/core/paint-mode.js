@@ -1122,14 +1122,12 @@ export class PaintModeManager {
 
   _recordCommand(cmd) {
     if (!cmd) return;
+    cmd.domain = 'paint';
     const sm = this.sceneManager;
-    if (sm && typeof sm.recordExecutedCommand === 'function') {
+    if (typeof sm?.recordExecutedCommand === 'function') {
       sm.recordExecutedCommand(cmd);
-    } else if (sm?.undoStack && typeof sm.undoStack.push === 'function') {
-      // Fallback command registration
-      sm.undoStack.push(cmd);
-      if (Array.isArray(sm.redoStack)) sm.redoStack.length = 0;
-      sm.markDirty?.();
+    } else if (typeof sm?.executeCommand === 'function') {
+      sm.executeCommand(cmd);
     }
   }
 

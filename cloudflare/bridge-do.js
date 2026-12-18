@@ -53,6 +53,7 @@ export class StudioBridgeHub {
     this.env = env;
     this.sockets = new Set();
     this.pending = new Map(); // id -> { resolve, reject, timer }
+    this.rateBuckets = new Map(); // key -> { windowStart, count }
     this.nextId = 1;
 
     ctx.blockConcurrencyWhile(async () => {
@@ -688,6 +689,39 @@ export class StudioBridgeHub {
     }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
+  async _handleRateLimit(request) {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+    const key = String(body?.key || '').trim().slice(0, 160);
+    const limit = Math.max(1, Math.min(10000, Math.floor(Number(body?.limit) || 30)));
+    const windowMs = Math.max(1000, Math.min(3600_000, Math.floor(Number(body?.windowMs) || 60_000)));
+    if (!key) {
+      return Response.json({ ok: false, error: 'Missing rate-limit key.' }, { status: 400 });
+    }
+    const now = Date.now();
+    let bucket = this.rateBuckets.get(key);
+    if (!bucket || now - bucket.windowStart >= windowMs) {
+      bucket = { windowStart: now, count: 0 };
+    }
+    bucket.count += 1;
+    this.rateBuckets.set(key, bucket);
+    if (this.rateBuckets.size > 8000) {
+      for (const [k, b] of this.rateBuckets) {
+        if (now - b.windowStart >= windowMs) this.rateBuckets.delete(k);
+      }
+    }
+    const allowed = bucket.count <= limit;
+    const retryAfterSec = allowed ? 0 : Math.max(1, Math.ceil((windowMs - (now - bucket.windowStart)) / 1000));
+    return Response.json(
+      { ok: true, allowed, count: bucket.count, limit, retryAfterSec },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/ws') {
@@ -699,6 +733,9 @@ export class StudioBridgeHub {
     }
     if (url.pathname === '/command' && request.method === 'POST') {
       return this._handleCommand(request, url);
+    }
+    if (url.pathname === '/rate-limit' && request.method === 'POST') {
+      return this._handleRateLimit(request);
     }
     if (url.pathname === '/telemetry/ingest' && request.method === 'POST') {
       return this._handleTelemetryIngest(request);

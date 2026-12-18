@@ -23,7 +23,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
   badge: true,
   fit: true,
   dpr: 0,
-  clip: ''
+  clip: '',
+  origin: ''
 });
 
 const URL_PARAM_ALIASES = ['glb', 'model', 'url', 'src'];
@@ -120,6 +121,23 @@ function sanitizeClipName(value) {
 }
 
 /**
+ * Sanitizes an optional parent postMessage origin (`http:` or `https:` origin only).
+ * @param {string|null|undefined} value
+ * @returns {string}
+ */
+export function sanitizeAllowedOrigin(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim();
+  if (!raw || raw.length > MAX_SRC_LENGTH || /[\u0000-\u001f\u007f]/.test(raw)) return '';
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.origin : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/**
  * Reads viewer options from a URLSearchParams-like object.
  * @param {URLSearchParams} params
  * @param {Partial<typeof DEFAULT_OPTIONS>} [defaults]
@@ -142,7 +160,8 @@ export function readEmbedOptions(params, defaults = DEFAULT_OPTIONS) {
     badge: parseBool(params.get('badge'), base.badge),
     fit: parseBool(params.get('fit'), base.fit),
     dpr: clampNumber(params.get('dpr'), 0.5, 2, base.dpr),
-    clip: sanitizeClipName(params.get('clip'))
+    clip: sanitizeClipName(params.get('clip')),
+    origin: sanitizeAllowedOrigin(params.get('origin') || params.get('allowedOrigin') || base.origin)
   };
 }
 
@@ -272,6 +291,8 @@ export function serializeEmbedOptions(options = {}) {
   if (bg && bg !== 'transparent' && bg !== DEFAULT_OPTIONS.bg) params.set('bg', bg);
   const clip = sanitizeClipName(o.clip);
   if (clip) params.set('clip', clip);
+  const origin = sanitizeAllowedOrigin(o.origin);
+  if (origin) params.set('origin', origin);
   return params;
 }
 

@@ -46,23 +46,13 @@ function readPt(pts, idx, yFlip = -1, mirrorX = false, yawQ = null) {
   return v;
 }
 
-/**
- * Compute child aim axis in parent-local rest space for any bone, using its primary
- * finger child bone (or inheriting parent's rest aim axis for tip phalanges).
- */
 function inferBoneLocalAim(bone, fallbackLocalAim) {
   if (!bone) return fallbackLocalAim ? fallbackLocalAim.clone() : new THREE.Vector3(0, 1, 0);
-  const boneChild = bone.children?.find((c) => c.isBone && c.position.lengthSq() > 1e-6);
-  if (boneChild) {
-    return boneChild.position.clone().normalize();
-  }
+  const boneChild = bone.children?.find((c) => (c.isBone || c.userData?.isVRMNormalizedBone) && c.position.lengthSq() > 1e-6);
+  if (boneChild) return boneChild.position.clone().normalize();
   return fallbackLocalAim ? fallbackLocalAim.clone().normalize() : new THREE.Vector3(0, 1, 0);
 }
 
-/**
- * Build an orthonormal right-handed basis from a primary forward aim direction and
- * secondary lateral vector (`across`).
- */
 function basisFromAimAcross(aim, across, isLeft) {
   const f = aim.clone().normalize();
   const side = across.clone().addScaledVector(f, -across.dot(f));
@@ -77,9 +67,6 @@ function basisFromAimAcross(aim, across, isLeft) {
   return new THREE.Matrix4().makeBasis(s, f, n);
 }
 
-/**
- * Forward-backward temporal SLERP + hemisphere alignment on a flattened `[x,y,z,w,...]` track.
- */
 function smoothFlatQuatTrack(vals, nFrames, dt = 1 / 30, passScale = 0.35) {
   if (nFrames < 3) return;
   const alpha = clamp(1 - Math.exp(-dt * (10.5 / Math.max(0.2, passScale))), 0.18, 0.85);
@@ -87,20 +74,12 @@ function smoothFlatQuatTrack(vals, nFrames, dt = 1 / 30, passScale = 0.35) {
   const qPrev = new THREE.Quaternion();
   const qCur = new THREE.Quaternion();
 
-  // Ensure shortest-arc hemisphere continuity
   for (let f = 1; f < nFrames; f++) {
     const p = (f - 1) * 4;
     const c = f * 4;
-    const dot =
-      vals[p] * vals[c] +
-      vals[p + 1] * vals[c + 1] +
-      vals[p + 2] * vals[c + 2] +
-      vals[p + 3] * vals[c + 3];
+    const dot = vals[p] * vals[c] + vals[p + 1] * vals[c + 1] + vals[p + 2] * vals[c + 2] + vals[p + 3] * vals[c + 3];
     if (dot < 0) {
-      vals[c] = -vals[c];
-      vals[c + 1] = -vals[c + 1];
-      vals[c + 2] = -vals[c + 2];
-      vals[c + 3] = -vals[c + 3];
+      vals[c] = -vals[c]; vals[c + 1] = -vals[c + 1]; vals[c + 2] = -vals[c + 2]; vals[c + 3] = -vals[c + 3];
     }
   }
 
@@ -108,8 +87,7 @@ function smoothFlatQuatTrack(vals, nFrames, dt = 1 / 30, passScale = 0.35) {
   for (let f = 1; f < nFrames; f++) {
     qPrev.fromArray(fwd, (f - 1) * 4);
     qCur.fromArray(vals, f * 4);
-    qPrev.slerp(qCur, alpha).normalize();
-    qPrev.toArray(fwd, f * 4);
+    qPrev.slerp(qCur, alpha).normalize().toArray(fwd, f * 4);
   }
 
   const tail = (nFrames - 1) * 4;
@@ -117,20 +95,15 @@ function smoothFlatQuatTrack(vals, nFrames, dt = 1 / 30, passScale = 0.35) {
   for (let f = nFrames - 2; f >= 0; f--) {
     qPrev.fromArray(vals, (f + 1) * 4);
     qCur.fromArray(fwd, f * 4);
-    qPrev.slerp(qCur, alpha).normalize();
-    qPrev.toArray(vals, f * 4);
+    qPrev.slerp(qCur, alpha).normalize().toArray(vals, f * 4);
   }
 }
 
-/**
- * Clamp a local rotation relative to bind rest quaternion cleanly by angle.
- */
 function clampDeltaFromRest(qLocal, qRest, maxRad) {
   const delta = _qA.copy(qRest).invert().multiply(qLocal).normalize();
   const ang = 2 * Math.acos(clamp(Math.abs(delta.w), 0, 1));
   if (ang <= maxRad || ang < 1e-5) return qLocal;
-  const s = maxRad / ang;
-  return qRest.clone().slerp(qLocal, s).normalize();
+  return qRest.clone().slerp(qLocal, maxRad / ang).normalize();
 }
 
 /**
@@ -170,11 +143,10 @@ export function solveHandAndFingerTracks({
     { sideKey: 'right', prefix: 'rightHand', isLeft: false, handBone: rig.rightHand, foreBone: rig.rightForearm, handTrack: handTrackR, foreTrack: foreTrackR },
   ];
 
-  // Snapshot character rest quaternions so we can evaluate temporary FK safely and restore after
   const savedQuats = new Map();
   if (character) {
     character.traverse((o) => {
-      if (o.isBone) savedQuats.set(o, o.quaternion.clone());
+      if (o.isBone || o.userData?.isVRMNormalizedBone) savedQuats.set(o, o.quaternion.clone());
     });
   }
 
@@ -466,6 +438,7 @@ export function applyTwistDistribution({ rig, coreQuatBuffers, times, fps = 30 }
   const qCur = new THREE.Quaternion();
   const qDelta = new THREE.Quaternion();
   const qTwistDelta = new THREE.Quaternion();
+  const _qId = new THREE.Quaternion();
 
   for (const spec of specs) {
     const twistBone = rig.twists[spec.twistKey];
@@ -474,36 +447,44 @@ export function applyTwistDistribution({ rig, coreQuatBuffers, times, fps = 30 }
     const parentBuf = coreQuatBuffers[spec.parentKey];
     if (!twistBone || !parentBone || !parentBuf) continue;
 
-    // Infer longitudinal bone axis along parent -> child (fallback +Y)
     const axis = childBone && childBone.position.lengthSq() > 1e-6
       ? childBone.position.clone().normalize()
       : new THREE.Vector3(0, 1, 0);
 
-    const twistRestQ = twistBone.quaternion.clone();
-    const parentRestQ = parentBone.quaternion.clone();
+    const twistRestQ = twistBone.quaternion.clone().normalize();
+    const parentRestQ = parentBone.quaternion.clone().normalize();
+    const parentRestInv = parentRestQ.clone().invert();
     const twistVals = new Float32Array(nFrames * 4);
     const isChildOfParent = twistBone.parent === parentBone;
 
     for (let f = 0; f < nFrames; f++) {
       qCur.fromArray(parentBuf, f * 4).normalize();
-      qRest.copy(parentRestQ).normalize();
-      // Delta in parent's rest frame: qCur = qRest * qDelta
+      qRest.copy(parentRestQ);
       qDelta.copy(qRest).invert().multiply(qCur).normalize();
       const twist = extractTwistAroundAxis(qDelta, axis);
+      const qSwing = qDelta.clone().multiply(twist.clone().invert()).normalize();
       qTwistDelta.identity().slerp(twist, spec.ratio).normalize();
 
       if (isChildOfParent) {
-        // Remove partial twist from parent or apply smooth roll fraction onto twist helper
-        const qOut = twistRestQ.clone().multiply(qTwistDelta).normalize();
-        qOut.toArray(twistVals, f * 4);
+        const qParentTwist = _qId.clone().slerp(twist, 1 - spec.ratio).normalize();
+        const qParentOut = qRest.clone().multiply(qSwing).multiply(qParentTwist).normalize();
+        qParentOut.toArray(parentBuf, f * 4);
+        const qTwistOut = qTwistDelta.clone().multiply(twistRestQ).normalize();
+        qTwistOut.toArray(twistVals, f * 4);
       } else {
-        // Sibling helper bone: copy full parent swing + scaled twist
-        const qSwing = qDelta.clone().multiply(twist.clone().invert()).normalize();
-        const qOut = twistRestQ.clone().multiply(qSwing).multiply(qTwistDelta).normalize();
+        const qOut = parentRestQ.clone()
+          .multiply(qSwing)
+          .multiply(qTwistDelta)
+          .multiply(parentRestInv)
+          .multiply(twistRestQ)
+          .normalize();
         qOut.toArray(twistVals, f * 4);
       }
     }
 
+    if (isChildOfParent) {
+      smoothFlatQuatTrack(parentBuf, nFrames, dt, 0.3);
+    }
     smoothFlatQuatTrack(twistVals, nFrames, dt, 0.3);
     extraTracks.push(new THREE.QuaternionKeyframeTrack(`${twistBone.name}.quaternion`, times, twistVals));
   }

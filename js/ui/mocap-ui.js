@@ -21,6 +21,7 @@ import { closestFrameIndexByTime, POSE_BONE_CONNECTIONS } from '../animation/moc
 import { MocapRetargeter } from '../animation/mocap-retargeter.js';
 import { BrowserMocapEngine } from '../animation/browser-mocap.js';
 import { initMocapKernel } from '../animation/mocap-kernel-bridge.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { shouldBlockViewportShortcut } from '../core/interaction-guard.js';
 import { listMotionTemplates, getMotionTemplate } from '../animation/motion-templates.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
@@ -129,7 +130,7 @@ export class MocapUI {
         <!-- RIGHT: Controls, AI Tracking, Retargeting Parameters -->
         <div class="mocap-controls-panel">
 
-          <!-- Quick Start Templates: Unity Humanoid, VRM / VTuber, TikTok Dance -->
+          <!-- Quick Start Templates: Unity Humanoid, VRM / VTuber, Vertical 9:16 -->
           <div class="mocap-template-bar" id="mocap-template-bar" role="group" aria-label="Hunger Motion Templates">
             ${listMotionTemplates().map((tpl) => `
               <button type="button" class="mocap-tpl-card" data-template="${tpl.id}" title="${tpl.tagline}">
@@ -374,8 +375,8 @@ export class MocapUI {
                   <select id="mocap-render-format" class="mp-field">
                     <option value="auto" selected>Auto (Deterministic MP4)</option>
                     <option value="mp4">MP4 · H.264 (Frame-Exact)</option>
-                    <option value="webm-vp9">WebM · VP9 (Live Stream)</option>
-                    <option value="webm-vp8">WebM · VP8 (Live Stream)</option>
+                    <option value="webm-vp9">WebM · VP9 (Frame-Exact)</option>
+                    <option value="webm-vp8">WebM · VP8 (Frame-Exact)</option>
                   </select>
                 </div>
                 <div>
@@ -385,7 +386,7 @@ export class MocapUI {
                     <option value="video">Match Source Aspect Ratio</option>
                     <option value="1280x720" selected>1280 × 720 (HD)</option>
                     <option value="1920x1080">1920 × 1080 (Full HD)</option>
-                    <option value="1080x1920">1080 × 1920 (TikTok 9:16)</option>
+                    <option value="1080x1920">1080 × 1920 (Vertical 9:16)</option>
                   </select>
                 </div>
                 <div>
@@ -458,15 +459,15 @@ export class MocapUI {
               </div>
 
               <div class="mp-row" style="margin-top: 6px; gap: 6px;">
-                <button id="btn-mocap-export-glb" class="mp-btn" style="flex: 1;" title="Export character mesh, armature, and mocap AnimationClip into a single .glb file (Blender, Unity, Godot compatible)">⬇ Export GLB</button>
-                <button id="btn-mocap-export-bvh" class="mp-btn" style="flex: 1;" title="Export skeletal motion hierarchy + unwrapped ZXY Euler keyframes as a standard .bvh file (Blender, Maya, Unreal compatible)">⬇ Export BVH</button>
-                <button id="btn-mocap-export-fbx" class="mp-btn" style="flex: 1;" title="Export skeletal hierarchy + ZYX Euler keyframes as Binary FBX 7.4 (.fbx) for Blender, Unity, Maya, Unreal">⬇ Export FBX</button>
+                <button id="btn-mocap-export-glb" class="mp-btn" style="flex: 1;" title="Export character mesh, armature, and mocap AnimationClip into a single .glb file (Blender, Unity, Godot compatible)">Export GLB</button>
+                <button id="btn-mocap-export-bvh" class="mp-btn" style="flex: 1;" title="Export skeletal motion hierarchy + unwrapped ZXY Euler keyframes as a standard .bvh file (Blender, Maya, Unreal compatible)">Export BVH</button>
+                <button id="btn-mocap-export-fbx" class="mp-btn" style="flex: 1;" title="Export skeletal hierarchy + ZYX Euler keyframes as Binary FBX 7.4 (.fbx) for Blender, Unity, Maya, Unreal">Export FBX</button>
               </div>
               <div id="mocap-export-status" class="mp-hint">Exports self-contained .glb (mesh + skeleton + clip), .bvh, or ASCII FBX 7.4 animation.</div>
 
               <div class="mp-progress"><div id="mocap-render-progress"></div></div>
               <div id="mocap-render-status" class="mp-hint">Not rendered yet. Records the full applied 3D motion clip.</div>
-              <a id="mocap-render-download" class="mp-download" style="display: none;" download>⬇ Download Rendered Video</a>
+              <a id="mocap-render-download" class="mp-download" style="display: none;" download>Download Rendered Video</a>
             </div>
           </div>
 
@@ -701,7 +702,7 @@ export class MocapUI {
     loadMichelleBtn?.addEventListener('click', () => this._loadPresetCharacter('models/Mannequin_CC0.glb', 'Mannequin_CC0'));
     loadSoldierBtn?.addEventListener('click', () => this._loadPresetCharacter('models/Bot_CC0.glb', 'Bot_CC0'));
 
-    // 3 Curated Motion Templates (Unity Humanoid, VRM / VTuber, TikTok Dance 9:16)
+    // 3 Curated Motion Templates (Unity Humanoid, VRM / VTuber, Vertical 9:16)
     this.container?.querySelectorAll('.mocap-tpl-card[data-template]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tplId = btn.getAttribute('data-template');
@@ -1361,7 +1362,7 @@ export class MocapUI {
       if (editor.enabled) {
         editor.enable(false);
         editor.disposeHandles();
-        if (btn) { btn.textContent = '✏️ Enable Bone Edit'; btn.style.background = '#1f6f8b'; }
+        if (btn) { btn.textContent = 'Enable Bone Edit'; btn.style.background = '#1f6f8b'; }
         if (statusEl) { statusEl.textContent = 'Off'; statusEl.style.color = '#666'; }
         this._log('Manual bone editing disabled.', '#888');
         return;
@@ -1386,7 +1387,7 @@ export class MocapUI {
       }
 
       this._fillJointList(editor);
-      if (btn) { btn.textContent = '⏹ Disable Bone Edit'; btn.style.background = '#c0392b'; }
+      if (btn) { btn.textContent = 'Disable Bone Edit'; btn.style.background = '#c0392b'; }
       if (statusEl) { statusEl.textContent = `Editing: ${target.name}`; statusEl.style.color = '#2ecc71'; }
       this._log(`✏️ Enabled manual bone editing for "${target.name}".`, '#00b4ff');
     } catch (err) {
@@ -2167,7 +2168,8 @@ export class MocapUI {
       }
       return true;
     } else {
-      this._log(`❌ Retarget Error: ${result.error}`, '#e74c3c');
+      const errMsg = result?.error || 'mocap_kernel.wasm retargeting failed.';
+      this._log(`❌ Retarget Error: ${errMsg}`, '#e74c3c');
       return false;
     }
   }
@@ -2631,20 +2633,33 @@ export class MocapUI {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return false;
     let probe = null;
+    let gain = null;
     try {
       probe = new AudioCtx();
-      if (probe.state === 'running') return true;
-      await Promise.race([
-        probe.resume().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 60)),
-      ]);
-      return probe.state === 'running';
+      if (typeof probe.createGain === 'function' && probe.destination) {
+        gain = probe.createGain();
+        if (gain.gain) gain.gain.value = 0;
+        gain.connect(probe.destination);
+      }
+      if (probe.state !== 'running') {
+        await Promise.race([
+          probe.resume().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 60)),
+        ]);
+      }
+      if (probe.state !== 'running') return false;
+      const startTime = Number(probe.currentTime) || 0;
+      const deadline = performance.now() + 180;
+      while (performance.now() < deadline) {
+        if ((Number(probe.currentTime) || 0) > startTime + 0.005) return true;
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      return (Number(probe.currentTime) || 0) > startTime + 0.005;
     } catch (_) {
       return false;
     } finally {
-      try {
-        await probe?.close?.();
-      } catch (_) {}
+      try { gain?.disconnect?.(); } catch (_) {}
+      try { await probe?.close?.(); } catch (_) {}
     }
   }
 
@@ -2657,13 +2672,29 @@ export class MocapUI {
     return options.audioSource || this._uploadedFile || this.videoElement?.currentSrc || this.currentVideoPath || null;
   }
 
-  async _renderVideoDeterministicMP4(engine, clip, options = {}) {
+  _renderVideoDeterministicMP4(engine, clip, options = {}) {
+    return this._renderVideoDeterministic(engine, clip, options);
+  }
+
+  async _renderVideoDeterministic(engine, clip, options = {}) {
     const renderer = engine?.renderer;
     const camera = engine?.camera;
     const canvas = renderer?.domElement;
     if (!engine?.scene || !renderer || !camera || !canvas) return false;
 
     const { VideoExportManager, VIDEO_BUDGET } = await import('../render/video-export.js');
+
+    const requestedFormat = String(options.format || document.getElementById('mocap-render-format')?.value || 'auto');
+    const requestedCodec = options.videoCodec ?? (
+      requestedFormat === 'webm-vp8' ? 'vp8' : (requestedFormat === 'webm-vp9' ? 'vp9' : (requestedFormat === 'mp4' ? 'h264' : 'auto'))
+    );
+    const exportFormat = requestedFormat.startsWith('webm')
+      ? 'webm'
+      : (requestedFormat === 'mp4' ? 'mp4' : 'auto');
+    const allowWebmFallback = exportFormat === 'auto' && requestedCodec === 'auto';
+    const initialLabel = exportFormat === 'webm'
+      ? (requestedCodec === 'vp8' ? 'WebM VP8' : (requestedCodec === 'vp9' ? 'WebM VP9' : 'WebM'))
+      : 'MP4';
 
     const resVal = options.res || document.getElementById('mocap-render-res')?.value || '1280x720';
     let fps = Math.max(12, Math.min(60, parseInt(options.fps || document.getElementById('mocap-render-fps')?.value || '30', 10) || 30));
@@ -2688,7 +2719,7 @@ export class MocapUI {
         outH = Math.min(VIDEO_BUDGET.MAX_HEIGHT, ph);
       }
     }
-    // H.264 YUV420p requires even dimensions
+    // YUV420p requires even dimensions
     outW = outW & ~1;
     outH = outH & ~1;
 
@@ -2698,8 +2729,39 @@ export class MocapUI {
       totalFrames = Math.min(VIDEO_BUDGET.MAX_FRAMES, Math.max(2, Math.round(clip.duration * fps) + 1));
     }
 
+    if (options.signal?.aborted) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'webcodecs-deterministic',
+        status: 'cancelled',
+        ok: false,
+        cancelled: true,
+        stage: 'pre-check',
+        format: exportFormat,
+        requestedFormat,
+        requestedCodec,
+        mimeType: exportFormat === 'webm' ? 'video/webm' : 'video/mp4',
+        videoCodec: null,
+        muxerCodec: null,
+        audioCodec: null,
+        outW,
+        outH,
+        fps,
+        totalFrames,
+        totalBytes: 0,
+        hasAudio: false,
+        colorSpace: 'unknown',
+        renderMs: 0,
+        error: 'Render cancelled before start',
+      };
+      return false;
+    }
+
     this._isRendering = true;
     this._stopSyncLoop();
+    const prevEngineRunning = Boolean(engine.isRunning);
+    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
+    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
+    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
     const prevPaused = !this.retargeter.isPlaying;
     this.retargeter.pause();
     const prevTime = this.retargeter.action?.time || 0;
@@ -2709,15 +2771,16 @@ export class MocapUI {
     const progressEl = document.getElementById('mocap-render-progress');
     const statusEl = document.getElementById('mocap-render-status');
     const linkEl = document.getElementById('mocap-render-download');
+    const prevLinkDisplay = linkEl ? linkEl.style.display : '';
     if (renderBtn) {
       renderBtn.disabled = true;
-      renderBtn.textContent = '⏳ Rendering MP4...';
+      renderBtn.textContent = `⏳ Rendering ${initialLabel}...`;
       renderBtn.style.opacity = '0.7';
     }
     if (progressEl) progressEl.style.width = '0%';
     if (linkEl) linkEl.style.display = 'none';
     if (statusEl) {
-      statusEl.textContent = `Deterministic MP4 render: 0/${totalFrames} frames...`;
+      statusEl.textContent = `Deterministic ${initialLabel} render: 0/${totalFrames} frames...`;
       statusEl.style.color = '#e67e22';
     }
 
@@ -2732,6 +2795,9 @@ export class MocapUI {
 
     const restoreViewport = () => {
       engine._renderOverrideSize = null;
+      if (engine.viewportGovernor && prevGovEnabled !== null) {
+        engine.viewportGovernor.enabled = prevGovEnabled;
+      }
       if (engine.controls) engine.controls.enabled = prevControlsEnabled;
       renderer.setPixelRatio(prevPixelRatio);
       renderer.setSize(prevW, prevH, false);
@@ -2746,7 +2812,8 @@ export class MocapUI {
       }
       camera.updateProjectionMatrix();
       engine.onResize?.();
-      engine.requestRender?.();
+      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
+      else engine.requestRender?.();
     };
 
     try {
@@ -2805,13 +2872,17 @@ export class MocapUI {
       });
 
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const filename = `mocap_render_${stamp}.mp4`;
+      const initialExt = exportFormat === 'webm' ? 'webm' : 'mp4';
+      const filename = `mocap_render_${stamp}.${initialExt}`;
       const bitrate = Math.min(18_000_000, Math.max(3_000_000, Math.round(outW * outH * fps * 0.14)));
 
-      this._log(`🎬 Starting deterministic H.264 MP4 render (${outW}×${outH} @ ${fps}fps, ${totalFrames} frames)...`, '#e67e22');
+      this._log(`🎬 Starting deterministic ${initialLabel} render (${outW}×${outH} @ ${fps}fps, ${totalFrames} frames)...`, '#e67e22');
 
       const audioSource = this._getAudioSource(options);
       const result = await exporter.renderVideo({
+        format: exportFormat,
+        videoCodec: requestedCodec,
+        allowWebmFallback,
         width: outW,
         height: outH,
         fps,
@@ -2833,14 +2904,44 @@ export class MocapUI {
           const pct = Math.min(100, progress * 100);
           if (progressEl) progressEl.style.width = `${pct.toFixed(1)}%`;
           if (statusEl) {
-            statusEl.textContent = `Rendering MP4: ${frame + 1}/${totalFrames} frames (${pct.toFixed(0)}%)`;
+            statusEl.textContent = `Rendering ${initialLabel}: ${frame + 1}/${totalFrames} frames (${pct.toFixed(0)}%)`;
           }
         },
       });
 
-      if (!result || !result.blob || result.blob.size < 1024) {
-        throw new Error('Produced empty MP4 output');
+      const resolvedFormat = result?.format === 'webm' ? 'webm' : 'mp4';
+      const resolvedLabel = resolvedFormat.toUpperCase();
+      if (options.signal?.aborted) {
+        throw new DOMException('Video render cancelled by user', 'AbortError');
       }
+      if (!result || !result.blob || result.blob.size < 1024) {
+        throw new Error(`Produced empty ${resolvedLabel} output`);
+      }
+
+      const finalFilename = result.filename || filename;
+      this.lastRenderDiagnostics = {
+        pipeline: 'webcodecs-deterministic',
+        status: 'success',
+        ok: true,
+        cancelled: false,
+        stage: 'done',
+        format: resolvedFormat,
+        requestedFormat,
+        requestedCodec,
+        mimeType: result.mimeType || (resolvedFormat === 'webm' ? 'video/webm' : 'video/mp4'),
+        videoCodec: result.videoCodec || null,
+        muxerCodec: result.muxerCodec || null,
+        audioCodec: result.audioCodec || null,
+        outW,
+        outH,
+        fps,
+        totalFrames,
+        totalBytes: result.blob.size,
+        hasAudio: Boolean(result.hasAudio),
+        colorSpace: result.colorSpace || 'unknown',
+        renderMs: result.renderMs ?? null,
+        error: null,
+      };
 
       if (this.lastRenderResult?.url) {
         try { URL.revokeObjectURL(this.lastRenderResult.url); } catch (_) {}
@@ -2849,31 +2950,71 @@ export class MocapUI {
       this.lastRenderResult = { ...result, url };
       if (linkEl) {
         linkEl.href = url;
-        linkEl.download = filename;
+        linkEl.download = finalFilename;
         linkEl.style.display = 'block';
       }
       if (options.download !== false) {
         const a = document.createElement('a');
         a.href = url;
-        a.download = filename;
+        a.download = finalFilename;
         document.body.appendChild(a);
         a.click();
         a.remove();
       }
       if (progressEl) progressEl.style.width = '100%';
       const mb = (result.blob.size / 1024 / 1024).toFixed(2);
-      const audioTag = result.hasAudio ? ' + AAC Audio' : '';
+      const audioTag = result.hasAudio
+        ? ` + ${resolvedFormat === 'webm' ? 'Opus' : 'AAC'} Audio`
+        : '';
       if (statusEl) {
-        statusEl.textContent = `Done: ${outW}×${outH} @ ${fps}fps • MP4${audioTag} • ${mb} MB`;
+        statusEl.textContent = `Done: ${outW}×${outH} @ ${fps}fps • ${resolvedLabel}${audioTag} • ${mb} MB`;
         statusEl.style.color = '#6fdc96';
       }
-      this._log(`✅ Deterministic MP4 complete: ${outW}×${outH} @ ${fps}fps, ${totalFrames} frames${result.hasAudio ? ' (+ AAC Audio)' : ''}, ${mb} MB (${filename}).`, '#2ecc71');
+      this._log(`✅ Deterministic ${resolvedLabel} complete: ${outW}×${outH} @ ${fps}fps, ${totalFrames} frames${audioTag}, ${mb} MB (${finalFilename}).`, '#2ecc71');
       return true;
     } catch (err) {
-      if (err && err.name === 'AbortError') {
-        this._log('⚠️ MP4 render cancelled.', '#e67e22');
+      const isCancelled = Boolean(options.signal?.aborted || err?.name === 'AbortError');
+      const isUnsupported = !isCancelled && err?.code === 'ENCODER_UNSUPPORTED';
+      const status = isCancelled ? 'cancelled' : (isUnsupported ? 'unsupported' : 'failed');
+      this.lastRenderDiagnostics = {
+        pipeline: 'webcodecs-deterministic',
+        status,
+        ok: false,
+        cancelled: isCancelled,
+        stage: isCancelled ? 'cancelled' : (isUnsupported ? 'capability' : 'encode'),
+        format: exportFormat,
+        requestedFormat,
+        requestedCodec,
+        mimeType: exportFormat === 'webm' ? 'video/webm' : 'video/mp4',
+        videoCodec: null,
+        muxerCodec: null,
+        audioCodec: null,
+        outW,
+        outH,
+        fps,
+        totalFrames,
+        totalBytes: 0,
+        hasAudio: false,
+        colorSpace: 'unknown',
+        renderMs: null,
+        error: String(err?.message || err),
+      };
+      if (linkEl && isCancelled) linkEl.style.display = prevLinkDisplay;
+      if (progressEl) progressEl.style.width = '0%';
+      if (isCancelled) {
+        if (statusEl) {
+          statusEl.textContent = `${initialLabel} render cancelled.`;
+          statusEl.style.color = '#e67e22';
+        }
+        this._log(`⚠️ ${initialLabel} render cancelled.`, '#e67e22');
       } else {
-        this._log(`❌ Deterministic MP4 render error: ${err?.message || err}`, '#e74c3c');
+        if (statusEl) {
+          statusEl.textContent = isUnsupported
+            ? `${initialLabel} codec unavailable in this browser.`
+            : `${initialLabel} render failed.`;
+          statusEl.style.color = '#e74c3c';
+        }
+        this._log(`❌ Deterministic ${initialLabel} render error: ${err?.message || err}`, '#e74c3c');
       }
       return false;
     } finally {
@@ -2885,7 +3026,7 @@ export class MocapUI {
       this._isRendering = false;
       if (renderBtn) {
         renderBtn.disabled = false;
-        renderBtn.textContent = '🎬 Render Full 3D Clip';
+        renderBtn.textContent = 'Render Full 3D Clip';
         renderBtn.style.opacity = '1';
       }
     }
@@ -2902,32 +3043,60 @@ export class MocapUI {
       this._log('❌ 3D viewport not found for rendering.', '#e74c3c');
       return Promise.resolve(false);
     }
+    const formatSelect = document.getElementById('mocap-render-format');
+    const formatVal = options.format || formatSelect?.value || 'auto';
+    if (options.signal?.aborted) {
+      this.lastRenderDiagnostics = {
+        pipeline: options.liveStream ? 'mediarecorder-live' : 'webcodecs-deterministic',
+        status: 'cancelled',
+        ok: false,
+        cancelled: true,
+        stage: 'pre-check',
+        formatVal,
+        totalBytes: 0,
+        error: 'Render cancelled before start',
+      };
+      this._log('⚠️ Video render cancelled.', '#e67e22');
+      return Promise.resolve(false);
+    }
     if (document.visibilityState === 'hidden') {
       this._log('⚠️ Studio tab is hidden so the browser will not render frames. Bring the Studio tab to the foreground and retry.', '#e67e22');
       return Promise.resolve(false);
     }
-    if (typeof engine.start === 'function' && !engine.isRunning) engine.start();
     const clip = this.retargeter.currentClip;
     if (!clip || !(clip.duration > 0.05)) {
       this._log('⚠️ No motion clip available. Click "Analyze & Apply Full Video" before rendering.', '#e67e22');
       return Promise.resolve(false);
     }
 
-    const formatSelect = document.getElementById('mocap-render-format');
-    const formatVal = options.format || formatSelect?.value || 'auto';
     const hasWebCodecs = typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
-
-    // Route Auto / MP4 through deterministic frame-by-frame WebCodecs H.264 + video_kernel.wasm pipeline
-    if ((formatVal === 'auto' || formatVal === 'mp4') && hasWebCodecs && options.liveStream !== true) {
-      const ok = await this._renderVideoDeterministicMP4(engine, clip, options);
-      if (ok || formatVal === 'mp4') {
+    const fallbackDisabled = options.liveStream !== true && options.allowMediaRecorderFallback === false;
+    const isDeterministicFormat =
+      formatVal === 'auto' || formatVal === 'mp4' || formatVal === 'webm-vp9' || formatVal === 'webm-vp8';
+    if (isDeterministicFormat && hasWebCodecs && options.liveStream !== true) {
+      const ok = await this._renderVideoDeterministic(engine, clip, { ...options, format: formatVal });
+      if (ok || options.signal?.aborted) {
         return ok;
       }
-      this._log('⚠️ Deterministic MP4 export unavailable — falling back to live WebM MediaRecorder.', '#e67e22');
+      const diagStatus = this.lastRenderDiagnostics?.status;
+      if (diagStatus !== 'unsupported' || formatVal === 'mp4' || fallbackDisabled) {
+        return false;
+      }
+      this._log('⚠️ Deterministic WebCodecs codec unavailable — falling back to live MediaRecorder.', '#e67e22');
     }
 
-    if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
-      this._log('❌ Browser does not support MediaRecorder/captureStream. Use Chrome or Edge.', '#e74c3c');
+    if (fallbackDisabled || typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+      this.lastRenderDiagnostics = {
+        pipeline: fallbackDisabled ? 'webcodecs-deterministic' : 'mediarecorder-live',
+        status: 'unsupported',
+        ok: false,
+        cancelled: false,
+        stage: 'capability',
+        formatVal,
+        totalBytes: 0,
+        error: fallbackDisabled ? 'WebCodecs unavailable and MediaRecorder fallback disabled' : 'MediaRecorder/captureStream unavailable',
+      };
+      this._log(`❌ ${this.lastRenderDiagnostics.error}`, '#e74c3c');
       return Promise.resolve(false);
     }
 
@@ -2935,11 +3104,14 @@ export class MocapUI {
     const liveAudioSource = this._getAudioSource(options);
     let preparedLiveAudio = null;
     let attachAudioTrackToMediaStreamFn = null;
+    let liveAudioAvailable = false;
+    let audioSkippedReason = liveAudioSource ? null : 'disabled-or-no-source';
     if (liveAudioSource) {
-      // MediaRecorder muxing with an opus audio track stalls to 0 bytes if AudioContext stays suspended.
-      const canRunLiveAudio = await this._canRunLiveAudioContext();
-      if (!canRunLiveAudio) {
-        this._log('ℹ️ Live WebM audio skipped (AudioContext suspended without user gesture; click viewport once or use MP4 H.264 for guaranteed AAC audio).', '#9aa5b1');
+      // MediaRecorder muxing with an opus audio track stalls to 0 bytes if AudioContext is suspended or clock stays at 0 (headless Linux CI).
+      liveAudioAvailable = await this._canRunLiveAudioContext();
+      if (!liveAudioAvailable) {
+        audioSkippedReason = 'audiocontext-inactive';
+        this._log('ℹ️ Live WebM audio skipped (AudioContext clock inactive without user gesture/audio sink; use MP4 H.264 for guaranteed AAC audio).', '#9aa5b1');
       } else {
         try {
           const audioMod = await import('../render/audio-extractor.js');
@@ -2949,18 +3121,20 @@ export class MocapUI {
             durationSec: clip.duration,
             skipAacProbe: true,
           });
+          if (!preparedLiveAudio) audioSkippedReason = 'no-audio-track';
         } catch (_) {
           preparedLiveAudio = null;
+          audioSkippedReason = 'audio-decode-failed';
         }
       }
     }
 
     const mimeByFormat = {
       'webm-vp9': preparedLiveAudio
-        ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm']
+        ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9']
         : ['video/webm;codecs=vp9'],
       'webm-vp8': preparedLiveAudio
-        ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8', 'video/webm']
+        ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8']
         : ['video/webm;codecs=vp8'],
       mp4: preparedLiveAudio
         ? ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1.42E01E', 'video/mp4']
@@ -2977,7 +3151,33 @@ export class MocapUI {
       mimeType = mimeCandidates[0];
     }
     if (!mimeType) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'mediarecorder-live',
+        status: 'unsupported',
+        ok: false,
+        cancelled: false,
+        stage: 'capability',
+        formatVal,
+        mimeType: '',
+        totalBytes: 0,
+        error: `Unsupported MediaRecorder format: ${formatVal}`,
+      };
       this._log(`❌ Format "${formatLabel}" is not supported by this browser. Please select WebM (VP9/VP8).`, '#e74c3c');
+      return Promise.resolve(false);
+    }
+    if (options.signal?.aborted) {
+      this.lastRenderDiagnostics = {
+        pipeline: 'mediarecorder-live',
+        status: 'cancelled',
+        ok: false,
+        cancelled: true,
+        stage: 'pre-record',
+        formatVal,
+        mimeType,
+        totalBytes: 0,
+        error: 'Render cancelled before MediaRecorder start',
+      };
+      this._log('⚠️ Video render cancelled.', '#e67e22');
       return Promise.resolve(false);
     }
     if (formatVal === 'mp4' && !(await this._probeRecorderSupport(mimeType, canvas))) {
@@ -2998,12 +3198,18 @@ export class MocapUI {
 
     this._isRendering = true;
     this._stopSyncLoop();
-    if (typeof engine.start === 'function' && !engine.isRunning) engine.start();
+    const prevEngineRunning = Boolean(engine.isRunning);
+    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
+    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
+    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
+    const prevPaused = !this.retargeter.isPlaying;
+    const prevTime = this.retargeter.action?.time || 0;
 
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
     const statusEl = document.getElementById('mocap-render-status');
     const linkEl = document.getElementById('mocap-render-download');
+    const prevLinkDisplay = linkEl ? linkEl.style.display : '';
     if (renderBtn) {
       renderBtn.disabled = true;
       renderBtn.textContent = '⏳ Rendering...';
@@ -3085,6 +3291,9 @@ export class MocapUI {
 
     const restoreViewport = () => {
       engine._renderOverrideSize = null;
+      if (engine.viewportGovernor && prevGovEnabled !== null) {
+        engine.viewportGovernor.enabled = prevGovEnabled;
+      }
       engine.controls.enabled = prevControlsEnabled;
       if (resVal !== 'viewport') {
         renderer.setPixelRatio(prevPixelRatio);
@@ -3101,15 +3310,23 @@ export class MocapUI {
         camera.updateProjectionMatrix();
       }
       engine.onResize?.();
-      engine.requestRender?.();
+      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
+      else engine.requestRender?.();
     };
 
     const chunks = [];
+    let totalChunkBytes = 0;
+    let renderedFrames = 0;
     const bitrate = Math.min(20000000, Math.max(2500000, Math.round(outW * outH * fps * 0.12)));
+    const recCanvas = document.createElement('canvas');
+    recCanvas.width = outW;
+    recCanvas.height = outH;
+    const recCtx = recCanvas.getContext('2d');
+    const useManualCapture = Boolean(recCtx && typeof recCanvas.captureStream === 'function');
     let stream, recorder;
     let audioController = null;
     try {
-      stream = canvas.captureStream(fps);
+      stream = useManualCapture ? recCanvas.captureStream(0) : canvas.captureStream(fps);
       const mimeSupportsAudio = !mimeType.includes('codecs=') || mimeType.includes('opus') || mimeType.includes('mp4a');
       if (preparedLiveAudio && mimeSupportsAudio && attachAudioTrackToMediaStreamFn) {
         audioController = attachAudioTrackToMediaStreamFn(preparedLiveAudio, stream, { durationSec: clip.duration });
@@ -3120,54 +3337,101 @@ export class MocapUI {
       stream?.getTracks().forEach((track) => track.stop());
       this._isRendering = false;
       restoreViewport();
+      this.lastRenderDiagnostics = {
+        ok: false, stage: 'setup', mimeType, formatVal, outW, outH, fps,
+        clipDuration: clip.duration, renderedFrames: 0, chunksCount: 0, totalBytes: 0,
+        liveAudioAvailable, audioSkippedReason,
+        error: String(e?.message || e),
+      };
       if (renderBtn) {
         renderBtn.disabled = false;
-        renderBtn.textContent = '🎬 Render Full 3D Clip';
+        renderBtn.textContent = 'Render Full 3D Clip';
         renderBtn.style.opacity = '1';
       }
       this._log(`❌ Failed to create capture stream: ${e.message}`, '#e74c3c');
       return Promise.resolve(false);
     }
 
+    const videoTrack = stream.getVideoTracks?.()[0] || null;
     recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
+      if (e.data && e.data.size > 0) {
+        chunks.push(e.data);
+        totalChunkBytes += e.data.size;
+      }
     };
 
     const durationMs = Math.max(300, Math.round(clip.duration * 1000));
     const startedAt = performance.now();
-    const progressTimer = setInterval(() => {
-      const pct = Math.min(100, ((performance.now() - startedAt) / durationMs) * 100);
-      if (progressEl) progressEl.style.width = `${pct.toFixed(1)}%`;
-    }, 100);
 
     return new Promise((resolve) => {
+      let aborted = false;
+      let settled = false;
       let stopTimer = null;
-      let followRafId = null;
+      let onSignalAbort = null;
 
       const finalize = (blob, error) => {
-        clearInterval(progressTimer);
+        if (settled) return;
+        settled = true;
+        aborted = true;
         if (stopTimer) clearTimeout(stopTimer);
-        if (followRafId) cancelAnimationFrame(followRafId);
+        if (options.signal && onSignalAbort) {
+          try { options.signal.removeEventListener('abort', onSignalAbort); } catch (_) {}
+        }
         restoreViewport();
         this.retargeter.setLoopRepeat();
-        this.retargeter.seek(0);
-        this.retargeter.pause();
+        this.retargeter.seek(prevTime);
+        if (prevPaused) this.retargeter.pause();
+        else this.retargeter.play();
         this._isRendering = false;
         audioController?.stop?.();
         try { stream.getTracks().forEach((t) => t.stop()); } catch (_) { /* ignore */ }
 
         if (renderBtn) {
           renderBtn.disabled = false;
-          renderBtn.textContent = '🎬 Render Full 3D Clip';
+          renderBtn.textContent = 'Render Full 3D Clip';
           renderBtn.style.opacity = '1';
         }
 
+        const isCancelled = Boolean(options.signal?.aborted || error?.name === 'AbortError');
         const actualType = recorder.mimeType || mimeType || '';
         const mp4Requested = formatVal === 'mp4' || actualType.includes('mp4');
         const minPlausibleBytes = Math.max(8192, Math.round(clip.duration * 1500));
-        if (error || !blob || blob.size < minPlausibleBytes) {
+        const totalBytes = isCancelled ? 0 : (blob?.size || 0);
+        const ok = !isCancelled && !error && Boolean(blob) && totalBytes >= minPlausibleBytes;
+        const status = isCancelled ? 'cancelled' : (ok ? 'success' : 'failed');
+        this.lastRenderDiagnostics = {
+          pipeline: 'mediarecorder-live',
+          status,
+          ok,
+          cancelled: isCancelled,
+          stage: isCancelled ? 'cancelled' : (error ? 'record' : (ok ? 'done' : 'validate')),
+          mimeType: actualType,
+          formatVal,
+          outW,
+          outH,
+          fps,
+          clipDuration: clip.duration,
+          renderedFrames,
+          chunksCount: chunks.length,
+          totalBytes,
+          minPlausibleBytes,
+          elapsedMs: Math.round(performance.now() - startedAt),
+          recorderState: recorder.state,
+          manualCapture: useManualCapture,
+          liveAudioAvailable,
+          audioSkippedReason,
+          error: error ? String(error.message || error) : null,
+        };
+        if (!ok) {
           if (progressEl) progressEl.style.width = '0%';
-          if (mp4Requested) {
+          if (isCancelled) {
+            if (linkEl) linkEl.style.display = prevLinkDisplay;
+            if (statusEl) {
+              statusEl.textContent = 'Video render cancelled.';
+              statusEl.style.color = '#e67e22';
+            }
+            this._log('⚠️ Live video render cancelled.', '#e67e22');
+          } else if (mp4Requested) {
             const opt = formatSelect?.querySelector('option[value="mp4"]');
             if (opt) {
               opt.disabled = true;
@@ -3184,13 +3448,16 @@ export class MocapUI {
               statusEl.textContent = `${formatLabel} render failed. Retry or choose WebM VP9.`;
               statusEl.style.color = '#e74c3c';
             }
-            this._log(`❌ Video render failed${error ? `: ${error.message || error}` : ''}.`, '#e74c3c');
+            this._log(
+              `❌ Video render failed (${renderedFrames}f, chunks=${chunks.length}, bytes=${totalBytes}/${minPlausibleBytes}, state=${recorder.state})${error ? `: ${error.message || error}` : ''}.`,
+              '#e74c3c'
+            );
           }
           resolve(false);
           return;
         }
 
-        const ext = (recorder.mimeType || mimeType).includes('mp4') ? 'mp4' : 'webm';
+        const ext = actualType.includes('mp4') ? 'mp4' : 'webm';
         const hasLiveAudio = Boolean(audioController);
         if (this.lastRenderResult?.url) {
           try { URL.revokeObjectURL(this.lastRenderResult.url); } catch (_) {}
@@ -3225,20 +3492,47 @@ export class MocapUI {
         resolve(true);
       };
 
+      onSignalAbort = () => {
+        aborted = true;
+        try {
+          if (recorder && recorder.state !== 'inactive') recorder.stop();
+        } catch (_) {}
+        finalize(null, new DOMException('Video render cancelled by user', 'AbortError'));
+      };
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onSignalAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', onSignalAbort, { once: true });
+      }
+
       recorder.onstop = () => {
         const type = recorder.mimeType || mimeType || 'video/webm';
         finalize(new Blob(chunks, { type }), null);
       };
       recorder.onerror = (event) => finalize(null, event.error || new Error('MediaRecorder error'));
 
+      const pushRenderedFrame = (timeSec) => {
+        this.retargeter.seek(timeSec);
+        this._updateFollowCamera();
+        engine.render();
+        if (useManualCapture && recCtx) {
+          recCtx.save();
+          recCtx.globalAlpha = 1;
+          recCtx.globalCompositeOperation = 'copy';
+          recCtx.clearRect(0, 0, outW, outH);
+          recCtx.drawImage(canvas, 0, 0, outW, outH);
+          recCtx.restore();
+        }
+        if (typeof videoTrack?.requestFrame === 'function') {
+          try { videoTrack.requestFrame(); } catch (_) {}
+        }
+        renderedFrames += 1;
+      };
+
       this.retargeter.playOnceFromStart();
       audioController?.start?.();
-      const tickRenderFollow = () => {
-        if (!this._isRendering) return;
-        this._updateFollowCamera();
-        followRafId = requestAnimationFrame(tickRenderFollow);
-      };
-      followRafId = requestAnimationFrame(tickRenderFollow);
 
       try {
         recorder.start(200);
@@ -3247,11 +3541,74 @@ export class MocapUI {
         return;
       }
 
-      stopTimer = setTimeout(() => {
+      const pumpFrames = async () => {
         try {
-          if (recorder.state !== 'inactive') recorder.stop();
-        } catch (_) { /* ignore */ }
-      }, durationMs + 250);
+          const minPlausibleBytes = Math.max(8192, Math.round(clip.duration * 1500));
+          const targetFps = Math.min(fps, 30);
+          if (preparedLiveAudio) {
+            const totalSteps = Math.max(12, Math.round(clip.duration * targetFps));
+            for (let i = 0; i <= totalSteps && !aborted; i++) {
+              const t = i === totalSteps ? clip.duration : (clip.duration * i) / totalSteps;
+              pushRenderedFrame(t);
+              if (progressEl) {
+                const pct = Math.min(95, (i / totalSteps) * 95);
+                progressEl.style.width = `${pct.toFixed(1)}%`;
+              }
+              const targetWall = startedAt + (t * 1000);
+              const waitMs = Math.max(4, Math.round(targetWall - performance.now()));
+              await new Promise((r) => setTimeout(r, waitMs));
+            }
+          } else {
+            // Adaptive wall-clock stepping: guarantee [0..clip.duration] coverage without inflating slow SwiftShader runtimes
+            const minFrames = Math.max(8, Math.min(16, Math.round(clip.duration * 6)));
+            const maxFrames = Math.max(minFrames, Math.min(48, Math.round(clip.duration * Math.min(targetFps, 24))));
+            const maxDt = clip.duration / minFrames;
+            const nominalDt = clip.duration / maxFrames;
+            let t = 0;
+            let prevWall = performance.now();
+            pushRenderedFrame(0);
+            while (t < clip.duration - 1e-4 && !aborted) {
+              const nowWall = performance.now();
+              const wallDeltaSec = Math.max(0, (nowWall - prevWall) / 1000);
+              prevWall = nowWall;
+              const dt = Math.min(maxDt, Math.max(nominalDt, wallDeltaSec));
+              t = Math.min(clip.duration, t + dt);
+              pushRenderedFrame(t);
+              if (progressEl) {
+                const pct = Math.min(95, (t / Math.max(0.05, clip.duration)) * 95);
+                progressEl.style.width = `${pct.toFixed(1)}%`;
+              }
+              const targetWall = startedAt + (t * 1000);
+              const waitMs = targetWall - performance.now();
+              if (waitMs > 4) {
+                await new Promise((r) => setTimeout(r, Math.min(45, Math.round(waitMs))));
+              } else {
+                await new Promise((r) => setTimeout(r, 0));
+              }
+            }
+          }
+
+          // Flush encoded data explicitly so slow/headless CPU never stops with <minPlausibleBytes
+          const flushDeadline = performance.now() + 3000;
+          while (!aborted && recorder.state === 'recording' && totalChunkBytes < minPlausibleBytes && performance.now() < flushDeadline) {
+            pushRenderedFrame(clip.duration);
+            try { recorder.requestData(); } catch (_) {}
+            await new Promise((r) => setTimeout(r, 120));
+          }
+
+          if (!aborted && recorder.state !== 'inactive') {
+            try { recorder.requestData(); } catch (_) {}
+            stopTimer = setTimeout(() => {
+              if (!settled) finalize(null, new Error('MediaRecorder stop timed out'));
+            }, 5000);
+            recorder.stop();
+          }
+        } catch (pumpErr) {
+          finalize(null, pumpErr);
+        }
+      };
+
+      pumpFrames();
     });
   }
 
@@ -3421,11 +3778,13 @@ export class MocapUI {
         const res = await exporter.importUniversal(file, { select: false });
         imported = res?.object || res?.scene || res || null;
       } else if (ext === 'glb' || ext === 'gltf' || ext === 'vrm') {
-        const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
         const blobUrl = URL.createObjectURL(file);
         try {
-          const gltf = await new GLTFLoader().loadAsync(blobUrl);
-          imported = gltf.scene || gltf.scenes?.[0] || null;
+          const { root } = await withGLTFLoader(async (loader) => {
+            const gltf = await loader.loadAsync(blobUrl);
+            return finalizeLoadedGLTF(gltf);
+          });
+          imported = root;
           if (imported && sm) sm.addObject(imported);
         } finally {
           URL.revokeObjectURL(blobUrl);
@@ -3578,72 +3937,63 @@ export class MocapUI {
     return res;
   }
 
-  _loadPresetCharacter(url, defaultName, { autoApply = true } = {}) {
+  async _loadPresetCharacter(url, defaultName, { autoApply = true } = {}) {
     this._log(`Loading 3D rigged character: ${defaultName} (${url})...`, '#3498db');
     const sm = this.app?.sceneManager || window.sceneManager;
     const engine = this.app?.engine || window.studioEngine;
 
-    return new Promise(async (resolve, reject) => {
-      try {
-        const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
-        const loader = new GLTFLoader();
-        const resolvedUrl = resolveCdnAssetUrl(url);
-        loader.load(resolvedUrl, async (gltf) => {
-          const root = gltf.scene;
-          root.name = defaultName;
-          root.position.set(0, 0, 0);
-          root.scale.set(1, 1, 1);
-
-          // Soldier_Human_Rigged.glb has its internal bind pose facing -Z (away from camera).
-          // Rotate root by 180° around Y so Soldier faces the camera (+Z) like Michelle.
-          if (/soldier/i.test(defaultName) || /soldier/i.test(url)) {
-            root.rotation.set(0, Math.PI, 0);
-          }
-          root.updateMatrixWorld(true);
-          MocapRetargeter.captureBindPose(root);
-
-          this._hideUntouchedDefaultCube();
-          if (sm) {
-            sm.addObject(root);
-            sm.setSelection([root]);
-          }
-          this.refreshTargetList();
-          const select = document.getElementById('mocap-target-character');
-          if (select) select.value = String(root.id);
-          this._updateRigDiagnostics(root);
-
-          // Auto-frame camera cleanly onto loaded character
-          const autoCam = document.getElementById('mocap-auto-camera')?.checked !== false;
-          if (autoCam) {
-            this.frameCameraToVideo({
-              target: root,
-              mode: this.mocapData ? undefined : 'three-quarter',
-              auto: true,
-              silent: true,
-            });
-          } else if (engine && engine.camera) {
-            engine.camera.position.set(0, 1.05, 2.5);
-            engine.camera.lookAt(0, 0.9, 0);
-            if (engine.controls) {
-              engine.controls.target.set(0, 0.9, 0);
-              engine.controls.update();
-            }
-          }
-
-          this._log(`✅ Successfully loaded ${defaultName} into 3D scene!`, '#2ecc71');
-          if (autoApply && this.mocapData) {
-            await this.applyRetargeting();
-          }
-          resolve(root);
-        }, undefined, (err) => {
-          this._log(`❌ Error loading model ${defaultName}: ${err}`, '#e74c3c');
-          reject(err);
-        });
-      } catch (e) {
-        this._log(`❌ Error initializing GLTFLoader: ${e}`, '#e74c3c');
-        reject(e);
+    try {
+      const resolvedUrl = resolveCdnAssetUrl(url);
+      const { root } = await withGLTFLoader(async (loader) => {
+        const gltf = await loader.loadAsync(resolvedUrl);
+        return finalizeLoadedGLTF(gltf);
+      });
+      if (!root) {
+        throw new Error(`No 3D scene found in ${defaultName}`);
       }
-    });
+      root.name = defaultName;
+      root.position.set(0, 0, 0);
+      root.scale.set(1, 1, 1);
+      root.updateMatrixWorld(true);
+      MocapRetargeter.captureBindPose(root);
+
+      this._hideUntouchedDefaultCube();
+      if (sm) {
+        sm.addObject(root);
+        sm.setSelection([root]);
+      }
+      this.refreshTargetList();
+      const select = document.getElementById('mocap-target-character');
+      if (select) select.value = String(root.id);
+      this._updateRigDiagnostics(root);
+
+      // Auto-frame camera cleanly onto loaded character
+      const autoCam = document.getElementById('mocap-auto-camera')?.checked !== false;
+      if (autoCam) {
+        this.frameCameraToVideo({
+          target: root,
+          mode: this.mocapData ? undefined : 'three-quarter',
+          auto: true,
+          silent: true,
+        });
+      } else if (engine && engine.camera) {
+        engine.camera.position.set(0, 1.05, 2.5);
+        engine.camera.lookAt(0, 0.9, 0);
+        if (engine.controls) {
+          engine.controls.target.set(0, 0.9, 0);
+          engine.controls.update();
+        }
+      }
+
+      this._log(`✅ Successfully loaded ${defaultName} into 3D scene!`, '#2ecc71');
+      if (autoApply && this.mocapData) {
+        await this.applyRetargeting();
+      }
+      return root;
+    } catch (err) {
+      this._log(`❌ Error loading model ${defaultName}: ${err}`, '#e74c3c');
+      throw err;
+    }
   }
 
   async _handleFileUpload(event) {

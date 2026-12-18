@@ -10,8 +10,10 @@ import {
   isMocapKernelReady,
   processJointsWasm,
   applyFootLockWasm,
+  retargetHumanoidWasm,
 } from '../js/animation/mocap-kernel-bridge.js';
 import { MocapRetargeter } from '../js/animation/mocap-retargeter.js';
+import { applyTwistDistribution } from '../js/animation/hand-solver.js';
 import { TimelineEngine } from '../js/animation/timeline-engine.js';
 import { CameraMotionEstimator } from '../js/animation/camera-motion.js';
 import { exportClipToBVH } from '../js/animation/bvh-exporter.js';
@@ -166,7 +168,7 @@ await test('2. processJointsWasm despikes 1-frame outlier & preserves smooth 3D 
   assert.ok(dz > 0.05, `expected forward +Z root motion from scale increase, got ${dz}`);
 });
 
-await test('3. Retargeter handles raw MediaPipe +Y down frames upright on Rust WASM AND JS fallback', async () => {
+await test('3. Retargeter handles raw MediaPipe +Y down frames upright exclusively on Rust WASM (no JS fallback)', async () => {
   const mocapResult = buildMocapResult(60);
 
   // 3a. Rust WASM path
@@ -185,21 +187,12 @@ await test('3. Retargeter handles raw MediaPipe +Y down frames upright on Rust W
     assert.ok(hipsY > footY + 0.45, `WASM hips (${hipsY}) must stay above leftFoot (${footY}) at t=${t}`);
   }
 
-  // 3b. JS fallback path (forceJS: true)
-  const charJS = buildRealisticHumanoid('JSHuman');
-  const retJS = new MocapRetargeter(null, null, null);
-  const resJS = retJS.retarget(charJS.root, mocapResult, { footLock: true, forceJS: true });
-  assert.equal(resJS.success, true);
-  assert.equal(resJS.engine, 'js');
-
-  for (const t of [0, 0.5, 1.0, 1.8]) {
-    retJS.seek(t);
-    const headY = charJS.bones.get('Head').getWorldPosition(new THREE.Vector3()).y;
-    const hipsY = charJS.bones.get('Hips').getWorldPosition(new THREE.Vector3()).y;
-    const footY = charJS.bones.get('LeftFoot').getWorldPosition(new THREE.Vector3()).y;
-    assert.ok(headY > hipsY + 0.35, `JS fallback head (${headY}) must stay above hips (${hipsY}) at t=${t}`);
-    assert.ok(hipsY > footY + 0.45, `JS fallback hips (${hipsY}) must stay above leftFoot (${footY}) at t=${t}`);
-  }
+  // 3b. forceJS flag is ignored — single-path WASM is always used
+  const charNoJS = buildRealisticHumanoid('SinglePathWasm');
+  const retNoJS = new MocapRetargeter(null, null, null);
+  const resNoJS = retNoJS.retarget(charNoJS.root, mocapResult, { footLock: true, forceJS: true });
+  assert.equal(resNoJS.success, true);
+  assert.equal(resNoJS.engine, 'rust-wasm');
 });
 
 await test('4. Re-Apply 5x with changing options is deterministic & never corrupts bind pose', async () => {
@@ -314,6 +307,14 @@ await test('7. Rust WASM performance: 900 frames (30s @ 30fps) processes + retar
   };
   const { root } = buildRealisticHumanoid('BenchChar');
   const retargeter = new MocapRetargeter(null, null, null);
+  // Warm up V8 / WASM tier-up before timing the 900-frame benchmark
+  retargeter.retarget(root, {
+    success: true,
+    fps: 30,
+    rawMocapFrames: proc.frames.slice(0, 5),
+    mocapFrames: proc.frames.slice(0, 5),
+    footLockFlags: proc.footLockFlags ? proc.footLockFlags.slice(0, 10) : null,
+  }, { footLock: false });
   const t2 = performance.now();
   const res = retargeter.retarget(root, mocapResult, { footLock: false });
   const t3 = performance.now();
@@ -954,6 +955,195 @@ await test('16. groundFeet: false cleanly disables floor grounding so hovering c
 
   assert.ok(footGroundedY < 0.09, `Expected groundFeet=true near floor (~0.05), got ${footGroundedY.toFixed(4)}`);
   assert.ok(footUngroundedY > footGroundedY + 0.12, `Expected groundFeet=false to remain elevated: grounded=${footGroundedY.toFixed(4)}, ungrounded=${footUngroundedY.toFixed(4)}`);
+});
+
+await test('17. AUD-ALG-07: applyTwistDistribution totals 100% ± 0.5° for identity & 90°/180° twistRestQ + track sync', async () => {
+  const rollAngles = [0, Math.PI / 2, Math.PI];
+  for (const rollRad of rollAngles) {
+    const forearm = new THREE.Bone();
+    forearm.name = 'LeftForeArm';
+    const hand = new THREE.Bone();
+    hand.name = 'LeftHand';
+    hand.position.set(0.24, 0, 0); // longitudinal axis = +X
+    forearm.add(hand);
+
+    const twistBone = new THREE.Bone();
+    twistBone.name = 'LeftForeArmTwist';
+    twistBone.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), rollRad);
+    forearm.add(twistBone);
+
+    const twistRestQ = twistBone.quaternion.clone().normalize();
+    const axis = new THREE.Vector3(1, 0, 0);
+    const nFrames = 10;
+    const times = Float32Array.from({ length: nFrames }, (_, f) => f / 30);
+    const targetTwistRad = 1.2; // ~68.75° pronation
+    const qSwingRef = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), 0.35);
+    const qTwistRef = new THREE.Quaternion().setFromAxisAngle(axis, targetTwistRad);
+    const qExpectedInput = qSwingRef.clone().multiply(qTwistRef).normalize();
+
+    const parentBuf = new Float32Array(nFrames * 4);
+    for (let f = 0; f < nFrames; f++) {
+      qExpectedInput.toArray(parentBuf, f * 4);
+    }
+
+    const extraTracks = applyTwistDistribution({
+      rig: {
+        leftForearm: forearm,
+        leftHand: hand,
+        twists: { leftForearmTwist: twistBone },
+      },
+      coreQuatBuffers: { leftForearm: parentBuf },
+      times,
+      fps: 30,
+    });
+    assert.equal(extraTracks.length, 1);
+
+    const mid = Math.floor(nFrames / 2);
+    const qParentOut = new THREE.Quaternion().fromArray(parentBuf, mid * 4);
+    const qTwistOut = new THREE.Quaternion().fromArray(extraTracks[0].values, mid * 4);
+    const qCombined = qParentOut.clone().multiply(qTwistOut).normalize();
+    const qReference = qExpectedInput.clone().multiply(twistRestQ).normalize();
+    const dot = Math.min(1, Math.abs(qCombined.dot(qReference)));
+    const errDeg = THREE.MathUtils.radToDeg(2 * Math.acos(dot));
+    assert.ok(errDeg < 0.5, `roll=${rollRad.toFixed(2)}: combined world error ${errDeg.toFixed(4)}° >= 0.5°`);
+  }
+
+  // Verify MocapRetargeter syncs modified parent coreQuatBuffers back into AnimationClip tracks
+  const { root } = buildRealisticHumanoid('TwistSyncChar');
+  const charTwist = root.clone();
+  const foreTwist = new THREE.Bone();
+  foreTwist.name = 'LeftForeArmTwist';
+  foreTwist.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+  charTwist.getObjectByName('LeftForearm').add(foreTwist);
+  charTwist.updateMatrixWorld(true);
+
+  const mocapResult = buildMocapResult(24, { fps: 30 });
+  const ret = new MocapRetargeter(null, null, null);
+  const resNoTwist = ret.retarget(charTwist, mocapResult, { footLock: true, twistDistribution: false });
+  assert.equal(resNoTwist.success, true);
+  const rawForeVals = ret.currentClip.tracks.find((t) => t.name === 'LeftForearm.quaternion').values.slice();
+
+  const res = ret.retarget(charTwist, mocapResult, { footLock: true, twistDistribution: true });
+  assert.equal(res.success, true);
+  assert.ok(res.twistTracks >= 1, 'expected twist track');
+
+  const foreTrack = ret.currentClip.tracks.find((t) => t.name === 'LeftForearm.quaternion');
+  const twistTrack = ret.currentClip.tracks.find((t) => t.name === 'LeftForeArmTwist.quaternion');
+  assert.ok(foreTrack && twistTrack, 'both LeftForearm and LeftForeArmTwist tracks must exist');
+  let maxTrackDelta = 0;
+  for (let i = 0; i < foreTrack.values.length; i++) {
+    maxTrackDelta = Math.max(maxTrackDelta, Math.abs(foreTrack.values[i] - rawForeVals[i]));
+  }
+  assert.ok(maxTrackDelta > 1e-3, `LeftForearm track was not synced after applyTwistDistribution (delta=${maxTrackDelta})`);
+});
+
+await test('18. AUD-ALG-08: MocapRetargeter preserves true FPS in _lastFps & BVH export + median heightScale', async () => {
+  const { root } = buildRealisticHumanoid('FpsHuman');
+  const mocap60 = buildMocapResult(40, { fps: 60 });
+  const ret = new MocapRetargeter(null, null, null);
+  const res = ret.retarget(root, mocap60, { footLock: true });
+  assert.equal(res.success, true);
+  assert.equal(ret._lastFps, 60);
+  const bvhOut = ret.exportBVH();
+  assert.match(bvhOut.bvh, /Frame Time:\s*0\.016667/, `BVH Frame Time did not reflect 60fps:\n${bvhOut.bvh.slice(0, 300)}`);
+
+  // Multi-frame median heightScale: corrupting only mid-frame must not alter root scale
+  const { series, hip2d } = makeRawYDownJointSeries(30);
+  const proc = processJointsWasm(series, { fps: 30, hip2dSeries: hip2d, footLock: false });
+  const cleanFrames = proc.frames.map((f) => ({ ...f }));
+  const corruptFrames = proc.frames.map((f, idx) => {
+    if (idx !== Math.floor(proc.frames.length / 2)) return f;
+    return {
+      ...f,
+      leftHip: [0.1, 5.0, 0],
+      leftKnee: [0.1, 2.5, 0],
+      leftAnkle: [0.1, 0.0, 0],
+      rightHip: [-0.1, 5.0, 0],
+      rightKnee: [-0.1, 2.5, 0],
+      rightAnkle: [-0.1, 0.0, 0],
+    };
+  });
+
+  const runDirect = (framesIn) => {
+    const h = buildRealisticHumanoid('ScaleTest');
+    const r = new MocapRetargeter(null, null, null);
+    const bones = r._mapBones(h.root);
+    r._ensureBindPose(h.root);
+    const restWorldPositions = new Map();
+    const restWorldQuats = new Map();
+    h.root.traverse((o) => {
+      if (!o.isBone) return;
+      restWorldPositions.set(o.name, o.getWorldPosition(new THREE.Vector3()));
+      restWorldQuats.set(o.name, o.getWorldQuaternion(new THREE.Quaternion()));
+    });
+    return retargetHumanoidWasm({
+      THREE,
+      character: h.root,
+      bones,
+      restQuats: r._bindQuats,
+      restPositions: r._bindPositions,
+      restWorldPositions,
+      restWorldQuats,
+      charBasis: { side: new THREE.Vector3(1, 0, 0), up: new THREE.Vector3(0, 1, 0), fwd: new THREE.Vector3(0, 0, 1) },
+      restMinFootY: 0,
+      frames: framesIn,
+      fps: 30,
+      options: { autoAlign: false, groundFeet: false, rootMotion: true, smoothing: 0 },
+      findToeBone: (b) => r._findToeBone(b),
+    });
+  };
+  const cleanWasm = runDirect(cleanFrames);
+  const corruptWasm = runDirect(corruptFrames);
+  const hipsPosClean = cleanWasm.tracks[0].values;
+  const hipsPosCorrupt = corruptWasm.tracks[0].values;
+  const endDiff = Math.abs(hipsPosClean[hipsPosClean.length - 1] - hipsPosCorrupt[hipsPosCorrupt.length - 1]);
+  assert.ok(endDiff < 1e-4, `Single corrupt mid-frame shifted heightScale root motion by ${endDiff}`);
+
+  // Time-invariant smoothing across 15 / 30 / 60 fps for fixed 1.5s duration & fixed 2 Hz arm swing
+  const sampleAtFps = (fpsVal, smoothingVal) => {
+    const n = Math.round(1.5 * fpsVal);
+    const fr = [];
+    for (let i = 0; i < n; i++) {
+      const t = i / fpsVal;
+      const base = { ...cleanFrames[0], time: t };
+      const ang = 0.6 * Math.sin(2 * Math.PI * 2.0 * t);
+      base.leftElbow = [base.leftShoulder[0] + 0.25 * Math.cos(ang), base.leftShoulder[1] - 0.25 * Math.sin(ang), 0];
+      base.leftWrist = [base.leftElbow[0] + 0.22 * Math.cos(ang), base.leftElbow[1] - 0.22 * Math.sin(ang), 0];
+      fr.push(base);
+    }
+    const h = buildRealisticHumanoid(`DtFps${fpsVal}`);
+    const r = new MocapRetargeter(null, null, null);
+    const bones = r._mapBones(h.root);
+    r._ensureBindPose(h.root);
+    const rwp = new Map();
+    const rwq = new Map();
+    h.root.traverse((o) => {
+      if (!o.isBone) return;
+      rwp.set(o.name, o.getWorldPosition(new THREE.Vector3()));
+      rwq.set(o.name, o.getWorldQuaternion(new THREE.Quaternion()));
+    });
+    const out = retargetHumanoidWasm({
+      THREE, character: h.root, bones, restQuats: r._bindQuats, restPositions: r._bindPositions,
+      restWorldPositions: rwp, restWorldQuats: rwq,
+      charBasis: { side: new THREE.Vector3(1, 0, 0), up: new THREE.Vector3(0, 1, 0), fwd: new THREE.Vector3(0, 0, 1) },
+      restMinFootY: 0, frames: fr, fps: fpsVal,
+      options: { autoAlign: false, groundFeet: false, rootMotion: false, smoothing: smoothingVal },
+      findToeBone: (b) => r._findToeBone(b),
+    });
+    const armBuf = out.coreQuatBuffers.leftArm;
+    const q0 = new THREE.Quaternion().fromArray(armBuf, 0);
+    let maxAng = 0;
+    for (let i = 1; i < n; i++) {
+      const qi = new THREE.Quaternion().fromArray(armBuf, i * 4);
+      maxAng = Math.max(maxAng, q0.angleTo(qi));
+    }
+    return maxAng;
+  };
+  const amp15 = sampleAtFps(15, 0.75) / sampleAtFps(15, 0.0);
+  const amp30 = sampleAtFps(30, 0.75) / sampleAtFps(30, 0.0);
+  const amp60 = sampleAtFps(60, 0.75) / sampleAtFps(60, 0.0);
+  assert.ok(Math.abs(amp30 - amp60) < 0.12 && Math.abs(amp15 - amp30) < 0.18,
+    `dt-invariant smoothing drifted across fps: 15=${amp15.toFixed(3)}, 30=${amp30.toFixed(3)}, 60=${amp60.toFixed(3)}`);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failures.length} failed`);

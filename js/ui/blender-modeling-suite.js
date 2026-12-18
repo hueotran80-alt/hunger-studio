@@ -2176,12 +2176,6 @@ export class BlenderModelingSuite {
         this._notify('Select a Mesh object before binding an Armature.', 'warning');
       }
     });
-    document.getElementById('btn-add-hunyuan3d')?.addEventListener('click', () => {
-      closeTopMenus();
-      const tab = document.querySelector('.dock-tab[data-pane="dock-hunyuan3d"]');
-      if (tab) tab.click();
-      this.app?.codeEditor?.log?.('info', '🖼️ Opening Image to 3D panel...');
-    });
   }
 
   _upgradeLeftToolbar() {

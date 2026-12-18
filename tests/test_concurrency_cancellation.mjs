@@ -16,7 +16,7 @@
 import assert from 'node:assert';
 import * as THREE from 'three';
 import { runModifierStack, disposeGeometryWorker } from '../js/core/geometry-worker-client.js';
-import { PathTraceSession } from '../js/render/pathtrace-session.js';
+import { PathTraceRenderManager } from '../js/render/pathtrace-render.js';
 import { FrameSource } from '../js/render/frame-source.js';
 import { VideoExportManager } from '../js/render/video-export.js';
 import { BlobStore, MemoryBlobBackend, computeBlobRef } from '../js/core/blob-store.js';
@@ -127,25 +127,31 @@ await test('GeometryWorkerClient: AbortSignal pre-flight không gửi message; m
   }
 });
 
-// 3. PathTraceSession: concurrent busy guard & state recovery after failure
-await test('PathTraceSession: chặn 2 phiên chạy chồng nhau và mở khoá busy sau khi kết thúc/lỗi', async () => {
+// 3. PathTraceRenderManager: concurrent busy guard & state recovery after failure
+await test('PathTraceRenderManager: chặn 2 phiên chạy chồng nhau và mở khoá busy sau khi kết thúc/lỗi', async () => {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
-  const session = new PathTraceSession({ scene, camera, renderer: {} });
+  const manager = new PathTraceRenderManager({ engine: { scene, camera, renderer: {} }, sceneManager: { rootContainer: scene } });
 
-  session.busy = true;
   await assert.rejects(
-    () => session.render({ width: 64, height: 64, samples: 4 }),
+    () => manager.render({ engine: 'gpu', samples: 4 }),
+    /removed in v1\.0/i
+  );
+  assert.strictEqual(manager.busy, false, 'busy flag must remain false after removed engine rejection');
+
+  manager.busy = true;
+  await assert.rejects(
+    () => manager.render({ engine: 'webgpu', width: 64, height: 64, samples: 4 }),
     /already running/i
   );
-  session.busy = false;
+  manager.busy = false;
 
   // Invalid caps must throw without leaving busy=true
   await assert.rejects(
-    () => session.render({ width: 4096, height: 4096, samples: 4 }),
+    () => manager.render({ engine: 'webgpu', width: 4096, height: 4096, samples: 4 }),
     /exceed/i
   );
-  assert.strictEqual(session.busy, false, 'busy flag must remain false after cap rejection');
+  assert.strictEqual(manager.busy, false, 'busy flag must remain false after cap rejection');
 });
 
 // 4. VideoExportManager: concurrent export guard + mid-frame AbortController + SimulationManager.stepFrames

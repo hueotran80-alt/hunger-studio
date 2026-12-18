@@ -1,19 +1,4 @@
 import { AgentError, assertArg, toPlain } from './agent-core.js';
-import {
-  STEM_LESSONS,
-  getStemLesson,
-  gradeStemLesson,
-  computeAvatarTargetPosition,
-  TutorVoiceEngine
-} from '../education/stem-curriculum.js';
-
-export {
-  STEM_LESSONS,
-  getStemLesson,
-  gradeStemLesson,
-  computeAvatarTargetPosition,
-  TutorVoiceEngine
-};
 
 const TEN_MB = 10 * 1024 * 1024;
 const JPEG_URL = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/;

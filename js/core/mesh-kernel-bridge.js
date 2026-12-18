@@ -5,6 +5,8 @@
  * Works both in the main browser thread, inside Web Workers, and in Node.js test runners.
  */
 
+import { MeshoptSimplifier } from 'meshoptimizer/simplifier';
+
 let wasmInstance = null;
 let wasmExports = null;
 let isInitializing = false;
@@ -48,9 +50,7 @@ export async function initMeshKernel(wasmSource = null) {
 
       const version = wasmExports.mesh_kernel_version ? wasmExports.mesh_kernel_version() : 0;
       console.log(`[MeshKernel] Rust WASM Kernel initialized (version: ${version})`);
-      if (typeof globalThis !== 'undefined') {
-        globalThis.__WBS_MESH_KERNEL_QEM__ = simplifyMeshQEMInWasm;
-      }
+      await MeshoptSimplifier.ready.catch(() => {});
       return true;
     } catch (err) {
       console.warn('[MeshKernel] Failed to initialize Rust WASM Kernel; falling back to JS:', err.message);
@@ -383,6 +383,150 @@ export function sculptStrokeInWasm({
 }
 
 /**
+ * Execute a batch of Sculpt Mode 2.0 brush strokes in Rust WASM with a single
+ * resident allocation for `positions`, `normals`, and `mask` (zero per-stroke memcpy).
+ *
+ * @param {object} params
+ * @param {Float32Array} params.positions
+ * @param {Float32Array|null} [params.normals]
+ * @param {Float32Array|null} [params.mask]
+ * @param {Array<object>} params.strokes
+ * @param {function(object): (Uint32Array|Int32Array|number[]|null)} [params.getCandidates]
+ * @returns {{ applied: number, modifiedVerts: number } | null}
+ */
+export function sculptStrokeBatchInWasm({
+  positions,
+  normals = null,
+  mask = null,
+  strokes = [],
+  getCandidates = null
+}) {
+  if (!wasmExports || !positions || positions.length < 3) return null;
+  if (typeof wasmExports.mesh_kernel_sculpt_stroke !== 'function') return null;
+  if (!Array.isArray(strokes) || strokes.length === 0) return { applied: 0, modifiedVerts: 0 };
+
+  const vertCount = (positions.length / 3) | 0;
+  if (vertCount === 0) return { applied: 0, modifiedVerts: 0 };
+
+  const posArr = positions instanceof Float32Array ? positions : new Float32Array(positions);
+  const posBytes = posArr.byteLength;
+  const normBytes = normals && normals.length >= posArr.length ? posArr.length * 4 : 0;
+  const maskBytes = mask && mask.length >= vertCount ? vertCount * 4 : 0;
+
+  let maxCandLen = 0;
+  const resolvedCands = new Array(strokes.length);
+  for (let i = 0; i < strokes.length; i++) {
+    const s = strokes[i];
+    const raw = s?.candidates ?? (typeof getCandidates === 'function' ? getCandidates(s) : null);
+    if (raw && raw.length > 0) {
+      const arr = raw instanceof Uint32Array ? raw : new Uint32Array(raw);
+      resolvedCands[i] = arr;
+      if (arr.length > maxCandLen) maxCandLen = arr.length;
+    } else {
+      resolvedCands[i] = null;
+    }
+  }
+  const candBytes = maxCandLen * 4;
+
+  let posPtr = 0;
+  let normPtr = 0;
+  let maskPtr = 0;
+  let candPtr = 0;
+
+  try {
+    posPtr = wasmExports.mesh_kernel_alloc(posBytes);
+    normPtr = normBytes ? wasmExports.mesh_kernel_alloc(normBytes) : 0;
+    maskPtr = maskBytes ? wasmExports.mesh_kernel_alloc(maskBytes) : 0;
+    candPtr = candBytes ? wasmExports.mesh_kernel_alloc(candBytes) : 0;
+    if (!posPtr || (normBytes && !normPtr) || (maskBytes && !maskPtr) || (candBytes && !candPtr)) {
+      return null;
+    }
+
+    const memIn = wasmExports.memory.buffer;
+    new Float32Array(memIn, posPtr, posArr.length).set(posArr);
+    if (normPtr) {
+      const nSrc = normals instanceof Float32Array ? normals : new Float32Array(normals);
+      new Float32Array(memIn, normPtr, posArr.length).set(nSrc.subarray(0, posArr.length));
+    }
+    if (maskPtr) {
+      const mSrc = mask instanceof Float32Array ? mask : new Float32Array(mask);
+      new Float32Array(memIn, maskPtr, vertCount).set(mSrc.subarray(0, vertCount));
+    }
+
+    let applied = 0;
+    let modifiedVerts = 0;
+    let hasMaskChanges = false;
+
+    for (let i = 0; i < strokes.length; i++) {
+      const s = strokes[i];
+      if (!s) continue;
+      const brushId = typeof s.brush === 'number'
+        ? s.brush
+        : (SCULPT_BRUSH_IDS[s.brush] ?? 0);
+      const c = s.center || s.point || [0, 0, 0];
+      const n = s.normal || [0, 1, 0];
+      const d = s.delta || [0, 0, 0];
+      const cx = Array.isArray(c) ? c[0] : (c.x || 0);
+      const cy = Array.isArray(c) ? c[1] : (c.y || 0);
+      const cz = Array.isArray(c) ? c[2] : (c.z || 0);
+      const nx = Array.isArray(n) ? n[0] : (n.x || 0);
+      const ny = Array.isArray(n) ? n[1] : (n.y || 0);
+      const nz = Array.isArray(n) ? n[2] : (n.z || 0);
+      const dx = Array.isArray(d) ? d[0] : (d.x || 0);
+      const dy = Array.isArray(d) ? d[1] : (d.y || 0);
+      const dz = Array.isArray(d) ? d[2] : (d.z || 0);
+      const radius = Number(s.radius ?? 0.4);
+      const strength = Number(s.strength ?? 0.5);
+      const dir = s.dir != null ? Number(s.dir) : (s.invert ? -1.0 : 1.0);
+
+      const candArr = resolvedCands[i];
+      const candLen = candArr ? candArr.length : 0;
+      if (candPtr && candLen > 0) {
+        new Uint32Array(wasmExports.memory.buffer, candPtr, candLen).set(candArr);
+      }
+
+      const mod = wasmExports.mesh_kernel_sculpt_stroke(
+        posPtr,
+        normPtr,
+        maskPtr,
+        0,
+        vertCount,
+        candPtr,
+        candLen,
+        brushId,
+        cx, cy, cz,
+        nx, ny, nz,
+        dx, dy, dz,
+        radius,
+        strength,
+        dir
+      ) >>> 0;
+
+      if (mod > 0) {
+        applied++;
+        modifiedVerts += mod;
+        if (brushId === 9) hasMaskChanges = true;
+      }
+    }
+
+    const memOut = wasmExports.memory.buffer;
+    if (modifiedVerts > 0) {
+      positions.set(new Float32Array(memOut, posPtr, posArr.length));
+    }
+    if (hasMaskChanges && maskPtr && mask) {
+      mask.set(new Float32Array(memOut, maskPtr, vertCount));
+    }
+
+    return { applied, modifiedVerts };
+  } finally {
+    if (candPtr) wasmExports.mesh_kernel_free(candPtr, candBytes);
+    if (maskPtr) wasmExports.mesh_kernel_free(maskPtr, maskBytes);
+    if (normPtr) wasmExports.mesh_kernel_free(normPtr, normBytes);
+    if (posPtr) wasmExports.mesh_kernel_free(posPtr, posBytes);
+  }
+}
+
+/**
  * Remesh geometry to uniform edge density around `voxelSize` using Rust WASM.
  *
  * @param {Float32Array} positions
@@ -472,87 +616,90 @@ export function voxelRemeshInWasm(positions, indices = null, voxelSize = 0.1) {
  * @returns {{ vertices: Float32Array, indices: Uint32Array, normals: Float32Array, uvs: Float32Array|null } | null}
  */
 export function simplifyMeshQEMInWasm(positions, indices = null, options = {}) {
-  if (!wasmExports || typeof wasmExports.mesh_kernel_qem_simplify !== 'function') return null;
-  if (!positions || positions.length < 9) return null;
+  if (!MeshoptSimplifier?.supported || !positions || positions.length < 9) return null;
 
   const posArr = positions instanceof Float32Array ? positions : new Float32Array(positions);
-  const posBytes = posArr.byteLength;
   const inVerts = (posArr.length / 3) | 0;
-
   const rawUvs = options.uvs;
   const uvArr = rawUvs && rawUvs.length === inVerts * 2
     ? (rawUvs instanceof Float32Array ? rawUvs : new Float32Array(rawUvs))
     : null;
-  const uvBytes = uvArr ? uvArr.byteLength : 0;
 
-  const idxArr = indices && indices.length >= 3
-    ? (indices instanceof Uint32Array ? indices : new Uint32Array(indices))
-    : null;
-  const idxBytes = idxArr ? idxArr.byteLength : 0;
+  let idxArr;
+  if (indices && indices.length >= 3) {
+    idxArr = indices instanceof Uint32Array ? indices : new Uint32Array(indices);
+  } else {
+    idxArr = new Uint32Array(inVerts);
+    for (let i = 0; i < inVerts; i++) idxArr[i] = i;
+  }
 
   const ratio = Number.isFinite(options.ratio) ? Math.max(0.01, Math.min(1.0, options.ratio)) : 0.35;
-  const lockBorders = options.lockBorders !== false ? 1 : 0;
+  const lockBorder = options.lockBorders !== false;
+  const targetCount = Math.max(12, Math.floor((idxArr.length * ratio) / 3) * 3);
+  const targetError = Number.isFinite(options.error) ? Math.max(1e-4, options.error) : 0.25;
+  const flags = lockBorder ? ['LockBorder'] : [];
 
-  let posPtr = 0;
-  let uvPtr = 0;
-  let idxPtr = 0;
-
+  let dstIndices;
   try {
-    posPtr = wasmExports.mesh_kernel_alloc(posBytes);
-    if (!posPtr) return null;
-    if (uvBytes > 0) {
-      uvPtr = wasmExports.mesh_kernel_alloc(uvBytes);
-      if (!uvPtr) return null;
-    }
-    if (idxBytes > 0) {
-      idxPtr = wasmExports.mesh_kernel_alloc(idxBytes);
-      if (!idxPtr) return null;
-    }
-
-    const memIn = wasmExports.memory.buffer;
-    new Float32Array(memIn, posPtr, posArr.length).set(posArr);
-    if (uvPtr && uvArr) new Float32Array(memIn, uvPtr, uvArr.length).set(uvArr);
-    if (idxPtr && idxArr) new Uint32Array(memIn, idxPtr, idxArr.length).set(idxArr);
-
-    const ok = wasmExports.mesh_kernel_qem_simplify(
-      posPtr,
-      posArr.length,
-      uvPtr,
-      uvArr ? uvArr.length : 0,
-      idxPtr,
-      idxArr ? idxArr.length : 0,
-      ratio,
-      lockBorders
-    );
-    if (!ok) return null;
-
-    const memOut = wasmExports.memory.buffer;
-    const vertices = new Float32Array(
-      memOut,
-      wasmExports.mesh_kernel_get_out_vertices_ptr(),
-      wasmExports.mesh_kernel_get_out_vertices_len()
-    ).slice();
-    const outIndices = new Uint32Array(
-      memOut,
-      wasmExports.mesh_kernel_get_out_indices_ptr(),
-      wasmExports.mesh_kernel_get_out_indices_len()
-    ).slice();
-    const normals = new Float32Array(
-      memOut,
-      wasmExports.mesh_kernel_get_out_normals_ptr(),
-      wasmExports.mesh_kernel_get_out_normals_len()
-    ).slice();
-    const uvLen = wasmExports.mesh_kernel_get_out_uvs_len();
-    const uvs = uvLen > 0
-      ? new Float32Array(memOut, wasmExports.mesh_kernel_get_out_uvs_ptr(), uvLen).slice()
-      : null;
-
-    return { vertices, indices: outIndices, normals, uvs };
-  } finally {
-    if (idxPtr) wasmExports.mesh_kernel_free(idxPtr, idxBytes);
-    if (uvPtr) wasmExports.mesh_kernel_free(uvPtr, uvBytes);
-    if (posPtr) wasmExports.mesh_kernel_free(posPtr, posBytes);
+    [dstIndices] = MeshoptSimplifier.simplify(idxArr, posArr, 3, targetCount, targetError, flags);
+  } catch (_) {
+    return null;
   }
+  if (!dstIndices || dstIndices.length < 3) return null;
+
+  // Compact referenced vertices + attributes
+  const remap = new Int32Array(inVerts).fill(-1);
+  const outIndices = new Uint32Array(dstIndices.length);
+  const cPos = [];
+  const cUV = uvArr ? [] : null;
+  let nextId = 0;
+
+  for (let i = 0; i < dstIndices.length; i++) {
+    const oldV = dstIndices[i];
+    let nv = remap[oldV];
+    if (nv === -1) {
+      nv = nextId++;
+      remap[oldV] = nv;
+      cPos.push(posArr[oldV * 3], posArr[oldV * 3 + 1], posArr[oldV * 3 + 2]);
+      if (cUV) cUV.push(uvArr[oldV * 2], uvArr[oldV * 2 + 1]);
+    }
+    outIndices[i] = nv;
+  }
+
+  const vertices = new Float32Array(cPos);
+  const normals = new Float32Array(nextId * 3);
+  for (let t = 0; t < outIndices.length; t += 3) {
+    const a = outIndices[t], b = outIndices[t + 1], c = outIndices[t + 2];
+    const ax = vertices[a * 3], ay = vertices[a * 3 + 1], az = vertices[a * 3 + 2];
+    const ux = vertices[b * 3] - ax, uy = vertices[b * 3 + 1] - ay, uz = vertices[b * 3 + 2] - az;
+    const vx = vertices[c * 3] - ax, vy = vertices[c * 3 + 1] - ay, vz = vertices[c * 3 + 2] - az;
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    for (const k of [a, b, c]) {
+      normals[k * 3] += nx;
+      normals[k * 3 + 1] += ny;
+      normals[k * 3 + 2] += nz;
+    }
+  }
+  for (let v = 0; v < nextId; v++) {
+    const b = v * 3;
+    const len = Math.hypot(normals[b], normals[b + 1], normals[b + 2]);
+    if (len > 1e-8) {
+      normals[b] /= len;
+      normals[b + 1] /= len;
+      normals[b + 2] /= len;
+    } else {
+      normals[b + 1] = 1;
+    }
+  }
+
+  return {
+    vertices,
+    indices: outIndices,
+    normals,
+    uvs: cUV ? new Float32Array(cUV) : null,
+  };
 }
 
 /**

@@ -22,6 +22,18 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from mcp.server.mcpserver import MCPServer
+try:
+    from mcp.types import ImageContent, TextContent
+except ImportError:
+    class ImageContent(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.__dict__.update(kwargs)
+
+    class TextContent(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.__dict__.update(kwargs)
 
 DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
@@ -225,6 +237,33 @@ def studio_agent_call(method: str, args: list = None) -> str:
 
 
 @mcp.tool()
+def studio_list_agent_tools(query: str = "") -> str:
+    """Discover available window.agent tools and capability contracts, or search docs by keyword."""
+    q = str(query or "").strip()
+    if q:
+        return studio_agent_call("docs.search", [q])
+    res_str = studio_agent_call("caps", [])
+    try:
+        res = json.loads(res_str)
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("data"), dict):
+            data = res["data"]
+            tools = data.get("tools") if isinstance(data.get("tools"), list) else []
+            summary = {
+                "version": data.get("version"),
+                "features": data.get("features"),
+                "toolCount": len(tools),
+                "tools": [
+                    {"id": t.get("id"), "summary": t.get("summary")} if isinstance(t, dict) else t
+                    for t in tools
+                ],
+            }
+            return json.dumps({"ok": True, "data": summary}, ensure_ascii=False)
+    except Exception:
+        pass
+    return res_str
+
+
+@mcp.tool()
 def studio_execute_dsl(code: str) -> str:
     """
     Execute JavaScript 3D modeling code in the live Web Blender Studio browser viewport.
@@ -286,34 +325,52 @@ def studio_get_scene() -> str:
         return "\n".join(lines)
     return f"Error retrieving scene: {res.get('error')}"
 
+def _make_image_response(b64_png: str, meta_payload) -> list:
+    text_str = meta_payload if isinstance(meta_payload, str) else json.dumps(meta_payload, ensure_ascii=False)
+    items = []
+    if b64_png:
+        items.append(ImageContent(type="image", data=b64_png, mimeType="image/png"))
+    items.append(TextContent(type="text", text=text_str))
+    return items
+
+
 @mcp.tool()
-def studio_capture_viewport(save_path: str = "") -> str:
+def studio_capture_viewport(save_path: str = ""):
     """
     Capture a high-resolution screenshot of the current 3D viewport in Web Blender Studio.
-    If save_path is provided, saves the image as PNG to disk and returns the file path.
+    Returns both the rendered PNG image directly to vision and saves it to disk.
     """
     res = _request("/api/screenshot")
     if res.get("success"):
         data_url = res.get("dataUrl", "")
-        if "," in data_url:
-            data_url = data_url.split(",", 1)[1]
-        img_bytes = base64.b64decode(data_url)
+        b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+        img_bytes = base64.b64decode(b64)
         try:
             target_path = _resolve_safe_save_path(save_path, "viewport_capture.png")
         except ValueError as e:
             return f"Screenshot Error: {e}"
         with open(target_path, "wb") as f:
             f.write(img_bytes)
-        return f"Screenshot successfully captured ({res.get('width')}x{res.get('height')}) and saved to: {target_path}"
+        return _make_image_response(
+            b64,
+            f"Screenshot successfully captured ({res.get('width')}x{res.get('height')}) and saved to: {target_path}",
+        )
     return f"Screenshot Error: {res.get('error')}"
 
 @mcp.tool()
-def studio_export_model(format: str = "glb", save_path: str = "") -> str:
+def studio_export_model(
+    format: str = "glb",
+    save_path: str = "",
+    compression: str = "none",
+    webp_quality: float = 0.85,
+    max_texture_size: int = 1024,
+) -> str:
     """
     Export the 3D scene in glTF 2.0 Binary (.glb), glTF (.gltf), Wavefront OBJ (.obj), STL (.stl for 3D printing), Stanford PLY (.ply), or JSON project (.json) format.
+    Supports optional GLB compression (e.g. 'meshopt', 'draco', 'webp') with webp_quality and max_texture_size.
     If save_path is provided, saves the file to disk.
     """
-    fmt = format.lower()
+    fmt = str(format or "glb").lower()
     valid_formats = ["glb", "gltf", "obj", "stl", "ply", "json"]
     if fmt not in valid_formats:
         fmt = "glb"
@@ -321,7 +378,21 @@ def studio_export_model(format: str = "glb", save_path: str = "") -> str:
         target_path = _resolve_safe_save_path(save_path, f"model_export.{fmt}")
     except ValueError as e:
         return f"Export Error: {e}"
-    res = _request("/api/export", {"format": fmt})
+    comp = str(compression or "none").strip().lower() or "none"
+    try:
+        quality = max(0.0, min(1.0, float(webp_quality)))
+    except (TypeError, ValueError):
+        quality = 0.85
+    try:
+        max_tex = max(64, int(max_texture_size))
+    except (TypeError, ValueError):
+        max_tex = 1024
+    res = _request("/api/export", {
+        "format": fmt,
+        "compression": comp,
+        "webpQuality": quality,
+        "maxTextureSize": max_tex,
+    })
     if res.get("success"):
         content = res.get("content", "")
         if res.get("isBase64"):
@@ -333,7 +404,26 @@ def studio_export_model(format: str = "glb", save_path: str = "") -> str:
             with open(target_path, "w", encoding="utf-8") as f:
                 f.write(content)
             size_kb = len(content.encode("utf-8")) / 1024
-        return f"Successfully exported {fmt.upper()} model ({size_kb:.1f} KB) to: {target_path}"
+        msg = f"Successfully exported {fmt.upper()} model ({size_kb:.1f} KB) to: {target_path}"
+        stats = res.get("compressionStats")
+        if isinstance(stats, dict) and stats:
+            orig = stats.get("originalBytes") if stats.get("originalBytes") is not None else stats.get("beforeBytes")
+            comp_bytes = stats.get("compressedBytes") if stats.get("compressedBytes") is not None else stats.get("afterBytes")
+            saved_pct = stats.get("savedPct") if stats.get("savedPct") is not None else stats.get("savingsPct")
+            if orig and comp_bytes is not None and saved_pct is None:
+                try:
+                    saved_pct = (1.0 - float(comp_bytes) / float(orig)) * 100.0
+                except (TypeError, ValueError, ZeroDivisionError):
+                    saved_pct = None
+            details = []
+            if comp != "none":
+                details.append(f"compression={comp}")
+            if saved_pct is not None:
+                details.append(f"saved {float(saved_pct):.1f}%")
+            if orig is not None and comp_bytes is not None:
+                details.append(f"{orig} -> {comp_bytes} B")
+            msg += f" ({', '.join(details)})" if details else f" | compressionStats: {json.dumps(stats, ensure_ascii=False)}"
+        return msg
     return f"Export Error: {res.get('error')}"
 
 @mcp.tool()
@@ -355,6 +445,463 @@ def studio_clear_scene() -> str:
     if res.get("success"):
         return "Web Blender Studio 3D scene has been cleared."
     return f"Clear Error: {res.get('error')}"
+
+
+def _validate_agent_id(value: str, field: str = "agent_id") -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 200:
+        raise ValueError(f"{field} must be a non-empty scene agentId.")
+    return value.strip()
+
+
+@mcp.tool()
+def studio_material_set(target: str, patch: dict) -> str:
+    """Update live PBR material properties (including thickness and thinWalled) on a mesh."""
+    try:
+        tid = _validate_agent_id(target, "target")
+        _require_object(patch, "patch")
+        if not patch:
+            raise ValueError("patch must not be empty.")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call("material.set", [tid, patch])
+
+
+@mcp.tool()
+def studio_camera_list() -> str:
+    """List all scene cameras with active/view state, position, optics, and clip planes."""
+    return studio_agent_call("camera.list", [])
+
+
+@mcp.tool()
+def studio_camera_create(options: dict = None) -> str:
+    """Create a scene camera object with optional position, target, lens, sensor, and DOF settings."""
+    try:
+        opts = _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call("camera.create", [opts])
+
+
+@mcp.tool()
+def studio_camera_frame(agent_id: str, target_ids: list = None, options: dict = None) -> str:
+    """Position and aim a scene camera to frame target objects or current selection."""
+    try:
+        cid = _validate_agent_id(agent_id, "agent_id")
+        if target_ids is not None and not isinstance(target_ids, list):
+            raise ValueError("target_ids must be a list of agentIds.")
+        opts = _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call("camera.frame", [cid, target_ids if target_ids is not None else [], opts])
+
+
+@mcp.tool()
+def studio_render_pathtrace(
+    samples: int = 32,
+    width: int = 0,
+    height: int = 0,
+    scale: float = 0.5,
+    denoise: bool = True,
+    engine: str = "auto",
+    tonemap: str = "auto",
+    save_path: str = "",
+) -> str:
+    """Render a Cycles-style path-traced frame (WebGPU or Rust CPU WASM) and save the PNG output."""
+    try:
+        target_path = _resolve_safe_save_path(save_path, "pathtrace_render.png")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    opts = {
+        "samples": int(samples),
+        "scale": float(scale),
+        "denoise": bool(denoise),
+        "engine": str(engine or "auto"),
+        "tonemap": str(tonemap or "auto"),
+    }
+    if int(width) > 0 and int(height) > 0:
+        opts["width"] = int(width)
+        opts["height"] = int(height)
+    res_str = studio_agent_call("render.pathtrace", [opts])
+    try:
+        res = json.loads(res_str)
+    except Exception:
+        return res_str
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res_str
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    data_url = str(data.get("dataUrl") or "")
+    saved_path = None
+    b64 = ""
+    if data_url:
+        b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+        img_bytes = base64.b64decode(b64)
+        with open(target_path, "wb") as f:
+            f.write(img_bytes)
+        saved_path = target_path
+    summary = {
+        "ok": True,
+        "data": {
+            "width": data.get("width", width if width > 0 else None),
+            "height": data.get("height", height if height > 0 else None),
+            "samples": data.get("samples", opts["samples"]),
+            "engine": data.get("engine", opts["engine"]),
+            "tonemap": data.get("tonemap", opts["tonemap"]),
+            "ms": data.get("ms"),
+            "saved_path": saved_path,
+        },
+    }
+    if b64:
+        return _make_image_response(b64, summary)
+    return json.dumps(summary, ensure_ascii=False)
+
+
+@mcp.tool()
+def studio_set_lookdev(
+    shading_mode: str = "",
+    raster_preset: str = "",
+    false_color: bool = None,
+    fast_orbit: bool = None,
+) -> str:
+    """Configure viewport shading mode and/or Look-Dev raster preset, false color, and fast orbit."""
+    shading = str(shading_mode or "").strip()
+    lookdev_opts = {}
+    if str(raster_preset or "").strip():
+        lookdev_opts["preset"] = str(raster_preset).strip()
+    if false_color is not None:
+        lookdev_opts["falseColor"] = bool(false_color)
+    if fast_orbit is not None:
+        lookdev_opts["fastOrbit"] = bool(fast_orbit)
+
+    if shading and lookdev_opts:
+        s_res = json.loads(studio_agent_call("render.setShading", [shading]))
+        l_res = json.loads(studio_agent_call("render.setLookDev", [lookdev_opts]))
+        ok_both = bool(s_res.get("ok")) and bool(l_res.get("ok"))
+        merged = {
+            "ok": ok_both,
+            "data": {"shading": s_res.get("data"), "lookdev": l_res.get("data")},
+        }
+        if not ok_both:
+            merged["error"] = s_res.get("error") if not s_res.get("ok") else l_res.get("error")
+        return json.dumps(merged, ensure_ascii=False)
+    if shading:
+        return studio_agent_call("render.setShading", [shading])
+    return studio_agent_call("render.setLookDev", [lookdev_opts])
+
+
+@mcp.tool()
+def studio_history_inspect() -> str:
+    """Inspect the Studio undo/redo history stack and memory snapshot."""
+    return studio_agent_call("history.snapshot", [])
+
+
+@mcp.tool()
+def studio_history_jump(action: str = "jump", index: int = -1) -> str:
+    """Navigate or clear the Studio history stack ('jump', 'undo', 'redo', or 'clear')."""
+    act = str(action or "jump").strip().lower()
+    if act == "undo":
+        return studio_agent_call("undo", [])
+    if act == "redo":
+        return studio_agent_call("redo", [])
+    if act == "clear":
+        return studio_agent_call("history.clear", [])
+    if act == "jump":
+        return studio_agent_call("history.jumpTo", [int(index)])
+    return _json_error("E_INVALID_ARG", f"Unknown history action '{action}'. Use jump, undo, redo, or clear.")
+
+
+@mcp.tool()
+def studio_animation_control(
+    action: str = "clips",
+    clip: str = "",
+    time: float = 0.0,
+    loop: bool = True,
+    agent_id: str = "",
+) -> str:
+    """Control timeline or character animation playback ('clips', 'play', 'pause', 'stop', 'seek')."""
+    act = str(action or "clips").strip().lower()
+    aid = str(agent_id or "").strip()
+    clip_ref = str(clip or "").strip()
+    if act == "clips":
+        return studio_agent_call("anim.clips", [aid] if aid else [])
+    if act == "play":
+        if aid:
+            return studio_agent_call("anim.play", [aid, clip_ref, {"loop": bool(loop)}])
+        args = [clip_ref, {"loop": bool(loop)}] if clip_ref else []
+        return studio_agent_call("anim.play", args)
+    if act == "pause":
+        return studio_agent_call("anim.pause", [aid] if aid else [])
+    if act == "stop":
+        return studio_agent_call("anim.stop", [aid] if aid else [])
+    if act == "seek":
+        t = float(time)
+        return studio_agent_call("anim.seek", [aid, t] if aid else [t])
+    return _json_error("E_INVALID_ARG", f"Unknown animation action '{action}'. Use clips, play, pause, stop, or seek.")
+
+
+@mcp.tool()
+def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None) -> str:
+    """Inspect, unwrap, project, or pack UVs for a mesh ('smart', 'cube', 'pack', or 'list')."""
+    try:
+        aid = _validate_agent_id(agent_id, "agent_id")
+        opts = _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    m = str(method or "smart").strip().lower()
+    if m == "list":
+        return studio_agent_call("uv.list", [aid])
+    if m == "pack":
+        return studio_agent_call("uv.pack", [aid, opts])
+    if m == "cube":
+        return studio_agent_call("uv.project", [aid, opts])
+    unwrap_opts = {"method": m, **opts} if "method" not in opts else opts
+    return studio_agent_call("uv.unwrap", [aid, unwrap_opts])
+
+
+@mcp.tool()
+def studio_physics_control(
+    action: str = "status",
+    agent_id: str = "",
+    config: dict = None,
+    frames: int = 30,
+    bake: bool = False,
+) -> str:
+    """Inspect, configure, bind rigid bodies, or step/bake Rapier physics ('status', 'configure', 'set_body', 'step')."""
+    act = str(action or "status").strip().lower()
+    try:
+        cfg = _require_object({} if config is None else config, "config")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "status":
+        return studio_agent_call("physics.status", [])
+    if act == "configure":
+        return studio_agent_call("physics.configure", [cfg])
+    if act == "set_body":
+        try:
+            aid = _validate_agent_id(agent_id, "agent_id")
+        except ValueError as exc:
+            return _json_error("E_INVALID_ARG", str(exc))
+        return studio_agent_call("physics.setBody", [aid, cfg])
+    if act == "step":
+        return studio_agent_call("physics.step", [{"frames": int(frames), "bake": bool(bake)}])
+    return _json_error("E_INVALID_ARG", f"Unknown physics action '{action}'. Use status, configure, set_body, or step.")
+
+
+@mcp.tool()
+def studio_preferences(action: str = "get", patch: dict = None) -> str:
+    """Get or update Studio user preferences ('get' or 'update')."""
+    act = str(action or "get").strip().lower()
+    if act == "update":
+        try:
+            p = _require_object(patch, "patch")
+        except ValueError as exc:
+            return _json_error("E_INVALID_ARG", str(exc))
+        return studio_agent_call("preferences.update", [p])
+    if act == "get":
+        return studio_agent_call("preferences.get", [])
+    return _json_error("E_INVALID_ARG", f"Unknown preferences action '{action}'. Use get or update.")
+
+
+@mcp.tool()
+def studio_community_list(category: str = "all", query: str = "") -> str:
+    """Browse or search published Hunger 3D Studio community scenes and assets."""
+    return studio_agent_call("community.list", [{"category": str(category or "all"), "q": str(query or "")}])
+
+
+@mcp.tool()
+def studio_sculpt_control(
+    action: str = "diagnose",
+    agent_id: str = "",
+    target_id: str = "",
+    agent_ids: list = None,
+    primitives: list = None,
+    balls: list = None,
+    strokes: list = None,
+    paths: list = None,
+    options: dict = None,
+) -> str:
+    """
+    Run Sculpt Mode 2.0 & Rust WASM operations:
+    'enter', 'exit', 'build_clay', 'fuse_meshes', 'voxel_remesh', 'subdivide',
+    'smooth_mesh', 'remove_islands', 'diagnose', 'stroke_batch', 'stroke_paths',
+    'guided_pass', or 'shrinkwrap'.
+    """
+    act = str(action or "diagnose").strip().lower()
+    try:
+        opts = _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "exit":
+        return studio_agent_call("sculpt.exit", [])
+    if act == "build_clay":
+        if isinstance(primitives, list) and primitives:
+            return studio_agent_call("sculpt.buildClay", [primitives, opts])
+        if isinstance(balls, list) and balls:
+            return studio_agent_call("sculpt.buildClayFromBalls", [balls, opts])
+        return _json_error("E_INVALID_ARG", "primitives (or balls) must be a non-empty list.")
+    if act == "fuse_meshes":
+        if not isinstance(agent_ids, list) or len(agent_ids) < 2:
+            return _json_error("E_INVALID_ARG", "agent_ids must be a list of 2..32 mesh IDs.")
+        try:
+            validated_ids = [_validate_agent_id(x, "agent_ids[]") for x in agent_ids]
+        except ValueError as exc:
+            return _json_error("E_INVALID_ARG", str(exc))
+        return studio_agent_call("sculpt.fuseMeshes", [validated_ids, opts])
+    try:
+        aid = _validate_agent_id(agent_id, "agent_id")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "enter":
+        return studio_agent_call("sculpt.enter", [aid])
+    if act == "voxel_remesh":
+        return studio_agent_call("sculpt.voxelRemesh", [aid, opts])
+    if act == "subdivide":
+        return studio_agent_call("sculpt.subdivide", [aid, opts])
+    if act == "smooth_mesh":
+        return studio_agent_call("sculpt.smoothMesh", [aid, opts])
+    if act == "remove_islands":
+        return studio_agent_call("sculpt.removeIslands", [aid, opts])
+    if act == "diagnose":
+        return studio_agent_call("sculpt.diagnose", [aid])
+    if act == "stroke_batch":
+        if not isinstance(strokes, list):
+            return _json_error("E_INVALID_ARG", "strokes must be a list of brush stroke objects.")
+        return studio_agent_call("sculpt.strokeBatch", [aid, strokes, opts])
+    if act == "stroke_paths":
+        if not isinstance(paths, list):
+            return _json_error("E_INVALID_ARG", "paths must be a list of 3D brush path objects.")
+        return studio_agent_call("sculpt.strokePaths", [aid, paths, opts])
+    if act in ("guided_pass", "shrinkwrap"):
+        try:
+            tid = _validate_agent_id(target_id, "target_id")
+        except ValueError as exc:
+            return _json_error("E_INVALID_ARG", str(exc))
+        method = "sculpt.guidedPass" if act == "guided_pass" else "sculpt.shrinkwrap"
+        return studio_agent_call(method, [aid, tid, opts])
+    return _json_error("E_INVALID_ARG", f"Unknown sculpt action '{action}'.")
+
+
+@mcp.tool()
+def studio_paint_control(
+    action: str = "curvature_tint",
+    agent_id: str = "",
+    paths: list = None,
+    options: dict = None,
+) -> str:
+    """
+    Run 3D Vertex Polypaint tools:
+    'curvature_tint', 'stroke_paths', 'dirty_vertex_colors', or 'project_guide_colors'.
+    """
+    act = str(action or "curvature_tint").strip().lower()
+    try:
+        aid = _validate_agent_id(agent_id, "agent_id")
+        opts = _require_object({} if options is None else options, "options")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    if act == "dirty_vertex_colors":
+        return studio_agent_call("paint.dirtyVertexColors", [aid, opts])
+    if act == "project_guide_colors":
+        return studio_agent_call("paint.projectGuideColors", [aid, opts])
+    if act == "curvature_tint":
+        return studio_agent_call("paint.curvatureTint", [aid, opts])
+    if act == "stroke_paths":
+        if not isinstance(paths, list):
+            return _json_error("E_INVALID_ARG", "paths must be a list of 3D polypaint path objects.")
+        return studio_agent_call("paint.strokePaths", [aid, paths, opts])
+    return _json_error("E_INVALID_ARG", f"Unknown paint action '{action}'.")
+
+
+@mcp.tool()
+def studio_inspect_visual(
+    preset: str = "sculpt_qa",
+    agent_id: str = "",
+    targets: list = None,
+    ref_image_path: str = "",
+    ref_image_url: str = "",
+    ref_azimuth: float = 0.0,
+    ref_elevation: float = 4.0,
+    shading: str = "shaded",
+    include_diagnostics: bool = True,
+    width: int = 0,
+    height: int = 0,
+    save_path: str = "",
+):
+    """
+    Capture an auto-framed multi-angle visual QA sheet ('sculpt_qa', 'closeup', 'turnaround', or 'compare_ref')
+    with Clay/Normal MatCap + Wireframe overlays, optional 2D Silhouette IoU diff map, and mesh topology diagnostics.
+    Returns both the PNG ImageContent directly for AI vision critique and structured diagnostic JSON.
+    """
+    preset_clean = str(preset or "sculpt_qa").strip().lower()
+    opts = {
+        "preset": preset_clean,
+        "shading": str(shading or "shaded").strip().lower(),
+        "includeDiagnostics": bool(include_diagnostics),
+    }
+    if str(agent_id or "").strip():
+        try:
+            opts["agentId"] = _validate_agent_id(agent_id, "agent_id")
+        except ValueError as exc:
+            return _json_error("E_INVALID_ARG", str(exc))
+    if isinstance(targets, list) and targets:
+        opts["targets"] = targets
+    if int(width) > 0:
+        opts["width"] = int(width)
+    if int(height) > 0:
+        opts["height"] = int(height)
+    if str(ref_image_path or "").strip():
+        candidate = ref_image_path if os.path.isabs(ref_image_path) else os.path.join(WORKSPACE_ROOT, ref_image_path)
+        resolved_ref = os.path.realpath(candidate)
+        if resolved_ref != WORKSPACE_ROOT and not resolved_ref.startswith(WORKSPACE_ROOT + os.sep):
+            return _json_error("E_INVALID_ARG", "ref_image_path must stay inside workspace root.")
+        if not os.path.isfile(resolved_ref):
+            return _json_error("E_NOT_FOUND", f"Reference image not found: {ref_image_path}")
+        ext = os.path.splitext(resolved_ref)[1].lower()
+        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+        with open(resolved_ref, "rb") as rf:
+            b64_ref = base64.b64encode(rf.read()).decode("ascii")
+        opts["refImage"] = f"data:{mime};base64,{b64_ref}"
+        opts["refAzimuth"] = float(ref_azimuth)
+        opts["refElevation"] = float(ref_elevation)
+    elif str(ref_image_url or "").strip():
+        opts["refImage"] = str(ref_image_url).strip()
+        opts["refAzimuth"] = float(ref_azimuth)
+        opts["refElevation"] = float(ref_elevation)
+
+    res_str = studio_agent_call("observe.inspectSheet", [opts])
+    try:
+        res = json.loads(res_str)
+    except Exception:
+        return res_str
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res_str
+
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    data_url = str(data.get("dataUrl") or "")
+    saved_path = None
+    b64 = ""
+    if data_url:
+        try:
+            target_path = _resolve_safe_save_path(save_path, f"inspect_{preset_clean}.png")
+        except ValueError as exc:
+            return _json_error("E_INVALID_ARG", str(exc))
+        b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+        with open(target_path, "wb") as f:
+            f.write(base64.b64decode(b64))
+        saved_path = target_path
+
+    meta = {
+        "ok": True,
+        "preset": data.get("preset", preset_clean),
+        "width": data.get("width"),
+        "height": data.get("height"),
+        "agentId": data.get("agentId"),
+        "saved_path": saved_path,
+        "panels": data.get("panels"),
+        "diagnostics": data.get("diagnostics"),
+        "comparison": data.get("comparison"),
+    }
+    if b64:
+        return _make_image_response(b64, meta)
+    return json.dumps(meta, ensure_ascii=False)
 
 def main():
     mcp.run("stdio")

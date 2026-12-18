@@ -7,6 +7,7 @@
  */
 
 import { escapeHtml } from '../core/escape-html.js';
+import { iconSvg, poseGlyphSvg } from './icons.js';
 
 export class PoseShelf {
   constructor(container, options = {}) {
@@ -28,43 +29,40 @@ export class PoseShelf {
     this.panel.innerHTML = `
       <div class="shelf-header">
         <div class="shelf-title">
-          <svg viewBox="0 0 24 24" class="shelf-icon"><path fill="currentColor" d="M12 2a2 2 0 1 0 2 2 2 2 0 0 0-2-2zm8 7h-5v13h-2v-6h-2v6H9V9H4V7h16z"/></svg>
-          <span>Pose & Rigging Studio (17+ Presets, Two-Bone IK & Weight Paint)</span>
+          ${poseGlyphSvg('idle_natural', 16)}
+          <span>Pose &amp; Rigging Studio (17+ Presets, Two-Bone IK &amp; Weight Paint)</span>
         </div>
         <div class="shelf-header-controls">
-          <button class="shelf-tool-btn" id="btn-shelf-dance-trend" title="Play Dance Trend animation clip">
-            💃 Dance Trend
-          </button>
           <button class="shelf-tool-btn" id="btn-toggle-ik" title="Toggle Two-Bone IK (Inverse Kinematics) for natural limb posing">
-            🦾 Two-Bone IK
+            Two-Bone IK
           </button>
           <button class="shelf-tool-btn highlight" id="btn-toggle-pin-feet" title="Keep feet planted &amp; flat when moving Hips/Root with IK">
-            📌 Pin Feet
+            Pin Feet
           </button>
-          <select id="sel-bone-display" title="Bone Viewport Display Style" style="background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); border-radius: 3px; padding: 2px 6px; font-size: 11px;">
+          <select id="sel-bone-display" class="pose-select" title="Bone Viewport Display Style">
             <option value="octahedral">Octa Bones</option>
             <option value="stick">Stick</option>
             <option value="hidden">Hide Bones</option>
           </select>
           <button class="shelf-tool-btn" id="btn-toggle-edit-bones" title="Toggle Edit Bone Mode (Add, Extrude [E], Delete [X], Symmetrize)">
-            🧱 Edit Bones
+            Edit Bones
           </button>
           <button class="shelf-tool-btn" id="btn-toggle-weight-paint" title="Toggle Weight Paint heatmap &amp; interactive brush">
-            🎨 Weight Paint
+            Weight Paint
           </button>
           <button class="shelf-tool-btn" id="btn-keyframe-pose" title="Insert Pose Keyframe on Timeline (I)">
-            🔑 Key Pose (I)
+            Key Pose (I)
           </button>
           <button class="shelf-tool-btn" id="btn-save-current-pose" title="Save current pose as a new preset">
-            💾 Save Pose
+            Save Pose
           </button>
-          <button class="shelf-tool-btn" id="btn-shelf-mirror" title="Mirror arm/leg pose L ➔ R">
-            🪞 Mirror L➔R
+          <button class="shelf-tool-btn" id="btn-shelf-mirror" title="Mirror arm/leg pose L to R">
+            Mirror L-&gt;R
           </button>
           <button class="shelf-tool-btn" id="btn-shelf-reset" title="Reset all bones to original Rest Pose">
-            🔄 Reset Pose
+            Reset Pose
           </button>
-          <select id="sel-shelf-rig-template" title="Skeleton Template Preset (Human, Animal, Creature, Vehicle)" style="background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); border-radius: 3px; padding: 2px 4px; font-size: 11px;">
+          <select id="sel-shelf-rig-template" class="pose-select" title="Skeleton Template Preset (Human, Animal, Creature, Vehicle)">
             <option value="humanoid_pro">Rig: Humanoid Pro (56)</option>
             <option value="humanoid_standard">Rig: Humanoid Std (22)</option>
             <option value="quadruped">Rig: Quadruped (34)</option>
@@ -77,7 +75,7 @@ export class PoseShelf {
           <button class="shelf-tool-btn" id="btn-shelf-add-rig" title="Add selected skeleton template to scene">
             + Add Rig
           </button>
-          <select id="sel-shelf-skin-mode" title="Automatic Skinning Weight Solver" style="background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); border-radius: 3px; padding: 2px 4px; font-size: 11px;">
+          <select id="sel-shelf-skin-mode" class="pose-select" title="Automatic Skinning Weight Solver">
             <option value="heat" selected>Bone Heat</option>
             <option value="geodesic">Geodesic</option>
             <option value="euclidean">Distance</option>
@@ -89,79 +87,82 @@ export class PoseShelf {
             <span class="mode-dot"></span>
             <span id="txt-pose-mode-label">Mode: Object Mode</span>
           </button>
-          <button class="shelf-btn-minimize" id="btn-minimize-pose-shelf" title="Minimize/Expand">_</button>
+          <button class="shelf-btn-minimize" id="btn-minimize-pose-shelf" title="Minimize/Expand" aria-label="Toggle Pose Shelf">${iconSvg('chevronDown', { size: 12 })}</button>
         </div>
       </div>
       <div class="shelf-body" id="pose-shelf-body">
         <!-- Status / Guide Bar (Dynamically updated for IK or Weight Paint) -->
-        <div id="pose-shelf-banner" style="display:none; padding: 4px 12px; font-size: 11px; background: rgba(39, 174, 96, 0.15); border-bottom: 1px solid rgba(39, 174, 96, 0.3); color: #2ecc71; align-items: center; justify-content: space-between;">
+        <div id="pose-shelf-banner" class="pose-banner" style="display:none;">
           <span id="pose-banner-text"></span>
-          <button id="btn-close-banner" style="background:none; border:none; color:#aaa; cursor:pointer; font-size:12px;">✕</button>
+          <button id="btn-close-banner" class="pose-banner-close" aria-label="Dismiss banner">${iconSvg('close', { size: 12 })}</button>
         </div>
 
         <!-- Edit Bone Contextual Bar -->
-        <div id="pose-edit-bones-bar" style="display:none; padding: 5px 12px; gap: 6px; align-items: center; flex-wrap: wrap; background: rgba(243, 156, 18, 0.12); border-bottom: 1px solid rgba(243, 156, 18, 0.3); font-size: 11px;">
-          <span style="color:#f39c12; font-weight:600;">🧱 Edit Bones:</span>
-          <span id="edit-bone-active-label" style="color:#fff; background:rgba(255,255,255,0.08); padding:2px 6px; border-radius:3px;">None</span>
-          <button class="shelf-tool-btn" id="btn-edit-bone-extrude" title="Extrude child bone (E)">➕ Extrude (E)</button>
+        <div id="pose-edit-bones-bar" class="pose-context-bar pose-context-bar--edit" style="display:none;">
+          <span class="pose-context-title">Edit Bones:</span>
+          <span id="edit-bone-active-label" class="pose-active-badge">None</span>
+          <button class="shelf-tool-btn" id="btn-edit-bone-extrude" title="Extrude child bone (E)">Extrude (E)</button>
           <button class="shelf-tool-btn" id="btn-edit-bone-add" title="Add child bone">+ Bone</button>
-          <button class="shelf-tool-btn" id="btn-edit-bone-delete" title="Delete selected bone &amp; remap weights (X)">🗑 Delete (X)</button>
-          <button class="shelf-tool-btn" id="btn-edit-bone-sym" title="Symmetrize Left ➔ Right across X=0">🪞 Sym X</button>
-          <button class="shelf-tool-btn highlight" id="btn-edit-bone-done" title="Exit Edit Bone Mode &amp; recompute bind inverses">✔ Apply</button>
+          <button class="shelf-tool-btn" id="btn-edit-bone-delete" title="Delete selected bone &amp; remap weights (X)">Delete (X)</button>
+          <button class="shelf-tool-btn" id="btn-edit-bone-sym" title="Symmetrize Left to Right across X=0">Sym X</button>
+          <button class="shelf-tool-btn highlight" id="btn-edit-bone-done" title="Exit Edit Bone Mode &amp; recompute bind inverses">Apply</button>
         </div>
 
         <!-- Two-Bone IK / FK Blend Bar -->
-        <div id="pose-ik-blend-bar" style="display:none; padding: 5px 12px; gap: 8px; align-items: center; flex-wrap: wrap; background: rgba(0, 206, 201, 0.10); border-bottom: 1px solid rgba(0, 206, 201, 0.3); font-size: 11px;">
-          <span style="color:#00cec9; font-weight:600;">🦾 IK/FK:</span>
-          <select id="sel-shelf-ik-chain" style="background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); border-radius: 3px; padding: 2px 6px; font-size: 11px;">
+        <div id="pose-ik-blend-bar" class="pose-context-bar pose-context-bar--ik" style="display:none;">
+          <span class="pose-context-title">IK/FK:</span>
+          <select id="sel-shelf-ik-chain" class="pose-select">
             <option value="leftArm">Left Arm</option>
             <option value="rightArm">Right Arm</option>
             <option value="leftLeg">Left Leg</option>
             <option value="rightLeg">Right Leg</option>
           </select>
-          <label style="display:flex; align-items:center; gap:4px; color:var(--b-text-secondary);">
-            IK Blend <input type="range" id="shelf-ik-blend" min="0" max="1" step="0.05" value="1" style="width:76px;">
-            <span id="shelf-ik-blend-val" style="min-width:28px; font-family:monospace;">1.00</span>
+          <label class="pose-context-field">
+            <span>IK Blend</span>
+            <input type="range" id="shelf-ik-blend" class="pose-range" min="0" max="1" step="0.05" value="1">
+            <span id="shelf-ik-blend-val" class="pose-num-val tabular-nums">1.00</span>
           </label>
-          <button class="shelf-tool-btn" id="btn-shelf-snap-ik-fk" title="Snap IK Handles to current FK Pose">IK &larr; FK</button>
-          <button class="shelf-tool-btn" id="btn-shelf-snap-fk-ik" title="Bake/Snap FK Pose to current IK Result">FK &larr; IK</button>
+          <button class="shelf-tool-btn" id="btn-shelf-snap-ik-fk" title="Snap IK Handles to current FK Pose">IK -&gt; FK</button>
+          <button class="shelf-tool-btn" id="btn-shelf-snap-fk-ik" title="Bake/Snap FK Pose to current IK Result">FK -&gt; IK</button>
         </div>
 
         <!-- Weight Paint Brush Contextual Bar -->
-        <div id="pose-weight-brush-bar" style="display:none; padding: 5px 12px; gap: 8px; align-items: center; flex-wrap: wrap; background: rgba(231, 76, 60, 0.12); border-bottom: 1px solid rgba(231, 76, 60, 0.3); font-size: 11px;">
-          <span style="color:#ff7675; font-weight:600;">🖌 Brush:</span>
-          <select id="wp-brush-mode" style="background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-dark); border-radius: 3px; padding: 2px 6px; font-size: 11px;">
+        <div id="pose-weight-brush-bar" class="pose-context-bar pose-context-bar--weight" style="display:none;">
+          <span class="pose-context-title">Brush:</span>
+          <select id="wp-brush-mode" class="pose-select">
             <option value="add">Add</option>
             <option value="subtract">Subtract</option>
             <option value="smooth">Smooth</option>
             <option value="replace">Replace</option>
           </select>
-          <label style="display:flex; align-items:center; gap:4px; color:var(--b-text-secondary);">
-            Radius <input type="range" id="wp-brush-radius" min="0.02" max="1.0" step="0.02" value="0.22" style="width:72px;">
-            <span id="wp-radius-val" style="min-width:28px; font-family:monospace;">0.22</span>
+          <label class="pose-context-field">
+            <span>Radius</span>
+            <input type="range" id="wp-brush-radius" class="pose-range" min="0.02" max="1.0" step="0.02" value="0.22">
+            <span id="wp-radius-val" class="pose-num-val tabular-nums">0.22</span>
           </label>
-          <label style="display:flex; align-items:center; gap:4px; color:var(--b-text-secondary);">
-            Strength <input type="range" id="wp-brush-strength" min="0.05" max="1.0" step="0.05" value="0.50" style="width:72px;">
-            <span id="wp-strength-val" style="min-width:28px; font-family:monospace;">0.50</span>
+          <label class="pose-context-field">
+            <span>Strength</span>
+            <input type="range" id="wp-brush-strength" class="pose-range" min="0.05" max="1.0" step="0.05" value="0.50">
+            <span id="wp-strength-val" class="pose-num-val tabular-nums">0.50</span>
           </label>
-          <label style="display:flex; align-items:center; gap:4px; color:var(--b-text-primary); cursor:pointer;">
+          <label class="pose-context-check">
             <input type="checkbox" id="wp-brush-mirror" checked> Mirror X
           </label>
-          <button class="shelf-tool-btn" id="btn-wp-smooth-all" title="Smooth vertex weights">🌫 Smooth</button>
-          <button class="shelf-tool-btn" id="btn-wp-normalize" title="Normalize vertex weights to sum=1">⚖ Normalize</button>
-          <button class="shelf-tool-btn" id="btn-wp-clean" title="Prune tiny weights (&lt;0.01) &amp; cap 4 influences">✂ Clean</button>
-          <button class="shelf-tool-btn" id="btn-wp-mirror-x" title="Mirror Left vertex weights to Right across X=0">🪞 Mirror W</button>
-          <button class="shelf-tool-btn" id="btn-wp-transfer" title="Transfer weights from rigged body onto selected cloth/prop mesh">👔 Transfer W</button>
+          <button class="shelf-tool-btn" id="btn-wp-smooth-all" title="Smooth vertex weights">Smooth</button>
+          <button class="shelf-tool-btn" id="btn-wp-normalize" title="Normalize vertex weights to sum=1">Normalize</button>
+          <button class="shelf-tool-btn" id="btn-wp-clean" title="Prune tiny weights (&lt;0.01) &amp; cap 4 influences">Clean</button>
+          <button class="shelf-tool-btn" id="btn-wp-mirror-x" title="Mirror Left vertex weights to Right across X=0">Mirror W</button>
+          <button class="shelf-tool-btn" id="btn-wp-transfer" title="Transfer weights from rigged body onto selected cloth/prop mesh">Transfer W</button>
         </div>
 
-        <div class="pose-category-tabs" id="pose-category-tabs" style="display: flex; gap: 6px; padding: 6px 12px 2px 12px; border-bottom: 1px solid var(--b-border-dark);">
+        <div class="pose-category-tabs" id="pose-category-tabs">
           <button class="pose-cat-btn active" data-cat="all">All (17+)</button>
           <button class="pose-cat-btn" data-cat="basic">Basic / Idle</button>
           <button class="pose-cat-btn" data-cat="action">Combat &amp; Action</button>
           <button class="pose-cat-btn" data-cat="locomotion">Locomotion &amp; Expression</button>
-          <button class="pose-cat-btn" data-cat="custom">Custom Poses ⭐</button>
+          <button class="pose-cat-btn" data-cat="custom">Custom Poses</button>
         </div>
-        <div class="pose-presets-row" id="pose-presets-row" style="padding: 8px 12px; display: flex; gap: 8px; overflow-x: auto;"></div>
+        <div class="pose-presets-row" id="pose-presets-row"></div>
       </div>
     `;
 
@@ -185,8 +186,7 @@ export class PoseShelf {
         const btnIK = this.panel.querySelector('#btn-toggle-ik');
         if (btnIK) {
           btnIK.classList.toggle('highlight', isIK);
-          btnIK.style.borderColor = isIK ? '#00cec9' : '';
-          btnIK.style.color = isIK ? '#00cec9' : '';
+          btnIK.classList.toggle('is-ik-active', isIK);
         }
         const ikBar = this.panel.querySelector('#pose-ik-blend-bar');
         if (ikBar) ikBar.style.display = isIK ? 'flex' : 'none';
@@ -205,8 +205,7 @@ export class PoseShelf {
         const btnWP = this.panel.querySelector('#btn-toggle-weight-paint');
         if (btnWP) {
           btnWP.classList.toggle('highlight', isWP);
-          btnWP.style.borderColor = isWP ? '#e74c3c' : '';
-          btnWP.style.color = isWP ? '#e74c3c' : '';
+          btnWP.classList.toggle('is-wp-active', isWP);
         }
         const wpBar = this.panel.querySelector('#pose-weight-brush-bar');
         if (wpBar) wpBar.style.display = isWP ? 'flex' : 'none';
@@ -221,8 +220,7 @@ export class PoseShelf {
         const btnEdit = this.panel.querySelector('#btn-toggle-edit-bones');
         if (btnEdit) {
           btnEdit.classList.toggle('highlight', isEdit);
-          btnEdit.style.borderColor = isEdit ? '#f39c12' : '';
-          btnEdit.style.color = isEdit ? '#f39c12' : '';
+          btnEdit.classList.toggle('is-edit-active', isEdit);
         }
         const editBar = this.panel.querySelector('#pose-edit-bones-bar');
         if (editBar) editBar.style.display = isEdit ? 'flex' : 'none';
@@ -267,25 +265,21 @@ export class PoseShelf {
     const txt = this.panel.querySelector('#pose-banner-text');
     if (!banner || !txt) return;
 
+    banner.classList.remove('pose-banner--edit', 'pose-banner--weight', 'pose-banner--ik');
+
     if (this.rigSystem?.isEditBoneMode) {
       banner.style.display = 'flex';
-      banner.style.background = 'rgba(243, 156, 18, 0.14)';
-      banner.style.borderBottomColor = 'rgba(243, 156, 18, 0.35)';
-      banner.style.color = '#f39c12';
-      txt.innerHTML = `🧱 <b>Edit Bone Mode:</b> Drag joints to move rest pose, <b>[E]</b> Extrude, <b>[X]</b> Delete, or <b>Sym X</b> to mirror.`;
+      banner.classList.add('pose-banner--edit');
+      txt.innerHTML = '<b>Edit Bone Mode:</b> Drag joints to move rest pose, <b>[E]</b> Extrude, <b>[X]</b> Delete, or <b>Sym X</b> to mirror.';
     } else if (this.rigSystem?.isWeightPaintMode) {
       banner.style.display = 'flex';
-      banner.style.background = 'rgba(231, 76, 60, 0.15)';
-      banner.style.borderBottomColor = 'rgba(231, 76, 60, 0.3)';
-      banner.style.color = '#ff7675';
+      banner.classList.add('pose-banner--weight');
       const boneInfo = escapeHtml(activeBone || this.rigSystem.activeBone?.name || 'None');
-      txt.innerHTML = `🎨 <b>Weight Paint Mode:</b> Bone [<b>${boneInfo}</b>] &nbsp;|&nbsp; Drag on mesh to paint, <b>[ / ]</b> Brush radius`;
+      txt.innerHTML = `<b>Weight Paint Mode:</b> Bone [<b>${boneInfo}</b>] | Drag on mesh to paint, <b>[ / ]</b> Brush radius`;
     } else if (this.rigSystem?.isIKEnabled) {
       banner.style.display = 'flex';
-      banner.style.background = 'rgba(0, 206, 201, 0.15)';
-      banner.style.borderBottomColor = 'rgba(0, 206, 201, 0.3)';
-      banner.style.color = '#00cec9';
-      txt.innerHTML = `🦾 <b>Two-Bone IK Active:</b> Drag the cyan (Arms) or green (Legs) Target spheres in the Viewport to bend elbows and knees naturally!`;
+      banner.classList.add('pose-banner--ik');
+      txt.innerHTML = '<b>Two-Bone IK Active:</b> Drag the cyan (Arms) or green (Legs) Target spheres in the Viewport to bend elbows and knees naturally.';
     } else {
       banner.style.display = 'none';
     }
@@ -312,8 +306,9 @@ export class PoseShelf {
       btn.dataset.key = key;
       btn.title = `Apply Pose: ${pose.name}`;
 
+      const glyphKey = pose.poseGlyph || (pose.icon && /^[a-z0-9_]+$/i.test(pose.icon) ? pose.icon : key);
       btn.innerHTML = `
-        <span class="pose-icon">${escapeHtml(pose.icon || '🧍')}</span>
+        <span class="pose-icon">${poseGlyphSvg(glyphKey, 20)}</span>
         <span class="pose-name">${escapeHtml(pose.name.split('(')[0].trim())}</span>
       `;
 
@@ -325,7 +320,7 @@ export class PoseShelf {
     });
 
     if (row.children.length === 0) {
-      row.innerHTML = `<div style="font-size: 11px; color: var(--b-text-muted); padding: 8px;">No poses found in this category.</div>`;
+      row.innerHTML = '<div class="pose-empty-msg">No poses found in this category.</div>';
     }
   }
 
@@ -350,7 +345,7 @@ export class PoseShelf {
 
     if (!target) {
       if (typeof window !== 'undefined' && window.codeEditor) {
-        window.codeEditor.log('warn', '⚠️ Please select a rigged character in the 3D Viewport before applying a pose!');
+        window.codeEditor.log('warn', 'Please select a rigged character in the 3D Viewport before applying a pose.');
       }
       return;
     }
@@ -358,7 +353,7 @@ export class PoseShelf {
     const ok = this.rigSystem.applyPose(target, poseKey);
     if (ok && typeof window !== 'undefined' && window.codeEditor) {
       const poseInfo = this.rigSystem.getPosePresets()[poseKey];
-      window.codeEditor.log('success', `✓ Applied pose [${poseInfo ? poseInfo.name : poseKey}] successfully!`);
+      window.codeEditor.log('success', `Applied pose [${poseInfo ? poseInfo.name : poseKey}] successfully.`);
     }
   }
 
@@ -389,16 +384,6 @@ export class PoseShelf {
       });
     }
 
-    this.panel.querySelector('#btn-shelf-dance-trend')?.addEventListener('click', () => {
-      const tl = window.timelineEngine;
-      if (tl) {
-        tl.play();
-        const tlTab = document.querySelector('.dock-tab[data-pane="dock-timeline"]');
-        if (tlTab) tlTab.click();
-      } else if (typeof window !== 'undefined' && window.danceTrendEngine) {
-      }
-    });
-
     // Toggle Two-Bone IK
     this.panel.querySelector('#btn-toggle-ik')?.addEventListener('click', () => {
       if (this.rigSystem) {
@@ -410,8 +395,8 @@ export class PoseShelf {
           window.codeEditor.log(
             'info',
             isEnabled
-              ? '🦾 Two-Bone IK ENABLED: Drag the cyan/green target handles to pose limbs!'
-              : '🦾 Two-Bone IK DISABLED.'
+              ? 'Two-Bone IK ENABLED: Drag the cyan/green target handles to pose limbs.'
+              : 'Two-Bone IK DISABLED.'
           );
         }
       }
@@ -425,7 +410,7 @@ export class PoseShelf {
         const next = this.rigSystem.setPinFeetIK(!this.rigSystem.pinFeetIK);
         btnPinFeet.classList.toggle('highlight', next);
         if (window.codeEditor) {
-          window.codeEditor.log('info', next ? '📌 Foot-Pinning IK ON (Feet stay planted when moving Hips).' : '📌 Foot-Pinning IK OFF.');
+          window.codeEditor.log('info', next ? 'Foot-Pinning IK ON (Feet stay planted when moving Hips).' : 'Foot-Pinning IK OFF.');
         }
       });
     }
@@ -442,7 +427,7 @@ export class PoseShelf {
       const boneArg = e.shiftKey ? 'all' : (this.rigSystem.activeBone || 'all');
       const res = this.rigSystem.keyframePoseToTimeline(target, boneArg);
       if (window.codeEditor) {
-        window.codeEditor.log('success', `🔑 Keyframed ${res.count} bone(s) at frame ${res.frame}`);
+        window.codeEditor.log('success', `Keyframed ${res.count} bone(s) at frame ${res.frame}`);
       }
     });
 
@@ -518,8 +503,8 @@ export class PoseShelf {
           window.codeEditor.log(
             'info',
             active
-              ? '🎨 Weight Paint ENABLED: Drag on mesh to paint weights, click bones to switch!'
-              : '🎨 Weight Paint DISABLED.'
+              ? 'Weight Paint ENABLED: Drag on mesh to paint weights, click bones to switch.'
+              : 'Weight Paint DISABLED.'
           );
         }
       }
@@ -546,7 +531,7 @@ export class PoseShelf {
     this.panel.querySelector('#btn-wp-clean')?.addEventListener('click', () => {
       const res = this.rigSystem?.cleanWeights(this.rigSystem.weightPaintMesh, 0.01, 4, true);
       if (res && window.codeEditor) {
-        window.codeEditor.log('info', `✂ Cleaned weights: ${res.cleanedVertices} vertices updated, ${res.removedSlots} tiny slots pruned.`);
+        window.codeEditor.log('info', `Cleaned weights: ${res.cleanedVertices} vertices updated, ${res.removedSlots} tiny slots pruned.`);
       }
     });
     this.panel.querySelector('#btn-wp-mirror-x')?.addEventListener('click', () => {
@@ -560,7 +545,7 @@ export class PoseShelf {
         const res = this.rigSystem.transferWeights(sourceChar, targetMesh, { recordUndo: true });
         if (res && this.sceneManager) this.sceneManager.select(res);
       } else if (window.codeEditor) {
-        window.codeEditor.log('warn', '👔 Select an unrigged cloth/accessory Mesh (with an active rigged character) to transfer weights.');
+        window.codeEditor.log('warn', 'Select an unrigged cloth/accessory Mesh (with an active rigged character) to transfer weights.');
       }
     });
 
@@ -577,18 +562,18 @@ export class PoseShelf {
         let target = this.rigSystem.activeCharacter || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
         const key = this.rigSystem.saveCustomPose(name, target);
         if (key && window.codeEditor) {
-          window.codeEditor.log('success', `✓ Saved new pose [${name}] to Pose Library!`);
+          window.codeEditor.log('success', `Saved new pose [${name}] to Pose Library.`);
         }
       }
     });
 
-    // Mirror L ➔ R
+    // Mirror L -> R
     this.panel.querySelector('#btn-shelf-mirror')?.addEventListener('click', () => {
       if (this.rigSystem) {
         let target = this.rigSystem.activeCharacter || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
         this.rigSystem.mirrorPose(target, 'left_to_right');
         if (window.codeEditor) {
-          window.codeEditor.log('info', '🪞 Mirrored pose from Left to Right!');
+          window.codeEditor.log('info', 'Mirrored pose from Left to Right.');
         }
       }
     });
@@ -599,7 +584,7 @@ export class PoseShelf {
         let target = this.rigSystem.activeCharacter || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
         this.rigSystem.resetPose(target, null);
         if (window.codeEditor) {
-          window.codeEditor.log('info', '🔄 Reset all bone joints to Rest Pose!');
+          window.codeEditor.log('info', 'Reset all bone joints to Rest Pose.');
         }
       }
     });
@@ -658,7 +643,7 @@ export class PoseShelf {
     if (btnMin && body) {
       btnMin.addEventListener('click', () => {
         const isCollapsed = body.classList.toggle('collapsed');
-        btnMin.textContent = isCollapsed ? '▲' : '_';
+        btnMin.innerHTML = iconSvg(isCollapsed ? 'chevronRight' : 'chevronDown', { size: 12 });
       });
     }
   }

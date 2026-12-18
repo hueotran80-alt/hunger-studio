@@ -1,0 +1,215 @@
+/* ==========================================================================
+   Hunger 3D Studio — Design Tokens & Accessible Theme System
+   4 WCAG AA/AAA Human-Crafted Themes + Density + Scale + Utilities
+   ========================================================================== */
+
+:root,
+html[data-theme="studio-graphite"] {
+  --surface-canvas: #181a1e;
+  --surface-0: #1d2025;
+  --surface-1: #23272e;
+  --surface-2: #2b3039;
+  --surface-3: #343a46;
+  --surface-input: #16181d;
+
+  --border-dark: #121418;
+  --border-base: #2d323c;
+  --border-strong: #3e4553;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+
+  --text-primary: #eceff4;
+  --text-secondary: #a2abb9;
+  --text-muted: #96a0b0;
+  --text-dim: #8892a3;
+  --text-on-accent: #ffffff;
+
+  --accent-primary: #d97706;
+  --accent-hover: #ea8a1a;
+  --accent-active: #b45309;
+  --accent-secondary: #3b82f6;
+
+  --semantic-ok: #10b981;
+  --semantic-warn: #f59e0b;
+  --semantic-danger: #ef4444;
+  --semantic-info: #38bdf8;
+
+  --semantic-ok-bg: rgba(16, 185, 129, 0.14);
+  --semantic-ok-border: rgba(16, 185, 129, 0.36);
+  --semantic-warn-bg: rgba(245, 158, 11, 0.14);
+  --semantic-warn-border: rgba(245, 158, 11, 0.36);
+  --semantic-danger-bg: rgba(239, 68, 68, 0.14);
+  --semantic-danger-border: rgba(239, 68, 68, 0.36);
+  --semantic-info-bg: rgba(56, 189, 248, 0.12);
+  --semantic-info-border: rgba(56, 189, 248, 0.34);
+
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.62);
+  --backdrop-scrim: rgba(10, 12, 16, 0.68);
+}
+
+html[data-theme="blender-classic"] {
+  --surface-canvas: #181818;
+  --surface-0: #202020;
+  --surface-1: #282828;
+  --surface-2: #303030;
+  --surface-3: #383838;
+  --surface-input: #1d1d1d;
+
+  --border-dark: #161616;
+  --border-base: #222222;
+  --border-strong: #404040;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+
+  --text-primary: #e6e6e6;
+  --text-secondary: #b3b3b3;
+  --text-muted: #a1a1a1;
+  --text-dim: #8c8c8c;
+  --text-on-accent: #ffffff;
+
+  --accent-primary: #4772b3;
+  --accent-hover: #5884c7;
+  --accent-active: #3a609c;
+  --accent-secondary: #e28522;
+}
+
+html[data-theme="obsidian-high-contrast"] {
+  --surface-canvas: #0b0d10;
+  --surface-0: #101318;
+  --surface-1: #151921;
+  --surface-2: #1d232e;
+  --surface-3: #262e3d;
+  --surface-input: #090b0e;
+
+  --border-dark: #000000;
+  --border-base: #334155;
+  --border-strong: #64748b;
+  --border-subtle: rgba(255, 255, 255, 0.14);
+
+  --text-primary: #ffffff;
+  --text-secondary: #dbeafe;
+  --text-muted: #cbd5e1;
+  --text-dim: #94a3b8;
+  --text-on-accent: #090b0e;
+
+  --accent-primary: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-active: #0284c7;
+  --accent-secondary: #f59e0b;
+
+  --semantic-ok: #34d399;
+  --semantic-warn: #fbbf24;
+  --semantic-danger: #f87171;
+  --semantic-info: #7dd3fc;
+}
+
+html[data-theme="daylight-studio"] {
+  --surface-canvas: #e5e7eb;
+  --surface-0: #eef0f4;
+  --surface-1: #ffffff;
+  --surface-2: #f4f5f8;
+  --surface-3: #e9ecf1;
+  --surface-input: #ffffff;
+
+  --border-dark: #cbd5e1;
+  --border-base: #d5dae2;
+  --border-strong: #94a3b8;
+  --border-subtle: rgba(15, 23, 42, 0.09);
+
+  --text-primary: #111827;
+  --text-secondary: #374151;
+  --text-muted: #4b5563;
+  --text-dim: #6b7280;
+  --text-on-accent: #ffffff;
+
+  --accent-primary: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-active: #1e40af;
+  --accent-secondary: #d97706;
+
+  --semantic-ok: #047857;
+  --semantic-warn: #b45309;
+  --semantic-danger: #b91c1c;
+  --semantic-info: #0369a1;
+
+  --semantic-ok-bg: rgba(4, 120, 87, 0.1);
+  --semantic-ok-border: rgba(4, 120, 87, 0.32);
+  --semantic-warn-bg: rgba(180, 83, 9, 0.1);
+  --semantic-warn-border: rgba(180, 83, 9, 0.32);
+  --semantic-danger-bg: rgba(185, 28, 28, 0.1);
+  --semantic-danger-border: rgba(185, 28, 28, 0.32);
+  --semantic-info-bg: rgba(3, 105, 161, 0.1);
+  --semantic-info-border: rgba(3, 105, 161, 0.32);
+
+  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.14);
+  --shadow-modal: 0 18px 48px rgba(15, 23, 42, 0.22);
+  --backdrop-scrim: rgba(15, 23, 42, 0.42);
+}
+
+/* Fluid Density & Scale Variables */
+:root {
+  --ui-scale: 1;
+  --density-pad-y: 4px;
+  --density-pad-x: 8px;
+  --density-gap: 6px;
+  --density-row-h: 26px;
+  --focus-ring: 0 0 0 2px var(--accent-primary);
+}
+
+html[data-density="compact"] {
+  --density-pad-y: 2px;
+  --density-pad-x: 6px;
+  --density-gap: 4px;
+  --density-row-h: 22px;
+}
+
+html[data-density="spacious"] {
+  --density-pad-y: 6px;
+  --density-pad-x: 12px;
+  --density-gap: 8px;
+  --density-row-h: 32px;
+}
+
+/* Typography & Accessibility Utilities */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-num-input {
+  inline-size: clamp(3.5rem, 6.5ch, 5.5rem);
+  font-variant-numeric: tabular-nums;
+}
+
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 12px;
+  z-index: 10000;
+  padding: 6px 12px;
+  background: var(--accent-primary);
+  color: var(--text-on-accent);
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: var(--shadow-popover);
+  transition: top 0.12s ease;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 10px;
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

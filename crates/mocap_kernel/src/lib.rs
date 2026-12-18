@@ -2140,4 +2140,99 @@ mod tests {
             assert!(min_y >= -0.002, "Frame {f} foot/toe pierced floor: min_y={min_y}");
         }
     }
+
+    #[test]
+    fn knee_hint_height() {
+        // AUD-ALG-16: safe_knee_hint must preserve thigh midpoint elevation (nominal_knee)
+        // instead of pulling knee_w down/up toward hip_w.
+        let hip_w = Vec3::new(0.0, 0.95, 0.0);
+        let len_u = 0.44f32;
+        let chord_u = Vec3::new(0.0, -1.0, 0.0);
+        let fwd_n = Vec3::new(0.0, 0.0, 1.0);
+        let knee_w = Vec3::new(0.0, 0.95 - len_u * 0.5, 0.11); // y = 0.73 (thigh midpoint)
+        let hint = fullbody_ik::compute_safe_knee_hint(hip_w, knee_w, chord_u, len_u, fwd_n);
+        assert!(
+            (hint.y - knee_w.y).abs() < 1e-4,
+            "safe_knee_hint shifted vertically from thigh midpoint {}: got {}",
+            knee_w.y,
+            hint.y
+        );
+    }
+
+    #[test]
+    fn median_filters_nan() {
+        // AUD-ALG-16: median_f32 must ignore NaN/Inf and use total_cmp cleanly.
+        let mut mixed = [f32::NAN, 5.0, f32::INFINITY, 1.0, f32::NEG_INFINITY, 3.0];
+        let med = math::median_f32(&mut mixed);
+        assert!((med - 3.0).abs() < 1e-6, "Expected median 3.0, got {med}");
+
+        let mut all_bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        assert_eq!(math::median_f32(&mut all_bad), 0.0);
+    }
+
+    #[test]
+    fn scale_sentinel_1_0() {
+        // AUD-ALG-16: genuine scale == 1.0 frame (has_scale=true) must blend with med_scale,
+        // whereas unmeasured frame (has_scale=false) must fall back to med_scale.
+        let n = 4usize;
+        let nj = 25usize;
+        let mut buf = vec![0.0f32; n * nj * 4];
+        let mut lm2d = vec![0.0f32; n * nj * 3];
+        for f in 0..n {
+            let mut set3 = |j: usize, p: [f32; 3], vis: f32| {
+                let b = (f * nj + j) * 4;
+                buf[b] = p[0];
+                buf[b + 1] = p[1];
+                buf[b + 2] = p[2];
+                buf[b + 3] = vis;
+            };
+            let mut set2 = |j: usize, x: f32, y: f32, vis: f32| {
+                let b = (f * nj + j) * 3;
+                lm2d[b] = x;
+                lm2d[b + 1] = y;
+                lm2d[b + 2] = vis;
+            };
+            set3(J_L_HIP, [0.1, 0.0, 0.0], 0.95);
+            set3(J_R_HIP, [-0.1, 0.0, 0.0], 0.95);
+            set2(J_L_HIP, 0.55, 0.5, 0.95);
+            set2(J_R_HIP, 0.45, 0.5, 0.95);
+            // Frame 0: genuine scale == 1.0 (d3=0.40, d2=0.40 -> ratio=1.0)
+            // Frames 1, 2: scale == 2.0 (d3=0.40, d2=0.20 -> ratio=2.0 -> med_scale=2.0)
+            // Frame 3: occluded (vis2=0.1 -> has_scale[3]=false -> gets med_scale=2.0)
+            let d2 = if f == 0 { 0.40 } else { 0.20 };
+            let vis = if f == 3 { 0.1 } else { 0.95 };
+            set3(J_L_SHOULDER, [0.0, 0.40, 0.0], vis);
+            set3(J_R_SHOULDER, [0.0, 0.40, 0.0], vis);
+            set2(J_L_SHOULDER, 0.5, 0.5 - d2, vis);
+            set2(J_R_SHOULDER, 0.5, 0.5 - d2, vis);
+        }
+        let (_, _, med_scale, cam_params) = kinematic_opt::fit_frame_cameras(
+            &buf,
+            &lm2d,
+            n,
+            nj,
+            J_L_HIP,
+            J_R_HIP,
+            J_L_SHOULDER,
+            J_R_SHOULDER,
+            J_L_KNEE,
+            J_R_KNEE,
+            0.35,
+            1.0,
+        )
+        .expect("fit_frame_cameras should succeed");
+        assert!((med_scale - 2.0).abs() < 1e-4, "med_scale={med_scale}");
+        // Frame 0 had genuine scale 1.0 -> 0.68*2.0 + 0.32*1.0 = 1.68 (distinct from med_scale 2.0)
+        assert!(
+            (cam_params[0][2] - 1.68).abs() < 1e-3,
+            "Genuine 1.0 scale was falsely treated as sentinel: {}",
+            cam_params[0][2]
+        );
+        // Frame 3 was occluded -> falls back cleanly to med_scale = 2.0
+        assert!(
+            (cam_params[3][2] - 2.0).abs() < 1e-4,
+            "Occluded frame should get med_scale=2.0, got {}",
+            cam_params[3][2]
+        );
+    }
 }

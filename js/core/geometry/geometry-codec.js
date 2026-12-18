@@ -3,14 +3,26 @@
  *
  * Converts a THREE.BufferGeometry into a plain, transferable encoded object
  * of typed arrays, and back. All arrays are copied (slice) so the caller's
- * buffers are never detached or aliased. morphAttributes are ignored in v1.
+ * buffers are never detached or aliased. Morph targets follow the same storage rules.
  *
  * Only this module may import THREE; budget/topology kernels operate on the
  * plain encoded shape produced here.
  */
-import * as THREE from 'three';
+import * as THREE from '../../../vendor/three/three.module.js';
 
-const ATTRIBUTES = ['position', 'normal', 'uv', 'uv1', 'color'];
+const ATTRIBUTES = ['position', 'normal', 'uv', 'uv1', 'color', 'skinIndex', 'skinWeight', 'tangent', 'uv2', 'uv3'];
+const TYPES = { Float32Array, Float64Array, Uint32Array, Uint16Array, Uint8Array, Int32Array, Int16Array, Int8Array, Uint8ClampedArray };
+const meta = a => ({ type: a.array.constructor.name, itemSize: a.itemSize, normalized: a.normalized, name: a.name });
+
+function restore(data, spec, defaultSize) {
+  const raw = denseArrayLike(data);
+  if (!raw) throw new TypeError('Missing attribute data');
+  const Ctor = Object.hasOwn(TYPES, spec?.type) ? TYPES[spec.type] : Float32Array;
+  const array = ArrayBuffer.isView(raw) ? raw.slice() : Ctor.from(raw);
+  const a = new THREE.BufferAttribute(array, spec?.itemSize ?? defaultSize, !!spec?.normalized);
+  a.name = spec?.name || '';
+  return a;
+}
 
 /**
  * Copy a BufferAttribute's array into a fresh typed array of the same type.
@@ -58,23 +70,12 @@ export function encodeGeometry(geometry) {
     throw new TypeError('encodeGeometry: expected a THREE.BufferGeometry');
   }
   const attrs = geometry.attributes || {};
-  const position = copyAttributeArray(attrs.position);
-  if (!position) throw new Error('encodeGeometry: geometry has no position attribute');
-
   const encoded = {
-    position,
-    normal: copyAttributeArray(attrs.normal),
-    uv: copyAttributeArray(attrs.uv),
-    uv1: copyAttributeArray(attrs.uv1),
-    color: copyAttributeArray(attrs.color),
     index: geometry.index ? new Uint32Array(geometry.index.array) : null,
-    itemSizes: {
-      position: attrs.position.itemSize,
-      normal: attrs.normal ? attrs.normal.itemSize : null,
-      uv: attrs.uv ? attrs.uv.itemSize : null,
-      uv1: attrs.uv1 ? attrs.uv1.itemSize : null,
-      color: attrs.color ? attrs.color.itemSize : null
-    },
+    itemSizes: {},
+    attributesMeta: {},
+    morphAttributes: {},
+    morphTargetsRelative: geometry.morphTargetsRelative,
     groups: (geometry.groups || []).map((g) => ({
       start: g.start,
       count: g.count,
@@ -91,6 +92,17 @@ export function encodeGeometry(geometry) {
       _looseEdges: Array.isArray(geometry.userData._looseEdges) ? JSON.parse(JSON.stringify(geometry.userData._looseEdges)) : null,
     } : null,
   };
+  for (const key of ATTRIBUTES) {
+    const attr = attrs[key];
+    encoded[key] = copyAttributeArray(attr);
+    if (!attr) continue;
+    encoded.itemSizes[key] = attr.itemSize;
+    encoded.attributesMeta[key] = meta(attr);
+  }
+  encoded.colorItemSize = attrs.color?.itemSize;
+  for (const [key, list] of Object.entries(geometry.morphAttributes)) {
+    encoded.morphAttributes[key] = list.map(a => ({ ...meta(a), array: copyAttributeArray(a) }));
+  }
   return encoded;
 }
 
@@ -128,17 +140,15 @@ export function decodeGeometry(encoded) {
   }
   const geometry = new THREE.BufferGeometry();
   const sizes = encoded.itemSizes || {};
-  const defaults = { position: 3, normal: 3, uv: 2, uv1: 2, color: 4 };
+  const defaults = { position: 3, normal: 3, uv: 2, uv1: 2, color: encoded.colorItemSize || 3, skinIndex: 4, skinWeight: 4, tangent: 4, uv2: 2, uv3: 2 };
 
   for (const key of ATTRIBUTES) {
-    const raw = denseArrayLike(encoded[key]);
-    if (!raw) continue;
-    const itemSize = sizes[key] || defaults[key];
-    // Copy again so the decoded geometry never aliases the encoded buffers
-    // (which may be transferred/detached by the caller afterwards). Keep the
-    // original typed-array type; JSON-decoded values fall back to Float32.
-    const array = ArrayBuffer.isView(raw) ? raw.slice() : Float32Array.from(raw);
-    geometry.setAttribute(key, new THREE.BufferAttribute(array, itemSize));
+    if (!encoded[key]) continue;
+    geometry.setAttribute(key, restore(encoded[key], encoded.attributesMeta?.[key], sizes[key] || defaults[key]));
+  }
+  geometry.morphTargetsRelative = !!encoded.morphTargetsRelative;
+  for (const [key, list] of Object.entries(encoded.morphAttributes || {})) {
+    geometry.morphAttributes[key] = list.map(a => restore(a.array, a, 3));
   }
 
   if (encoded.index) {
@@ -181,15 +191,10 @@ export function decodeGeometry(encoded) {
  * @returns {ArrayBuffer[]}
  */
 export function transferables(encoded) {
-  const buffers = [];
-  const seen = new Set();
-  if (!encoded) return buffers;
-  for (const key of ATTRIBUTES.concat('index')) {
-    const array = encoded[key];
-    if (array && array.buffer && !seen.has(array.buffer)) {
-      seen.add(array.buffer);
-      buffers.push(array.buffer);
-    }
+  if (!encoded) return [];
+  const arrays = ATTRIBUTES.concat('index').map(k => encoded[k]);
+  for (const list of Object.values(encoded.morphAttributes || {})) {
+    for (const attr of list) arrays.push(attr.array);
   }
-  return buffers;
+  return [...new Set(arrays.map(a => a?.buffer).filter(Boolean))];
 }

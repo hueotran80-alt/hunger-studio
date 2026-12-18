@@ -138,7 +138,7 @@
       w.engine.renderer.render(w.engine.scene, w.engine.camera);
       w.engine.renderer.info.reset();
       w.engine.renderer.render(w.engine.scene, w.engine.camera);
-      const drawCalls = w.engine.renderer.info.render.calls;
+      const drawCalls = w.engine.renderer.isWebGPURenderer ? w.engine.renderer.info.render.drawCalls : w.engine.renderer.info.render.calls;
 
       assert(drawCalls <= 16, `Expected <= 16 WebGL draw calls for 30,500+ objects, got ${drawCalls}`);
 
@@ -431,7 +431,10 @@
         renderSumMs += (performance.now() - r0);
       }
       const avgRenderMs = renderSumMs / 10;
-      const drawCalls = w.engine.renderer.info.render.calls;
+      w.sceneManager.clearSelection();
+      w.engine.renderer.info.reset();
+      w.engine.renderer.render(w.engine.scene, w.engine.camera);
+      const drawCalls = w.engine.renderer.isWebGPURenderer ? w.engine.renderer.info.render.drawCalls : w.engine.renderer.info.render.calls;
       assert(drawCalls <= 20, `Expected <= 20 GPU draw calls for 76 4-part plants, got ${drawCalls}`);
 
       return `75× Option+D in ${dupTotalMs.toFixed(1)} ms → 1 GPU Group (76 plants) · ${drawCalls} draw calls · ${avgRenderMs.toFixed(2)} ms/frame (~60 FPS)`;

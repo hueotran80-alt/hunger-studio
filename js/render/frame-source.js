@@ -7,6 +7,7 @@
 
 import * as THREE from 'three';
 import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
+import { withHiddenViewportHelpers } from './raster-renderer.js';
 import {
   flipYInPlace,
   computeFrameHash,
@@ -44,8 +45,6 @@ export class FrameSource {
     this.pixelBuffer = null;
     this.canvas = null;
     this.ctx = null;
-
-    this._initBuffers();
   }
 
   async init() {
@@ -143,31 +142,232 @@ export class FrameSource {
     }
   }
 
-  _initBuffers() {
+  _ensurePixelBuffers() {
     const w = this.width;
     const h = this.height;
-
-    if (this.renderer) {
-      this.renderTarget = new THREE.WebGLRenderTarget(w, h, {
+    if (this.renderer && !this.renderTarget) {
+      const RTClass = this.renderer.isWebGPURenderer ? THREE.RenderTarget : THREE.WebGLRenderTarget;
+      this.renderTarget = new RTClass(w, h, {
         format: THREE.RGBAFormat,
         type: THREE.UnsignedByteType,
         colorSpace: THREE.SRGBColorSpace,
         depthBuffer: true,
         stencilBuffer: false,
       });
-      // Three r160 skips tone mapping for render targets; this flag makes video frames
-      // use the same AgX/ACES tone mapping as the viewport (WYSIWYG export).
-      this.renderTarget.isXRRenderTarget = true;
-      this.pixelBuffer = new Uint8Array(w * h * 4);
+      // Three r160 WebGL skips tone mapping for render targets unless isXRRenderTarget is set;
+      // on r187 WebGPURenderer, setting isXRRenderTarget=true skips GPU texture allocation.
+      if (!this.renderer.isWebGPURenderer) {
+        this.renderTarget.isXRRenderTarget = true;
+      }
     }
+    const byteLen = w * h * 4;
+    if (this.renderer && (!this.pixelBuffer || this.pixelBuffer.length !== byteLen)) {
+      this.pixelBuffer = new Uint8Array(byteLen);
+    }
+  }
 
-    // Off-screen canvas for VideoFrame / fallback conversion
+  _ensureCanvas() {
+    if (this.canvas && this.ctx) return this.canvas;
+    const w = this.width;
+    const h = this.height;
     if (typeof document !== 'undefined') {
       this.canvas = document.createElement('canvas');
       this.canvas.width = w;
       this.canvas.height = h;
       this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    } else if (typeof OffscreenCanvas !== 'undefined') {
+      this.canvas = new OffscreenCanvas(w, h);
+      this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
     }
+    return this.canvas;
+  }
+
+  _beginCapture(options, w, h) {
+    const camera = this.camera;
+    const targetAspect = w / h;
+    const previousAspect = camera?.isPerspectiveCamera ? camera.aspect : null;
+    const previousFov = camera?.isPerspectiveCamera ? camera.fov : null;
+    const previousView = camera?.view ? { ...camera.view } : null;
+    const previousOrtho = camera?.isOrthographicCamera ? { left: camera.left, right: camera.right } : null;
+
+    if (previousAspect !== null && previousAspect !== targetAspect) {
+      applyCameraProjectionForAspect(camera, targetAspect);
+    } else if (previousOrtho) {
+      const halfH = (camera.top - camera.bottom) / 2;
+      camera.left = -halfH * targetAspect;
+      camera.right = halfH * targetAspect;
+      camera.updateProjectionMatrix();
+    }
+
+    this.scene?.updateMatrixWorld?.(true);
+    camera?.updateMatrixWorld?.(true);
+    if (this.renderer?.shadowMap) this.renderer.shadowMap.needsUpdate = true;
+
+    const prevBg = this.transparent ? this.scene?.background : undefined;
+    const prevClearAlpha = this.transparent && typeof this.renderer.getClearAlpha === 'function'
+      ? this.renderer.getClearAlpha() : null;
+    const prevClearColor = this.transparent && typeof this.renderer.getClearColor === 'function'
+      ? this.renderer.getClearColor(new THREE.Color()) : null;
+
+    if (this.transparent) {
+      if (this.scene) this.scene.background = null;
+      this.rasterRenderer?.postProcessing?.setDofSuppressed?.(true);
+      if (typeof this.renderer.setClearColor === 'function') this.renderer.setClearColor(0x000000, 0);
+      else this.renderer.setClearAlpha?.(0);
+    }
+    return {
+      camera, targetAspect, previousAspect, previousFov, previousView, previousOrtho,
+      prevBg, prevClearAlpha, prevClearColor,
+      fromComposer: this._usesPostProcessing() && !!this._postState,
+      zeroCopyGpu: this._canZeroCopyGpu(options),
+    };
+  }
+
+  _endCapture(st) {
+    if (this.transparent) {
+      if (this.scene) this.scene.background = st.prevBg;
+      this.rasterRenderer?.postProcessing?.setDofSuppressed?.(false);
+      this.rasterRenderer?.postProcessing?._syncDofWithCamera?.(st.camera);
+      if (st.prevClearColor !== null && typeof this.renderer.setClearColor === 'function') {
+        this.renderer.setClearColor(st.prevClearColor, st.prevClearAlpha ?? 1);
+      } else if (st.prevClearAlpha !== null) {
+        this.renderer.setClearAlpha?.(st.prevClearAlpha);
+      }
+    }
+    if (st.previousAspect !== null && st.previousAspect !== st.targetAspect) {
+      st.camera.aspect = st.previousAspect;
+      if (st.previousFov !== null) st.camera.fov = st.previousFov;
+      st.camera.view = st.previousView;
+      st.camera.updateProjectionMatrix();
+    } else if (st.previousOrtho) {
+      st.camera.left = st.previousOrtho.left;
+      st.camera.right = st.previousOrtho.right;
+      st.camera.updateProjectionMatrix();
+    }
+  }
+
+  _makeZeroCopyResult(timestampUs, durationUs, w, h) {
+    if (this._lastVideoFrame) {
+      try { this._lastVideoFrame.close(); } catch (_) {}
+      this._lastVideoFrame = null;
+    }
+    const vf = new VideoFrame(this.renderer.domElement, {
+      timestamp: timestampUs,
+      duration: durationUs || Math.round(1_000_000 / 30),
+    });
+    this._lastVideoFrame = vf;
+    return { pixelBuffer: null, videoFrame: vf, frameHash: 0n, width: w, height: h, canvas: this.renderer.domElement, zeroCopy: true };
+  }
+
+  _finalizePixelResult(options, timestampUs, w, h, skipFlipY = false) {
+    if (!skipFlipY) flipYInPlace(this.pixelBuffer, w, h);
+    if (options.colorGrade) applyColorGradeInPlace(this.pixelBuffer, w, h, options.colorGrade);
+    if (options.metadataText) {
+      burnInMetadataInPlace(this.pixelBuffer, w, h, options.metadataText, { position: options.metadataPosition || 'bottom' });
+    }
+    const frameHash = computeFrameHash(this.pixelBuffer || new Uint8Array(16));
+    if (options.drawToCanvas && this.pixelBuffer) {
+      this._ensureCanvas();
+      if (this.ctx) {
+        const imgData = new ImageData(new Uint8ClampedArray(this.pixelBuffer.buffer, this.pixelBuffer.byteOffset, this.pixelBuffer.byteLength), w, h);
+        this.ctx.putImageData(imgData, 0, 0);
+      }
+    }
+    let videoFrame = null;
+    if (options.createVideoFrame !== false && typeof VideoFrame !== 'undefined' && this.pixelBuffer) {
+      if (this._lastVideoFrame) {
+        try { this._lastVideoFrame.close(); } catch (_) {}
+        this._lastVideoFrame = null;
+      }
+      try {
+        videoFrame = new VideoFrame(this.pixelBuffer, {
+          format: 'RGBA', codedWidth: w, codedHeight: h,
+          timestamp: timestampUs, duration: options.durationUs || Math.round(1_000_000 / 30),
+        });
+      } catch (_) {
+        this._ensureCanvas();
+        if (this.ctx) {
+          const slice = new Uint8ClampedArray(this.pixelBuffer.buffer, this.pixelBuffer.byteOffset, this.pixelBuffer.byteLength);
+          this.ctx.putImageData(new ImageData(slice, w, h), 0, 0);
+          videoFrame = new VideoFrame(this.canvas, { timestamp: timestampUs, duration: options.durationUs || Math.round(1_000_000 / 30) });
+        }
+      }
+      this._lastVideoFrame = videoFrame;
+    }
+    return { pixelBuffer: this.pixelBuffer, videoFrame, frameHash, width: w, height: h, canvas: this.canvas };
+  }
+
+  /**
+   * Async capture supporting WebGPURenderer (TSLPostPipeline canvas readback / readRenderTargetPixelsAsync)
+   * and WebGLRenderer, with unified viewport helper hiding across every capture path.
+   */
+  async captureFrameAsync(options = {}) {
+    if (!this.renderer?.isWebGPURenderer) return this.captureFrame(options);
+    if (!this.renderer._initialized && typeof this.renderer.init === 'function') await this.renderer.init();
+    const timestampUs = options.timestampUs || 0;
+    const w = this.width;
+    const h = this.height;
+    const st = this._beginCapture(options, w, h);
+    const readbackFromCanvas = Boolean(st.fromComposer && !st.zeroCopyGpu);
+    if (!st.zeroCopyGpu && !readbackFromCanvas) this._ensurePixelBuffers();
+    if (!st.zeroCopyGpu && !readbackFromCanvas && !this.renderTarget) {
+      this._endCapture(st);
+      return this._finalizePixelResult(options, timestampUs, w, h, true);
+    }
+    let rendered = false;
+    let skipFlipY = !this.renderer.backend?.isWebGLBackend;
+    try {
+      const target = (st.zeroCopyGpu || st.fromComposer) ? null : this.renderTarget;
+      if (this.rasterRenderer) {
+        this.rasterRenderer.renderFrame({
+          scene: this.scene,
+          camera: this.camera,
+          target,
+          hideHelpers: true,
+          delta: 1 / 30,
+        });
+      } else {
+        const prevTarget = this.renderer.getRenderTarget();
+        const prevAutoClear = this.renderer.autoClear;
+        this.renderer.setRenderTarget(target);
+        this.renderer.autoClear = true;
+        try {
+          withHiddenViewportHelpers(this.scene, [], () => {
+            this.renderer.render(this.scene, this.camera);
+          });
+        } finally {
+          this.renderer.autoClear = prevAutoClear;
+          this.renderer.setRenderTarget(prevTarget);
+        }
+      }
+      rendered = true;
+      if (st.zeroCopyGpu) return this._makeZeroCopyResult(timestampUs, options.durationUs, w, h);
+      if (readbackFromCanvas) {
+        const byteLen = w * h * 4;
+        if (!this.pixelBuffer || this.pixelBuffer.length !== byteLen) {
+          this.pixelBuffer = new Uint8Array(byteLen);
+        }
+        this._ensureCanvas();
+        if (!this.ctx || !this.renderer.domElement) {
+          throw new Error('FrameSource 2D canvas context unavailable for post-processed WebGPU readback.');
+        }
+        this.ctx.clearRect(0, 0, w, h);
+        this.ctx.drawImage(this.renderer.domElement, 0, 0, w, h);
+        const imgData = this.ctx.getImageData(0, 0, w, h);
+        this.pixelBuffer.set(imgData.data);
+        skipFlipY = true;
+      } else {
+        const raw = await this.renderer.readRenderTargetPixelsAsync(this.renderTarget, 0, 0, w, h);
+        this.pixelBuffer.set(
+          raw instanceof Uint8Array
+            ? raw
+            : new Uint8Array(raw.buffer, raw.byteOffset, Math.min(raw.byteLength, this.pixelBuffer.byteLength))
+        );
+      }
+    } finally {
+      this._endCapture(st);
+    }
+    return rendered ? this._finalizePixelResult(options, timestampUs, w, h, skipFlipY) : null;
   }
 
   /**
@@ -181,207 +381,51 @@ export class FrameSource {
     const w = this.width;
     const h = this.height;
 
-    if (this.renderer && this.renderTarget) {
-      // Match the projection to the export resolution. Without this a vertical
-      // 720x1280 export keeps the viewport aspect and the picture is stretched.
-      const camera = this.camera;
-      const targetAspect = w / h;
-      const previousAspect = camera && camera.isPerspectiveCamera ? camera.aspect : null;
-      const previousFov = camera && camera.isPerspectiveCamera ? camera.fov : null;
-      const previousView = camera?.view ? { ...camera.view } : null;
-      const previousOrtho = camera && camera.isOrthographicCamera
-        ? { left: camera.left, right: camera.right }
-        : null;
-
-      if (previousAspect !== null && previousAspect !== targetAspect) {
-        applyCameraProjectionForAspect(camera, targetAspect);
-      } else if (previousOrtho) {
-        const halfH = (camera.top - camera.bottom) / 2;
-        camera.left = -halfH * targetAspect;
-        camera.right = halfH * targetAspect;
-        camera.updateProjectionMatrix();
-      }
-
-      if (typeof this.scene?.updateMatrixWorld === 'function') {
-        this.scene.updateMatrixWorld(true);
-      }
-      if (typeof camera?.updateMatrixWorld === 'function') {
-        camera.updateMatrixWorld(true);
-      }
-      if (this.renderer?.shadowMap) {
-        this.renderer.shadowMap.needsUpdate = true;
-      }
-
-      const prevBg = this.transparent ? this.scene?.background : undefined;
-      const prevClearAlpha = this.transparent && typeof this.renderer.getClearAlpha === 'function'
-        ? this.renderer.getClearAlpha()
-        : null;
-      const prevClearColor = this.transparent && typeof this.renderer.getClearColor === 'function'
-        ? this.renderer.getClearColor(new THREE.Color())
-        : null;
-
-      const fromComposer = this._usesPostProcessing() && !!this._postState;
-      const zeroCopyGpu = this._canZeroCopyGpu(options);
-      try {
-        if (this.transparent) {
-          if (this.scene) this.scene.background = null;
-          this.rasterRenderer?.postProcessing?.setDofSuppressed?.(true);
-          if (typeof this.renderer.setClearColor === 'function') {
-            this.renderer.setClearColor(0x000000, 0);
-          } else if (typeof this.renderer.setClearAlpha === 'function') {
-            this.renderer.setClearAlpha(0);
-          }
-        }
-
-        if (fromComposer) {
-          // Composer (RenderPass → GTAO → Bloom → Bokeh → OutputPass) chỉ vẽ ra
-          // canvas, nên đọc framebuffer mặc định thay vì render target thô.
-          if (typeof this.rasterRenderer.postProcessing?.updateCameraAndScene === 'function') {
-            this.rasterRenderer.postProcessing.updateCameraAndScene(this.camera, this.scene);
-          }
-          this.rasterRenderer.renderFrame({
-            scene: this.scene,
-            camera: this.camera,
-            hideHelpers: true,
-            delta: 1 / 30,
-          });
-          if (!zeroCopyGpu) {
-            const gl = this.renderer.getContext();
-            gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.pixelBuffer);
-          }
-        } else if (zeroCopyGpu && this._postState) {
-          // Zero-copy direct GPU canvas render (skip renderTarget + readPixels + CPU flipY!)
-          if (this.rasterRenderer) {
-            this.rasterRenderer.renderFrame({
-              scene: this.scene,
-              camera: this.camera,
-              target: null,
-              hideHelpers: true,
-              delta: 1 / 30,
-            });
+    if (this.renderer) {
+      const st = this._beginCapture(options, w, h);
+      if (!st.zeroCopyGpu) this._ensurePixelBuffers();
+      if (st.zeroCopyGpu || this.renderTarget) {
+        try {
+          if (st.fromComposer) {
+            this.rasterRenderer.postProcessing?.updateCameraAndScene?.(this.camera, this.scene);
+            this.rasterRenderer.renderFrame({ scene: this.scene, camera: this.camera, hideHelpers: true, delta: 1 / 30 });
+            if (!st.zeroCopyGpu) {
+              const gl = this.renderer.getContext();
+              gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.pixelBuffer);
+            }
+          } else if (st.zeroCopyGpu && this._postState) {
+            if (this.rasterRenderer) {
+              this.rasterRenderer.renderFrame({ scene: this.scene, camera: this.camera, target: null, hideHelpers: true, delta: 1 / 30 });
+            } else {
+              this.renderer.setRenderTarget(null);
+              this.renderer.clear();
+              withHiddenViewportHelpers(this.scene, [], () => {
+                this.renderer.render(this.scene, this.camera);
+              });
+            }
+          } else if (this.rasterRenderer) {
+            this.rasterRenderer.renderFrame({ scene: this.scene, camera: this.camera, target: this.renderTarget, hideHelpers: true });
           } else {
-            this.renderer.setRenderTarget(null);
+            const prevTarget = this.renderer.getRenderTarget();
+            this.renderer.setRenderTarget(this.renderTarget);
             this.renderer.clear();
-            this.renderer.render(this.scene, this.camera);
+            withHiddenViewportHelpers(this.scene, [], () => {
+              this.renderer.render(this.scene, this.camera);
+            });
+            this.renderer.setRenderTarget(prevTarget);
           }
-        } else if (this.rasterRenderer) {
-          this.rasterRenderer.renderFrame({
-            scene: this.scene,
-            camera: this.camera,
-            target: this.renderTarget,
-            hideHelpers: true,
-          });
-        } else {
-          const prevTarget = this.renderer.getRenderTarget();
-          this.renderer.setRenderTarget(this.renderTarget);
-          this.renderer.clear();
-          this.renderer.render(this.scene, this.camera);
-          this.renderer.setRenderTarget(prevTarget);
-        }
 
-        if (zeroCopyGpu) {
-          if (this._lastVideoFrame) {
-            try { this._lastVideoFrame.close(); } catch (_) {}
-            this._lastVideoFrame = null;
-          }
-          const durationUs = options.durationUs || Math.round(1_000_000 / 30);
-          const vf = new VideoFrame(this.renderer.domElement, {
-            timestamp: timestampUs,
-            duration: durationUs,
-          });
-          this._lastVideoFrame = vf;
-          return {
-            pixelBuffer: null,
-            videoFrame: vf,
-            frameHash: 0n,
-            width: w,
-            height: h,
-            canvas: this.renderer.domElement,
-            zeroCopy: true,
-          };
+          if (st.zeroCopyGpu) return this._makeZeroCopyResult(timestampUs, options.durationUs, w, h);
+          if (!st.fromComposer) this.renderer.readRenderTargetPixels(this.renderTarget, 0, 0, w, h, this.pixelBuffer);
+        } finally {
+          this._endCapture(st);
         }
-
-        // Composer đã đọc thẳng framebuffer; render-target thô mới cần đọc lại.
-        if (!fromComposer) {
-          this.renderer.readRenderTargetPixels(this.renderTarget, 0, 0, w, h, this.pixelBuffer);
-        }
-
-        // Invert row lines from bottom-up to top-down via Rust WASM Kernel
-        flipYInPlace(this.pixelBuffer, w, h);
-
-        // Optional Rust WASM color grade & Blender-style metadata burn-in stamp
-        if (options.colorGrade) {
-          applyColorGradeInPlace(this.pixelBuffer, w, h, options.colorGrade);
-        }
-        if (options.metadataText) {
-          burnInMetadataInPlace(this.pixelBuffer, w, h, options.metadataText, {
-            position: options.metadataPosition || 'bottom',
-          });
-        }
-      } finally {
-        if (this.transparent) {
-          if (this.scene) this.scene.background = prevBg;
-          this.rasterRenderer?.postProcessing?.setDofSuppressed?.(false);
-          this.rasterRenderer?.postProcessing?._syncDofWithCamera?.(camera);
-          if (prevClearColor !== null && typeof this.renderer.setClearColor === 'function') {
-            this.renderer.setClearColor(prevClearColor, prevClearAlpha ?? 1);
-          } else if (prevClearAlpha !== null && typeof this.renderer.setClearAlpha === 'function') {
-            this.renderer.setClearAlpha(prevClearAlpha);
-          }
-        }
-        if (previousAspect !== null && previousAspect !== targetAspect) {
-          camera.aspect = previousAspect;
-          if (previousFov !== null) camera.fov = previousFov;
-          camera.view = previousView;
-          camera.updateProjectionMatrix();
-        } else if (previousOrtho) {
-          camera.left = previousOrtho.left;
-          camera.right = previousOrtho.right;
-          camera.updateProjectionMatrix();
-        }
+      } else {
+        this._endCapture(st);
       }
     }
 
-    // Compute frame hash in Rust WASM for verification
-    const frameHash = computeFrameHash(this.pixelBuffer || new Uint8Array(16));
-
-    if (options.drawToCanvas && this.ctx && this.pixelBuffer) {
-      const imgData = new ImageData(new Uint8ClampedArray(this.pixelBuffer.buffer, this.pixelBuffer.byteOffset, this.pixelBuffer.byteLength), w, h);
-      this.ctx.putImageData(imgData, 0, 0);
-    }
-
-    let videoFrame = null;
-    if (options.createVideoFrame !== false && typeof VideoFrame !== 'undefined' && this.pixelBuffer) {
-      if (this._lastVideoFrame) {
-        try { this._lastVideoFrame.close(); } catch (_) {}
-        this._lastVideoFrame = null;
-      }
-      try {
-        videoFrame = new VideoFrame(this.pixelBuffer, {
-          format: 'RGBA',
-          codedWidth: w,
-          codedHeight: h,
-          timestamp: timestampUs,
-        });
-      } catch (_) {
-        // Fallback: draw ImageData to Canvas then construct VideoFrame
-        if (this.ctx) {
-          const imgData = new ImageData(new Uint8ClampedArray(this.pixelBuffer.buffer), w, h);
-          this.ctx.putImageData(imgData, 0, 0);
-          videoFrame = new VideoFrame(this.canvas, { timestamp: timestampUs });
-        }
-      }
-      this._lastVideoFrame = videoFrame;
-    }
-
-    return {
-      pixelBuffer: this.pixelBuffer,
-      videoFrame,
-      frameHash,
-      width: w,
-      height: h,
-      canvas: this.canvas,
-    };
+    return this._finalizePixelResult(options, timestampUs, w, h, false);
   }
 
   /**
@@ -389,7 +433,9 @@ export class FrameSource {
    * @returns {HTMLCanvasElement|null}
    */
   drawToCanvas() {
-    if (!this.ctx || !this.pixelBuffer) return this.canvas;
+    if (!this.pixelBuffer) return this.canvas;
+    this._ensureCanvas();
+    if (!this.ctx) return this.canvas;
     const imgData = new ImageData(
       new Uint8ClampedArray(this.pixelBuffer.buffer, this.pixelBuffer.byteOffset, this.pixelBuffer.byteLength),
       this.width,

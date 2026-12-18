@@ -6,6 +6,151 @@
  * File: js/render/webgpu-wgsl-core.js
  */
 
+/**
+ * Chiang et al. (2016) single-scatter albedo inversion for Random-Walk SSS,
+ * adjusted with Van de Hulst similarity relation for Henyey-Greenstein anisotropy g.
+ */
+export function chiangSssSingleScatterAlbedo(surfaceAlbedo, anisotropy = 0) {
+  const g = Math.max(-0.85, Math.min(0.85, Number(anisotropy) || 0));
+  const solve = (aIn) => {
+    const a = Math.max(0, Math.min(0.9999, Number(aIn) || 0));
+    const disc = Math.max(0, 9.59217 + 41.6808 * a + 17.7126 * a * a);
+    const s = Math.max(0, 4.09712 + 4.20863 * a - Math.sqrt(disc));
+    const alphaIso = Math.max(0, Math.min(0.9999, 1 - s * s));
+    if (Math.abs(g) <= 1e-5) return Math.min(0.9995, alphaIso);
+    const denom = Math.max(1e-4, 1 - g * (1 - alphaIso));
+    return Math.max(0, Math.min(0.9995, alphaIso / denom));
+  };
+  if (Array.isArray(surfaceAlbedo) || ArrayBuffer.isView(surfaceAlbedo)) {
+    return [solve(surfaceAlbedo[0]), solve(surfaceAlbedo[1]), solve(surfaceAlbedo[2])];
+  }
+  return solve(surfaceAlbedo);
+}
+
+/**
+ * Estevez, Lecocq & Stein (2019) smooth C^1 shadow terminator attenuation factor.
+ * Eliminates dark sawtooth artifacts where smooth shading normal diverges from geometric normal.
+ */
+export function evalShadowTerminatorFactor(ng, ns, wi) {
+  const cosNgNs = Math.min(1, Math.max(0, ng[0] * ns[0] + ng[1] * ns[1] + ng[2] * ns[2]));
+  if (cosNgNs >= 0.9999) return 1.0;
+  const cosNgWi = ng[0] * wi[0] + ng[1] * wi[1] + ng[2] * wi[2];
+  const cosNsWi = ns[0] * wi[0] + ns[1] * wi[1] + ns[2] * wi[2];
+  if (cosNgWi <= 0 || cosNsWi <= 0) return 0.0;
+  const d = cosNgWi / Math.max(cosNsWi * cosNgNs, 1e-6);
+  if (d >= 1.0) return 1.0;
+  const t = Math.max(0, Math.min(1, d));
+  return -t * t + 2.0 * t;
+}
+
+/**
+ * Cycles-style convex shadow terminator geometry offset (Phong tangent projection).
+ * Returns [0, 0, 0] for flat or concave geometry, and shifts convex chord midpoints toward limit sphere.
+ */
+export function evalShadowTerminatorOffset(pt, ng, p0, p1, p2, n0, n1, n2, w0, u, v, bias = 0.5) {
+  const d0 = (pt[0] - p0[0]) * n0[0] + (pt[1] - p0[1]) * n0[1] + (pt[2] - p0[2]) * n0[2];
+  const d1 = (pt[0] - p1[0]) * n1[0] + (pt[1] - p1[1]) * n1[1] + (pt[2] - p1[2]) * n1[2];
+  const d2 = (pt[0] - p2[0]) * n2[0] + (pt[1] - p2[1]) * n2[1] + (pt[2] - p2[2]) * n2[2];
+  const c0 = d0 < 0 ? w0 * (-d0) * bias : 0;
+  const c1 = d1 < 0 ? u * (-d1) * bias : 0;
+  const c2 = d2 < 0 ? v * (-d2) * bias : 0;
+  const ox = c0 * n0[0] + c1 * n1[0] + c2 * n2[0];
+  const oy = c0 * n0[1] + c1 * n1[1] + c2 * n2[1];
+  const oz = c0 * n0[2] + c1 * n1[2] + c2 * n2[2];
+  const proj = ox * ng[0] + oy * ng[1] + oz * ng[2];
+  if (proj <= 0) return [0, 0, 0];
+  return [ox, oy, oz];
+}
+
+/**
+ * Henyey-Greenstein volumetric phase function (clamped |g| <= 0.85 for stability).
+ */
+export function evalHenyeyGreensteinPhase(cosTheta, g = 0) {
+  const gClamped = Math.max(-0.85, Math.min(0.85, Number(g) || 0));
+  const c = Math.max(-1, Math.min(1, Number(cosTheta) || 0));
+  const denom = Math.max(1e-5, 1 + gClamped * gClamped - 2 * gClamped * c);
+  return (1 - gClamped * gClamped) / (4 * Math.PI * Math.pow(denom, 1.5));
+}
+
+function _volHash3(ix, iy, iz) {
+  let h = (Math.imul(ix | 0, 374761393) + Math.imul(iy | 0, 668265263) + Math.imul(iz | 0, 2147483647)) >>> 0;
+  h = Math.imul((h ^ (h >>> 13)) >>> 0, 1274126177) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return (h & 0x00ffffff) / 16777216.0;
+}
+
+function _volNoise3(x, y, z) {
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  const fx = x - ix, fy = y - iy, fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const uz = fz * fz * (3 - 2 * fz);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const n000 = _volHash3(ix, iy, iz), n100 = _volHash3(ix + 1, iy, iz);
+  const n010 = _volHash3(ix, iy + 1, iz), n110 = _volHash3(ix + 1, iy + 1, iz);
+  const n001 = _volHash3(ix, iy, iz + 1), n101 = _volHash3(ix + 1, iy, iz + 1);
+  const n011 = _volHash3(ix, iy + 1, iz + 1), n111 = _volHash3(ix + 1, iy + 1, iz + 1);
+  return lerp(
+    lerp(lerp(n000, n100, ux), lerp(n010, n110, ux), uy),
+    lerp(lerp(n001, n101, ux), lerp(n011, n111, ux), uy),
+    uz
+  );
+}
+
+/**
+ * Evaluates spatial volumetric extinction majorant fraction strictly in [0, vol.density].
+ * Mirrors WGSL `volEvalDensity` for Woodcock Delta Tracking parity.
+ */
+export function evalVolumeDensityAtPoint(p, vol) {
+  const majorant = Math.max(0, Number(vol?.density) || 0);
+  if (majorant <= 0) return 0;
+  if (vol?.hasBounds && vol.boundsMin && vol.boundsMax) {
+    if (
+      p[0] < vol.boundsMin[0] || p[0] > vol.boundsMax[0] ||
+      p[1] < vol.boundsMin[1] || p[1] > vol.boundsMax[1] ||
+      p[2] < vol.boundsMin[2] || p[2] > vol.boundsMax[2]
+    ) {
+      return 0;
+    }
+  }
+  const falloff = Math.max(0, Number(vol?.heightFalloff) || 0);
+  const baseH = Number(vol?.baseHeight) || 0;
+  const hMod = falloff > 0 ? Math.exp(-falloff * Math.max(0, (p[1] || 0) - baseH)) : 1;
+  const noiseAmt = Math.max(0, Math.min(1, Number(vol?.noiseAmount) || 0));
+  let noiseMod = 1;
+  if (noiseAmt > 1e-4) {
+    const sc = Math.max(0.01, Number(vol?.noiseScale) || 0.35);
+    const sx = (p[0] || 0) * sc, sy = (p[1] || 0) * sc, sz = (p[2] || 0) * sc;
+    const fbm =
+      0.55 * _volNoise3(sx, sy, sz) +
+      0.30 * _volNoise3(sx * 2.07 + 13.7, sy * 2.07 - 5.3, sz * 2.07 + 7.1) +
+      0.15 * _volNoise3(sx * 4.19 - 21.1, sy * 4.19 + 11.4, sz * 4.19 - 9.8);
+    const t = Math.max(0, Math.min(1, (fbm - 0.18) / (0.82 - 0.18)));
+    const shaped = t * t * (3 - 2 * t);
+    noiseMod = 1 + (shaped - 1) * noiseAmt;
+  }
+  return Math.max(0, Math.min(majorant, majorant * hMod * noiseMod));
+}
+
+/**
+ * Packs resolved scene volume params into a 112-byte GPU uniform buffer (7 x vec4<f32>).
+ */
+export function packVolumeUniforms(vol) {
+  const buf = new ArrayBuffer(112);
+  if (!vol || !(vol.density > 0)) return buf;
+  const f = new Float32Array(buf);
+  const alb = vol.albedo || vol.color || [0.9, 0.9, 0.9];
+  const em = vol.emission || [0, 0, 0];
+  const bMin = vol.boundsMin || [0, 0, 0];
+  const bMax = vol.boundsMax || [0, 0, 0];
+  f.set([vol.density, Math.max(-0.85, Math.min(0.85, vol.anisotropy || 0)), Math.max(0.1, vol.maxDist || 60), Math.max(0, vol.heightFalloff || 0)], 0);
+  f.set([alb[0] ?? 0.9, alb[1] ?? 0.9, alb[2] ?? 0.9, Number(vol.baseHeight) || 0], 4);
+  f.set([em[0] ?? 0, em[1] ?? 0, em[2] ?? 0, Math.max(0, Math.min(1, vol.noiseAmount || 0))], 8);
+  f.set([bMin[0] || 0, bMin[1] || 0, bMin[2] || 0, Math.max(0.01, vol.noiseScale || 0.35)], 12);
+  f.set([bMax[0] || 0, bMax[1] || 0, bMax[2] || 0, vol.hasBounds ? 1 : 0], 16);
+  return buf;
+}
+
 export const WGSL_CORE_STRUCTS = /* wgsl */ `
 struct Uniforms {
   camOrigin: vec4<f32>,      // xyz, aperture
@@ -20,9 +165,12 @@ struct Uniforms {
   miscF: vec4<f32>,          // envRot, clampVal, hasEnvCdf, frameIdx
   dims: vec4<u32>,           // width, height, totalSpp, maxBounces
   counts: vec4<u32>,         // seed, numLights, envW, envH
-  chunk: vec4<u32>,          // sampleStart, sampleEnd, flags (1=first, 2=last), pad
-  extra: vec4<u32>,          // emissiveCount, emissiveTexW, hasPrevTris, prevTriTexW
-  miscF2: vec4<f32>,         // sceneEps, hasTlas, instPerRow, hasLightBvh
+  chunk: vec4<u32>,          // sampleStart, sampleEnd, flags (1=first, 2=last, 4=hasLightBvh, 8=wfAccumPre, 16=wfAccumPost), restirFlags
+  extra: vec4<u32>,          // emissiveCount, cwbvhNodeCount, hasPrevTris, triCount
+  miscF2: vec4<f32>,         // sceneEps, hasTlas, instPerRow, pxFilterScale
+  megaAccelOff: vec4<u32>,   // (nodesVec4Off, geomVec4Off, prevVec4Off, instVec4Off)
+  megaAttrOff: vec4<u32>,    // (attrVec4Off, matVec4Off, vmVec4Off, instCount)
+  megaLightOff: vec4<u32>,   // (lightsVec4Off, lbvhVec4Off, envCdfVec4Off, envRowCdfVec4Off)
 };
 
 struct CwbvhNode {
@@ -60,9 +208,9 @@ struct TriAttr {
 };
 
 struct TexAtlasUniforms {
-  rects: array<vec4<f32>, 256>,  // (tierIdx, layerIdx, maxMip * (srgb ? +1 : -1), tierDim)
-  uvCol0: array<vec4<f32>, 256>, // (e0, e1, e3, e4)
-  uvOff: array<vec4<f32>, 256>,  // (e6, e7, channel, wrapMode = wrapS | (wrapT << 2) | (nearest << 4))
+  rects: array<vec4<f32>, 1024>,  // (tierIdx, layerIdx, maxMip * (srgb ? +1 : -1), tierDim)
+  uvCol0: array<vec4<f32>, 1024>, // (e0, e1, e3, e4)
+  uvOff: array<vec4<f32>, 1024>,  // (e6, e7, channel, wrapMode = wrapS | (wrapT << 2) | (nearest << 4))
 };
 
 const PI: f32 = 3.14159265359;
@@ -208,7 +356,7 @@ fn sampleTierTex(tier: i32, layer: i32, wrapped: vec2<f32>, lod: f32, isNearest:
 
 fn sampleAtlas(texIdF: f32, uv0: vec2<f32>, uv1: vec2<f32>, uvFootprint: vec2<f32>) -> vec4<f32> {
   let tid = i32(round(texIdF));
-  if (tid < 0 || tid >= 256) { return vec4<f32>(-1.0); }
+  if (tid < 0 || tid >= 1024) { return vec4<f32>(-1.0); }
   let rect = texAtlas.rects[tid];
   let tier = i32(round(rect.x));
   let absZ = abs(rect.z);
@@ -281,8 +429,41 @@ fn evalEnv(dir: vec3<f32>) -> vec3<f32> {
 }
 `;
 
+export const WGSL_WF_STEP_STRUCT = /* wgsl */ `
+struct WfStep {
+  p0: vec4<u32>, // sampleIdx, bounce, tileStart, tileCount
+  p1: vec4<u32>, // waveCap, readBank, modeFlags (1=initPixel,2=final,4=hasVol,8=preAccum,16=postAccum,32=decoupledSvgf), shadowBankOrReset
+  p2: vec4<u32>, // superStart, superCount, directBank, svgfSlotBase
+};
+`;
+
+export const WGSL_LIGHT_ACCESS_LIB = /* wgsl */ `
+fn loadLightVec4(idx: u32) -> vec4<f32> {
+  return bitcast<vec4<f32>>(lightTreeBuf[U.megaLightOff.x + idx]);
+}
+`;
+
 export const WGSL_ENV_CDF_LIB = /* wgsl */ `
-// ─── Algorithm 4: 2D HDRI Importance Sampling (Marginal/Conditional CDF from Rust) + MIS ───
+// ─── Algorithm 4: 2D HDRI Importance Sampling (Marginal/Conditional CDF from Rust in LightTreeAndHdrBuf) + MIS ───
+fn loadEnvCdf(x: i32, y: i32) -> vec2<f32> {
+  let lin = u32(max(0, y)) * max(1u, U.counts.z) + u32(max(0, x));
+  let v = lightTreeBuf[U.megaLightOff.z + (lin >> 1u)];
+  if ((lin & 1u) == 0u) {
+    return vec2<f32>(bitcast<f32>(v.x), bitcast<f32>(v.y));
+  }
+  return vec2<f32>(bitcast<f32>(v.z), bitcast<f32>(v.w));
+}
+
+fn loadEnvRowCdf(y: i32) -> f32 {
+  let uy = u32(max(0, y));
+  let v = lightTreeBuf[U.megaLightOff.w + (uy >> 2u)];
+  let lane = uy & 3u;
+  if (lane == 0u) { return bitcast<f32>(v.x); }
+  if (lane == 1u) { return bitcast<f32>(v.y); }
+  if (lane == 2u) { return bitcast<f32>(v.z); }
+  return bitcast<f32>(v.w);
+}
+
 fn envFromLocal(dir: vec3<f32>) -> vec3<f32> {
   let rot = U.miscF.x;
   let c = cos(rot);
@@ -300,7 +481,7 @@ fn envPdf(dir: vec3<f32>) -> f32 {
   let v = clamp(acos(clamp(d.y, -1.0, 1.0)) * INV_PI, 0.0, 1.0);
   let ix = min(i32(u * f32(ew)), i32(ew) - 1);
   let iy = min(i32(v * f32(eh)), i32(eh) - 1);
-  return textureLoad(envCdfTex, vec2<i32>(ix, iy), 0).g;
+  return loadEnvCdf(ix, iy).y;
 }
 
 struct EnvSample {
@@ -322,7 +503,7 @@ fn sampleEnvCdf(r1: f32, r2: f32) -> EnvSample {
   var hiY: i32 = eh - 1;
   while (loY < hiY) {
     let mid = (loY + hiY) >> 1;
-    let c = textureLoad(envRowCdfTex, vec2<i32>(mid, 0), 0).r;
+    let c = loadEnvRowCdf(mid);
     if (c < r1) { loY = mid + 1; } else { hiY = mid; }
   }
   let y = loY;
@@ -332,20 +513,20 @@ fn sampleEnvCdf(r1: f32, r2: f32) -> EnvSample {
   var hiX: i32 = ew - 1;
   while (loX < hiX) {
     let mid = (loX + hiX) >> 1;
-    let c = textureLoad(envCdfTex, vec2<i32>(mid, y), 0).r;
+    let c = loadEnvCdf(mid, y).x;
     if (c < r2) { loX = mid + 1; } else { hiX = mid; }
   }
   let x = loX;
 
-  let cdfPdf = textureLoad(envCdfTex, vec2<i32>(x, y), 0);
-  let pdf = cdfPdf.g;
+  let cdfPdf = loadEnvCdf(x, y);
+  let pdf = cdfPdf.y;
   if (pdf <= 1e-7) { return out; }
 
-  let prevY = select(0.0, textureLoad(envRowCdfTex, vec2<i32>(y - 1, 0), 0).r, y > 0);
-  let curY = textureLoad(envRowCdfTex, vec2<i32>(y, 0), 0).r;
+  let prevY = select(0.0, loadEnvRowCdf(y - 1), y > 0);
+  let curY = loadEnvRowCdf(y);
   let fy = clamp((r1 - prevY) / max(curY - prevY, 1e-7), 0.0, 1.0);
-  let prevX = select(0.0, textureLoad(envCdfTex, vec2<i32>(x - 1, y), 0).r, x > 0);
-  let fx = clamp((r2 - prevX) / max(cdfPdf.r - prevX, 1e-7), 0.0, 1.0);
+  let prevX = select(0.0, loadEnvCdf(x - 1, y).x, x > 0);
+  let fx = clamp((r2 - prevX) / max(cdfPdf.x - prevX, 1e-7), 0.0, 1.0);
 
   let u = (f32(x) + fx) / f32(ew);
   let v = (f32(y) + fy) / f32(eh);
@@ -361,8 +542,7 @@ fn sampleEnvCdf(r1: f32, r2: f32) -> EnvSample {
 }
 
 fn loadEmissiveEntry(idx: u32) -> vec4<f32> {
-  let ew = max(1u, U.extra.y);
-  return textureLoad(emissiveTex, vec2<i32>(i32(idx % ew), i32(idx / ew)), 0);
+  return bitcast<vec4<f32>>(lightTreeBuf[U.megaLightOff.y + idx]);
 }
 `;
 
@@ -446,10 +626,7 @@ struct InstXforms {
 };
 
 fn loadInstTexel(instIdx: u32, slot: u32) -> vec4<f32> {
-  let perRow = max(1u, u32(round(U.miscF2.z)));
-  let row = instIdx / perRow;
-  let col = instIdx % perRow;
-  return textureLoad(instTex, vec2<i32>(i32(col * 12u + slot), i32(row)), 0);
+  return bitcast<vec4<f32>>(accelBuf[U.megaAccelOff.w + instIdx * 12u + slot]);
 }
 
 fn xformPoint(a: Affine3x4, p: vec3<f32>) -> vec3<f32> {
@@ -510,17 +687,111 @@ fn getInstanceXforms(instIdx: u32, flags: u32, useMotion: bool, tShut: f32) -> I
 }
 
 fn loadPrevTri(ti: u32) -> mat3x3<f32> {
-  let pw = max(1u, U.extra.w);
-  let base = ti * 3u;
-  let c0 = textureLoad(prevTriTex, vec2<i32>(i32(base % pw), i32(base / pw)), 0).xyz;
-  let b1 = base + 1u;
-  let c1 = textureLoad(prevTriTex, vec2<i32>(i32(b1 % pw), i32(b1 / pw)), 0).xyz;
-  let b2 = base + 2u;
-  let c2 = textureLoad(prevTriTex, vec2<i32>(i32(b2 % pw), i32(b2 / pw)), 0).xyz;
+  let base = U.megaAccelOff.z + ti * 3u;
+  let c0 = bitcast<vec4<f32>>(accelBuf[base]).xyz;
+  let c1 = bitcast<vec4<f32>>(accelBuf[base + 1u]).xyz;
+  let c2 = bitcast<vec4<f32>>(accelBuf[base + 2u]).xyz;
   return mat3x3<f32>(c0, c1, c2);
 }
 
+fn loadCwbvhNode(idx: u32) -> CwbvhNode {
+  let b = U.megaAccelOff.x + idx * 5u;
+  return CwbvhNode(
+    accelBuf[b],
+    accelBuf[b + 1u],
+    accelBuf[b + 2u],
+    accelBuf[b + 3u],
+    accelBuf[b + 4u]
+  );
+}
+
+fn loadTriGeom(ti: u32) -> TriGeom {
+  let b = U.megaAccelOff.y + ti * 3u;
+  let v0 = accelBuf[b];
+  let v1 = accelBuf[b + 1u];
+  let v2 = accelBuf[b + 2u];
+  return TriGeom(
+    vec3<f32>(bitcast<f32>(v0.x), bitcast<f32>(v0.y), bitcast<f32>(v0.z)),
+    v0.w,
+    vec3<f32>(bitcast<f32>(v1.x), bitcast<f32>(v1.y), bitcast<f32>(v1.z)),
+    bitcast<f32>(v1.w),
+    vec3<f32>(bitcast<f32>(v2.x), bitcast<f32>(v2.y), bitcast<f32>(v2.z)),
+    bitcast<f32>(v2.w)
+  );
+}
+
 ${WGSL_RAY_OCT_LIB}
+`;
+
+export const WGSL_SCENE_ATTR_LIB = /* wgsl */ `
+fn unpackOctSnorm16(w: u32) -> vec3<f32> {
+  if (w == 0x80008000u) { return vec3<f32>(0.0); }
+  let o = unpack2x16snorm(w);
+  var nx = o.x;
+  var ny = o.y;
+  let nz = 1.0 - abs(nx) - abs(ny);
+  if (nz < 0.0) {
+    let t = -nz;
+    nx += select(t, -t, nx >= 0.0);
+    ny += select(t, -t, ny >= 0.0);
+  }
+  let l2 = nx * nx + ny * ny + nz * nz;
+  return select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(nx, ny, nz) * inverseSqrt(l2), l2 > 1e-12);
+}
+
+fn unpackTanOct15(w: u32) -> vec4<f32> {
+  if ((w & 0x80000000u) == 0u) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+  let ox = clamp((f32(w & 0x7FFFu) - 16383.0) / 16383.0, -1.0, 1.0);
+  let oy = clamp((f32((w >> 15u) & 0x7FFFu) - 16383.0) / 16383.0, -1.0, 1.0);
+  var nx = ox;
+  var ny = oy;
+  let nz = 1.0 - abs(nx) - abs(ny);
+  if (nz < 0.0) {
+    let t = -nz;
+    nx += select(t, -t, nx >= 0.0);
+    ny += select(t, -t, ny >= 0.0);
+  }
+  let l2 = nx * nx + ny * ny + nz * nz;
+  let tVec = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(nx, ny, nz) * inverseSqrt(l2), l2 > 1e-12);
+  let bs = select(-1.0, 1.0, (w & 0x40000000u) != 0u);
+  return vec4<f32>(tVec, bs);
+}
+
+fn loadTriAttr(ti: u32) -> TriAttr {
+  let b = U.megaAttrOff.x + ti * 4u;
+  let v0 = sceneAttrBuf[b];
+  let v1 = sceneAttrBuf[b + 1u];
+  let v2 = sceneAttrBuf[b + 2u];
+  let v3 = sceneAttrBuf[b + 3u];
+  let tanB = unpackTanOct15(v0.w);
+  let uv1_0 = unpack2x16float(v3.x);
+  let uv1_1 = unpack2x16float(v3.y);
+  let uv1_2 = unpack2x16float(v3.z);
+  return TriAttr(
+    unpackOctSnorm16(v0.x),
+    bitcast<f32>(v1.x),
+    unpackOctSnorm16(v0.y),
+    bitcast<f32>(v1.y),
+    unpackOctSnorm16(v0.z),
+    bitcast<f32>(v1.z),
+    tanB.xyz,
+    tanB.w,
+    bitcast<f32>(v1.w),
+    bitcast<f32>(v3.w),
+    bitcast<f32>(v2.w),
+    bitcast<f32>(v2.x),
+    vec4<f32>(uv1_0, uv1_1),
+    vec4<f32>(uv1_2, bitcast<f32>(v2.y), bitcast<f32>(v2.z))
+  );
+}
+
+fn loadTriArea(ti: u32) -> f32 {
+  return bitcast<f32>(sceneAttrBuf[U.megaAttrOff.x + ti * 4u + 3u].w);
+}
+
+fn loadMatVec4(idx: u32) -> vec4<f32> {
+  return bitcast<vec4<f32>>(sceneAttrBuf[U.megaAttrOff.y + idx]);
+}
 `;
 
 export const WGSL_BVH_TRAVERSAL_LIB = /* wgsl */ `
@@ -537,11 +808,11 @@ fn intersectBlas(
   rootIdx: u32, o: vec3<f32>, d: vec3<f32>, invD: vec3<f32>,
   best: ptr<function, HitInfo>, instIdx: u32, useDeformMotion: bool, tShut: f32
 ) {
-  let rb = cwbvhRootBounds(bvhNodes[rootIdx]);
+  let rb = cwbvhRootBounds(loadCwbvhNode(rootIdx));
   let rt = hitAabb(rb[0], rb[1], o, invD, (*best).t);
   if (rt >= 1e29) { return; }
-  var stackIdx: array<u32, 64>;
-  var stackT: array<f32, 64>;
+  var stackIdx: array<u32, 128>;
+  var stackT: array<f32, 128>;
   stackIdx[0] = rootIdx;
   stackT[0] = rt;
   var sp: i32 = 1;
@@ -549,7 +820,7 @@ fn intersectBlas(
   while (sp > 0) {
     sp -= 1;
     if (stackT[sp] >= (*best).t) { continue; }
-    let node = bvhNodes[stackIdx[sp]];
+    let node = loadCwbvhNode(stackIdx[sp]);
     let pOrigin = vec3<f32>(bitcast<f32>(node.w0.x), bitcast<f32>(node.w0.y), bitcast<f32>(node.w0.z));
     let scale = cwbvhScaleVec(node.w0.w);
     let childBase = node.w1.x;
@@ -583,7 +854,7 @@ fn intersectBlas(
         let start = primBase + (m & 31u);
         for (var i: u32 = 0u; i < cnt; i += 1u) {
           let ti = start + i;
-          let tg = triGeom[ti];
+          let tg = loadTriGeom(ti);
           var p0 = tg.p0;
           var e1 = tg.e1;
           var e2 = tg.e2;
@@ -634,7 +905,7 @@ fn intersectBlas(
       }
     }
     for (var i: i32 = 0; i < intN; i += 1) {
-      if (intT[i] < (*best).t && sp < 64) {
+      if (intT[i] < (*best).t && sp < 128) {
         stackIdx[sp] = intIdx[i];
         stackT[sp] = intT[i];
         sp += 1;
@@ -646,7 +917,7 @@ fn intersectBlas(
 fn intersectBvh(o: vec3<f32>, d: vec3<f32>, tmaxIn: f32, tShut: f32) -> HitInfo {
   var best = HitInfo(tmaxIn, 0.0, 0.0, 0xFFFFFFFFu, 0xFFFFFFFFu);
   if (U.miscF2.y < -0.5) { return best; }
-  let nNodes = arrayLength(&bvhNodes);
+  let nNodes = U.extra.y;
   if (nNodes == 0u) { return best; }
   let invD = safeInvDir(d);
   let useMotion = tShut > 1e-4;
@@ -655,11 +926,11 @@ fn intersectBvh(o: vec3<f32>, d: vec3<f32>, tmaxIn: f32, tShut: f32) -> HitInfo 
     return best;
   }
 
-  let rb = cwbvhRootBounds(bvhNodes[0]);
+  let rb = cwbvhRootBounds(loadCwbvhNode(0u));
   let rt = hitAabb(rb[0], rb[1], o, invD, best.t);
   if (rt >= 1e29) { return best; }
-  var stackIdx: array<u32, 64>;
-  var stackT: array<f32, 64>;
+  var stackIdx: array<u32, 128>;
+  var stackT: array<f32, 128>;
   stackIdx[0] = 0u;
   stackT[0] = rt;
   var sp: i32 = 1;
@@ -667,7 +938,7 @@ fn intersectBvh(o: vec3<f32>, d: vec3<f32>, tmaxIn: f32, tShut: f32) -> HitInfo 
   while (sp > 0) {
     sp -= 1;
     if (stackT[sp] >= best.t) { continue; }
-    let node = bvhNodes[stackIdx[sp]];
+    let node = loadCwbvhNode(stackIdx[sp]);
     let pOrigin = vec3<f32>(bitcast<f32>(node.w0.x), bitcast<f32>(node.w0.y), bitcast<f32>(node.w0.z));
     let scale = cwbvhScaleVec(node.w0.w);
     let childBase = node.w1.x;
@@ -736,7 +1007,7 @@ fn intersectBvh(o: vec3<f32>, d: vec3<f32>, tmaxIn: f32, tShut: f32) -> HitInfo 
       }
     }
     for (var i: i32 = 0; i < intN; i += 1) {
-      if (intT[i] < best.t && sp < 64) {
+      if (intT[i] < best.t && sp < 128) {
         stackIdx[sp] = intIdx[i];
         stackT[sp] = intT[i];
         sp += 1;
@@ -750,15 +1021,15 @@ fn occludedBlas(
   rootIdx: u32, o: vec3<f32>, d: vec3<f32>, invD: vec3<f32>,
   tmax: f32, useDeformMotion: bool, tShut: f32
 ) -> bool {
-  let rb = cwbvhRootBounds(bvhNodes[rootIdx]);
+  let rb = cwbvhRootBounds(loadCwbvhNode(rootIdx));
   if (hitAabb(rb[0], rb[1], o, invD, tmax) >= 1e29) { return false; }
-  var stack: array<u32, 64>;
+  var stack: array<u32, 128>;
   stack[0] = rootIdx;
   var sp: i32 = 1;
 
   while (sp > 0) {
     sp -= 1;
-    let node = bvhNodes[stack[sp]];
+    let node = loadCwbvhNode(stack[sp]);
     let pOrigin = vec3<f32>(bitcast<f32>(node.w0.x), bitcast<f32>(node.w0.y), bitcast<f32>(node.w0.z));
     let scale = cwbvhScaleVec(node.w0.w);
     let childBase = node.w1.x;
@@ -787,7 +1058,7 @@ fn occludedBlas(
         let start = primBase + (m & 31u);
         for (var i: u32 = 0u; i < cnt; i += 1u) {
           let ti = start + i;
-          let tg = triGeom[ti];
+          let tg = loadTriGeom(ti);
           var p0 = tg.p0;
           var e1 = tg.e1;
           var e2 = tg.e2;
@@ -812,7 +1083,7 @@ fn occludedBlas(
             return true;
           }
         }
-      } else if (sp < 64) {
+      } else if (sp < 128) {
         stack[sp] = childBase + (m & 7u);
         sp += 1;
       }
@@ -823,24 +1094,24 @@ fn occludedBlas(
 
 fn occludedBvh(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> bool {
   if (U.miscF2.y < -0.5) { return false; }
-  let nNodes = arrayLength(&bvhNodes);
+  let nNodes = U.extra.y;
   if (nNodes == 0u) { return false; }
   let invD = safeInvDir(d);
   let useMotion = tShut > 1e-4;
   if (U.miscF2.y < 0.5) {
     return occludedBlas(0u, o, d, invD, tmax, useMotion && U.extra.z != 0u, tShut);
   }
-  let rb = cwbvhRootBounds(bvhNodes[0]);
+  let rb = cwbvhRootBounds(loadCwbvhNode(0u));
   if (hitAabb(rb[0], rb[1], o, invD, tmax) >= 1e29) {
     return false;
   }
-  var stack: array<u32, 64>;
+  var stack: array<u32, 128>;
   stack[0] = 0u;
   var sp: i32 = 1;
 
   while (sp > 0) {
     sp -= 1;
-    let node = bvhNodes[stack[sp]];
+    let node = loadCwbvhNode(stack[sp]);
     let pOrigin = vec3<f32>(bitcast<f32>(node.w0.x), bitcast<f32>(node.w0.y), bitcast<f32>(node.w0.z));
     let scale = cwbvhScaleVec(node.w0.w);
     let childBase = node.w1.x;
@@ -882,7 +1153,7 @@ fn occludedBvh(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> bool {
             if (occludedBlas(blasRoot, lo, ld, linvD, tmax, false, tShut)) { return true; }
           }
         }
-      } else if (sp < 64) {
+      } else if (sp < 128) {
         stack[sp] = childBase + (m & 7u);
         sp += 1;
       }
@@ -897,10 +1168,11 @@ fn shadowTransmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> vec
   var ro = o;
   var remT = tmax;
   var tr = vec3<f32>(1.0);
-  for (var hop: u32 = 0u; hop < 6u; hop += 1u) {
+  for (var hop: u32 = 0u; hop < 16u; hop += 1u) {
+    if (max(tr.x, max(tr.y, tr.z)) < 1e-3) { return vec3<f32>(0.0); }
     let h = intersectBvh(ro, d, remT, tShut);
     if (h.tri == 0xFFFFFFFFu) { break; }
-    let tg = triGeom[h.tri];
+    let tg = loadTriGeom(h.tri);
     var matIdx = tg.mat;
     var instTint = vec3<f32>(1.0);
     var isWorldSpaceTri = true;
@@ -913,17 +1185,17 @@ fn shadowTransmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> vec
       instTint = loadInstTexel(h.inst, 7u).rgb;
     }
     let mb = matIdx * 14u;
-    let m0 = materials[mb];
-    let m2 = materials[mb + 2u];
-    let m7 = materials[mb + 7u];
-    let m11 = materials[mb + 11u];
+    let m0 = loadMatVec4(mb);
+    let m2 = loadMatVec4(mb + 2u);
+    let m7 = loadMatVec4(mb + 7u);
+    let m11 = loadMatVec4(mb + 11u);
     var base = m0.rgb * instTint;
     var opacity = clamp(m2.z, 0.0, 1.0);
     let alphaCutoff = clamp(m7.w, 0.0, 1.0);
     let vmFlags = vmMatFlags(matIdx);
     let needVmShadow = (vmFlags & 1u) != 0u || ((vmFlags & 32u) != 0u && clamp(m2.x, 0.0, 1.0) > 0.001);
     if (m2.w >= -0.5 || m11.x >= -0.5 || needVmShadow) {
-      let ta = triAttr[h.tri];
+      let ta = loadTriAttr(h.tri);
       let w0 = 1.0 - h.u - h.v;
       let uv = vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * h.u + vec2<f32>(ta.uv2x, ta.uv2y) * h.v;
       let uv1 = ta.uv1_01.xy * w0 + ta.uv1_01.zw * h.u + ta.uv1_2_vc12.xy * h.v;
@@ -978,135 +1250,7 @@ fn shadowTransmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> vec
 }
 `;
 
-export const WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB = /* wgsl */ `
-fn shadowTransmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> vec3<f32> {
-  var ro = o;
-  var remT = tmax;
-  var tr = vec3<f32>(1.0);
-  for (var hop: u32 = 0u; hop < 6u; hop += 1u) {
-    let h = intersectBvh(ro, d, remT, tShut);
-    if (h.tri == 0xFFFFFFFFu) { break; }
-    let tg = triGeom[h.tri];
-    var matIdx = tg.mat;
-    var instTint = vec3<f32>(1.0);
-    if (U.miscF2.y >= 0.5 && h.inst != 0xFFFFFFFFu) {
-      let iMeta = loadInstTexel(h.inst, 6u);
-      let matOv = bitcast<u32>(iMeta.z);
-      if (matOv != 0xFFFFFFFFu) { matIdx = matOv; }
-      instTint = loadInstTexel(h.inst, 7u).rgb;
-    }
-    let mb = matIdx * 14u;
-    let m0 = materials[mb];
-    let m2 = materials[mb + 2u];
-    let m7 = materials[mb + 7u];
-    let m11 = materials[mb + 11u];
-    var base = m0.rgb * instTint;
-    var opacity = clamp(m2.z, 0.0, 1.0);
-    let alphaCutoff = clamp(m7.w, 0.0, 1.0);
-    if (m2.w >= -0.5 || m11.x >= -0.5) {
-      let ta = triAttr[h.tri];
-      let w0 = 1.0 - h.u - h.v;
-      let uv = vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * h.u + vec2<f32>(ta.uv2x, ta.uv2y) * h.v;
-      let uv1 = ta.uv1_01.xy * w0 + ta.uv1_01.zw * h.u + ta.uv1_2_vc12.xy * h.v;
-      let texBase = sampleAtlas(m2.w, uv, uv1, vec2<f32>(0.0));
-      if (texBase.x >= 0.0) {
-        base = base * texBase.rgb;
-        opacity *= texBase.a;
-      }
-      let texAlp = sampleAtlas(m11.x, uv, uv1, vec2<f32>(0.0));
-      if (texAlp.x >= 0.0) {
-        opacity *= texAlp.g;
-      }
-    }
-    let isVmAlpha = (vmMatFlags(matIdx) & 1u) != 0u;
-    if (alphaCutoff > 0.0 && !isVmAlpha) {
-      opacity = select(1.0, 0.0, opacity < alphaCutoff);
-    }
-    if (isVmAlpha) {
-      opacity = min(opacity, 0.5);
-    }
-    let passTrans = clamp(m2.x, 0.0, 1.0) * (1.0 - clamp(m0.w, 0.0, 1.0));
-    if (opacity >= 0.999 && passTrans <= 0.001) {
-      return vec3<f32>(0.0);
-    }
-    let tint = vec3<f32>(1.0 - opacity) + base * (opacity * passTrans);
-    tr = tr * tint;
-    if (max(tr.x, max(tr.y, tr.z)) < 1e-3) {
-      return vec3<f32>(0.0);
-    }
-    let stepT = h.t + rayOriginEps(ro + d * h.t, max(U.miscF2.x, 1e-5)) * 2.0;
-    if (remT < 1e19) {
-      if (stepT >= remT) { break; }
-      remT -= stepT;
-    }
-    ro = ro + d * stepT;
-  }
-  return tr;
-}
-`;
-
-export const WGSL_SHADOW_TRANSMITTANCE_LEGACY_LIB = /* wgsl */ `
-fn shadowTransmittance(o: vec3<f32>, d: vec3<f32>, tmax: f32, tShut: f32) -> vec3<f32> {
-  var ro = o;
-  var remT = tmax;
-  var tr = vec3<f32>(1.0);
-  for (var hop: u32 = 0u; hop < 6u; hop += 1u) {
-    let h = intersectBvh(ro, d, remT, tShut);
-    if (h.tri == 0xFFFFFFFFu) { break; }
-    let tg = triGeom[h.tri];
-    var matIdx = tg.mat;
-    var instTint = vec3<f32>(1.0);
-    if (U.miscF2.y >= 0.5 && h.inst != 0xFFFFFFFFu) {
-      let iMeta = loadInstTexel(h.inst, 6u);
-      let matOv = bitcast<u32>(iMeta.z);
-      if (matOv != 0xFFFFFFFFu) { matIdx = matOv; }
-      instTint = loadInstTexel(h.inst, 7u).rgb;
-    }
-    let mb = matIdx * 14u;
-    let m0 = materials[mb];
-    let m2 = materials[mb + 2u];
-    let m7 = materials[mb + 7u];
-    let m11 = materials[mb + 11u];
-    var base = m0.rgb * instTint;
-    var opacity = clamp(m2.z, 0.0, 1.0);
-    let alphaCutoff = clamp(m7.w, 0.0, 1.0);
-    if (m2.w >= -0.5 || m11.x >= -0.5) {
-      let ta = triAttr[h.tri];
-      let w0 = 1.0 - h.u - h.v;
-      let uv = vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * h.u + vec2<f32>(ta.uv2x, ta.uv2y) * h.v;
-      let uv1 = ta.uv1_01.xy * w0 + ta.uv1_01.zw * h.u + ta.uv1_2_vc12.xy * h.v;
-      let texBase = sampleAtlas(m2.w, uv, uv1, vec2<f32>(0.0));
-      if (texBase.x >= 0.0) {
-        base = base * texBase.rgb;
-        opacity *= texBase.a;
-      }
-      let texAlp = sampleAtlas(m11.x, uv, uv1, vec2<f32>(0.0));
-      if (texAlp.x >= 0.0) {
-        opacity *= texAlp.g;
-      }
-    }
-    if (alphaCutoff > 0.0) {
-      opacity = select(1.0, 0.0, opacity < alphaCutoff);
-    }
-    let passTrans = clamp(m2.x, 0.0, 1.0) * (1.0 - clamp(m0.w, 0.0, 1.0));
-    if (opacity >= 0.999 && passTrans <= 0.001) {
-      return vec3<f32>(0.0);
-    }
-    let tint = vec3<f32>(1.0 - opacity) + base * (opacity * passTrans);
-    tr = tr * tint;
-    if (max(tr.x, max(tr.y, tr.z)) < 1e-3) {
-      return vec3<f32>(0.0);
-    }
-    let stepT = h.t + rayOriginEps(ro + d * h.t, max(U.miscF2.x, 1e-5)) * 2.0;
-    if (remT < 1e19) {
-      if (stepT >= remT) { break; }
-      remT -= stepT;
-    }
-    ro = ro + d * stepT;
-  }
-  return tr;
-}
-`;
+export const WGSL_SHADOW_TRANSMITTANCE_RESAMPLE_LIB = WGSL_SHADOW_TRANSMITTANCE_LIB;
 
 export const WGSL_PRINCIPLED_BSDF_LIB = /* wgsl */ `
 fn powerHeuristic(pa: f32, pb: f32) -> f32 {
@@ -1126,9 +1270,18 @@ fn buildBasis(n: vec3<f32>) -> mat2x3<f32> {
 
 // ─── Algorithm 3: Principled BSDF v2 (Heitz GGX VNDF + Multi-Scattering GGX + Clearcoat + Sheen) ───
 fn schlick(f0: vec3<f32>, c: f32) -> vec3<f32> {
+  if (max(f0.x, max(f0.y, f0.z)) <= 1e-6) { return vec3<f32>(0.0); }
   let m = clamp(1.0 - c, 0.0, 1.0);
   let m2 = m * m;
   return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
+}
+
+fn ggxSingleScatterAlbedo(nv: f32, alphaEff: f32) -> f32 {
+  let mu = clamp(nv, 0.0, 1.0);
+  let al = clamp(alphaEff, 0.0, 1.0);
+  let s = sqrt(mu);
+  let d = al * (0.1543 + 2.2989 * s - 2.7762 * mu + al * (0.3809 - 2.0986 * s + 4.2608 * mu));
+  return clamp(1.0 / (1.0 + max(d, 0.0) * 0.88), 0.30, 1.0);
 }
 
 fn schlickScalar(f0: f32, c: f32) -> f32 {
@@ -1230,6 +1383,7 @@ struct ShadeState {
   ao: f32,
   ps: f32,
   pCc: f32,
+  walkSssProb: f32,
 };
 
 fn buildShade(
@@ -1253,8 +1407,8 @@ fn buildShade(
   let nv = max(dot(n, v), 1e-4);
   let nvCc = max(dot(nCc, v), 1e-4);
 
-  // Turquin / Blender Principled BSDF v2 Multi-Scattering GGX energy compensation
-  let ess = clamp(1.0 / (1.0 + alphaEff * (1.35 + 0.85 * pow(max(0.0, 1.0 - nv), 1.5))), 0.28, 1.0);
+  // Multi-Scattering GGX energy compensation fitted to exact Smith-GGX directional albedo
+  let ess = ggxSingleScatterAlbedo(nv, alphaEff);
   let msComp = vec3<f32>(1.0) + f0 * ((1.0 / ess) - 1.0);
 
   let fCoat = clearcoat * schlickScalar(0.04, nvCc);
@@ -1266,7 +1420,7 @@ fn buildShade(
   let sumW = kdW + ksW + fCoat;
   let pCc = select(0.0, clamp(fCoat / sumW, 0.0, 0.7), sumW > 1e-5);
   let rem = 1.0 - pCc;
-  let ps = select(clamp(ksW / max(ksW + kdW, 1e-5), 0.05, 0.95) * rem, rem, kdW < 1e-4);
+  let ps = select(select(clamp(ksW / max(ksW + kdW, 1e-5), 0.05, 0.95) * rem, rem, kdW < 1e-4), 0.0, ksW <= 1e-6);
   let alphaCc = clamp(ccRough, 0.04, 1.0) * clamp(ccRough, 0.04, 1.0);
   let ccB = buildBasis(nCc);
   let useSame = dot(nCc, n) > 0.9999;
@@ -1276,8 +1430,106 @@ fn buildShade(
     n, t1, t2, nCc, t1Cc, t2Cc, base, f0, msComp, metal, ax, ay, alphaEff, a2,
     clearcoat, alphaCc, sheen, sheenRough, sheenColor, clamp(subsurfaceIn, 0.0, 1.0),
     clamp(irid, 0.0, 1.0), max(iridIor, 1.0), iridThick, clamp(aoFactor, 0.0, 1.0),
-    ps, pCc
+    ps, pCc, 0.0
   );
+}
+
+struct BsdfSplit {
+  diff: vec3<f32>,
+  spec: vec3<f32>,
+};
+
+struct DecoupledBsdfAlbedos {
+  diffAlb: vec3<f32>,
+  specAlb: vec3<f32>,
+  clearcoat: f32,
+};
+
+fn envBrdfApprox2(rough: f32, nv: f32) -> vec2<f32> {
+  let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+  let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let r = clamp(rough, 0.04, 1.0) * c0 + c1;
+  let a004 = min(r.x * r.x, exp2(-9.28 * clamp(nv, 0.0, 1.0))) * r.x + r.y;
+  return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+fn computeDecoupledBsdfAlbedos(sh: ShadeState, v: vec3<f32>, trans: f32, aoOrig: f32) -> DecoupledBsdfAlbedos {
+  let nv = max(dot(sh.n, v), 1e-4);
+  let nvCc = max(dot(sh.nCc, v), 1e-4);
+  let rEff = clamp(sqrt(max(sh.alphaEff, 1e-4)), 0.04, 1.0);
+  let dfg = envBrdfApprox2(rEff, nv);
+  let eSs = sh.f0 * dfg.x + vec3<f32>(dfg.y);
+  let eSpecBase = clamp(eSs * sh.msComp, vec3<f32>(0.0), vec3<f32>(1.0));
+
+  let fc = clamp(sh.clearcoat * schlickScalar(0.04, nvCc), 0.0, 0.99);
+  let coatTrans = 1.0 - fc;
+  let ccR = clamp(sqrt(max(sh.alphaCc, 1e-4)), 0.04, 1.0);
+  let dfgCc = envBrdfApprox2(ccR, nvCc);
+  let eCoat = clamp(sh.clearcoat * (0.04 * dfgCc.x + dfgCc.y), 0.0, 1.0);
+  let specAlb = clamp(coatTrans * eSpecBase + vec3<f32>(eCoat), vec3<f32>(0.0), vec3<f32>(1.0));
+
+  let kd = vec3<f32>(1.0) - schlick(sh.f0, nv);
+  let diffAlb = clamp(
+    sh.base * (1.0 - sh.metal) * (1.0 - clamp(trans, 0.0, 1.0)) * clamp(aoOrig, 0.0, 1.0) * kd * coatTrans,
+    vec3<f32>(0.0),
+    max(vec3<f32>(0.0), vec3<f32>(1.0) - specAlb)
+  );
+  return DecoupledBsdfAlbedos(diffAlb, specAlb, clamp(sh.clearcoat, 0.0, 1.0));
+}
+
+fn evalBsdfSplit(sh: ShadeState, v: vec3<f32>, l: vec3<f32>) -> BsdfSplit {
+  let nv = dot(sh.n, v);
+  let nl = dot(sh.n, l);
+  if (nv <= 1e-4 || nl <= 1e-4) {
+    if (sh.subsurface > 0.0 && nv > 1e-4 && nl > -0.5) {
+      let wrap = max((nl + 0.5) / 1.5, 0.0);
+      let kdSss = vec3<f32>(1.0) - schlick(sh.f0, nv);
+      return BsdfSplit(sh.base * kdSss * (sh.subsurface * (1.0 - sh.metal) * sh.ao * wrap * INV_PI), vec3<f32>(0.0));
+    }
+    return BsdfSplit(vec3<f32>(0.0), vec3<f32>(0.0));
+  }
+  let h = normalize(v + l);
+  let nh = max(dot(sh.n, h), 0.0);
+  let vh = max(dot(v, h), 0.0);
+  let vl = vec3<f32>(dot(v, sh.t1), dot(v, sh.t2), nv);
+  let ll = vec3<f32>(dot(l, sh.t1), dot(l, sh.t2), nl);
+  let hl = vec3<f32>(dot(h, sh.t1), dot(h, sh.t2), nh);
+  var f = schlick(sh.f0, vh);
+  if (sh.irid > 0.0) {
+    let iridCol = evalIridescence(vh, sh.iridIor, sh.iridThick);
+    f = mix(f, max(f, iridCol), sh.irid);
+  }
+  var spec = f * sh.msComp * (ggxDAniso(hl, sh.ax, sh.ay) * smithG1Aniso(vl, sh.ax, sh.ay) * smithG1Aniso(ll, sh.ax, sh.ay) / max(4.0 * nv * nl, 1e-5));
+  let kd = vec3<f32>(1.0) - schlick(sh.f0, nv);
+  let sssFront = 1.0 - sh.subsurface * (1.0 / 6.0);
+  var diff = sh.base * kd * ((1.0 - sh.metal) * sh.ao * sssFront * INV_PI);
+  if (sh.sheen > 0.0) {
+    let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
+    let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
+    let sv = charlieD(nh, sh.sheenRough) / max(4.0 * (nl + nv - nl * nv), 0.1);
+    diff = diff * sheenAtten + sh.sheenColor * (sh.sheen * sv);
+  }
+  if (sh.clearcoat > 0.0) {
+    let nvCc = dot(sh.nCc, v);
+    let nlCc = dot(sh.nCc, l);
+    if (nvCc > 1e-4 && nlCc > 1e-4) {
+      let nhCc = max(dot(sh.nCc, h), 0.0);
+      let fc = sh.clearcoat * schlickScalar(0.04, vh);
+      let hlCc = vec3<f32>(dot(h, sh.t1Cc), dot(h, sh.t2Cc), nhCc);
+      let vlCc = vec3<f32>(dot(v, sh.t1Cc), dot(v, sh.t2Cc), nvCc);
+      let llCc = vec3<f32>(dot(l, sh.t1Cc), dot(l, sh.t2Cc), nlCc);
+      let coat = ggxDAniso(hlCc, sh.alphaCc, sh.alphaCc) * smithG1Aniso(vlCc, sh.alphaCc, sh.alphaCc) * smithG1Aniso(llCc, sh.alphaCc, sh.alphaCc) / max(4.0 * nvCc * nlCc, 1e-5);
+      let ccRatio = min(nlCc / max(nl, 0.05), 4.0);
+      let cAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, nvCc);
+      diff = diff * cAtten;
+      spec = spec * cAtten + vec3<f32>(fc * coat * ccRatio);
+    } else {
+      let cAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, nv);
+      diff = diff * cAtten;
+      spec = spec * cAtten;
+    }
+  }
+  return BsdfSplit(diff, spec);
 }
 
 fn evalBsdf(sh: ShadeState, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
@@ -1341,7 +1593,7 @@ fn evalBsdfPdf(sh: ShadeState, v: vec3<f32>, l: vec3<f32>) -> f32 {
   let vl = vec3<f32>(dot(v, sh.t1), dot(v, sh.t2), nv);
   let hl = vec3<f32>(dot(h, sh.t1), dot(h, sh.t2), nh);
   let specPdf = ggxDAniso(hl, sh.ax, sh.ay) * smithG1Aniso(vl, sh.ax, sh.ay) / max(4.0 * nv, 1e-5);
-  var p = sh.ps * specPdf + max(1.0 - sh.ps - sh.pCc, 0.0) * nl * INV_PI;
+  var p = sh.ps * specPdf + max(1.0 - sh.ps - sh.pCc, 0.0) * (1.0 - clamp(sh.walkSssProb, 0.0, 0.999)) * nl * INV_PI;
   if (sh.pCc > 0.0) {
     let nvCc = dot(sh.nCc, v);
     let nlCc = dot(sh.nCc, l);
@@ -1365,8 +1617,7 @@ struct LightBvhSample {
 };
 
 fn loadLightTexel(idx: u32) -> vec4<f32> {
-  let lw = max(1u, U.extra.y);
-  return textureLoad(emissiveTex, vec2<i32>(i32(idx % lw), i32(idx / lw)), 0);
+  return bitcast<vec4<f32>>(lightTreeBuf[U.megaLightOff.y + idx]);
 }
 
 fn cosSubClamped(cosA: f32, sinA: f32, cosB: f32, sinB: f32) -> f32 {
@@ -1587,5 +1838,343 @@ fn evalEmissiveLightBvhPdf(emEntryIdx: u32, pt: vec3<f32>, n: vec3<f32>, hasSss:
     return (pmf * leafRelPmf) / max(area, 1e-9);
   }
   return 0.0;
+}
+`;
+
+export const WGSL_SHADOW_TERMINATOR_LIB = /* wgsl */ `
+fn shadowTerminatorFactor(ng: vec3<f32>, ns: vec3<f32>, wi: vec3<f32>) -> f32 {
+  let cosNgNs = clamp(dot(ng, ns), 1e-4, 1.0);
+  let cosNgWi = max(dot(ng, wi), 0.0);
+  let cosNsWi = dot(ns, wi);
+  let d = clamp(cosNgWi / max(max(cosNsWi, 1e-6) * cosNgNs, 1e-6), 0.0, 1.0);
+  let g = select(0.0, -d * d + 2.0 * d, cosNsWi > 0.0);
+  return select(g, 1.0, cosNgNs >= 0.9999 && cosNsWi > 0.0 && cosNgWi > 0.0);
+}
+
+fn shadowTerminatorOffset(
+  pt: vec3<f32>, ng: vec3<f32>,
+  p0W: vec3<f32>, p1W: vec3<f32>, p2W: vec3<f32>,
+  n0W: vec3<f32>, n1W: vec3<f32>, n2W: vec3<f32>,
+  w0: f32, u: f32, v: f32
+) -> vec3<f32> {
+  let c0 = max(-dot(pt - p0W, n0W), 0.0) * (w0 * 0.5);
+  let c1 = max(-dot(pt - p1W, n1W), 0.0) * (u * 0.5);
+  let c2 = max(-dot(pt - p2W, n2W), 0.0) * (v * 0.5);
+  let off = n0W * c0 + n1W * c1 + n2W * c2;
+  return select(vec3<f32>(0.0), off, dot(off, ng) > 0.0);
+}
+`;
+
+export const WGSL_SSS_MATH_LIB = /* wgsl */ `
+fn sssBuildBasis(n: vec3<f32>) -> mat2x3<f32> {
+  let signVal = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (signVal + n.z);
+  let b = n.x * n.y * a;
+  let t1 = vec3<f32>(1.0 + signVal * n.x * n.x * a, signVal * b, -signVal * n.x);
+  let t2 = vec3<f32>(b, signVal + n.y * n.y * a, -n.y);
+  return mat2x3<f32>(t1, t2);
+}
+
+fn sssChiangSingleScatter(aIn: f32, g: f32) -> f32 {
+  let a = clamp(aIn, 0.0, 0.9999);
+  let disc = max(0.0, 9.59217 + 41.6808 * a + 17.7126 * a * a);
+  let s = max(0.0, 4.09712 + 4.20863 * a - sqrt(disc));
+  let alphaIso = clamp(1.0 - s * s, 0.0, 0.9999);
+  if (abs(g) <= 1e-5) { return min(0.9995, alphaIso); }
+  let denom = max(1e-4, 1.0 - g * (1.0 - alphaIso));
+  return clamp(alphaIso / denom, 0.0, 0.9995);
+}
+
+fn sssChiangAlbedoVec(base: vec3<f32>, gIn: f32) -> vec3<f32> {
+  let g = clamp(gIn, -0.85, 0.85);
+  return vec3<f32>(
+    sssChiangSingleScatter(base.x, g),
+    sssChiangSingleScatter(base.y, g),
+    sssChiangSingleScatter(base.z, g)
+  );
+}
+
+fn sssSampleHenyeyGreenstein(dirIn: vec3<f32>, gIn: f32, u: vec2<f32>) -> vec3<f32> {
+  let g = clamp(gIn, -0.85, 0.85);
+  var cosTheta: f32 = 0.0;
+  if (abs(g) < 1e-4) {
+    cosTheta = 1.0 - 2.0 * u.x;
+  } else {
+    let sqrTerm = (1.0 - g * g) / max(1.0 - g + 2.0 * g * u.x, 1e-6);
+    cosTheta = (1.0 + g * g - sqrTerm * sqrTerm) / (2.0 * g);
+  }
+  let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+  let phi = TWO_PI * u.y;
+  let b = sssBuildBasis(dirIn);
+  return normalize(b[0] * (sinTheta * cos(phi)) + b[1] * (sinTheta * sin(phi)) + dirIn * cosTheta);
+}
+
+fn sssResolveHitMat(h: HitInfo) -> u32 {
+  var mIdx = loadTriGeom(h.tri).mat;
+  if (U.miscF2.y >= 0.5 && h.inst != 0xFFFFFFFFu) {
+    let iMeta = loadInstTexel(h.inst, 6u);
+    let matOv = bitcast<u32>(iMeta.z);
+    if (matOv != 0xFFFFFFFFu) { mIdx = matOv; }
+  }
+  return mIdx;
+}
+`;
+
+export const WGSL_RANDOM_WALK_SSS_LIB = /* wgsl */ `
+${WGSL_SSS_MATH_LIB}
+
+struct SssWalkResult {
+  throughput: vec3<f32>,
+  hit: HitInfo,
+  prevPt: vec3<f32>,
+  stepDir: vec3<f32>,
+  exitKind: u32, // 0u = absorbed/missed, 1u = closed boundary exit, 2u = thin open sheet exit
+};
+
+fn runRandomWalkSss(
+  entryPt: vec3<f32>, entryNg: vec3<f32>, entryMat: u32,
+  baseAlbedo: vec3<f32>, sssRadius: vec3<f32>, sssScale: f32, sssAniso: f32,
+  tShut: f32, q: ptr<function, QmcSampler>
+) -> SssWalkResult {
+  var out = SssWalkResult(
+    vec3<f32>(0.0),
+    HitInfo(1e20, 0.0, 0.0, 0xFFFFFFFFu, 0xFFFFFFFFu),
+    entryPt, -entryNg, 0u
+  );
+  let maxAbsP = max(abs(entryPt.x), max(abs(entryPt.y), abs(entryPt.z)));
+  let eps = max(max(U.miscF2.x, 1e-5), maxAbsP * 2e-6);
+  let g = clamp(sssAniso, -0.85, 0.85);
+  let scale = max(sssScale, 1e-4);
+  let rad = max(sssRadius * scale, vec3<f32>(1e-4));
+  let alpha = sssChiangAlbedoVec(baseAlbedo, g);
+  let sigmaT = vec3<f32>(1.0) / max(rad * (vec3<f32>(1.0) - g * alpha), vec3<f32>(1e-4));
+  let sigmaS = alpha * sigmaT;
+
+  let inN = -entryNg;
+  let bIn = sssBuildBasis(inN);
+  let uInit = qmc2D(q);
+  let rCos = sqrt(uInit.x);
+  let phi0 = TWO_PI * uInit.y;
+  var dir = normalize(bIn[0] * (rCos * cos(phi0)) + bIn[1] * (rCos * sin(phi0)) + inN * sqrt(max(0.0, 1.0 - uInit.x)));
+  var p = entryPt - entryNg * (eps * 3.0);
+  var thrWalk = vec3<f32>(1.0);
+  let maxWalkSteps = select(24u, 16u, U.dims.w < 3u);
+  var step: u32 = 0u;
+
+  while (step < maxWalkSteps) {
+    let h = intersectBvh(p, dir, 1e20, tShut);
+    if (step == 0u && (h.tri == 0xFFFFFFFFu || sssResolveHitMat(h) != entryMat)) {
+      // O(1) thin open-sheet detection (flower petals, leaves, paper): front backscatter + back thin transmission
+      let pTransmit = clamp(0.5 + 0.35 * g, 0.15, 0.85);
+      if (qmc1D(q) < pTransmit) {
+        let sigmaA = max((vec3<f32>(1.0) - alpha) * sigmaT, vec3<f32>(0.0));
+        out.throughput = clamp(baseAlbedo, vec3<f32>(0.0), vec3<f32>(1.0)) * exp(-sigmaA * 0.005);
+        out.stepDir = inN;
+      } else {
+        out.throughput = clamp(baseAlbedo, vec3<f32>(0.0), vec3<f32>(1.0));
+        out.stepDir = entryNg;
+      }
+      out.prevPt = entryPt;
+      out.exitKind = 2u;
+      return out;
+    }
+    if (h.tri == 0xFFFFFFFFu) {
+      return out;
+    }
+
+    var pChan = max(thrWalk, vec3<f32>(1e-4));
+    pChan = pChan / (pChan.x + pChan.y + pChan.z);
+    let uChan = qmc1D(q);
+    var sigTc = sigmaT.z;
+    if (uChan < pChan.x) { sigTc = sigmaT.x; }
+    else if (uChan < pChan.x + pChan.y) { sigTc = sigmaT.y; }
+
+    let uDist = clamp(qmc1D(q), 0.0, 0.999999);
+    let tVol = -log(max(1.0 - uDist, 1e-7)) / max(sigTc, 1e-4);
+
+    if (h.t <= tVol) {
+      if (sssResolveHitMat(h) != entryMat) {
+        return out;
+      }
+      let tr = exp(-sigmaT * h.t);
+      let pdfExit = max(dot(pChan, tr), 1e-12);
+      thrWalk = min(thrWalk * (tr / pdfExit), vec3<f32>(16.0));
+      if (step == 0u) {
+        thrWalk = thrWalk * clamp(baseAlbedo, vec3<f32>(0.0), vec3<f32>(1.0));
+      }
+      out.throughput = thrWalk;
+      out.hit = h;
+      out.prevPt = p;
+      out.stepDir = dir;
+      out.exitKind = 1u;
+      return out;
+    }
+
+    let tr = exp(-sigmaT * tVol);
+    let pdfScatter = max(dot(pChan, sigmaT * tr), 1e-12);
+    thrWalk = min(thrWalk * ((sigmaS * tr) / pdfScatter), vec3<f32>(16.0));
+    p = p + dir * tVol;
+
+    if (step >= 4u) {
+      let rrProb = clamp(max(thrWalk.x, max(thrWalk.y, thrWalk.z)), 0.05, 0.95);
+      if (qmc1D(q) > rrProb) {
+        return out;
+      }
+      thrWalk = min(thrWalk / rrProb, vec3<f32>(16.0));
+    }
+
+    let uHg = qmc2D(q);
+    dir = sssSampleHenyeyGreenstein(dir, g, uHg);
+    step += 1u;
+  }
+
+  return out;
+}
+`;
+
+export const WGSL_VOLUME_LIB = /* wgsl */ `
+struct VolumeUniforms {
+  p0: vec4<f32>, // density, anisotropy, maxDist, heightFalloff
+  p1: vec4<f32>, // albedo.rgb, baseHeight
+  p2: vec4<f32>, // emission.rgb, noiseAmount
+  p3: vec4<f32>, // boundsMin.xyz, noiseScale
+  p4: vec4<f32>, // boundsMax.xyz, hasBounds
+  p5: vec4<f32>,
+  p6: vec4<f32>,
+};
+
+fn volPhaseHG(cosTheta: f32, gIn: f32) -> f32 {
+  let g = clamp(gIn, -0.85, 0.85);
+  let c = clamp(cosTheta, -1.0, 1.0);
+  let denom = max(1e-5, 1.0 + g * g - 2.0 * g * c);
+  return (1.0 - g * g) / (4.0 * PI * denom * sqrt(denom));
+}
+
+fn volHash3(ip: vec3<i32>) -> f32 {
+  var h = u32(ip.x) * 374761393u + u32(ip.y) * 668265263u + u32(ip.z) * 2147483647u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+fn volNoise3(p: vec3<f32>) -> f32 {
+  let pf = floor(p);
+  let ip = vec3<i32>(i32(pf.x), i32(pf.y), i32(pf.z));
+  let f = p - pf;
+  let u = f * f * (vec3<f32>(3.0) - 2.0 * f);
+  let n000 = volHash3(ip);
+  let n100 = volHash3(ip + vec3<i32>(1, 0, 0));
+  let n010 = volHash3(ip + vec3<i32>(0, 1, 0));
+  let n110 = volHash3(ip + vec3<i32>(1, 1, 0));
+  let n001 = volHash3(ip + vec3<i32>(0, 0, 1));
+  let n101 = volHash3(ip + vec3<i32>(1, 0, 1));
+  let n011 = volHash3(ip + vec3<i32>(0, 1, 1));
+  let n111 = volHash3(ip + vec3<i32>(1, 1, 1));
+  let nx00 = mix(n000, n100, u.x);
+  let nx10 = mix(n010, n110, u.x);
+  let nx01 = mix(n001, n101, u.x);
+  let nx11 = mix(n011, n111, u.x);
+  return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn volFbm3(p: vec3<f32>) -> f32 {
+  let n1 = volNoise3(p);
+  let n2 = volNoise3(p * 2.07 + vec3<f32>(13.7, -5.3, 7.1));
+  let n3 = volNoise3(p * 4.19 + vec3<f32>(-21.1, 11.4, -9.8));
+  return 0.55 * n1 + 0.30 * n2 + 0.15 * n3;
+}
+
+fn volEvalDensity(p: vec3<f32>) -> f32 {
+  let maj = max(volU.p0.x, 0.0);
+  if (maj <= 1e-6) { return 0.0; }
+  let falloff = max(volU.p0.w, 0.0);
+  let baseH = volU.p1.w;
+  let hMod = select(1.0, exp(-falloff * max(0.0, p.y - baseH)), falloff > 0.0);
+  let noiseAmt = clamp(volU.p2.w, 0.0, 1.0);
+  var noiseMod: f32 = 1.0;
+  if (noiseAmt > 1e-4) {
+    let sc = max(volU.p3.w, 0.01);
+    let fbm = volFbm3(p * sc);
+    let shaped = smoothstep(0.18, 0.82, fbm);
+    noiseMod = mix(1.0, shaped, noiseAmt);
+  }
+  return clamp(maj * hMod * noiseMod, 0.0, maj);
+}
+
+fn volIntersectDomain(ro: vec3<f32>, rd: vec3<f32>, tMax: f32) -> vec2<f32> {
+  let capT = min(tMax, max(volU.p0.z, 0.1));
+  if (volU.p4.w < 0.5) {
+    return vec2<f32>(0.0, max(0.0, capT));
+  }
+  let safeRd = vec3<f32>(
+    select(rd.x, select(1e-8, -1e-8, rd.x < 0.0), abs(rd.x) < 1e-8),
+    select(rd.y, select(1e-8, -1e-8, rd.y < 0.0), abs(rd.y) < 1e-8),
+    select(rd.z, select(1e-8, -1e-8, rd.z < 0.0), abs(rd.z) < 1e-8)
+  );
+  let invD = 1.0 / safeRd;
+  let t0 = (volU.p3.xyz - ro) * invD;
+  let t1 = (volU.p4.xyz - ro) * invD;
+  let tSm = min(t0, t1);
+  let tBg = max(t0, t1);
+  let tNear = max(0.0, max(tSm.x, max(tSm.y, tSm.z)));
+  let tFar = min(capT, min(tBg.x, min(tBg.y, tBg.z)));
+  return vec2<f32>(tNear, tFar);
+}
+
+fn volShadowTransmittance(o: vec3<f32>, d: vec3<f32>, tLight: f32, tShut: f32, q: ptr<function, QmcSampler>) -> f32 {
+  let tRay = select(tLight * 0.998, 1e19, tLight >= 1e19);
+  let h = intersectBvh(o, d, tRay, tShut);
+  if (h.tri != 0xFFFFFFFFu) {
+    return 0.0;
+  }
+  let seg = volIntersectDomain(o, d, min(tLight, max(volU.p0.z, 0.1)));
+  if (seg.y <= seg.x + 1e-5) { return 1.0; }
+  let maj = max(volU.p0.x, 0.0);
+  if (maj <= 1e-6) { return 1.0; }
+  if (volU.p0.w <= 1e-5 && volU.p2.w <= 1e-4) {
+    return exp(-maj * (seg.y - seg.x));
+  }
+  var t = seg.x;
+  var tr: f32 = 1.0;
+  var st: u32 = 0u;
+  while (st < 32u) {
+    let dt = -log(max(1.0 - qmc1D(q), 1e-7)) / maj;
+    t += dt;
+    if (t >= seg.y) { break; }
+    let dLoc = volEvalDensity(o + d * t);
+    tr *= clamp(1.0 - dLoc / maj, 0.0, 1.0);
+    if (tr < 1e-4) { return 0.0; }
+    st += 1u;
+  }
+  if (t < seg.y) {
+    tr *= exp(-maj * (seg.y - t) * 0.5);
+  }
+  return tr;
+}
+`;
+
+/** Shared primary AOV packing: packs normal (f16x3) + object motion delta (f16x3) into 1 vec4<f32>. */
+export const WGSL_AOV_PACK_LIB = /* wgsl */ `
+fn packAovNormalMotion(n: vec3<f32>, delta: vec3<f32>) -> vec4<f32> {
+  let nc = clamp(n, vec3<f32>(-1.0), vec3<f32>(1.0));
+  let dc = clamp(delta, vec3<f32>(-65000.0), vec3<f32>(65000.0));
+  return vec4<f32>(
+    bitcast<f32>(pack2x16float(nc.xy)),
+    bitcast<f32>(pack2x16float(vec2<f32>(nc.z, dc.x))),
+    bitcast<f32>(pack2x16float(dc.yz)),
+    1.0
+  );
+}
+
+fn unpackAovNormal(a1: vec4<f32>) -> vec3<f32> {
+  let u0 = unpack2x16float(bitcast<u32>(a1.x));
+  let u1 = unpack2x16float(bitcast<u32>(a1.y));
+  return vec3<f32>(u0.x, u0.y, u1.x);
+}
+
+fn unpackAovMotion(a1: vec4<f32>) -> vec3<f32> {
+  let u1 = unpack2x16float(bitcast<u32>(a1.y));
+  let u2 = unpack2x16float(bitcast<u32>(a1.z));
+  return vec3<f32>(u1.y, u2.x, u2.y);
 }
 `;

@@ -14,6 +14,7 @@
  *     and strict isolated Worker CSP on `/assets/*-exec-worker-*.js`).
  */
 
+import shipPolicy from '../assets/asset-ship-policy.json' with { type: 'json' };
 import { handleCloudBff } from './cloud-bff.js';
 import { handleBridgeRoute, handleMcpEndpoint } from './mcp-endpoint.js';
 export { StudioBridgeHub } from './bridge-do.js';
@@ -39,6 +40,10 @@ const CONTENT_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.xml': 'application/xml; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -133,12 +138,122 @@ function applySecurityHeaders(response, pathname, env) {
     if (pathname === '/' || pathname.endsWith('.html') || pathname.endsWith('.htm')) {
       headers.set('Content-Security-Policy', buildHtmlCsp(pathname, env));
       headers.set('Cache-Control', 'no-cache');
+    } else if (pathname === '/sitemap.xml') {
+      headers.set('Content-Type', 'application/xml; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+    } else if (pathname === '/robots.txt') {
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
+    } else if (pathname === '/manifest.webmanifest') {
+      headers.set('Content-Type', 'application/manifest+json; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600');
     } else if (pathname.startsWith('/assets/')) {
       headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     }
   }
 
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function escapeHtmlAttr(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function resolveEffectiveOrigin(requestUrl, env) {
+  const configured = String(env?.PUBLIC_SITE_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  const host = String(requestUrl?.hostname || '').toLowerCase();
+  if (host && host !== 'localhost' && host !== '127.0.0.1' && host !== 'hunger.id.vn') {
+    return requestUrl.origin;
+  }
+  return 'https://hunger.id.vn';
+}
+
+async function applyDynamicSeo(response, requestUrl, pathname, env) {
+  if (!response || response.status !== 200) return response;
+
+  const isEmbed = isEmbedPath(pathname);
+  const hasGlb = isEmbed && requestUrl.searchParams.has('glb');
+  const headers = new Headers(response.headers);
+
+  if (isEmbed && !hasGlb) {
+    headers.set('X-Robots-Tag', 'noindex, nofollow');
+  }
+
+  const isSeoTextFile = pathname === '/robots.txt' || pathname === '/sitemap.xml';
+  const ctype = (headers.get('Content-Type') || '').toLowerCase();
+  const isHtmlCandidate =
+    ctype.includes('text/html') ||
+    pathname === '/' ||
+    pathname.endsWith('.html') ||
+    pathname.endsWith('.htm') ||
+    isEmbed ||
+    LANDING_PATHS.has(pathname);
+
+  if (!response.body || (!isSeoTextFile && !isHtmlCandidate)) {
+    return isEmbed && !hasGlb
+      ? new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+      : response;
+  }
+
+  const bodyText = await response.text();
+  const headPrefix = bodyText.trimStart().slice(0, 64).toLowerCase();
+  const isRealHtml = headPrefix.startsWith('<!doctype') || headPrefix.startsWith('<html');
+
+  if (!isRealHtml && !isSeoTextFile) {
+    return new Response(bodyText, { status: response.status, statusText: response.statusText, headers });
+  }
+
+  const effectiveOrigin = resolveEffectiveOrigin(requestUrl, env);
+  const needsOriginRewrite =
+    effectiveOrigin !== 'https://hunger.id.vn' && bodyText.includes('https://hunger.id.vn');
+  const needsEmbedMeta = isRealHtml && hasGlb;
+
+  if (!needsOriginRewrite && !needsEmbedMeta) {
+    return new Response(bodyText, { status: response.status, statusText: response.statusText, headers });
+  }
+
+  let updated = bodyText;
+  if (needsEmbedMeta) {
+    const rawTitle = (requestUrl.searchParams.get('title') || '').trim();
+    const safeTitle = escapeHtmlAttr(rawTitle || 'Interactive 3D Model — Hunger 3D Studio');
+    const safeDesc = escapeHtmlAttr(
+      'Inspect and animate this interactive 3D GLB model directly in your browser with Hunger 3D Studio.'
+    );
+    const safeUrl = escapeHtmlAttr(requestUrl.toString());
+    const safeImage = escapeHtmlAttr(`${effectiveOrigin}/assets/brand/hunger-og-1200x630.png`);
+    updated = updated.replace(/content=(["'])noindex\s*,\s*nofollow\1/gi, 'content="index,follow"');
+    headers.delete('X-Robots-Tag');
+
+    if (!/property=["']og:title["']/i.test(updated)) {
+      const ogTags =
+        `\n  <meta property="og:type" content="website">` +
+        `\n  <meta property="og:site_name" content="Hunger 3D Studio">` +
+        `\n  <meta property="og:title" content="${safeTitle}">` +
+        `\n  <meta property="og:description" content="${safeDesc}">` +
+        `\n  <meta property="og:image" content="${safeImage}">` +
+        `\n  <meta property="og:image:width" content="1200">` +
+        `\n  <meta property="og:image:height" content="630">` +
+        `\n  <meta property="og:url" content="${safeUrl}">`;
+      if (/<\/head>/i.test(updated)) {
+        updated = updated.replace(/<\/head>/i, `${ogTags}\n</head>`);
+      } else {
+        updated = `${ogTags}\n${updated}`;
+      }
+    }
+  }
+
+  if (needsOriginRewrite) {
+    updated = updated.replaceAll('https://hunger.id.vn', effectiveOrigin);
+  }
+
+  headers.delete('Content-Length');
+  headers.delete('ETag');
+  return new Response(updated, { status: response.status, statusText: response.statusText, headers });
 }
 
 function parseSingleRange(rangeHeader, totalSize) {
@@ -172,6 +287,8 @@ async function serveFromR2(request, env, pathname) {
   const key = normalizeR2Key(pathname);
   if (!key) return new Response('Bad Request', { status: 400 });
 
+  // A stale or manually uploaded bucket object is not a release asset.
+  if (!Object.hasOwn(shipPolicy.runtimeSha256, key)) return null;
   const rangeHeader = request.headers.get('Range');
   let object;
   let rangeInfo = null;
@@ -285,10 +402,10 @@ export default {
       if (landingResp.status === 404 || (landingResp.status >= 300 && landingResp.status < 400)) {
         landingResp = await env.ASSETS.fetch(new Request(new URL('/motion.html', url.origin).toString(), request));
       }
-      return applySecurityHeaders(landingResp, '/motion.html', env);
+      return applyDynamicSeo(applySecurityHeaders(landingResp, '/motion.html', env), url, '/motion.html', env);
     }
     const assetResponse = await env.ASSETS.fetch(request);
-    return applySecurityHeaders(assetResponse, pathname, env);
+    return applyDynamicSeo(applySecurityHeaders(assetResponse, pathname, env), url, pathname, env);
   },
 };
 
@@ -299,4 +416,6 @@ export const __cloudflareWorkerInternals = {
   parseSingleRange,
   buildHtmlCsp,
   applySecurityHeaders,
+  applyDynamicSeo,
+  resolveEffectiveOrigin,
 };

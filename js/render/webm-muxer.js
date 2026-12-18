@@ -158,6 +158,9 @@ export class WebMMuxer {
       width: Math.max(2, Math.round(v.width || 1280)),
       height: Math.max(2, Math.round(v.height || 720)),
       fps: Math.max(1, Number(v.fps) || 30),
+      colorSpace: v.colorSpace === undefined
+        ? { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false }
+        : v.colorSpace,
     };
 
     this.audio = options.audio ? {
@@ -267,16 +270,30 @@ export class WebMMuxer {
 
     // 3. Tracks
     const trackEntries = [];
+    const cs = this.video.colorSpace;
+    const videoMeta = [
+      ebmlUint(0xb0, this.video.width), // PixelWidth
+      ebmlUint(0xba, this.video.height), // PixelHeight
+    ];
+    if (cs && typeof cs === 'object' && (cs.matrix || cs.transfer || cs.primaries || cs.fullRange !== undefined)) {
+      const matrixId = cs.matrix === 'rgb' ? 0 : (cs.matrix === 'smpte170m' ? 6 : (cs.matrix === 'bt470bg' ? 5 : 1));
+      const transferId = cs.transfer === 'iec61966-2-1' ? 13 : (cs.transfer === 'smpte170m' ? 6 : 1);
+      const primariesId = cs.primaries === 'smpte170m' ? 6 : (cs.primaries === 'bt470bg' ? 5 : 1);
+      videoMeta.push(ebmlElement(0x55b0, [
+        ebmlUint(0x55b1, matrixId), // MatrixCoefficients: 1=BT.709, 5=BT.470BG, 6=BT.601
+        ebmlUint(0x55b2, 8), // BitsPerChannel
+        ebmlUint(0x55b9, cs.fullRange ? 2 : 1), // Range: 1=limited, 2=full
+        ebmlUint(0x55ba, transferId), // TransferCharacteristics: 1=BT.709, 6=SMPTE170M, 13=sRGB
+        ebmlUint(0x55bb, primariesId), // Primaries: 1=BT.709, 5=BT.470BG, 6=SMPTE170M
+      ]));
+    }
     const videoTrack = ebmlElement(0xae, [
       ebmlUint(0xd7, 1), // TrackNumber
       ebmlUint(0x73c5, 1), // TrackUID
       ebmlUint(0x83, 1), // TrackType = video
       ebmlString(0x86, this.video.codecId), // CodecID
       ebmlUint(0x23e383, Math.round(1_000_000_000 / this.video.fps)), // DefaultDuration (ns)
-      ebmlElement(0xe0, [
-        ebmlUint(0xb0, this.video.width), // PixelWidth
-        ebmlUint(0xba, this.video.height), // PixelHeight
-      ]),
+      ebmlElement(0xe0, videoMeta),
     ]);
     trackEntries.push(videoTrack);
 
@@ -361,4 +378,118 @@ export class WebMMuxer {
   get buffer() {
     return this._buffer;
   }
+}
+
+function readEbmlVintId(bytes, offset) {
+  if (offset >= bytes.length) return null;
+  const first = bytes[offset];
+  if (first === 0) return null;
+  let len = 1;
+  let mask = 0x80;
+  while (len <= 4 && !(first & mask)) {
+    len++;
+    mask >>= 1;
+  }
+  if (len > 4 || offset + len > bytes.length) return null;
+  let id = 0;
+  for (let i = 0; i < len; i++) id = (id * 256) + bytes[offset + i];
+  return { id, len };
+}
+
+function readEbmlVintSize(bytes, offset) {
+  if (offset >= bytes.length) return null;
+  const first = bytes[offset];
+  if (first === 0) return null;
+  let len = 1;
+  let mask = 0x80;
+  while (len <= 8 && !(first & mask)) {
+    len++;
+    mask >>= 1;
+  }
+  if (len > 8 || offset + len > bytes.length) return null;
+  let value = first & (mask - 1);
+  let allOnes = value === (mask - 1);
+  for (let i = 1; i < len; i++) {
+    const b = bytes[offset + i];
+    if (b !== 0xff) allOnes = false;
+    value = (value * 256) + b;
+  }
+  return { size: allOnes ? null : value, len, unknown: allOnes };
+}
+
+function readEbmlUint(bytes, start, end) {
+  let v = 0;
+  for (let i = start; i < end; i++) v = (v * 256) + bytes[i];
+  return v;
+}
+
+/**
+ * Inspects an EBML/WebM container (deterministic WebMMuxer or streaming MediaRecorder output)
+ * to extract exact Track CodecID (`V_VP8`/`V_VP9`), Colour tags, and encoded video frame count.
+ */
+export function inspectWebMBuffer(input) {
+  const bytes = input instanceof Uint8Array
+    ? input
+    : (input instanceof ArrayBuffer ? new Uint8Array(input) : null);
+  const out = {
+    valid: false,
+    codecId: null,
+    videoTrackNumber: 1,
+    videoFrameCount: 0,
+    width: 0,
+    height: 0,
+    color: { matrix: null, transfer: null, primaries: null, range: null },
+    isBt709: false,
+  };
+  if (!bytes || bytes.length < 4) return out;
+  out.valid = bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
+  if (!out.valid) return out;
+
+  const CONTAINER_IDS = new Set([0x1a45dfa3, 0x18538067, 0x1654ae6b, 0xae, 0xe0, 0x55b0, 0x1f43b675, 0xa0]);
+  let trackEntry = null;
+
+  const walk = (start, end) => {
+    let pos = start;
+    while (pos < end) {
+      const idTok = readEbmlVintId(bytes, pos);
+      if (!idTok) break;
+      const szTok = readEbmlVintSize(bytes, pos + idTok.len);
+      if (!szTok) break;
+      const dataStart = pos + idTok.len + szTok.len;
+      const dataEnd = szTok.unknown ? end : Math.min(end, dataStart + szTok.size);
+      const id = idTok.id;
+      if (id === 0xae) {
+        trackEntry = { trackNum: 0, trackType: 0, codecId: null, width: 0, height: 0, color: {} };
+        walk(dataStart, dataEnd);
+        if (trackEntry.trackType === 1) {
+          out.videoTrackNumber = trackEntry.trackNum || 1;
+          if (trackEntry.codecId) out.codecId = trackEntry.codecId;
+          if (trackEntry.width) out.width = trackEntry.width;
+          if (trackEntry.height) out.height = trackEntry.height;
+          if (Object.keys(trackEntry.color).length > 0) out.color = { ...out.color, ...trackEntry.color };
+        }
+        trackEntry = null;
+      } else if (CONTAINER_IDS.has(id)) {
+        walk(dataStart, dataEnd);
+      } else if (id === 0xa3 || id === 0xa1) {
+        const trackVint = readEbmlVintSize(bytes, dataStart);
+        if (trackVint && trackVint.size === out.videoTrackNumber) out.videoFrameCount += 1;
+      } else if (trackEntry) {
+        if (id === 0xd7) trackEntry.trackNum = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0x83) trackEntry.trackType = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0x86) trackEntry.codecId = new TextDecoder().decode(bytes.subarray(dataStart, dataEnd)).replace(/\0+$/, '');
+        else if (id === 0xb0) trackEntry.width = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0xba) trackEntry.height = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0x55b1) trackEntry.color.matrix = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0x55ba) trackEntry.color.transfer = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0x55bb) trackEntry.color.primaries = readEbmlUint(bytes, dataStart, dataEnd);
+        else if (id === 0x55b9) trackEntry.color.range = readEbmlUint(bytes, dataStart, dataEnd);
+      }
+      if (dataEnd <= pos) break;
+      pos = dataEnd;
+    }
+  };
+  walk(0, bytes.length);
+  out.isBt709 = out.color.matrix === 1 && out.color.transfer === 1 && out.color.primaries === 1;
+  return out;
 }

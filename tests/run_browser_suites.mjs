@@ -197,31 +197,10 @@ const httpPort = await getFreePort();
 const wsPort = await getFreePort();
 const cdpPort = await getFreePort();
 const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-browser-suites-'));
-const cloudDataDir = path.join(profileDir, 'cloud_data');
-const cloudConfigPath = path.join(profileDir, 'cloud_config.json');
-fs.mkdirSync(cloudDataDir, { recursive: true });
-fs.writeFileSync(cloudConfigPath, JSON.stringify({
-  provider: 'local',
-  data_dir: cloudDataDir,
-  allow_dev_login: true,
-  allow_test_billing: true,
-  session_secret: 'wbs-browser-suite-ephemeral-local-secret-0123456789abcdef',
-  free_credits: 100,
-  sepay: {
-    bank: 'MB',
-    account: '0123456789',
-    holder: 'STUDIO TEST',
-    webhook_secret: 'wbs-suite-sepay-secret'
-  }
-}), { encoding: 'utf8', mode: 0o600 });
 
 const srv = spawn(findPythonBinary(), ['server.py', '--port', String(httpPort), '--ws-port', String(wsPort)], {
   cwd: ROOT,
-  env: {
-    ...process.env,
-    CLOUD_CONFIG: cloudConfigPath,
-  },
-  stdio: ['ignore', 'pipe', 'pipe'],
+  stdio: 'ignore',
 });
 
 const isMac = process.platform === 'darwin';

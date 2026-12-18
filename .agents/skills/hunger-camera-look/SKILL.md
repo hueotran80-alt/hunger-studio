@@ -15,7 +15,7 @@ Follow the source-backed workflow in [cinematic-lighting-research.md](references
 2. Read [runtime-capability-matrix.md](references/runtime-capability-matrix.md) and probe live methods before writing code.
 3. Browser-main helpers such as `window.engine`, `window.environmentStudio`, `cameraManager`, projection-matrix edits and canvas readback are unavailable in isolated Workers.
 4. Return `E_UNSUPPORTED` for absent light-linking, IES, gobo, negative-intensity lights, composition guides, scene-linear AgX False Color and true raster volumetrics. Sensor shift, f-stop and DOF metadata exist, but their optical behavior is only partially consistent across engines.
-5. Distinguish **viewport preview**, **raster still**, **Three GPU path tracer**, **WebGPU Cycles X**, **Rust CPU WASM**, and **video export**. Approval in one engine is not approval in another.
+5. Distinguish **viewport preview**, **raster still**, **WebGPU Cycles X**, **Rust CPU WASM**, and **video export**. Approval in one engine is not approval in another.
 6. Use `studio.applyLookDevContract(...)` as the shared UI/AI path. Browser main exposes read/validate/apply/audit; the Copilot Worker exposes only live `applyLookDevContract` and must receive a complete serializable contract.
 
 ## 2. Mandatory Cinematic Production Workflow
@@ -143,8 +143,7 @@ Contract fields use `focalLengthMm/sensorWidthMm/sensorHeightMm`; direct `addCam
 ## 4. Renderer Routing
 
 - **WebGL raster:** interactive lighting, GTAO, bloom and BokehPass; RectAreaLight has no native shadow.
-- **Three GPU Path Tracer:** physically based stills within its triangle/feature limits.
-- **WebGPU Cycles X / Rust CPU WASM:** camera aperture/focus through camera metadata; volume support is partial and lacks a complete raster Look-Dev UI.
+- **WebGPU Cycles X / Rust CPU WASM:** unified path tracers with camera aperture/focus through camera metadata (legacy `three-gpu-pathtracer` was removed in `v1.0` Stage 1); volume support is partial and lacks a complete raster Look-Dev UI.
 - **Video:** Rust/WebGPU may apply post color grading differently; validate exposure, vignette and motion on encoded output.
 
 ## 5. Hard Acceptance Rules

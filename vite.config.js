@@ -16,6 +16,7 @@
 import { defineConfig } from 'vite';
 import { cloudflare } from '@cloudflare/vite-plugin';
 import path from 'node:path';
+import { runtimeFiles } from './assets/runtime-policy.mjs';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -85,7 +86,7 @@ function bundleDynamicAddons() {
  */
 function bundleGeometryWorker() {
   const startMarker = "const threeURL = new URL('../../vendor/three/three.module.js', import.meta.url).href;";
-  const endMarker = '  return { MeshBVH, ...csg, modifiers };\n})();';
+  const endMarker = '  return { MeshBVH, ...csg, modifiers, manifoldAdapter, opensubdivAdapter, meshoptAdapter, xatlasAdapter };\n})();';
   return {
     name: 'bundle-geometry-worker',
     apply: 'build',
@@ -103,7 +104,19 @@ function bundleGeometryWorker() {
         "import { MeshBVH as __MeshBVH } from 'three-mesh-bvh';",
         "import * as __csg from 'three-bvh-csg';",
         "import * as __modifiers from './modifiers.js';",
-        'const ready = Promise.resolve({ MeshBVH: __MeshBVH, ...__csg, modifiers: __modifiers });',
+        "import * as __manifoldAdapter from './geometry/manifold-adapter.js';",
+        "import * as __opensubdivAdapter from './geometry/opensubdiv-adapter.js';",
+        "import * as __meshoptAdapter from './geometry/meshopt-adapter.js';",
+        "import * as __xatlasAdapter from './geometry/xatlas-adapter.js';",
+        'const ready = (async () => {',
+        '  await Promise.allSettled([',
+        '    __manifoldAdapter.initManifold(),',
+        '    __opensubdivAdapter.initOpenSubdiv(),',
+        '    __meshoptAdapter.initMeshopt(),',
+        '    __xatlasAdapter.initXatlas(),',
+        '  ]);',
+        '  return { MeshBVH: __MeshBVH, ...__csg, modifiers: __modifiers, manifoldAdapter: __manifoldAdapter, opensubdivAdapter: __opensubdivAdapter, meshoptAdapter: __meshoptAdapter, xatlasAdapter: __xatlasAdapter };',
+        '})();',
       ].join('\n');
       const next = normalized.slice(0, sIdx) + replacement + normalized.slice(eIdx + endMarker.length);
       return { code: next, map: null };
@@ -126,27 +139,6 @@ function stripImportMaps() {
 }
 
 const POLICY_PATH = path.resolve(root, 'assets/asset-ship-policy.json');
-const DEFAULT_POLICY = {
-  library: { maxAssetMB: 5, requireCommercialSafe: false, include: [], exclude: [] },
-  models: { excludeDirs: [], excludeFiles: [] },
-  vendor: { excludeDirs: [], excludeFiles: [] },
-  host: { maxFileMB: 25 },
-};
-
-/** Read assets/asset-ship-policy.json (missing file -> defaults). */
-function loadShipPolicy() {
-  const policy = {
-    library: { ...DEFAULT_POLICY.library },
-    models: { ...DEFAULT_POLICY.models },
-    vendor: { ...DEFAULT_POLICY.vendor },
-    host: { ...DEFAULT_POLICY.host },
-  };
-  if (!fs.existsSync(POLICY_PATH)) return policy;
-  const disk = JSON.parse(fs.readFileSync(POLICY_PATH, 'utf8'));
-  for (const key of Object.keys(policy)) Object.assign(policy[key], disk[key] || {});
-  return policy;
-}
-
 /** Recursive copy with per-name / per-relative-path / prefix exclusions. Returns stats. */
 function copyTreeFiltered(srcDir, destDir, { excludeDirs = [], excludeFiles = [], excludePrefixes = [] } = {}) {
   const alwaysExcludeFiles = new Set(['.DS_Store', 'Thumbs.db', ...excludeFiles]);
@@ -212,7 +204,22 @@ function shipRuntimeAssets() {
       if (this.environment?.name && this.environment.name !== 'client') return;
       const shipAll = process.env.STUDIO_SHIP_ALL === '1';
       const r2Cdn = process.env.STUDIO_R2_CDN === '1';
-      const policy = loadShipPolicy();
+      if (shipAll && (r2Cdn || process.env.CI)) throw Error('STUDIO_SHIP_ALL is local-only');
+      const policy = JSON.parse(fs.readFileSync(POLICY_PATH, 'utf8'));
+      const catalog = JSON.parse(fs.readFileSync(path.join(root, 'assets/library/studio-catalog.json'), 'utf8'));
+      const manifest = runtimeFiles(root, policy, catalog);
+      if (!r2Cdn) {
+        for (const {abs, key} of manifest.values()) {
+          const dest = path.join(outDir, key);
+          fs.mkdirSync(path.dirname(dest), {recursive: true});
+          fs.copyFileSync(abs, dest);
+        }
+      }
+      for (const name of ['rapier', 'three-bvh-csg', 'three-mesh-bvh']) {
+        const rel = 'vendor/' + name + '/LICENSE';
+        fs.mkdirSync(path.dirname(path.join(outDir, rel)), {recursive: true});
+        fs.copyFileSync(path.join(root, rel), path.join(outDir, rel));
+      }
       if (shipAll) console.log('[ship-assets] STUDIO_SHIP_ALL=1 — shipping every asset (no policy filter)');
       if (r2Cdn) console.log('[ship-assets] STUDIO_R2_CDN=1 — offloading models/, vendor/mediapipe/ & studio GLBs to Cloudflare R2');
 
@@ -222,14 +229,11 @@ function shipRuntimeAssets() {
       }
 
       for (const dir of ['vendor', 'models']) {
-        if (r2Cdn && dir === 'models') {
-          console.log('[ship-assets] models/: skipped (served from Cloudflare R2)');
-          continue;
-        }
+        if (!shipAll && dir === 'models') continue;
         const src = path.resolve(root, dir);
         if (!fs.existsSync(src)) continue;
         const dirPolicy = shipAll ? {} : { ...(policy[dir] || {}) };
-        if (r2Cdn && dir === 'vendor') {
+        if (!shipAll && dir === 'vendor') {
           dirPolicy.excludeDirs = [...(dirPolicy.excludeDirs || []), 'mediapipe'];
         }
         const stats = copyTreeFiltered(src, path.resolve(outDir, dir), dirPolicy);
@@ -249,73 +253,27 @@ function shipRuntimeAssets() {
         console.log(`[ship-assets] assets/animations/: ${stats.copied} files, ${mb(stats.bytes)}`);
       }
 
-      const catalogSrc = path.resolve(root, 'assets/library/studio-catalog.json');
       const onlineSrc = path.resolve(root, 'assets/library/online-catalog.json');
       const libraryOut = path.resolve(outDir, 'assets/library');
       fs.mkdirSync(libraryOut, { recursive: true });
       if (fs.existsSync(onlineSrc)) fs.copyFileSync(onlineSrc, path.join(libraryOut, 'online-catalog.json'));
 
-      if (!fs.existsSync(catalogSrc)) {
-        console.warn('[ship-assets] assets/library/studio-catalog.json missing — Asset Library will be empty');
-        return;
-      }
-
-      const catalog = JSON.parse(fs.readFileSync(catalogSrc, 'utf8'));
-      const maxAssetBytes = Math.max(0, Number(policy.library.maxAssetMB) || 0) * 1024 * 1024;
-      const requireCommercialSafe = Boolean(policy.library?.requireCommercialSafe);
-      const expandSet = (list) => {
-        const s = new Set();
-        for (const v of list || []) {
-          const raw = String(v || '').trim();
-          if (!raw) continue;
-          const stripped = raw.replace(/^\/+/, '');
-          s.add(raw);
-          s.add(stripped);
-          s.add('/' + stripped);
-        }
-        return s;
-      };
-      const forced = expandSet(policy.library.include);
-      const blocked = expandSet(policy.library.exclude);
       const kept = new Set();
-      let shippedBytes = 0;
       let localTotal = 0;
-
-      for (const item of catalog.items || []) {
+      for (const item of catalog.items) {
         if (item.kind !== 'studio') continue;
-        localTotal += 1;
-        const rel = String(item.url || '').replace(/^\/+/, '');
-        if (!rel) continue;
-        const abs = path.resolve(root, rel);
-        if (!abs.startsWith(root + path.sep) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-
-        const name = path.basename(rel);
-        const isForced = forced.has(rel) || forced.has('/' + rel) || forced.has(name);
-        const isBlocked = blocked.has(rel) || blocked.has('/' + rel) || blocked.has(name);
-        const isSafe = item.commercialSafe === true;
-        const size = fs.statSync(abs).size;
-        const dest = path.join(outDir, rel);
-
-        if (!shipAll) {
-          if (isBlocked || (requireCommercialSafe && !isSafe) || (!isForced && maxAssetBytes > 0 && size > maxAssetBytes)) {
-            // Ensure excluded/non-commercial models copied via models/ dir do not leak into dist/
-            if (fs.existsSync(dest)) fs.rmSync(dest, { force: true });
-            continue;
-          }
-        }
-
-        if (!r2Cdn && (!fs.existsSync(dest) || fs.statSync(dest).size !== size)) {
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.copyFileSync(abs, dest);
-          shippedBytes += size;
-        }
-        const thumbRel = String(item.thumb || item.thumbnail || item.preview || '').replace(/^\/+/, '');
-        if (!r2Cdn && thumbRel && thumbRel.startsWith('assets/')) {
-          const thumbAbs = path.resolve(root, thumbRel);
-          if (thumbAbs.startsWith(root + path.sep) && fs.existsSync(thumbAbs) && fs.statSync(thumbAbs).isFile()) {
-            const thumbDest = path.join(outDir, thumbRel);
-            fs.mkdirSync(path.dirname(thumbDest), { recursive: true });
-            fs.copyFileSync(thumbAbs, thumbDest);
+        localTotal++;
+        const rel = item.url.replace(/^\/+/, '');
+        if (!shipAll && (!manifest.has(rel) || item.commercialSafe !== true)) continue;
+        if (shipAll) {
+          for (const url of [item.url, item.thumb || item.thumbnail || item.preview]) {
+            if (!url) continue;
+            const key = url.replace(/^\/+/, '');
+            const src = path.resolve(root, key);
+            if (!src.startsWith(root + path.sep) || !fs.existsSync(src)) continue;
+            const dest = path.join(outDir, key);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(src, dest);
           }
         }
         kept.add(item.url);
@@ -340,13 +298,21 @@ function shipRuntimeAssets() {
         items,
       };
       fs.writeFileSync(path.join(libraryOut, 'studio-catalog.json'), JSON.stringify(payload));
-      console.log(`[ship-assets] assets/library: ${localStudio}/${localTotal} studio assets shipped (${mb(shippedBytes)}), catalog items ${items.length}`);
+      console.log(`[ship-assets] assets/library: ${localStudio}/${localTotal} studio assets selected, catalog items ${items.length}`);
 
-      // Copy public legal & attribution files so /LICENSE, /PRIVACY.md, /TERMS.md, /THIRD_PARTY_LICENSES.md resolve on static/--dist hosts.
-      for (const legalDoc of ['LICENSE', 'PRIVACY.md', 'TERMS.md', 'THIRD_PARTY_LICENSES.md']) {
-        const docSrc = path.resolve(root, legalDoc);
+      // Copy public legal, attribution & SEO/PWA root files so they resolve on static/--dist hosts.
+      for (const rootFile of [
+        'LICENSE',
+        'PRIVACY.md',
+        'TERMS.md',
+        'THIRD_PARTY_LICENSES.md',
+        'robots.txt',
+        'sitemap.xml',
+        'manifest.webmanifest',
+      ]) {
+        const docSrc = path.resolve(root, rootFile);
         if (fs.existsSync(docSrc)) {
-          fs.copyFileSync(docSrc, path.join(outDir, legalDoc));
+          fs.copyFileSync(docSrc, path.join(outDir, rootFile));
         }
       }
 
@@ -384,7 +350,8 @@ const clientRollupOptions = {
   },
   output: {
     manualChunks(id) {
-      if (id.includes('/vendor/three/three.module.js')) return 'three-core';
+      if (id.includes('/vendor/three/three.core.js') || id.includes('/vendor/three/three.module.js')) return 'three-core';
+      if (id.includes('/vendor/three/three.webgpu.js') || id.includes('/vendor/three/three.tsl.js')) return 'three-webgpu';
       return undefined;
     },
   },
@@ -397,13 +364,26 @@ export default defineConfig({
   resolve: {
     // Mirrors the browser import map in index.html (order matters).
     alias: [
+      { find: 'three/webgpu', replacement: vendor('three/three.webgpu.js') },
+      { find: 'three/tsl', replacement: vendor('three/three.tsl.js') },
       { find: 'three/addons/', replacement: vendor('three/addons') + '/' },
       { find: 'three/examples/jsm/', replacement: vendor('three/addons') + '/' },
       { find: 'three-mesh-bvh', replacement: vendor('three-mesh-bvh/index.module.js') },
       { find: 'three-bvh-csg', replacement: vendor('three-bvh-csg/index.module.js') },
-      { find: 'three-gpu-pathtracer', replacement: vendor('three-gpu-pathtracer/index.module.js') },
       { find: 'rapier', replacement: vendor('rapier/rapier.mjs') },
       { find: 'mp4-muxer', replacement: vendor('mp4-muxer/mp4-muxer.mjs') },
+      { find: '@pixiv/three-vrm/nodes', replacement: vendor('three-vrm/three-vrm-nodes.module.js') },
+      { find: '@pixiv/three-vrm', replacement: vendor('three-vrm/three-vrm.module.js') },
+      { find: 'manifold-3d', replacement: vendor('manifold-3d/manifold.js') },
+      { find: '@nasedkinpv/opensubdiv-wasm', replacement: vendor('opensubdiv/opensubdiv.mjs') },
+      { find: 'xatlas-wasm', replacement: vendor('xatlas/index.mjs') },
+      { find: 'meshoptimizer/decoder', replacement: vendor('meshoptimizer/meshopt_decoder.mjs') },
+      { find: 'meshoptimizer/encoder', replacement: vendor('meshoptimizer/meshopt_encoder.js') },
+      { find: 'meshoptimizer/simplifier', replacement: vendor('meshoptimizer/meshopt_simplifier.js') },
+      { find: /^meshoptimizer$/, replacement: vendor('meshoptimizer/index.js') },
+      { find: '@gltf-transform/core', replacement: vendor('gltf-transform/core.mjs') },
+      { find: '@gltf-transform/extensions', replacement: vendor('gltf-transform/extensions.mjs') },
+      { find: '@gltf-transform/functions', replacement: vendor('gltf-transform/functions.mjs') },
       { find: /^three$/, replacement: vendor('three/three.module.js') },
     ],
   },
@@ -419,6 +399,7 @@ export default defineConfig({
         environments: {
           client: {
             build: {
+              sourcemap: false,
               rollupOptions: clientRollupOptions,
             },
           },
@@ -428,6 +409,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     target: 'es2022', // geometry-worker.js uses top-level await
+    sourcemap: false, // 0% source maps in commercial production builds
     ...(useCloudflarePlugin ? {} : { rollupOptions: clientRollupOptions }),
     chunkSizeWarningLimit: 5000, // rapier compat chunk is ~4 MB by design
   },

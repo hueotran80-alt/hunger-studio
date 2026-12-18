@@ -232,6 +232,17 @@ await test('normalizeAndPlaceAsset normalizes extreme sizes, grounds minY=0, kee
   assert.ok(Array.from(noUvGeo.attributes.uv.array).every(Number.isFinite));
 });
 
+await test('studio-catalog local studio assets exist on disk with exact sizeBytes and commercialSafe=true', () => {
+  const studio = JSON.parse(fs.readFileSync(new URL('../assets/library/studio-catalog.json', import.meta.url), 'utf8'));
+  for (const it of (studio.items || []).filter((x) => x.kind === 'studio')) {
+    assert.equal(it.commercialSafe, true, `${it.id} must be commercialSafe=true`);
+    const rel = String(it.url || '').replace(/^\/+/, '');
+    const abs = new URL(`../${rel}`, import.meta.url);
+    assert.equal(fs.existsSync(abs), true, `Missing local asset on disk: ${rel}`);
+    assert.equal(it.sizeBytes, fs.statSync(abs).size, `Stale sizeBytes for ${rel} in studio-catalog.json`);
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.error('FAILED:', failures.join(' | '));

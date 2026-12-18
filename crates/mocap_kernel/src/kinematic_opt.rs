@@ -32,7 +32,7 @@ pub struct CameraFit {
 
 /// Robustly detect `+Y down` (-1 inverse? no: if ms3.y > mh3.y => 3D is +Y up => y2_to_y3 = -1)
 /// and estimate weak-perspective pinhole focal scale `scale_f` + camera depth `z_cam` per frame.
-fn fit_frame_cameras(
+pub(crate) fn fit_frame_cameras(
     buf: &[f32],
     lm2d: &[f32],
     n_frames: usize,
@@ -53,6 +53,7 @@ fn fit_frame_cameras(
     let mut y_diffs = Vec::with_capacity(n_frames);
     let mut scales = Vec::with_capacity(n_frames);
     let mut cam_params = vec![[0.5f32, 0.5f32, 1.0f32]; n_frames]; // [cx, cy, scale]
+    let mut has_scale = vec![false; n_frames];
 
     let check_idxs = [l_hip, r_hip, l_sh, r_sh, l_knee, r_knee];
 
@@ -104,6 +105,7 @@ fn fit_frame_cameras(
             let f_scale = median_f32(&mut pair_ratios[..pr_count]);
             scales.push(f_scale);
             cam_params[f][2] = f_scale;
+            has_scale[f] = true;
         }
     }
 
@@ -111,8 +113,8 @@ fn fit_frame_cameras(
         return None;
     }
     let med_scale = median_f32(&mut scales);
-    for cp in &mut cam_params {
-        if cp[2] == 1.0 && (med_scale - 1.0).abs() > 0.05 {
+    for (f, cp) in cam_params.iter_mut().enumerate() {
+        if !has_scale[f] {
             cp[2] = med_scale;
         } else {
             cp[2] = (0.68 * med_scale + 0.32 * cp[2]).clamp(med_scale * 0.72, med_scale * 1.38);

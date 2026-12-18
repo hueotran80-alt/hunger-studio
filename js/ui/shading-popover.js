@@ -31,6 +31,7 @@ export class ShadingPopoverUI {
     this.lightingButtons = document.querySelectorAll('#shading-lighting-type .popover-btn');
     this.rasterPresetButtons = document.querySelectorAll('#shading-raster-preset .popover-btn');
     this.checkFastOrbit = document.getElementById('check-fast-orbit');
+    this.btnFalseColor = document.getElementById('btn-shading-false-color');
 
     // HDRI Environment Controls
     this.checkHdri = document.getElementById('check-hdri-environment');
@@ -176,6 +177,16 @@ export class ShadingPopoverUI {
     this.checkFastOrbit?.addEventListener('change', (e) => {
       const enabled = Boolean(e.target.checked);
       this.app?.engine?.viewportGovernor?.setEnabled?.(enabled);
+    });
+
+    // Path Trace Exposure False Color (AgX EV Diagnostic) toggle
+    this.btnFalseColor?.addEventListener('click', () => {
+      if (!this.app) return;
+      const next = this.app.preferredPathTraceTonemap !== 'false_color';
+      this.app.preferredPathTraceTonemap = next ? 'false_color' : 'auto';
+      this._updateActiveStates();
+      const tmSelect = this.app.pathTraceRender?._backdrop?.querySelector('#pt-tonemap');
+      if (tmSelect) tmSelect.value = this.app.preferredPathTraceTonemap;
     });
 
     // =========================================================================
@@ -451,6 +462,11 @@ export class ShadingPopoverUI {
     }
     if (this.checkFastOrbit && this.app?.engine?.viewportGovernor) {
       this.checkFastOrbit.checked = Boolean(this.app.engine.viewportGovernor.enabled);
+    }
+    if (this.btnFalseColor) {
+      const active = this.app?.preferredPathTraceTonemap === 'false_color';
+      this.btnFalseColor.classList.toggle('active', active);
+      this.btnFalseColor.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
   }
 

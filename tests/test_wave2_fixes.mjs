@@ -47,7 +47,6 @@ import {
 } from '../js/ui/workspace-areas.js';
 import { Outliner } from '../js/ui/outliner.js';
 import { Inspector } from '../js/ui/inspector.js';
-import { gradeStemLesson } from '../js/education/stem-curriculum.js';
 
 let passed = 0;
 let failed = 0;
@@ -496,12 +495,6 @@ await test('Rapier Physics honors revolute limits + reference, Kinematic body, d
   sim.setDebugEnabled(true);
   assert.ok(sim._debugHelper && sim._debugHelper.visible === true, 'Rapier debug wireframe created and visible');
   assert.ok(sim._debugHelper.geometry.attributes.position.count > 0, 'Rapier debug wireframe has vertices');
-
-  // Verify STEM Lesson 6 rubric accepts canonical body: 'dynamic'
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
-  mesh.userData.physics = { enabled: true, body: 'dynamic', restitution: 0.7 };
-  const g6 = gradeStemLesson(6, { objects: [mesh] });
-  assert.ok(g6.score >= 70, `STEM L6 rubric scores dynamic rigid body cleanly (got ${g6.score})`);
 });
 
 // =========================================================================

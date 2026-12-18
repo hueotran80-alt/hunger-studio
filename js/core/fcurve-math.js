@@ -289,9 +289,10 @@ export function evaluateFCurve(points, frame, options = {}) {
     } else if (extrap === 'linear') {
       if (frame < first.frame) {
         let slope = 0;
+        const isAutoFlat = (first.handleType === 'auto' || first.handleType === 'auto_clamped') && Math.abs(first.hl[1]) < 1e-9;
         if (first.interpolation === 'constant') {
           slope = 0;
-        } else if (first.interpolation === 'linear' || first.handleType === 'vector') {
+        } else if (first.interpolation === 'linear' || first.handleType === 'vector' || isAutoFlat) {
           slope = span > 1e-6 ? (resolved[1].val - first.val) / Math.max(1e-6, resolved[1].frame - first.frame) : 0;
         } else if (Math.abs(first.hl[0]) > 1e-6) {
           slope = first.hl[1] / first.hl[0];
@@ -302,9 +303,10 @@ export function evaluateFCurve(points, frame, options = {}) {
       } else {
         const prev = resolved[n - 2];
         let slope = 0;
+        const isAutoFlat = (last.handleType === 'auto' || last.handleType === 'auto_clamped') && Math.abs(last.hr[1]) < 1e-9;
         if (prev.interpolation === 'constant') {
           slope = 0;
-        } else if (prev.interpolation === 'linear' || last.handleType === 'vector') {
+        } else if (prev.interpolation === 'linear' || last.handleType === 'vector' || isAutoFlat) {
           slope = (last.val - prev.val) / Math.max(1e-6, last.frame - prev.frame);
         } else if (Math.abs(last.hr[0]) > 1e-6) {
           slope = last.hr[1] / last.hr[0];

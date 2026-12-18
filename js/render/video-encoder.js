@@ -9,19 +9,86 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { WebMMuxer } from './webm-muxer.js';
 
+export const BT709_VIDEO_COLOR_SPACE = Object.freeze({
+  primaries: 'bt709',
+  transfer: 'bt709',
+  matrix: 'bt709',
+  fullRange: false,
+});
+
+const VALID_PRIMARIES = new Set(['bt709', 'bt470bg', 'smpte170m']);
+const VALID_TRANSFERS = new Set(['bt709', 'smpte170m', 'iec61966-2-1']);
+const VALID_MATRICES = new Set(['rgb', 'bt709', 'bt470bg', 'smpte170m']);
+
+export function hasCompleteVideoColorSpace(rawCs) {
+  if (!rawCs || typeof rawCs !== 'object') return false;
+  return (
+    VALID_PRIMARIES.has(rawCs.primaries) &&
+    VALID_TRANSFERS.has(rawCs.transfer) &&
+    VALID_MATRICES.has(rawCs.matrix)
+  );
+}
+
+/**
+ * Ensures muxed video color metadata contains complete non-null primaries/transfer/matrix/fullRange
+ * entries so `mp4-muxer` (`colr`/`nclx`) and `WebMMuxer` (`Colour`) never emit `unknown` (0) fields.
+ */
+export function normalizeVideoColorSpace(rawCs, fallback = BT709_VIDEO_COLOR_SPACE) {
+  const cs = rawCs && typeof rawCs === 'object' ? rawCs : {};
+  const fb = fallback || BT709_VIDEO_COLOR_SPACE;
+  return {
+    primaries: VALID_PRIMARIES.has(cs.primaries) ? cs.primaries : fb.primaries,
+    transfer: VALID_TRANSFERS.has(cs.transfer) ? cs.transfer : fb.transfer,
+    matrix: VALID_MATRICES.has(cs.matrix) ? cs.matrix : fb.matrix,
+    fullRange: typeof cs.fullRange === 'boolean' ? cs.fullRange : fb.fullRange,
+  };
+}
+
 const H264_CANDIDATES = [
   'avc1.64002a', // High Profile, Level 4.2 (1080p60)
   'avc1.640028', // High Profile, Level 4.0 (1080p)
   'avc1.4d0028', // Main Profile, Level 4.0
   'avc1.42e01f', // Baseline Profile, Level 3.1
 ];
+const H264_4K_CANDIDATES = [
+  'avc1.640033', // High Profile, Level 5.1 (4K UHD)
+  'avc1.640032', // High Profile, Level 5.0 (4K)
+  ...H264_CANDIDATES,
+];
 
 const WEBM_CANDIDATES = [
+  { codec: 'vp09.00.51.08', muxerCodec: 'V_VP9' }, // Level 5.1 (4K60)
+  { codec: 'vp09.00.41.08', muxerCodec: 'V_VP9' }, // Level 4.1 (1080p60)
   { codec: 'vp09.00.31.08', muxerCodec: 'V_VP9' },
   { codec: 'vp09.00.20.08', muxerCodec: 'V_VP9' },
   { codec: 'vp09.00.10.08', muxerCodec: 'V_VP9' },
   { codec: 'vp8', muxerCodec: 'V_VP8' },
 ];
+
+export function normalizeVideoCodecPreference(pref = 'auto', format = 'mp4') {
+  const raw = String(pref ?? 'auto').trim().toLowerCase();
+  if (!raw || raw === 'auto') return 'auto';
+  if (raw === 'vp8' || raw === 'v_vp8' || raw === 'webm-vp8') {
+    if (format === 'mp4') throw new RangeError(`Codec "${pref}" is incompatible with mp4`);
+    return 'vp8';
+  }
+  if (raw === 'vp9' || raw === 'vp09' || raw === 'v_vp9' || raw === 'webm-vp9' || raw.startsWith('vp09.')) {
+    if (format === 'mp4') throw new RangeError(`Codec "${pref}" is incompatible with mp4`);
+    return 'vp9';
+  }
+  if (raw === 'h264' || raw === 'avc1' || raw.startsWith('avc1.')) {
+    if (format === 'webm') throw new RangeError(`Codec "${pref}" is incompatible with webm`);
+    return 'h264';
+  }
+  throw new RangeError(`Unsupported videoCodec preference: "${pref}"`);
+}
+
+export function filterWebmCandidates(pref = 'auto') {
+  const norm = normalizeVideoCodecPreference(pref, 'webm');
+  if (norm === 'vp8') return WEBM_CANDIDATES.filter((c) => c.muxerCodec === 'V_VP8');
+  if (norm === 'vp9') return WEBM_CANDIDATES.filter((c) => c.muxerCodec === 'V_VP9');
+  return WEBM_CANDIDATES.slice();
+}
 
 /**
  * Probes WebCodecs encoder candidates preferring hardware GPU acceleration
@@ -79,7 +146,8 @@ export class VideoEncoderClient {
     }
     const w = Math.max(16, width & ~1);
     const h = Math.max(16, height & ~1);
-    const mp4Match = await probePreferredVideoConfig(H264_CANDIDATES, {
+    const h264List = (w * h) > (1920 * 1080) ? H264_4K_CANDIDATES : H264_CANDIDATES;
+    const mp4Match = await probePreferredVideoConfig(h264List, {
       width: w, height: h, bitrate: 4_000_000, framerate: fps, avc: { format: 'avc' },
     });
     if (mp4Match) {
@@ -113,8 +181,16 @@ export class VideoEncoderClient {
     this.fps = options.fps || 30;
     this.bitrate = options.bitrate || 6_000_000;
     this.format = (options.format || 'mp4').toLowerCase() === 'webm' ? 'webm' : 'mp4';
+    this.videoCodecPreference = normalizeVideoCodecPreference(options.videoCodec ?? options.codec ?? 'auto', this.format);
     this.mimeType = this.format === 'webm' ? 'video/webm' : 'video/mp4';
+    this.muxerCodec = null;
     this.keyframeInterval = options.keyframeInterval || this.fps;
+    this.maxQueueSize = options.maxQueueSize ?? 2;
+    this.colorSpace = 'unknown';
+    this.resolvedColorSpace = null;
+    this._sawUntaggedFrame = false;
+    this._hasCompleteEncoderColorSpace = false;
+    this.backpressureWaits = 0;
     this.audio = options.audio ? {
       codec: options.audio.codec || (this.format === 'webm' ? 'opus' : 'aac'),
       webcodecsCodec: options.audio.webcodecsCodec || (this.format === 'webm' ? 'opus' : 'mp4a.40.2'),
@@ -177,7 +253,8 @@ export class VideoEncoderClient {
     this.audio = activeAudio;
 
     // Probe supported H.264 profile preferring GPU hardware acceleration (NVENC/VCN/VideoToolbox)
-    const mp4Match = await probePreferredVideoConfig(H264_CANDIDATES, {
+    const h264List = (this.width * this.height) > (1920 * 1080) ? H264_4K_CANDIDATES : H264_CANDIDATES;
+    const mp4Match = await probePreferredVideoConfig(h264List, {
       width: this.width,
       height: this.height,
       bitrate: this.bitrate,
@@ -250,15 +327,36 @@ export class VideoEncoderClient {
       output: (chunk, meta) => {
         this.encodedChunkCount++;
         if (this.muxer) {
+          let muxMeta = meta;
+          if (meta?.decoderConfig) {
+            const rawCs = meta.decoderConfig.colorSpace;
+            if (!this._sawUntaggedFrame || hasCompleteVideoColorSpace(rawCs)) {
+              const normalizedCs = normalizeVideoColorSpace(rawCs, BT709_VIDEO_COLOR_SPACE);
+              this._hasCompleteEncoderColorSpace = true;
+              this.resolvedColorSpace = normalizedCs;
+              this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
+              muxMeta = {
+                ...meta,
+                decoderConfig: {
+                  ...meta.decoderConfig,
+                  colorSpace: normalizedCs,
+                },
+              };
+            } else {
+              this._hasCompleteEncoderColorSpace = false;
+              this.resolvedColorSpace = null;
+              this.colorSpace = 'unknown';
+            }
+          }
           if (typeof chunk.duration === 'number' && Number.isFinite(chunk.duration) && chunk.duration >= 0) {
-            this.muxer.addVideoChunk(chunk, meta);
+            this.muxer.addVideoChunk(chunk, muxMeta);
           } else {
             const data = new Uint8Array(chunk.byteLength);
             chunk.copyTo(data);
             const ts = (typeof chunk.timestamp === 'number' && Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0)
               ? chunk.timestamp
               : 0;
-            this.muxer.addVideoChunkRaw(data, chunk.type, ts, fallbackFrameDurationUs, meta);
+            this.muxer.addVideoChunkRaw(data, chunk.type, ts, fallbackFrameDurationUs, muxMeta);
           }
         }
       },
@@ -270,7 +368,7 @@ export class VideoEncoderClient {
 
     try {
       const codecToUse = selectedCodec;
-      this.encoder.configure({
+      this._configureVideoEncoder({
         codec: codecToUse,
         width: this.width,
         height: this.height,
@@ -319,14 +417,25 @@ export class VideoEncoderClient {
     }
     this.audio = activeAudio;
 
-    const webmMatch = await probePreferredVideoConfig(WEBM_CANDIDATES, {
-      width: this.width,
-      height: this.height,
-      bitrate: this.bitrate,
-      framerate: this.fps,
-    });
-    const selected = webmMatch?.item || WEBM_CANDIDATES[WEBM_CANDIDATES.length - 1];
+    const candidates = filterWebmCandidates(this.videoCodecPreference);
+    const hasProbe = typeof VideoEncoder !== 'undefined' && typeof VideoEncoder.isConfigSupported === 'function';
+    const webmMatch = hasProbe
+      ? await probePreferredVideoConfig(candidates, {
+          width: this.width,
+          height: this.height,
+          bitrate: this.bitrate,
+          framerate: this.fps,
+        })
+      : null;
+    if (hasProbe && this.videoCodecPreference !== 'auto' && !webmMatch) {
+      this.error = new Error(`Explicit WebM codec "${this.videoCodecPreference}" is not supported at ${this.width}x${this.height}`);
+      return;
+    }
+    const selected = webmMatch?.item || (this.videoCodecPreference === 'auto' ? candidates[candidates.length - 1] : candidates[0]);
     const selectedHwMode = webmMatch?.hardwareAcceleration || 'no-preference';
+    this.muxerCodec = selected.muxerCodec;
+    const shortCodec = selected.muxerCodec === 'V_VP8' ? 'vp8' : 'vp9';
+    this.mimeType = activeAudio ? `video/webm;codecs=${shortCodec},opus` : `video/webm;codecs=${shortCodec}`;
 
     this.muxer = new WebMMuxer({
       video: {
@@ -334,6 +443,7 @@ export class VideoEncoderClient {
         width: this.width,
         height: this.height,
         fps: this.fps,
+        colorSpace: null,
       },
       audio: activeAudio ? {
         sampleRate: activeAudio.sampleRate,
@@ -365,8 +475,28 @@ export class VideoEncoderClient {
 
     const fallbackDurUs = Math.max(1, Math.round(1_000_000 / Math.max(1, this.fps)));
     this.encoder = new VideoEncoder({
-      output: (chunk) => {
+      output: (chunk, meta) => {
         this.encodedChunkCount++;
+        if (meta?.decoderConfig?.colorSpace && this.muxer?.video) {
+          const rawCs = meta.decoderConfig.colorSpace;
+          if (!this._sawUntaggedFrame || hasCompleteVideoColorSpace(rawCs)) {
+            const normalizedCs = normalizeVideoColorSpace(rawCs, BT709_VIDEO_COLOR_SPACE);
+            this._hasCompleteEncoderColorSpace = true;
+            this.resolvedColorSpace = normalizedCs;
+            this.colorSpace = normalizedCs.matrix === 'rgb' ? 'bt709' : normalizedCs.matrix;
+            this.muxer.video.colorSpace = normalizedCs;
+          } else {
+            this._hasCompleteEncoderColorSpace = false;
+            this.resolvedColorSpace = null;
+            this.colorSpace = 'unknown';
+            this.muxer.video.colorSpace = null;
+          }
+        } else if (this.muxer?.video && !this._sawUntaggedFrame) {
+          this._hasCompleteEncoderColorSpace = true;
+          this.resolvedColorSpace = { ...BT709_VIDEO_COLOR_SPACE };
+          this.colorSpace = 'bt709';
+          this.muxer.video.colorSpace = { ...BT709_VIDEO_COLOR_SPACE };
+        }
         if (this.muxer) {
           this.muxer.addVideoChunk(
             chunk,
@@ -383,7 +513,7 @@ export class VideoEncoderClient {
     });
 
     try {
-      this.encoder.configure({
+      this._configureVideoEncoder({
         codec: selected.codec,
         width: this.width,
         height: this.height,
@@ -399,42 +529,102 @@ export class VideoEncoderClient {
     }
   }
 
+  _configureVideoEncoder(baseConfig) {
+    try {
+      this.encoder.configure({
+        ...baseConfig,
+        colorSpace: BT709_VIDEO_COLOR_SPACE,
+      });
+    } catch (_) {
+      this.encoder.configure(baseConfig);
+    }
+  }
+
+  async _waitForEncoderQueue() {
+    const enc = this.encoder;
+    while (enc && enc.encodeQueueSize > this.maxQueueSize) {
+      if (this.error) throw this.error;
+      if (enc.state === 'closed') throw new Error('VideoEncoder closed unexpectedly');
+      this.backpressureWaits++;
+      await new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const prevOnDequeue = enc.ondequeue;
+        const hasAddEvent = typeof enc.addEventListener === 'function';
+        const hasRemoveEvent = typeof enc.removeEventListener === 'function';
+        const onDequeue = (...args) => {
+          if (typeof prevOnDequeue === 'function' && prevOnDequeue !== onDequeue) {
+            try { prevOnDequeue.apply(enc, args); } catch (_) {}
+          }
+          finish();
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          if (hasRemoveEvent) {
+            try { enc.removeEventListener('dequeue', finish); } catch (_) {}
+          }
+          if (enc.ondequeue === onDequeue) {
+            enc.ondequeue = prevOnDequeue ?? null;
+          }
+          resolve();
+        };
+        if (hasAddEvent) {
+          enc.addEventListener('dequeue', finish, { once: true });
+        }
+        enc.ondequeue = onDequeue;
+        timer = setTimeout(finish, 8);
+      });
+    }
+  }
+
   /**
-   * Encodes a single frame. Handles backpressure when encodeQueueSize > 4.
+   * Encodes a single frame. Handles backpressure when encodeQueueSize > maxQueueSize (default 2).
    * @param {VideoFrame|CanvasImageSource} frameSource
    * @param {number} frameIndex
    * @param {number} timestampUs Timestamp in microseconds
    */
   async addFrame(frameSource, frameIndex, timestampUs) {
-    if (this.error) throw this.error;
+    const isInputVideoFrame = typeof VideoFrame !== 'undefined' && frameSource instanceof VideoFrame;
+    let videoFrame = isInputVideoFrame ? frameSource : null;
 
-    const isKeyframe = frameIndex % this.keyframeInterval === 0;
-
-    if (this.encoder) {
-      // Manage backpressure: don't flood the encoder queue
-      while (this.encoder.encodeQueueSize > 4) {
-        if (this.error) throw this.error;
-        if (this.encoder.state === 'closed') throw new Error('VideoEncoder closed unexpectedly');
-        await new Promise((resolve) => setTimeout(resolve, 4));
-      }
+    try {
       if (this.error) throw this.error;
 
-      let videoFrame = null;
-      if (typeof VideoFrame !== 'undefined' && frameSource instanceof VideoFrame) {
-        videoFrame = frameSource;
-      } else if (typeof VideoFrame !== 'undefined') {
-        videoFrame = new VideoFrame(frameSource, {
-          timestamp: timestampUs,
-          duration: Math.round(1_000_000 / this.fps),
-        });
-      }
+      const isKeyframe = frameIndex % this.keyframeInterval === 0;
 
-      if (videoFrame) {
-        try {
-          this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
-        } finally {
-          videoFrame.close();
+      if (this.encoder) {
+        // Manage backpressure via dequeue event + short timer fallback so 4K frames never pile up in VRAM
+        await this._waitForEncoderQueue();
+        if (this.error) throw this.error;
+
+        if (!videoFrame && typeof VideoFrame !== 'undefined') {
+          videoFrame = new VideoFrame(frameSource, {
+            timestamp: timestampUs,
+            duration: Math.round(1_000_000 / this.fps),
+          });
         }
+
+        if (videoFrame) {
+          const vfCs = videoFrame.colorSpace;
+          const isRec709I420 = (
+            videoFrame.format === 'I420' &&
+            vfCs?.primaries === 'bt709' &&
+            vfCs?.transfer === 'bt709' &&
+            vfCs?.matrix === 'bt709'
+          );
+          if (!isRec709I420) {
+            this._sawUntaggedFrame = true;
+          } else if (!this._sawUntaggedFrame && this.muxer?.video && !this.muxer.video.colorSpace) {
+            this.muxer.video.colorSpace = { ...BT709_VIDEO_COLOR_SPACE };
+          }
+          this.encoder.encode(videoFrame, { keyFrame: isKeyframe });
+        }
+      }
+    } finally {
+      if (videoFrame && typeof videoFrame.close === 'function') {
+        try { videoFrame.close(); } catch (_) {}
       }
     }
   }
@@ -548,9 +738,17 @@ export class VideoEncoderClient {
     this.isFinalized = true;
 
     if (this.encoder) {
-      await this.encoder.flush();
-      this.encoder.close();
-      this.encoder = null;
+      try {
+        await this.encoder.flush();
+      } finally {
+        try { this.encoder.close(); } catch (_) {}
+        this.encoder = null;
+      }
+    }
+
+    if (this.error) {
+      this.dispose();
+      throw (this.error instanceof Error ? this.error : new Error(String(this.error)));
     }
 
     if (this.audioEncoder) {
@@ -563,6 +761,11 @@ export class VideoEncoderClient {
         this.audioEncoder.close();
       } catch (_) {}
       this.audioEncoder = null;
+    }
+
+    if (this._sawUntaggedFrame && !this._hasCompleteEncoderColorSpace) {
+      this.colorSpace = 'unknown';
+      this.resolvedColorSpace = null;
     }
 
     if (this.muxer && this.encodedChunkCount > 0) {

@@ -9,7 +9,8 @@
 import * as THREE from 'three';
 import { evaluateFCurve, cloneHandlePair, normalizeExtrapolation } from '../core/fcurve-math.js';
 
-const TWO_PI = Math.PI * 2;
+const _idQ = new THREE.Quaternion();
+const _tmpEuler = new THREE.Euler(0, 0, 0, 'XYZ');
 
 const FORBIDDEN_TOKENS = new Set([
   '__proto__', 'constructor', 'prototype',
@@ -369,7 +370,11 @@ export function evaluateDriverAST(node, env = {}) {
         case '*': return l * r;
         case '/': return Math.abs(r) < 1e-12 ? 0 : l / r;
         case '%': return Math.abs(r) < 1e-12 ? 0 : l % r;
-        case '^': return Math.pow(l, r);
+        case '^': {
+          if (l < 0 && !Number.isInteger(r)) return 0;
+          const res = Math.pow(l, r);
+          return Number.isFinite(res) ? res : 0;
+        }
         case '<': return l < r ? 1 : 0;
         case '<=': return l <= r ? 1 : 0;
         case '>': return l > r ? 1 : 0;
@@ -800,11 +805,140 @@ export function computeActionRange(action) {
   return { start: minF, end: maxF };
 }
 
-function shortestAngleDiff(a, b) {
-  let d = (b - a) % TWO_PI;
-  if (d > Math.PI) d -= TWO_PI;
-  if (d < -Math.PI) d += TWO_PI;
-  return d;
+function poseToQuaternion(pose) {
+  if (!pose) return new THREE.Quaternion();
+  const qSrc = pose.quaternion;
+  if (qSrc && Number.isFinite(qSrc.x) && Number.isFinite(qSrc.y) && Number.isFinite(qSrc.z) && Number.isFinite(qSrc.w)) {
+    const q = new THREE.Quaternion(qSrc.x, qSrc.y, qSrc.z, qSrc.w);
+    return q.lengthSq() > 1e-12 ? q.normalize() : new THREE.Quaternion();
+  }
+  const ex = Number.isFinite(pose.x) ? pose.x : 0;
+  const ey = Number.isFinite(pose.y) ? pose.y : 0;
+  const ez = Number.isFinite(pose.z) ? pose.z : 0;
+  return new THREE.Quaternion().setFromEuler(_tmpEuler.set(ex, ey, ez, pose.order || 'XYZ'));
+}
+
+function quaternionToPose(q) {
+  const qNorm = q.clone();
+  if (qNorm.lengthSq() > 1e-12) qNorm.normalize();
+  else qNorm.identity();
+  _tmpEuler.setFromQuaternion(qNorm, 'XYZ');
+  return { x: _tmpEuler.x, y: _tmpEuler.y, z: _tmpEuler.z, quaternion: qNorm };
+}
+
+function extrapolateAngularSegment(qFrom, qTo, factor) {
+  const q0 = qFrom.clone().normalize();
+  const q1 = qTo.clone().normalize();
+  if (q0.dot(q1) < 0) q1.set(-q1.x, -q1.y, -q1.z, -q1.w);
+  const qDelta = q0.clone().invert().multiply(q1).normalize();
+  const sinHalf = Math.hypot(qDelta.x, qDelta.y, qDelta.z);
+  if (sinHalf < 1e-8) return qFrom.clone();
+  const angle = 2 * Math.atan2(sinHalf, Math.max(-1, Math.min(1, qDelta.w)));
+  const scale = angle * factor;
+  const invSin = 1.0 / sinHalf;
+  const half = scale * 0.5;
+  const s = Math.sin(half);
+  const qExt = new THREE.Quaternion(
+    qDelta.x * invSin * s,
+    qDelta.y * invSin * s,
+    qDelta.z * invSin * s,
+    Math.cos(half)
+  );
+  return qFrom.clone().multiply(qExt).normalize();
+}
+
+function sampleQuaternionTrack(items, actionFrame, defaultInterpolation = 'smooth', extrap = 'constant') {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const sorted = items.length > 1 ? [...items].sort((a, b) => a.frame - b.frame) : items;
+  const n = sorted.length;
+  if (n === 1) return quaternionToPose(sorted[0].q);
+
+  const first = sorted[0];
+  const last = sorted[n - 1];
+  const span = last.frame - first.frame;
+  const mode = normalizeExtrapolation(extrap);
+  let evalFrame = actionFrame;
+  let cycleDelta = null;
+  let cycles = 0;
+
+  if (actionFrame < first.frame || actionFrame > last.frame) {
+    if (mode === 'cycle' || mode === 'cycle_offset') {
+      if (span <= 1e-6) return quaternionToPose(first.q);
+      cycles = Math.floor((actionFrame - first.frame) / span);
+      evalFrame = first.frame + ((actionFrame - first.frame) - cycles * span);
+      if (mode === 'cycle_offset' && cycles !== 0) {
+        const qFirst = first.q.clone();
+        const qLast = last.q.clone();
+        if (qFirst.dot(qLast) < 0) qLast.set(-qLast.x, -qLast.y, -qLast.z, -qLast.w);
+        cycleDelta = qFirst.invert().multiply(qLast).normalize();
+      }
+    } else if (mode === 'linear') {
+      if (actionFrame < first.frame) {
+        if (first.interpolation === 'constant') return quaternionToPose(first.q);
+        const dt = Math.max(1e-6, sorted[1].frame - first.frame);
+        return quaternionToPose(extrapolateAngularSegment(first.q, sorted[1].q, (actionFrame - first.frame) / dt));
+      }
+      const prev = sorted[n - 2];
+      if (prev.interpolation === 'constant') return quaternionToPose(last.q);
+      const dt = Math.max(1e-6, last.frame - prev.frame);
+      return quaternionToPose(extrapolateAngularSegment(prev.q, last.q, (actionFrame - last.frame) / dt));
+    } else {
+      return quaternionToPose(actionFrame <= first.frame ? first.q : last.q);
+    }
+  }
+
+  let qOut;
+  if (evalFrame <= first.frame) {
+    qOut = first.q.clone();
+  } else if (evalFrame >= last.frame) {
+    qOut = last.q.clone();
+  } else {
+    let lo = 0;
+    let hi = n - 2;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (sorted[mid].frame <= evalFrame) lo = mid;
+      else hi = mid - 1;
+    }
+    const kA = sorted[lo];
+    const kB = sorted[lo + 1];
+    const dt = kB.frame - kA.frame;
+    if (dt <= 1e-9 || evalFrame <= kA.frame) {
+      qOut = kA.q.clone();
+    } else if (evalFrame >= kB.frame) {
+      qOut = kB.q.clone();
+    } else {
+      const interp = String(kA.interpolation || defaultInterpolation).toLowerCase();
+      let u = (evalFrame - kA.frame) / dt;
+      if (interp === 'constant') {
+        u = 0;
+      } else if (interp === 'easeinout') {
+        u = u * u * (3 - 2 * u);
+      } else if (interp !== 'linear') {
+        const hA = kA.handles?.['rotation.x'] || kA.handles?.['rotation.y'] || kA.handles?.['rotation.z'];
+        if (hA?.type !== 'vector') {
+          u = evaluateFCurve(
+            [
+              { frame: kA.frame, val: 0, interpolation: interp, handleType: 'auto_clamped' },
+              { frame: kB.frame, val: 1, interpolation: String(kB.interpolation || defaultInterpolation).toLowerCase(), handleType: 'auto_clamped' },
+            ],
+            evalFrame,
+            { defaultInterpolation }
+          );
+        }
+      }
+      const qA = kA.q.clone();
+      const qB = kB.q.clone();
+      if (qA.dot(qB) < 0) qB.set(-qB.x, -qB.y, -qB.z, -qB.w);
+      qOut = qA.slerp(qB, u).normalize();
+    }
+  }
+
+  if (cycleDelta) {
+    const qOffset = extrapolateAngularSegment(_idQ, cycleDelta, cycles);
+    qOut = qOut.multiply(qOffset).normalize();
+  }
+  return quaternionToPose(qOut);
 }
 
 function sampleActionChannelPose(action, actionFrame, defaultInterpolation = 'smooth') {
@@ -830,7 +964,7 @@ function sampleActionChannelPose(action, actionFrame, defaultInterpolation = 'sm
   };
 
   if (Array.isArray(action.keyframes) && action.keyframes.length > 0) {
-    const evalGroup = (prop, unwrap) => {
+    const evalGroup = (prop) => {
       const res = {};
       let hasAny = false;
       for (const axis of ['x', 'y', 'z']) {
@@ -845,7 +979,7 @@ function sampleActionChannelPose(action, actionFrame, defaultInterpolation = 'sm
           res[axis] = evaluateFCurve(pts, actionFrame, {
             defaultInterpolation,
             extrapolation: meta[ch]?.extrapolation || 'constant',
-            unwrapAngles: unwrap,
+            unwrapAngles: false,
           });
           hasAny = true;
         }
@@ -853,9 +987,26 @@ function sampleActionChannelPose(action, actionFrame, defaultInterpolation = 'sm
       return hasAny ? res : null;
     };
 
-    out.position = evalGroup('position', false);
-    out.rotation = evalGroup('rotation', true);
-    out.scale = evalGroup('scale', false);
+    out.position = evalGroup('position');
+    out.scale = evalGroup('scale');
+
+    const rotItems = [];
+    for (const k of action.keyframes) {
+      const hasQuat = k.quaternion && Number.isFinite(k.quaternion.w);
+      const hasRot = k.rotation && (Number.isFinite(k.rotation.x) || Number.isFinite(k.rotation.y) || Number.isFinite(k.rotation.z));
+      if (hasQuat || hasRot) {
+        rotItems.push({
+          frame: k.frame,
+          q: hasQuat
+            ? poseToQuaternion({ quaternion: k.quaternion })
+            : poseToQuaternion(k.rotation),
+          interpolation: k.interpolation || defaultInterpolation,
+          handles: k.handles || null,
+        });
+      }
+    }
+    const rotExtrap = meta['rotation.x']?.extrapolation || meta['rotation.y']?.extrapolation || meta['rotation.z']?.extrapolation || 'constant';
+    out.rotation = sampleQuaternionTrack(rotItems, actionFrame, defaultInterpolation, rotExtrap);
   }
 
   if (Array.isArray(action.boneTracks) && action.boneTracks.length > 0) {
@@ -886,32 +1037,26 @@ function sampleActionChannelPose(action, actionFrame, defaultInterpolation = 'sm
       }
 
       if (Array.isArray(bt.rotationTrack) && bt.rotationTrack.length > 0) {
-        const res = {};
-        let any = false;
-        for (const axis of ['x', 'y', 'z']) {
-          const pts = [];
-          for (const rk of bt.rotationTrack) {
-            let e = rk.euler;
-            if (!e && rk.quaternion) {
-              const tmp = new THREE.Euler().setFromQuaternion(
-                new THREE.Quaternion(rk.quaternion.x, rk.quaternion.y, rk.quaternion.z, rk.quaternion.w)
-              );
-              e = { x: tmp.x, y: tmp.y, z: tmp.z };
-            }
-            if (e && Number.isFinite(e[axis])) {
-              pts.push(makePt(rk, e[axis], `rotation.${axis}`));
-            }
-          }
-          if (pts.length > 0) {
-            res[axis] = evaluateFCurve(pts, actionFrame, {
-              defaultInterpolation,
-              extrapolation: meta[bPrefix + `rotation.${axis}`]?.extrapolation || 'constant',
-              unwrapAngles: true,
+        const rotItems = [];
+        for (const rk of bt.rotationTrack) {
+          const hasQuat = rk.quaternion && Number.isFinite(rk.quaternion.w);
+          const hasEuler = rk.euler && (Number.isFinite(rk.euler.x) || Number.isFinite(rk.euler.y) || Number.isFinite(rk.euler.z));
+          if (hasQuat || hasEuler) {
+            rotItems.push({
+              frame: rk.frame,
+              q: hasQuat
+                ? poseToQuaternion({ quaternion: rk.quaternion })
+                : poseToQuaternion(rk.euler),
+              interpolation: rk.interpolation || defaultInterpolation,
+              handles: rk.handles || null,
             });
-            any = true;
           }
         }
-        if (any) bPose.rotation = res;
+        const rotExtrap = meta[bPrefix + 'rotation.x']?.extrapolation
+          || meta[bPrefix + 'rotation.y']?.extrapolation
+          || meta[bPrefix + 'rotation.z']?.extrapolation
+          || 'constant';
+        bPose.rotation = sampleQuaternionTrack(rotItems, actionFrame, defaultInterpolation, rotExtrap);
       }
 
       if (bPose.position || bPose.rotation) {
@@ -928,7 +1073,18 @@ function blendPoseGroup(acc, sample, prop, blendMode, influence) {
   const w = Math.max(0, Math.min(1, influence));
   if (w <= 0) return acc;
 
-  const isRot = prop === 'rotation';
+  if (prop === 'rotation') {
+    const qSample = poseToQuaternion(sample);
+    const qBase = acc ? poseToQuaternion(acc) : new THREE.Quaternion();
+    if (blendMode === 'add' || blendMode === 'multiply') {
+      if (qSample.w < 0) qSample.set(-qSample.x, -qSample.y, -qSample.z, -qSample.w);
+      const qDelta = _idQ.clone().slerp(qSample, w).normalize();
+      return quaternionToPose(qBase.clone().multiply(qDelta).normalize());
+    }
+    if (qBase.dot(qSample) < 0) qSample.set(-qSample.x, -qSample.y, -qSample.z, -qSample.w);
+    return quaternionToPose(qBase.clone().slerp(qSample, w).normalize());
+  }
+
   const isScale = prop === 'scale';
   const out = acc ? { ...acc } : {};
 
@@ -946,8 +1102,6 @@ function blendPoseGroup(acc, sample, prop, blendMode, influence) {
       // 'replace'
       if (!Number.isFinite(out[axis])) {
         out[axis] = w >= 0.999 ? sv : ((isScale ? 1 : 0) + w * (sv - (isScale ? 1 : 0)));
-      } else if (isRot) {
-        out[axis] = base + w * shortestAngleDiff(base, sv);
       } else {
         out[axis] = base + w * (sv - base);
       }

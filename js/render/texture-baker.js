@@ -7,7 +7,7 @@
 
 import * as THREE from 'three';
 import { BAKE_MODE, RenderKernel, RenderPool, loadKernelBytes, splitRows } from './rust-render-bridge.js';
-import { packSceneForRust } from './rust-scene-pack.js';
+import { packSceneForRust } from './scene-abi-adapter.js';
 import { ensurePaintLayerStack } from '../core/paint-layers.js';
 import { smartUVProjectGeometry, applyUVGeometryUpdate } from '../core/geometry/uv-unwrap.js';
 
@@ -156,16 +156,29 @@ export async function bakeMeshTexture({
 
   const dummyCam = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
   dummyCam.position.set(0, 0, 5);
-  const packedScene = packSceneForRust({ scene: bvhScene, camera: dummyCam, width: w, height: h });
-
-  const bytes = externalKernel ? null : await loadKernelBytes(wasmSource);
-  const main = externalKernel || await RenderKernel.create(bytes);
-  main.loadScene(packedScene);
-
   const effectiveCage = highPolyMesh && !(cageOffset > 0) ? 0.25 : cageOffset;
   let ownedPool = null;
   const useThreads = threads !== 1 && !externalKernel && RenderPool.supported();
   let activePool = externalPool;
+
+  const bytes = externalKernel ? null : await loadKernelBytes(wasmSource);
+  let ownedMain = null;
+  let main = externalKernel || (!useThreads ? (ownedMain = await RenderKernel.create(bytes)) : null);
+  // Note: bake.rs queries scene.bvh directly (not CpuTlas), so keep supportTlas: false;
+  // route single-threaded ABI-capable runs through zero-copy ABI buildCpuScene.
+  const useAbiBake = !useThreads && Boolean(main?.hasSceneAbi);
+  const packedScene = packSceneForRust({
+    scene: bvhScene,
+    camera: dummyCam,
+    width: w,
+    height: h,
+    supportTlas: false,
+    kernel: useAbiBake ? main : null,
+    buildCpuScene: useAbiBake,
+  });
+  if (!useThreads) {
+    main.loadScene(packedScene);
+  }
 
   try {
     if (useThreads) {
@@ -207,6 +220,7 @@ export async function bakeMeshTexture({
     }
 
     if (margin > 0) {
+      if (!main) main = ownedMain = await RenderKernel.create(bytes || await loadKernelBytes(wasmSource));
       main.dilateBakeMargin(rgba, cov, w, h, margin);
     }
 
@@ -241,6 +255,8 @@ export async function bakeMeshTexture({
     };
   } finally {
     ownedPool?.dispose();
+    ownedMain?.dispose();
+    if (bvhScene !== scene) bvhScene.clear?.();
   }
 }
 

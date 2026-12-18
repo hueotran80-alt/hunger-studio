@@ -129,8 +129,10 @@ export function solidifyMesh(geometry, params = {}) {
   // offset = -1.0 -> front at 0, back at -thickness
   // offset = 0.0  -> front at +thickness/2, back at -thickness/2
   // offset = 1.0  -> front at +thickness, back at 0
+  const negThick = thickness < 0;
   const frontDist = thickness * (1.0 + offset) * 0.5;
   const backDist = -thickness * (1.0 - offset) * 0.5;
+  const frontSign = negThick ? -1 : 1;
 
   const totalVertCount = origVertCount * 2;
   const outPos = new Float32Array(totalVertCount * 3);
@@ -154,18 +156,18 @@ export function solidifyMesh(geometry, params = {}) {
     outPos[fIdx * 3 + 0] = px + nx * frontDist * miter;
     outPos[fIdx * 3 + 1] = py + ny * frontDist * miter;
     outPos[fIdx * 3 + 2] = pz + nz * frontDist * miter;
-    outNorm[fIdx * 3 + 0] = nx;
-    outNorm[fIdx * 3 + 1] = ny;
-    outNorm[fIdx * 3 + 2] = nz;
+    outNorm[fIdx * 3 + 0] = nx * frontSign;
+    outNorm[fIdx * 3 + 1] = ny * frontSign;
+    outNorm[fIdx * 3 + 2] = nz * frontSign;
 
     // Back vertex
     const bIdx = origVertCount + i;
     outPos[bIdx * 3 + 0] = px + nx * backDist * miter;
     outPos[bIdx * 3 + 1] = py + ny * backDist * miter;
     outPos[bIdx * 3 + 2] = pz + nz * backDist * miter;
-    outNorm[bIdx * 3 + 0] = -nx; // inverted normal for back shell
-    outNorm[bIdx * 3 + 1] = -ny;
-    outNorm[bIdx * 3 + 2] = -nz;
+    outNorm[bIdx * 3 + 0] = -nx * frontSign; // outward normal for back shell
+    outNorm[bIdx * 3 + 1] = -ny * frontSign;
+    outNorm[bIdx * 3 + 2] = -nz * frontSign;
 
     if (outUV && uvAttr) {
       outUV[fIdx * 2 + 0] = uvAttr.getX(i);
@@ -187,46 +189,41 @@ export function solidifyMesh(geometry, params = {}) {
   // 2. Build Triangles
   const indices = [];
 
-  // Front shell (same winding as source)
   if (!onlyRim) {
-    if (index) {
-      for (let i = 0; i < index.count; i++) indices.push(index.getX(i));
-    } else {
-      for (let i = 0; i < origVertCount; i++) indices.push(i);
+    // Front shell
+    for (let t = 0; t < origTriCount; t++) {
+      const i0 = index ? index.getX(t * 3 + 0) : t * 3 + 0;
+      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      if (negThick) indices.push(i0, i2, i1);
+      else indices.push(i0, i1, i2);
     }
 
-    // Back shell (reversed winding so normals face outward)
-    if (index) {
-      for (let t = 0; t < origTriCount; t++) {
-        const i0 = index.getX(t * 3 + 0) + origVertCount;
-        const i1 = index.getX(t * 3 + 1) + origVertCount;
-        const i2 = index.getX(t * 3 + 2) + origVertCount;
-        indices.push(i0, i2, i1); // swap 1 and 2 to invert winding
-      }
-    } else {
-      for (let t = 0; t < origTriCount; t++) {
-        const i0 = t * 3 + 0 + origVertCount;
-        const i1 = t * 3 + 1 + origVertCount;
-        const i2 = t * 3 + 2 + origVertCount;
-        indices.push(i0, i2, i1);
-      }
+    // Back shell (opposite winding so normals face outward)
+    for (let t = 0; t < origTriCount; t++) {
+      const i0 = (index ? index.getX(t * 3 + 0) : t * 3 + 0) + origVertCount;
+      const i1 = (index ? index.getX(t * 3 + 1) : t * 3 + 1) + origVertCount;
+      const i2 = (index ? index.getX(t * 3 + 2) : t * 3 + 2) + origVertCount;
+      if (negThick) indices.push(i0, i1, i2);
+      else indices.push(i0, i2, i1);
     }
   }
 
-  // Rim generation for open surfaces
+  // 3. Rim generation for open surfaces (outward winding for both thickness > 0 and thickness < 0)
   if (fillRim && !isClosed && boundaryEdges.length > 0) {
     for (const edge of boundaryEdges) {
-      const u = edge.v0;
-      const v = edge.v1;
+      const uFront = edge.v0;
+      const vFront = edge.v1;
+      const uBack = uFront + origVertCount;
+      const vBack = vFront + origVertCount;
 
-      const uFront = u;
-      const vFront = v;
-      const uBack = u + origVertCount;
-      const vBack = v + origVertCount;
-
-      // Two triangles per rim quad
-      indices.push(uFront, vFront, vBack);
-      indices.push(uFront, vBack, uBack);
+      if (negThick) {
+        indices.push(uFront, vFront, vBack);
+        indices.push(uFront, vBack, uBack);
+      } else {
+        indices.push(uFront, vBack, vFront);
+        indices.push(uFront, uBack, vBack);
+      }
     }
   }
 
@@ -240,7 +237,6 @@ export function solidifyMesh(geometry, params = {}) {
   for (let i = 0; i < indices.length; i++) indexArray[i] = indices[i];
   outGeom.setIndex(new THREE.BufferAttribute(indexArray, 1));
 
-  outGeom.computeVertexNormals();
   outGeom.computeBoundingBox();
   outGeom.computeBoundingSphere();
 
@@ -283,6 +279,34 @@ export function displaceMesh(geometry, params = {}) {
 
   const perm = createPermutationTable(seed);
 
+  // Weld normals by quantized 3D position so split hard-edge meshes (BoxGeometry, etc.) do not tear at seams
+  let weldedNormals = null;
+  if (direction === 'normal' && norm) {
+    const accum = new Map();
+    const vertKeys = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const key = `${Math.round(pos.getX(i) * 1e5)},${Math.round(pos.getY(i) * 1e5)},${Math.round(pos.getZ(i) * 1e5)}`;
+      vertKeys[i] = key;
+      let sum = accum.get(key);
+      if (!sum) {
+        sum = [0, 0, 0];
+        accum.set(key, sum);
+      }
+      sum[0] += norm.getX(i);
+      sum[1] += norm.getY(i);
+      sum[2] += norm.getZ(i);
+    }
+    for (const sum of accum.values()) {
+      const len = Math.hypot(sum[0], sum[1], sum[2]);
+      if (len > 1e-8) {
+        sum[0] /= len;
+        sum[1] /= len;
+        sum[2] /= len;
+      }
+    }
+    weldedNormals = { accum, vertKeys };
+  }
+
   for (let i = 0; i < count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
@@ -294,11 +318,15 @@ export function displaceMesh(geometry, params = {}) {
     const disp = (normalizedVal - midlevel) * strength;
 
     if (direction === 'normal' && norm) {
+      const wn = weldedNormals ? weldedNormals.accum.get(weldedNormals.vertKeys[i]) : null;
+      const nx = wn ? wn[0] : norm.getX(i);
+      const ny = wn ? wn[1] : norm.getY(i);
+      const nz = wn ? wn[2] : norm.getZ(i);
       pos.setXYZ(
         i,
-        x + norm.getX(i) * disp,
-        y + norm.getY(i) * disp,
-        z + norm.getZ(i) * disp
+        x + nx * disp,
+        y + ny * disp,
+        z + nz * disp
       );
     } else if (direction === 'x') {
       pos.setX(i, x + disp);

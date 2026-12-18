@@ -39,11 +39,11 @@
   </main>
 
   <script type="module">
-    import {
-      SKELETON_JOINTS, buildMocapFrames, applyFootLock, detectFootContacts,
-    } from '../js/animation/mocap-filters.js';
+    import { SKELETON_JOINTS, buildMocapFrames } from '../js/animation/mocap-math.js';
+    import { initMocapKernel, applyFootLockWasm } from '../js/animation/mocap-kernel-bridge.js';
     import { BrowserMocapEngine, POSE_LANDMARK_INDEX } from '../js/animation/browser-mocap.js';
     import { verifyAnimatedGLB, describeReport } from './glb-inspect.mjs';
+    await initMocapKernel();
 
     const resultsEl = document.getElementById('results');
     const summaryEl = document.getElementById('summary');
@@ -145,15 +145,16 @@
         async run() {
           const frames = slidingFrames(40);
           const before = frames.map((f) => f.leftAnkle[0]);
-          const contacts = detectFootContacts(frames, { fps: 30 });
-          const { frames: locked, locked: counts } = applyFootLock(frames, { fps: 30 });
+          const { frames: locked, locked: counts, flags } = applyFootLockWasm(frames, { fps: 30 });
           const after = locked.map((f) => f.leftAnkle[0]);
           const drift = Math.max(...after) - Math.min(...after);
           const driftBefore = Math.max(...before) - Math.min(...before);
           if (driftBefore < 0.2) throw new Error(`dữ liệu chưa trượt: ${driftBefore.toFixed(3)}`);
           if (drift >= 0.02) throw new Error(`drift sau khoá ${drift.toFixed(4)} m`);
           if (counts.left < 30) throw new Error(`chỉ khoá ${counts.left} frames`);
-          if (contacts.right.filter(Boolean).length) throw new Error('chân nhấc bị nhận nhầm');
+          let rightLocked = 0;
+          for (let f = 0; f < frames.length; f++) if (flags[f * 2 + 1]) rightLocked++;
+          if (rightLocked > 0) throw new Error('chân nhấc bị nhận nhầm');
           return `trượt ${driftBefore.toFixed(2)}m → ${drift.toFixed(4)}m · khoá ${counts.left}f`;
         },
       },
@@ -243,13 +244,13 @@
         },
       },
       {
-        name: 'Retarget nhân vật thật (Michelle.glb) có áp Foot-Lock',
+        name: 'Retarget nhân vật thật (Mannequin_CC0.glb) có áp Foot-Lock',
         async run(win) {
           const ui = win.mocapUI;
-          const character = await ui._loadPresetCharacter('models/Michelle.glb', 'Michelle');
+          const character = await ui._loadPresetCharacter('models/Mannequin_CC0.glb', 'Michelle');
           const frames = slidingFrames(36);
           const data = { fps: 30, duration: (frames.length - 1) / 30, mocapFrames: frames };
-          const withLock = ui.retargeter.retarget(character, data, { footLock: true, smoothing: 0.1 });
+          const withLock = await ui.retargeter.retargetAsync(character, data, { footLock: true, smoothing: 0.1 });
           if (!withLock.success) throw new Error(`retarget lỗi: ${withLock.error}`);
           if (!withLock.footLock || !(withLock.footLock.left > 0)) throw new Error('không có frame foot-lock');
           const withoutLock = ui.retargeter.retarget(character, data, { footLock: false });
@@ -262,7 +263,7 @@
         name: 'Retarget tư thế đứng: đầu trên hông, bàn chân dưới hông',
         async run(win) {
           const ui = win.mocapUI;
-          const character = await ui._loadPresetCharacter('models/Michelle.glb', 'Michelle');
+          const character = await ui._loadPresetCharacter('models/Mannequin_CC0.glb', 'Michelle');
           const standing = {
             nose: [0, -0.55, 0], leftShoulder: [-0.18, -0.45, 0], rightShoulder: [0.18, -0.45, 0],
             leftElbow: [-0.3, -0.2, 0], rightElbow: [0.3, -0.2, 0],
@@ -292,13 +293,13 @@
         },
       },
       {
-        name: 'Xuất GLB kèm hoạt cảnh từ nhân vật thật (Michelle.glb)',
+        name: 'Xuất GLB kèm hoạt cảnh từ nhân vật thật (Mannequin_CC0.glb)',
         async run(win) {
           const ui = win.mocapUI;
           const button = win.document.getElementById('btn-mocap-export-glb');
           if (!button) throw new Error('thiếu nút #btn-mocap-export-glb trong panel Mocap');
 
-          const character = await ui._loadPresetCharacter('models/Michelle.glb', 'Michelle');
+          const character = await ui._loadPresetCharacter('models/Mannequin_CC0.glb', 'Michelle');
           const frames = slidingFrames(36);
           const data = { fps: 30, duration: (frames.length - 1) / 30, mocapFrames: frames };
           const applied = ui.retargeter.retarget(character, data, { footLock: true, smoothing: 0.1 });
@@ -332,7 +333,7 @@
         name: 'GLB vừa xuất mở lại được (GLTFLoader): đủ xương, action chạy, khớp dữ liệu',
         async run(win) {
           const ui = win.mocapUI;
-          const character = await ui._loadPresetCharacter('models/Michelle.glb', 'Michelle');
+          const character = await ui._loadPresetCharacter('models/Mannequin_CC0.glb', 'Michelle');
           const frames = slidingFrames(30);
           const data = { fps: 30, duration: (frames.length - 1) / 30, mocapFrames: frames };
           const applied = ui.retargeter.retarget(character, data, { footLock: true, smoothing: 0.1 });
@@ -472,7 +473,7 @@
           const formatBefore = format.value;
           const resolutionBefore = resolution.value;
           try {
-            const character = await ui._loadPresetCharacter('models/Michelle.glb', 'Michelle');
+            const character = await ui._loadPresetCharacter('models/Mannequin_CC0.glb', 'Michelle');
             const frames = slidingFrames(60);
             const applied = ui.retargeter.retarget(character, { fps: 30, duration: 59 / 30, mocapFrames: frames }, { footLock: true });
             if (!applied.success) throw new Error(applied.error);
@@ -483,11 +484,8 @@
             format.value = 'webm-vp9';
             resolution.value = '1280x720';
             win.HTMLAnchorElement.prototype.click = function () {};
-            // Headless encoder can starve right after a heavy suite; one retry
-            // tolerates that, two failures still surface a real regression.
-            let success = await ui.renderVideo();
-            if (!success) { await sleep(500); success = await ui.renderVideo(); }
-            if (!success) throw new Error('render mocap không trả video hợp lệ');
+            const success = await ui.renderVideo();
+            if (!success) throw new Error(`render mocap không trả video hợp lệ (${JSON.stringify(ui.lastRenderDiagnostics || {})})`);
             if (engine.camera !== camera || !engine.controls.enabled || ui._isRendering) throw new Error('render không trả controls/camera');
             if (JSON.stringify([camera.left, camera.right]) !== JSON.stringify(bounds)) throw new Error('render không trả frustum');
             const link = win.document.getElementById('mocap-render-download');

@@ -9,7 +9,7 @@ VFOV = 2 * atan(activeSensorHeight / (2 * focalLengthMm))
 HFOV = 2 * atan(tan(VFOV / 2) * aspect)
 ```
 
-Sensor fit supports `vertical`, `horizontal`, and `auto`. Shift uses a native camera view offset; raster and Three GPU consume it directly, while Rust/WebGPU packers bake it into the forward ray.
+Sensor fit supports `vertical`, `horizontal`, and `auto`. Shift uses a native camera view offset; raster consumes it directly, while Rust/WebGPU packers bake it into the forward ray.
 
 ## Auto-Framing
 

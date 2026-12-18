@@ -186,33 +186,11 @@ class AiChatSsrfTests(ApiTestBase):
 
 
 class UploadTests(ApiTestBase):
-    def test_mocap_upload_rejects_html(self):
-        payload = base64.b64encode(b"<script>alert(1)</script>").decode()
-        status, _, data = self.call("POST", "/api/mocap/upload", {
-            "fileData": payload, "fileName": "poc.html",
-        })
-        self.assertEqual(status, 415)
-        self.assertFalse(data["success"])
-        self.assertEqual(list(Path(self.tmp.name).rglob("*.html")), [])
-
-    def test_mocap_upload_generates_safe_name(self):
-        payload = base64.b64encode(b"fake-webm").decode()
-        status, _, data = self.call("POST", "/api/mocap/upload", {
-            "fileData": payload, "fileName": "../../evil.webm",
-        })
-        self.assertEqual(status, 200)
-        self.assertTrue(data["success"])
-        rel = data["videoPath"]
-        self.assertRegex(rel, r"^models/uploaded_mocap_[0-9a-f]{8,}\.webm$")
-        self.assertTrue(Path(SERVER.MODELS_DIR, Path(rel).name).is_file())
-        self.assertNotIn("..", rel)
-
-    def test_mocap_upload_rejects_invalid_base64(self):
-        status, _, data = self.call("POST", "/api/mocap/upload", {
-            "fileData": "not base64!!!", "fileName": "x.webm",
-        })
-        self.assertEqual(status, 400)
-        self.assertFalse(data["success"])
+    def test_removed_python_mocap_and_hunyuan_endpoints_return_410(self):
+        for ep in ("/api/mocap/upload", "/api/mocap/track", "/api/hunyuan3d/upload", "/api/hunyuan3d/generate"):
+            status, _, data = self.call("POST", ep, {"fileData": "eA==", "fileName": "x.webm"})
+            self.assertEqual(status, 410, f"Expected 410 for removed endpoint {ep}, got {status}: {data}")
+            self.assertFalse(data["success"])
 
     def test_static_never_serves_html_from_upload_dirs(self):
         evil = Path(self.tmp.name, "models", "evil.html")
@@ -230,16 +208,6 @@ class UploadTests(ApiTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(body, b"glTF")
 
-    def test_mocap_track_blocks_path_traversal_and_non_video(self):
-        for payload_path in ("/etc/passwd", "/dev/zero", "../../server.py", "models/../server.py", "models/sub/clip.mp4"):
-            status, _, data = self.call("POST", "/api/mocap/track", {"videoPath": payload_path})
-            self.assertEqual(status, 403, f"expected 403 for {payload_path}, got {status}: {data}")
-            self.assertFalse(data["success"])
-
-        status, _, data = self.call("POST", "/api/mocap/track", {"videoPath": "models/secret.txt"})
-        self.assertEqual(status, 415)
-        self.assertFalse(data["success"])
-
     def test_embed_html_sends_coep_without_coop(self):
         Path(self.tmp.name, "embed.html").write_text("<!doctype html><title>embed</title>")
         status, headers, _ = self.call("GET", "/embed.html")
@@ -248,6 +216,13 @@ class UploadTests(ApiTestBase):
         self.assertEqual(lowered.get("cross-origin-embedder-policy"), "credentialless")
         self.assertEqual(lowered.get("cross-origin-resource-policy"), "cross-origin")
         self.assertNotIn("cross-origin-opener-policy", lowered)
+
+    def test_extensionless_license_uses_text_plain_mime(self):
+        Path(self.tmp.name, "LICENSE").write_text("All Rights Reserved")
+        status, headers, body = self.call("GET", "/LICENSE")
+        self.assertEqual(status, 200)
+        self.assertIn("text/plain", (headers.get("Content-Type") or "").lower())
+        self.assertIn(b"All Rights Reserved", body)
 
 
 class BridgeTargetTests(unittest.TestCase):
@@ -339,6 +314,9 @@ class Wave1HardeningTests(ApiTestBase):
             "ai_config.json",
             "server.py",
             "cloud/service.py",
+            "cloudflare/cloud-bff.js",
+            "cloudflare.config.ts",
+            ".agents/hooks.json",
             "cloud_data/cloud.sqlite3",
             "crates/mesh_kernel/Cargo.toml",
             "Dockerfile",
@@ -414,28 +392,18 @@ class Wave1HardeningTests(ApiTestBase):
             )
             self.assertEqual(bad_status, 403)
 
-            # Non-config admin/AI routes behind a public reverse proxy with Cloud enabled must require STUDIO_TOKEN
-            from cloud.config import CloudConfig
-            from cloud.service import CloudService
-
-            prev_cloud = SERVER.CLOUD
-            SERVER.CLOUD = CloudService(CloudConfig({
-                "provider": "local", "allow_dev_login": True, "session_secret": "p" * 64, "data_dir": self.tmp.name,
-            }))
-            try:
-                proxy_ai_status, _, _ = self.call(
-                    "POST",
-                    "/api/ai/chat",
-                    {"provider": "motapis", "messages": [{"role": "user", "content": "hi"}]},
-                    headers={
-                        "Host": "studio.example.com",
-                        "Origin": "https://studio.example.com",
-                        "X-Forwarded-Proto": "https",
-                    },
-                )
-                self.assertEqual(proxy_ai_status, 401)
-            finally:
-                SERVER.CLOUD = prev_cloud
+            # Non-config admin/AI routes behind a public reverse proxy must require STUDIO_TOKEN
+            proxy_ai_status, _, _ = self.call(
+                "POST",
+                "/api/ai/chat",
+                {"provider": "motapis", "messages": [{"role": "user", "content": "hi"}]},
+                headers={
+                    "Host": "studio.example.com",
+                    "Origin": "https://studio.example.com",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            self.assertEqual(proxy_ai_status, 401)
         finally:
             if prev_proxies is None:
                 os.environ.pop("STUDIO_TRUSTED_PROXIES", None)
@@ -489,77 +457,18 @@ class Wave1HardeningTests(ApiTestBase):
         # Without STUDIO_TTS_ENDPOINT configured, server cleanly returns 503 fallback notice.
         self.assertIn(st, (503,))
 
-    def test_cloud_ai_chat_metering_refund_and_byok(self):
-        from cloud.config import CloudConfig
-        from cloud.service import CloudService
+    def test_cloud_endpoints_delegate_to_cloudflare_edge(self):
+        st_status, _, data_status = self.call("GET", "/api/cloud/status")
+        self.assertEqual(st_status, 200)
+        self.assertEqual(data_status["enabled"], False)
+        self.assertEqual(data_status["provider"], "cloudflare-edge")
 
-        prev_cloud = SERVER.CLOUD
-        cfg = CloudConfig({
-            "provider": "local",
-            "allow_dev_login": True,
-            "session_secret": "m" * 64,
-            "data_dir": self.tmp.name,
-            "free_credits": 10,
-            "costs": {"save_project": 1, "upload_asset": 5, "ai_chat": 3},
+        st_chat, _, data_chat = self.call("POST", "/api/cloud/ai/chat", {
+            "provider": "gemini",
+            "messages": [{"role": "user", "content": "hi"}],
         })
-        svc = CloudService(cfg)
-        SERVER.CLOUD = svc
-        try:
-            # 1) Unauthenticated rejected 401
-            st_unauth, _, _ = self.call("POST", "/api/cloud/ai/chat", {
-                "provider": "motapis",
-                "messages": [{"role": "user", "content": "hi"}],
-            })
-            self.assertEqual(st_unauth, 401)
-
-            _, _, login_res = self.call("POST", "/api/cloud/dev-login", {"email": "ai@example.com"})
-            auth_hdr = {"Authorization": f"Bearer {login_res['session']['token']}"}
-
-            # 2) Failed upstream refunds charged credits
-            with patch.object(
-                SERVER.BlenderStudioHTTPRequestHandler,
-                "_execute_ai_proxy",
-                return_value=(False, 502, {"success": False, "error": "upstream down"}),
-            ):
-                st_fail, _, _ = self.call("POST", "/api/cloud/ai/chat", {
-                    "provider": "motapis",
-                    "model": "claude-sonnet-4-6",
-                    "messages": [{"role": "user", "content": "cube"}],
-                }, headers=auth_hdr)
-            self.assertEqual(st_fail, 502)
-            _, _, me_after_fail = self.call("GET", "/api/cloud/me", headers=auth_hdr)
-            self.assertEqual(me_after_fail["user"]["credits"], 10)
-
-            # 3) Success deducts 3 credits -> 7 remaining
-            with patch.object(
-                SERVER.BlenderStudioHTTPRequestHandler,
-                "_execute_ai_proxy",
-                return_value=(True, 200, {"choices": [{"message": {"content": "ok"}}]}),
-            ):
-                st_ok, _, res_ok = self.call("POST", "/api/cloud/ai/chat", {
-                    "provider": "motapis",
-                    "model": "claude-sonnet-4-6",
-                    "messages": [{"role": "user", "content": "cube"}],
-                }, headers=auth_hdr)
-            self.assertEqual(st_ok, 200, res_ok)
-            self.assertEqual(res_ok["cloudCredits"], 7)
-
-            # 4) BYOK bypasses credit deduction (stays 7)
-            with patch.object(
-                SERVER.BlenderStudioHTTPRequestHandler,
-                "_execute_ai_proxy",
-                return_value=(True, 200, {"choices": [{"message": {"content": "ok byok"}}]}),
-            ) as mock_proxy:
-                st_byok, _, res_byok = self.call("POST", "/api/cloud/ai/chat", {
-                    "provider": "motapis",
-                    "model": "claude-sonnet-4-6",
-                    "messages": [{"role": "user", "content": "sphere"}],
-                }, headers={**auth_hdr, "X-AI-Provider-Key": "sk-user-secret"})
-            self.assertEqual(st_byok, 200, res_byok)
-            self.assertEqual(res_byok["cloudCredits"], 7)
-            self.assertEqual(mock_proxy.call_args.kwargs.get("byok_key"), "sk-user-secret")
-        finally:
-            SERVER.CLOUD = prev_cloud
+        self.assertEqual(st_chat, 503)
+        self.assertEqual(data_chat["error"]["code"], "E_CLOUD_EDGE_ONLY")
 
     def test_ai_proxy_deprioritizes_403_and_cools_down_429_keys(self):
         from urllib.error import HTTPError
@@ -624,6 +533,50 @@ class Wave1HardeningTests(ApiTestBase):
         self.assertFalse(old_upload.exists())
         self.assertTrue(fresh_upload.exists())
         self.assertTrue(sample_video.exists())
+
+    def test_telemetry_fail_closed_urlsplit_and_public_ingest_guard(self):
+        prev_tok = os.environ.get("TELEMETRY_ADMIN_TOKEN")
+        prev_studio = SERVER.STUDIO_TOKEN
+        try:
+            # 1. Fail-closed when TELEMETRY_ADMIN_TOKEN is unset (AUD-SEC-03)
+            os.environ.pop("TELEMETRY_ADMIN_TOKEN", None)
+            self.assertFalse(SERVER._check_telemetry_admin_header({}))
+            st_sum, _, _ = self.call("GET", "/api/telemetry/summary")
+            self.assertEqual(st_sum, 401)
+            st_fb_unauth, _, _ = self.call("GET", "/api/telemetry/feedback?limit=5")
+            self.assertEqual(st_fb_unauth, 401)
+
+            # 2. Public POST /api/telemetry/event & /feedback succeed even when STUDIO_TOKEN is enabled
+            SERVER.STUDIO_TOKEN = "admin-only-token-xyz"
+            st_ev, _, body_ev = self.call("POST", "/api/telemetry/event", {
+                "sessionId": "sec-test-sess",
+                "events": [{"kind": "analytics", "name": "landing_view", "workspace": "landing"}],
+            })
+            self.assertEqual(st_ev, 202)
+            self.assertTrue(body_ev["ok"])
+            st_post_fb, _, body_fb = self.call("POST", "/api/telemetry/feedback", {
+                "category": "bug",
+                "message": "Telemetry urlsplit regression check",
+            })
+            self.assertEqual(st_post_fb, 201)
+            self.assertTrue(body_fb["ok"])
+
+            # 3. GET /api/telemetry/feedback?limit=5 succeeds (no NameError: urlparse) with valid admin token
+            os.environ["TELEMETRY_ADMIN_TOKEN"] = "tel-admin-secret-999"
+            st_fb_ok, _, data_fb = self.call(
+                "GET",
+                "/api/telemetry/feedback?limit=5&category=bug",
+                headers={"X-Telemetry-Admin-Token": "tel-admin-secret-999"},
+            )
+            self.assertEqual(st_fb_ok, 200)
+            self.assertTrue(data_fb["ok"])
+            self.assertGreaterEqual(data_fb["count"], 1)
+        finally:
+            SERVER.STUDIO_TOKEN = prev_studio
+            if prev_tok is None:
+                os.environ.pop("TELEMETRY_ADMIN_TOKEN", None)
+            else:
+                os.environ["TELEMETRY_ADMIN_TOKEN"] = prev_tok
 
 
 if __name__ == "__main__":

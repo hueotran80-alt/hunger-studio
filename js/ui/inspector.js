@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { escapeHtml } from '../core/escape-html.js';
 import { TransformCommand } from '../core/scene-manager.js';
 import { PoseChangeCommand } from '../animation/rig-system.js';
+import { userPreferences } from '../core/user-preferences.js';
+import { iconSvg } from './icons.js';
+import { t } from '../core/i18n.js';
 /**
  * Web Blender Studio - Inspector / Properties Module
  * Handles object transform (drag-to-scrub), PBR material editing, and mesh statistics.
@@ -73,6 +76,113 @@ export class Inspector {
   initDOM() {
     if (!this.container) return;
 
+    if (typeof document !== 'undefined' && !document.getElementById('hunger-inspector-prefs-styles')) {
+      const style = document.createElement('style');
+      style.id = 'hunger-inspector-prefs-styles';
+      style.textContent = `
+        .inspector-mode-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 6px 8px;
+          margin-bottom: 6px;
+          background: var(--b-bg-darker, #202020);
+          border: 1px solid var(--b-border-dark, #161616);
+          border-radius: 4px;
+        }
+        .inspector-mode-label {
+          font-size: 10.5px;
+          font-weight: 600;
+          letter-spacing: 0.03em;
+          text-transform: uppercase;
+          color: var(--b-text-secondary, #a3a3a3);
+        }
+        .inspector-mode-seg {
+          display: inline-flex;
+          gap: 2px;
+          padding: 2px;
+          border-radius: 4px;
+          background: var(--b-bg-input, #1d1d1d);
+          border: 1px solid var(--b-border-light, #3d3d3d);
+        }
+        .inspector-mode-btn {
+          border: none;
+          border-radius: 3px;
+          padding: 2px 9px;
+          font-size: 10.5px;
+          font-weight: 500;
+          background: transparent;
+          color: var(--b-text-secondary, #a3a3a3);
+          cursor: pointer;
+        }
+        .inspector-mode-btn.active {
+          background: var(--b-accent-blue, #4772b3);
+          color: #ffffff;
+          font-weight: 600;
+        }
+        .prop-pin-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 20px;
+          height: 20px;
+          padding: 0;
+          margin-left: 4px;
+          border-radius: 3px;
+          border: 1px solid transparent;
+          background: transparent;
+          color: var(--b-text-muted, #737373);
+          cursor: pointer;
+          flex-shrink: 0;
+        }
+        .prop-pin-btn:hover {
+          background: var(--b-bg-hover, #404040);
+          color: var(--b-text-primary, #e6e6e6);
+        }
+        .prop-pin-btn.is-pinned {
+          color: var(--b-active-orange, #e28522);
+        }
+        .pinned-props-card {
+          border-color: rgba(226, 133, 34, 0.45);
+        }
+        .blender-properties-panel.inspector-simple-mode .prop-card[data-complexity="pro"],
+        .blender-properties-panel.inspector-simple-mode .prop-card-advanced {
+          display: none;
+        }
+        .inspector-pro-switch-banner {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+          padding: 8px 10px;
+          margin-top: 6px;
+          border-radius: 4px;
+          background: var(--b-bg-darker, #202020);
+          border: 1px solid var(--b-border-light, #3d3d3d);
+          font-size: 11px;
+          color: var(--b-text-secondary, #a3a3a3);
+        }
+        .inspector-pro-switch-btn {
+          padding: 4px 9px;
+          border-radius: 4px;
+          border: 1px solid var(--b-border-light, #3d3d3d);
+          background: var(--b-bg-subtle, #383838);
+          color: var(--b-text-primary, #e6e6e6);
+          font-size: 11px;
+          font-weight: 500;
+          cursor: pointer;
+        }
+        .inspector-pro-switch-btn:hover {
+          background: var(--b-accent-blue, #4772b3);
+          border-color: var(--b-accent-blue, #4772b3);
+          color: #ffffff;
+        }
+      `;
+      document.head.appendChild(style);
+    }
+
     this.container.innerHTML = `
       <div class="blender-properties-panel">
         <!-- Vertical category navigation bar -->
@@ -124,6 +234,18 @@ export class Inspector {
         this.render();
       });
     });
+
+    if (!this._unsubUserPrefs && userPreferences?.onChange) {
+      this._unsubUserPrefs = userPreferences.onChange((prefs) => {
+        const panelEl = this.container?.querySelector('.blender-properties-panel');
+        if (panelEl) {
+          panelEl.classList.toggle('inspector-simple-mode', prefs?.inspectorMode === 'simple');
+        }
+        if (!this.isEditingInput) {
+          this.queueRender();
+        }
+      });
+    }
   }
 
   bindSceneEvents() {
@@ -276,6 +398,12 @@ export class Inspector {
   render() {
     if (!this.contentBody) return;
 
+    const inspectorMode = userPreferences.get('inspectorMode') || 'pro';
+    const panelEl = this.container?.querySelector('.blender-properties-panel');
+    if (panelEl) {
+      panelEl.classList.toggle('inspector-simple-mode', inspectorMode === 'simple');
+    }
+
     const currentTargetUuid = this.targetObject?.uuid || null;
     if (this.activeTab !== 'material' || currentTargetUuid !== this._lastPbrTargetUuid) {
       this._procPbrAbort?.abort?.();
@@ -286,26 +414,35 @@ export class Inspector {
 
     if (this.activeTab === 'world') {
       this.contentBody.innerHTML = '';
+      this.renderInspectorModeBar();
       this.renderWorldSection();
+      this._applySimpleModeVisibility();
       return;
     }
 
     if (!this.targetObject) {
-      this.contentBody.innerHTML = `
-        <div class="empty-inspector-msg">
-          <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor" style="opacity: 0.3; margin-bottom: 8px;">
-            <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
-          </svg>
-          <div>Select an object in the 3D Viewport or Outliner to view and edit its properties.</div>
-        </div>
+      this.contentBody.innerHTML = '';
+      this.renderInspectorModeBar();
+      const emptyWrap = document.createElement('div');
+      emptyWrap.className = 'empty-inspector-msg';
+      emptyWrap.innerHTML = `
+        <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor" style="opacity: 0.3; margin-bottom: 8px;">
+          <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
+        </svg>
+        <div>Select an object in the 3D Viewport or Outliner to view and edit its properties.</div>
       `;
+      this.contentBody.appendChild(emptyWrap);
       return;
     }
 
     this.contentBody.innerHTML = '';
+    this.renderInspectorModeBar();
 
     // Header identity (name + visibility)
     this.renderIdentitySection();
+
+    // Pinned quick-access properties
+    this.renderPinnedPropertiesSection();
 
     // Camera objects have their own lens / clipping controls.
     const cameraEntry = window.cameraManager?.getCameraEntry(this.targetObject);
@@ -316,6 +453,7 @@ export class Inspector {
       } else if (this.activeTab === 'world') {
         this.renderWorldSection();
       }
+      this._applySimpleModeVisibility();
       return;
     }
 
@@ -335,6 +473,7 @@ export class Inspector {
       } else {
         this.contentBody.innerHTML += `<div class="empty-inspector-msg">Selected light does not support mesh ${escapeHtml(this.activeTab)} properties.</div>`;
       }
+      this._applySimpleModeVisibility();
       return;
     }
 
@@ -392,6 +531,272 @@ export class Inspector {
     } else if (this.activeTab === 'armature') {
       this.renderArmatureSection();
     }
+
+    this._applySimpleModeVisibility();
+  }
+
+  renderInspectorModeBar() {
+    if (!this.contentBody) return;
+    const mode = userPreferences.get('inspectorMode') || 'pro';
+    const bar = document.createElement('div');
+    bar.className = 'inspector-mode-bar';
+    bar.innerHTML = `
+      <span class="inspector-mode-label">${escapeHtml(t('insp.modeLabel', 'Mode'))}</span>
+      <div class="inspector-mode-seg" role="group" aria-label="${escapeHtml(t('insp.modeLabel', 'Inspector Mode'))}">
+        <button type="button" class="inspector-mode-btn ${mode === 'simple' ? 'active' : ''}" data-inspector-mode="simple" aria-pressed="${mode === 'simple'}">${escapeHtml(t('insp.simple', 'Simple'))}</button>
+        <button type="button" class="inspector-mode-btn ${mode === 'pro' ? 'active' : ''}" data-inspector-mode="pro" aria-pressed="${mode === 'pro'}">${escapeHtml(t('insp.pro', 'Pro'))}</button>
+      </div>
+    `;
+    bar.querySelectorAll('[data-inspector-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.inspectorMode;
+        if (nextMode !== userPreferences.get('inspectorMode')) {
+          userPreferences.update({ inspectorMode: nextMode });
+          this.render();
+        }
+      });
+    });
+    this.contentBody.appendChild(bar);
+  }
+
+  _applySimpleModeVisibility() {
+    if (!this.contentBody) return;
+    const mode = userPreferences.get('inspectorMode') || 'pro';
+    const proCards = this.contentBody.querySelectorAll('.prop-card[data-complexity="pro"], .prop-card-advanced');
+    if (mode !== 'simple') {
+      proCards.forEach((c) => {
+        c.hidden = false;
+      });
+      return;
+    }
+    let hiddenCount = 0;
+    proCards.forEach((c) => {
+      c.hidden = true;
+      hiddenCount++;
+    });
+    if (hiddenCount > 0) {
+      const banner = document.createElement('div');
+      banner.className = 'inspector-pro-switch-banner';
+      banner.innerHTML = `
+        <span>${escapeHtml(t('insp.proHiddenHint', 'Advanced technical panels are hidden in Simple mode.'))}</span>
+        <button type="button" class="inspector-pro-switch-btn">${escapeHtml(t('insp.switchToPro', 'Switch to Pro for advanced settings'))}</button>
+      `;
+      banner.querySelector('.inspector-pro-switch-btn')?.addEventListener('click', () => {
+        userPreferences.update({ inspectorMode: 'pro' });
+        this.render();
+      });
+      this.contentBody.appendChild(banner);
+    }
+  }
+
+  _createPinButtonHtml(propId, label = '') {
+    const pinned = userPreferences.isPropertyPinned(propId);
+    const title = pinned ? t('insp.unpinProperty', 'Unpin property') : t('insp.pinProperty', 'Pin to top');
+    const aria = label ? `${title}: ${label}` : title;
+    return `<button type="button" class="prop-pin-btn ${pinned ? 'is-pinned' : ''}" data-pin-prop="${escapeHtml(propId)}" aria-label="${escapeHtml(aria)}" aria-pressed="${pinned}" title="${escapeHtml(title)}">${iconSvg('pin', { size: 13 })}</button>`;
+  }
+
+  _bindPinToggleButtons(container) {
+    if (!container) return;
+    container.querySelectorAll('[data-pin-prop]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const propId = btn.dataset.pinProp;
+        if (!propId) return;
+        userPreferences.togglePinnedProperty(propId);
+        this.render();
+      });
+    });
+  }
+
+  renderPinnedPropertiesSection() {
+    if (!this.targetObject || !this.contentBody) return;
+    const pinned = userPreferences.getAll().pinnedProperties || [];
+    if (pinned.length === 0) return;
+
+    const editableMeshes = this._collectEditableMeshes(this.targetObject);
+    const targetMesh = this.targetObject.isMesh
+      ? this.targetObject
+      : (editableMeshes.find((m) => m === this.targetObject.userData?._lastClickedMesh) || editableMeshes[0] || null);
+    const matArray = targetMesh && Array.isArray(targetMesh.material) ? targetMesh.material : null;
+    const matSlotIdx = matArray
+      ? Math.min(matArray.length - 1, Math.max(0, targetMesh.userData?._activeMatSlotIndex || 0))
+      : 0;
+    const mat = targetMesh
+      ? (matArray ? matArray[matSlotIdx] : (targetMesh.material || (Array.isArray(targetMesh.materials) ? targetMesh.materials[0] : null)))
+      : null;
+
+    const pos = this.targetObject.position || { x: 0, y: 0, z: 0 };
+    const rot = this.targetObject.rotation ? {
+      x: this.targetObject.rotation.x * RAD2DEG,
+      y: this.targetObject.rotation.y * RAD2DEG,
+      z: this.targetObject.rotation.z * RAD2DEG,
+    } : { x: 0, y: 0, z: 0 };
+    const scale = this.targetObject.scale || { x: 1, y: 1, z: 1 };
+
+    const rowsHtml = [];
+    for (const propId of pinned) {
+      if (propId === 'transform.location') {
+        rowsHtml.push(`
+          <div class="prop-row" data-pinned-row="transform.location">
+            <span class="prop-label">Location</span>
+            <div class="prop-field-group">
+              ${this.createScrubGroupHTML('pos', 'X', pos.x, 'm')}
+              ${this.createScrubGroupHTML('pos', 'Y', pos.y, 'm')}
+              ${this.createScrubGroupHTML('pos', 'Z', pos.z, 'm')}
+            </div>
+            ${this._createPinButtonHtml('transform.location', 'Location')}
+          </div>
+        `);
+      } else if (propId === 'transform.rotation') {
+        rowsHtml.push(`
+          <div class="prop-row" data-pinned-row="transform.rotation">
+            <span class="prop-label">Rotation</span>
+            <div class="prop-field-group">
+              ${this.createScrubGroupHTML('rot', 'X', rot.x, '°')}
+              ${this.createScrubGroupHTML('rot', 'Y', rot.y, '°')}
+              ${this.createScrubGroupHTML('rot', 'Z', rot.z, '°')}
+            </div>
+            ${this._createPinButtonHtml('transform.rotation', 'Rotation')}
+          </div>
+        `);
+      } else if (propId === 'transform.scale') {
+        rowsHtml.push(`
+          <div class="prop-row" data-pinned-row="transform.scale">
+            <span class="prop-label">Scale</span>
+            <div class="prop-field-group">
+              ${this.createScrubGroupHTML('scale', 'X', scale.x, '')}
+              ${this.createScrubGroupHTML('scale', 'Y', scale.y, '')}
+              ${this.createScrubGroupHTML('scale', 'Z', scale.z, '')}
+            </div>
+            ${this._createPinButtonHtml('transform.scale', 'Scale')}
+          </div>
+        `);
+      } else if (propId === 'material.color' && mat && !mat.userData?.isDefaultClay) {
+        const hex = mat.color ? `#${mat.color.getHexString()}` : '#cccccc';
+        rowsHtml.push(`
+          <div class="prop-row" data-pinned-row="material.color">
+            <label class="prop-label" for="pinned-mat-color">Base Color</label>
+            <div class="prop-color-wrap">
+              <input type="color" class="prop-color-input" id="pinned-mat-color" value="${hex}" />
+              <span class="prop-color-hex" id="pinned-mat-color-hex">${hex.toUpperCase()}</span>
+            </div>
+            ${this._createPinButtonHtml('material.color', 'Base Color')}
+          </div>
+        `);
+      } else if (propId === 'material.roughness' && mat && !mat.userData?.isDefaultClay) {
+        const rough = mat.roughness !== undefined ? mat.roughness : 0.5;
+        rowsHtml.push(`
+          <div class="prop-row" data-pinned-row="material.roughness">
+            <label class="prop-label" for="pinned-mat-roughness">Roughness</label>
+            <div class="prop-slider-wrap">
+              <input type="range" class="prop-slider" id="pinned-mat-roughness" min="0" max="1" step="0.01" value="${rough}" />
+              <span class="prop-slider-val" id="pinned-mat-roughness-val">${rough.toFixed(2)}</span>
+            </div>
+            ${this._createPinButtonHtml('material.roughness', 'Roughness')}
+          </div>
+        `);
+      } else if (propId === 'material.metalness' && mat && !mat.userData?.isDefaultClay) {
+        const metal = mat.metalness !== undefined ? mat.metalness : 0.0;
+        rowsHtml.push(`
+          <div class="prop-row" data-pinned-row="material.metalness">
+            <label class="prop-label" for="pinned-mat-metalness">Metallic</label>
+            <div class="prop-slider-wrap">
+              <input type="range" class="prop-slider" id="pinned-mat-metalness" min="0" max="1" step="0.01" value="${metal}" />
+              <span class="prop-slider-val" id="pinned-mat-metalness-val">${metal.toFixed(2)}</span>
+            </div>
+            ${this._createPinButtonHtml('material.metalness', 'Metallic')}
+          </div>
+        `);
+      }
+    }
+
+    if (rowsHtml.length === 0) return;
+
+    const card = this.createCard(t('insp.pinnedTitle', 'Pinned Properties'), true);
+    card.card.classList.add('pinned-props-card');
+    card.body.innerHTML = rowsHtml.join('');
+
+    this.setupScrubHandlers(card.body);
+    this._bindPinToggleButtons(card.body);
+
+    const bindPinnedMaterialInput = (el, label, readVal, applyVal) => {
+      if (!el || !mat) return;
+      this._bindInspectorTransaction(
+        el,
+        label,
+        () => readVal(),
+        (e) => {
+          applyVal(e.target.value);
+          mat.needsUpdate = true;
+          this.sceneManager?.requestRender?.();
+        },
+        (saved) => {
+          applyVal(saved);
+          mat.needsUpdate = true;
+          this.sceneManager?.requestRender?.();
+          this.queueRender();
+        }
+      );
+    };
+
+    const pinnedColor = card.body.querySelector('#pinned-mat-color');
+    const pinnedColorHex = card.body.querySelector('#pinned-mat-color-hex');
+    bindPinnedMaterialInput(
+      pinnedColor,
+      'Base Color',
+      () => (mat.color ? `#${mat.color.getHexString()}` : '#cccccc'),
+      (hex) => {
+        if (mat.color) mat.color.set(hex);
+        if (pinnedColor) pinnedColor.value = hex;
+        if (pinnedColorHex) pinnedColorHex.textContent = String(hex).toUpperCase();
+        const mainColor = this.contentBody?.querySelector('#mat-color-input');
+        const mainHex = this.contentBody?.querySelector('#mat-color-hex');
+        if (mainColor) mainColor.value = hex;
+        if (mainHex) mainHex.textContent = String(hex).toUpperCase();
+      }
+    );
+
+    const pinnedRough = card.body.querySelector('#pinned-mat-roughness');
+    const pinnedRoughVal = card.body.querySelector('#pinned-mat-roughness-val');
+    bindPinnedMaterialInput(
+      pinnedRough,
+      'Roughness',
+      () => mat.roughness ?? 0.5,
+      (val) => {
+        const v = parseFloat(val);
+        if (!Number.isFinite(v)) return;
+        mat.roughness = v;
+        if (pinnedRough) pinnedRough.value = String(v);
+        if (pinnedRoughVal) pinnedRoughVal.textContent = v.toFixed(2);
+        const mainSlider = this.contentBody?.querySelector('#mat-roughness');
+        const mainVal = this.contentBody?.querySelector('#mat-roughness-val');
+        if (mainSlider) mainSlider.value = String(v);
+        if (mainVal) mainVal.textContent = v.toFixed(2);
+      }
+    );
+
+    const pinnedMetal = card.body.querySelector('#pinned-mat-metalness');
+    const pinnedMetalVal = card.body.querySelector('#pinned-mat-metalness-val');
+    bindPinnedMaterialInput(
+      pinnedMetal,
+      'Metalness',
+      () => mat.metalness ?? 0.0,
+      (val) => {
+        const v = parseFloat(val);
+        if (!Number.isFinite(v)) return;
+        mat.metalness = v;
+        if (pinnedMetal) pinnedMetal.value = String(v);
+        if (pinnedMetalVal) pinnedMetalVal.textContent = v.toFixed(2);
+        const mainSlider = this.contentBody?.querySelector('#mat-metalness');
+        const mainVal = this.contentBody?.querySelector('#mat-metalness-val');
+        if (mainSlider) mainSlider.value = String(v);
+        if (mainVal) mainVal.textContent = v.toFixed(2);
+      }
+    );
+
+    this.contentBody.appendChild(card.card);
   }
 
   renderArmatureSection() {
@@ -1197,6 +1602,7 @@ export class Inspector {
           ${this.createScrubGroupHTML('pos', 'Y', pos.y, 'm')}
           ${this.createScrubGroupHTML('pos', 'Z', pos.z, 'm')}
         </div>
+        ${this._createPinButtonHtml('transform.location', 'Location')}
       </div>
 
       <!-- Rotation -->
@@ -1207,6 +1613,7 @@ export class Inspector {
           ${this.createScrubGroupHTML('rot', 'Y', rot.y, '°')}
           ${this.createScrubGroupHTML('rot', 'Z', rot.z, '°')}
         </div>
+        ${this._createPinButtonHtml('transform.rotation', 'Rotation')}
       </div>
 
       <!-- Scale -->
@@ -1217,6 +1624,7 @@ export class Inspector {
           ${this.createScrubGroupHTML('scale', 'Y', scale.y, '')}
           ${this.createScrubGroupHTML('scale', 'Z', scale.z, '')}
         </div>
+        ${this._createPinButtonHtml('transform.scale', 'Scale')}
       </div>
 
       <!-- Dimensions -->
@@ -1231,6 +1639,7 @@ export class Inspector {
     `;
 
     this.setupScrubHandlers(card.body);
+    this._bindPinToggleButtons(card.body);
     this.contentBody.appendChild(card.card);
   }
 
@@ -2571,6 +2980,7 @@ export class Inspector {
           <input type="color" class="prop-color-input" id="mat-color-input" aria-label="Base Color" value="${hexColor}" />
           <span class="prop-color-hex" id="mat-color-hex">${hexColor.toUpperCase()}</span>
         </div>
+        ${this._createPinButtonHtml('material.color', 'Base Color')}
       </div>
 
       <!-- Roughness -->
@@ -2580,6 +2990,7 @@ export class Inspector {
           <input type="range" class="prop-slider" id="mat-roughness" aria-label="Roughness" min="0" max="1" step="0.01" value="${roughness}" />
           <span class="prop-slider-val" id="mat-roughness-val">${roughness.toFixed(2)}</span>
         </div>
+        ${this._createPinButtonHtml('material.roughness', 'Roughness')}
       </div>
 
       <!-- Metalness -->
@@ -2589,6 +3000,7 @@ export class Inspector {
           <input type="range" class="prop-slider" id="mat-metalness" aria-label="Metallic" min="0" max="1" step="0.01" value="${metalness}" />
           <span class="prop-slider-val" id="mat-metalness-val">${metalness.toFixed(2)}</span>
         </div>
+        ${this._createPinButtonHtml('material.metalness', 'Metallic')}
       </div>
 
       <!-- Opacity -->
@@ -2657,7 +3069,7 @@ export class Inspector {
       <!-- Advanced Principled BSDF Physical Channels -->
       <div style="margin-top: 10px; padding: 6px; background: rgba(0,0,0,0.22); border-radius: 4px; border: 1px solid var(--b-border-dark);">
         <div style="font-size: 11px; font-weight: 600; color: #60a5fa; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;">
-          <span>✨ Principled BSDF (Physical Shading)</span>
+          <span>Principled BSDF (Physical Shading)</span>
         </div>
 
         <!-- 1. Transmission & IOR (Glass / Liquids) -->
@@ -2681,6 +3093,10 @@ export class Inspector {
             <input type="range" class="prop-slider" id="mat-thickness" aria-label="Volume Thickness" min="0" max="5" step="0.1" value="${mat.thickness || 0}" />
             <span class="prop-slider-val" id="mat-thickness-val">${(mat.thickness || 0).toFixed(1)}</span>
           </div>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label" for="mat-thin-walled" title="Architectural flat glass without solid refraction bend">Thin-Walled Glass</label>
+          <input type="checkbox" id="mat-thin-walled" aria-label="Thin-Walled Glass" ${mat.userData?.thinWalled ? 'checked' : ''} />
         </div>
 
         <!-- 2. Clearcoat (Car Paint Lacquer) -->
@@ -2719,6 +3135,29 @@ export class Inspector {
           <div class="prop-color-wrap">
             <input type="color" class="prop-color-input" id="mat-sheen-color-input" aria-label="Sheen Color" value="${mat.sheenColor ? '#' + mat.sheenColor.getHexString() : '#ffffff'}" />
             <span class="prop-color-hex" id="mat-sheen-color-hex">${mat.sheenColor ? '#' + mat.sheenColor.getHexString().toUpperCase() : '#FFFFFF'}</span>
+          </div>
+        </div>
+
+        <!-- 4. Subsurface Scattering (Cycles X Random-Walk SSS) -->
+        <div class="prop-row" style="margin-top: 6px;">
+          <label class="prop-label" for="mat-sss-weight">SSS Weight</label>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="mat-sss-weight" aria-label="Subsurface Scattering Weight" min="0" max="1" step="0.01" value="${Number(mat.userData?.subsurface || 0)}" />
+            <span class="prop-slider-val" id="mat-sss-weight-val">${Number(mat.userData?.subsurface || 0).toFixed(2)}</span>
+          </div>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label" for="mat-sss-scale">SSS Scale</label>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="mat-sss-scale" aria-label="Subsurface Scattering Scale" min="0.005" max="0.5" step="0.005" value="${Number(mat.userData?.subsurfaceScale ?? 0.05)}" />
+            <span class="prop-slider-val" id="mat-sss-scale-val">${Number(mat.userData?.subsurfaceScale ?? 0.05).toFixed(3)}</span>
+          </div>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label" for="mat-sss-aniso">SSS Anisotropy</label>
+          <div class="prop-slider-wrap">
+            <input type="range" class="prop-slider" id="mat-sss-aniso" aria-label="Subsurface Scattering Anisotropy" min="-0.85" max="0.85" step="0.01" value="${Number(mat.userData?.subsurfaceAnisotropy ?? 0)}" />
+            <span class="prop-slider-val" id="mat-sss-aniso-val">${Number(mat.userData?.subsurfaceAnisotropy ?? 0).toFixed(2)}</span>
           </div>
         </div>
       </div>
@@ -3075,6 +3514,7 @@ export class Inspector {
         transmission: m.transmission,
         ior: m.ior,
         thickness: m.thickness,
+        thinWalled: Boolean(m.userData?.thinWalled),
         clearcoat: m.clearcoat,
         clearcoatRoughness: m.clearcoatRoughness,
         sheen: m.sheen,
@@ -3136,6 +3576,10 @@ export class Inspector {
         if (snap.transmission !== undefined) m.transmission = snap.transmission;
         if (snap.ior !== undefined) m.ior = snap.ior;
         if (snap.thickness !== undefined) m.thickness = snap.thickness;
+        if (snap.thinWalled !== undefined) {
+          if (!m.userData) m.userData = {};
+          m.userData.thinWalled = Boolean(snap.thinWalled);
+        }
         if (snap.clearcoat !== undefined) m.clearcoat = snap.clearcoat;
         if (snap.clearcoatRoughness !== undefined) m.clearcoatRoughness = snap.clearcoatRoughness;
         if (snap.sheen !== undefined) m.sheen = snap.sheen;
@@ -3210,6 +3654,7 @@ export class Inspector {
 
     const colorInput = card.body.querySelector('#mat-color-input');
     const colorHex = card.body.querySelector('#mat-color-hex');
+    this._bindPinToggleButtons(card.body);
     bindUndoableControl(colorInput, 'Base Color', (e) => {
       const hex = e.target.value;
       colorHex.textContent = hex.toUpperCase();
@@ -3356,6 +3801,16 @@ export class Inspector {
       ensurePhysical({ thickness: v });
     });
 
+    const thinWalledCheck = card.body.querySelector('#mat-thin-walled');
+    bindUndoableControl(thinWalledCheck, 'Thin-Walled Glass', (e) => {
+      const checked = Boolean(e.target.checked);
+      ensurePhysical({});
+      if (!mat.userData) mat.userData = {};
+      mat.userData.thinWalled = checked;
+      mat.needsUpdate = true;
+      if (this.sceneManager?.requestRender) this.sceneManager.requestRender();
+    }, { event: 'change' });
+
     const clearSlider = card.body.querySelector('#mat-clearcoat');
     const clearVal = card.body.querySelector('#mat-clearcoat-val');
     bindUndoableControl(clearSlider, 'Clearcoat', (e) => {
@@ -3396,6 +3851,39 @@ export class Inspector {
       ensurePhysical({ sheenColor: new THREE.Color(hex) });
     });
 
+    const sssWeightSlider = card.body.querySelector('#mat-sss-weight');
+    const sssWeightVal = card.body.querySelector('#mat-sss-weight-val');
+    bindUndoableControl(sssWeightSlider, 'SSS Weight', (e) => {
+      const v = Math.max(0, Math.min(1, parseFloat(e.target.value) || 0));
+      if (sssWeightVal) sssWeightVal.textContent = v.toFixed(2);
+      mat.userData = mat.userData || {};
+      mat.userData.subsurface = v;
+      mat.needsUpdate = true;
+      engine.requestRender?.();
+    });
+
+    const sssScaleSlider = card.body.querySelector('#mat-sss-scale');
+    const sssScaleVal = card.body.querySelector('#mat-sss-scale-val');
+    bindUndoableControl(sssScaleSlider, 'SSS Scale', (e) => {
+      const v = Math.max(0.005, Math.min(0.5, parseFloat(e.target.value) || 0.05));
+      if (sssScaleVal) sssScaleVal.textContent = v.toFixed(3);
+      mat.userData = mat.userData || {};
+      mat.userData.subsurfaceScale = v;
+      mat.needsUpdate = true;
+      engine.requestRender?.();
+    });
+
+    const sssAnisoSlider = card.body.querySelector('#mat-sss-aniso');
+    const sssAnisoVal = card.body.querySelector('#mat-sss-aniso-val');
+    bindUndoableControl(sssAnisoSlider, 'SSS Anisotropy', (e) => {
+      const v = Math.max(-0.85, Math.min(0.85, parseFloat(e.target.value) || 0));
+      if (sssAnisoVal) sssAnisoVal.textContent = v.toFixed(2);
+      mat.userData = mat.userData || {};
+      mat.userData.subsurfaceAnisotropy = v;
+      mat.needsUpdate = true;
+      engine.requestRender?.();
+    });
+
     // =========================================================================
     // Image Textures (User Uploaded PBR Maps) Logic
     // =========================================================================
@@ -3421,7 +3909,7 @@ export class Inspector {
           }
 
           if (slot === 'diffuse') {
-            texture.colorSpace = THREE.SRGBColorSpace || THREE.sRGBEncoding || '';
+            texture.colorSpace = THREE.SRGBColorSpace;
             mat.map = texture;
             if (mat.color && mat.color.r === 0 && mat.color.g === 0 && mat.color.b === 0) {
               mat.color.set('#ffffff');
@@ -3990,6 +4478,8 @@ export class Inspector {
     const mesh = this.targetObject;
     if (!mesh?.isMesh) return;
     const card = this.createCard('Paint, Bake & Shader Nodes', false);
+    card.card.dataset.complexity = 'pro';
+    card.card.classList.add('prop-card-advanced');
     const matArray = Array.isArray(mesh.material) ? mesh.material : null;
     let matSlotIdx = 0;
     if (matArray && matArray.length > 0) {
@@ -4111,6 +4601,8 @@ export class Inspector {
   // =========================================================================
   renderMeshStatisticsSection() {
     const card = this.createCard('Mesh Statistics', true);
+    card.card.dataset.complexity = 'pro';
+    card.card.classList.add('prop-card-advanced');
     const geom = this.targetObject.geometry;
     const meshObj = this.targetObject;
 
@@ -4181,6 +4673,8 @@ export class Inspector {
     const activeGroup = vg.activeIndex >= 0 && vg.activeIndex < vg.groups.length ? vg.groups[vg.activeIndex] : null;
     const assignW = typeof this.vgAssignWeight === 'number' ? this.vgAssignWeight : 1.0;
     const card = this.createCard(`Vertex Groups (${vg.groups.length})`, true);
+    card.card.dataset.complexity = 'pro';
+    card.card.classList.add('prop-card-advanced');
 
     const rowsHtml = vg.groups.length === 0
       ? `<div style="font-size:11px; color:var(--b-text-secondary); padding:4px 0;">No vertex groups defined on this mesh.</div>`
@@ -4319,6 +4813,8 @@ export class Inspector {
     const mesh = this.targetObject;
     if (!mesh || !mesh.isMesh) return;
     const card = this.createCard('Normals & Shading (Blender 4.x)', true);
+    card.card.dataset.complexity = 'pro';
+    card.card.classList.add('prop-card-advanced');
     const shading = getShadingState(mesh);
     const mode = shading.mode || 'smooth';
     const angle = shading.angleDeg ?? 30;
@@ -6031,6 +6527,8 @@ export class Inspector {
       isScatter ? '🌿 GPU Scatter Group & Foliage Brush' : '⚡ Performance, Auto-LOD & GPU Scatter',
       isScatter
     );
+    card.card.dataset.complexity = 'pro';
+    card.card.classList.add('prop-card-advanced');
 
     if (isScatter) {
       const spec = obj.userData.scatterSpec || {};
@@ -6341,6 +6839,27 @@ export class Inspector {
         </div>
       </div>
       <div class="prop-row">
+        <span class="prop-label">Vol Anisotropy</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="world-vol-aniso" aria-label="Volumetric Anisotropy" min="-0.85" max="0.85" step="0.05" value="${Number(scene?.userData?.volume?.anisotropy ?? 0.5).toFixed(2)}" />
+          <span class="prop-slider-val" id="world-vol-aniso-val">${Number(scene?.userData?.volume?.anisotropy ?? 0.5).toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">Height Falloff</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="world-vol-falloff" aria-label="Volumetric Height Falloff" min="0" max="3.0" step="0.05" value="${Number(scene?.userData?.volume?.heightFalloff ?? 0).toFixed(2)}" />
+          <span class="prop-slider-val" id="world-vol-falloff-val">${Number(scene?.userData?.volume?.heightFalloff ?? 0).toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="prop-row">
+        <span class="prop-label">3D Noise</span>
+        <div class="prop-slider-wrap">
+          <input type="range" class="prop-slider" id="world-vol-noise" aria-label="Volumetric 3D Noise" min="0" max="1" step="0.05" value="${Number(scene?.userData?.volume?.noiseAmount ?? 0).toFixed(2)}" />
+          <span class="prop-slider-val" id="world-vol-noise-val">${Number(scene?.userData?.volume?.noiseAmount ?? 0).toFixed(2)}</span>
+        </div>
+      </div>
+      <div class="prop-row">
         <span class="prop-label">Exposure</span>
         <div class="prop-slider-wrap">
           <input type="range" class="prop-slider" id="world-exposure" min="0.2" max="3.0" step="0.05" value="${exposure.toFixed(2)}" />
@@ -6351,6 +6870,8 @@ export class Inspector {
     this.contentBody.appendChild(card.card);
 
     const auditCard = this.createCard('Exposure QA', true);
+    auditCard.card.dataset.complexity = 'pro';
+    auditCard.card.classList.add('prop-card-advanced');
     auditCard.body.innerHTML = `
       <div class="prop-row">
         <span class="prop-label">Rendered Frame</span>
@@ -6415,6 +6936,8 @@ export class Inspector {
     });
 
     const lookdevCard = this.createCard('Look-Dev Contract', true);
+    lookdevCard.card.dataset.complexity = 'pro';
+    lookdevCard.card.classList.add('prop-card-advanced');
     const presetIds = window.studio?.listLookDevPresets?.() || [];
     const presetLabels = {
       archviz_day: 'Archviz Day',
@@ -6519,9 +7042,34 @@ export class Inspector {
       engine?.requestRender?.();
     });
 
+    const syncWorldVolume = (enabledOverride) => {
+      if (!scene) return;
+      const on = enabledOverride !== undefined ? Boolean(enabledOverride) : Boolean(card.body.querySelector('#world-fog-enable')?.checked);
+      const dens = parseFloat(card.body.querySelector('#world-fog-density')?.value || '0.025') || 0.025;
+      const aniso = parseFloat(card.body.querySelector('#world-vol-aniso')?.value || '0.5') || 0;
+      const falloff = parseFloat(card.body.querySelector('#world-vol-falloff')?.value || '0') || 0;
+      const noise = parseFloat(card.body.querySelector('#world-vol-noise')?.value || '0') || 0;
+      scene.userData = scene.userData || {};
+      if (on) {
+        const prev = scene.userData.volume || {};
+        scene.userData.volume = {
+          ...prev,
+          density: dens,
+          anisotropy: aniso,
+          heightFalloff: falloff,
+          noiseAmount: noise,
+          noiseScale: prev.noiseScale ?? 0.35,
+          albedo: prev.albedo || prev.color || [0.9, 0.9, 0.92],
+        };
+      } else {
+        scene.userData.volume = null;
+      }
+    };
+
     card.body.querySelector('#world-fog-enable')?.addEventListener('change', (e) => {
       const d = parseFloat(card.body.querySelector('#world-fog-density')?.value || '0.025');
       env?.enableFog?.(e.target.checked, { density: d });
+      syncWorldVolume(e.target.checked);
       engine?.requestRender?.();
     });
 
@@ -6531,7 +7079,19 @@ export class Inspector {
         if (!env.fogEnabled) env.enableFog?.(true, { density: d });
         else env.updateFog?.({ density: d });
       }
+      if (card.body.querySelector('#world-fog-enable')) card.body.querySelector('#world-fog-enable').checked = true;
+      syncWorldVolume(true);
       engine?.requestRender?.();
+    });
+
+    ['#world-vol-aniso', '#world-vol-falloff', '#world-vol-noise'].forEach((sel) => {
+      card.body.querySelector(sel)?.addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value);
+        const valEl = card.body.querySelector(`${sel}-val`);
+        if (valEl && Number.isFinite(v)) valEl.textContent = v.toFixed(2);
+        syncWorldVolume();
+        engine?.requestRender?.();
+      });
     });
 
     card.body.querySelector('#world-exposure')?.addEventListener('input', (e) => {

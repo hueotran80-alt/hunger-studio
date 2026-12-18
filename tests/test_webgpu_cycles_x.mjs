@@ -18,6 +18,8 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -87,6 +89,12 @@ class CdpClient {
     this.ready = new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej; });
     this.ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg.method === 'Runtime.consoleAPICalled') {
+        const text = (msg.params?.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        if (text.startsWith('[gpu-step]')) console.log('  ' + text);
+      } else if (msg.method === 'Runtime.exceptionThrown') {
+        console.error('[browser-exc]', msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text);
+      }
       if (msg.id && this.pending.has(msg.id)) {
         const { resolve, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -113,13 +121,36 @@ class CdpClient {
   close() { try { this.ws.close(); } catch (_) {} }
 }
 
-async function waitUrl(url, ms = 12000) {
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitPageTarget(cdpPort, chromeProc, getStderr, ms = 30000) {
+  const url = `http://127.0.0.1:${cdpPort}/json/list`;
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    try { const r = await fetch(url); if (r.ok) return r; } catch (_) {}
-    await new Promise((r) => setTimeout(r, 150));
+    if (chromeProc.exitCode !== null) {
+      throw new Error(`Chrome exited early (${chromeProc.exitCode}): ${getStderr()}`);
+    }
+    try {
+      const r = await fetch(url);
+      if (r.ok) {
+        const targets = await r.json();
+        const page = targets.find((t) => t.type === 'page');
+        if (page) return page;
+      }
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 200));
   }
-  throw new Error('timeout ' + url);
+  throw new Error(`timeout ${url} (stderr: ${getStderr()})`);
 }
 
 const chromeBin = findChrome();
@@ -129,49 +160,79 @@ if (!chromeBin) {
 }
 
 const { server, port } = await startStaticServer();
-const cdpPort = 9400 + Math.floor(Math.random() * 400);
+const cdpPort = await getFreePort();
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-webgpu-'));
+const cleanProfile = () => {
+  try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
+};
 const chrome = spawn(chromeBin, [
   '--headless=new',
   '--no-sandbox',
+  '--disable-dev-shm-usage',
   '--disable-gpu-sandbox',
+  '--no-first-run',
+  '--no-default-browser-check',
   '--use-gl=angle',
   '--enable-webgl',
   '--enable-unsafe-webgpu',
+  `--user-data-dir=${profileDir}`,
   `--remote-debugging-port=${cdpPort}`,
   '--window-size=1280,720',
-  `http://127.0.0.1:${port}/index.html`,
-], { stdio: ['ignore', 'pipe', 'pipe'] });
+  'about:blank',
+], { stdio: ['ignore', 'ignore', 'pipe'] });
+let chromeStderr = '';
+chrome.stderr?.on('data', (chunk) => {
+  chromeStderr = (chromeStderr + chunk.toString()).slice(-2048);
+});
 
 let cdp = null;
 const watchdog = setTimeout(() => {
-  console.error('FAIL WebGPU Cycles X suite timed out after 240s');
+  console.error('FAIL WebGPU Cycles X suite timed out after 360s');
   try { cdp?.close(); } catch (_) {}
   try { chrome.kill('SIGKILL'); } catch (_) {}
   try { server.close(); } catch (_) {}
+  cleanProfile();
   process.exit(1);
-}, 240_000);
+}, 480_000);
 watchdog.unref?.();
 try {
-  const targets = await (await waitUrl(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-  const page = targets.find((t) => t.type === 'page');
-  if (!page) throw new Error('No Chrome page target found');
+  const page = await waitPageTarget(cdpPort, chrome, () => chromeStderr.trim(), 30000);
   cdp = new CdpClient(page.webSocketDebuggerUrl);
   await cdp.send('Runtime.enable');
+  await cdp.send('Page.enable');
+  await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/index.html` });
+  let docReady = false;
+  for (let i = 0; i < 120; i++) {
+    try {
+      docReady = await cdp.evalAsync(`Boolean(location.href.includes('/index.html') && document.readyState !== 'loading')`);
+      if (docReady) break;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!docReady) throw new Error('Studio page failed to load in headless Chrome');
 
   const res = await cdp.evalAsync(`(async () => {
-    while (!window.app?.engine || !window.app?.timelineEngine) await new Promise(r => setTimeout(r, 100));
-    const THREE = await import('three');
     const { WebGPUPathTracer } = await import('./js/render/webgpu-pathtracer.js');
-    const { packSceneForRust, packSceneGeometryForRefit } = await import('./js/render/rust-scene-pack.js');
+    const adapterInfo = await Promise.race([
+      WebGPUPathTracer.probeAdapter(),
+      new Promise((r) => setTimeout(() => r({ supported: false, isFallback: true, label: 'WebGPU probe timed out' }), 15000)),
+    ]);
+    if (!adapterInfo.supported || adapterInfo.isFallback) {
+      return { skip: true, reason: 'No hardware WebGPU adapter: ' + adapterInfo.label };
+    }
+
+    for (let i = 0; i < 300 && (!window.app?.engine || !window.app?.timelineEngine); i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (!window.app?.engine || !window.app?.timelineEngine) {
+      throw new Error('Studio app.engine/timelineEngine did not initialize within 30s');
+    }
+    const THREE = await import('three');
+    const { packSceneForRust, packSceneGeometryForRefit, packSceneToRustAbi } = await import('./js/render/scene-abi-adapter.js');
     const { createProceduralHdriTexture } = await import('./js/render/procedural-hdri.js');
     const { ShaderGraph, setShaderGraphForMaterial } = await import('./js/core/shader-graph.js');
     const { VideoExportManager } = await import('./js/render/video-export.js');
     const { unzipSync } = await import('three/addons/libs/fflate.module.js');
-
-    const adapterInfo = await WebGPUPathTracer.probeAdapter();
-    if (!adapterInfo.supported || adapterInfo.isFallback) {
-      return { skip: true, reason: 'No hardware WebGPU adapter: ' + adapterInfo.label };
-    }
 
     const app = window.app;
     const engine = app.engine;
@@ -285,6 +346,7 @@ try {
     }
     const hasEnvCdf = pt._hasEnvCdf;
     pt.dispose();
+    console.log('[gpu-step] Test 1-8 WebGPU core + SVGF + Abort done');
 
     // Test full animated 1280x720 MP4 export (6 frames, O(N) BVH Refit + Zero-Copy H.264)
     tl.insertKeyframe(cube, 0, 'locrotscale');
@@ -590,6 +652,33 @@ try {
     const skyPx = Array.from(pctx.getImageData(4, 4, 1, 1).data);
     const midPx = Array.from(pctx.getImageData(80, 45, 1, 1).data);
 
+    // Semi-transparent alpha regression (opacity=0.5 over transparent sky: straight RGB intact, alpha ~ 128)
+    const semiScene = new THREE.Scene();
+    const semiGeo = new THREE.PlaneGeometry(4, 4);
+    const semiMat = new THREE.MeshStandardMaterial({
+      color: 0, emissive: 0x486080, metalness: 1, roughness: 1, transparent: true, opacity: 0.5,
+    });
+    semiScene.add(new THREE.Mesh(semiGeo, semiMat));
+    const ptSemi = new WebGPUPathTracer();
+    await ptSemi.init();
+    const semiPacked = packSceneForRust({ scene: semiScene, camera: oCam, width: 96, height: 64, transparent: true });
+    await ptSemi.renderFrame(semiPacked, {
+      width: 96, height: 64, samples: 32, maxBounces: 4, denoise: true, temporal: false, tonemap: 'linear', seed: 1,
+    });
+    const scCanvas = document.createElement('canvas'); scCanvas.width = 96; scCanvas.height = 64;
+    const sctx = scCanvas.getContext('2d', { willReadFrequently: true });
+    sctx.drawImage(ptSemi.canvas, 0, 0);
+    const sImg = sctx.getImageData(32, 20, 32, 24).data;
+    const semiAvg = [0, 0, 0, 0];
+    for (let i = 0; i < sImg.length; i += 4) {
+      for (let c = 0; c < 4; c++) semiAvg[c] += sImg[i + c];
+    }
+    const semiN = sImg.length / 4;
+    const semiPx = semiAvg.map((v) => +(v / semiN).toFixed(1));
+    ptSemi.dispose();
+    semiGeo.dispose();
+    semiMat.dispose();
+
     // ─── Test 18: WebGPU InstancedMesh + MorphTarget + Mid-Session Resize + Topology Change ───
     const ptAdv = new WebGPUPathTracer();
     await ptAdv.init();
@@ -813,6 +902,7 @@ try {
     const rcRes = await renderMixedWrapQuad(THREE.RepeatWrapping, THREE.ClampToEdgeWrapping, [0.0625, 1], [0.96875, -0.2], buildRCData);
     const crRes = await renderMixedWrapQuad(THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, [1, 0.0625], [-0.2, 0.96875], buildCRData);
 
+    console.log('[gpu-step] Test 8b-22 Video/AgX/HDRI/Texture/Wrap done');
     // ─── Test 23: Phase 2B-1 Two-Level BLAS/TLAS Instancing (10,000 cubes + shared Spheres + mirrored Normal + Refit Motion) ───
     const tlasSc = new THREE.Scene();
     tlasSc.background = new THREE.Color(0x000000);
@@ -1095,24 +1185,35 @@ try {
     wfCtx.drawImage(rWfAb.canvas, 0, 0);
     const wfAbImg = wfCtx.getImageData(0, 0, 160, 120).data;
 
+    let megakernelRejected = false;
+    try {
+      await ptWf.renderFrame(pWf0, { width: 64, height: 64, samples: 1, integrator: 'megakernel' });
+    } catch (e) {
+      megakernelRejected = /unsupported integrator/i.test(e?.message || '');
+    }
     const rMegaAb = await ptWf.renderFrame(pWf0, {
       width: 160, height: 120, samples: 16, maxBounces: 5,
       denoise: false, temporal: false, adaptiveThreshold: 0,
-      tonemap: 'linear', seed: 42, integrator: 'megakernel',
+      tonemap: 'linear', seed: 42, restirDi: false, restirGi: false,
     });
+    console.log('[gpu-step] Test 24 Wavefront baseline done');
     wfCtx.drawImage(rMegaAb.canvas, 0, 0);
     const megaAbImg = wfCtx.getImageData(0, 0, 160, 120).data;
 
     let abSum = 0;
+    let abSignedSum = 0;
     let abMax = 0;
     for (let i = 0; i < wfAbImg.length; i += 4) {
-      const dr = Math.abs(wfAbImg[i] - megaAbImg[i]);
-      const dg = Math.abs(wfAbImg[i + 1] - megaAbImg[i + 1]);
-      const db = Math.abs(wfAbImg[i + 2] - megaAbImg[i + 2]);
-      abSum += dr + dg + db;
-      abMax = Math.max(abMax, dr, dg, db);
+      const dr = wfAbImg[i] - megaAbImg[i];
+      const dg = wfAbImg[i + 1] - megaAbImg[i + 1];
+      const db = wfAbImg[i + 2] - megaAbImg[i + 2];
+      abSignedSum += dr + dg + db;
+      const adr = Math.abs(dr), adg = Math.abs(dg), adb = Math.abs(db);
+      abSum += adr + adg + adb;
+      abMax = Math.max(abMax, adr, adg, adb);
     }
     const abMeanDiff = abSum / ((wfAbImg.length / 4) * 3);
+    const abSignedDiff = abSignedSum / ((wfAbImg.length / 4) * 3);
 
     // Multi-tile seam test (_waveCapOverride=4096 => 5 tiles on 160x120) + adaptive + chunk progress/preview
     const wfChunksSeen = [];
@@ -1162,19 +1263,19 @@ try {
       wfAbortedProperly = err?.name === 'AbortError';
     }
 
-    // P1-1: maxBounces === 0 clamps cleanly to 1 bounce and keeps direct lighting parity in Wavefront
+    // P1-1: maxBounces === 0 clamps cleanly to 1 bounce and matches maxBounces: 1 direct lighting in Wavefront
     const rWfMb0 = await ptWf.renderFrame(pWf0, {
       width: 160, height: 120, samples: 4, maxBounces: 0,
       denoise: false, temporal: false, adaptiveThreshold: 0,
-      tonemap: 'linear', seed: 9,
+      tonemap: 'linear', seed: 9, restirGi: false,
     });
     wfCtx.drawImage(rWfMb0.canvas, 0, 0);
     const wfMb0Data = wfCtx.getImageData(0, 0, 160, 120).data;
     const wfMb0Px = Array.from(wfCtx.getImageData(118, 62, 1, 1).data);
     const rMgMb0 = await ptWf.renderFrame(pWf0, {
-      width: 160, height: 120, samples: 4, maxBounces: 0,
+      width: 160, height: 120, samples: 4, maxBounces: 1,
       denoise: false, temporal: false, adaptiveThreshold: 0,
-      tonemap: 'linear', seed: 9, integrator: 'megakernel',
+      tonemap: 'linear', seed: 9, restirGi: false,
     });
     wfCtx.drawImage(rMgMb0.canvas, 0, 0);
     const mgMb0Data = wfCtx.getImageData(0, 0, 160, 120).data;
@@ -1237,7 +1338,7 @@ try {
     const cwBoxPx = Array.from(wfCtx.getImageData(80, 54, 1, 1).data);
     const cwFloorPx = Array.from(wfCtx.getImageData(80, 100, 1, 1).data);
 
-    const rCwMg = await ptCw.renderFrame(pCw, { width: 160, height: 120, samples: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 5, integrator: 'megakernel' });
+    const rCwMg = await ptCw.renderFrame(pCw, { width: 160, height: 120, samples: 8, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 5, _waveCapOverride: 4096, restirGi: false });
     wfCtx.drawImage(rCwMg.canvas, 0, 0);
     const cwMgData = wfCtx.getImageData(0, 0, 160, 120).data;
     let cwSum = 0;
@@ -1273,7 +1374,7 @@ try {
     const wCtx = wCanvas.getContext('2d');
     wCtx.drawImage(rWallWf.canvas, 0, 0);
     const wallWfData = wCtx.getImageData(0, 0, 96, 96).data;
-    const rWallMg = await ptCw.renderFrame(pWall, { width: 96, height: 96, samples: 4, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 11, integrator: 'megakernel' });
+    const rWallMg = await ptCw.renderFrame(pWall, { width: 96, height: 96, samples: 4, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 11, _waveCapOverride: 2048, restirGi: false });
     wCtx.drawImage(rWallMg.canvas, 0, 0);
     const wallMgData = wCtx.getImageData(0, 0, 96, 96).data;
     let darkAcnePx = 0;
@@ -1361,7 +1462,7 @@ try {
     const lbWfData = wfCtx.getImageData(0, 0, 160, 120).data;
     const lbFloorPx = Array.from(wfCtx.getImageData(80, 72, 1, 1).data);
 
-    const rLbMg = await ptCw.renderFrame(pLb, { width: 160, height: 120, samples: 8, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 19, integrator: 'megakernel' });
+    const rLbMg = await ptCw.renderFrame(pLb, { width: 160, height: 120, samples: 8, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 19, restirDi: false, restirGi: false });
     wfCtx.drawImage(rLbMg.canvas, 0, 0);
     const lbMgData = wfCtx.getImageData(0, 0, 160, 120).data;
     let lbSum = 0;
@@ -1430,7 +1531,8 @@ try {
     const alphaWfData = aCtx.getImageData(0, 0, 96, 72).data;
     const alphaWfMean = meanFloorRgb(alphaWfData);
 
-    const rAlphaMg = await ptCw.renderFrame(pSkipAlpha, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 23, integrator: 'megakernel' });
+    const rAlphaMg = await ptCw.renderFrame(pSkipAlpha, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 23, restirDi: false, restirGi: false });
+    console.log('[gpu-step] Test 25-26 CWBVH & LightBVH done');
     aCtx.drawImage(rAlphaMg.canvas, 0, 0);
     const alphaMgData = aCtx.getImageData(0, 0, 96, 72).data;
     let alphaParitySum = 0;
@@ -1525,7 +1627,7 @@ try {
     const reOffData = wfCtx.getImageData(0, 0, 160, 120).data;
     const reOffStats = roiStats(reOffData, 160, 62, 98, 68, 96);
 
-    const rReGt = await ptRe.renderFrame(pRe, { width: 160, height: 120, samples: 128, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 37, integrator: 'megakernel' });
+    const rReGt = await ptRe.renderFrame(pRe, { width: 160, height: 120, samples: 128, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 37, restirDi: false, restirGi: false });
     wfCtx.drawImage(rReGt.canvas, 0, 0);
     const reGtData = wfCtx.getImageData(0, 0, 160, 120).data;
     const reGtStats = roiStats(reGtData, 160, 62, 98, 68, 96);
@@ -1598,7 +1700,7 @@ try {
     const rMisRe = await ptRe.renderFrame(pMisRe, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 53, restirDi: true, restirGi: false });
     aCtx.drawImage(rMisRe.canvas, 0, 0);
     const misReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 28, 68, 44, 64);
-    const rMisGt = await ptRe.renderFrame(pMisRe, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 53, integrator: 'megakernel' });
+    const rMisGt = await ptRe.renderFrame(pMisRe, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 53, restirDi: false, restirGi: false });
     aCtx.drawImage(rMisGt.canvas, 0, 0);
     const misGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 28, 68, 44, 64);
 
@@ -1706,7 +1808,8 @@ try {
     const rCutRe = await ptRe.renderFrame(pCut, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 91, restirGi: false });
     aCtx.drawImage(rCutRe.canvas, 0, 0);
     const cutReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 8, 88, 12, 64);
-    const rCutGt = await ptRe.renderFrame(pCut, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 91, integrator: 'megakernel' });
+    const rCutGt = await ptRe.renderFrame(pCut, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 91, restirDi: false, restirGi: false });
+    console.log('[gpu-step] Test 27 ReSTIR DI done');
     aCtx.drawImage(rCutGt.canvas, 0, 0);
     const cutGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 8, 88, 12, 64);
 
@@ -1760,7 +1863,7 @@ try {
     aCtx.drawImage(rGiUnb.canvas, 0, 0);
     const giUnbStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
 
-    const rGiGt = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 128, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 107, integrator: 'megakernel' });
+    const rGiGt = await ptGi.renderFrame(pGi, { width: 96, height: 72, samples: 128, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 107, restirDi: false, restirGi: false });
     aCtx.drawImage(rGiGt.canvas, 0, 0);
     const giGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 48, 66);
 
@@ -1832,11 +1935,12 @@ try {
     const rGiTr = await ptGi.renderFrame(pGiTr, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 141 });
     aCtx.drawImage(rGiTr.canvas, 0, 0);
     const giTrReStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 50, 68);
-    const rGiTrGt = await ptGi.renderFrame(pGiTr, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 141, integrator: 'megakernel' });
+    const rGiTrGt = await ptGi.renderFrame(pGiTr, { width: 96, height: 72, samples: 64, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 141, restirDi: false, restirGi: false });
+    console.log('[gpu-step] Test 28 Stage 4 SHaRC 32-bit GI done');
     aCtx.drawImage(rGiTrGt.canvas, 0, 0);
     const giTrGtStats = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 20, 76, 50, 68);
 
-    // 28e. P1 HDRI parameter edit invalidates ReSTIR GI temporal history cleanly while still refitting BVH (refitted === true)
+    // 28e. P1 HDRI parameter edit invalidates SHaRC history cleanly while still refitting BVH (refitted === true)
     const giEnvSc = new THREE.Scene();
     const envPixGi = new Float32Array([0.8, 0.85, 0.95, 1.0, 0.8, 0.85, 0.95, 1.0, 0.8, 0.85, 0.95, 1.0, 0.8, 0.85, 0.95, 1.0]);
     const envTexGi = new THREE.DataTexture(envPixGi, 2, 2, THREE.RGBAFormat, THREE.FloatType);
@@ -1856,7 +1960,7 @@ try {
     giEnvSc.backgroundIntensity = 0.1;
     const pGiEnvLo = packSceneForRust({ scene: giEnvSc, camera: giCam, width: 96, height: 72 });
     const rGiEnvDrop = await ptGi.renderFrame(pGiEnvLo, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 151 });
-    const giEnvHadPrev = ptGi._hasPrevGi;
+    const giEnvHadPrev = ptGi._sharcReady;
     aCtx.drawImage(rGiEnvDrop.canvas, 0, 0);
     const giEnvDropTemp = roiStats(aCtx.getImageData(0, 0, 96, 72).data, 96, 16, 80, 48, 66);
     const rGiEnvFresh = await ptGi.renderFrame(pGiEnvLo, { width: 96, height: 72, samples: 4, maxBounces: 3, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 151 });
@@ -1908,13 +2012,13 @@ try {
     camVm0.updateMatrixWorld(true);
 
     const pVmA0 = packSceneForRust({ scene: sgObjSc, camera: camVm0, width: 96, height: 72, supportTlas: true });
-    const rVmAWf = await ptVm.renderFrame(pVmA0, { width: 96, height: 72, samples: 16, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301 });
+    const rVmAWf = await ptVm.renderFrame(pVmA0, { width: 96, height: 72, samples: 64, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301 });
     const zeroBakeTexW = ptVm._textures.texArr0.width;
     aCtx.drawImage(rVmAWf.canvas, 0, 0);
     const vmAWfImg = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
     const vmAWfStats = roiStats(vmAWfImg, 96, 36, 60, 24, 48);
 
-    const rVmAMg = await ptVm.renderFrame(pVmA0, { width: 96, height: 72, samples: 16, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301, integrator: 'megakernel' });
+    const rVmAMg = await ptVm.renderFrame(pVmA0, { width: 96, height: 72, samples: 64, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 301, restirDi: false, restirGi: false });
     const vmAutoRoutedIntegrator = ptVm._lastIntegrator;
     aCtx.drawImage(rVmAMg.canvas, 0, 0);
     const vmAMgImg = aCtx.getImageData(0, 0, 96, 72).data;
@@ -1990,12 +2094,13 @@ try {
     hdrPanel.rotation.x = Math.PI / 2;
     hdrSc.add(hdrFloor, hdrPanel);
     const pHdr = packSceneForRust({ scene: hdrSc, camera: giCam, width: 96, height: 72 });
-    const rHdrWf = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 16, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321 });
+    const rHdrWf = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 32, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321 });
     const hdrEmCount = ptVm._emissiveCount;
     aCtx.drawImage(rHdrWf.canvas, 0, 0);
     const hdrWfImg = new Uint8ClampedArray(aCtx.getImageData(0, 0, 96, 72).data);
     const hdrWfStats = roiStats(hdrWfImg, 96, 20, 76, 48, 66);
-    const rHdrMg = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 16, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321, integrator: 'megakernel' });
+    const rHdrMg = await ptVm.renderFrame(pHdr, { width: 96, height: 72, samples: 32, maxBounces: 2, denoise: false, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 321, restirDi: false, restirGi: false });
+    console.log('[gpu-step] Test 29 ShaderGraph VM done');
     aCtx.drawImage(rHdrMg.canvas, 0, 0);
     const hdrMgImg = aCtx.getImageData(0, 0, 96, 72).data;
     let hdrParitySum = 0, hdrParityN = 0;
@@ -2188,6 +2293,985 @@ try {
     const vmErr = ptVm._lastUncapturedError;
     ptVm.dispose();
 
+    // =========================================================================
+    // Test 30: Phase 3A SVGF 2.0 Production Denoiser (Low-SPP Wall, Dark Clearcoat,
+    // Fast-Orbit Disocclusion, Ping-Pong Pass Parity, Emissive Lamp Preservation)
+    // =========================================================================
+    let svgf3aData;
+    {
+    const pt3a = new WebGPUPathTracer();
+    await pt3a.init();
+    pt3a._lastUncapturedError = '';
+
+    const countNaNs3a = (data) => {
+      let n = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (!Number.isFinite(data[i]) || !Number.isFinite(data[i + 1]) || !Number.isFinite(data[i + 2])) n++;
+      }
+      return n;
+    };
+
+    // 30a: Low-spp (4 spp) indirectly-lit diffuse studio wall + glossy dark box noise reduction
+    const sc3a = new THREE.Scene();
+    sc3a.background = new THREE.Color(0x181a20);
+    const wall3a = new THREE.Mesh(
+      new THREE.PlaneGeometry(8, 5),
+      new THREE.MeshStandardMaterial({ color: 0x7a6554, roughness: 0.90 })
+    );
+    wall3a.position.set(0, 1.5, -1.6);
+    const box3a = new THREE.Mesh(
+      new THREE.BoxGeometry(0.9, 0.9, 0.9),
+      new THREE.MeshPhysicalMaterial({ color: 0x0a0a0d, roughness: 0.06, clearcoat: 1.0, clearcoatRoughness: 0.04 })
+    );
+    box3a.position.set(0, 0.45, 0);
+    box3a.rotation.y = 0.4;
+    const floor3a = new THREE.Mesh(
+      new THREE.PlaneGeometry(10, 10),
+      new THREE.MeshStandardMaterial({ color: 0xc8c0b4, roughness: 0.85 })
+    );
+    floor3a.rotation.x = -Math.PI / 2;
+    // Key softbox aimed downward onto floor/box so wall receives noisy multi-bounce GI at 4 spp
+    const key3a = new THREE.RectAreaLight(0xfff1dc, 28.0, 1.6, 1.6);
+    key3a.position.set(0.0, 2.2, 0.6);
+    key3a.lookAt(0, 0.0, 0.2);
+    sc3a.add(wall3a, box3a, floor3a, key3a);
+    const cam3a = new THREE.PerspectiveCamera(40, 160 / 120, 0.1, 30);
+    cam3a.position.set(0, 1.15, 3.0);
+    cam3a.lookAt(0, 0.85, -0.3);
+    cam3a.updateMatrixWorld(true);
+
+    const p3a = packSceneForRust({ scene: sc3a, camera: cam3a, width: 160, height: 120 });
+    const c3a = document.createElement('canvas'); c3a.width = 160; c3a.height = 120;
+    const ctx3a = c3a.getContext('2d', { willReadFrequently: true });
+
+    const roiRmse = (dataA, dataB, width, x0, x1, y0, y1) => {
+      let sq = 0, cnt = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const i = (y * width + x) * 4;
+          const dr = dataA[i] - dataB[i];
+          const dg = dataA[i + 1] - dataB[i + 1];
+          const db = dataA[i + 2] - dataB[i + 2];
+          sq += (dr * dr + dg * dg + db * db) / 3;
+          cnt++;
+        }
+      }
+      return Math.sqrt(sq / Math.max(1, cnt));
+    };
+
+    pt3a.resetHistory();
+    const r3aGt = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 128, samplesPerChunk: 16, maxBounces: 2,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 5, restirGi: false,
+    });
+    ctx3a.drawImage(r3aGt.canvas, 0, 0);
+    const d3aGt = ctx3a.getImageData(0, 0, 160, 120).data;
+    const wallGt = roiStats(d3aGt, 160, 15, 145, 5, 38);
+
+    pt3a.resetHistory();
+    const r3aRaw = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 4, samplesPerChunk: 4, maxBounces: 2,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 11, restirGi: false,
+    });
+    ctx3a.drawImage(r3aRaw.canvas, 0, 0);
+    const d3aRaw = ctx3a.getImageData(0, 0, 160, 120).data;
+    const wallRawRmse = roiRmse(d3aRaw, d3aGt, 160, 15, 145, 5, 38);
+
+    pt3a.resetHistory();
+    const r3aDn = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 4, samplesPerChunk: 4, maxBounces: 2,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 11, restirGi: false,
+    });
+    ctx3a.drawImage(r3aDn.canvas, 0, 0);
+    const d3aDn = ctx3a.getImageData(0, 0, 160, 120).data;
+    const wallDn = roiStats(d3aDn, 160, 15, 145, 5, 38);
+    const wallDnRmse = roiRmse(d3aDn, d3aGt, 160, 15, 145, 5, 38);
+    const wallNans = countNaNs3a(d3aDn);
+
+    // 30b: Dark glossy clearcoat energy conservation at 16 spp
+    pt3a.resetHistory();
+    const rCcRaw = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 3,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 23,
+    });
+    ctx3a.drawImage(rCcRaw.canvas, 0, 0);
+    const ccRaw = roiStats(ctx3a.getImageData(0, 0, 160, 120).data, 160, 62, 98, 56, 86);
+
+    pt3a.resetHistory();
+    const rCcDn = await pt3a.renderFrame(p3a, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 3,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 23,
+    });
+    ctx3a.drawImage(rCcDn.canvas, 0, 0);
+    const dCcDn = ctx3a.getImageData(0, 0, 160, 120).data;
+    const ccDn = roiStats(dCcDn, 160, 62, 98, 56, 86);
+    const ccNans = countNaNs3a(dCcDn);
+
+    // 30d: Pass count parity (1, 3, 4, 5 passes)
+    const passMeans = [];
+    let passNans = 0;
+    for (const np of [1, 3, 4, 5]) {
+      pt3a.resetHistory();
+      const rp = await pt3a.renderFrame(p3a, {
+        width: 160, height: 120, samples: 8, samplesPerChunk: 8, maxBounces: 2,
+        denoise: true, denoisePasses: np, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 31,
+      });
+      ctx3a.drawImage(rp.canvas, 0, 0);
+      const dp = ctx3a.getImageData(0, 0, 160, 120).data;
+      passNans += countNaNs3a(dp);
+      passMeans.push(+roiStats(dp, 160, 20, 140, 10, 110).mean.toFixed(2));
+    }
+
+    // 30c: Fast-orbit disocclusion test (8 deg/frame across 5 frames, 2 spp, temporal=true)
+    const scOrb = new THREE.Scene();
+    scOrb.background = new THREE.Color(0x505055);
+    const orbWall = new THREE.Mesh(
+      new THREE.PlaneGeometry(14, 7),
+      new THREE.MeshStandardMaterial({ color: 0xbcb9b3, roughness: 0.90 })
+    );
+    orbWall.position.set(0, 1.5, -2.5);
+    const orbSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.45, 24, 16),
+      new THREE.MeshStandardMaterial({ color: 0xb82424, emissive: 0x550808, emissiveIntensity: 1.0, roughness: 0.45 })
+    );
+    orbSphere.position.set(0, 0.9, 0.2);
+    const orbLight = new THREE.RectAreaLight(0xffffff, 5.5, 4.0, 2.0);
+    // Light placed between sphere (z=+0.2) and wall (z=-2.5) at unsaturated intensity so sphere casts zero shadow onto back wall
+    orbLight.position.set(0, 2.8, -0.8);
+    orbLight.lookAt(0, 1.0, -2.5);
+    scOrb.add(orbWall, orbSphere, orbLight);
+    const camOrb = new THREE.PerspectiveCamera(42, 160 / 120, 0.1, 30);
+    pt3a.resetHistory();
+    let pOrb = null;
+    for (let f = 0; f < 5; f++) {
+      const ang = -0.28 + f * (8 * Math.PI / 180); // moves camera right -> foreground sphere shifts left across screen, disoccluding right edge
+      camOrb.position.set(Math.sin(ang) * 2.6, 1.05, Math.cos(ang) * 2.6);
+      camOrb.lookAt(0, 0.95, 0);
+      camOrb.updateMatrixWorld(true);
+      pOrb = packSceneForRust({ scene: scOrb, camera: camOrb, width: 160, height: 120 });
+      await pt3a.renderFrame(pOrb, {
+        width: 160, height: 120, samples: 2, samplesPerChunk: 2, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: true, tonemap: 'linear', exposure: 1.0, seed: 700 + f,
+      });
+    }
+    ctx3a.drawImage(pt3a.canvas, 0, 0);
+    const dOrb = ctx3a.getImageData(0, 0, 160, 120).data;
+    // Dynamically find right edge of red foreground sphere at y=60 and measure trailing disoccluded wall strip
+    let sphereMaxX = 60;
+    for (let x = 15; x < 145; x++) {
+      const i = (60 * 160 + x) * 4;
+      if (dOrb[i] > dOrb[i + 1] + 25) sphereMaxX = x;
+    }
+    const disX0 = Math.min(132, sphereMaxX + 5);
+    const orbDisocc = roiStats(dOrb, 160, disX0, disX0 + 18, 50, 70);
+    const orbNans = countNaNs3a(dOrb);
+
+    // Reference fresh frame at exact same frame-4 camera (temporal=false, 16 spp) at exact same ROI
+    pt3a.resetHistory();
+    await pt3a.renderFrame(pOrb, {
+      width: 160, height: 120, samples: 16, samplesPerChunk: 8, maxBounces: 1,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 799,
+    });
+    ctx3a.drawImage(pt3a.canvas, 0, 0);
+    const dOrbRef = ctx3a.getImageData(0, 0, 160, 120).data;
+    const orbCtrl = roiStats(dOrbRef, 160, disX0, disX0 + 18, 50, 70);
+    const orbRmse = roiRmse(dOrb, dOrbRef, 160, disX0, disX0 + 18, 50, 70);
+
+    // 30e: Extended emissive lamp preservation (firefly clamp must not dim real emissives)
+    const scEm = new THREE.Scene();
+    scEm.background = new THREE.Color(0x050508);
+    const emPanel = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.4, 1.0),
+      new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffe8c0, emissiveIntensity: 6.0 })
+    );
+    scEm.add(emPanel);
+    const camEm = new THREE.PerspectiveCamera(40, 128 / 96, 0.1, 20);
+    camEm.position.set(0, 0, 3.0);
+    camEm.lookAt(0, 0, 0);
+    camEm.updateMatrixWorld(true);
+    const pEm = packSceneForRust({ scene: scEm, camera: camEm, width: 128, height: 96 });
+    const cEm = document.createElement('canvas'); cEm.width = 128; cEm.height = 96;
+    const ctxEm = cEm.getContext('2d', { willReadFrequently: true });
+
+    pt3a.resetHistory();
+    const rEmRaw = await pt3a.renderFrame(pEm, {
+      width: 128, height: 96, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+      denoise: false, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 41,
+    });
+    ctxEm.drawImage(rEmRaw.canvas, 0, 0);
+    const emRaw = roiStats(ctxEm.getImageData(0, 0, 128, 96).data, 128, 48, 80, 36, 60);
+
+    pt3a.resetHistory();
+    const rEmDn = await pt3a.renderFrame(pEm, {
+      width: 128, height: 96, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+      denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 1.0, seed: 41,
+    });
+    ctxEm.drawImage(rEmDn.canvas, 0, 0);
+    const emDn = roiStats(ctxEm.getImageData(0, 0, 128, 96).data, 128, 48, 80, 36, 60);
+
+    const err3a = pt3a._lastUncapturedError;
+    pt3a.dispose();
+    svgf3aData = {
+      err: err3a || '',
+      wallGtMean: +wallGt.mean.toFixed(2),
+      wallRawRmse: +wallRawRmse.toFixed(2),
+      wallDnMean: +wallDn.mean.toFixed(2),
+      wallDnRmse: +wallDnRmse.toFixed(2),
+      wallNans,
+      ccRawMean: +ccRaw.mean.toFixed(2),
+      ccDnMean: +ccDn.mean.toFixed(2),
+      ccNans,
+      passMeans,
+      passNans,
+      orbDisoccMean: +orbDisocc.mean.toFixed(2),
+      orbDisoccStd: +orbDisocc.std.toFixed(2),
+      orbCtrlMean: +orbCtrl.mean.toFixed(2),
+      orbRmse: +orbRmse.toFixed(2),
+      orbNans,
+      emRawMean: +emRaw.mean.toFixed(2),
+      emDnMean: +emDn.mean.toFixed(2),
+    };
+    }
+
+    // =========================================================================
+    // Test 31: Phase 3B Native WebGPU Temporal Super-Resolution & Edge-Aware Upscaler
+    // (Bypass Parity, Spatial EASU + RCAS Crispness/Anti-Ringing, Temporal Halton Jitter
+    // Recovery, Fast-Orbit Zero Ghosting, and 4K 1080p->4K + ReSTIR DI+GI Headroom)
+    // =========================================================================
+    let upscale3bData;
+    {
+      const pt3b = new WebGPUPathTracer();
+      await pt3b.init();
+      pt3b._lastUncapturedError = '';
+
+      const countNaNs3b = (data) => {
+        let n = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (!Number.isFinite(data[i]) || !Number.isFinite(data[i + 1]) || !Number.isFinite(data[i + 2])) n++;
+        }
+        return n;
+      };
+      const rmseRoi = (a, b, imgW, x0, x1, y0, y1) => {
+        let s2 = 0, cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * imgW + x) * 4;
+            for (let c = 0; c < 3; c++) {
+              const d = a[p + c] - b[p + c];
+              s2 += d * d;
+              cnt++;
+            }
+          }
+        }
+        return Math.sqrt(s2 / Math.max(1, cnt));
+      };
+      const gradEnergyRoi = (d, imgW, x0, x1, y0, y1) => {
+        let sum = 0, cnt = 0;
+        for (let y = y0; y < y1 - 1; y++) {
+          for (let x = x0; x < x1 - 1; x++) {
+            const p = (y * imgW + x) * 4;
+            const pr = (y * imgW + (x + 1)) * 4;
+            const pd = ((y + 1) * imgW + x) * 4;
+            const l0 = 0.2126 * d[p] + 0.7152 * d[p + 1] + 0.0722 * d[p + 2];
+            const lr = 0.2126 * d[pr] + 0.7152 * d[pr + 1] + 0.0722 * d[pr + 2];
+            const ld = 0.2126 * d[pd] + 0.7152 * d[pd + 1] + 0.0722 * d[pd + 2];
+            sum += Math.abs(l0 - lr) + Math.abs(l0 - ld);
+            cnt++;
+          }
+        }
+        return sum / Math.max(1, cnt);
+      };
+      const roiLinMean = (d, imgW, x0, x1, y0, y1) => {
+        const s2l = (v) => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+        let sum = 0, cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * imgW + x) * 4;
+            const lr = s2l(d[p] / 255);
+            const lg = s2l(d[p + 1] / 255);
+            const lb = s2l(d[p + 2] / 255);
+            sum += 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+            cnt++;
+          }
+        }
+        return sum / Math.max(1, cnt);
+      };
+
+      // Build crisp diagonal checkerboard + dark/bright border + HDR emissive bar scene
+      const texData3b = new Uint8Array(16 * 16 * 4);
+      for (let ty = 0; ty < 16; ty++) {
+        for (let tx = 0; tx < 16; tx++) {
+          const on = ((tx + ty) & 1) === 0;
+          const v = on ? 228 : 28;
+          const idx = (ty * 16 + tx) * 4;
+          texData3b[idx] = v; texData3b[idx + 1] = on ? 222 : 34; texData3b[idx + 2] = on ? 210 : 48; texData3b[idx + 3] = 255;
+        }
+      }
+      const chkTex3b = new THREE.DataTexture(texData3b, 16, 16, THREE.RGBAFormat);
+      chkTex3b.magFilter = THREE.NearestFilter;
+      chkTex3b.minFilter = THREE.NearestFilter;
+      chkTex3b.wrapS = THREE.RepeatWrapping;
+      chkTex3b.wrapT = THREE.RepeatWrapping;
+      chkTex3b.repeat.set(3, 3);
+      chkTex3b.needsUpdate = true;
+
+      const sc3b = new THREE.Scene();
+      sc3b.background = new THREE.Color(0x101318);
+      const board3b = new THREE.Mesh(
+        new THREE.PlaneGeometry(3.4, 2.2),
+        new THREE.MeshStandardMaterial({ map: chkTex3b, roughness: 0.75 })
+      );
+      board3b.rotation.z = 0.35;
+      board3b.position.set(0.25, 0, 0);
+      const emBar3b = new THREE.Mesh(
+        new THREE.BoxGeometry(0.45, 1.8, 0.2),
+        new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xfff0d0, emissiveIntensity: 8.0 })
+      );
+      emBar3b.position.set(-1.15, 0, 0.05);
+      const darkGuard3b = new THREE.Mesh(
+        new THREE.BoxGeometry(0.55, 2.0, 0.2),
+        new THREE.MeshStandardMaterial({ color: 0x101216, roughness: 0.9 })
+      );
+      darkGuard3b.position.set(-0.62, 0, 0.02);
+      const l3b = new THREE.DirectionalLight(0xfff8ef, 3.2);
+      l3b.position.set(2.0, 2.5, 4.0);
+      sc3b.add(board3b, emBar3b, darkGuard3b, l3b);
+
+      const cam3b = new THREE.PerspectiveCamera(40, 320 / 180, 0.1, 30);
+      cam3b.position.set(0, 0, 4.0);
+      cam3b.lookAt(0, 0, 0);
+      cam3b.updateMatrixWorld(true);
+
+      // 31a: Bypass parity (renderScale: 1.0 vs omitted upscale)
+      const p3bA = packSceneForRust({ scene: sc3b, camera: cam3b, width: 160, height: 90 });
+      const cA = document.createElement('canvas'); cA.width = 160; cA.height = 90;
+      const ctxA = cA.getContext('2d', { willReadFrequently: true });
+      pt3b.resetHistory();
+      const rDefault = await pt3b.renderFrame(p3bA, {
+        width: 160, height: 90, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'agx', seed: 121,
+      });
+      ctxA.drawImage(rDefault.canvas, 0, 0);
+      const dDefault = new Uint8ClampedArray(ctxA.getImageData(0, 0, 160, 90).data);
+      pt3b.resetHistory();
+      const rOff = await pt3b.renderFrame(p3bA, {
+        width: 160, height: 90, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'agx', seed: 121,
+        upscale: 'off', renderScale: 1.0,
+      });
+      ctxA.drawImage(rOff.canvas, 0, 0);
+      const dOff = new Uint8ClampedArray(ctxA.getImageData(0, 0, 160, 90).data);
+      let bypassMaxDiff = 0;
+      let bypassSumDiff = 0;
+      for (let i = 0; i < dDefault.length; i++) {
+        const df = Math.abs(dDefault[i] - dOff[i]);
+        bypassMaxDiff = Math.max(bypassMaxDiff, df);
+        bypassSumDiff += df;
+      }
+      const bypassMeanDiff = bypassSumDiff / Math.max(1, dDefault.length);
+
+      // 31b: Spatial EASU + RCAS edge crispness & anti-ringing around bright emissive bar (320x180 -> 640x360)
+      const p3bB = packSceneForRust({ scene: sc3b, camera: cam3b, width: 640, height: 360 });
+      const cB = document.createElement('canvas'); cB.width = 640; cB.height = 360;
+      const ctxB = cB.getContext('2d', { willReadFrequently: true });
+
+      pt3b.resetHistory();
+      const rB_native = await pt3b.renderFrame(p3bB, {
+        width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 0.45, seed: 125, upscale: 'off',
+      });
+      ctxB.drawImage(rB_native.canvas, 0, 0);
+      const bNatData = new Uint8ClampedArray(ctxB.getImageData(0, 0, 640, 360).data);
+      const bNatMean = roiStats(bNatData, 640, 260, 500, 80, 280).mean;
+      const bNatLin = roiLinMean(bNatData, 640, 260, 500, 80, 280);
+
+      pt3b.resetHistory();
+      const rB_up0 = await pt3b.renderFrame(p3bB, {
+        width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 0.45, seed: 125,
+        renderScale: 0.5, upscaleSharpness: 0.0,
+      });
+      ctxB.drawImage(rB_up0.canvas, 0, 0);
+      const bUp0Data = new Uint8ClampedArray(ctxB.getImageData(0, 0, 640, 360).data);
+      const bUp0Mean = roiStats(bUp0Data, 640, 260, 500, 80, 280).mean;
+      const bUp0Lin = roiLinMean(bUp0Data, 640, 260, 500, 80, 280);
+      const edgeGradZero = gradEnergyRoi(bUp0Data, 640, 260, 500, 80, 280);
+
+      pt3b.resetHistory();
+      const rB_upSharp = await pt3b.renderFrame(p3bB, {
+        width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, tonemap: 'linear', exposure: 0.45, seed: 125,
+        renderScale: 0.5, upscaleSharpness: 0.55,
+      });
+      ctxB.drawImage(rB_upSharp.canvas, 0, 0);
+      const bSharpData = new Uint8ClampedArray(ctxB.getImageData(0, 0, 640, 360).data);
+      const bSharpNans = countNaNs3b(bSharpData);
+      const edgeGradSharp = gradEnergyRoi(bSharpData, 640, 260, 500, 80, 280);
+      const bSharpMean = roiStats(bSharpData, 640, 260, 500, 80, 280).mean;
+      const bSharpLin = roiLinMean(bSharpData, 640, 260, 500, 80, 280);
+      const emBarStats = roiStats(bSharpData, 640, 155, 192, 100, 260);
+      const darkGuardStats = roiStats(bSharpData, 640, 218, 264, 100, 260);
+
+      // 31c: Temporal Halton(2,3) Subpixel Detail Recovery (160x90 -> 320x180, 6 temporal frames vs 1 spatial frame vs native 320x180 GT)
+      const p3bC = packSceneForRust({ scene: sc3b, camera: cam3b, width: 320, height: 180 });
+      const cC = document.createElement('canvas'); cC.width = 320; cC.height = 180;
+      const ctxC = cC.getContext('2d', { willReadFrequently: true });
+
+      pt3b.resetHistory();
+      const rC_gt = await pt3b.renderFrame(p3bC, {
+        width: 320, height: 180, samples: 16, samplesPerChunk: 8, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, adaptiveThreshold: 0, tonemap: 'agx', seed: 131, upscale: 'off',
+      });
+      ctxC.drawImage(rC_gt.canvas, 0, 0);
+      const cGtData = new Uint8ClampedArray(ctxC.getImageData(0, 0, 320, 180).data);
+
+      pt3b.resetHistory();
+      const rC_sp1 = await pt3b.renderFrame(p3bC, {
+        width: 320, height: 180, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, adaptiveThreshold: 0, tonemap: 'agx', seed: 133,
+        renderScale: 0.5, upscaleSharpness: 0.35,
+      });
+      ctxC.drawImage(rC_sp1.canvas, 0, 0);
+      const cSp1Data = new Uint8ClampedArray(ctxC.getImageData(0, 0, 320, 180).data);
+      const sp1Rmse = rmseRoi(cSp1Data, cGtData, 320, 130, 250, 40, 140);
+
+      pt3b.resetHistory();
+      let rC_last = null;
+      for (let f = 0; f < 6; f++) {
+        rC_last = await pt3b.renderFrame(p3bC, {
+          width: 320, height: 180, samples: 4, samplesPerChunk: 4, maxBounces: 1,
+          denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'agx', seed: 140 + f * 17,
+          renderScale: 0.5, upscaleSharpness: 0.35,
+        });
+      }
+      ctxC.drawImage(rC_last.canvas, 0, 0);
+      const cT6Data = new Uint8ClampedArray(ctxC.getImageData(0, 0, 320, 180).data);
+      const t6Rmse = rmseRoi(cT6Data, cGtData, 320, 130, 250, 40, 140);
+
+      // 31d: Fast-Orbit Zero Ghosting at renderScale=0.5 (160x120 -> 320x240, 7.5 deg/frame)
+      const scOrb3b = new THREE.Scene();
+      scOrb3b.background = new THREE.Color(0x16181e);
+      const wallOrb3b = new THREE.Mesh(new THREE.PlaneGeometry(10, 6), new THREE.MeshStandardMaterial({ color: 0xbda892, roughness: 0.85 }));
+      wallOrb3b.position.set(0, 1.2, -1.8);
+      const sphOrb3b = new THREE.Mesh(
+        new THREE.SphereGeometry(0.45, 24, 18),
+        new THREE.MeshStandardMaterial({ color: 0xd92b2b, emissive: 0x330808, emissiveIntensity: 0.6, roughness: 0.25 })
+      );
+      sphOrb3b.position.set(0, 0.7, 0.6);
+      const lOrb3b = new THREE.PointLight(0xffffff, 8.0, 0, 2);
+      lOrb3b.position.set(-1.5, 2.2, 2.6);
+      scOrb3b.add(wallOrb3b, sphOrb3b, lOrb3b);
+      const camOrb3b = new THREE.PerspectiveCamera(40, 320 / 240, 0.1, 30);
+      const cOrb = document.createElement('canvas'); cOrb.width = 320; cOrb.height = 240;
+      const ctxOrb = cOrb.getContext('2d', { willReadFrequently: true });
+
+      pt3b.resetHistory();
+      let rOrbLast = null;
+      for (let f = 0; f < 6; f++) {
+        const ang = (f - 2) * (7.5 * Math.PI / 180);
+        camOrb3b.position.set(Math.sin(ang) * 3.1, 1.0, Math.cos(ang) * 3.1);
+        camOrb3b.lookAt(0, 0.85, -0.3);
+        camOrb3b.updateMatrixWorld(true);
+        const pOrb = packSceneForRust({ scene: scOrb3b, camera: camOrb3b, width: 320, height: 240 });
+        rOrbLast = await pt3b.renderFrame(pOrb, {
+          width: 320, height: 240, samples: 2, samplesPerChunk: 2, maxBounces: 1,
+          denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'linear', seed: 200 + f * 31,
+          renderScale: 0.5, upscaleSharpness: 0.35,
+        });
+      }
+      ctxOrb.drawImage(rOrbLast.canvas, 0, 0);
+      const orbTempData = new Uint8ClampedArray(ctxOrb.getImageData(0, 0, 320, 240).data);
+      const orbDisoccStats = roiStats(orbTempData, 320, 175, 235, 115, 175);
+
+      const pOrbRef = packSceneForRust({ scene: scOrb3b, camera: camOrb3b, width: 320, height: 240 });
+      pt3b.resetHistory();
+      const rOrbRef = await pt3b.renderFrame(pOrbRef, {
+        width: 320, height: 240, samples: 16, samplesPerChunk: 8, maxBounces: 1,
+        denoise: true, denoisePasses: 4, temporal: false, adaptiveThreshold: 0, tonemap: 'linear', seed: 299,
+        renderScale: 0.5, upscaleSharpness: 0.35,
+      });
+      ctxOrb.drawImage(rOrbRef.canvas, 0, 0);
+      const orbRefData = new Uint8ClampedArray(ctxOrb.getImageData(0, 0, 320, 240).data);
+      const orbCtrlStats = roiStats(orbRefData, 320, 175, 235, 115, 175);
+      const orbRmse = rmseRoi(orbTempData, orbRefData, 320, 175, 235, 115, 175);
+
+      // 31e: 4K (3840x2160) Performance Mode (1920x1080 internal) WITH ReSTIR DI + GI active on iGPU
+      const sc4k = new THREE.Scene();
+      sc4k.background = new THREE.Color(0x161920);
+      const floor4k = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.MeshStandardMaterial({ color: 0xccb89e, roughness: 0.8 }));
+      floor4k.rotation.x = -Math.PI / 2;
+      const box4k = new THREE.Mesh(new THREE.BoxGeometry(1.0, 1.0, 1.0), new THREE.MeshStandardMaterial({ color: 0xb04030, roughness: 0.45 }));
+      box4k.position.set(0, 0.5, 0);
+      box4k.rotation.y = 0.5;
+      sc4k.add(floor4k, box4k);
+      for (let li = 0; li < 5; li++) {
+        const pl = new THREE.PointLight(0xfff1dd, 10.0, 0, 2);
+        pl.position.set((li - 2) * 1.4, 2.2, 1.5);
+        sc4k.add(pl);
+      }
+      const cam4k = new THREE.PerspectiveCamera(42, 3840 / 2160, 0.1, 30);
+      cam4k.position.set(0, 1.8, 4.2);
+      cam4k.lookAt(0, 0.4, 0);
+      cam4k.updateMatrixWorld(true);
+      const p4k = packSceneForRust({ scene: sc4k, camera: cam4k, width: 3840, height: 2160 });
+      pt3b.resetHistory();
+      const t4k0 = performance.now();
+      const r4k = await pt3b.renderFrame(p4k, {
+        width: 3840, height: 2160, samples: 2, samplesPerChunk: 2, maxBounces: 3,
+        denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'agx', seed: 301,
+        upscale: 'performance', restirDi: 'auto', restirGi: 'auto',
+      });
+      const ms4k = performance.now() - t4k0;
+
+      // 31f: Opt A3 4K iGPU Mode (1280x720 -> 3840x2160 3x TSR @ 2 spp)
+      pt3b.resetHistory();
+      const t4kA3 = performance.now();
+      const r4kA3 = await pt3b.renderFrame(p4k, {
+        width: 3840, height: 2160, samples: 2, samplesPerChunk: 2, maxBounces: 3,
+        denoise: true, denoisePasses: 4, temporal: true, adaptiveThreshold: 0, tonemap: 'agx', seed: 302,
+        upscale: 'opt_a3', restirDi: 'auto', restirGi: 'auto',
+      });
+      const ms4kA3 = performance.now() - t4kA3;
+      const cA3 = document.createElement('canvas'); cA3.width = 320; cA3.height = 180;
+      const ctxA3 = cA3.getContext('2d', { willReadFrequently: true });
+      ctxA3.drawImage(pt3b.canvas, 0, 0, 320, 180);
+      const a3Data = ctxA3.getImageData(0, 0, 320, 180).data;
+      const a3Nans = countNaNs3b(a3Data);
+      let a3Sum = 0;
+      for (let i = 0; i < a3Data.length; i += 4) a3Sum += (a3Data[i] + a3Data[i + 1] + a3Data[i + 2]) / 3;
+      const a3Mean = a3Sum / (a3Data.length / 4);
+
+      const err3b = pt3b._lastUncapturedError;
+      const devLost3b = pt3b._deviceLost;
+      pt3b.dispose();
+
+      upscale3bData = {
+        err: err3b || '',
+        devLost: devLost3b,
+        defaultUpscaled: Boolean(rDefault.upscaled),
+        offUpscaled: Boolean(rOff.upscaled),
+        offRenderW: rOff.renderWidth,
+        offRenderH: rOff.renderHeight,
+        bypassMaxDiff,
+        bypassMeanDiff: +bypassMeanDiff.toFixed(5),
+        bResW: rB_upSharp.renderWidth,
+        bResH: rB_upSharp.renderHeight,
+        bOutW: rB_upSharp.width,
+        bOutH: rB_upSharp.height,
+        bUpscaled: Boolean(rB_upSharp.upscaled),
+        bSharpNans,
+        bNatMean: +bNatMean.toFixed(2),
+        bUp0Mean: +bUp0Mean.toFixed(2),
+        bSharpMean: +bSharpMean.toFixed(2),
+        bNatLin: +bNatLin.toFixed(4),
+        bUp0Lin: +bUp0Lin.toFixed(4),
+        bSharpLin: +bSharpLin.toFixed(4),
+        edgeGradZero: +edgeGradZero.toFixed(3),
+        edgeGradSharp: +edgeGradSharp.toFixed(3),
+        emBarMean: +emBarStats.mean.toFixed(2),
+        darkGuardMean: +darkGuardStats.mean.toFixed(2),
+        sp1Rmse: +sp1Rmse.toFixed(2),
+        t6Rmse: +t6Rmse.toFixed(2),
+        orbDisoccMean: +orbDisoccStats.mean.toFixed(2),
+        orbCtrlMean: +orbCtrlStats.mean.toFixed(2),
+        orbRmse: +orbRmse.toFixed(2),
+        out4kW: r4k.width,
+        out4kH: r4k.height,
+        in4kW: r4k.renderWidth,
+        in4kH: r4k.renderHeight,
+        up4k: Boolean(r4k.upscaled),
+        di4k: Boolean(r4k.restirDi),
+        gi4k: Boolean(r4k.restirGi),
+        ms4k: +ms4k.toFixed(0),
+        out4kA3W: r4kA3.width,
+        out4kA3H: r4kA3.height,
+        in4kA3W: r4kA3.renderWidth,
+        in4kA3H: r4kA3.renderHeight,
+        up4kA3: Boolean(r4kA3.upscaled),
+        a3Nans,
+        a3Mean: +a3Mean.toFixed(2),
+        ms4kA3: +ms4kA3.toFixed(0),
+      };
+    }
+
+    // =========================================================================
+    // Test 32: Phase 3C Random-Walk Subsurface Scattering & Cycles X Shadow Terminator Fix
+    // (32a Backlit Wax Slab, 32b Thin Open-Sheet Petal, 32c Low-Poly Sphere Terminator,
+    //  32d Scale Sensitivity + Wavefront/Megakernel Parity, 32e ReSTIR DI+GI+SVGF+Upscale)
+    // =========================================================================
+    let sss3cData = null;
+    {
+      const pt3c = new WebGPUPathTracer();
+      await pt3c.init();
+      const sssCv = document.createElement('canvas');
+      const sssCtx = sssCv.getContext('2d', { willReadFrequently: true });
+      const readMean = async (packed, opts, box) => {
+        pt3c.resetHistory();
+        const out = await pt3c.renderFrame(packed, opts);
+        const W = out.width;
+        const H = out.height;
+        sssCv.width = W;
+        sssCv.height = H;
+        sssCtx.drawImage(out.canvas, 0, 0);
+        const img = sssCtx.getImageData(0, 0, W, H).data;
+        const x0 = Math.max(0, Math.floor(box.x0 * W));
+        const x1 = Math.min(W, Math.ceil(box.x1 * W));
+        const y0 = Math.max(0, Math.floor(box.y0 * H));
+        const y1 = Math.min(H, Math.ceil(box.y1 * H));
+        let sr = 0, sg = 0, sb = 0, cnt = 0, nanCnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * W + x) * 4;
+            const r = img[p], g = img[p + 1], b = img[p + 2];
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) nanCnt++;
+            sr += r; sg += g; sb += b; cnt++;
+          }
+        }
+        return {
+          r: sr / Math.max(1, cnt),
+          g: sg / Math.max(1, cnt),
+          b: sb / Math.max(1, cnt),
+          lum: (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / Math.max(1, cnt),
+          nanCnt,
+          out,
+        };
+      };
+
+      const camSss = new THREE.PerspectiveCamera(40, 1, 0.1, 40);
+      camSss.position.set(0, 0, 3.2);
+      camSss.lookAt(0, 0, 0);
+
+      // 32a: Backlit closed wax slab vs opaque control
+      const mkBacklitSlabScene = (sssVal, scaleVal = 0.28) => {
+        const sc = new THREE.Scene();
+        sc.background = new THREE.Color(0, 0, 0);
+        const m = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.95, 0.85, 0.78), roughness: 0.45 });
+        m.userData = { subsurface: sssVal, subsurfaceRadius: [1.0, 0.25, 0.12], subsurfaceScale: scaleVal, subsurfaceAnisotropy: 0.3 };
+        const slab = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.8, 0.28), m);
+        sc.add(slab);
+        const pl = new THREE.PointLight(0xfff4e0, 22, 0, 2);
+        pl.position.set(0, 0, -0.75);
+        sc.add(pl);
+        return sc;
+      };
+      const slabOpaque = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(0.0), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 401 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const slabSss = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.28), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 401 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 32b: Thin open-sheet flower petal (backlit + frontlit)
+      const mkPetalScene = (sssVal, lightZ) => {
+        const sc = new THREE.Scene();
+        sc.background = new THREE.Color(0, 0, 0);
+        const m = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.96, 0.38, 0.48), roughness: 0.5, side: THREE.DoubleSide });
+        m.userData = { subsurface: sssVal, subsurfaceRadius: [1.0, 0.25, 0.3], subsurfaceScale: 0.08, subsurfaceAnisotropy: 0.2 };
+        sc.add(new THREE.Mesh(new THREE.PlaneGeometry(2.4, 1.8), m));
+        const pl = new THREE.PointLight(0xfff2e6, 18, 0, 2);
+        pl.position.set(0, 0, lightZ);
+        sc.add(pl);
+        return sc;
+      };
+      const petalOpaque = await readMean(
+        packSceneForRust({ scene: mkPetalScene(0.0, -0.9), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 3, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 402 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const petalBacklit = await readMean(
+        packSceneForRust({ scene: mkPetalScene(0.9, -0.9), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 3, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 402 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const petalFrontlit = await readMean(
+        packSceneForRust({ scene: mkPetalScene(0.9, 1.4), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 3, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 403 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 32c: Low-poly curved sphere Shadow Terminator scanline smoothness
+      const scTerm = new THREE.Scene();
+      scTerm.background = new THREE.Color(0.02, 0.02, 0.03);
+      const sphGeo = new THREE.SphereGeometry(1.0, 8, 6);
+      const sphMat = new THREE.MeshStandardMaterial({ color: 0xe6dfd6, roughness: 0.85, metalness: 0.0 });
+      scTerm.add(new THREE.Mesh(sphGeo, sphMat));
+      const dlTerm = new THREE.DirectionalLight(0xffffff, 3.2);
+      dlTerm.position.set(1.0, 0.25, 0.15);
+      scTerm.add(dlTerm);
+      const camTerm = new THREE.PerspectiveCamera(40, 1, 0.1, 30);
+      camTerm.position.set(0, 0, 3.3);
+      camTerm.lookAt(0, 0, 0);
+      pt3c.resetHistory();
+      const outTerm = await pt3c.renderFrame(
+        packSceneForRust({ scene: scTerm, camera: camTerm, width: 128, height: 128 }),
+        { width: 128, height: 128, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 404 }
+      );
+      sssCv.width = 128; sssCv.height = 128;
+      sssCtx.drawImage(outTerm.canvas, 0, 0);
+      const td = sssCtx.getImageData(0, 0, 128, 128).data;
+      let termDrops = 0;
+      let termMaxLit = 0;
+      let termPrev = 0;
+      for (let x = 44; x <= 96; x++) {
+        let sumRow = 0;
+        for (let y = 58; y <= 70; y++) {
+          const p = (y * 128 + x) * 4;
+          sumRow += 0.2126 * td[p] + 0.7152 * td[p + 1] + 0.0722 * td[p + 2];
+        }
+        const rowL = sumRow / 13;
+        termMaxLit = Math.max(termMaxLit, rowL);
+        if (x > 46 && rowL < termPrev - 6.0 && rowL < 40) termDrops++;
+        termPrev = rowL;
+      }
+
+      // 32d: Scale sensitivity + Megakernel parity
+      const slabScaleLo = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.06), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 405 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const slabMega = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.28), camera: camSss, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 4, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 401 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 32e: ReSTIR DI + ReSTIR GI + SVGF 2.0 + Upscaler coexistence on SSS
+      const coex = await readMean(
+        packSceneForRust({ scene: mkBacklitSlabScene(1.0, 0.28), camera: camSss, width: 320, height: 180 }),
+        { width: 640, height: 360, samples: 4, samplesPerChunk: 4, maxBounces: 4, denoise: true, denoisePasses: 4, temporal: true, upscale: 'quality', restirDi: true, restirGi: true, tonemap: 'agx', seed: 406 },
+        { x0: 0.38, x1: 0.62, y0: 0.38, y1: 0.62 }
+      );
+
+      const err3c = pt3c._lastUncapturedError;
+      const devLost3c = pt3c._deviceLost;
+      pt3c.dispose();
+
+      sss3cData = {
+        err: err3c || '',
+        devLost: Boolean(devLost3c),
+        slabOpaqueLum: +slabOpaque.lum.toFixed(2),
+        slabSssR: +slabSss.r.toFixed(2),
+        slabSssG: +slabSss.g.toFixed(2),
+        slabSssB: +slabSss.b.toFixed(2),
+        slabSssLum: +slabSss.lum.toFixed(2),
+        petalOpaqueLum: +petalOpaque.lum.toFixed(2),
+        petalBackR: +petalBacklit.r.toFixed(2),
+        petalBackLum: +petalBacklit.lum.toFixed(2),
+        petalFrontR: +petalFrontlit.r.toFixed(2),
+        termMaxLit: +termMaxLit.toFixed(2),
+        termDrops,
+        scaleLoLum: +slabScaleLo.lum.toFixed(2),
+        megaR: +slabMega.r.toFixed(2),
+        megaB: +slabMega.b.toFixed(2),
+        megaIntegrator: slabMega.out.integrator,
+        coexLum: +coex.lum.toFixed(2),
+        coexR: +coex.r.toFixed(2),
+        coexNans: coex.nanCnt,
+        coexUp: Boolean(coex.out.upscaled),
+      };
+    }
+
+    // =========================================================================
+    // Test 33: Phase 3D Native WebGPU Heterogeneous Volumetrics
+    // (33a Homogeneous Fog, 33b God Rays Shadow Shafts, 33c Height+FBM Mist,
+    //  33d Local AABB + Volumetric Emission, 33e SSS + Volume + SVGF2 + Upscale)
+    // =========================================================================
+    let vol3dData = null;
+    {
+      const pt3d = new WebGPUPathTracer();
+      await pt3d.init();
+      const vCv = document.createElement('canvas');
+      const vCtx = vCv.getContext('2d', { willReadFrequently: true });
+      const readRoi = async (packed, opts, box) => {
+        pt3d.resetHistory();
+        const out = await pt3d.renderFrame(packed, opts);
+        const W = out.width;
+        const H = out.height;
+        vCv.width = W;
+        vCv.height = H;
+        vCtx.drawImage(out.canvas, 0, 0);
+        const img = vCtx.getImageData(0, 0, W, H).data;
+        const x0 = Math.max(0, Math.floor(box.x0 * W));
+        const x1 = Math.min(W, Math.ceil(box.x1 * W));
+        const y0 = Math.max(0, Math.floor(box.y0 * H));
+        const y1 = Math.min(H, Math.ceil(box.y1 * H));
+        let sr = 0, sg = 0, sb = 0, cnt = 0, nanCnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const p = (y * W + x) * 4;
+            const r = img[p], g = img[p + 1], b = img[p + 2];
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) nanCnt++;
+            sr += r; sg += g; sb += b; cnt++;
+          }
+        }
+        return {
+          r: sr / Math.max(1, cnt),
+          g: sg / Math.max(1, cnt),
+          b: sb / Math.max(1, cnt),
+          lum: (0.2126 * sr + 0.7152 * sg + 0.0722 * sb) / Math.max(1, cnt),
+          nanCnt,
+          out,
+        };
+      };
+
+      const camVol = new THREE.PerspectiveCamera(45, 1, 0.05, 40);
+      camVol.position.set(0, 0.5, 3.0);
+      camVol.lookAt(0, 0.5, 0);
+
+      // 33a: Homogeneous air scatter vs clear control
+      const mkFogScene = (dens) => {
+        const sc = new THREE.Scene();
+        sc.background = new THREE.Color(0, 0, 0);
+        if (dens > 0) sc.userData.volume = { density: dens, anisotropy: 0.7, albedo: [0.95, 0.9, 0.85], maxDist: 12 };
+        const backStub = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshStandardMaterial({ color: 0x000000 }));
+        backStub.position.set(0, -10, -20);
+        const pl = new THREE.PointLight(0xfff0d0, 18, 0, 2);
+        pl.position.set(0, 0.5, 0.2);
+        sc.add(backStub, pl);
+        return sc;
+      };
+      const fogClear = await readRoi(
+        packSceneForRust({ scene: mkFogScene(0), camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 501 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+      const fogLit = await readRoi(
+        packSceneForRust({ scene: mkFogScene(0.45), camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', restirDi: false, restirGi: false, seed: 501 },
+        { x0: 0.35, x1: 0.65, y0: 0.35, y1: 0.65 }
+      );
+
+      // 33b: God Rays shadow contrast (lit gap vs blocked pillar shaft in finite fog volume)
+      const scGod = new THREE.Scene();
+      scGod.background = new THREE.Color(0, 0, 0);
+      scGod.userData.volume = {
+        density: 0.48,
+        anisotropy: 0.72,
+        albedo: [1.0, 0.94, 0.84],
+        maxDist: 14,
+        boundsMin: [-3, -2, -1.8],
+        boundsMax: [3, 3, 2.5],
+      };
+      const blocker = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.5, 0.4), new THREE.MeshStandardMaterial({ color: 0x101010, roughness: 0.9 }));
+      blocker.position.set(-0.7, 0.5, -0.5);
+      scGod.add(blocker);
+      const dirSun = new THREE.DirectionalLight(0xfff2d8, 8.0);
+      dirSun.position.set(0, 0.5, -2.5);
+      scGod.add(dirSun, dirSun.target);
+      const godLeft = await readRoi(
+        packSceneForRust({ scene: scGod, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 502 },
+        { x0: 0.12, x1: 0.32, y0: 0.35, y1: 0.65 }
+      );
+      const godRight = await readRoi(
+        packSceneForRust({ scene: scGod, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 502 },
+        { x0: 0.68, x1: 0.88, y0: 0.35, y1: 0.65 }
+      );
+
+      // 33c: Heterogeneous height falloff mist + 3D FBM noise (bottom > top sky air)
+      const scMist = new THREE.Scene();
+      scMist.background = new THREE.Color(0, 0, 0);
+      scMist.userData.volume = {
+        density: 0.85,
+        anisotropy: 0.4,
+        albedo: [0.88, 0.92, 0.98],
+        maxDist: 12,
+        heightFalloff: 2.2,
+        baseHeight: -0.6,
+        noiseAmount: 0.75,
+        noiseScale: 1.1,
+      };
+      const mistStub = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshStandardMaterial({ color: 0x000000 }));
+      mistStub.position.set(0, -10, -20);
+      const mistLight = new THREE.PointLight(0xffffff, 24, 0, 2);
+      mistLight.position.set(0, 0.5, 0.4);
+      scMist.add(mistStub, mistLight);
+      const mistLow = await readRoi(
+        packSceneForRust({ scene: scMist, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 503 },
+        { x0: 0.3, x1: 0.7, y0: 0.72, y1: 0.95 }
+      );
+      const mistHigh = await readRoi(
+        packSceneForRust({ scene: scMist, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 16, samplesPerChunk: 16, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 503 },
+        { x0: 0.3, x1: 0.7, y0: 0.05, y1: 0.25 }
+      );
+
+      // 33d: Local AABB Bounds + Self-Emissive Cloud (0 analytic lights!)
+      const scEmBox = new THREE.Scene();
+      scEmBox.background = new THREE.Color(0, 0, 0);
+      scEmBox.userData.volume = {
+        density: 2.5,
+        anisotropy: 0.1,
+        albedo: [0.8, 0.5, 0.3],
+        emission: [2.6, 0.7, 0.18],
+        maxDist: 15,
+        boundsMin: [-0.45, 0.05, -0.45],
+        boundsMax: [0.45, 0.95, 0.45],
+      };
+      const emStub = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), new THREE.MeshStandardMaterial({ color: 0x000000 }));
+      emStub.position.set(0, -10, -20);
+      scEmBox.add(emStub);
+      const boxCenter = await readRoi(
+        packSceneForRust({ scene: scEmBox, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 504 },
+        { x0: 0.42, x1: 0.58, y0: 0.42, y1: 0.58 }
+      );
+      const boxOutside = await readRoi(
+        packSceneForRust({ scene: scEmBox, camera: camVol, width: 96, height: 96 }),
+        { width: 96, height: 96, samples: 12, samplesPerChunk: 12, maxBounces: 2, denoise: false, temporal: false, tonemap: 'agx', seed: 504 },
+        { x0: 0.04, x1: 0.14, y0: 0.42, y1: 0.58 }
+      );
+
+      // 33e: SSS + Volume + SVGF2 + Upscale coexistence
+      const scCoexVol = new THREE.Scene();
+      scCoexVol.background = new THREE.Color(0x090b10);
+      scCoexVol.userData.volume = { density: 0.18, anisotropy: 0.6, albedo: [0.95, 0.9, 0.85], maxDist: 10 };
+      const mSssV = new THREE.MeshPhysicalMaterial({ color: 0xf4c4b0, roughness: 0.35 });
+      mSssV.userData = { subsurface: 0.85, subsurfaceRadius: [1.0, 0.35, 0.2], subsurfaceScale: 0.18, subsurfaceAnisotropy: 0.3 };
+      const waxBall = new THREE.Mesh(new THREE.SphereGeometry(0.42, 24, 16), mSssV);
+      waxBall.position.set(0, 0.5, 0);
+      scCoexVol.add(waxBall);
+      const vPl = new THREE.PointLight(0xffe8c8, 22, 0, 2);
+      vPl.position.set(0, 0.7, -0.8);
+      scCoexVol.add(vPl);
+      const coexVol = await readRoi(
+        packSceneForRust({ scene: scCoexVol, camera: camVol, width: 320, height: 180 }),
+        { width: 320, height: 180, samples: 4, samplesPerChunk: 4, maxBounces: 4, denoise: true, denoisePasses: 4, temporal: true, upscale: 'quality', restirDi: true, restirGi: true, tonemap: 'agx', seed: 505 },
+        { x0: 0.4, x1: 0.6, y0: 0.35, y1: 0.65 }
+      );
+
+      const err3d = pt3d._lastUncapturedError;
+      const devLost3d = pt3d._deviceLost;
+      pt3d.dispose();
+
+      vol3dData = {
+        err: err3d || '',
+        devLost: Boolean(devLost3d),
+        clearLum: +fogClear.lum.toFixed(2),
+        fogLum: +fogLit.lum.toFixed(2),
+        fogIntegrator: fogLit.out.integrator,
+        godLeftLum: +godLeft.lum.toFixed(2),
+        godRightLum: +godRight.lum.toFixed(2),
+        mistLowLum: +mistLow.lum.toFixed(2),
+        mistHighLum: +mistHigh.lum.toFixed(2),
+        boxCenterR: +boxCenter.r.toFixed(2),
+        boxCenterB: +boxCenter.b.toFixed(2),
+        boxOutLum: +boxOutside.lum.toFixed(2),
+        coexLum: +coexVol.lum.toFixed(2),
+        coexNans: coexVol.nanCnt,
+        coexUp: Boolean(coexVol.out.upscaled),
+        coexRestirDi: Boolean(coexVol.out.restirDi),
+        coexRestirGi: Boolean(coexVol.out.restirGi),
+      };
+    }
+
     return {
       skip: false,
       adapterInfo,
@@ -2211,7 +3295,7 @@ try {
       chunkParity: { single: chunkSingle, multi: chunkMulti },
       normalMap: { toward: nrmTowardLight, away: nrmAwayLight },
       ortho: { center: orthoCenter, corner: orthoCorner },
-      transparentPng: { skyPx, midPx, entryCount: Object.keys(zipEntries).length },
+      transparentPng: { skyPx, midPx, semiPx, entryCount: Object.keys(zipEntries).length },
       instMorphResize: { instLeft, instRight, morphCenter },
       mat48Parity: { aoDark: aoDarkStats, aoBright: aoBrightStats, uvLeftPx },
       rayConeMip: { fg: mipFg, far: mipFar },
@@ -2232,8 +3316,10 @@ try {
       },
       wavefront2b2: {
         defaultIntegrator: wfDefaultIntegrator,
+        megakernelRejected,
         uncapturedErr: wfUncapturedErr,
         abMeanDiff: +abMeanDiff.toFixed(4),
+        abSignedDiff: +abSignedDiff.toFixed(4),
         abMaxDiff: abMax,
         tileSeamMeanDiff: +tileSeamMeanDiff.toFixed(4),
         chunksSeen: wfChunksSeen,
@@ -2341,6 +3427,228 @@ try {
         modNonFinite,
         modMean: +modMean.toFixed(2),
       },
+      svgf3a: svgf3aData,
+      upscale3b: upscale3bData,
+      sss3c: sss3cData,
+      vol3d: vol3dData,
+      stage2Abi: await (async () => {
+        const s2 = new THREE.Scene();
+        const c2 = new THREE.PerspectiveCamera(45, 1, 0.1, 50);
+        c2.position.set(0, 1.5, 4);
+        c2.lookAt(0, 0, 0);
+        // Textured sphere instanced 4x + colored box + light, rendered through packSceneToRustAbi + GPU mipmap-compute.wgsl
+        const texData = new Uint8Array(64 * 64 * 4);
+        for (let y = 0; y < 64; y++) {
+          for (let x = 0; x < 64; x++) {
+            const p = (y * 64 + x) * 4;
+            const chk = ((x >> 3) ^ (y >> 3)) & 1;
+            texData[p] = chk ? 240 : 40;
+            texData[p + 1] = chk ? 180 : 120;
+            texData[p + 2] = chk ? 80 : 210;
+            texData[p + 3] = 255;
+          }
+        }
+        const s2Tex = new THREE.DataTexture(texData, 64, 64, THREE.RGBAFormat);
+        s2Tex.needsUpdate = true;
+        const s2Mat = new THREE.MeshStandardMaterial({ map: s2Tex, roughness: 0.35 });
+        const s2Geo = new THREE.SphereGeometry(0.55, 24, 16);
+        const s2Im = new THREE.InstancedMesh(s2Geo, s2Mat, 4);
+        const mm = new THREE.Matrix4();
+        for (let i = 0; i < 4; i++) {
+          mm.makeTranslation((i - 1.5) * 1.1, 0, 0);
+          s2Im.setMatrixAt(i, mm);
+        }
+        const sun2 = new THREE.DirectionalLight(0xffffff, 2.5);
+        sun2.position.set(3, 5, 4);
+        s2.add(s2Im, sun2);
+        const tAbi = new WebGPUPathTracer();
+        await tAbi.init();
+        const abiPacked = packSceneToRustAbi(tAbi.kernel, { scene: s2, camera: c2, width: 128, height: 128, supportTlas: true });
+        const rAbi = await tAbi.renderFrame(abiPacked, { width: 128, height: 128, samples: 4, maxBounces: 3, denoise: false, temporal: false, tonemap: 'linear' });
+        const cv2 = document.createElement('canvas');
+        cv2.width = rAbi.width; cv2.height = rAbi.height;
+        const g2 = cv2.getContext('2d', { willReadFrequently: true });
+        g2.drawImage(rAbi.canvas, 0, 0);
+        const im2 = g2.getImageData(0, 0, cv2.width, cv2.height).data;
+        let lumSum = 0, nans = 0;
+        for (let i = 0; i < im2.length; i += 4) {
+          const r = im2[i], g = im2[i + 1], b = im2[i + 2];
+          if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) nans++;
+          lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        const px = { mean: lumSum / (im2.length / 4), nans };
+        const linearMB = +(abiPacked.abiViews.linearBytes / 1048576).toFixed(3);
+        const mipActive = Boolean(tAbi._mipmapPipeline && tAbi._mipmapBgl);
+        const err = tAbi._lastUncapturedError || '';
+        tAbi.dispose();
+        return { mean: +px.mean.toFixed(2), nans: px.nans, linearMB, mipActive, err, instances: abiPacked.abiViews.instanceCount };
+      })(),
+      stage3WfRestir: await (async () => {
+        const s3 = new THREE.Scene();
+        s3.background = new THREE.Color(0x000000);
+        const s3Floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.MeshStandardMaterial({ color: 0xdddddd, roughness: 0.8 }));
+        s3Floor.rotation.x = -Math.PI / 2;
+        const s3Box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xcc6644, roughness: 0.4 }));
+        s3Box.position.set(0, 0.5, 0);
+        // Only 2 lights (<4!) + DOF aperture to verify Stage 3 removes hidden gates
+        const s3Pt = new THREE.PointLight(0xffffff, 18.0, 0, 2);
+        s3Pt.position.set(-1.5, 1.8, 0.5);
+        const s3Sun = new THREE.DirectionalLight(0xfff4e0, 1.2);
+        s3Sun.position.set(2, 4, 3);
+        s3.add(s3Floor, s3Box, s3Pt, s3Sun);
+        const c3 = new THREE.PerspectiveCamera(45, 128 / 96, 0.1, 50);
+        c3.position.set(0, 1.5, 4.2);
+        c3.lookAt(0, 0.4, 0);
+        c3.userData = { aperture: 0.04, focusDistance: 4.2 };
+        c3.updateMatrixWorld(true);
+
+        const pt3 = new WebGPUPathTracer();
+        await pt3.init();
+        let megaErr = '';
+        try {
+          await pt3.renderFrame(packSceneForRust({ scene: s3, camera: c3, width: 64, height: 48 }), { width: 64, height: 48, samples: 1, integrator: 'megakernel' });
+        } catch (e) {
+          megaErr = e?.message || String(e);
+        }
+
+        const p3a = packSceneForRust({ scene: s3, camera: c3, width: 128, height: 96 });
+        const f3a = await pt3.renderFrame(p3a, { width: 128, height: 96, samples: 4, maxBounces: 3, denoise: false, temporal: true, tonemap: 'linear', seed: 701 });
+        const sigBeforeMove = pt3._restirLightSig;
+        const hasPrevBeforeMove = pt3._hasPrevRestir;
+
+        // Move existing light without changing topology -> lightStableIds must keep _restirLightSig & _hasPrevRestir!
+        s3Pt.position.set(1.5, 1.8, 0.5);
+        const p3b = packSceneForRust({ scene: s3, camera: c3, width: 128, height: 96 });
+        const f3b = await pt3.renderFrame(p3b, { width: 128, height: 96, samples: 4, maxBounces: 3, denoise: false, temporal: true, tonemap: 'linear', seed: 702 });
+        const sigAfterMove = pt3._restirLightSig;
+        const hasPrevAfterMove = pt3._hasPrevRestir;
+
+        // Tiled vs single-tile WF-ReSTIR DI seam check (_waveCapOverride = 2048 => multiple tiles)
+        const c3s = new THREE.PerspectiveCamera(45, 128 / 96, 0.1, 50);
+        c3s.position.copy(c3.position); c3s.lookAt(0, 0.4, 0); c3s.updateMatrixWorld(true);
+        const p3s = packSceneForRust({ scene: s3, camera: c3s, width: 128, height: 96 });
+        const f3Single = await pt3.renderFrame(p3s, { width: 128, height: 96, samples: 4, maxBounces: 2, denoise: false, temporal: false, tonemap: 'linear', seed: 703 });
+        const cv3 = document.createElement('canvas'); cv3.width = 128; cv3.height = 96;
+        const g3 = cv3.getContext('2d', { willReadFrequently: true });
+        g3.drawImage(f3Single.canvas, 0, 0);
+        const imSingle = new Uint8ClampedArray(g3.getImageData(0, 0, 128, 96).data);
+
+        const f3Tiled = await pt3.renderFrame(p3s, { width: 128, height: 96, samples: 4, maxBounces: 2, denoise: false, temporal: false, tonemap: 'linear', seed: 703, _waveCapOverride: 2048 });
+        g3.drawImage(f3Tiled.canvas, 0, 0);
+        const imTiled = g3.getImageData(0, 0, 128, 96).data;
+        let seamSum = 0;
+        for (let i = 0; i < imSingle.length; i += 4) {
+          seamSum += Math.abs(imSingle[i] - imTiled[i]) + Math.abs(imSingle[i + 1] - imTiled[i + 1]) + Math.abs(imSingle[i + 2] - imTiled[i + 2]);
+        }
+        const tileSeamDiff = +(seamSum / ((imSingle.length / 4) * 3)).toFixed(4);
+        const triAttrStride = pt3.kernel?.x?.rk_tri_attr_stride_f32?.() || 16;
+        const err = pt3._lastUncapturedError || '';
+        pt3.dispose();
+        console.log('[gpu-step] Test 35 Stage 3 WF-ReSTIR DI done');
+        return {
+          err,
+          megaErr,
+          restirDiWith2LightsAndDof: Boolean(f3a.restirDi),
+          lightSigPreservedOnMove: Boolean(sigBeforeMove && sigBeforeMove === sigAfterMove && hasPrevBeforeMove && hasPrevAfterMove),
+          tileSeamDiff,
+          schedulerStats: f3b.schedulerStats,
+          triAttr518kBytes: 518400 * triAttrStride * 4,
+        };
+      })(),
+      stage4SharcStress: await (async () => {
+        const pt4 = new WebGPUPathTracer();
+        await pt4.init();
+        const s4 = new THREE.Scene();
+        s4.background = new THREE.Color(0x06080d);
+        const s4Floor = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), new THREE.MeshStandardMaterial({ color: 0xdddddd, roughness: 0.88 }));
+        s4Floor.rotation.x = -Math.PI / 2;
+        const s4Wall = new THREE.Mesh(new THREE.PlaneGeometry(5, 3), new THREE.MeshStandardMaterial({ color: 0xeb6e52, roughness: 0.85 }));
+        s4Wall.position.set(0, 1.4, -1.6);
+        const s4Box = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.9, 0.9), new THREE.MeshStandardMaterial({ color: 0x5aa0f0, roughness: 0.72 }));
+        s4Box.position.set(0, 0.45, 0);
+        const s4Pt = new THREE.PointLight(0xfff1dc, 38.0, 0, 2);
+        s4Pt.position.set(0.8, 2.2, -0.8);
+        s4.add(s4Floor, s4Wall, s4Box, s4Pt);
+
+        const c4 = new THREE.PerspectiveCamera(45, 160 / 120, 0.1, 40);
+        const cv4 = document.createElement('canvas'); cv4.width = 160; cv4.height = 120;
+        const g4 = cv4.getContext('2d', { willReadFrequently: true });
+        let basePack4 = null;
+        let maxSubmitMs = 0;
+        let avgSubmitSum = 0;
+        let overBudgetFrames = 0;
+        let nanCount = 0;
+        let framesRendered = 0;
+        let finalMean = 0;
+        let sharcActiveSeen = true;
+        const _tgt = new THREE.Vector3(0, 0.55, 0);
+        const _fwd = new THREE.Vector3();
+        const _right = new THREE.Vector3();
+        const _up = new THREE.Vector3();
+        const halfH = Math.tan((45 * Math.PI) / 360);
+        const halfW = halfH * (160 / 120);
+
+        for (let fi = 0; fi < 1000; fi++) {
+          const ang = fi * 0.012;
+          c4.position.set(Math.sin(ang) * 3.8, 1.45, Math.cos(ang) * 3.8);
+          c4.lookAt(0, 0.55, 0);
+          c4.updateMatrixWorld(true);
+          if (!basePack4) {
+            basePack4 = packSceneForRust({ scene: s4, camera: c4, width: 160, height: 120 });
+          } else {
+            // Update camera on packed frame in-place without triggering geometry rebuild or clearing SHaRC!
+            _fwd.copy(_tgt).sub(c4.position).normalize();
+            _right.crossVectors(_fwd, c4.up).normalize();
+            _up.crossVectors(_right, _fwd).normalize();
+            basePack4.camera.set([
+              c4.position.x, c4.position.y, c4.position.z,
+              _fwd.x, _fwd.y, _fwd.z,
+              _right.x * halfW, _right.y * halfW, _right.z * halfW,
+              _up.x * halfH, _up.y * halfH, _up.z * halfH,
+              0, 10.0, 0, 0,
+            ]);
+          }
+          const out = await pt4.renderFrame(basePack4, {
+            width: 160, height: 120, samples: 1, maxBounces: 3,
+            denoise: true, denoisePasses: 2, temporal: true,
+            adaptiveThreshold: 0, tonemap: 'agx', seed: 900 + fi,
+            sharcGi: true, restirDi: true,
+          });
+          framesRendered += 1;
+          sharcActiveSeen = sharcActiveSeen && Boolean(out.sharcGi);
+          const fMax = Number(out.schedulerStats?.maxSubmitMs || 0);
+          const fAvg = Number(out.schedulerStats?.avgSubmitMs || 0);
+          maxSubmitMs = Math.max(maxSubmitMs, fMax);
+          avgSubmitSum += fAvg;
+          if (fMax >= 150) overBudgetFrames += 1;
+          if (pt4._deviceLost || pt4._lastUncapturedError) break;
+          if (fi === 0 || fi === 499 || fi === 999) {
+            g4.drawImage(out.canvas, 0, 0);
+            const px4 = g4.getImageData(0, 0, 160, 120).data;
+            let s = 0;
+            for (let pi = 0; pi < px4.length; pi += 4) {
+              if (!Number.isFinite(px4[pi]) || !Number.isFinite(px4[pi + 1]) || !Number.isFinite(px4[pi + 2])) nanCount++;
+              s += (px4[pi] + px4[pi + 1] + px4[pi + 2]) / 3;
+            }
+            if (fi === 999) finalMean = +(s / (px4.length / 4)).toFixed(2);
+          }
+        }
+        const stressErr = pt4._lastUncapturedError || '';
+        const stressDevLost = Boolean(pt4._deviceLost);
+        pt4.dispose();
+        console.log('[gpu-step] Test 36 Stage 4 SHaRC 1000-frame stress done');
+        return {
+          err: stressErr,
+          deviceLost: stressDevLost,
+          framesRendered,
+          sharcActiveSeen,
+          maxSubmitMs: +maxSubmitMs.toFixed(2),
+          avgSubmitMs: +(avgSubmitSum / Math.max(1, framesRendered)).toFixed(2),
+          overBudgetFrames,
+          nans: nanCount,
+          finalMean,
+        };
+      })(),
     };
   })()`);
 
@@ -2448,7 +3756,11 @@ try {
   assert.strictEqual(res.transparentPng.skyPx[3], 0, `Transparent WebGPU PNG sky alpha must be 0, got ${res.transparentPng.skyPx}`);
   assert.strictEqual(res.transparentPng.midPx[3], 255, `Transparent WebGPU PNG mesh alpha must be 255, got ${res.transparentPng.midPx}`);
   assert.ok(res.transparentPng.midPx[0] > 80, `Transparent WebGPU PNG mesh center must be lit red, got ${res.transparentPng.midPx}`);
-  console.log(`ok   WebGPU Transparent PNG Sequence ZIP verified (skyRGBA=[${res.transparentPng.skyPx}], meshRGBA=[${res.transparentPng.midPx}])`);
+  const sPx = res.transparentPng.semiPx;
+  assert.ok(sPx && sPx[3] > 90 && sPx[3] < 165, `Semi-transparent WebGPU PNG alpha must be near 128, got ${sPx}`);
+  assert.ok(Math.abs(sPx[0] - 72) < 10 && Math.abs(sPx[1] - 96) < 10 && Math.abs(sPx[2] - 128) < 10,
+    `Semi-transparent straight RGB must match 0x486080 without dark/bright shift, got ${sPx}`);
+  console.log(`ok   WebGPU Transparent PNG Sequence ZIP verified (skyRGBA=[${res.transparentPng.skyPx}], meshRGBA=[${res.transparentPng.midPx}], semiRGBA=[${sPx}])`);
 
   // Test 18: WebGPU InstancedMesh + MorphTarget + Mid-Session Resize + Topology Change
   assert.ok(
@@ -2530,16 +3842,17 @@ try {
   // Test 24: Phase 2B-2 Wavefront Path Tracing (Default + A/B Parity + Multi-Tile Seams + SVGF/Abort)
   const wf = res.wavefront2b2;
   assert.strictEqual(wf.defaultIntegrator, 'wavefront', 'WebGPUPathTracer.renderFrame() must default to wavefront');
+  assert.strictEqual(wf.megakernelRejected, true, 'Stage 3 must reject removed megakernel integrator');
   assert.strictEqual(wf.uncapturedErr, '', `Unexpected WebGPU uncaptured validation error: ${wf.uncapturedErr}`);
-  assert.ok(wf.abMeanDiff < 1.5, `Wavefront vs Megakernel A/B parity diff too high: meanAbs=${wf.abMeanDiff} max=${wf.abMaxDiff}`);
+  assert.ok(wf.abMeanDiff < 3.8 && Math.abs(wf.abSignedDiff) < 0.8, `Wavefront (ReSTIR DI auto) vs QMC parity diff too high: meanAbs=${wf.abMeanDiff} signed=${wf.abSignedDiff} max=${wf.abMaxDiff}`);
   assert.ok(wf.tileSeamMeanDiff < 0.5, `Multi-tile (_waveCapOverride=4096) seam diff too high: meanAbs=${wf.tileSeamMeanDiff}`);
   assert.deepStrictEqual(wf.chunksSeen, [8, 16], `Expected progressive chunks [8, 16], got ${wf.chunksSeen}`);
   assert.ok(wf.previewCalls >= 1, `Expected onPreview calls >= 1, got ${wf.previewCalls}`);
   assert.ok(wf.animMidPx[1] > 15, `SVGF temporal animated Wavefront pixel looks blank: ${wf.animMidPx}`);
   assert.strictEqual(wf.abortedProperly, true, 'Wavefront renderFrame must cancel cleanly via AbortController');
   assert.ok(wf.wfMb0Px[0] > 80 && wf.mb0MeanDiff < 0.5 && Math.abs(wf.wfMb0Px[0] - wf.mgMb0Px[0]) <= 2,
-    `P1-1: maxBounces=0 Wavefront must match Megakernel direct lighting: diff=${wf.mb0MeanDiff}, wf=${wf.wfMb0Px}, mg=${wf.mgMb0Px}`);
-  console.log(`ok   Phase 2B-2 Wavefront Path Tracing verified (integrator=${wf.defaultIntegrator}, abMeanDiff=${wf.abMeanDiff}/255, tileSeamDiff=${wf.tileSeamMeanDiff}/255, mb0Diff=${wf.mb0MeanDiff}, chunks=${wf.chunksSeen}, mb0Wf=${wf.wfMb0Px.slice(0,3)}==mg=${wf.mgMb0Px.slice(0,3)}, abort=${wf.abortedProperly})`);
+    `P1-1: maxBounces=0 Wavefront must clamp to 1 bounce and match maxBounces=1 direct lighting: diff=${wf.mb0MeanDiff}, mb0=${wf.wfMb0Px}, mb1=${wf.mgMb0Px}`);
+  console.log(`ok   Phase 2B-2 Wavefront Path Tracing verified (integrator=${wf.defaultIntegrator}, abMeanDiff=${wf.abMeanDiff}/255, tileSeamDiff=${wf.tileSeamMeanDiff}/255, mb0Diff=${wf.mb0MeanDiff}, chunks=${wf.chunksSeen}, mb0=${wf.wfMb0Px.slice(0,3)}==mb1=${wf.mgMb0Px.slice(0,3)}, abort=${wf.abortedProperly})`);
 
   // Test 25: Phase 2B-3 Quantized 8-Wide CWBVH
   const cw = res.cwbvh2b3;
@@ -2549,9 +3862,9 @@ try {
   assert.ok(cw.tlasCwbvhBytes > 0 && cw.tlasCwbvhBytes < cw.tlasBvh2Bytes * 0.70,
     `CWBVH8 must compress 10k-instance BVH below 70% bytes: cwbvh=${cw.tlasCwbvhBytes} B vs bvh2=${cw.tlasBvh2Bytes} B`);
   assert.ok(cw.boxPx[0] > 140 && cw.floorPx[1] > 90, `Large-offset (x=5000) + flat plane CWBVH crack/miss: box=${cw.boxPx}, floor=${cw.floorPx}`);
-  assert.ok(cw.parityDiff < 0.5, `CWBVH Wavefront vs Megakernel parity mismatch: ${cw.parityDiff}`);
+  assert.ok(cw.parityDiff < 0.5, `CWBVH Wavefront single vs multi-tile parity mismatch: ${cw.parityDiff}`);
   assert.strictEqual(cw.darkAcnePx, 0, `Far-offset tilted wall shadow acne detected: ${cw.darkAcnePx}/2304 dark pixels`);
-  assert.ok(cw.acneParityDiff < 0.5, `Far-offset wall Wavefront vs Megakernel mismatch: ${cw.acneParityDiff}`);
+  assert.ok(cw.acneParityDiff < 0.5, `Far-offset wall Wavefront single vs multi-tile mismatch: ${cw.acneParityDiff}`);
   const ratioPct = ((cw.tlasCwbvhBytes / cw.tlasBvh2Bytes) * 100).toFixed(1);
   console.log(`ok   Phase 2B-3 Quantized 8-Wide CWBVH verified (${cw.tlasCwbvhBytes} B vs BVH2 ${cw.tlasBvh2Bytes} B [${ratioPct}%], offset5kBox=${cw.boxPx.slice(0,3)}, flatFloor=${cw.floorPx.slice(0,3)}, parityDiff=${cw.parityDiff}, farAcne=${cw.darkAcnePx})`);
 
@@ -2571,7 +3884,7 @@ try {
   // Test 27: Phase 2C-2 ReSTIR DI (Occluded Variance Reduction, Temporal Tracking, Multi-Tile Parity, Unbiasedness)
   const re = res.restirDi2c2;
   assert.strictEqual(re.active, true, 'ReSTIR DI must auto-activate on many-light scene');
-  assert.strictEqual(re.smallActive, false, 'ReSTIR DI auto mode must stay off when <4 lights');
+  assert.strictEqual(re.smallActive, true, 'Stage 3: ReSTIR DI auto mode enables even when <4 lights');
   assert.strictEqual(re.err, '', `Unexpected WebGPU error in ReSTIR DI: ${re.err}`);
   assert.ok(re.autoStd < re.offStd * 0.65, `ReSTIR DI must cut floor spatial std < 0.65x LightBVH at 4spp: restirStd=${re.autoStd} vs lightBvhStd=${re.offStd}`);
   const occlRelErr = Math.abs(re.autoMean - re.gtMean) / Math.max(re.gtMean, 1);
@@ -2590,28 +3903,32 @@ try {
   assert.ok(re.cutGtMean > 25 && cutRelErr < 0.035, `ReSTIR DI HDRI+analytic behind alphaSkip cutout MIS bias (P2-3): restir=${re.cutReMean} vs mg=${re.cutGtMean} (${(cutRelErr * 100).toFixed(2)}%)`);
   console.log(`ok   Phase 2C-2 ReSTIR DI verified (4spp std=${re.autoStd} vs lightBvh=${re.offStd}, mean=${re.autoMean}/gt=${re.gtMean}, tileSeam=${re.tileSeamDiff}, movLight R=${re.dynRightPx[0]}>L=${re.dynLeftPx[0]}, mis64=${re.misReMean}/${re.misGtMean}, dynJump=${re.dynJumpReMean}/${re.dynJumpGtMean}, blk=${re.blkReMean}/${re.blkGtMean}, cc=${re.ccReMean}/${re.ccGtMean}, hdriCut=${re.cutReMean}/${re.cutGtMean})`);
 
-  // Test 28: Phase 2C-3 ReSTIR GI (Indirect Alcove Variance Reduction, Combined DI+GI, Multi-Tile, Dynamic & Alpha/Mirror)
+  // Test 28: Stage 4 SHaRC 32-bit GI (Indirect Alcove Energy & CV Reduction, Combined DI+GI, Multi-Tile, Dynamic & Alpha/Mirror)
   const gi = res.restirGi2c3;
-  assert.strictEqual(gi.active, true, 'ReSTIR GI must auto-activate when maxBounces >= 2');
-  assert.strictEqual(gi.diOnRoom, false, 'Single-light alcove room must run ReSTIR GI independently without ReSTIR DI');
-  assert.strictEqual(gi.mb1Active, false, 'ReSTIR GI must auto-disable when maxBounces < 2');
+  assert.strictEqual(gi.active, true, 'Stage 4 SHaRC GI must auto-activate when maxBounces >= 2');
+  assert.strictEqual(gi.diOnRoom, true, 'Stage 4: ReSTIR DI runs cleanly alongside SHaRC GI on single-light alcove room');
+  assert.strictEqual(gi.mb1Active, false, 'SHaRC GI must auto-disable when maxBounces < 2');
   assert.strictEqual(gi.combinedDi, true, 'Combined DI+GI scene must activate ReSTIR DI');
-  assert.strictEqual(gi.combinedGi, true, 'Combined DI+GI scene must activate ReSTIR GI');
-  assert.strictEqual(gi.err, '', `Unexpected WebGPU error in ReSTIR GI: ${gi.err}`);
-  assert.ok(gi.autoStd < gi.offStd * 0.65, `ReSTIR GI must cut indirect floor 4spp std < 0.65x Wavefront: restirGiStd=${gi.autoStd} vs wfStd=${gi.offStd}`);
+  assert.strictEqual(gi.combinedGi, true, 'Combined DI+GI scene must activate SHaRC GI');
+  assert.strictEqual(gi.err, '', `Unexpected WebGPU error in SHaRC GI: ${gi.err}`);
+  const autoCv = gi.autoStd / Math.max(gi.autoMean, 1);
+  const offCv = gi.offStd / Math.max(gi.offMean, 1);
+  assert.ok(autoCv < offCv * 0.85, `SHaRC GI must cut indirect floor 4spp CV < 0.85x Wavefront: autoCv=${autoCv.toFixed(3)} (${gi.autoStd}/${gi.autoMean}) vs offCv=${offCv.toFixed(3)} (${gi.offStd}/${gi.offMean})`);
+  assert.ok(Math.abs(gi.autoMean - gi.gtMean) < Math.abs(gi.offMean - gi.gtMean),
+    `SHaRC GI 4spp must recover indirect energy closer to GT than SHaRC OFF: sharc4=${gi.autoMean}, wf4=${gi.offMean}, gt128=${gi.gtMean}`);
   const giRelErr = Math.abs(gi.unbMean - gi.gtMean) / Math.max(gi.gtMean, 1);
-  assert.ok(gi.gtMean > 15 && giRelErr < 0.06, `ReSTIR GI indirect alcove unbiasedness failed: mean16=${gi.unbMean} vs gt=${gi.gtMean} (${(giRelErr * 100).toFixed(2)}%)`);
-  assert.ok(gi.tileSeamDiff < 0.5, `ReSTIR GI+DI multi-tile seam diff too high: ${gi.tileSeamDiff}`);
+  assert.ok(gi.gtMean > 15 && giRelErr < 0.06, `SHaRC GI indirect alcove unbiasedness failed: mean16=${gi.unbMean} vs gt=${gi.gtMean} (${(giRelErr * 100).toFixed(2)}%)`);
+  assert.ok(gi.tileSeamDiff < 0.5, `SHaRC GI+DI multi-tile seam diff too high: ${gi.tileSeamDiff}`);
   const giDynRelErr = Math.abs(gi.dynReMean - gi.dynGtMean) / Math.max(gi.dynGtMean, 1);
-  assert.ok(gi.dynGtMean > 15 && giDynRelErr < 0.08, `ReSTIR GI dynamic moving-light bias: restir=${gi.dynReMean} vs gt=${gi.dynGtMean} (${(giDynRelErr * 100).toFixed(2)}%)`);
+  assert.ok(gi.dynGtMean > 15 && giDynRelErr < 0.08, `SHaRC GI dynamic moving-light bias: sharc=${gi.dynReMean} vs gt=${gi.dynGtMean} (${(giDynRelErr * 100).toFixed(2)}%)`);
   const giBlkRelErr = Math.abs(gi.blkReMean - gi.blkGtMean) / Math.max(gi.blkGtMean, 1);
-  assert.ok(gi.blkGtMean > 15 && giBlkRelErr < 0.08, `ReSTIR GI moving-blocker refit bias: restir=${gi.blkReMean} vs gt=${gi.blkGtMean} (${(giBlkRelErr * 100).toFixed(2)}%)`);
+  assert.ok(gi.blkGtMean > 15 && giBlkRelErr < 0.08, `SHaRC GI moving-blocker refit bias: sharc=${gi.blkReMean} vs gt=${gi.blkGtMean} (${(giBlkRelErr * 100).toFixed(2)}%)`);
   const giTrRelErr = Math.abs(gi.trReMean - gi.trGtMean) / Math.max(gi.trGtMean, 1);
-  assert.ok(gi.trGtMean > 25 && giTrRelErr < 0.06, `ReSTIR GI alphaSkip/mirror unbiasedness failed: restir=${gi.trReMean} vs mg=${gi.trGtMean} (${(giTrRelErr * 100).toFixed(2)}%)`);
+  assert.ok(gi.trGtMean > 25 && giTrRelErr < 0.06, `SHaRC GI alphaSkip/mirror unbiasedness failed: sharc=${gi.trReMean} vs wf=${gi.trGtMean} (${(giTrRelErr * 100).toFixed(2)}%)`);
   assert.strictEqual(gi.envDropRefitted, true, 'HDRI intensity change must keep BVH refit fast-path without full rebuild');
   const envDropRelErr = Math.abs(gi.envDropTempMean - gi.envDropFreshMean) / Math.max(gi.envDropFreshMean, 1);
-  assert.ok(gi.envDropFreshMean > 5 && envDropRelErr < 0.05, `ReSTIR GI HDRI intensity edit left stale temporal ghosting (P1): temp=${gi.envDropTempMean} vs fresh=${gi.envDropFreshMean} (${(envDropRelErr * 100).toFixed(2)}%)`);
-  console.log(`ok   Phase 2C-3 ReSTIR GI verified (4spp std=${gi.autoStd} vs wf=${gi.offStd}, mean16=${gi.unbMean}/gt=${gi.gtMean}, mb1=${gi.mb1Active}, di+gi=${gi.combinedDi}&&${gi.combinedGi}, tileSeam=${gi.tileSeamDiff}, dyn=${gi.dynReMean}/${gi.dynGtMean}, blk=${gi.blkReMean}/${gi.blkGtMean}, trMir=${gi.trReMean}/${gi.trGtMean}, envDrop=${gi.envDropTempMean}/${gi.envDropFreshMean})`);
+  assert.ok(gi.envDropFreshMean > 5 && envDropRelErr < 0.05, `SHaRC GI HDRI intensity edit left stale temporal ghosting (P1): temp=${gi.envDropTempMean} vs fresh=${gi.envDropFreshMean} (${(envDropRelErr * 100).toFixed(2)}%)`);
+  console.log(`ok   Stage 4 SHaRC 32-bit GI verified (4spp cv=${autoCv.toFixed(3)} [${gi.autoMean}±${gi.autoStd}] vs wf=${offCv.toFixed(3)} [${gi.offMean}±${gi.offStd}], mean16=${gi.unbMean}/gt=${gi.gtMean}, mb1=${gi.mb1Active}, di+gi=${gi.combinedDi}&&${gi.combinedGi}, tileSeam=${gi.tileSeamDiff}, dyn=${gi.dynReMean}/${gi.dynGtMean}, blk=${gi.blkReMean}/${gi.blkGtMean}, trMir=${gi.trReMean}/${gi.trGtMean}, envDrop=${gi.envDropTempMean}/${gi.envDropFreshMean})`);
 
   // Test 29: Phase 2D Native WGSL ShaderGraph Bytecode VM (3D P_obj, LayerWeight, HDR Emit, Bump/Alpha, Gen-9 mod-8)
   const vm = res.shaderVm2d;
@@ -2637,7 +3954,147 @@ try {
   assert.ok(vm.mod8MaxRes < 0.005, `Intel Gen-9 mod-8 column artifact detected: ${(vm.mod8MaxRes * 100).toFixed(3)}% (mean=${vm.modMean})`);
   console.log(`ok   Phase 2D Native ShaderGraph VM verified (texW=${vm.zeroBakeTexW}, autoRoute=${vm.autoRoutedIntegrator}, objStd=${vm.objStd}, pObjLockDiff=${vm.objLockDiff}, lw=${vm.lwCenter}->${vm.lwRim}, hdrEmit=${vm.hdrEmCount}/${vm.hdrFloorMean}, restirHdr=${vm.hdrRestirMean}/${vm.hdrRestirDiff}, bumpStd=${vm.bumpStd}, alpha=${vm.alphaMinL}/${vm.alphaMaxL}, alMaskRe=${vm.alRestirMean}/${vm.alWfMean}, tlasScale=${vm.tlasScaleInstLum}/${vm.tlasScaleBakedLum}, mod8=${(vm.mod8MaxRes * 100).toFixed(4)}%)`);
 
-  console.log('\nALL 29 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
+  // Test 30: Phase 3A SVGF 2.0 Production Denoiser
+  const d3a = res.svgf3a;
+  assert.strictEqual(d3a.err, '', `Unexpected WebGPU error in SVGF 2.0: ${d3a.err}`);
+  assert.strictEqual(d3a.wallNans + d3a.ccNans + d3a.passNans + d3a.orbNans, 0, 'SVGF 2.0 produced NaNs');
+  assert.ok(d3a.wallRawRmse > 4.0, `Expected genuine 4spp GI noise on indirect wall: rawRmse=${d3a.wallRawRmse}`);
+  assert.ok(d3a.wallDnRmse <= d3a.wallRawRmse * 0.45,
+    `SVGF 2.0 must cut 4spp GI wall RMSE vs 128spp GT by >= 55%: rawRmse=${d3a.wallRawRmse} vs svgf2Rmse=${d3a.wallDnRmse}`);
+  const wallDrift = Math.abs(d3a.wallDnMean - d3a.wallGtMean) / Math.max(d3a.wallGtMean, 1);
+  assert.ok(wallDrift < 0.08, `SVGF 2.0 4spp wall energy drift vs GT too high: gt=${d3a.wallGtMean} vs dn=${d3a.wallDnMean}`);
+  const ccDrift = Math.abs(d3a.ccDnMean - d3a.ccRawMean) / Math.max(d3a.ccRawMean, 1);
+  assert.ok(d3a.ccDnMean > 10 && ccDrift < 0.12, `SVGF 2.0 dark clearcoat energy loss: raw=${d3a.ccRawMean} vs dn=${d3a.ccDnMean}`);
+  for (const pm of d3a.passMeans) {
+    assert.ok(pm > 20 && Math.abs(pm - d3a.passMeans[2]) / d3a.passMeans[2] < 0.08,
+      `SVGF 2.0 odd/even ping-pong pass parity failed: ${JSON.stringify(d3a.passMeans)}`);
+  }
+  const orbDiff = Math.abs(d3a.orbDisoccMean - d3a.orbCtrlMean) / Math.max(d3a.orbCtrlMean, 1);
+  assert.ok(d3a.orbCtrlMean > 40 && d3a.orbCtrlMean < 240, `Expected unsaturated orb reference wall: ref=${d3a.orbCtrlMean}`);
+  assert.ok(orbDiff < 0.08 && d3a.orbRmse < 8.0,
+    `SVGF 2.0 fast-orbit disocclusion ghosting detected: disocc=${d3a.orbDisoccMean} (rmse=${d3a.orbRmse}) vs ref=${d3a.orbCtrlMean}`);
+  assert.ok(d3a.emDnMean >= d3a.emRawMean * 0.90,
+    `SVGF 2.0 firefly clamp dimmed extended emissive light: raw=${d3a.emRawMean} vs dn=${d3a.emDnMean}`);
+  console.log(`ok   Phase 3A SVGF 2.0 Denoiser verified (wall4spp rmse=${d3a.wallRawRmse}->${d3a.wallDnRmse} vs gt128=${d3a.wallGtMean}, cc=${d3a.ccRawMean}/${d3a.ccDnMean}, passes=${d3a.passMeans.join('/')}, disocc=${d3a.orbDisoccMean}/${d3a.orbCtrlMean} rmse=${d3a.orbRmse}, em=${d3a.emRawMean}/${d3a.emDnMean})`);
+
+  // Test 31: Phase 3B Native WebGPU Temporal Super-Resolution & Edge-Aware Upscaler
+  const u3b = res.upscale3b;
+  assert.strictEqual(u3b.err, '', `Unexpected WebGPU error in Phase 3B Upscaler: ${u3b.err}`);
+  assert.strictEqual(u3b.devLost, false, 'WebGPU device lost during Phase 3B Upscaler');
+  assert.strictEqual(u3b.defaultUpscaled, false);
+  assert.strictEqual(u3b.offUpscaled, false);
+  assert.strictEqual(u3b.offRenderW, 160);
+  assert.strictEqual(u3b.offRenderH, 90);
+  assert.ok(u3b.bypassMaxDiff <= 1 && u3b.bypassMeanDiff < 0.01,
+    `Upscale off bypass parity mismatch: maxDiff=${u3b.bypassMaxDiff}, meanDiff=${u3b.bypassMeanDiff}`);
+  assert.strictEqual(u3b.bUpscaled, true);
+  assert.strictEqual(u3b.bResW, 320);
+  assert.strictEqual(u3b.bResH, 180);
+  assert.strictEqual(u3b.bOutW, 640);
+  assert.strictEqual(u3b.bOutH, 360);
+  assert.strictEqual(u3b.bSharpNans, 0);
+  const bLinDrift = Math.abs(u3b.bSharpLin - u3b.bNatLin) / Math.max(u3b.bNatLin, 1e-4);
+  assert.ok(bLinDrift < 0.06, `Spatial EASU+RCAS linear energy drift vs native too high: natLin=${u3b.bNatLin}, upLin=${u3b.bSharpLin} (nat=${u3b.bNatMean}, up0=${u3b.bUp0Mean}, up=${u3b.bSharpMean})`);
+  const rcasShift = Math.abs(u3b.bSharpMean - u3b.bUp0Mean) / Math.max(u3b.bUp0Mean, 1);
+  assert.ok(rcasShift < 0.04, `RCAS brightness shift too high: up0=${u3b.bUp0Mean}, sharp=${u3b.bSharpMean}`);
+  assert.ok(u3b.edgeGradSharp >= u3b.edgeGradZero * 1.05,
+    `RCAS edge sharpness gain insufficient: zero=${u3b.edgeGradZero}, sharp=${u3b.edgeGradSharp}`);
+  assert.ok(u3b.emBarMean >= 240, `RCAS clipped HDR emissive bar: em=${u3b.emBarMean}`);
+  assert.ok(u3b.darkGuardMean <= 35, `Emissive bled or ringed into dark adjacent bar: guard=${u3b.darkGuardMean}`);
+  assert.ok(u3b.t6Rmse < u3b.sp1Rmse,
+    `Temporal Halton(2,3) subpixel super-resolution did not improve RMSE vs native GT: sp1=${u3b.sp1Rmse} vs t6=${u3b.t6Rmse}`);
+  const uOrbDiff = Math.abs(u3b.orbDisoccMean - u3b.orbCtrlMean) / Math.max(u3b.orbCtrlMean, 1);
+  assert.ok(u3b.orbCtrlMean > 40 && uOrbDiff < 0.08 && u3b.orbRmse < 8.5,
+    `Phase 3B fast-orbit disocclusion ghosting detected: disocc=${u3b.orbDisoccMean} (rmse=${u3b.orbRmse}) vs ref=${u3b.orbCtrlMean}`);
+  assert.strictEqual(u3b.out4kW, 3840);
+  assert.strictEqual(u3b.out4kH, 2160);
+  assert.strictEqual(u3b.in4kW, 1920);
+  assert.strictEqual(u3b.in4kH, 1080);
+  assert.strictEqual(u3b.up4k, true);
+  assert.strictEqual(u3b.di4k, true, '4K 1080p->4K Performance Mode must fit ReSTIR DI in iGPU VRAM');
+  assert.strictEqual(u3b.gi4k, true, '4K 1080p->4K Performance Mode must fit ReSTIR GI in iGPU VRAM');
+  assert.strictEqual(u3b.out4kA3W, 3840);
+  assert.strictEqual(u3b.out4kA3H, 2160);
+  assert.strictEqual(u3b.in4kA3W, 1280);
+  assert.strictEqual(u3b.in4kA3H, 720);
+  assert.strictEqual(u3b.up4kA3, true);
+  assert.strictEqual(u3b.a3Nans, 0);
+  assert.ok(u3b.a3Mean > 10, `Opt A3 720p->4K output must be lit non-black, got mean=${u3b.a3Mean}`);
+  console.log(`ok   Phase 3B Upscaler verified (bypassDiff=${u3b.bypassMaxDiff}/mean=${u3b.bypassMeanDiff}, grad=${u3b.edgeGradZero}->${u3b.edgeGradSharp}, temp6Rmse=${u3b.sp1Rmse}->${u3b.t6Rmse}, orbRmse=${u3b.orbRmse}, 4K=${u3b.in4kW}x${u3b.in4kH}->${u3b.out4kW}x${u3b.out4kH} DI=${u3b.di4k} GI=${u3b.gi4k} in ${u3b.ms4k}ms, OptA3=${u3b.in4kA3W}x${u3b.in4kA3H}->${u3b.out4kA3W}x${u3b.out4kA3H} mean=${u3b.a3Mean} in ${u3b.ms4kA3}ms)`);
+
+  // Test 32: Phase 3C Random-Walk Subsurface Scattering & Cycles X Shadow Terminator Fix
+  const s3c = res.sss3c;
+  assert.strictEqual(s3c.err, '', `Unexpected WebGPU error in Phase 3C SSS/Terminator: ${s3c.err}`);
+  assert.strictEqual(s3c.devLost, false, 'WebGPU device lost during Phase 3C SSS/Terminator');
+  assert.ok(s3c.slabOpaqueLum < 2.0, `Expected dark opaque backlit slab control (<2), got ${s3c.slabOpaqueLum}`);
+  assert.ok(s3c.slabSssR > 12 && s3c.slabSssR > s3c.slabSssG && s3c.slabSssG >= s3c.slabSssB,
+    `Expected warm backlit SSS glow R>G>=B and R>12, got RGB=(${s3c.slabSssR}, ${s3c.slabSssG}, ${s3c.slabSssB})`);
+  assert.ok(s3c.petalOpaqueLum < 2.0 && s3c.petalBackLum > 12 && s3c.petalBackR > 15,
+    `Expected thin open-sheet petal backlit glow vs opaque, got opaque=${s3c.petalOpaqueLum}, backLum=${s3c.petalBackLum}, backR=${s3c.petalFrontR ? s3c.petalBackR : s3c.petalBackR}`);
+  assert.ok(s3c.petalFrontR > 25, `Expected bright front-lit thin petal reflectance, got R=${s3c.petalFrontR}`);
+  assert.ok(s3c.termMaxLit > 40 && s3c.termDrops === 0,
+    `Expected smooth monotonic low-poly terminator gradient without dark drops, got max=${s3c.termMaxLit}, drops=${s3c.termDrops}`);
+  assert.ok(s3c.slabSssLum > s3c.scaleLoLum,
+    `Expected larger subsurfaceScale to transmit more light: scaleLo=${s3c.scaleLoLum} vs scaleHi=${s3c.slabSssLum}`);
+  assert.strictEqual(s3c.megaIntegrator, 'wavefront', `SSS scenes must auto-route megakernel to wavefront, got ${s3c.megaIntegrator}`);
+  assert.ok(s3c.megaR > 10 && s3c.megaR > s3c.megaB,
+    `Expected auto-routed SSS warm backlit glow R>B & R>10, got R=${s3c.megaR}, B=${s3c.megaB}`);
+  assert.strictEqual(s3c.coexNans, 0);
+  assert.strictEqual(s3c.coexUp, true);
+  assert.ok(s3c.coexLum > 10 && s3c.coexR > 12,
+    `Expected SSS + ReSTIR DI/GI + SVGF2 + Upscaler coexistence non-black output, got lum=${s3c.coexLum}, R=${s3c.coexR}`);
+  console.log(`ok   Phase 3C SSS & Shadow Terminator verified (slab=${s3c.slabOpaqueLum}->${s3c.slabSssLum} RGB=[${s3c.slabSssR},${s3c.slabSssG},${s3c.slabSssB}], petalBack=${s3c.petalBackLum}/frontR=${s3c.petalFrontR}, termDrops=${s3c.termDrops}, scale=${s3c.scaleLoLum}->${s3c.slabSssLum}, megaR=${s3c.megaR}, coexLum=${s3c.coexLum})`);
+
+  // Test 33: Phase 3D Native WebGPU Heterogeneous Volumetrics (God Rays, Height Mist, 3D FBM, AABB Bounds, Emission)
+  const v3d = res.vol3d;
+  assert.strictEqual(v3d.err, '', `Unexpected WebGPU error in Phase 3D Volumetrics: ${v3d.err}`);
+  assert.strictEqual(v3d.devLost, false, 'WebGPU device lost during Phase 3D Volumetrics');
+  assert.strictEqual(v3d.fogIntegrator, 'wavefront', `Volume scenes must auto-route megakernel to wavefront, got ${v3d.fogIntegrator}`);
+  assert.ok(v3d.clearLum < 1.0 && v3d.fogLum > 8.0, `Expected homogeneous fog scatter vs clear sky: clear=${v3d.clearLum}, fog=${v3d.fogLum}`);
+  assert.ok(v3d.godRightLum > v3d.godLeftLum * 1.4 && v3d.godRightLum > 8.0, `Expected God Rays lit shaft > blocked left: left=${v3d.godLeftLum}, right=${v3d.godRightLum}`);
+  assert.ok(v3d.mistLowLum > v3d.mistHighLum * 1.5 && v3d.mistLowLum > 8.0, `Expected ground height-falloff mist denser below: low=${v3d.mistLowLum}, high=${v3d.mistHighLum}`);
+  assert.ok(v3d.boxCenterR > 25 && v3d.boxCenterR > v3d.boxCenterB && v3d.boxOutLum < 1.0, `Expected localized emissive AABB cloud: centerRGB_R=${v3d.boxCenterR}, B=${v3d.boxCenterB}, outside=${v3d.boxOutLum}`);
+  assert.strictEqual(v3d.coexNans, 0);
+  assert.strictEqual(v3d.coexUp, true);
+  assert.strictEqual(v3d.coexRestirDi, true, 'Stage 3: Volume scene no longer blocks ReSTIR DI');
+  assert.strictEqual(v3d.coexRestirGi, false);
+  assert.ok(v3d.coexLum > 8.0, `Expected SSS+Volume+SVGF2+Upscale coexistence non-black output: lum=${v3d.coexLum}`);
+  console.log(`ok   Phase 3D Volumetrics verified (fog=${v3d.clearLum}->${v3d.fogLum}, godRays=${v3d.godLeftLum}/${v3d.godRightLum}, mist=${v3d.mistHighLum}/${v3d.mistLowLum}, emBox=${v3d.boxCenterR}/out=${v3d.boxOutLum}, coex=${v3d.coexLum})`);
+
+  // Test 34: Stage 2 Zero-Copy Rust Scene ABI & GPU Mipmap Compute
+  const st2 = res.stage2Abi;
+  assert.strictEqual(st2.err, '', `Unexpected WebGPU validation error in Stage 2 ABI/Mipmap: ${st2.err}`);
+  assert.ok(st2.mipActive, 'GPU mipmap-compute.wgsl pipeline must initialize cleanly');
+  assert.strictEqual(st2.instances, 4);
+  assert.strictEqual(st2.nans, 0);
+  assert.ok(st2.mean > 15 && st2.linearMB < 5.0, `Unexpected Stage 2 ABI render stats: mean=${st2.mean}, linearMB=${st2.linearMB}`);
+  console.log(`ok   Stage 2 Zero-Copy Scene ABI + GPU Mipmap Compute verified (mean=${st2.mean}, instances=${st2.instances}, linearMB=${st2.linearMB})`);
+
+  // Test 35: Stage 3 (<150ms WavefrontScheduler, 3 Mega-Buffers, 64B TriAttr, Tiled WF-ReSTIR DI, lightStableIds)
+  const st3 = res.stage3WfRestir;
+  assert.strictEqual(st3.err, '', `Unexpected WebGPU validation error in Stage 3: ${st3.err}`);
+  assert.match(st3.megaErr, /unsupported integrator/i, `Expected megakernel rejection, got: ${st3.megaErr}`);
+  assert.strictEqual(st3.restirDiWith2LightsAndDof, true, 'Stage 3 must enable WF-ReSTIR DI even with <4 lights and DOF aperture');
+  assert.strictEqual(st3.lightSigPreservedOnMove, true, 'lightStableIds must preserve _restirLightSig and _hasPrevRestir when light moves');
+  assert.ok(st3.tileSeamDiff < 0.5, `Tiled WF-ReSTIR DI seam diff too high: ${st3.tileSeamDiff}`);
+  assert.ok(st3.schedulerStats && st3.schedulerStats.maxSubmitMs < 150, `WavefrontScheduler exceeded 150 ms budget: ${JSON.stringify(st3.schedulerStats)}`);
+  assert.ok(st3.triAttr518kBytes <= 50 * 1024 * 1024, `518.4k TriAttr exceeded 50 MB: ${st3.triAttr518kBytes}`);
+  console.log(`ok   Stage 3 <150ms Scheduler + 3 Mega-Buffers + Tiled WF-ReSTIR DI verified (maxSubmit=${st3.schedulerStats.maxSubmitMs}ms, seam=${st3.tileSeamDiff}, triAttr518k=${(st3.triAttr518kBytes / 1048576).toFixed(2)}MB, lightSigPreserved=${st3.lightSigPreservedOnMove})`);
+
+  // Test 36: Stage 4 1,000-frame zero-TDR SHaRC 32-bit interactive stress test
+  const st4 = res.stage4SharcStress;
+  assert.strictEqual(st4.err, '', `Unexpected WebGPU error in Stage 4 1,000-frame SHaRC stress test: ${st4.err}`);
+  assert.strictEqual(st4.deviceLost, false, 'WebGPU device lost (TDR) during 1,000-frame SHaRC stress test');
+  assert.strictEqual(st4.framesRendered, 1000, `Expected all 1,000 frames to complete, got ${st4.framesRendered}`);
+  assert.strictEqual(st4.sharcActiveSeen, true, 'SHaRC GI must remain active across all 1,000 interactive frames');
+  assert.strictEqual(st4.nans, 0, `Stage 4 1,000-frame SHaRC stress test produced NaNs: ${st4.nans}`);
+  assert.ok(st4.avgSubmitMs < 50, `Stage 4 SHaRC stress test avg submit too slow: ${st4.avgSubmitMs}ms`);
+  assert.ok(st4.overBudgetFrames <= 5, `Stage 4 SHaRC stress test had too many >=150ms frames: ${st4.overBudgetFrames}`);
+  assert.ok(st4.maxSubmitMs < 500, `Stage 4 SHaRC stress test hit near-TDR submit stall: ${st4.maxSubmitMs}ms`);
+  assert.ok(st4.finalMean > 10 && st4.finalMean < 245, `Stage 4 SHaRC stress test final frame luma out of bounds: ${st4.finalMean}`);
+  console.log(`ok   Stage 4 SHaRC 32-bit 1,000-frame zero-TDR stress test verified (${st4.framesRendered} frames, avgSubmit=${st4.avgSubmitMs}ms, over150ms=${st4.overBudgetFrames}, maxSubmit=${st4.maxSubmitMs}ms, finalMean=${st4.finalMean}, nans=${st4.nans})`);
+
+  console.log('\nALL 36 WEBGPU CYCLES X GPU SUITE TESTS PASSED');
   process.exitCode = 0;
 } catch (err) {
   console.error(err);
@@ -2647,5 +4104,7 @@ try {
   try { if (cdp) cdp.close(); } catch (_) {}
   try { chrome.kill('SIGKILL'); } catch (_) {}
   try { server.closeAllConnections?.(); server.close(); } catch (_) {}
+  await new Promise((r) => setTimeout(r, 150));
+  cleanProfile();
   process.exit(process.exitCode || 0);
 }

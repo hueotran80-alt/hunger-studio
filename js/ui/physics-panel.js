@@ -34,6 +34,11 @@ export class PhysicsPanel {
     this.timeline = timelineEngine;
     this.object = null;
     this._boundRefresh = this.refresh.bind(this);
+    this._boundSync = () => {
+      if (this._disposed || this.container?.offsetParent === null) return;
+      this._syncAngleReadoutsNow();
+    };
+    this.sim?.on?.('sync', this._boundSync);
 
     this._build();
     if (this.sceneManager && typeof this.sceneManager.on === 'function') {
@@ -436,6 +441,8 @@ export class PhysicsPanel {
     for (const event of ['historyChanged', 'objectAdded', 'objectRemoved', 'sceneCleared']) {
       this.sceneManager?.off?.(event, this._boundRefresh);
     }
+    this.sim?.off?.('sync', this._boundSync);
+    this._boundSync = null;
     this._selectionHandler = null;
     if (this.container) this.container.innerHTML = '';
     this.statusEl = this.editorEl = this.groundEl = null;

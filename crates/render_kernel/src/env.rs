@@ -70,20 +70,35 @@ impl Env {
             let c = if t >= 0.0 { self.horizon.lerp(self.top, t.sqrt()) } else { self.horizon.lerp(self.bottom, (-t).sqrt()) };
             return c * self.intensity;
         }
-        let u = d.z.atan2(d.x) / (2.0 * PI) + 0.5;
-        let v = d.y.clamp(-1.0, 1.0).acos() / PI;
-        let x = ((u * self.w as f32) as usize).min(self.w - 1);
-        let y = ((v * self.h as f32) as usize).min(self.h - 1);
-        let i = (y * self.w + x) * 3;
-        v3(self.img[i], self.img[i + 1], self.img[i + 2]) * self.intensity
+        let u = (d.z.atan2(d.x) / (2.0 * PI) + 0.5).rem_euclid(1.0);
+        let v = (d.y.clamp(-1.0, 1.0).acos() / PI).clamp(0.0, 1.0);
+        let fx = u * self.w as f32 - 0.5;
+        let fy = v * self.h as f32 - 0.5;
+        let x0f = fx.floor();
+        let y0f = fy.floor();
+        let tx = fx - x0f;
+        let ty = fy - y0f;
+        let wi = self.w as isize;
+        let hi = self.h as isize;
+        let x0 = (x0f as isize).rem_euclid(wi) as usize;
+        let x1 = (x0 + 1) % self.w;
+        let y0 = (y0f as isize).clamp(0, hi - 1) as usize;
+        let y1 = (y0 + 1).min(self.h - 1);
+        let fetch = |x: usize, y: usize| -> V3 {
+            let i = (y * self.w + x) * 3;
+            v3(self.img[i], self.img[i + 1], self.img[i + 2])
+        };
+        let c0 = fetch(x0, y0).lerp(fetch(x1, y0), tx);
+        let c1 = fetch(x0, y1).lerp(fetch(x1, y1), tx);
+        c0.lerp(c1, ty) * self.intensity
     }
 
     /// Solid-angle pdf of sampling `dir` via `sample`.
     pub fn pdf(&self, dir: V3) -> f32 {
         if !self.has_image() { return 0.0; }
         let d = self.to_local(dir);
-        let u = d.z.atan2(d.x) / (2.0 * PI) + 0.5;
-        let v = d.y.clamp(-1.0, 1.0).acos() / PI;
+        let u = (d.z.atan2(d.x) / (2.0 * PI) + 0.5).rem_euclid(1.0);
+        let v = (d.y.clamp(-1.0, 1.0).acos() / PI).clamp(0.0, 1.0);
         let x = ((u * self.w as f32) as usize).min(self.w - 1);
         let y = ((v * self.h as f32) as usize).min(self.h - 1);
         let st = (PI * (y as f32 + 0.5) / self.h as f32).sin().max(1e-6);
@@ -93,21 +108,27 @@ impl Env {
         p * (self.w * self.h) as f32 / (2.0 * PI * PI * st)
     }
 
-    /// Returns (direction, radiance, pdf).
+    /// Returns (direction, radiance, pdf) with continuous sub-texel inversion.
     pub fn sample(&self, r1: f32, r2: f32) -> Option<(V3, V3, f32)> {
         if !self.has_image() { return None; }
         let target = r1 * self.total;
         let y = upper(&self.row_cdf, target).min(self.h - 1);
         let row = &self.col_cdf[y * (self.w + 1)..(y + 1) * (self.w + 1)];
-        let x = upper(row, r2 * self.row_sum[y]).min(self.w - 1);
-        let u = (x as f32 + 0.5) / self.w as f32;
-        let v = (y as f32 + 0.5) / self.h as f32;
+        let target_c = r2 * self.row_sum[y];
+        let x = upper(row, target_c).min(self.w - 1);
+        let prev_ry = self.row_cdf[y];
+        let denom_ry = (self.row_cdf[y + 1] - prev_ry).max(1e-12);
+        let sub_y = ((target - prev_ry) / denom_ry).clamp(0.0, 1.0);
+        let prev_cx = row[x];
+        let denom_cx = (row[x + 1] - prev_cx).max(1e-12);
+        let sub_x = ((target_c - prev_cx) / denom_cx).clamp(0.0, 1.0);
+        let u = (x as f32 + sub_x) / self.w as f32;
+        let v = (y as f32 + sub_y) / self.h as f32;
         let (theta, phi) = (v * PI, (u - 0.5) * 2.0 * PI);
         let (st, ct) = theta.sin_cos();
         let local = v3(st * phi.cos(), ct, st * phi.sin());
         let dir = self.from_local(local);
-        let i = (y * self.w + x) * 3;
-        let rad = v3(self.img[i], self.img[i + 1], self.img[i + 2]) * self.intensity;
+        let rad = self.eval(dir);
         let pdf = self.pdf(dir);
         if pdf <= 0.0 { return None; }
         Some((dir, rad, pdf))

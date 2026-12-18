@@ -6,15 +6,30 @@ import { createAssetTools } from './agent-assets.js';
 import { createGeometryTools } from './agent-geometry.js';
 import { createAnimationTools } from './agent-animation.js';
 import { createTutorialTools } from './agent-tutorial.js';
+import { createSculptTools } from './agent-sculpt.js';
+import { createInspectTools } from './agent-inspect.js';
 import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
 import { rehydrateShaderGraphIfPresent } from '../core/shader-compiler-three.js';
 import { getShaderGraphForMaterial } from '../core/shader-graph.js';
 
-const PBR = { baseColor: 'color', metalness: 'metalness', roughness: 'roughness', emissive: 'emissive', emissiveIntensity: 'emissiveIntensity', specularIntensity: 'specularIntensity', clearcoat: 'clearcoat', clearcoatRoughness: 'clearcoatRoughness', transmission: 'transmission', ior: 'ior', sheen: 'sheen', sheenRoughness: 'sheenRoughness', sheenColor: 'sheenColor', opacity: 'opacity' };
+const PBR = { baseColor: 'color', metalness: 'metalness', roughness: 'roughness', emissive: 'emissive', emissiveIntensity: 'emissiveIntensity', specularIntensity: 'specularIntensity', clearcoat: 'clearcoat', clearcoatRoughness: 'clearcoatRoughness', transmission: 'transmission', thickness: 'thickness', ior: 'ior', sheen: 'sheen', sheenRoughness: 'sheenRoughness', sheenColor: 'sheenColor', opacity: 'opacity' };
 const SLOTS = { baseColor: 'map', normal: 'normalMap', roughness: 'roughnessMap', metalness: 'metalnessMap', ao: 'aoMap', emissive: 'emissiveMap', height: 'bumpMap' };
-const MAT_SCALARS = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'specularIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
+const MAT_SCALARS = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'specularIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
 const MAT_COLORS = ['color', 'emissive', 'sheenColor'];
+
+function uint8ToBase64(bufferOrBytes) {
+  const bytes = bufferOrBytes instanceof Uint8Array
+    ? bufferOrBytes
+    : new Uint8Array(bufferOrBytes || 0);
+  let binaryStr = '';
+  const chunk = 8192;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    const sub = bytes.subarray(i, i + chunk);
+    binaryStr += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(binaryStr);
+}
 
 export async function createAgent(app) {
   const sm = app.sceneManager;
@@ -84,7 +99,19 @@ export async function createAgent(app) {
     const bounds = new THREE.Box3().setFromObject(o);
     const bones = []; o.traverse(c => { if (c.isBone) bones.push({ agentId: ctx.ids.assign(c), name: c.name }); });
     return { ...describe(o, { compact: true }), geometry: geometry ? { verts: geometry.attributes.position?.count || 0, tris: (geometry.index?.count || geometry.attributes.position?.count || 0) / 3, uvSets: Object.keys(geometry.attributes).filter(k => /^uv\d*$/.test(k)), attributes: Object.fromEntries(Object.entries(geometry.attributes).map(([k, a]) => [k, { count: a.count, itemSize: a.itemSize }])) } : null,
-      materials: ctx.materialsOf(o).map(m => ({ matId: ctx.materials.assign(m), name: m.name, type: m.type, maps: Object.fromEntries(Object.entries(SLOTS).map(([key, slot]) => [key, m[slot] ? { textureId: ctx.textures.assign(m[slot]), name: m[slot].name } : null])), pbr: Object.fromEntries(Object.entries(PBR).filter(([, p]) => p in m).map(([key, p]) => [key, m[p]?.isColor ? colorHex(m[p]) : m[p]])) })),
+      materials: ctx.materialsOf(o).map(m => ({
+        matId: ctx.materials.assign(m),
+        name: m.name,
+        type: m.type,
+        thickness: Number(m.thickness ?? 0),
+        thinWalled: Boolean(m.userData?.thinWalled),
+        maps: Object.fromEntries(Object.entries(SLOTS).map(([key, slot]) => [key, m[slot] ? { textureId: ctx.textures.assign(m[slot]), name: m[slot].name } : null])),
+        pbr: {
+          ...Object.fromEntries(Object.entries(PBR).filter(([, p]) => p in m).map(([key, p]) => [key, m[p]?.isColor ? colorHex(m[p]) : m[p]])),
+          thickness: Number(m.thickness ?? 0),
+          thinWalled: Boolean(m.userData?.thinWalled)
+        }
+      })),
       bounds: bounds.isEmpty() ? null : { min: vec(bounds.min), max: vec(bounds.max), size: vec(bounds.getSize(new THREE.Vector3())) }, bones, morphTargets: o.morphTargetDictionary || null };
   };
   const wrap = (toolId, fn, { bucket, write = false, deep = false } = {}) => async (...args) => {
@@ -301,9 +328,21 @@ export async function createAgent(app) {
   const applyPbr = (m, patch) => {
     assertArg(patch && typeof patch === 'object' && !Array.isArray(patch), 'PBR patch must be an object.');
     for (const [key, value] of Object.entries(patch)) {
-      const prop = PBR[key]; assertArg(prop, `Unsupported PBR property '${key}'.`, `Supported: ${Object.keys(PBR).join(', ')}`);
+      if (key === 'thinWalled') {
+        assertArg(typeof value === 'boolean', 'thinWalled must be a boolean.');
+        m.userData = { ...(m.userData || {}), thinWalled: value };
+        continue;
+      }
+      const prop = PBR[key]; assertArg(prop, `Unsupported PBR property '${key}'.`, `Supported: ${[...Object.keys(PBR), 'thinWalled'].join(', ')}`);
       if (['color', 'emissive', 'sheenColor'].includes(prop)) { assertArg(typeof value === 'string' && /^#[\da-f]{6}$/i.test(value), `${key} must be #rrggbb.`); m[prop].set(value); }
-      else { assertArg(Number.isFinite(value), `${key} must be finite.`); assertArg(value >= 0 && (['ior', 'emissiveIntensity'].includes(key) || value <= 1), `${key} is outside its valid range.`); if (key === 'ior') assertArg(value >= 1 && value <= 2.5, 'ior must be 1–2.5.'); m[prop] = value; }
+      else {
+        assertArg(Number.isFinite(value), `${key} must be finite.`);
+        if (key === 'ior') assertArg(value >= 1 && value <= 2.5, 'ior must be 1–2.5.');
+        else if (key === 'thickness') assertArg(value >= 0 && value <= 10, 'thickness must be 0–10.');
+        else if (key === 'emissiveIntensity') assertArg(value >= 0, 'emissiveIntensity must be >= 0.');
+        else assertArg(value >= 0 && value <= 1, `${key} is outside its valid range.`);
+        m[prop] = value;
+      }
     }
     const sg = getShaderGraphForMaterial(m);
     const graphUsesAlpha = Boolean(sg && (() => {
@@ -330,6 +369,7 @@ export async function createAgent(app) {
       const leasedClone = source.clone();
       const next = new THREE.MeshPhysicalMaterial();
       THREE.MeshStandardMaterial.prototype.copy.call(next, leasedClone);
+      if (Number.isFinite(source.thickness)) next.thickness = source.thickness;
       next.userData = { ...(source.userData || {}) };
       textureLeaseRegistry.transfer(leasedClone, next);
       leasedClone.dispose();
@@ -343,7 +383,7 @@ export async function createAgent(app) {
           THREE.Material.prototype.copy.call(next, source);
         } catch (_) {}
       }
-      for (const key of ['side', 'transparent', 'opacity', 'depthWrite', 'depthTest', 'alphaTest', 'alphaHash', 'polygonOffset', 'polygonOffsetFactor', 'polygonOffsetUnits', 'blending', 'dithering', 'fog', 'toneMapped', 'colorWrite', 'premultipliedAlpha', 'visible', 'name', 'map', 'normalMap', 'normalMapType', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap']) {
+      for (const key of ['side', 'transparent', 'opacity', 'thickness', 'depthWrite', 'depthTest', 'alphaTest', 'alphaHash', 'polygonOffset', 'polygonOffsetFactor', 'polygonOffsetUnits', 'blending', 'dithering', 'fog', 'toneMapped', 'colorWrite', 'premultipliedAlpha', 'visible', 'name', 'map', 'normalMap', 'normalMapType', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap']) {
         if (source[key] !== undefined) next[key] = source[key];
       }
       if (source.color) next.color.copy(source.color);
@@ -553,11 +593,13 @@ export async function createAgent(app) {
     const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h; canvas.getContext('2d').drawImage(source, 0, 0, w, h);
     return canvas.toDataURL(`image/${format}`, .88);
   };
+  const inspectTools = createInspectTools(ctx);
   const observe = namespace('observe', {
     screenshot: ctx.screenshot,
+    inspectSheet: inspectTools.inspectSheet,
     logs: opts => ctx.log.query(opts),
     state: () => ({ activePanel: ctx.ui.activePanel(), selection: sm.getSelectedObjects().map(o => ctx.ids.assign(o)), mode: app.sculptMode?.isActive ? 'sculpt' : app.editMode?.isActive ? 'edit' : 'object', dirty: sm.canUndo(), objectCount: ctx.scan().length, fps: Number(document.getElementById('stat-fps')?.textContent) || 0 }),
-    performance: () => ({ fps: Number(document.getElementById('stat-fps')?.textContent) || 0, drawCalls: app.engine.renderer.info.render.calls, tris: app.engine.renderer.info.render.triangles, textures: app.engine.renderer.info.memory.textures, gpuMemMB: null })
+    performance: () => ({ fps: Number(document.getElementById('stat-fps')?.textContent) || 0, drawCalls: app.engine.renderer.isWebGPURenderer ? app.engine.renderer.info.render.drawCalls : app.engine.renderer.info.render.calls, tris: app.engine.renderer.info.render.triangles, textures: app.engine.renderer.info.memory.textures, gpuMemMB: null })
   });
   const geometry = createGeometryTools(ctx);
   const uv = namespace('uv', geometry.uv, Object.fromEntries(['unwrap', 'project', 'pack', 'transform'].map(k => [k, { write: true, bucket: 'scene' }])));
@@ -591,10 +633,302 @@ export async function createAgent(app) {
       })
       .catch(() => {});
   }
+  const history = namespace('history', {
+    snapshot: () => {
+      const snap = app.historyBus?.getSnapshot?.();
+      if (!snap) {
+        return {
+          undoCount: sm.undoStack?.length || 0,
+          redoCount: sm.redoStack?.length || 0,
+          currentIndex: sm.undoStack?.length || 0,
+          items: []
+        };
+      }
+      return {
+        ...snap,
+        items: Array.isArray(snap.items) ? snap.items.map(({ command: _cmd, ...rest }) => rest) : []
+      };
+    },
+    jumpTo: (index) => {
+      if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.');
+      assertArg(Number.isInteger(index) && index >= 0, 'index must be a non-negative integer.');
+      let result;
+      if (app.historyBus && typeof app.historyBus.jumpTo === 'function') {
+        result = app.historyBus.jumpTo(index);
+      } else {
+        const undoLen = Array.isArray(sm.undoStack) ? sm.undoStack.length : 0;
+        const redoLen = Array.isArray(sm.redoStack) ? sm.redoStack.length : 0;
+        const target = Math.min(index, undoLen + redoLen);
+        let moved = 0;
+        if (target < undoLen) {
+          for (let i = 0; i < undoLen - target; i++) {
+            if (sm.canUndo?.() === false) break;
+            sm.undo?.();
+            moved++;
+          }
+        } else if (target > undoLen) {
+          for (let i = 0; i < target - undoLen; i++) {
+            if (sm.canRedo?.() === false) break;
+            sm.redo?.();
+            moved++;
+          }
+        }
+        result = {
+          moved,
+          undoCount: sm.undoStack?.length || 0,
+          redoCount: sm.redoStack?.length || 0
+        };
+      }
+      ctx.changed();
+      const snap = app.historyBus?.getSnapshot?.() || {
+        undoCount: sm.undoStack?.length || 0,
+        redoCount: sm.redoStack?.length || 0,
+        currentIndex: sm.undoStack?.length || 0
+      };
+      return {
+        ...result,
+        currentIndex: snap.currentIndex,
+        undoCount: snap.undoCount,
+        redoCount: snap.redoCount,
+        usedBytes: snap.usedBytes ?? 0,
+        maxBytes: snap.maxBytes ?? (sm.maxHistoryBytes || 0)
+      };
+    },
+    memory: () => app.historyBus?.getMemoryStats?.() || { usedBytes: 0, maxBytes: sm.maxHistoryBytes || 0, ratio: 0 },
+    clear: () => {
+      if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.');
+      if (app.historyBus && typeof app.historyBus.clearHistory === 'function') {
+        app.historyBus.clearHistory();
+      } else {
+        sm.clearHistory?.();
+      }
+      ctx.changed();
+      return { cleared: true };
+    }
+  }, { jumpTo: { bucket: 'scene' }, clear: { bucket: 'scene' } });
+  const render = namespace('render', {
+    pathtrace: async (opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const samples = opts.samples ?? 32;
+      assertArg(Number.isInteger(samples) && samples >= 1 && samples <= 256, 'samples must be an integer between 1 and 256.');
+      const tonemap = opts.tonemap ?? 'auto';
+      assertArg(['auto', 'agx', 'aces', 'neutral', 'linear', 'false_color'].includes(tonemap), 'tonemap must be auto, agx, aces, neutral, linear, or false_color.');
+      const engine = opts.engine ?? 'auto';
+      assertArg(['auto', 'webgpu', 'rust'].includes(engine), 'engine must be auto, webgpu, or rust.');
+      if (!app.pathTraceRender) {
+        const { PathTraceRenderManager } = await import('../render/pathtrace-render.js');
+        app.pathTraceRender = new PathTraceRenderManager(app);
+      }
+      const ptr = app.pathTraceRender;
+      const res = await ptr.render({ ...opts, samples, tonemap, engine });
+      if (!res) {
+        throw new AgentError('E_NOT_FOUND', 'Path-traced render returned no image.', 'Ensure the scene has visible meshes and render was not cancelled.');
+      }
+      return {
+        width: res.width,
+        height: res.height,
+        samples: res.samples ?? samples,
+        engine: res.engine || engine,
+        tonemap,
+        ms: res.ms ?? 0,
+        meshCount: res.meshCount ?? 0,
+        dataUrl: res.dataUrl
+      };
+    },
+    setShading: (mode) => {
+      assertArg(['solid', 'wireframe', 'material', 'rendered'].includes(mode), 'mode must be solid, wireframe, material, or rendered.');
+      if (typeof app.setShadingMode !== 'function') {
+        throw new AgentError('E_UNSUPPORTED', 'setShadingMode is not available.');
+      }
+      app.setShadingMode(mode);
+      return { mode };
+    },
+    setLookDev: (opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      if (opts.preset !== undefined) {
+        assertArg(['fast', 'studio', 'cinematic'].includes(opts.preset), 'preset must be fast, studio, or cinematic.');
+        app.engine?.rasterRenderer?.setPreset?.(opts.preset);
+      }
+      if (opts.falseColor !== undefined) {
+        assertArg(typeof opts.falseColor === 'boolean', 'falseColor must be a boolean.');
+        app.preferredPathTraceTonemap = opts.falseColor ? 'false_color' : 'auto';
+      }
+      if (opts.fastOrbit !== undefined) {
+        assertArg(typeof opts.fastOrbit === 'boolean', 'fastOrbit must be a boolean.');
+        app.engine?.viewportGovernor?.setEnabled?.(opts.fastOrbit);
+      }
+      app.shadingPopover?._updateActiveStates?.();
+      sm.requestRender?.();
+      app.engine?.requestRender?.();
+      return {
+        preset: app.engine?.rasterRenderer?.preset || 'fast',
+        falseColor: app.preferredPathTraceTonemap === 'false_color',
+        fastOrbit: Boolean(app.engine?.viewportGovernor?.enabled)
+      };
+    }
+  }, { pathtrace: { bucket: 'assets' }, setShading: { bucket: 'scene' }, setLookDev: { bucket: 'scene' } });
+  const exportNs = namespace('export', {
+    glb: async (opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const compression = opts.compression || 'quantize_webp';
+      assertArg(['none', 'quantize', 'quantize_webp'].includes(compression), 'compression must be none, quantize, or quantize_webp.');
+      const webpQuality = opts.webpQuality !== undefined ? opts.webpQuality : 0.85;
+      assertArg(Number.isFinite(webpQuality) && webpQuality >= 0 && webpQuality <= 1, 'webpQuality must be between 0 and 1.');
+      const maxTextureSize = opts.maxTextureSize !== undefined ? opts.maxTextureSize : 1024;
+      assertArg(Number.isInteger(maxTextureSize) && maxTextureSize >= 64 && maxTextureSize <= 4096, 'maxTextureSize must be an integer between 64 and 4096.');
+      if (opts.lossyDataMaps !== undefined) assertArg(typeof opts.lossyDataMaps === 'boolean', 'lossyDataMaps must be a boolean.');
+      if (opts.includeBase64 !== undefined) assertArg(typeof opts.includeBase64 === 'boolean', 'includeBase64 must be a boolean.');
+      if (!app.exporter?.exportGLTF) {
+        throw new AgentError('E_UNSUPPORTED', 'Exporter is not available.');
+      }
+      const res = await app.exporter.exportGLTF(null, {
+        binary: true,
+        download: false,
+        compression,
+        webpQuality,
+        maxTextureSize,
+        lossyDataMaps: Boolean(opts.lossyDataMaps),
+        quiet: true
+      });
+      if (!res) {
+        throw new AgentError('E_NOT_FOUND', 'GLB export produced no output.');
+      }
+      return {
+        filename: res.filename || 'blender_export.glb',
+        sizeBytes: res.blob?.size || res.buffer?.byteLength || 0,
+        compressionStats: res.compressionStats || null,
+        ...(opts.includeBase64 === false ? {} : { base64: uint8ToBase64(res.buffer) })
+      };
+    }
+  }, { glb: { bucket: 'assets' } });
+  const physics = namespace('physics', {
+    status: () => {
+      const sim = app.simulationManager;
+      return {
+        available: Boolean(sim),
+        initialized: Boolean(sim?.initialized ?? sim?.ready ?? sim?.world),
+        running: Boolean(sim?.isPlaying),
+        gravity: sim?.gravity ? { ...sim.gravity } : { x: 0, y: -9.81, z: 0 },
+        groundPlane: Boolean(sim?.groundEnabled),
+        bodyCount: sim?.bodies?.size || 0,
+        jointCount: sim?.joints?.size ?? sim?.jointCount ?? sim?.jointEntries?.length ?? 0
+      };
+    },
+    configure: (opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const sim = app.simulationManager;
+      if (!sim) throw new AgentError('E_UNSUPPORTED', 'SimulationManager is not available.');
+      if (opts.gravity !== undefined) {
+        const g = toVec3Object(opts.gravity, 'gravity');
+        if (typeof sim.setGravity === 'function') sim.setGravity(g.x, g.y, g.z);
+        else sim.gravity = g;
+      }
+      if (opts.groundPlane !== undefined) {
+        assertArg(typeof opts.groundPlane === 'boolean', 'groundPlane must be a boolean.');
+        if (typeof sim.setGroundEnabled === 'function') sim.setGroundEnabled(opts.groundPlane);
+        else sim.groundEnabled = opts.groundPlane;
+      }
+      ctx.changed();
+      return {
+        available: true,
+        initialized: Boolean(sim.initialized ?? sim.ready ?? sim.world),
+        running: Boolean(sim.isPlaying),
+        gravity: sim.gravity ? { ...sim.gravity } : { x: 0, y: -9.81, z: 0 },
+        groundPlane: Boolean(sim.groundEnabled),
+        bodyCount: sim.bodies?.size || 0,
+        jointCount: sim.joints?.size ?? sim.jointCount ?? sim.jointEntries?.length ?? 0
+      };
+    },
+    setBody: (id, config = {}) => {
+      assertArg(config && typeof config === 'object' && !Array.isArray(config), 'config must be an object.');
+      const obj = ctx.node(id);
+      const sim = app.simulationManager;
+      if (!sim) throw new AgentError('E_UNSUPPORTED', 'SimulationManager is not available.');
+      if (typeof sim.setRigidBodyConfig === 'function') {
+        sim.setRigidBodyConfig(obj, config);
+      } else if (typeof sim.setConfig === 'function') {
+        const normalized = { ...config };
+        if (normalized.body === undefined && normalized.type !== undefined) normalized.body = normalized.type;
+        sim.setConfig(obj, normalized);
+      } else {
+        obj.userData.physics = { enabled: true, type: 'dynamic', ...(obj.userData?.physics || {}), ...config };
+      }
+      if (sim.initialized || sim.ready || sim.world) {
+        if (typeof sim.syncBody === 'function') sim.syncBody(obj);
+        else if (typeof sim.addObject === 'function' && obj.userData?.physics) sim.addObject(obj, obj.userData.physics);
+      }
+      ctx.changed();
+      return { agentId: ctx.ids.assign(obj), physics: obj.userData.physics };
+    },
+    step: async (opts = {}) => {
+      assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
+      const frames = opts.frames ?? 30;
+      assertArg(Number.isInteger(frames) && frames >= 1 && frames <= 300, 'frames must be an integer between 1 and 300.');
+      if (opts.bake !== undefined) assertArg(typeof opts.bake === 'boolean', 'bake must be a boolean.');
+      const sim = app.simulationManager;
+      if (!sim) throw new AgentError('E_UNSUPPORTED', 'SimulationManager is not available.');
+      if (typeof sim.ensureInitialized === 'function') await sim.ensureInitialized();
+      else if (typeof sim.ensureInit === 'function') await sim.ensureInit();
+      else if (typeof sim.init === 'function') await sim.init();
+      if (typeof sim.stepFrames === 'function') {
+        sim.stepFrames(frames);
+      } else if (typeof sim.step === 'function') {
+        for (let i = 0; i < frames; i++) sim.step(1 / 60);
+      }
+      if (opts.bake === true) {
+        if (typeof sim.bakeToTimeline === 'function') sim.bakeToTimeline({ frames });
+        else sim.bake?.({ frames });
+      }
+      ctx.changed();
+      return {
+        frames,
+        baked: Boolean(opts.bake),
+        bodyCount: sim.bodies?.size || 0
+      };
+    }
+  }, { configure: { bucket: 'scene' }, setBody: { write: true, bucket: 'scene' }, step: { bucket: 'scene' } });
+  const preferences = namespace('preferences', {
+    get: () => app.userPreferences?.getAll?.() || {},
+    update: (patch = {}) => {
+      assertArg(patch && typeof patch === 'object' && !Array.isArray(patch), 'patch must be a plain object.');
+      app.userPreferences?.update?.(patch);
+      return app.userPreferences?.getAll?.() || {};
+    }
+  });
+  const community = namespace('community', {
+    list: async (opts = {}) => {
+      assertArg(opts === undefined || opts === null || (typeof opts === 'object' && !Array.isArray(opts)), 'options must be an object.');
+      const mod = await import('../cloud/community-seed.js');
+      return { items: mod.mergeCommunityItems([], opts || {}) };
+    }
+  });
+  const sculptTools = createSculptTools(ctx);
+  const sculpt = namespace('sculpt', sculptTools.sculpt, {
+    enter: { bucket: 'scene' },
+    exit: { bucket: 'scene' },
+    buildClay: { bucket: 'scene' },
+    buildClayFromBalls: { bucket: 'scene' },
+    fuseMeshes: { bucket: 'scene' },
+    voxelRemesh: { bucket: 'scene' },
+    subdivide: { bucket: 'scene' },
+    smoothMesh: { bucket: 'scene' },
+    removeIslands: { bucket: 'scene' },
+    strokeBatch: { bucket: 'scene' },
+    strokePaths: { bucket: 'scene' },
+    guidedPass: { bucket: 'scene' },
+    shrinkwrap: { bucket: 'scene' }
+  });
+  const paint = namespace('paint', sculptTools.paint, {
+    dirtyVertexColors: { bucket: 'scene' },
+    projectGuideColors: { bucket: 'scene' },
+    curvatureTint: { bucket: 'scene' },
+    strokePaths: { bucket: 'scene' }
+  });
   const session = Object.freeze({ id: `session_${crypto.randomUUID()}`, token: crypto.randomUUID(), user: 'local', startedAt: new Date().toISOString(), confirm: wrap('session.confirm', ctx.confirm) });
   const agent = { version: '1.0.0', session, scene, camera, assets, material, uv, decal, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
+    history, render, export: exportNs, physics, preferences, community, sculpt, paint,
     undo: wrap('undo', () => { if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.undo(); }), redo: wrap('redo', () => { if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.redo(); }),
-    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube'], decal: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'clearScene', 'setColor', 'getObject'] }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities.maxTextureSize, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
+    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube'], decal: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'clearScene', 'setColor', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
   };
   agent.exec = (code, opts = {}) => executeIsolated(code, opts, ctx, tx, wrap, describe, () => busy, value => { busy = value; });
   ctx.ui.init();

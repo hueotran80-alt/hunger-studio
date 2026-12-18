@@ -1311,5 +1311,129 @@ await test('adversarial physics inputs: NaN gravity, bad stepFrames, degenerate 
   assert.ok(keyframed.length >= 61, 'bake with NaN/Infinity must record finite keyframes');
 });
 
+await test('AUD-ALG-09: convexHull collider skips double-translation on off-origin geometry', async () => {
+  const sim = await makeManager().init();
+  sim.setGroundEnabled(true, 0);
+  const geom = new THREE.BoxGeometry(1, 1, 1);
+  geom.translate(0, 3, 0); // Geometry vertices centered at (0, 3, 0) while mesh.position is (0, 0, 0)
+  const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial());
+  sim.setConfig(mesh, { collider: 'convex', body: 'dynamic' });
+
+  const entry = sim.bodies.get(mesh);
+  assert.ok(entry, 'convex body created');
+  // Collider local translation should stay at origin because vertices already include (0, 3, 0)
+  assert.ok(Math.abs(entry.collider.translation().y) < 1e-4, `Expected collider translation y~0, got ${entry.collider.translation().y}`);
+
+  sim.stepFrames(180);
+  // Bottom of geometry is at (mesh.position.y + 3 - 0.5) -> settles on y=0 => mesh.position.y ~ -2.5 (NOT -5.5!)
+  assert.ok(Math.abs(mesh.position.y - (-2.5)) < 0.15, `Convex hull settled at wrong height (double-translation?): ${mesh.position.y}`);
+  sim.dispose();
+});
+
+await test('AUD-ALG-18: bake() drives kinematic bodies, shields dynamic bodies, and unwraps continuous +/-pi spins', async () => {
+  const scene = new THREE.Scene();
+  const sceneManager = new SceneManager(scene);
+  const timeline = new TimelineEngine({ sceneManager, fps: 30, startFrame: 0, endFrame: 60 });
+  const sim = await makeManager({ sceneManager, timelineEngine: timeline }).init();
+  sim.setGroundEnabled(true, 0);
+
+  const pusher = makeCube(0.5);
+  pusher.position.set(-2, 0.5, 0);
+  sceneManager.addObject(pusher, null, false, false);
+  sim.setConfig(pusher, { body: 'kinematic', collider: 'box' });
+
+  const target = makeCube(0.5);
+  target.position.set(0, 0.5, 0);
+  sceneManager.addObject(target, null, false, false);
+  sim.setConfig(target, { body: 'dynamic', collider: 'box', friction: 0.1 });
+
+  // Author kinematic pusher motion from x=-2 (f0) to x=+1.5 (f30)
+  pusher.position.set(-2, 0.5, 0);
+  timeline.insertKeyframe(pusher, 0, ['position'], 'linear');
+  pusher.position.set(1.5, 0.5, 0);
+  timeline.insertKeyframe(pusher, 30, ['position'], 'linear');
+
+  // Inject a stale bogus keyframe on dynamic target at f10 to verify bake snapshots/restores dynamic state
+  target.position.set(-99, 0.5, 0);
+  timeline.insertKeyframe(target, 10, ['position'], 'linear');
+  target.position.set(0, 0.5, 0);
+
+  sim.bake({ fps: 30, frames: 30 });
+  const targetKeys = timeline.getKeyframes(target);
+  assert.equal(targetKeys.length, 31);
+  assert.ok(targetKeys.every((k) => k.position.x > -1.0), 'stale dynamic keyframe leaked into bake');
+  assert.ok(targetKeys.at(-1).position.x > 0.5, `kinematic pusher did not push dynamic target during bake: x=${targetKeys.at(-1).position.x}`);
+
+  // Continuous rotation unwrap across +/-pi
+  const simSpin = await makeManager({ timelineEngine: new TimelineEngine({ fps: 30 }) }).init();
+  simSpin.setGravity(0, 0, 0);
+  const wheel = makeCube(1);
+  simSpin.setConfig(wheel, { body: 'dynamic', linearDamping: 0, angularDamping: 0 });
+  simSpin.bodies.get(wheel).body.setAngvel({ x: 0, y: 0, z: 8 }, true);
+  simSpin.bake({ fps: 30, frames: 60 });
+  const spinKeys = simSpin.timelineEngine.getKeyframes(wheel);
+  assert.ok(spinKeys.at(-1).rotation.z > Math.PI * 1.5, `Expected unwrapped continuous spin > 1.5*PI, got ${spinKeys.at(-1).rotation.z}`);
+  for (let i = 1; i < spinKeys.length; i++) {
+    const dz = Math.abs(spinKeys[i].rotation.z - spinKeys[i - 1].rotation.z);
+    assert.ok(dz < 0.6, `Detected rotation jump of ${dz} rad at frame ${i} during +/-pi crossing`);
+  }
+  sim.dispose();
+  simSpin.dispose();
+});
+
+await test('AUD-ALG-18: _tick() drains accumulator backlog when steps >= 6 & sync event fires on step/reset', async () => {
+  const sim = await makeManager().init();
+  const cube = makeCube(5);
+  sim.addObject(cube);
+  sim.fixedDt = 1 / 120; // 100ms elapsed triggers 6-step cap with leftover backlog > fixedDt
+  let syncCalls = 0;
+  const onSync = () => { syncCalls += 1; };
+  sim.on('sync', onSync);
+
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancel = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    sim.play();
+    sim._tick(0);
+    sim._tick(100);
+    assert.ok(sim._accumulator <= sim.fixedDt + 1e-9, `Accumulator backlog not drained: ${sim._accumulator} > ${sim.fixedDt}`);
+    sim.pause();
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancel;
+  }
+
+  const afterTick = syncCalls;
+  sim.stepFrames(2);
+  assert.equal(syncCalls, afterTick + 1, 'stepFrames emitted sync');
+  sim.reset();
+  assert.equal(syncCalls, afterTick + 2, 'reset emitted sync');
+  sim.off('sync', onSync);
+  sim.stepFrames(2);
+  assert.equal(syncCalls, afterTick + 2, 'off() unsubscribed sync listener');
+  sim.dispose();
+});
+
+await test('AUD-ALG-18: revolute limits and motor converge cleanly across +/-pi wraparound', async () => {
+  const { sim, owner, target, spec } = await makeRevoluteFixture({ targetRotation: [0, 0, THREE.MathUtils.degToRad(170)] });
+  sim.setJointConfig(owner, spec, {
+    limitsEnabled: true, lower: -30, upper: 40,
+    motorMode: 'velocity', targetVelocity: 180, maxTorque: 1000, damping: 5
+  }, false);
+  const joint = sim.jointEntries[0].joint;
+  assert.ok(joint.limitsMin() <= joint.limitsMax(), 'limitsMin <= limitsMax across +pi');
+  sim.stepFrames(240);
+  const upperAngle = sim.getJointAngle(owner, spec);
+  assert.ok(upperAngle > 38 && upperAngle < 40.5, `upper stop across +pi missed: ${upperAngle}`);
+
+  sim.reset();
+  sim.setJointConfig(owner, spec, { motorMode: 'position', targetAngle: 25, stiffness: 200, damping: 30, maxTorque: 1000 }, false);
+  sim.stepFrames(180);
+  angleNear(sim.getJointAngle(owner, spec), 25, 0.8, 'position target across +pi');
+  sim.dispose();
+});
+
 console.log(`\n${passed + failed} SIMULATION TESTS: ${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;

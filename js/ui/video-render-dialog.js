@@ -16,7 +16,8 @@ import { VideoEncoderClient } from '../render/video-encoder.js';
 export const RESOLUTION_PRESETS = Object.freeze({
   '720p': { label: '1280×720 (HD 16:9)', width: 1280, height: 720 },
   '1080p': { label: '1920×1080 (Full HD 16:9)', width: 1920, height: 1080 },
-  'vertical-1080': { label: '1080×1920 (Vertical 9:16 · Shorts/TikTok)', width: 1080, height: 1920 },
+  '4k': { label: '3840×2160 (4K UHD · WebGPU TSR)', width: 3840, height: 2160 },
+  'vertical-1080': { label: '1080 × 1920 (Vertical 9:16)', width: 1080, height: 1920 },
   'vertical-720': { label: '720×1280 (Vertical HD 9:16)', width: 720, height: 1280 },
   'square-1080': { label: '1080×1080 (Square 1:1)', width: 1080, height: 1080 },
   '480p': { label: '854×480 (480p Fast Draft)', width: 854, height: 480 },
@@ -35,19 +36,22 @@ export const QUALITY_PRESETS = Object.freeze({
  * Computes scaled output dimensions (like Blender's Resolution % slider),
  * clamped to VIDEO_BUDGET and rounded to even dimensions for video formats.
  */
-export function computeScaledResolution(baseWidth, baseHeight, scalePercent = 100, format = 'mp4') {
+export function computeScaledResolution(baseWidth, baseHeight, scalePercent = 100, format = 'mp4', engine = 'raster') {
   const pct = Math.max(10, Math.min(100, Number(scalePercent) || 100)) / 100;
   let w = Math.max(16, Math.round((Number(baseWidth) || 1280) * pct));
   let h = Math.max(16, Math.round((Number(baseHeight) || 720) * pct));
 
+  const maxDim = engine === 'webgpu' ? VIDEO_BUDGET.MAX_WEBGPU_DIM : VIDEO_BUDGET.MAX_DIM;
+  const maxPixels = engine === 'webgpu' ? VIDEO_BUDGET.MAX_WEBGPU_PIXELS : VIDEO_BUDGET.MAX_PIXELS;
+
   // Clamp to MAX_DIM and MAX_PIXELS preserving aspect ratio
-  if (w > VIDEO_BUDGET.MAX_DIM || h > VIDEO_BUDGET.MAX_DIM) {
-    const s = VIDEO_BUDGET.MAX_DIM / Math.max(w, h);
+  if (w > maxDim || h > maxDim) {
+    const s = maxDim / Math.max(w, h);
     w = Math.max(16, Math.floor(w * s));
     h = Math.max(16, Math.floor(h * s));
   }
-  if (w * h > VIDEO_BUDGET.MAX_PIXELS) {
-    const s = Math.sqrt(VIDEO_BUDGET.MAX_PIXELS / (w * h));
+  if (w * h > maxPixels) {
+    const s = Math.sqrt(maxPixels / (w * h));
     w = Math.max(16, Math.floor(w * s));
     h = Math.max(16, Math.floor(h * s));
   }
@@ -488,7 +492,7 @@ export class VideoRenderManager {
       <div class="vr-dialog" role="dialog" aria-modal="true" aria-labelledby="vr-dialog-title">
         <div class="vr-header">
           <div class="vr-header-left">
-            <span class="vr-title" id="vr-dialog-title">🎬 Render Animation</span>
+            <span class="vr-title" id="vr-dialog-title">Render Animation</span>
             <span class="vr-badge" id="vr-engine-badge">EEVEE · WebGL + Rust Video Kernel</span>
             <span class="vr-shortcut-pill">Ctrl+F12</span>
           </div>
@@ -522,10 +526,10 @@ export class VideoRenderManager {
             </div>
 
             <div class="vr-actions">
-              <button type="button" class="vr-btn" id="vr-btn-preview" title="Render current frame only with selected settings">👁 Preview Frame</button>
-              <button type="button" class="vr-btn primary" id="vr-btn-start">🎬 Render Animation</button>
-              <button type="button" class="vr-btn danger" id="vr-btn-cancel" disabled>⏹ Cancel</button>
-              <button type="button" class="vr-btn success" id="vr-btn-download" hidden>⬇ Download</button>
+              <button type="button" class="vr-btn" id="vr-btn-preview" title="Render current frame only with selected settings">Preview Frame</button>
+              <button type="button" class="vr-btn primary" id="vr-btn-start">Render Animation</button>
+              <button type="button" class="vr-btn danger" id="vr-btn-cancel" disabled>Cancel</button>
+              <button type="button" class="vr-btn success" id="vr-btn-download" hidden>Download</button>
             </div>
           </div>
 
@@ -535,7 +539,7 @@ export class VideoRenderManager {
             <div class="vr-card">
               <div class="vr-card-title">
                 <span>Render Properties</span>
-                <span id="vr-wasm-badge" style="color:#6fdc96;font-weight:600;">🦀 Rust WASM SIMD128</span>
+                <span id="vr-wasm-badge" style="color:#6fdc96;font-weight:600;">Rust WASM SIMD128</span>
               </div>
 
               <div class="vr-field">
@@ -565,6 +569,8 @@ export class VideoRenderManager {
                   <div class="vr-field">
                     <label for="vr-rust-samples">Samples (SPP)</label>
                     <select id="vr-rust-samples" class="vr-select">
+                      <option value="1">1 (Opt A1 · Kiến trúc 1080p→4K)</option>
+                      <option value="2">2 (Opt A3/A2 · Chất lượng 4K TSR)</option>
                       <option value="4">4 (Ultra-Fast Draft)</option>
                       <option value="8" selected>8 (Fast + Temporal)</option>
                       <option value="16">16 (Standard)</option>
@@ -617,6 +623,25 @@ export class VideoRenderManager {
                   <label class="vr-check-row"><input type="checkbox" id="vr-rust-denoise" checked> SVGF Denoise (Rust)</label>
                   <label class="vr-check-row"><input type="checkbox" id="vr-rust-temporal" checked> Temporal Anti-Flicker</label>
                 </div>
+                <div class="vr-field" id="vr-webgpu-upscale-wrap" style="margin-top:6px;">
+                  <label for="vr-4k-profile">WebGPU 4K Quick Profile (Tùy chọn iGPU / Kiến trúc / Studio)</label>
+                  <select id="vr-4k-profile" class="vr-select" style="margin-bottom:6px;">
+                    <option value="custom" selected>Tùy chỉnh thủ công (Custom)</option>
+                    <option value="opt_a3">Opt A3 — iGPU Mặc định (720p→4K 3× TSR · 2 spp)</option>
+                    <option value="opt_a1">Opt A1 — Kiến trúc Sắc nét (1080p→4K 2× TSR · 1 spp)</option>
+                    <option value="opt_a2">Opt A2 — Studio Cao cấp M3/dGPU (1080p→4K 2× TSR · 2 spp)</option>
+                  </select>
+                  <label for="vr-upscale">WebGPU 4K TSR / EASU+RCAS Upscaling</label>
+                  <select id="vr-upscale" class="vr-select">
+                    <option value="auto" selected>Auto (Adaptive by GPU Tier)</option>
+                    <option value="tsr_3x">Opt A3 · 3× TSR (720p→4K · 0.33×)</option>
+                    <option value="tsr_2x">Opt A1/A2 · 2× TSR (1080p→4K · 0.50×)</option>
+                    <option value="performance">Performance (0.50× TSR)</option>
+                    <option value="balanced">Balanced (0.58× TSR)</option>
+                    <option value="quality">Quality (0.67× TSR)</option>
+                    <option value="off">Native Off (1.00×)</option>
+                  </select>
+                </div>
               </div>
 
               <label class="vr-check-row" id="vr-transparent-wrap">
@@ -642,7 +667,8 @@ export class VideoRenderManager {
                   <select id="vr-res-preset" class="vr-select">
                     <option value="720p" selected>1280×720 (HD 16:9)</option>
                     <option value="1080p">1920×1080 (Full HD 16:9)</option>
-                    <option value="vertical-1080">1080×1920 (9:16 Shorts/TikTok)</option>
+                    <option value="4k">3840×2160 (4K UHD · WebGPU TSR)</option>
+                    <option value="vertical-1080">1080 × 1920 (Vertical 9:16)</option>
                     <option value="vertical-720">720×1280 (9:16 Vertical HD)</option>
                     <option value="square-1080">1080×1080 (1:1 Square)</option>
                     <option value="480p">854×480 (480p Draft)</option>
@@ -741,7 +767,7 @@ export class VideoRenderManager {
               <div id="vr-audio-section" style="margin-top:6px;padding-top:6px;border-top:1px solid #323640;">
                 <div class="vr-inline-row">
                   <input type="file" id="vr-audio-input" accept="audio/*,video/*" hidden>
-                  <button type="button" class="vr-btn sm" id="vr-btn-audio">🎵 Attach Audio / Music…</button>
+                  <button type="button" class="vr-btn sm" id="vr-btn-audio">Attach Audio / Music…</button>
                   <button type="button" class="vr-btn sm" id="vr-btn-mocap-audio" style="display:none;">Use Mocap Audio</button>
                   <button type="button" class="vr-btn sm" id="vr-btn-audio-clear" style="display:none;">✕</button>
                   <span id="vr-audio-label" class="vr-hint" style="margin:0;">No audio track</span>
@@ -829,6 +855,11 @@ export class VideoRenderManager {
       } else {
         badge.textContent = 'EEVEE · WebGL Zero-Copy GPU';
       }
+      const upscaleWrap = this._q('#vr-webgpu-upscale-wrap');
+      if (upscaleWrap) upscaleWrap.style.display = val === 'webgpu' ? 'block' : 'none';
+      const maxDim = val === 'webgpu' ? VIDEO_BUDGET.MAX_WEBGPU_DIM : VIDEO_BUDGET.MAX_DIM;
+      if (this._q('#vr-width')) this._q('#vr-width').max = String(maxDim);
+      if (this._q('#vr-height')) this._q('#vr-height').max = String(maxDim);
       badge.classList.toggle('rust', isCyclesLike);
       this._refreshComputedReadout();
     });
@@ -837,6 +868,15 @@ export class VideoRenderManager {
     this._q('#vr-res-preset').addEventListener('change', () => {
       const key = this._q('#vr-res-preset').value;
       const preset = RESOLUTION_PRESETS[key];
+      if (key === '4k') {
+        const engSel = this._q('#vr-engine');
+        if (engSel && engSel.value !== 'webgpu') {
+          engSel.value = 'webgpu';
+          engSel.dispatchEvent(new Event('change'));
+        }
+        const upSel = this._q('#vr-upscale');
+        if (upSel) upSel.value = 'auto';
+      }
       if (key === 'viewport') {
         const canvas = this._getEngine()?.renderer?.domElement;
         const w = Math.min(VIDEO_BUDGET.MAX_DIM, Math.max(64, canvas?.clientWidth || 1280));
@@ -849,6 +889,46 @@ export class VideoRenderManager {
       }
       this._refreshComputedReadout();
     });
+
+    // WebGPU 4K Quick Profiles (Opt A3 / Opt A1 / Opt A2)
+    const profileSel = this._q('#vr-4k-profile');
+    if (profileSel) {
+      profileSel.addEventListener('change', () => {
+        const mode = profileSel.value;
+        if (mode === 'custom') return;
+        const engSel = this._q('#vr-engine');
+        if (engSel && engSel.value !== 'webgpu') {
+          engSel.value = 'webgpu';
+          engSel.dispatchEvent(new Event('change'));
+        }
+        const resSel = this._q('#vr-res-preset');
+        if (resSel) resSel.value = '4k';
+        const p4k = RESOLUTION_PRESETS['4k'];
+        if (p4k) {
+          this._q('#vr-width').value = p4k.width;
+          this._q('#vr-height').value = p4k.height;
+        }
+        if (this._q('#vr-scale-pct')) this._q('#vr-scale-pct').value = '100';
+        const upSel = this._q('#vr-upscale');
+        const smpSel = this._q('#vr-rust-samples');
+        if (mode === 'opt_a3') {
+          if (upSel) upSel.value = 'tsr_3x';
+          if (smpSel) smpSel.value = '2';
+        } else if (mode === 'opt_a1') {
+          if (upSel) upSel.value = 'tsr_2x';
+          if (smpSel) smpSel.value = '1';
+        } else if (mode === 'opt_a2') {
+          if (upSel) upSel.value = 'tsr_2x';
+          if (smpSel) smpSel.value = '2';
+        }
+        this._refreshComputedReadout();
+      });
+      ['#vr-upscale', '#vr-rust-samples'].forEach((sel) => {
+        this._q(sel)?.addEventListener('change', () => {
+          profileSel.value = 'custom';
+        });
+      });
+    }
 
     const onCustomDim = () => {
       this._q('#vr-res-preset').value = 'custom';
@@ -1025,7 +1105,7 @@ export class VideoRenderManager {
     const label = this._q('#vr-audio-label');
     const clearBtn = this._q('#vr-btn-audio-clear');
     if (this._audioFile) {
-      label.textContent = `🎵 ${this._audioLabel || 'Audio attached'}`;
+      label.textContent = this._audioLabel || 'Audio attached';
       label.style.color = '#6fdc96';
       clearBtn.style.display = 'inline-flex';
     } else {
@@ -1049,7 +1129,7 @@ export class VideoRenderManager {
     }
     if (g?.supported) {
       const tierTag = g.tier === 'discrete' ? 'Discrete GPU' : (g.tier === 'software' ? 'Software Fallback' : 'GPU');
-      parts.push(`⚡ ${g.label} (${tierTag})`);
+      parts.push(`${g.label} (${tierTag})`);
     }
     const hasWebGpu = typeof navigator !== 'undefined' && Boolean(navigator.gpu);
     const hasSab = typeof SharedArrayBuffer !== 'undefined' && typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
@@ -1057,12 +1137,12 @@ export class VideoRenderManager {
     if (hwBadge) {
       const hw = [];
       if (g?.supported && !g.isFallback) {
-        hw.push(`⚡ ${g.tier === 'discrete' ? 'dGPU' : 'WebGPU'}`);
+        hw.push(g.tier === 'discrete' ? 'dGPU' : 'WebGPU');
       } else if (hasWebGpu) {
-        hw.push('⚡ WebGPU');
+        hw.push('WebGPU');
       }
-      hw.push('🦀 Rust');
-      if (hasSab) hw.push('🧵 SAB');
+      hw.push('Rust');
+      if (hasSab) hw.push('SAB');
       hwBadge.textContent = hw.join(' · ');
       if (g?.supported) {
         hwBadge.title = `WebGPU High-Perf Adapter: ${g.label} (${g.tier}) · Max Buffer ${(g.maxBufferSize / (1024 * 1024)).toFixed(0)} MB`;
@@ -1083,20 +1163,20 @@ export class VideoRenderManager {
   }
 
   _readOptionsFromUI() {
+    const rawEngine = this._q('#vr-engine').value;
+    const engine = rawEngine === 'rust' ? 'rust' : (rawEngine === 'webgpu' ? 'webgpu' : 'raster');
     const format = normalizeVideoFormat(this._q('#vr-format').value);
     const rawW = parseInt(this._q('#vr-width').value, 10) || 1280;
     const rawH = parseInt(this._q('#vr-height').value, 10) || 720;
     const scalePercent = parseInt(this._q('#vr-scale-pct').value, 10) || 100;
-    const { width, height } = computeScaledResolution(rawW, rawH, scalePercent, format);
+    const { width, height } = computeScaledResolution(rawW, rawH, scalePercent, format, engine);
 
     const startFrame = Math.max(0, parseInt(this._q('#vr-start').value, 10) || 0);
     const endFrame = Math.max(startFrame, parseInt(this._q('#vr-end').value, 10) || startFrame);
     const frameStep = Math.max(1, Math.min(30, parseInt(this._q('#vr-step').value, 10) || 1));
     const fps = Math.max(12, Math.min(60, parseInt(this._q('#vr-fps').value, 10) || 30));
     const totalFrames = Math.max(1, Math.floor((endFrame - startFrame) / frameStep) + 1);
-
-    const rawEngine = this._q('#vr-engine').value;
-    const engine = rawEngine === 'rust' ? 'rust' : (rawEngine === 'webgpu' ? 'webgpu' : 'raster');
+    const upscale = engine === 'webgpu' ? (this._q('#vr-upscale')?.value || 'auto') : 'off';
     const postPreset = this._q('#vr-post-preset').value || 'studio';
     const quality = this._q('#vr-quality').value || 'standard';
     const bitrate = computeRecommendedBitrate(width, height, fps, quality);
@@ -1120,6 +1200,7 @@ export class VideoRenderManager {
       rustDenoise: Boolean(this._q('#vr-rust-denoise').checked),
       rustTemporal: Boolean(this._q('#vr-rust-temporal').checked),
       rustShutter: parseFloat(this._q('#vr-rust-shutter').value) || 0,
+      upscale,
       exposure,
       width,
       height,
@@ -1384,7 +1465,7 @@ export class VideoRenderManager {
 
       const dlBtn = this._q('#vr-btn-download');
       dlBtn.hidden = false;
-      dlBtn.textContent = `⬇ Download ${res.format === 'png-sequence' ? 'PNG ZIP' : res.format.toUpperCase()} (${formatBytes(res.bytes)})`;
+      dlBtn.textContent = `Download ${res.format === 'png-sequence' ? 'PNG ZIP' : res.format.toUpperCase()} (${formatBytes(res.bytes)})`;
 
       this._q('#vr-progress-fill').style.width = '100%';
       const refitTag = res.bvhRefits > 0 ? ` · ${res.bvhRefits} BVH refits` : '';

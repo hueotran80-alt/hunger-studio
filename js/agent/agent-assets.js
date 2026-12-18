@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { AgentError, assertArg } from './agent-core.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 
 const MAX_BYTES = 50 * 1024 * 1024;
-const TYPES = ['glb', 'gltf', 'fbx', 'obj', 'stl', 'ply', 'hdr', 'exr', 'texture'];
+const TYPES = ['glb', 'gltf', 'vrm', 'fbx', 'obj', 'stl', 'ply', 'hdr', 'exr', 'texture'];
 
 export function createAssetTools(ctx) {
   const assets = new Map();
@@ -67,9 +68,9 @@ export function createAssetTools(ctx) {
     const { buffer, size } = file ? { buffer: await file.arrayBuffer(), size: file.size } : await boundedFetch(url);
     let texture;
     if (type === 'hdr' || type === 'exr') {
-      const { RGBELoader } = type === 'hdr' ? await import('three/addons/loaders/RGBELoader.js') : {};
+      const { HDRLoader } = type === 'hdr' ? await import('three/addons/loaders/HDRLoader.js') : {};
       const { EXRLoader } = type === 'exr' ? await import('three/addons/loaders/EXRLoader.js') : {};
-      const loader = type === 'hdr' ? new RGBELoader() : new EXRLoader();
+      const loader = type === 'hdr' ? new HDRLoader() : new EXRLoader();
       const data = loader.parse(buffer);
       texture = new THREE.DataTexture(data.data, data.width, data.height, data.format || THREE.RGBAFormat, data.type || THREE.HalfFloatType);
       texture.mapping = THREE.EquirectangularReflectionMapping;
@@ -83,7 +84,9 @@ export function createAssetTools(ctx) {
       texture.colorSpace = opts.colorSpace === 'linear' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
     }
     const image = texture.image;
-    const max = ctx.engine.renderer.capabilities.maxTextureSize;
+    const max = ctx.engine.renderer.capabilities?.maxTextureSize
+      || ctx.engine.renderer.backend?.device?.limits?.maxTextureDimension2D
+      || 8192;
     if (image.width > max || image.height > max) { texture.dispose(); throw new AgentError('E_TOO_LARGE', `Texture exceeds GPU maximum ${max}px.`); }
     const protocol = new URL(url, local).protocol;
     const derived = ['data:', 'blob:'].includes(protocol) ? `${type === 'texture' ? 'image' : type}.bin` : new URL(url, local).pathname.split('/').pop();
@@ -102,15 +105,13 @@ export function createAssetTools(ctx) {
     const base = absolute.startsWith('blob:') ? local.href : new URL('.', absolute).href;
     const manager = managerFor(base, fileURLs);
     let object, clips = [];
-    if (type === 'glb' || type === 'gltf') {
-      const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
-      const { DRACOLoader } = await import('three/addons/loaders/DRACOLoader.js');
-      const draco = new DRACOLoader();
-      draco.setDecoderPath(new URL('vendor/three/addons/libs/draco/gltf/', local).href);
-      try {
-        const gltf = await new GLTFLoader(manager).setDRACOLoader(draco).parseAsync(type === 'gltf' ? new TextDecoder().decode(buffer) : buffer, base);
-        object = gltf.scene; clips = gltf.animations;
-      } finally { draco.dispose(); }
+    if (type === 'glb' || type === 'gltf' || type === 'vrm') {
+      await withGLTFLoader(async (loader) => {
+        const gltf = await loader.parseAsync(type === 'gltf' ? new TextDecoder().decode(buffer) : buffer, base);
+        const { root } = finalizeLoadedGLTF(gltf);
+        object = root;
+        clips = gltf.animations;
+      }, { manager, dracoDecoderPath: new URL('vendor/three/addons/libs/draco/gltf/', local).href });
     } else if (type === 'fbx') {
       const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js');
       object = new FBXLoader(manager).parse(buffer, base); clips = object.animations || [];

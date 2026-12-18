@@ -19,46 +19,63 @@
 
 import {
   WGSL_CORE_STRUCTS,
+  WGSL_WF_STEP_STRUCT,
   WGSL_QMC_LIB,
   WGSL_TEX_SAMPLING_LIB,
   WGSL_ENV_EVAL_LIB,
+  WGSL_LIGHT_ACCESS_LIB,
   WGSL_ENV_CDF_LIB,
   WGSL_AABB_HELPER,
   WGSL_INST_PREV_LIB,
+  WGSL_SCENE_ATTR_LIB,
   WGSL_LIGHT_BVH_LIB,
   WGSL_BVH_TRAVERSAL_LIB,
   WGSL_SHADOW_TRANSMITTANCE_LIB,
   WGSL_PRINCIPLED_BSDF_LIB,
+  WGSL_SHADOW_TERMINATOR_LIB,
+  WGSL_SSS_MATH_LIB,
+  WGSL_RANDOM_WALK_SSS_LIB,
+  WGSL_VOLUME_LIB,
+  WGSL_AOV_PACK_LIB,
 } from './webgpu-wgsl-core.js';
-import { WGSL_SHADER_VM_CORE_LIB, WGSL_SHADER_VM_LIB } from './webgpu-shader-vm.js';
+import { WGSL_SHADER_VM_CORE_LIB } from './webgpu-shader-vm.js';
+import { getRestirDiIncludes } from './webgpu-restir-di.js';
+import { loadWfShadeRestirShaders, assembleWfShadeRestirShadersSync } from './wf-shade-restir.js';
+import {
+  DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
+  assertDispatchWorkgroups,
+} from './device-limits.js';
 
 export const MAX_WAVE_PATHS = 131072; // 128K concurrent paths/tile
-export const WF_POOL_VEC4_PER_SLOT = 20; // 320 B/slot across 5 SoA regions (Ray, Hit, PathState, SampleAov, CanonicalGi)
-export const WF_SHADOW_VEC4_PER_RAY = 3; // 48 B/shadow ray across 3 light-group banks
-export const WF_CTRL_BYTES = 32; // 8 x u32 (active, next, shadow0..2, telemetry)
+export const WF_POOL_VEC4_PER_SLOT = 12; // 192 B/slot across 4 SoA regions (Ray, Hit, PathState, SampleAov)
+export const WF_SHADOW_VEC4_PER_RAY = 4; // 64 B/shadow ray in unified 1D ShadowRayQueue (s0..s2 + specFrac/isPrimary)
+export const WF_CTRL_BYTES = 32; // 8 x u32 (active, next, shadowCnt, reserved, reserved, telemetry)
 export const WF_INDIRECT_BYTES = 48; // 4 x 3 x u32 indirect dispatch args (separated for WebGPU sync scope)
 
 /**
- * Computes a safe per-tile active path capacity that fits comfortably inside `maxStorageBufferBindingSize`
- * and `MAX_WAVE_PATHS` so 1080p/4K renders tile automatically without exceeding GPU binding limits.
+ * Computes a safe per-tile active path capacity that fits comfortably inside `maxStorageBufferBindingSize`,
+ * `maxComputeWorkgroupsPerDimension` (including up to 3 shadow rays/path), and `MAX_WAVE_PATHS`.
  */
-export function computeWaveTileCap(pixelCount, maxStorageBindingSize = 128 * 1024 * 1024, overrideCap = 0) {
+export function computeWaveTileCap(
+  pixelCount,
+  maxStorageBindingSize = 128 * 1024 * 1024,
+  overrideCap = 0,
+  maxComputeWorkgroupsPerDimension = DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+) {
   const nPix = Math.max(1, pixelCount | 0);
-  const maxByBinding = Math.max(1, Math.floor((Number(maxStorageBindingSize) || (128 * 1024 * 1024)) / 384));
-  const hardMax = Math.min(MAX_WAVE_PATHS, maxByBinding);
+  const maxByBinding = Math.max(1, Math.floor((Number(maxStorageBindingSize) || (128 * 1024 * 1024)) / 256));
+  const maxWg = Math.max(
+    1,
+    Math.floor(Number(maxComputeWorkgroupsPerDimension) || DEFAULT_GPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION)
+  );
+  const maxByWorkgroups = Math.max(1, Math.floor((maxWg * 64) / 3));
+  const hardMax = Math.min(MAX_WAVE_PATHS, maxByBinding, maxByWorkgroups);
   const ov = Number(overrideCap) | 0;
   if (ov > 0) {
     return Math.max(1, Math.min(nPix, hardMax, ov));
   }
   return Math.max(1, Math.min(nPix, hardMax));
 }
-
-const WGSL_WF_STEP_STRUCT = /* wgsl */ `
-struct WfStep {
-  p0: vec4<u32>, // sampleIdx, bounce, tileStart, tileCount
-  p1: vec4<u32>, // waveCap, readBank (0 or 1), modeFlags, shadowBankOrReset
-};
-`;
 
 // ─── Stage 1: Indirect Dispatch Preparation & Queue Swap (2 storage buffers) ───
 export const WF_PREP_INDIRECT_WGSL = /* wgsl */ `
@@ -72,7 +89,7 @@ ${WGSL_WF_STEP_STRUCT}
 fn wfPrepIndirectMain() {
   let mode = wfStep.p1.z;
   if (mode == 3u) {
-    // Reset per-sample queue counters before wfRayGen
+    // Reset per-sample / unified shadow queue counters
     wfCtrl[0] = 0u;
     wfCtrl[1] = 0u;
     wfCtrl[2] = 0u;
@@ -95,20 +112,12 @@ fn wfPrepIndirectMain() {
     wfCtrl[4] = 0u;
     wfCtrl[5] = wfCtrl[5] + a;
   } else if (mode == 1u) {
-    // After wfShade: prepare indirectShadow0..2 before wfShadow banks run
-    let s0 = wfCtrl[2];
-    let s1 = wfCtrl[3];
-    let s2 = wfCtrl[4];
-    wfIndirect[3] = (s0 + 63u) >> 6u;
+    // Prepare unified 1D indirectShadow after wfShade or wfRestirShade
+    let sc = wfCtrl[2];
+    wfIndirect[3] = (sc + 63u) >> 6u;
     wfIndirect[4] = 1u;
     wfIndirect[5] = 1u;
-    wfIndirect[6] = (s1 + 63u) >> 6u;
-    wfIndirect[7] = 1u;
-    wfIndirect[8] = 1u;
-    wfIndirect[9] = (s2 + 63u) >> 6u;
-    wfIndirect[10] = 1u;
-    wfIndirect[11] = 1u;
-    wfCtrl[7] = wfCtrl[7] + s0 + s1 + s2;
+    wfCtrl[7] = wfCtrl[7] + sc;
   } else if (mode == 2u) {
     // After wfShadow: promote nextCount -> activeCount and prepare next bounce indirectRay
     let n = wfCtrl[1];
@@ -131,20 +140,48 @@ ${WGSL_CORE_STRUCTS}
 ${WGSL_WF_STEP_STRUCT}
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read> bvhNodes: array<CwbvhNode>;
+@group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> accumBuf: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> gbuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> gbufStats: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> stateBuf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> wfPool: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> wfRayQueue: array<u32>;
 @group(0) @binding(7) var<storage, read_write> wfCtrl: array<atomic<u32>>;
 @group(0) @binding(8) var envTex: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read_write> restirDiBuf: array<vec4<u32>>;
 
 @group(1) @binding(0) var<uniform> wfStep: WfStep;
 
 ${WGSL_QMC_LIB}
 ${WGSL_AABB_HELPER}
 ${WGSL_ENV_EVAL_LIB}
+
+fn clearRestirSlot(pixelIdx: u32) {
+  if ((U.chunk.w & 1u) == 0u) { return; }
+  let superStart = wfStep.p2.x;
+  let superCount = max(1u, wfStep.p2.y);
+  if (pixelIdx < superStart) { return; }
+  let localIdx = pixelIdx - superStart;
+  if (localIdx >= superCount) { return; }
+  let sb = localIdx * 4u;
+  restirDiBuf[sb] = vec4<u32>(0u);
+  restirDiBuf[sb + 1u] = vec4<u32>(0u);
+  restirDiBuf[sb + 2u] = vec4<u32>(0u);
+  restirDiBuf[sb + 3u] = vec4<u32>(0u);
+  let rb = 4u * superCount + localIdx * 2u;
+  restirDiBuf[rb] = vec4<u32>(0u);
+  restirDiBuf[rb + 1u] = vec4<u32>(0u);
+}
+
+fn clearSvgfSlot(slotIdx: u32) {
+  if ((wfStep.p1.z & 32u) == 0u) { return; }
+  let svBase = wfStep.p2.w + slotIdx * 5u;
+  restirDiBuf[svBase] = vec4<u32>(0u);
+  restirDiBuf[svBase + 1u] = vec4<u32>(0u);
+  restirDiBuf[svBase + 2u] = vec4<u32>(0u);
+  restirDiBuf[svBase + 3u] = bitcast<vec4<u32>>(vec4<f32>(0.0, 0.0, 0.0, 1.0));
+  restirDiBuf[svBase + 4u] = vec4<u32>(0u);
+}
 
 @compute @workgroup_size(64)
 fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -159,7 +196,8 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let gx = pixelIdx % w;
   let gy = pixelIdx / w;
-  let gb = pixelIdx * 4u;
+  let C = wfStep.p1.x;
+  wfRayQueue[2u * C + slotIdx] = 0u;
   let sampleIdx = wfStep.p0.x;
   let initPixel = (wfStep.p1.z & 1u) != 0u;
   let isOrtho = U.camRight.w > 0.5;
@@ -169,8 +207,10 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bgMode = u32(round(U.prevUp.w));
 
   if (initPixel) {
-    // Conservative Root-AABB Sky Cull (O(1) fast path matching traceMain)
-    let canSkyCull = aperture <= 0.0 && shutter <= 1e-4 && arrayLength(&bvhNodes) > 0u;
+    // Conservative Frustum-Padded Root-AABB Sky Cull (matches Rust CPU; skips HDRI & scales pad by pixel footprint)
+    let hasVol = (wfStep.p1.z & 4u) != 0u;
+    let hasHdriBg = bgMode == 0u && U.miscF.z > 0.5;
+    let canSkyCull = !hasVol && !hasHdriBg && aperture <= 0.0 && shutter <= 1e-4 && U.extra.y > 0u;
     if (canSkyCull) {
       let ndcX = ((f32(gx) + 0.5) / f32(w)) * 2.0 - 1.0;
       let ndcY = 1.0 - ((f32(gy) + 0.5) / f32(h)) * 2.0;
@@ -180,9 +220,13 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         roC = U.camOrigin.xyz + U.camRight.xyz * ndcX + U.camUp.xyz * ndcY;
         rdC = normalize(U.camFwd.xyz);
       }
-      let rb = cwbvhRootBounds(bvhNodes[0]);
-      let rootMin = rb[0] - vec3<f32>(0.08);
-      let rootMax = rb[1] + vec3<f32>(0.08);
+      let nb = U.megaAccelOff.x;
+      let rb = cwbvhRootBounds(CwbvhNode(accelBuf[nb], accelBuf[nb + 1u], accelBuf[nb + 2u], accelBuf[nb + 3u], accelBuf[nb + 4u]));
+      let maxD = max(max(length(rb[0] - U.camOrigin.xyz), length(rb[1] - U.camOrigin.xyz)), 1.0);
+      let pxStep = length(U.camRight.xyz) * (2.0 / f32(max(1u, w))) + length(U.camUp.xyz) * (2.0 / f32(max(1u, h)));
+      let pad = select(pxStep * maxD * 1.5 + 0.02, pxStep * 1.5 + 0.02, isOrtho);
+      let rootMin = rb[0] - vec3<f32>(pad);
+      let rootMax = rb[1] + vec3<f32>(pad);
       if (U.miscF2.y < -0.5 || hitAabb(rootMin, rootMax, roC, safeInvDir(rdC), 1e20) >= 1e29) {
         var bgRad = vec3<f32>(0.0);
         var bgA = 1.0;
@@ -191,24 +235,20 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
         else { bgRad = evalEnv(rdC); }
         let lum = dot(bgRad, vec3<f32>(0.2126, 0.7152, 0.0722));
         accumBuf[pixelIdx] = vec4<f32>(bgRad, bgA);
-        gbuf[gb] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        gbuf[gb + 1u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        gbuf[gb + 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-        gbuf[gb + 3u] = vec4<f32>(lum, lum * lum, 1.0, 1.0);
+        gbufStats[pixelIdx] = vec4<f32>(lum, lum * lum, 1.0, 1.0);
         stateBuf[pixelIdx] = vec4<f32>(0.0, 0.0, 1.0, 2.0);
+        clearRestirSlot(pixelIdx);
         return;
       }
     }
     accumBuf[pixelIdx] = vec4<f32>(0.0);
-    gbuf[gb] = vec4<f32>(0.0);
-    gbuf[gb + 1u] = vec4<f32>(0.0);
-    gbuf[gb + 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    gbuf[gb + 3u] = vec4<f32>(0.0);
+    gbufStats[pixelIdx] = vec4<f32>(0.0);
     stateBuf[pixelIdx] = vec4<f32>(0.0);
   } else {
     let prevSt = stateBuf[pixelIdx];
     if (prevSt.w >= 0.5) {
       // Already sky-culled (>=1.5) or adaptively converged (>=0.5)
+      clearRestirSlot(pixelIdx);
       return;
     }
   }
@@ -216,8 +256,10 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hasPrev = U.prevOrigin.w > 0.5;
   var q = makeQmc(gx, gy, sampleIdx, U.counts.x);
   let j = qmc2D(&q);
-  let ndcX = ((f32(gx) + j.x) / f32(w)) * 2.0 - 1.0;
-  let ndcY = 1.0 - ((f32(gy) + j.y) / f32(h)) * 2.0;
+  let pxFlt = clamp(U.miscF2.w, 0.25, 1.0);
+  let jPx = vec2<f32>(0.5) + (j - vec2<f32>(0.5)) * pxFlt;
+  let ndcX = ((f32(gx) + jPx.x) / f32(w)) * 2.0 - 1.0;
+  let ndcY = 1.0 - ((f32(gy) + jPx.y) / f32(h)) * 2.0;
 
   var cOrigin = U.camOrigin.xyz;
   var cFwd = U.camFwd.xyz;
@@ -252,7 +294,6 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let coneWidth = select(0.0, pxSpread, isOrtho);
   let coneSpread = select(pxSpread, 0.0, isOrtho);
 
-  let C = wfStep.p1.x;
   let rBase = slotIdx * 2u;
   wfPool[rBase] = vec4<f32>(ro, tShut);
   wfPool[rBase + 1u] = vec4<f32>(rd, bitcast<f32>(pixelIdx));
@@ -267,29 +308,26 @@ fn wfRayGenMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   wfPool[aBase] = vec4<f32>(0.0);
   wfPool[aBase + 1u] = vec4<f32>(0.0);
   wfPool[aBase + 2u] = vec4<f32>(0.0, 0.0, 0.0, -2.0);
-  wfPool[aBase + 3u] = vec4<f32>(0.0);
-
-  let giBase = 12u * C + slotIdx * 8u;
-  wfPool[giBase + 6u] = vec4<f32>(0.0);
+  let initVol01 = bitcast<f32>(pack2x16float(vec2<f32>(0.0, 0.0)));
+  let initVol23 = bitcast<f32>(pack2x16float(vec2<f32>(0.0, 1.0)));
+  wfPool[aBase + 3u] = vec4<f32>(0.0, 0.0, initVol01, initVol23);
+  clearSvgfSlot(slotIdx);
 
   let qPos = atomicAdd(&wfCtrl[0], 1u);
   wfRayQueue[qPos] = slotIdx;
 }
 `;
 
-// ─── Stage 3: Coherent BVH2/TLAS Closest-Hit Traversal (5 storage buffers) ───
+// ─── Stage 3: Coherent BVH2/TLAS Closest-Hit Traversal (4 storage buffers) ───
 export const WF_INTERSECT_WGSL = /* wgsl */ `
 ${WGSL_CORE_STRUCTS}
 ${WGSL_WF_STEP_STRUCT}
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read> bvhNodes: array<CwbvhNode>;
-@group(0) @binding(2) var<storage, read> triGeom: array<TriGeom>;
-@group(0) @binding(3) var<storage, read_write> wfPool: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> wfRayQueue: array<u32>;
-@group(0) @binding(5) var<storage, read> wfCtrl: array<u32>;
-@group(0) @binding(6) var prevTriTex: texture_2d<f32>;
-@group(0) @binding(7) var instTex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> wfRayQueue: array<u32>;
+@group(0) @binding(4) var<storage, read> wfCtrl: array<u32>;
 
 @group(1) @binding(0) var<uniform> wfStep: WfStep;
 
@@ -305,6 +343,8 @@ fn wfIntersectMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let C = wfStep.p1.x;
   let readBank = wfStep.p1.y;
   let slotIdx = wfRayQueue[readBank * C + gid.x];
+  let pBase = 4u * C + slotIdx * 4u;
+  if ((bitcast<u32>(wfPool[pBase + 3u].z) & 64u) != 0u) { return; }
 
   let rBase = slotIdx * 2u;
   let r0 = wfPool[rBase];
@@ -318,1102 +358,662 @@ fn wfIntersectMain(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-// ─── Stage 4: Principled BSDF v2 + Tiered Textures + Direct Light Shadow Emission (8 storage buffers) ───
-export const WF_SHADE_WGSL = /* wgsl */ `
+// ─── Stage 3b: Dedicated Random-Walk Subsurface Scattering Stage (4 storage buffers, lazy-compiled on SSS scenes) ───
+export const WF_SSS_WALK_WGSL = /* wgsl */ `
 ${WGSL_CORE_STRUCTS}
 ${WGSL_WF_STEP_STRUCT}
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read> triGeom: array<TriGeom>;
-@group(0) @binding(2) var<storage, read> triAttr: array<TriAttr>;
-@group(0) @binding(3) var<storage, read> materials: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> lights: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> wfPool: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> wfRayQueue: array<u32>;
-@group(0) @binding(7) var<storage, read_write> wfShadowBuf: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read_write> wfCtrl: array<atomic<u32>>;
-@group(0) @binding(9) var<uniform> texAtlas: TexAtlasUniforms;
-@group(0) @binding(10) var texArr0: texture_2d_array<f32>;
-@group(0) @binding(11) var atlasSampler: sampler;
-@group(0) @binding(12) var envTex: texture_2d<f32>;
-@group(0) @binding(13) var envCdfTex: texture_2d<f32>;
-@group(0) @binding(14) var envRowCdfTex: texture_2d<f32>;
-@group(0) @binding(15) var emissiveTex: texture_2d<f32>;
-@group(0) @binding(16) var prevTriTex: texture_2d<f32>;
-@group(0) @binding(17) var texArr1: texture_2d_array<f32>;
-@group(0) @binding(18) var texArr2: texture_2d_array<f32>;
-@group(0) @binding(19) var clampSampler: sampler;
-@group(0) @binding(20) var repeatClampSampler: sampler;
-@group(0) @binding(21) var clampRepeatSampler: sampler;
-@group(0) @binding(22) var instTex: texture_2d<f32>;
-@group(0) @binding(23) var shaderVmTex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> wfRayQueue: array<u32>;
+@group(0) @binding(4) var<storage, read> wfCtrl: array<u32>;
 
 @group(1) @binding(0) var<uniform> wfStep: WfStep;
 
 ${WGSL_QMC_LIB}
-${WGSL_TEX_SAMPLING_LIB}
-${WGSL_SHADER_VM_LIB}
-${WGSL_ENV_EVAL_LIB}
-${WGSL_ENV_CDF_LIB}
+${WGSL_AABB_HELPER}
 ${WGSL_INST_PREV_LIB}
-${WGSL_LIGHT_BVH_LIB}
-${WGSL_PRINCIPLED_BSDF_LIB}
-
-fn pushShadowRay(bank: u32, C: u32, slotIdx: u32, shOrg: vec3<f32>, tMax: f32, wi: vec3<f32>, tShut: f32, contrib: vec3<f32>) {
-  let pos = atomicAdd(&wfCtrl[2u + bank], 1u);
-  let sBase = (bank * C + pos) * 3u;
-  wfShadowBuf[sBase] = vec4<f32>(shOrg, tMax);
-  wfShadowBuf[sBase + 1u] = vec4<f32>(wi, tShut);
-  wfShadowBuf[sBase + 2u] = vec4<f32>(contrib, bitcast<f32>(slotIdx));
-}
-
-fn pushNextRay(writeBank: u32, C: u32, slotIdx: u32, ro: vec3<f32>, tShut: f32, rd: vec3<f32>, pixelIdx: u32) {
-  let rBase = slotIdx * 2u;
-  wfPool[rBase] = vec4<f32>(ro, tShut);
-  wfPool[rBase + 1u] = vec4<f32>(rd, bitcast<f32>(pixelIdx));
-  let qPos = atomicAdd(&wfCtrl[1], 1u);
-  wfRayQueue[writeBank * C + qPos] = slotIdx;
-}
+${WGSL_BVH_TRAVERSAL_LIB}
+${WGSL_RANDOM_WALK_SSS_LIB}
 
 @compute @workgroup_size(64)
-fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let activeCount = atomicLoad(&wfCtrl[0]);
+fn wfSssWalkMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let activeCount = wfCtrl[0];
   if (gid.x >= activeCount) { return; }
 
-  let sampleIdx = wfStep.p0.x;
-  let bounce = wfStep.p0.y;
   let C = wfStep.p1.x;
   let readBank = wfStep.p1.y;
-  let writeBank = readBank ^ 1u;
   let slotIdx = wfRayQueue[readBank * C + gid.x];
+
+  let pBase = 4u * C + slotIdx * 4u;
+  let ps3 = wfPool[pBase + 3u];
+  let flags = bitcast<u32>(ps3.z);
+  if ((flags & 64u) == 0u) { return; }
 
   let rBase = slotIdx * 2u;
   let r0 = wfPool[rBase];
   let r1 = wfPool[rBase + 1u];
-  var ro = r0.xyz;
-  let tShut = r0.w;
-  var rd = r1.xyz;
-  let pixelIdx = bitcast<u32>(r1.w);
-
+  let hBase = 2u * C + slotIdx * 2u;
   let w = U.dims.x;
-  let gx = pixelIdx % w;
-  let gy = pixelIdx / w;
+  let pixelIdx = bitcast<u32>(r1.w);
+  let sss0 = wfPool[hBase];
+  let sss1 = wfPool[hBase + 1u];
+  let packedSss = unpack4x8unorm(bitcast<u32>(sss1.x));
+  let sssAniso = clamp(packedSss.x * 2.0 - 1.0, -0.85, 0.85);
+  let entryU = packedSss.y;
+  let entryV = packedSss.z;
+  let entryMat = bitcast<u32>(sss1.y);
+  let entryTri = bitcast<u32>(sss1.z);
+  let entryInst = bitcast<u32>(sss1.w);
+  let ps2 = wfPool[pBase + 2u];
+  let baseAlbedo = ps2.xyz;
+
+  var q = makeQmc(pixelIdx % w, pixelIdx / w, wfStep.p0.x, U.counts.x);
+  q.dim = bitcast<u32>(ps3.y);
+  let walk = runRandomWalkSss(
+    r0.xyz, r1.xyz, entryMat, baseAlbedo,
+    sss0.xyz, sss0.w, sssAniso, r0.w, &q
+  );
+  wfPool[pBase + 2u] = vec4<f32>(0.0, 0.0, 0.0, ps2.w);
+  var outFlags = flags & ~(64u | 128u | 256u | 512u);
+  let curPs0 = wfPool[pBase];
+  if (walk.exitKind == 0u) {
+    outFlags = outFlags | 512u;
+    wfPool[pBase] = vec4<f32>(0.0, 0.0, 0.0, curPs0.w);
+    wfPool[hBase] = vec4<f32>(1e20, 0.0, 0.0, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(walk.hit.tri), bitcast<f32>(walk.hit.inst), 0.0, 0.0);
+  } else if (walk.exitKind == 1u) {
+    outFlags = outFlags | 128u;
+    wfPool[pBase] = vec4<f32>(curPs0.xyz * walk.throughput, curPs0.w);
+    wfPool[rBase] = vec4<f32>(walk.prevPt, r0.w);
+    wfPool[rBase + 1u] = vec4<f32>(walk.stepDir, r1.w);
+    wfPool[hBase] = vec4<f32>(walk.hit.t, walk.hit.u, walk.hit.v, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(walk.hit.tri), bitcast<f32>(walk.hit.inst), 0.0, 0.0);
+  } else {
+    outFlags = outFlags | 256u;
+    wfPool[pBase] = vec4<f32>(curPs0.xyz * walk.throughput, curPs0.w);
+    wfPool[rBase] = vec4<f32>(r0.xyz, r0.w);
+    wfPool[rBase + 1u] = vec4<f32>(walk.stepDir, r1.w);
+    wfPool[hBase] = vec4<f32>(0.0, entryU, entryV, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(entryTri), bitcast<f32>(entryInst), 0.0, 0.0);
+  }
+  wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlags), ps3.w);
+}
+`;
+
+// ─── Stage 3c: Lazy WebGPU Heterogeneous Volumetrics (5 storage buffers, Woodcock Delta Tracking + God Rays NEE) ───
+export const WF_VOLUME_WGSL = /* wgsl */ `
+${WGSL_CORE_STRUCTS}
+${WGSL_WF_STEP_STRUCT}
+
+@group(0) @binding(0) var<uniform> U: Uniforms;
+@group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> lightTreeBuf: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> wfRayQueue: array<u32>;
+@group(0) @binding(5) var<storage, read> wfCtrl: array<u32>;
+@group(0) @binding(6) var<uniform> volU: VolumeUniforms;
+@group(0) @binding(7) var envTex: texture_2d<f32>;
+
+@group(1) @binding(0) var<uniform> wfStep: WfStep;
+
+${WGSL_QMC_LIB}
+${WGSL_AABB_HELPER}
+${WGSL_AOV_PACK_LIB}
+${WGSL_INST_PREV_LIB}
+${WGSL_BVH_TRAVERSAL_LIB}
+${WGSL_ENV_EVAL_LIB}
+${WGSL_LIGHT_ACCESS_LIB}
+${WGSL_LIGHT_BVH_LIB}
+${WGSL_SSS_MATH_LIB}
+${WGSL_VOLUME_LIB}
+
+fn volEvalAnalyticLight(p: vec3<f32>, vDir: vec3<f32>, g: f32, tShut: f32, q: ptr<function, QmcSampler>) -> vec3<f32> {
+  let numL = U.counts.y;
+  if (numL == 0u) { return vec3<f32>(0.0); }
+  var ls = LightBvhSample(0u, 1.0, 0u);
+  if ((U.chunk.z & 4u) != 0u) {
+    ls = sampleAnalyticLightBvh(p, vec3<f32>(0.0, 1.0, 0.0), true, qmc1D(q));
+  } else {
+    ls = LightBvhSample(min(u32(qmc1D(q) * f32(numL)), numL - 1u), 1.0 / f32(numL), 1u);
+  }
+  if (ls.valid == 0u || ls.pmf <= 0.0) { return vec3<f32>(0.0); }
+  let lb = ls.idx * 4u;
+  let l0 = loadLightVec4(lb);
+  let l1 = loadLightVec4(lb + 1u);
+  let l2 = loadLightVec4(lb + 2u);
+  let l3 = loadLightVec4(lb + 3u);
+  let kind = u32(round(l0.x));
+  let lpos = vec3<f32>(l0.y, l0.z, l0.w);
+  let lcol = vec3<f32>(l1.x, l1.y, l1.z);
+  let ldirRaw = vec3<f32>(l1.w, l2.x, l2.y);
+  let lrad = l2.z;
+  let noShadow = (kind != 3u) && (l3.w > 0.5);
+  let r2 = qmc2D(q);
+  var wi = vec3<f32>(0.0);
+  var dist: f32 = 1e20;
+  var lradVal = vec3<f32>(0.0);
+  var valid = false;
+
+  if (kind == 1u) {
+    let baseDir = normalize(ldirRaw);
+    wi = baseDir;
+    if (lrad > 1e-5) {
+      let basisL = sssBuildBasis(baseDir);
+      let r = sqrt(r2.x) * sin(lrad);
+      let phi = TWO_PI * r2.y;
+      wi = normalize(baseDir + basisL[0] * (r * cos(phi)) + basisL[1] * (r * sin(phi)));
+    }
+    lradVal = lcol;
+    valid = true;
+  } else if (kind == 0u || kind == 2u) {
+    var lightPt = lpos;
+    if (lrad > 1e-5) {
+      let z = 1.0 - 2.0 * r2.x;
+      let r = sqrt(max(0.0, 1.0 - z * z));
+      let phi = TWO_PI * r2.y;
+      lightPt = lpos + vec3<f32>(r * cos(phi), r * sin(phi), z) * lrad;
+    }
+    let to = lightPt - p;
+    let d2 = dot(to, to);
+    if (d2 > 1e-8) {
+      dist = sqrt(d2);
+      let rangeMax = l3.y;
+      if (rangeMax <= 0.0 || dist < rangeMax) {
+        wi = to / dist;
+        var rangeWin: f32 = 1.0;
+        if (rangeMax > 0.0) {
+          let rNorm = dist / rangeMax;
+          let r4 = rNorm * rNorm * rNorm * rNorm;
+          let rf = clamp(1.0 - r4, 0.0, 1.0);
+          rangeWin = rf * rf;
+        }
+        let rawDecay = l3.z;
+        var decay: f32 = 2.0;
+        if (rawDecay < 0.0) { decay = 0.0; }
+        else if (rawDecay > 0.0) { decay = rawDecay; }
+        var atten = rangeWin / max(pow(dist, decay), 1e-6);
+        if (kind == 2u) {
+          let cosA = dot(-wi, normalize(ldirRaw));
+          let cosOuter = l2.w;
+          let cosInner = l3.x;
+          if (cosA <= cosOuter) { atten = 0.0; }
+          else if (cosA < cosInner) {
+            let t = clamp((cosA - cosOuter) / max(cosInner - cosOuter, 1e-5), 0.0, 1.0);
+            atten *= t * t * (3.0 - 2.0 * t);
+          }
+        }
+        lradVal = lcol * atten;
+        valid = atten > 0.0;
+      }
+    }
+  } else if (kind == 3u) {
+    let lnorm = normalize(ldirRaw);
+    let hw = l2.w;
+    let hh = l3.x;
+    let uAx = normalize(vec3<f32>(l3.y, l3.z, l3.w));
+    let vAx = cross(lnorm, uAx);
+    let lightPt = lpos + uAx * ((r2.x * 2.0 - 1.0) * hw) + vAx * ((r2.y * 2.0 - 1.0) * hh);
+    let to = lightPt - p;
+    let d2 = dot(to, to);
+    if (d2 > 1e-8) {
+      dist = sqrt(d2);
+      wi = to / dist;
+      let cosL = dot(-wi, lnorm);
+      if (cosL > 1e-4) {
+        let area = 4.0 * hw * hh;
+        lradVal = lcol * (area * cosL / d2);
+        valid = true;
+      }
+    }
+  }
+
+  if (!valid) { return vec3<f32>(0.0); }
+  let tr = select(volShadowTransmittance(p, wi, dist, tShut, q), 1.0, noShadow);
+  if (tr <= 0.0) { return vec3<f32>(0.0); }
+  let phase = volPhaseHG(dot(vDir, wi), g);
+  return lradVal * (phase * tr / ls.pmf);
+}
+
+@compute @workgroup_size(64)
+fn wfVolumeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let activeCount = wfCtrl[0];
+  if (gid.x >= activeCount) { return; }
+  let maj = max(volU.p0.x, 0.0);
+  if (maj <= 1e-6) { return; }
+
+  let sampleIdx = wfStep.p0.x;
+  let bounce = wfStep.p0.y;
+  let maxBounces = max(1u, U.dims.w);
+  if (bounce >= maxBounces) { return; }
+  let C = wfStep.p1.x;
+  let readBank = wfStep.p1.y;
+  let slotIdx = wfRayQueue[readBank * C + gid.x];
+
+  let pBase = 4u * C + slotIdx * 4u;
+  let ps3 = wfPool[pBase + 3u];
+  let flags = bitcast<u32>(ps3.z);
+  if ((flags & (4u | 64u | 128u | 256u | 512u)) != 0u) { return; }
+
+  let rBase = slotIdx * 2u;
+  let r0 = wfPool[rBase];
+  let r1 = wfPool[rBase + 1u];
+  let ro = r0.xyz;
+  let tShut = r0.w;
+  let rd = r1.xyz;
+  let pixelIdx = bitcast<u32>(r1.w);
 
   let hBase = 2u * C + slotIdx * 2u;
   let h0 = wfPool[hBase];
   let h1 = wfPool[hBase + 1u];
-  let hitT = h0.x;
-  let hitU = h0.y;
-  let hitV = h0.z;
   let hitTri = bitcast<u32>(h1.x);
-  let hitInst = bitcast<u32>(h1.y);
+  let surfDist = select(h0.x, volU.p0.z, hitTri == 0xFFFFFFFFu);
 
-  let pBase = 4u * C + slotIdx * 4u;
-  let ps0 = wfPool[pBase];
-  let ps1 = wfPool[pBase + 1u];
-  let ps2 = wfPool[pBase + 2u];
-  let ps3 = wfPool[pBase + 3u];
-  var thr = ps0.xyz;
-  var lastBsdfPdf = ps0.w;
-  var rad = ps1.xyz;
-  var alpha = ps1.w;
-  var mediumSigma = ps2.xyz;
-  var coneWidth = ps2.w;
-  var coneSpread = ps3.x;
-  let savedDim = bitcast<u32>(ps3.y);
-  let flags = bitcast<u32>(ps3.z);
+  let seg = volIntersectDomain(ro, rd, surfDist);
+  if (seg.y <= seg.x + 1e-5) { return; }
+
+  let w = U.dims.x;
+  var q = makeQmc(pixelIdx % w, pixelIdx / w, sampleIdx, U.counts.x);
+  q.dim = bitcast<u32>(ps3.y);
+
   var aovDone = (flags & 1u) != 0u;
-  var specularBounce = (flags & 2u) != 0u;
-  var insideTrans = (flags & 4u) != 0u;
-  var prevHasSss = (flags & 8u) != 0u;
-  var prevShadeNOct = ps3.w;
+  let isDecoupled = (wfStep.p1.z & 32u) != 0u;
+  if (isDecoupled && bounce == 0u) {
+    if (!aovDone && hitTri == 0xFFFFFFFFu) {
+      let aBase = 8u * C + slotIdx * 4u;
+      wfPool[aBase] = vec4<f32>(1.0, 1.0, 1.0, 12.0);
+      wfPool[aBase + 1u] = packAovNormalMotion(-rd, vec3<f32>(0.0));
+      wfPool[aBase + 2u] = vec4<f32>(ro + rd * 12.0, -3.0);
+      wfPool[aBase + 3u].x = 1.0;
+      wfPool[aBase + 3u].y = 0.0;
+      aovDone = true;
+    }
+    let alb = clamp(volU.p1.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let emitVol = max(volU.p2.xyz, vec3<f32>(0.0));
+    let g = clamp(volU.p0.y, -0.85, 0.85);
+    var tVol: f32 = 1.0;
+    var lVol = vec3<f32>(0.0);
+    var curP = ro;
+    var curDir = rd;
+    var curW: f32 = 0.0;
+    var hasScatter = false;
 
-  let maxBounces = max(1u, U.dims.w);
-  let bgMode = u32(round(U.prevUp.w));
-  let sceneEps = max(U.miscF2.x, 1e-5);
-  let restirGiOn = (U.chunk.w & 4u) != 0u;
-  let giBase = 12u * C + slotIdx * 8u;
-  var curGiState: u32 = select(0u, bitcast<u32>(wfPool[giBase + 6u].z), restirGiOn);
-
-  // 1. Ray missed scene geometry
-  if (hitTri == 0xFFFFFFFFu) {
-    if (bounce == 0u) {
-      if (bgMode == 1u) { rad = rad + thr * U.bgColor.xyz; }
-      else if (bgMode == 2u) { alpha = 0.0; }
-      else { rad = rad + thr * evalEnv(rd); }
+    if (volU.p0.w <= 1e-5 && volU.p2.w <= 1e-4) {
+      let segLen = max(0.0, seg.y - seg.x);
+      tVol = clamp(exp(-maj * segLen), 0.0, 1.0);
+      let scatterProb = 1.0 - tVol;
+      if (scatterProb > 1e-6) {
+        let uS = qmc1D(&q);
+        let tScat = seg.x - log(max(1.0 - uS * scatterProb, 1e-7)) / maj;
+        let pScat = ro + rd * tScat;
+        var lScat = emitVol;
+        if (U.counts.y > 0u) {
+          lScat += alb * volEvalAnalyticLight(pScat, rd, g, tShut, &q);
+        }
+        if (U.bgColor.w > 0.0) {
+          let wiEnv = sssSampleHenyeyGreenstein(rd, g, qmc2D(&q));
+          let trEnv = volShadowTransmittance(pScat, wiEnv, max(volU.p0.z, 0.1), tShut, &q);
+          lScat += alb * evalEnv(wiEnv) * trEnv;
+        }
+        lVol = lScat * scatterProb;
+        curP = pScat;
+        curW = scatterProb;
+        hasScatter = true;
+      }
     } else {
-      var envMis = 1.0;
-      if (!specularBounce && U.miscF.z > 0.5) {
-        let epdf = envPdf(rd);
-        if (epdf > 0.0) {
-          let effEpdf = select(epdf, epdf * 0.5, (flags & 32u) != 0u);
-          envMis = powerHeuristic(lastBsdfPdf, effEpdf);
+      var tRt = seg.x;
+      var trRt: f32 = 1.0;
+      var wSumRt: f32 = 0.0;
+      var selPRt = ro + rd * seg.x;
+      var stRt: u32 = 0u;
+      while (stRt < 64u) {
+        let dt = -log(max(1.0 - qmc1D(&q), 1e-7)) / maj;
+        tRt += dt;
+        if (tRt >= seg.y) { break; }
+        let pRt = ro + rd * tRt;
+        let dLoc = volEvalDensity(pRt);
+        let prob = clamp(dLoc / maj, 0.0, 1.0);
+        if (prob > 1e-5) {
+          let wSc = trRt * prob;
+          wSumRt += wSc;
+          if (qmc1D(&q) * wSumRt < wSc) {
+            selPRt = pRt;
+          }
+          trRt *= (1.0 - prob);
+          if (trRt < 1e-4) {
+            trRt = 0.0;
+            break;
+          }
         }
+        stRt += 1u;
       }
-      let envCol = evalEnv(rd);
-      if (curGiState == 1u) {
-        let bw0 = wfPool[giBase + 5u].xyz;
-        rad = rad + bw0 * envCol * envMis;
-      } else {
-        rad = rad + thr * envCol * envMis;
+      if (stRt >= 64u && tRt < seg.y) {
+        trRt *= exp(-maj * (seg.y - tRt) * 0.5);
       }
-      if (!aovDone) {
-        let aBaseM = 8u * C + slotIdx * 4u;
-        wfPool[aBaseM] = vec4<f32>(clamp(envCol, vec3<f32>(0.0), vec3<f32>(1.0)), 100.0);
-        wfPool[aBaseM + 1u] = vec4<f32>(-rd, 1.0);
-        wfPool[aBaseM + 2u] = vec4<f32>(ro, -2.0);
-        wfPool[aBaseM + 3u] = vec4<f32>(0.1, 0.0, 0.0, 0.0);
-        aovDone = true;
+      tVol = clamp(trRt, 0.0, 1.0);
+      if (wSumRt > 1e-6) {
+        var lScat = emitVol;
+        if (U.counts.y > 0u) {
+          lScat += alb * volEvalAnalyticLight(selPRt, rd, g, tShut, &q);
+        }
+        if (U.bgColor.w > 0.0) {
+          let wiEnv = sssSampleHenyeyGreenstein(rd, g, qmc2D(&q));
+          let trEnv = volShadowTransmittance(selPRt, wiEnv, max(volU.p0.z, 0.1), tShut, &q);
+          lScat += alb * evalEnv(wiEnv) * trEnv;
+        }
+        lVol = lScat * wSumRt;
+        curP = selPRt;
+        curW = wSumRt;
+        hasScatter = true;
       }
     }
-    wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
-    let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
-    wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(savedDim), bitcast<f32>(outFlags), prevShadeNOct);
+
+    if (hasScatter && maxBounces >= 2u && curW > 1e-4) {
+      var thrV = alb * curW;
+      let maxVb = min(maxBounces, 3u);
+      let isHomog = volU.p0.w <= 1e-5 && volU.p2.w <= 1e-4;
+      for (var vb: u32 = 1u; vb < maxVb; vb += 1u) {
+        let dirB = sssSampleHenyeyGreenstein(curDir, g, qmc2D(&q));
+        let hB = intersectBvh(curP, dirB, max(volU.p0.z, 0.1), tShut);
+        let dBMax = select(hB.t, volU.p0.z, hB.tri == 0xFFFFFFFFu);
+        let segB = volIntersectDomain(curP, dirB, dBMax);
+        if (segB.y <= segB.x + 1e-5) { break; }
+        let lenB = segB.y - segB.x;
+        var scatB: f32 = 0.0;
+        var pNext = curP;
+        if (isHomog) {
+          let tVolB = clamp(exp(-maj * lenB), 0.0, 1.0);
+          scatB = 1.0 - tVolB;
+          if (scatB <= 1e-5) { break; }
+          let tScatB = segB.x - log(max(1.0 - qmc1D(&q) * scatB, 1e-7)) / maj;
+          pNext = curP + dirB * tScatB;
+        } else {
+          let midB = curP + dirB * (0.5 * (segB.x + segB.y));
+          let dEff = max(volEvalDensity(midB), 0.0);
+          let tVolB = clamp(exp(-dEff * lenB), 0.0, 1.0);
+          scatB = 1.0 - tVolB;
+          if (scatB <= 1e-5) { break; }
+          let tScatB = segB.x + qmc1D(&q) * lenB;
+          let dLocB = volEvalDensity(curP + dirB * tScatB);
+          if (dLocB <= 1e-5) { break; }
+          pNext = curP + dirB * tScatB;
+          scatB = clamp(scatB * (dLocB / max(dEff, 1e-5)), 0.0, 1.0);
+        }
+        var lB = emitVol;
+        if (U.counts.y > 0u) {
+          lB += alb * volEvalAnalyticLight(pNext, dirB, g, tShut, &q);
+        }
+        if (U.bgColor.w > 0.0) {
+          let wiEnvB = sssSampleHenyeyGreenstein(dirB, g, qmc2D(&q));
+          let trEnvB = volShadowTransmittance(pNext, wiEnvB, max(volU.p0.z, 0.1), tShut, &q);
+          lB += alb * evalEnv(wiEnvB) * trEnvB;
+        }
+        lVol += thrV * scatB * lB;
+        thrV *= alb * scatB;
+        if (thrV.x + thrV.y + thrV.z <= 1e-4) { break; }
+        curP = pNext;
+        curDir = dirB;
+      }
+    }
+
+    let aBaseV = 8u * C + slotIdx * 4u;
+    wfPool[aBaseV + 3u].z = bitcast<f32>(pack2x16float(clamp(lVol.xy, vec2<f32>(0.0), vec2<f32>(65000.0))));
+    wfPool[aBaseV + 3u].w = bitcast<f32>(pack2x16float(vec2<f32>(clamp(lVol.z, 0.0, 65000.0), clamp(tVol, 0.0, 1.0))));
+    let outFlagsVolP = (flags & ~1u) | (select(0u, 1u, aovDone));
+    wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlagsVolP), ps3.w);
     return;
   }
 
-  var q = makeQmc(gx, gy, sampleIdx, U.counts.x);
-  q.dim = savedDim;
-
-  // 2. Unpack hit geometry, instance transform, normals, Ray-Cone UV footprint & textures
-  let tg = triGeom[hitTri];
-  let ta = triAttr[hitTri];
-  let pt = ro + rd * hitT;
-  let hitEps = rayOriginEps(pt, sceneEps);
-  let w0 = 1.0 - hitU - hitV;
-
-  var instMatIdx = tg.mat;
-  var instTint = vec3<f32>(1.0);
-  var instFlags: u32 = 0u;
-  var instDetSign: f32 = 1.0;
-  var instIsIdentity = true;
-  var instFwd = Affine3x4(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0));
-  var instInv = instFwd;
-
-  if (U.miscF2.y >= 0.5 && hitInst != 0xFFFFFFFFu) {
-    let iMeta = loadInstTexel(hitInst, 6u);
-    instFlags = bitcast<u32>(iMeta.y);
-    instIsIdentity = (instFlags & 1u) != 0u;
-    let matOv = bitcast<u32>(iMeta.z);
-    if (matOv != 0xFFFFFFFFu) { instMatIdx = matOv; }
-    instDetSign = iMeta.w;
-    instTint = loadInstTexel(hitInst, 7u).rgb;
-    if (!instIsIdentity) {
-      let xf = getInstanceXforms(hitInst, instFlags, tShut > 1e-4, tShut);
-      instFwd = xf.fwd;
-      instInv = xf.inv;
-    }
-  }
-
-  let ngL = cross(tg.e1, tg.e2);
-  let nsL = ta.n0 * w0 + ta.n1 * hitU + ta.n2 * hitV;
-  var ng = normalize(select(xformNormal(instInv, ngL), ngL, instIsIdentity));
-  let nsMapped = select(xformNormal(instInv, nsL), nsL, instIsIdentity);
-  var ns = select(ng, normalize(nsMapped), dot(nsMapped, nsMapped) > 1e-8);
-  if (dot(ns, ng) < 0.0) { ns = -ns; }
-  let front = dot(ng, rd) < 0.0;
-  if (!front) { ng = -ng; ns = -ns; }
-
-  let mb = instMatIdx * 14u;
-  let m0 = materials[mb];
-  let m1 = materials[mb + 1u];
-  let m2 = materials[mb + 2u];
-  let m3 = materials[mb + 3u];
-  let m4 = materials[mb + 4u];
-  let m5 = materials[mb + 5u];
-  let m6 = materials[mb + 6u];
-  let m7 = materials[mb + 7u];
-  let m8 = materials[mb + 8u];
-  let m9 = materials[mb + 9u];
-  let m10 = materials[mb + 10u];
-  let m11 = materials[mb + 11u];
-  let m12 = materials[mb + 12u];
-  let m13 = materials[mb + 13u];
-
-  coneWidth = coneWidth + coneSpread * hitT;
-  let worldArea2 = select(
-    length(cross(xformDir(instFwd, tg.e1), xformDir(instFwd, tg.e2))),
-    length(ngL),
-    instIsIdentity
-  );
-  let duv0_1 = vec2<f32>(ta.uv1x - tg.uv0x, ta.uv1y - tg.uv0y);
-  let duv0_2 = vec2<f32>(ta.uv2x - tg.uv0x, ta.uv2y - tg.uv0y);
-  let uv0Area2 = abs(duv0_1.x * duv0_2.y - duv0_1.y * duv0_2.x);
-  let duv1_1 = ta.uv1_01.zw - ta.uv1_01.xy;
-  let duv1_2 = ta.uv1_2_vc12.xy - ta.uv1_01.xy;
-  let uv1Area2 = abs(duv1_1.x * duv1_2.y - duv1_1.y * duv1_2.x);
-  let cosInc = max(abs(dot(rd, ng)), 0.15);
-  let surfFp = coneWidth / cosInc;
-  let uvFp0 = select(0.0, surfFp * sqrt(uv0Area2 / max(worldArea2, 1e-12)), worldArea2 > 1e-12);
-  let uvFp1 = select(0.0, surfFp * sqrt(uv1Area2 / max(worldArea2, 1e-12)), worldArea2 > 1e-12);
-  let uvFp = vec2<f32>(uvFp0, uvFp1);
-
-  let uv = vec2<f32>(tg.uv0x, tg.uv0y) * w0 + vec2<f32>(ta.uv1x, ta.uv1y) * hitU + vec2<f32>(ta.uv2x, ta.uv2y) * hitV;
-  let uv1 = ta.uv1_01.xy * w0 + ta.uv1_01.zw * hitU + ta.uv1_2_vc12.xy * hitV;
-  let vcol = unpackVcol(ta.vc0) * w0 + unpackVcol(ta.uv1_2_vc12.z) * hitU + unpackVcol(ta.uv1_2_vc12.w) * hitV;
-
-  var base = m0.rgb * vcol * instTint;
-  var opacity = m2.z;
-  let texBase = sampleAtlas(m2.w, uv, uv1, uvFp);
-  if (texBase.x >= 0.0) {
-    base = base * texBase.rgb;
-    opacity *= texBase.a;
-  }
-
-  var metal = clamp(m0.w, 0.0, 1.0);
-  var rough = clamp(m1.x, 0.04, 1.0);
-  let texRough = sampleAtlas(m3.y, uv, uv1, uvFp);
-  if (texRough.x >= 0.0) { rough = clamp(rough * texRough.g, 0.04, 1.0); }
-  let texMetal = sampleAtlas(m3.z, uv, uv1, uvFp);
-  if (texMetal.x >= 0.0) { metal = clamp(metal * texMetal.b, 0.0, 1.0); }
-
-  var emit = vec3<f32>(m1.y, m1.z, m1.w);
-  let texEmit = sampleAtlas(m3.w, uv, uv1, uvFp);
-  if (texEmit.x >= 0.0) { emit = emit * texEmit.rgb; }
-  let texLight = sampleAtlas(m12.x, uv, uv1, uvFp);
-  if (texLight.x >= 0.0) {
-    emit = emit + base * texLight.rgb * ((1.0 - metal) * max(m12.y, 0.0));
-  }
-
-  var aoFactor: f32 = 1.0;
-  let texAo = sampleAtlas(m10.x, uv, uv1, uvFp);
-  if (texAo.x >= 0.0) {
-    let aoVal = 1.0 - clamp(m10.y, 0.0, 1.0) * (1.0 - texAo.r);
-    aoFactor *= clamp(aoVal, 0.0, 1.0);
-  }
-  var trans = clamp(m2.x, 0.0, 1.0);
-  let texTrans = sampleAtlas(m10.z, uv, uv1, uvFp);
-  if (texTrans.x >= 0.0) { trans = clamp(trans * texTrans.r, 0.0, 1.0); }
-  var clearcoat = clamp(m4.x, 0.0, 1.0);
-  let texCc = sampleAtlas(m10.w, uv, uv1, uvFp);
-  if (texCc.x >= 0.0) { clearcoat = clamp(clearcoat * texCc.r, 0.0, 1.0); }
-  let texAlp = sampleAtlas(m11.x, uv, uv1, uvFp);
-  if (texAlp.x >= 0.0) { opacity *= texAlp.g; }
-  var specInt = m8.x;
-  let texSpec = sampleAtlas(m11.y, uv, uv1, uvFp);
-  if (texSpec.x >= 0.0) { specInt *= texSpec.a; }
-  var specColor = m8.yzw;
-  let texSpecCol = sampleAtlas(m13.z, uv, uv1, uvFp);
-  if (texSpecCol.x >= 0.0) { specColor = specColor * texSpecCol.rgb; }
-  var ccRough = m4.y;
-  let texCcRough = sampleAtlas(m11.z, uv, uv1, uvFp);
-  if (texCcRough.x >= 0.0) { ccRough = clamp(ccRough * texCcRough.g, 0.04, 1.0); }
-  var sheenRough = m4.w;
-  let texSheenR = sampleAtlas(m12.w, uv, uv1, uvFp);
-  if (texSheenR.x >= 0.0) { sheenRough = clamp(sheenRough * texSheenR.a, 0.04, 1.0); }
-  var sheenColor = m5.xyz;
-  let texSheenC = sampleAtlas(m12.z, uv, uv1, uvFp);
-  if (texSheenC.x >= 0.0) { sheenColor = sheenColor * texSheenC.rgb; }
-  var irid = m9.x;
-  let texIrid = sampleAtlas(m13.x, uv, uv1, uvFp);
-  if (texIrid.x >= 0.0) { irid = clamp(irid * texIrid.r, 0.0, 1.0); }
-  var iridThick = m9.z;
-  let texIridTh = sampleAtlas(m13.w, uv, uv1, uvFp);
-  if (texIridTh.x >= 0.0) { iridThick = max(iridThick * texIridTh.g, 50.0); }
-
-  // TBN Normal Mapping (+ independent clearcoat normal map)
-  let basis = buildBasis(ns);
-  var t1 = basis[0];
-  var t2 = basis[1];
-  let geoTanW = select(xformDir(instFwd, ta.tan), ta.tan, instIsIdentity);
-  let bSignW = select(ta.bSign * instDetSign, ta.bSign, instIsIdentity);
-  let hasGeoTan = dot(geoTanW, geoTanW) > 1e-6;
-  if (hasGeoTan) {
-    let tOrtho = geoTanW - ns * dot(geoTanW, ns);
-    if (dot(tOrtho, tOrtho) > 1e-6) {
-      t1 = normalize(tOrtho);
-      t2 = cross(ns, t1) * bSignW;
-    }
-  }
-  let nsBase = ns;
-  let t1Base = t1;
-  let t2Base = t2;
-  let nScale = m6.w;
-  var usedVmNormal = false;
-  let pLocal = tg.p0 + tg.e1 * hitU + tg.e2 * hitV;
-  let pObj = vmResolveObjPos(instMatIdx, pt, pLocal, instIsIdentity);
-  let cosNV = clamp(abs(dot(nsBase, -rd)), 0.0, 1.0);
-  let vmFlags = vmMatFlags(instMatIdx);
-  if ((vmFlags & 32u) != 0u) {
-    let vmOut = evalShaderVm(instMatIdx, uv, uv1, uvFp, pObj, pt, nsBase, t1Base, t2Base, cosNV, (vmFlags & 4u) != 0u);
-    base = vmOut.base * vcol * instTint;
-    metal = vmOut.metal;
-    rough = vmOut.rough;
-    emit = vmOut.emit;
-    if ((vmFlags & 1u) != 0u) {
-      opacity = vmOut.alpha;
-    }
-    if (vmOut.hasNormal) {
-      usedVmNormal = true;
-      let nMap = normalize(t1Base * vmOut.normal.x + t2Base * vmOut.normal.y + nsBase * vmOut.normal.z);
-      ns = select(normalize(nMap + ng * 0.25), nMap, dot(nMap, ng) > 0.05);
-      if (hasGeoTan) {
-        let toOrtho = t1Base - ns * dot(ns, t1Base);
-        if (dot(toOrtho, toOrtho) > 1e-6) {
-          t1 = normalize(toOrtho);
-          t2 = cross(ns, t1) * bSignW;
-        } else {
-          let b2 = buildBasis(ns);
-          t1 = b2[0];
-          t2 = b2[1];
-        }
-      } else {
-        let b2 = buildBasis(ns);
-        t1 = b2[0];
-        t2 = b2[1];
+  var t = seg.x;
+  var scattered = false;
+  var step: u32 = 0u;
+  if (volU.p0.w <= 1e-5 && volU.p2.w <= 1e-4) {
+    let dt = -log(max(1.0 - qmc1D(&q), 1e-7)) / maj;
+    t += dt;
+    if (t < seg.y) { scattered = true; }
+  } else {
+    while (step < 64u) {
+      let dt = -log(max(1.0 - qmc1D(&q), 1e-7)) / maj;
+      t += dt;
+      if (t >= seg.y) { break; }
+      let dLoc = volEvalDensity(ro + rd * t);
+      if (qmc1D(&q) < clamp(dLoc / maj, 0.0, 1.0)) {
+        scattered = true;
+        break;
       }
+      step += 1u;
     }
-  }
-  if (!usedVmNormal) {
-    let texNorm = sampleAtlas(m3.x, uv, uv1, uvFp);
-    if (texNorm.x >= 0.0) {
-      let tn = vec3<f32>((texNorm.x * 2.0 - 1.0) * nScale, (texNorm.y * 2.0 - 1.0) * nScale, max(0.05, texNorm.z * 2.0 - 1.0));
-      let nMap = normalize(t1 * tn.x + t2 * tn.y + ns * tn.z);
-      ns = select(normalize(nMap + ng * 0.25), nMap, dot(nMap, ng) > 0.05);
-      if (hasGeoTan) {
-        let toOrtho = t1Base - ns * dot(ns, t1Base);
-        if (dot(toOrtho, toOrtho) > 1e-6) {
-          t1 = normalize(toOrtho);
-          t2 = cross(ns, t1) * bSignW;
-        } else {
-          let b2 = buildBasis(ns);
-          t1 = b2[0];
-          t2 = b2[1];
-        }
-      } else {
-        let b2 = buildBasis(ns);
-        t1 = b2[0];
-        t2 = b2[1];
-      }
-    }
-  }
-  var nCc = ns;
-  let texCcNorm = sampleAtlas(m11.w, uv, uv1, uvFp);
-  if (texCcNorm.x >= 0.0) {
-    let ctn = vec3<f32>((texCcNorm.x * 2.0 - 1.0) * nScale, (texCcNorm.y * 2.0 - 1.0) * nScale, max(0.05, texCcNorm.z * 2.0 - 1.0));
-    let cnMap = normalize(t1Base * ctn.x + t2Base * ctn.y + nsBase * ctn.z);
-    if (dot(cnMap, ng) > 0.0) { nCc = cnMap; }
   }
 
-  // Beer-Lambert volume absorption inside transmissive dielectric
-  if (insideTrans && max(mediumSigma.x, max(mediumSigma.y, mediumSigma.z)) > 0.0) {
-    thr = thr * exp(-mediumSigma * hitT);
-  }
-
-  // Alpha cutout: deterministic MASK when alphaCutoff > 0, else stochastic blend
-  let alphaCutoff = clamp(m7.w, 0.0, 1.0);
-  var alphaSkip = false;
-  if (alphaCutoff > 0.0) {
-    if (opacity < alphaCutoff) { alphaSkip = true; }
-  } else if (opacity < 0.999 && qmc1D(&q) > opacity) {
-    alphaSkip = true;
-  }
-  if (alphaSkip) {
-    if (curGiState == 1u && alphaCutoff <= 0.0 && opacity < 0.999) {
-      wfPool[giBase + 5u].w = wfPool[giBase + 5u].w * max(1.0 - opacity, 1e-4);
-    }
-    wfPool[pBase] = vec4<f32>(thr, lastBsdfPdf);
-    wfPool[pBase + 2u] = vec4<f32>(mediumSigma, coneWidth);
-    let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
-    wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlags), prevShadeNOct);
-    let aBaseS = 8u * C + slotIdx * 4u;
-    wfPool[aBaseS + 3u].y = wfPool[aBaseS + 3u].y + hitT + hitEps;
-    if (bounce < maxBounces) {
-      pushNextRay(writeBank, C, slotIdx, pt + rd * hitEps, tShut, rd, pixelIdx);
-    }
-    return;
-  }
-
-  let ior = max(1.01, m2.y);
-
-  let isDeltaForAov = (trans >= 0.5 && rough < 0.15) || (metal > 0.85 && rough < 0.12);
-  if (!aovDone && (!isDeltaForAov || bounce >= maxBounces)) {
-    var prevWorldPt = pt;
-    if (instIsIdentity) {
-      if (U.extra.z != 0u) {
-        let pv = loadPrevTri(hitTri);
-        prevWorldPt = pv[0] + pv[1] * hitU + pv[2] * hitV;
-      }
-    } else if ((instFlags & 2u) != 0u) {
-      let p0R = loadInstTexel(hitInst, 8u);
-      let p1R = loadInstTexel(hitInst, 9u);
-      let p2R = loadInstTexel(hitInst, 10u);
-      let prevXf = Affine3x4(p0R, p1R, p2R);
-      prevWorldPt = xformPoint(prevXf, tg.p0 + tg.e1 * hitU + tg.e2 * hitV);
-    }
-    let aBaseA = 8u * C + slotIdx * 4u;
-    let skipA = wfPool[aBaseA + 3u].y;
-    wfPool[aBaseA] = vec4<f32>(base, hitT + skipA);
-    wfPool[aBaseA + 1u] = vec4<f32>(ns, 1.0);
-    wfPool[aBaseA + 2u] = vec4<f32>(prevWorldPt, f32(instMatIdx));
-    wfPool[aBaseA + 3u] = vec4<f32>(rough, skipA, 0.0, 0.0);
+  if (!aovDone && bounce == 0u && hitTri == 0xFFFFFFFFu) {
+    let aBase = 8u * C + slotIdx * 4u;
+    wfPool[aBase] = vec4<f32>(1.0, 1.0, 1.0, 12.0);
+    wfPool[aBase + 1u] = packAovNormalMotion(-rd, vec3<f32>(0.0));
+    wfPool[aBase + 2u] = vec4<f32>(ro + rd * 12.0, -3.0);
+    wfPool[aBase + 3u] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     aovDone = true;
   }
 
-  if (dot(emit, emit) > 1e-6) {
-    var emMis: f32 = 1.0;
-    if (bounce > 0u && !specularBounce && U.extra.x > 0u && ta.emAreaPdf > 0.5) {
-      let emEntryIdx = u32(round(ta.emAreaPdf)) - 1u;
-      let prevN = decodeOctNormalF32(prevShadeNOct);
-      let skipE = wfPool[8u * C + slotIdx * 4u + 3u].y;
-      let prevShadeOrg = ro - rd * skipE;
-      let effHitT = hitT + skipE;
-      let areaPdf = evalEmissiveLightBvhPdf(emEntryIdx, prevShadeOrg, prevN, prevHasSss, ta.area);
-      if (areaPdf > 1e-10) {
-        let cosL = max(abs(dot(-rd, ng)), 1e-4);
-        let solidPdf = areaPdf * (effHitT * effHitT) / cosL;
-        emMis = powerHeuristic(lastBsdfPdf, solidPdf);
-      }
+  let ps0 = wfPool[pBase];
+  var thr = ps0.xyz;
+  if (!scattered) {
+    if (step >= 64u && t < seg.y) {
+      thr = thr * exp(-maj * (seg.y - t) * 0.5);
+      wfPool[pBase] = vec4<f32>(thr, ps0.w);
     }
-    if (curGiState == 1u) {
-      let bw0 = wfPool[giBase + 5u].xyz;
-      rad = rad + bw0 * emit * emMis;
-    } else {
-      rad = rad + thr * emit * emMis;
-    }
-  }
-  if (bounce >= maxBounces) {
-    wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
-    let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
-    wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlags), prevShadeNOct);
+    let outFlagsMiss = (flags & ~1u) | (select(0u, 1u, aovDone));
+    wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlagsMiss), ps3.w);
     return;
   }
 
-  let v = -rd;
-  var continuePath = true;
-  var nextShadeNOct = prevShadeNOct;
-  var nextHasSss = prevHasSss;
-  var nextHdriHalf = false;
-  var giPrimCapturedHere = false;
+  let p = ro + rd * t;
+  let ps1 = wfPool[pBase + 1u];
+  var rad = ps1.xyz;
+  let alpha = ps1.w;
+  let alb = clamp(volU.p1.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+  let emitVol = max(volU.p2.xyz, vec3<f32>(0.0));
+  let g = clamp(volU.p0.y, -0.85, 0.85);
 
-  if (trans > 0.0 && qmc1D(&q) < trans * (1.0 - metal)) {
-    if (curGiState == 1u) {
-      thr = wfPool[giBase + 5u].xyz;
-      wfPool[giBase + 6u].z = bitcast<f32>(3u);
-      curGiState = 3u;
-    }
-    let eta = select(ior, 1.0 / ior, front);
-    let alphaG = clamp(rough, 0.02, 1.0) * clamp(rough, 0.02, 1.0);
-    let a2G = alphaG * alphaG;
-    let rG = qmc2D(&q);
-    let vl = vec3<f32>(dot(v, t1), dot(v, t2), max(dot(v, ns), 1e-4));
-    let hl = sampleGgxVndf(vl, alphaG, rG.x, rG.y);
-    let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
-    let cosI = clamp(dot(v, hVec), 0.0, 1.0);
-    let fr = fresnelDielectric(cosI, eta);
-    let sin2t = eta * eta * (1.0 - cosI * cosI);
-    var refracted = false;
-    if (sin2t > 1.0 || qmc1D(&q) < fr) {
-      rd = reflect(rd, hVec);
-    } else {
-      rd = normalize(eta * rd + (eta * cosI - sqrt(max(0.0, 1.0 - sin2t))) * hVec);
-      refracted = true;
-      if (front) { thr = thr * base; }
-    }
-    let entersSurface = dot(rd, ng) < 0.0;
-    let offsetSign = select(1.0, -1.0, entersSurface);
-    ro = pt + ng * (hitEps * offsetSign);
-    insideTrans = select(!entersSurface, entersSurface, front);
-    if (refracted) {
-      if (front) {
-        if (m6.z > 0.0) {
-          let attCol = clamp(vec3<f32>(m5.w, m6.x, m6.y), vec3<f32>(1e-4), vec3<f32>(1.0));
-          mediumSigma = -log(attCol) / m6.z;
-        } else {
-          mediumSigma = vec3<f32>(0.0);
-        }
-      } else {
-        mediumSigma = vec3<f32>(0.0);
-      }
-    }
-    let nlAbs = max(abs(dot(rd, ns)), 1e-4);
-    thr = thr * smithG1(nlAbs, a2G);
-    specularBounce = true;
-    lastBsdfPdf = 1e6;
-    coneSpread = min(coneSpread + rough * 0.5, 1.0);
-    wfPool[8u * C + slotIdx * 4u + 3u].y = 0.0;
+  rad = rad + thr * emitVol;
+  thr = thr * alb;
+
+  if (U.counts.y > 0u) {
+    rad = rad + thr * volEvalAnalyticLight(p, rd, g, tShut, &q);
+  }
+  if ((bounce + 1u) >= maxBounces && U.bgColor.w > 0.0) {
+    let wiEnv = sssSampleHenyeyGreenstein(rd, g, qmc2D(&q));
+    let trEnv = volShadowTransmittance(p, wiEnv, max(volU.p0.z, 0.1), tShut, &q);
+    rad = rad + thr * evalEnv(wiEnv) * trEnv;
+  }
+
+  let newDir = sssSampleHenyeyGreenstein(rd, g, qmc2D(&q));
+  let hgPdf = max(volPhaseHG(dot(rd, newDir), g), 1e-4);
+
+  let stashPrimaryAov = (bounce == 0u) && (hitTri != 0xFFFFFFFFu) && !aovDone;
+  if (stashPrimaryAov) {
+    let aBaseVol = 8u * C + slotIdx * 4u;
+    wfPool[aBaseVol] = vec4<f32>(p, tShut);
+    wfPool[aBaseVol + 1u] = vec4<f32>(newDir, r1.w);
   } else {
-    let nv = dot(ns, v);
-    if (nv <= 1e-4) {
-      if (!aovDone) {
-        let aBaseN = 8u * C + slotIdx * 4u;
-        let skipN = wfPool[aBaseN + 3u].y;
-        wfPool[aBaseN] = vec4<f32>(base, hitT + skipN);
-        wfPool[aBaseN + 1u] = vec4<f32>(ns, 1.0);
-        wfPool[aBaseN + 2u] = vec4<f32>(pt, f32(instMatIdx));
-        wfPool[aBaseN + 3u] = vec4<f32>(rough, 0.0, 0.0, 0.0);
-        aovDone = true;
-      }
-      wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
-      let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, prevHasSss)) | (flags & 48u);
-      wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlags), prevShadeNOct);
-      return;
-    }
-
-    wfPool[8u * C + slotIdx * 4u + 3u].y = 0.0;
-    if (curGiState == 1u) {
-      let giSecOk = trans <= 0.01 && rough >= 0.15;
-      if (giSecOk) {
-        wfPool[giBase + 5u] = vec4<f32>(rad, wfPool[giBase + 5u].w);
-        wfPool[giBase + 4u] = vec4<f32>(pt, encodeOctNormalF32(ns));
-        wfPool[giBase + 6u].z = bitcast<f32>(2u);
-        curGiState = 2u;
-        rad = vec3<f32>(0.0);
-      } else {
-        thr = wfPool[giBase + 5u].xyz;
-        wfPool[giBase + 6u].z = bitcast<f32>(3u);
-        curGiState = 3u;
-      }
-    }
-    let sh = buildShade(
-      ns, t1, t2, nCc, v, base, metal, rough, ior,
-      clearcoat, ccRough, m4.z, sheenRough, sheenColor,
-      specInt, specColor, irid, m9.y, iridThick, aoFactor,
-      m7.x, m7.y
-    );
-
-    // ─── Emit Direct-Light NEE Shadow Rays into 3 Race-Free Banks (0=Analytic, 1=Emissive, 2=HDRI) ───
-    let origin = pt + ng * hitEps;
-    let originBack = pt - ng * hitEps;
-    let nTreeOct = encodeOctNormalF32(sh.n);
-    let nTree = decodeOctNormalF32(nTreeOct);
-    let hasSss = sh.subsurface > 0.0;
-    nextShadeNOct = nTreeOct;
-    nextHasSss = hasSss;
-    let minCos = select(0.0, -0.5, hasSss);
-    let nl = U.counts.y;
-    let hasAnalytic = nl > 0u;
-    let hasHdri = U.miscF.z > 0.5 && U.bgColor.w > 0.0;
-    let emCount = U.extra.x;
-    let hasEmissive = emCount > 0u;
-
-    let isPrimaryHit = (flags & 16u) == 0u;
-    let restirPrimary = isPrimaryHit && ((U.chunk.w & 1u) != 0u);
-    var doAnalytic = hasAnalytic && !restirPrimary;
-    let doEmissive = hasEmissive && !restirPrimary;
-    var doHdri = hasHdri;
-    var groupScale: f32 = 1.0;
-    if (bounce >= 1u && !restirPrimary && hasAnalytic && hasHdri) {
-      if (qmc1D(&q) < 0.5) {
-        doHdri = false;
-      } else {
-        doAnalytic = false;
-      }
-      groupScale = 2.0;
-    }
-    nextHdriHalf = groupScale > 1.5;
-
-    if (doAnalytic) {
-      let rLight = qmc1D(&q);
-      let r2 = qmc2D(&q);
-      let ls = sampleAnalyticLightBvh(origin, nTree, hasSss, rLight);
-      if (ls.valid != 0u && ls.pmf > 0.0) {
-      let li = ls.idx;
-      let lb = li * 4u;
-      let l0 = lights[lb];
-      let l1 = lights[lb + 1u];
-      let l2 = lights[lb + 2u];
-      let l3 = lights[lb + 3u];
-      let kind = u32(round(l0.x));
-      let lpos = vec3<f32>(l0.y, l0.z, l0.w);
-      let lcol = vec3<f32>(l1.x, l1.y, l1.z);
-      let ldirRaw = vec3<f32>(l1.w, l2.x, l2.y);
-      let lrad = l2.z;
-      let noShadow = (kind != 3u) && (l3.w > 0.5);
-      var wi = vec3<f32>(0.0);
-      var dist = 1e20;
-      var lradVal = vec3<f32>(0.0);
-      var valid = false;
-
-      if (kind == 1u) {
-        let baseDir = normalize(ldirRaw);
-        wi = baseDir;
-        if (lrad > 1e-5) {
-          let basisL = buildBasis(baseDir);
-          let r = sqrt(r2.x) * sin(lrad);
-          let phi = TWO_PI * r2.y;
-          wi = normalize(baseDir + basisL[0] * (r * cos(phi)) + basisL[1] * (r * sin(phi)));
-        }
-        lradVal = lcol;
-        valid = true;
-      } else if (kind == 0u || kind == 2u) {
-        var lightPt = lpos;
-        if (lrad > 1e-5) {
-          let z = 1.0 - 2.0 * r2.x;
-          let r = sqrt(max(0.0, 1.0 - z * z));
-          let phi = TWO_PI * r2.y;
-          lightPt = lpos + vec3<f32>(r * cos(phi), r * sin(phi), z) * lrad;
-        }
-        let to = lightPt - origin;
-        let d2 = dot(to, to);
-        if (d2 > 1e-8) {
-          dist = sqrt(d2);
-          let rangeMax = l3.y;
-          if (rangeMax <= 0.0 || dist < rangeMax) {
-            wi = to / dist;
-            var rangeWin = 1.0;
-            if (rangeMax > 0.0) {
-              let rNorm = dist / rangeMax;
-              let r4 = rNorm * rNorm * rNorm * rNorm;
-              let rf = clamp(1.0 - r4, 0.0, 1.0);
-              rangeWin = rf * rf;
-            }
-            let rawDecay = l3.z;
-            var decay = 2.0;
-            if (rawDecay < 0.0) { decay = 0.0; }
-            else if (rawDecay > 0.0) { decay = rawDecay; }
-            var atten = rangeWin / max(pow(dist, decay), 1e-6);
-            if (kind == 2u) {
-              let cosA = dot(-wi, normalize(ldirRaw));
-              let cosOuter = l2.w;
-              let cosInner = l3.x;
-              if (cosA <= cosOuter) { atten = 0.0; }
-              else if (cosA < cosInner) {
-                let t = clamp((cosA - cosOuter) / max(cosInner - cosOuter, 1e-5), 0.0, 1.0);
-                atten *= t * t * (3.0 - 2.0 * t);
-              }
-            }
-            lradVal = lcol * atten;
-            valid = atten > 0.0;
-          }
-        }
-      } else if (kind == 3u) {
-        let lnorm = normalize(ldirRaw);
-        let hw = l2.w;
-        let hh = l3.x;
-        let uAx = normalize(vec3<f32>(l3.y, l3.z, l3.w));
-        let vAx = cross(lnorm, uAx);
-        let lightPt = lpos + uAx * ((r2.x * 2.0 - 1.0) * hw) + vAx * ((r2.y * 2.0 - 1.0) * hh);
-        let to = lightPt - origin;
-        let d2 = dot(to, to);
-        if (d2 > 1e-8) {
-          dist = sqrt(d2);
-          wi = to / dist;
-          let cosL = dot(-wi, lnorm);
-          if (cosL > 1e-4) {
-            let area = 4.0 * hw * hh;
-            lradVal = lcol * (area * cosL / d2);
-            valid = true;
-          }
-        }
-      }
-
-      if (valid) {
-        let cosS = dot(sh.n, wi);
-        if (cosS > minCos) {
-          let effCos = select(1.0, cosS, cosS > 0.0);
-          let contrib = thr * evalBsdf(sh, v, wi) * lradVal * (effCos * groupScale / ls.pmf);
-          if (noShadow) {
-            rad = rad + contrib;
-          } else {
-            let shOrg = select(originBack, origin, cosS > 0.0);
-            pushShadowRay(0u, C, slotIdx, shOrg, dist * 0.998, wi, tShut, contrib);
-          }
-        }
-      }
-      }
-    }
-
-    if (doEmissive) {
-      let rSel = qmc1D(&q);
-      let esL = sampleEmissiveLightBvh(origin, nTree, hasSss, rSel);
-      if (esL.valid != 0u && esL.pmf > 0.0) {
-      let ti = esL.idx;
-      let areaPdf = esL.pmf / max(triAttr[ti].area, 1e-9);
-      if (areaPdf > 1e-10) {
-        let rTri = qmc2D(&q);
-        let s0 = sqrt(clamp(rTri.x, 0.0, 1.0));
-        let bu = 1.0 - s0;
-        let bv = rTri.y * s0;
-        let tgL = triGeom[ti];
-        var p0 = tgL.p0;
-        var e1 = tgL.e1;
-        var e2 = tgL.e2;
-        if (tShut > 1e-4 && U.extra.z != 0u) {
-          let pv = loadPrevTri(ti);
-          p0 = mix(p0, pv[0], tShut);
-          e1 = mix(e1, pv[1], tShut);
-          e2 = mix(e2, pv[2], tShut);
-        }
-        let lp = p0 + e1 * bu + e2 * bv;
-        let ngEL = normalize(cross(e1, e2));
-        let to = lp - origin;
-        let d2 = dot(to, to);
-        if (d2 > 1e-8) {
-          let dist = sqrt(d2);
-          let wi = to / dist;
-          let cosS = dot(sh.n, wi);
-          let cosL = abs(dot(-wi, ngEL));
-          if (cosS > minCos && cosL > 1e-4) {
-            let mbE = tgL.mat * 14u;
-            let m1E = materials[mbE + 1u];
-            let m3E = materials[mbE + 3u];
-            var emCol = vec3<f32>(m1E.y, m1E.z, m1E.w);
-            let vmEmFlags = vmMatFlags(tgL.mat);
-            if ((vmEmFlags & 2u) != 0u) {
-              let taE = triAttr[ti];
-              let bw0 = 1.0 - bu - bv;
-              let uvL = vec2<f32>(tgL.uv0x, tgL.uv0y) * bw0 + vec2<f32>(taE.uv1x, taE.uv1y) * bu + vec2<f32>(taE.uv2x, taE.uv2y) * bv;
-              let uv1L = taE.uv1_01.xy * bw0 + taE.uv1_01.zw * bu + taE.uv1_2_vc12.xy * bv;
-              let pObjL = vmResolveObjPos(tgL.mat, lp, lp, true);
-              emCol = evalShaderVmEmit(tgL.mat, uvL, uv1L, pObjL, lp, ngEL, clamp(cosL, 0.0, 1.0));
-            } else if (m3E.w >= -0.5) {
-              let taE = triAttr[ti];
-              let bw0 = 1.0 - bu - bv;
-              let uvL = vec2<f32>(tgL.uv0x, tgL.uv0y) * bw0 + vec2<f32>(taE.uv1x, taE.uv1y) * bu + vec2<f32>(taE.uv2x, taE.uv2y) * bv;
-              let uv1L = taE.uv1_01.xy * bw0 + taE.uv1_01.zw * bu + taE.uv1_2_vc12.xy * bv;
-              let tEm = sampleAtlas(m3E.w, uvL, uv1L, vec2<f32>(0.0));
-              if (tEm.x >= 0.0) { emCol = emCol * tEm.rgb; }
-            }
-            let solidPdf = areaPdf * d2 / cosL;
-            let misW = powerHeuristic(solidPdf, evalBsdfPdf(sh, v, wi));
-            let effCos = select(1.0, cosS, cosS > 0.0);
-            let contrib = thr * evalBsdf(sh, v, wi) * emCol * (effCos * misW / solidPdf);
-            let shOrg = select(originBack, origin, cosS > 0.0);
-            pushShadowRay(1u, C, slotIdx, shOrg, dist * 0.996, wi, tShut, contrib);
-          }
-        }
-      }
-      }
-    }
-
-    if (doHdri) {
-      let rEnv = qmc2D(&q);
-      let es = sampleEnvCdf(rEnv.x, rEnv.y);
-      if (es.valid > 0.5) {
-        let cosS = dot(sh.n, es.dir);
-        if (cosS > minCos) {
-          let effCos = select(1.0, cosS, cosS > 0.0);
-          let bsdfPdf = evalBsdfPdf(sh, v, es.dir);
-          let effEnvPdf = es.pdf / groupScale;
-          let misW = powerHeuristic(effEnvPdf, bsdfPdf);
-          let contrib = thr * evalBsdf(sh, v, es.dir) * es.rad * (effCos * misW * groupScale / es.pdf);
-          let shOrg = select(originBack, origin, cosS > 0.0);
-          pushShadowRay(2u, C, slotIdx, shOrg, 1e20, es.dir, tShut, contrib);
-        }
-      }
-    }
-
-    // ─── Sample Next-Bounce BSDF Direction ───
-    let rLobe = qmc1D(&q);
-    let rBsdf = qmc2D(&q);
-    var ndir = vec3<f32>(0.0);
-    var bw = vec3<f32>(0.0);
-    var bounceRough = 0.5;
-
-    if (rLobe < sh.pCc) {
-      let nvCc = max(dot(sh.nCc, v), 1e-4);
-      let vl = vec3<f32>(dot(v, sh.t1Cc), dot(v, sh.t2Cc), nvCc);
-      let hl = sampleGgxVndf(vl, sh.alphaCc, rBsdf.x, rBsdf.y);
-      let hVec = normalize(sh.t1Cc * hl.x + sh.t2Cc * hl.y + sh.nCc * hl.z);
-      ndir = reflect(-v, hVec);
-      let nlS = dot(ns, ndir);
-      let nlCc = dot(sh.nCc, ndir);
-      if (nlS <= 1e-4 || nlCc <= 1e-4) {
-        continuePath = false;
-      } else {
-        let fc = sh.clearcoat * schlickScalar(0.04, max(dot(v, hVec), 0.0));
-        bw = vec3<f32>(fc * smithG1(nlCc, sh.alphaCc * sh.alphaCc) / sh.pCc);
-        specularBounce = false;
-        bounceRough = ccRough;
-      }
-    } else if (rLobe < sh.pCc + sh.ps) {
-      let vl = vec3<f32>(dot(v, t1), dot(v, t2), nv);
-      let hl = sampleVndfAniso(vl, sh.ax, sh.ay, rBsdf.x, rBsdf.y);
-      let hVec = normalize(t1 * hl.x + t2 * hl.y + ns * hl.z);
-      ndir = reflect(-v, hVec);
-      let nlS = dot(ns, ndir);
-      if (nlS <= 1e-4) {
-        continuePath = false;
-      } else {
-        let ll = vec3<f32>(dot(ndir, t1), dot(ndir, t2), nlS);
-        let vhSpec = max(dot(v, hVec), 0.0);
-        var f = schlick(sh.f0, vhSpec);
-        if (sh.irid > 0.0) {
-          let iridCol = evalIridescence(vhSpec, sh.iridIor, sh.iridThick);
-          f = mix(f, max(f, iridCol), sh.irid);
-        }
-        let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, v), 1e-4));
-        bw = f * sh.msComp * (coatAtten * smithG1Aniso(ll, sh.ax, sh.ay) / sh.ps);
-        specularBounce = false;
-        bounceRough = rough;
-      }
-    } else {
-      let r = sqrt(rBsdf.x);
-      let phi = TWO_PI * rBsdf.y;
-      ndir = normalize(t1 * (r * cos(phi)) + t2 * (r * sin(phi)) + ns * sqrt(max(0.0, 1.0 - rBsdf.x)));
-      let kd = vec3<f32>(1.0) - schlick(sh.f0, nv);
-      let coatAtten = 1.0 - sh.clearcoat * schlickScalar(0.04, max(dot(sh.nCc, v), 1e-4));
-      let pDiff = max(1.0 - sh.ps - sh.pCc, 1e-4);
-      let sssFront = 1.0 - sh.subsurface * (1.0 / 6.0);
-      var diffW = sh.base * kd * ((1.0 - sh.metal) * sh.ao * sssFront);
-      if (sh.sheen > 0.0) {
-        let sheenMax = max(sh.sheenColor.x, max(sh.sheenColor.y, sh.sheenColor.z));
-        let sheenAtten = 1.0 - clamp(sh.sheen * sheenMax * 0.45, 0.0, 0.9);
-        let hSheen = normalize(ndir + v);
-        let nhSheen = max(dot(ns, hSheen), 0.0);
-        let nlSheen = max(dot(ns, ndir), 1e-4);
-        let sv = charlieD(nhSheen, sh.sheenRough) / max(4.0 * (nlSheen + nv - nlSheen * nv), 0.1);
-        diffW = diffW * sheenAtten + sh.sheenColor * (sh.sheen * sv * PI);
-      }
-      bw = diffW * (coatAtten / pDiff);
-      specularBounce = false;
-    }
-
-    if (continuePath) {
-      coneSpread = min(coneSpread + bounceRough * 0.5, 1.0);
-      lastBsdfPdf = evalBsdfPdf(sh, v, ndir);
-      ro = pt + ng * hitEps;
-      rd = ndir;
-    }
-
-    if (restirGiOn && isPrimaryHit && curGiState == 0u && trans <= 0.01 && (metal < 0.85 || rough >= 0.15)) {
-      let hasSssGi = sh.subsurface > 0.0;
-      let metaPackGi = select(0u, 1u, hasSssGi) | ((instMatIdx & 0xFFFFFFu) << 8u);
-      let roughEstGi = clamp(sqrt(max(sh.alphaEff, 1e-4)), 0.04, 1.0);
-      let iorNormGi = clamp((clamp(ior, 1.01, 5.0) - 1.0) * 0.25, 0.0, 1.0);
-      let baseAoGi = clamp(sh.base * sh.ao, vec3<f32>(0.0), vec3<f32>(1.0));
-      let p0PackGi = pack4x8unorm(vec4<f32>(baseAoGi, roughEstGi));
-      let p1PackGi = pack4x8unorm(vec4<f32>(clamp(sh.metal, 0.0, 1.0), clamp(sh.subsurface, 0.0, 1.0), iorNormGi, clamp(sh.clearcoat, 0.0, 1.0)));
-      let primDistGi = max(wfPool[8u * C + slotIdx * 4u].w, hitT);
-      wfPool[giBase] = vec4<f32>(pt, primDistGi);
-      wfPool[giBase + 1u] = vec4<f32>(sh.n, bitcast<f32>(metaPackGi));
-      wfPool[giBase + 2u] = vec4<f32>(bitcast<f32>(p0PackGi), bitcast<f32>(p1PackGi), encodeOctNormalF32(ng), encodeOctNormalF32(v));
-      wfPool[giBase + 3u] = vec4<f32>(bitcast<f32>(hitTri), bitcast<f32>(hitInst), hitU, hitV);
-      if (continuePath) {
-        wfPool[giBase + 5u] = vec4<f32>(bw, 1.0);
-        wfPool[giBase + 6u] = vec4<f32>(lastBsdfPdf, tShut, bitcast<f32>(1u), 0.0);
-        thr = vec3<f32>(1.0);
-        giPrimCapturedHere = true;
-      } else {
-        wfPool[giBase + 6u] = vec4<f32>(0.0, tShut, bitcast<f32>(3u), 0.0);
-      }
-    } else if (continuePath) {
-      thr = thr * bw;
-    }
+    let invalidId = U.counts.x * 0u + 0xFFFFFFFFu;
+    wfPool[rBase] = vec4<f32>(p, tShut);
+    wfPool[rBase + 1u] = vec4<f32>(newDir, r1.w);
+    wfPool[hBase] = vec4<f32>(1e20, 0.0, 0.0, 0.0);
+    wfPool[hBase + 1u] = vec4<f32>(bitcast<f32>(invalidId), bitcast<f32>(invalidId), 0.0, 0.0);
   }
-
-  if (continuePath && bounce >= 2u && !giPrimCapturedHere) {
-    let pSurv = clamp(max(thr.x, max(thr.y, thr.z)), 0.05, 0.95);
-    if (qmc1D(&q) > pSurv) {
-      continuePath = false;
-    } else {
-      thr = thr / pSurv;
-    }
-  }
-
-  wfPool[pBase] = vec4<f32>(thr, lastBsdfPdf);
-  wfPool[pBase + 1u] = vec4<f32>(rad, alpha);
-  wfPool[pBase + 2u] = vec4<f32>(mediumSigma, coneWidth);
-  let outFlags = (select(0u, 1u, aovDone)) | (select(0u, 2u, specularBounce)) | (select(0u, 4u, insideTrans)) | (select(0u, 8u, nextHasSss)) | 16u | (select(0u, 32u, nextHdriHalf));
-  wfPool[pBase + 3u] = vec4<f32>(coneSpread, bitcast<f32>(q.dim), bitcast<f32>(outFlags), nextShadeNOct);
-
-  if (continuePath) {
-    pushNextRay(writeBank, C, slotIdx, ro, tShut, rd, pixelIdx);
-  }
+  wfPool[pBase] = vec4<f32>(thr, hgPdf);
+  wfPool[pBase + 1u] = vec4<f32>(rad, select(alpha, 1.0, bounce == 0u));
+  let outFlags = (select(0u, 1u, aovDone)) | 8u | 1024u | (flags & (48u | 0x7000u));
+  wfPool[pBase + 3u] = vec4<f32>(ps3.x, bitcast<f32>(q.dim), bitcast<f32>(outFlags), ps3.w);
 }
 `;
 
-// ─── Stage 5: Compacted Race-Free Shadow Transmittance (7 storage buffers) ───
+// ─── Stage 5: Unified 1D ShadowRayQueue Transmittance (6 storage buffers) ───
 export const WF_SHADOW_WGSL = /* wgsl */ `
 ${WGSL_CORE_STRUCTS}
 ${WGSL_WF_STEP_STRUCT}
 
 @group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read> bvhNodes: array<CwbvhNode>;
-@group(0) @binding(2) var<storage, read> triGeom: array<TriGeom>;
-@group(0) @binding(3) var<storage, read> triAttr: array<TriAttr>;
-@group(0) @binding(4) var<storage, read> materials: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read> wfShadowBuf: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> wfPool: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read> wfCtrl: array<u32>;
-@group(0) @binding(8) var<uniform> texAtlas: TexAtlasUniforms;
-@group(0) @binding(9) var texArr0: texture_2d_array<f32>;
-@group(0) @binding(10) var atlasSampler: sampler;
-@group(0) @binding(11) var prevTriTex: texture_2d<f32>;
-@group(0) @binding(12) var texArr1: texture_2d_array<f32>;
-@group(0) @binding(13) var texArr2: texture_2d_array<f32>;
-@group(0) @binding(14) var clampSampler: sampler;
-@group(0) @binding(15) var repeatClampSampler: sampler;
-@group(0) @binding(16) var clampRepeatSampler: sampler;
-@group(0) @binding(17) var instTex: texture_2d<f32>;
-@group(0) @binding(18) var shaderVmTex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> accelBuf: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> sceneAttrBuf: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> wfShadowBuf: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> wfCtrl: array<u32>;
+@group(0) @binding(6) var<storage, read_write> restirDiBuf: array<vec4<u32>>;
+@group(0) @binding(7) var<uniform> texAtlas: TexAtlasUniforms;
+@group(0) @binding(8) var texArr0: texture_2d_array<f32>;
+@group(0) @binding(9) var atlasSampler: sampler;
+@group(0) @binding(10) var texArr1: texture_2d_array<f32>;
+@group(0) @binding(11) var texArr2: texture_2d_array<f32>;
+@group(0) @binding(12) var clampSampler: sampler;
+@group(0) @binding(13) var repeatClampSampler: sampler;
+@group(0) @binding(14) var clampRepeatSampler: sampler;
 
 @group(1) @binding(0) var<uniform> wfStep: WfStep;
 
 ${WGSL_TEX_SAMPLING_LIB}
 ${WGSL_AABB_HELPER}
 ${WGSL_INST_PREV_LIB}
+${WGSL_SCENE_ATTR_LIB}
 ${WGSL_BVH_TRAVERSAL_LIB}
 ${WGSL_SHADER_VM_CORE_LIB}
 ${WGSL_SHADOW_TRANSMITTANCE_LIB}
 
 @compute @workgroup_size(64)
 fn wfShadowMain(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let bank = wfStep.p1.w;
-  let cnt = wfCtrl[2u + bank];
+  let cnt = wfCtrl[2u];
   if (gid.x >= cnt) { return; }
 
   let C = wfStep.p1.x;
-  let sBase = (bank * C + gid.x) * 3u;
+  let sBase = gid.x * 4u;
   let s0 = wfShadowBuf[sBase];
   let s1 = wfShadowBuf[sBase + 1u];
   let s2 = wfShadowBuf[sBase + 2u];
-  let slotIdx = bitcast<u32>(s2.w);
+  let s3 = wfShadowBuf[sBase + 3u];
+  let rawTarget = bitcast<u32>(s2.w);
+  if (rawTarget == 0x40000000u) { return; }
 
   let trSh = shadowTransmittance(s0.xyz, s1.xyz, s0.w, s1.w);
-  if (trSh.x + trSh.y + trSh.z > 0.0) {
-    let pBase = 4u * C + slotIdx * 4u;
-    let cur = wfPool[pBase + 1u];
-    wfPool[pBase + 1u] = vec4<f32>(cur.xyz + s2.xyz * trSh, cur.w);
+  let hasVis = (trSh.x + trSh.y + trSh.z) > 0.0;
+  let visContrib = select(vec3<f32>(0.0), s2.xyz * trSh, hasVis);
+  if ((rawTarget & 0x80000000u) != 0u) {
+    if (hasVis) {
+      let sf = clamp(s3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+      let cDiff = visContrib * (vec3<f32>(1.0) - sf);
+      let cSpec = visContrib * sf;
+      let localIdx = rawTarget & 0x7FFFFFFFu;
+      let superCount = max(1u, wfStep.p2.y);
+      let directBank = wfStep.p2.z & 1u;
+      let outOff = (4u + directBank * 2u) * superCount + localIdx * 2u;
+      let cur0 = bitcast<vec4<f32>>(restirDiBuf[outOff]);
+      let cur1 = bitcast<vec4<f32>>(restirDiBuf[outOff + 1u]);
+      restirDiBuf[outOff] = bitcast<vec4<u32>>(vec4<f32>(cur0.rgb + cDiff, 1.0));
+      restirDiBuf[outOff + 1u] = bitcast<vec4<u32>>(vec4<f32>(cur1.rgb + cSpec, 1.0));
+    }
+  } else {
+    wfShadowBuf[sBase + 2u] = vec4<f32>(visContrib, s2.w);
   }
 }
 `;
 
-// ─── Stage 6: Sample Radiance + AOV Accumulation & Cycles X Adaptive Convergence (5 storage buffers) ───
-export const WF_ACCUM_WGSL = /* wgsl */ `
-${WGSL_CORE_STRUCTS}
+// ─── Stage 6b: Deterministic Per-Slot Shadow Reduction (4 storage buffers, zero race) ───
+export const WF_SHADOW_REDUCE_WGSL = /* wgsl */ `
 ${WGSL_WF_STEP_STRUCT}
 
-@group(0) @binding(0) var<uniform> U: Uniforms;
-@group(0) @binding(1) var<storage, read_write> accumBuf: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> gbuf: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> stateBuf: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> wfPool: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read> restirRes: array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read_write> wfPool: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> wfRayQueue: array<u32>;
+@group(0) @binding(2) var<storage, read> wfShadowBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> restirDiBuf: array<vec4<u32>>;
 
 @group(1) @binding(0) var<uniform> wfStep: WfStep;
 
 @compute @workgroup_size(64)
-fn wfAccumMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn wfShadowReduceMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let slotIdx = gid.x;
   let tileCount = wfStep.p0.w;
   if (slotIdx >= tileCount) { return; }
 
-  let w = U.dims.x;
-  let h = U.dims.y;
-  let pixelIdx = wfStep.p0.z + slotIdx;
-  if (pixelIdx >= w * h) { return; }
-
-  let prevSt = stateBuf[pixelIdx];
-  if (prevSt.w >= 1.5) {
-    return;
-  }
-
-  let gb = pixelIdx * 4u;
-  let sampleIdx = wfStep.p0.x;
   let C = wfStep.p1.x;
-  let isFinal = (wfStep.p1.z & 2u) != 0u;
-  let totalSpp = max(1u, U.dims.z);
-  let clampVal = select(1e20, max(1.0, U.miscF.y), U.miscF.y > 0.0);
-  let adaptThresh = U.prevRight.w;
-  let useAdaptive = adaptThresh > 0.0 && totalSpp >= 8u;
-  let minSpp = min(max(12u, totalSpp / 4u), totalSpp);
+  let packedRange = wfRayQueue[2u * C + slotIdx];
+  if (packedRange == 0u) { return; }
+  wfRayQueue[2u * C + slotIdx] = 0u;
 
-  let prevAcc = accumBuf[pixelIdx];
-  var accRad = prevAcc.rgb;
-  var accAlpha = prevAcc.a;
-  let pg0 = gbuf[gb];
-  let pg1 = gbuf[gb + 1u];
-  let pg2 = gbuf[gb + 2u];
-  let pg3 = gbuf[gb + 3u];
-  var accAlb = pg0.rgb;
-  var accHitDist = pg0.w;
-  var accNrm = pg1.rgb;
-  var hitCount = pg1.w;
-  var accHitPos = pg2.xyz;
-  var primaryMatId = pg2.w;
-  var lumSum = pg3.x;
-  var lumSqSum = pg3.y;
-  var accRough = pg3.w;
-  var evenLum = prevSt.x;
-  var oddLum = prevSt.y;
-  var actualSpp = u32(round(prevSt.z));
-  var convergedFlag = prevSt.w;
+  let shCnt = min(packedRange & 3u, 3u);
+  let shStart = packedRange >> 2u;
+  let isDecoupled = (wfStep.p1.z & 32u) != 0u;
 
-  if (convergedFlag < 0.5) {
-    actualSpp = sampleIdx + 1u;
-    let ps1 = wfPool[4u * C + slotIdx * 4u + 1u];
-    var rad = ps1.rgb;
-    if ((U.chunk.w & 1u) != 0u) {
-      let dirBank = (U.chunk.w >> 1u) & 1u;
-      rad = rad + restirRes[dirBank * (w * h * 2u) + pixelIdx * 2u].rgb;
-    }
-    let alpha = ps1.a;
-    let maxC = max(rad.x, max(rad.y, rad.z));
-    if (maxC > clampVal) { rad = rad * (clampVal / maxC); }
-    accRad = accRad + rad;
-    accAlpha += alpha;
+  var nonPrimaryRad = vec3<f32>(0.0);
+  var primaryDiff = vec3<f32>(0.0);
+  var primarySpec = vec3<f32>(0.0);
+  var hasPrimary = false;
 
-    let aBase = 8u * C + slotIdx * 4u;
-    let a1 = wfPool[aBase + 1u];
-    if (a1.w > 0.5) {
-      let a0 = wfPool[aBase];
-      let a2 = wfPool[aBase + 2u];
-      let a3 = wfPool[aBase + 3u];
-      accAlb = accAlb + a0.rgb;
-      accHitDist += a0.w;
-      accNrm = accNrm + a1.rgb;
-      accHitPos = accHitPos + a2.xyz;
-      if (a2.w >= -1.5) { primaryMatId = a2.w; }
-      accRough += a3.x;
-      hitCount += 1.0;
-    }
-
-    let lum = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
-    lumSum += lum;
-    lumSqSum += lum * lum;
-    if ((sampleIdx & 1u) == 0u) { evenLum += lum; } else { oddLum += lum; }
-
-    if (useAdaptive && actualSpp >= minSpp && (actualSpp & 3u) == 0u) {
-      let halfN = f32(actualSpp >> 1u);
-      let eMean = evenLum / halfN;
-      let oMean = oddLum / halfN;
-      let err = abs(eMean - oMean) / max(eMean + oMean, 0.08);
-      if (err < adaptThresh) {
-        convergedFlag = 1.0;
-      }
+  for (var k = 0u; k < shCnt; k = k + 1u) {
+    let sBase = (shStart + k) * 4u;
+    let visContrib = wfShadowBuf[sBase + 2u].xyz;
+    let s3 = wfShadowBuf[sBase + 3u];
+    if (isDecoupled && s3.w > 0.5) {
+      let sf = clamp(s3.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+      primaryDiff = primaryDiff + visContrib * (vec3<f32>(1.0) - sf);
+      primarySpec = primarySpec + visContrib * sf;
+      hasPrimary = true;
+    } else {
+      nonPrimaryRad = nonPrimaryRad + visContrib;
     }
   }
 
-  if (!isFinal) {
-    accumBuf[pixelIdx] = vec4<f32>(accRad, accAlpha);
-    gbuf[gb] = vec4<f32>(accAlb, accHitDist);
-    gbuf[gb + 1u] = vec4<f32>(accNrm, hitCount);
-    gbuf[gb + 2u] = vec4<f32>(accHitPos, primaryMatId);
-    gbuf[gb + 3u] = vec4<f32>(lumSum, lumSqSum, f32(actualSpp), accRough);
-    stateBuf[pixelIdx] = vec4<f32>(evenLum, oddLum, f32(actualSpp), convergedFlag);
-    return;
+  if (hasPrimary) {
+    let svBase = wfStep.p2.w + slotIdx * 5u;
+    let curD = bitcast<vec4<f32>>(restirDiBuf[svBase]);
+    let curS = bitcast<vec4<f32>>(restirDiBuf[svBase + 1u]);
+    restirDiBuf[svBase] = bitcast<vec4<u32>>(vec4<f32>(curD.rgb + primaryDiff, curD.w));
+    restirDiBuf[svBase + 1u] = bitcast<vec4<u32>>(vec4<f32>(curS.rgb + primarySpec, curS.w));
   }
-
-  let invS = 1.0 / f32(max(1u, actualSpp));
-  accumBuf[pixelIdx] = vec4<f32>(accRad * invS, accAlpha * invS);
-  if (hitCount > 0.5) {
-    let invH = 1.0 / hitCount;
-    let nAvg = accNrm * invH;
-    let nLen = length(nAvg);
-    gbuf[gb] = vec4<f32>(accAlb * invH, accHitDist * invH);
-    gbuf[gb + 1u] = vec4<f32>(select(vec3<f32>(0.0, 1.0, 0.0), nAvg / nLen, nLen > 1e-5), 1.0);
-    gbuf[gb + 2u] = vec4<f32>(accHitPos * invH, primaryMatId);
-    gbuf[gb + 3u] = vec4<f32>(lumSum * invS, lumSqSum * invS, f32(actualSpp), accRough * invH);
-  } else {
-    gbuf[gb] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    gbuf[gb + 1u] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    gbuf[gb + 2u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
-    gbuf[gb + 3u] = vec4<f32>(lumSum * invS, lumSqSum * invS, f32(actualSpp), 1.0);
+  if (nonPrimaryRad.x + nonPrimaryRad.y + nonPrimaryRad.z > 0.0) {
+    let pBase = 4u * C + slotIdx * 4u;
+    let cur = wfPool[pBase + 1u];
+    wfPool[pBase + 1u] = vec4<f32>(cur.xyz + nonPrimaryRad, cur.w);
   }
-  stateBuf[pixelIdx] = vec4<f32>(evenLum, oddLum, f32(actualSpp), 2.0);
 }
 `;
 
+const _syncWfSections = assembleWfShadeRestirShadersSync(getRestirDiIncludes());
 export const WAVEFRONT_WGSL_SHADERS = Object.freeze({
   wfPrepIndirect: WF_PREP_INDIRECT_WGSL,
   wfRayGen: WF_RAYGEN_WGSL,
   wfIntersect: WF_INTERSECT_WGSL,
-  wfShade: WF_SHADE_WGSL,
+  wfSssWalk: WF_SSS_WALK_WGSL,
+  wfVolume: WF_VOLUME_WGSL,
+  wfShade: _syncWfSections.WF_SHADE_RESTIR || '',
   wfShadow: WF_SHADOW_WGSL,
-  wfAccum: WF_ACCUM_WGSL,
+  wfShadowReduce: WF_SHADOW_REDUCE_WGSL,
+  wfAccum: _syncWfSections.WF_ACCUM || '',
+  wfAccumGbuf: _syncWfSections.WF_ACCUM_GBUF || '',
+  wfAccumMotion: _syncWfSections.WF_ACCUM_MOTION || '',
 });
+
+export async function createWavefrontSssPipeline(device, compileAndCheck, layouts) {
+  const mod = await compileAndCheck('wf_sss_walk', WF_SSS_WALK_WGSL);
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [layouts.intersectBGL, layouts.wfStepBGL] });
+  return device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint: 'wfSssWalkMain' } });
+}
+
+export async function createWavefrontVolumePipeline(device, compileAndCheck, wfStepBGL) {
+  const volumeBGL = makeBgl(device, [
+    { binding: 0, kind: 'uniform' },
+    { binding: 1, kind: 'ro-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'rw-storage' },
+    { binding: 4, kind: 'ro-storage' },
+    { binding: 5, kind: 'ro-storage' },
+    { binding: 6, kind: 'uniform' },
+    { binding: 7, kind: 'tex-2d-unfilterable' },
+  ]);
+  const mod = await compileAndCheck('wf_volume', WF_VOLUME_WGSL);
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [volumeBGL, wfStepBGL] });
+  const pipeline = await device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint: 'wfVolumeMain' } });
+  return { volumeBGL, pipeline };
+}
 
 function makeBgl(device, specs) {
   return device.createBindGroupLayout({
@@ -1425,6 +1025,8 @@ function makeBgl(device, specs) {
       else if (s.kind === 'sampler') entry.sampler = { type: 'filtering' };
       else if (s.kind === 'tex-2d-array') entry.texture = { sampleType: 'float', viewDimension: '2d-array' };
       else if (s.kind === 'tex-2d-unfilterable') entry.texture = { sampleType: 'unfilterable-float', viewDimension: '2d' };
+      else if (s.kind === 'storage-tex-rgba16f') entry.storageTexture = { access: 'write-only', format: 'rgba16float', viewDimension: '2d' };
+      else if (s.kind === 'storage-tex-rgba32f') entry.storageTexture = { access: 'write-only', format: 'rgba32float', viewDimension: '2d' };
       return entry;
     }),
   });
@@ -1435,22 +1037,25 @@ export function createWfStepBgl(device) {
     entries: [{
       binding: 0,
       visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 32 },
+      buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 48 },
     }],
   });
 }
 
 /**
  * Compiles all 6 Wavefront compute pipelines using explicit bind-group layouts compliant with
- * strict WebGPU 1.0 Core storage-buffer & unfilterable float32 texture rules.
+ * strict WebGPU 1.0 Core (<= 8 storage buffers/stage, unified 3 Mega-Buffers + 1D ShadowRayQueue).
  */
-export async function createWavefrontPipelines(device, compileAndCheck, existingWfStepBGL = null) {
+export async function createWavefrontPipelines(device, compileAndCheck, existingWfStepBGL = null, existingRestirSections = null) {
   const wfStepBGL = existingWfStepBGL || createWfStepBgl(device);
+  const sections = existingRestirSections || await loadWfShadeRestirShaders(getRestirDiIncludes());
 
+  // 2 storage buffers
   const prepBGL = makeBgl(device, [
     { binding: 0, kind: 'rw-storage' },
     { binding: 1, kind: 'rw-storage' },
   ]);
+  // 8 storage buffers (accelBuf, accumBuf, gbuf, stateBuf, wfPool, wfRayQueue, wfCtrl, restirDiBuf)
   const rayGenBGL = makeBgl(device, [
     { binding: 0, kind: 'uniform' },
     { binding: 1, kind: 'ro-storage' },
@@ -1461,23 +1066,23 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     { binding: 6, kind: 'rw-storage' },
     { binding: 7, kind: 'rw-storage' },
     { binding: 8, kind: 'tex-2d-unfilterable' },
+    { binding: 9, kind: 'rw-storage' },
   ]);
+  // 4 storage buffers (accelBuf, wfPool, wfRayQueue, wfCtrl)
   const intersectBGL = makeBgl(device, [
     { binding: 0, kind: 'uniform' },
     { binding: 1, kind: 'ro-storage' },
-    { binding: 2, kind: 'ro-storage' },
-    { binding: 3, kind: 'rw-storage' },
+    { binding: 2, kind: 'rw-storage' },
+    { binding: 3, kind: 'ro-storage' },
     { binding: 4, kind: 'ro-storage' },
-    { binding: 5, kind: 'ro-storage' },
-    { binding: 6, kind: 'tex-2d-unfilterable' },
-    { binding: 7, kind: 'tex-2d-unfilterable' },
   ]);
+  // 8 storage buffers (accelBuf, sceneAttrBuf, lightTreeBuf, wfPool, wfRayQueue, wfShadowBuf, wfCtrl, restirDiBuf)
   const shadeBGL = makeBgl(device, [
     { binding: 0, kind: 'uniform' },
     { binding: 1, kind: 'ro-storage' },
     { binding: 2, kind: 'ro-storage' },
     { binding: 3, kind: 'ro-storage' },
-    { binding: 4, kind: 'ro-storage' },
+    { binding: 4, kind: 'rw-storage' },
     { binding: 5, kind: 'rw-storage' },
     { binding: 6, kind: 'rw-storage' },
     { binding: 7, kind: 'rw-storage' },
@@ -1486,39 +1091,31 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     { binding: 10, kind: 'tex-2d-array' },
     { binding: 11, kind: 'sampler' },
     { binding: 12, kind: 'tex-2d-unfilterable' },
-    { binding: 13, kind: 'tex-2d-unfilterable' },
-    { binding: 14, kind: 'tex-2d-unfilterable' },
-    { binding: 15, kind: 'tex-2d-unfilterable' },
-    { binding: 16, kind: 'tex-2d-unfilterable' },
-    { binding: 17, kind: 'tex-2d-array' },
-    { binding: 18, kind: 'tex-2d-array' },
-    { binding: 19, kind: 'sampler' },
-    { binding: 20, kind: 'sampler' },
-    { binding: 21, kind: 'sampler' },
-    { binding: 22, kind: 'tex-2d-unfilterable' },
-    { binding: 23, kind: 'tex-2d-unfilterable' },
+    { binding: 13, kind: 'tex-2d-array' },
+    { binding: 14, kind: 'tex-2d-array' },
+    { binding: 15, kind: 'sampler' },
+    { binding: 16, kind: 'sampler' },
+    { binding: 17, kind: 'sampler' },
   ]);
+  // 6 storage buffers (accelBuf, sceneAttrBuf, wfShadowBuf, wfPool, wfCtrl, restirDiBuf)
   const shadowBGL = makeBgl(device, [
     { binding: 0, kind: 'uniform' },
     { binding: 1, kind: 'ro-storage' },
     { binding: 2, kind: 'ro-storage' },
-    { binding: 3, kind: 'ro-storage' },
-    { binding: 4, kind: 'ro-storage' },
+    { binding: 3, kind: 'rw-storage' },
+    { binding: 4, kind: 'rw-storage' },
     { binding: 5, kind: 'ro-storage' },
     { binding: 6, kind: 'rw-storage' },
-    { binding: 7, kind: 'ro-storage' },
-    { binding: 8, kind: 'uniform' },
-    { binding: 9, kind: 'tex-2d-array' },
-    { binding: 10, kind: 'sampler' },
-    { binding: 11, kind: 'tex-2d-unfilterable' },
-    { binding: 12, kind: 'tex-2d-array' },
-    { binding: 13, kind: 'tex-2d-array' },
+    { binding: 7, kind: 'uniform' },
+    { binding: 8, kind: 'tex-2d-array' },
+    { binding: 9, kind: 'sampler' },
+    { binding: 10, kind: 'tex-2d-array' },
+    { binding: 11, kind: 'tex-2d-array' },
+    { binding: 12, kind: 'sampler' },
+    { binding: 13, kind: 'sampler' },
     { binding: 14, kind: 'sampler' },
-    { binding: 15, kind: 'sampler' },
-    { binding: 16, kind: 'sampler' },
-    { binding: 17, kind: 'tex-2d-unfilterable' },
-    { binding: 18, kind: 'tex-2d-unfilterable' },
   ]);
+  // 6 storage buffers (accumBuf, gbuf, stateBuf, wfPool, restirDiBuf, denoiseA) + 4 sampled + 4 storage write textures
   const accumBGL = makeBgl(device, [
     { binding: 0, kind: 'uniform' },
     { binding: 1, kind: 'rw-storage' },
@@ -1526,9 +1123,51 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     { binding: 3, kind: 'rw-storage' },
     { binding: 4, kind: 'ro-storage' },
     { binding: 5, kind: 'ro-storage' },
+    { binding: 6, kind: 'rw-storage' },
+    { binding: 7, kind: 'tex-2d-unfilterable' },
+    { binding: 8, kind: 'tex-2d-unfilterable' },
+    { binding: 9, kind: 'tex-2d-unfilterable' },
+    { binding: 10, kind: 'tex-2d-unfilterable' },
+    { binding: 11, kind: 'storage-tex-rgba16f' },
+    { binding: 12, kind: 'storage-tex-rgba16f' },
+    { binding: 13, kind: 'storage-tex-rgba16f' },
+    { binding: 14, kind: 'storage-tex-rgba16f' },
+  ]);
+  // 4 storage buffers (gbuf, stateBuf, wfPool, restirDiBuf) + 4 sampled + 4 storage write textures (3x rgba16f, 1x rgba32f)
+  const accumGbufBGL = makeBgl(device, [
+    { binding: 0, kind: 'uniform' },
+    { binding: 1, kind: 'ro-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'ro-storage' },
+    { binding: 4, kind: 'ro-storage' },
+    { binding: 5, kind: 'tex-2d-unfilterable' },
+    { binding: 6, kind: 'tex-2d-unfilterable' },
+    { binding: 7, kind: 'tex-2d-unfilterable' },
+    { binding: 8, kind: 'tex-2d-unfilterable' },
+    { binding: 9, kind: 'storage-tex-rgba16f' },
+    { binding: 10, kind: 'storage-tex-rgba16f' },
+    { binding: 11, kind: 'storage-tex-rgba32f' },
+    { binding: 12, kind: 'storage-tex-rgba16f' },
+  ]);
+  // 4 storage buffers (wfPool, wfRayQueue, wfShadowBuf, restirDiBuf)
+  const shadowReduceBGL = makeBgl(device, [
+    { binding: 0, kind: 'rw-storage' },
+    { binding: 1, kind: 'rw-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'rw-storage' },
+  ]);
+  // 3 storage buffers (gbufStats, stateBuf, wfPool) + 2 sampled + 1 storage write texture (rgba16f)
+  const accumMotionBGL = makeBgl(device, [
+    { binding: 0, kind: 'uniform' },
+    { binding: 1, kind: 'ro-storage' },
+    { binding: 2, kind: 'ro-storage' },
+    { binding: 3, kind: 'ro-storage' },
+    { binding: 4, kind: 'tex-2d-unfilterable' },
+    { binding: 5, kind: 'storage-tex-rgba16f' },
+    { binding: 6, kind: 'tex-2d-unfilterable' },
   ]);
 
-  const layouts = { wfStepBGL, prepBGL, rayGenBGL, intersectBGL, shadeBGL, shadowBGL, accumBGL };
+  const layouts = { wfStepBGL, prepBGL, rayGenBGL, intersectBGL, shadeBGL, shadowBGL, shadowReduceBGL, accumBGL, accumGbufBGL, accumMotionBGL };
 
   const makePipe = async (label, code, entryPoint, bgl) => {
     const mod = await compileAndCheck(label, code);
@@ -1536,18 +1175,21 @@ export async function createWavefrontPipelines(device, compileAndCheck, existing
     return device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint } });
   };
 
-  const [prepIndirect, rayGen, intersect, shade, shadow, accum] = await Promise.all([
+  const [prepIndirect, rayGen, intersect, shade, shadow, shadowReduce, accum, accumGbuf, accumMotion] = await Promise.all([
     makePipe('wf_prep_indirect', WF_PREP_INDIRECT_WGSL, 'wfPrepIndirectMain', prepBGL),
     makePipe('wf_raygen', WF_RAYGEN_WGSL, 'wfRayGenMain', rayGenBGL),
     makePipe('wf_intersect', WF_INTERSECT_WGSL, 'wfIntersectMain', intersectBGL),
-    makePipe('wf_shade', WF_SHADE_WGSL, 'wfShadeMain', shadeBGL),
+    makePipe('wf_shade', sections.WF_SHADE_RESTIR, 'wfShadeMain', shadeBGL),
     makePipe('wf_shadow', WF_SHADOW_WGSL, 'wfShadowMain', shadowBGL),
-    makePipe('wf_accum', WF_ACCUM_WGSL, 'wfAccumMain', accumBGL),
+    makePipe('wf_shadow_reduce', WF_SHADOW_REDUCE_WGSL, 'wfShadowReduceMain', shadowReduceBGL),
+    makePipe('wf_accum', sections.WF_ACCUM, 'wfAccumMain', accumBGL),
+    makePipe('wf_accum_gbuf', sections.WF_ACCUM_GBUF, 'wfAccumGbufMain', accumGbufBGL),
+    makePipe('wf_accum_motion', sections.WF_ACCUM_MOTION, 'wfAccumMotionMain', accumMotionBGL),
   ]);
 
   return {
     layouts,
-    pipelines: { prepIndirect, rayGen, intersect, shade, shadow, accum },
+    pipelines: { prepIndirect, rayGen, intersect, shade, shadow, shadowReduce, accum, accumGbuf, accumMotion },
   };
 }
 
@@ -1565,6 +1207,9 @@ export function encodeWavefrontTileChunk({
   stepAlign,
   tileStart,
   tileCount,
+  superStart = 0,
+  superCount = 0,
+  preAccum = false,
   waveCap,
   sampleStart,
   sampleEnd,
@@ -1574,15 +1219,29 @@ export function encodeWavefrontTileChunk({
   hasAnalytic,
   hasEmissive,
   hasHdri,
-  giCapturePipe = null,
-  giCaptureBG = null,
+  hasSss = false,
+  sssWalkPipe = null,
+  hasVolume = false,
+  volPipe = null,
+  volBG = null,
+  sharcQueryPipe = null,
+  sharcQueryBG = null,
+  sharcUniformBG = null,
+  sharcUniformOffset = 0,
+  decoupledSvgf = false,
+  writeGbufTex = false,
+  svgfSlotBase = 0,
 }) {
   const mb = Math.max(1, Math.round(Number(maxBounces) || 1));
   const batchSpp = Math.max(1, sampleEnd - sampleStart);
   const perSampleSlots = 1 + (mb + 1) + 1;
-  const totalSlots = 8 + batchSpp * perSampleSlots;
+  const totalSlots = 6 + batchSpp * perSampleSlots;
   const stepStrideU32 = stepAlign >> 2;
   const stepData = new Uint32Array(totalSlots * stepStrideU32);
+  const sStart = Math.max(0, superStart | 0);
+  const sCount = Math.max(1, (superCount | 0) || tileCount);
+  const svBaseU32 = decoupledSvgf ? (svgfSlotBase >>> 0) : 0;
+  const decFlag = decoupledSvgf ? 32 : 0;
 
   const writeSlot = (slotIdx, s, b, tStart, tCount, cap, readBank, modeFlags, shadowOrReset) => {
     const off = slotIdx * stepStrideU32;
@@ -1594,45 +1253,49 @@ export function encodeWavefrontTileChunk({
     stepData[off + 5] = readBank >>> 0;
     stepData[off + 6] = modeFlags >>> 0;
     stepData[off + 7] = shadowOrReset >>> 0;
+    stepData[off + 8] = sStart >>> 0;
+    stepData[off + 9] = sCount >>> 0;
+    stepData[off + 10] = 0;
+    stepData[off + 11] = svBaseU32;
   };
 
-  // Static prep & shadow slots (0..7)
+  // Static prep & unified shadow slots (0..5)
   writeSlot(0, 0, 0, tileStart, tileCount, waveCap, 0, 3, 1); // reset queue + telemetry
   writeSlot(1, 0, 0, tileStart, tileCount, waveCap, 0, 3, 0); // reset queue only
   writeSlot(2, 0, 0, tileStart, tileCount, waveCap, 0, 0, 0); // prep indirectRay after rayGen
-  writeSlot(3, 0, 0, tileStart, tileCount, waveCap, 0, 1, 0); // prep indirectShadow after shade
+  writeSlot(3, 0, 0, tileStart, tileCount, waveCap, 0, 1, 0); // prep unified 1D indirectShadow after shade
   writeSlot(4, 0, 0, tileStart, tileCount, waveCap, 0, 2, 0); // prep advance bounce after shadow
-  writeSlot(5, 0, 0, tileStart, tileCount, waveCap, 0, 0, 0); // shadow bank 0 (Analytic)
-  writeSlot(6, 0, 0, tileStart, tileCount, waveCap, 0, 0, 1); // shadow bank 1 (Emissive)
-  writeSlot(7, 0, 0, tileStart, tileCount, waveCap, 0, 0, 2); // shadow bank 2 (HDRI)
+  writeSlot(5, 0, 0, tileStart, tileCount, waveCap, 0, decFlag, 0); // unified 1D wfShadowMain
 
-  let cursor = 8;
+  let cursor = 6;
   const sampleMeta = [];
   for (let s = sampleStart; s < sampleEnd; s++) {
     const rgSlot = cursor++;
-    const initPixel = (isFirstChunk && s === 0) ? 1 : 0;
+    const initPixel = ((isFirstChunk && s === 0) ? 1 : 0) | (hasVolume ? 4 : 0) | decFlag;
     writeSlot(rgSlot, s, 0, tileStart, tileCount, waveCap, 0, initPixel, 0);
 
     const bounceSlots = [];
     for (let b = 0; b <= mb; b++) {
       const bSlot = cursor++;
-      writeSlot(bSlot, s, b, tileStart, tileCount, waveCap, b & 1, 0, 0);
+      writeSlot(bSlot, s, b, tileStart, tileCount, waveCap, b & 1, decFlag, 0);
       bounceSlots.push(bSlot);
     }
 
     const accSlot = cursor++;
     const isFinalSample = (isLastChunk && s === sampleEnd - 1) ? 2 : 0;
-    writeSlot(accSlot, s, 0, tileStart, tileCount, waveCap, 0, isFinalSample, 0);
-    sampleMeta.push({ rgSlot, bounceSlots, accSlot });
+    const accFlags = (preAccum ? 8 : isFinalSample) | decFlag;
+    writeSlot(accSlot, s, 0, tileStart, tileCount, waveCap, 0, accFlags, 0);
+    sampleMeta.push({ rgSlot, bounceSlots, accSlot, sampleIdx: s });
   }
 
   device.queue.writeBuffer(stepUniformBuf, 0, stepData);
 
-  const { prepIndirect, rayGen, intersect, shade, shadow, accum } = pipelines;
-  const { prepBG, rayGenBG, intersectBG, shadeBG, shadowBG, accumBG, wfStepBG } = bindGroups;
+  const { prepIndirect, rayGen, intersect, shade, shadow, shadowReduce, accum, accumGbuf, accumMotion } = pipelines;
+  const { prepBG, rayGenBG, intersectBG, shadeBG, shadowBG, shadowReduceBG, accumBG, accumBGs, accumGbufBG, accumGbufBGs, accumMotionBG, accumMotionBGs, wfStepBG } = bindGroups;
   const tileWg = Math.ceil(tileCount / 64);
 
-  const runCompute = (pipe, bg, slot, wgX) => {
+  const runCompute = (pipe, bg, slot, wgX, label = 'wfCompute') => {
+    assertDispatchWorkgroups(device, label, wgX, 1, 1);
     const pass = enc.beginComputePass();
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
@@ -1659,22 +1322,98 @@ export function encodeWavefrontTileChunk({
     for (let b = 0; b <= mb; b++) {
       const bSlot = sm.bounceSlots[b];
       runIndirect(intersect, intersectBG, bSlot, 0);
+      if (hasSss && b >= 1 && sssWalkPipe) {
+        runIndirect(sssWalkPipe, intersectBG, bSlot, 0);
+      }
+      if (hasVolume && b < mb && volPipe && volBG) {
+        runIndirect(volPipe, volBG, bSlot, 0);
+      }
+      if ((b === 1 || b === 2) && sharcQueryPipe && sharcQueryBG && sharcUniformBG) {
+        const qPass = enc.beginComputePass();
+        qPass.setPipeline(sharcQueryPipe);
+        qPass.setBindGroup(0, sharcQueryBG);
+        qPass.setBindGroup(1, wfStepBG, [bSlot * stepAlign]);
+        qPass.setBindGroup(2, sharcUniformBG, [sharcUniformOffset]);
+        qPass.dispatchWorkgroupsIndirect(wfIndirectBuf, 0);
+        qPass.end();
+      }
       runIndirect(shade, shadeBG, bSlot, 0);
-      if (b < mb) {
-        if (hasAnalytic || hasEmissive || hasHdri) {
-          runCompute(prepIndirect, prepBG, 3, 1);
-          if (hasAnalytic) runIndirect(shadow, shadowBG, 5, 12);
-          if (hasEmissive) runIndirect(shadow, shadowBG, 6, 24);
-          if (hasHdri) runIndirect(shadow, shadowBG, 7, 36);
+      if ((b < mb || hasSss) && (hasAnalytic || hasEmissive || hasHdri)) {
+        runCompute(prepIndirect, prepBG, 3, 1);
+        runIndirect(shadow, shadowBG, 5, 12);
+        if (shadowReduce && shadowReduceBG) {
+          runCompute(shadowReduce, shadowReduceBG, 5, tileWg);
         }
+      }
+      if (b < mb) {
         runCompute(prepIndirect, prepBG, 4, 1);
       }
     }
 
-    if (giCapturePipe && giCaptureBG) {
-      runCompute(giCapturePipe, giCaptureBG, sm.accSlot, tileWg);
+    if (writeGbufTex || decoupledSvgf) {
+      const gbufPing = sm.sampleIdx & 1;
+      const gbufBg = accumGbufBGs ? accumGbufBGs[gbufPing] : accumGbufBG;
+      if (accumGbuf && gbufBg) {
+        runCompute(accumGbuf, gbufBg, sm.accSlot, tileWg);
+      }
+      const motionBg = accumMotionBGs ? accumMotionBGs[gbufPing] : accumMotionBG;
+      if (accumMotion && motionBg) {
+        runCompute(accumMotion, motionBg, sm.accSlot, tileWg);
+      }
+    }
+    if (decoupledSvgf) {
+      const aovPing = preAccum ? 0 : (sm.sampleIdx & 1);
+      const aovBg = accumBGs ? accumBGs[aovPing] : accumBG;
+      runCompute(accum, aovBg, sm.accSlot, tileWg);
     } else {
       runCompute(accum, accumBG, sm.accSlot, tileWg);
     }
   }
+}
+
+/**
+ * Encodes Pass C super-tile post-accumulation (combining `denoiseA` indirect + `restirDiBuf[directBank]`,
+ * applying firefly clamping, adaptive convergence, and final normalization).
+ */
+export function encodeWavefrontPostAccum({
+  device,
+  enc,
+  accumPipe,
+  accumBG,
+  wfStepBG,
+  stepUniformBuf,
+  stepAlign,
+  waveCap,
+  sampleIdx,
+  isFinalSample,
+  superStart,
+  superCount,
+  directBank,
+  decoupledSvgf = false,
+  svgfSlotBase = 0,
+}) {
+  const stepStrideU32 = stepAlign >> 2;
+  const stepData = new Uint32Array(stepStrideU32);
+  stepData[0] = sampleIdx >>> 0;
+  stepData[1] = 0;
+  stepData[2] = superStart >>> 0;
+  stepData[3] = superCount >>> 0;
+  stepData[4] = waveCap >>> 0;
+  stepData[5] = 0;
+  stepData[6] = (16 | (isFinalSample ? 2 : 0) | (decoupledSvgf ? 32 : 0)) >>> 0;
+  stepData[7] = 0;
+  stepData[8] = superStart >>> 0;
+  stepData[9] = superCount >>> 0;
+  stepData[10] = directBank & 1;
+  stepData[11] = decoupledSvgf ? (svgfSlotBase >>> 0) : 0;
+  device.queue.writeBuffer(stepUniformBuf, 0, stepData);
+
+  const postWgX = Math.ceil(superCount / 64);
+  assertDispatchWorkgroups(device, 'wfPostAccum', postWgX, 1, 1);
+  const pass = enc.beginComputePass();
+  pass.setPipeline(accumPipe);
+  pass.setBindGroup(0, accumBG);
+  pass.setBindGroup(1, wfStepBG, [0]);
+  pass.dispatchWorkgroups(postWgX, 1, 1);
+  pass.end();
 }

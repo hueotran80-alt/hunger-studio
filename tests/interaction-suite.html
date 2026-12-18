@@ -1599,56 +1599,6 @@
       return 'real raycast selection · G pointer ray/plane +1.5m · Enter · Ctrl+Z/Ctrl+Y';
     }));
 
-    await test('STEM guided: thao tác thật tick bước + tự chuyển; Edit Mode extrude được nhận diện', (win) => withCamera(win, async (engine) => {
-      const tutor = win.stemTutor;
-      tutor.startLesson(1, { loadStarter: false, speak: false, guided: true });
-      engine.controls.dispatchEvent({ type: 'start' });
-      if (tutor.activeStepIndex !== 1 || !tutor._stepDone.has(0)) throw new Error('navigate_view không tick bước 1');
-      const a = await addCube(win, 0);
-      if (tutor.activeStepIndex !== 2 || !tutor._stepDone.has(1)) throw new Error('add_mesh không tick bước 2');
-      press(win, 'g', 'KeyG');
-      if (!win.app.modalTransform.isActive) throw new Error('G không mở modal');
-      win.dispatchEvent(new win.PointerEvent('pointermove', {
-        clientX: win.app.modalTransform.startMousePos.x + 60,
-        clientY: win.app.modalTransform.startMousePos.y,
-        pointerId: 71, pointerType: 'mouse', bubbles: true
-      }));
-      press(win, 'Enter', 'Enter');
-      if (tutor.activeStepIndex !== 3 || !tutor._stepDone.has(2)) throw new Error('transform thật không tick bước 3');
-      await addCube(win, 3);
-      if (!tutor._stepDone.has(3)) throw new Error('duplicate/add thứ hai không tick bước 4');
-      const doneRows = win.document.querySelectorAll('#dock-stem .stem-step-item.done').length;
-      if (doneRows !== 4) throw new Error(`dock phải hiện 4 bước ✓, thấy ${doneRows}`);
-
-      tutor.startLesson(2, { loadStarter: false, speak: false, guided: true });
-      win.editMode.enter(a);
-      if (tutor.activeStepIndex !== 1 || !tutor._stepDone.has(0)) throw new Error('enter_edit_mode không tick bước 1 bài 2');
-      win.editMode.setMode('face');
-      win.editMode.selectedFaces.add(0);
-      win.editMode.extrude(0.3);
-      if (!tutor._stepDone.has(1)) throw new Error('extrude thật không tick edit_topology');
-      win.editMode.exit();
-      tutor.guidedActive = false;
-      return 'navigate/add/G-commit/add tick đủ 4 bước ✓ · Tab+Extrude tick bài 2';
-    }));
-
-    await test('STEM grader: chỉ chấm mã đã thực thi, không chấm chữ gõ trong editor', (win) => withCamera(win, async (engine) => {
-      const tutor = win.stemTutor;
-      tutor.startLesson(2, { loadStarter: false, speak: false, guided: false });
-      const cube = await addCube(win, 0);
-      cube.material.color.set(0xf1c40f);
-      cube.material.metalness = 0.9;
-      cube.material.roughness = 0.15;
-      win.app.codeEditor.setCode('studio.addLight({ type: "point", x: 2, y: 4, z: 2 });');
-      let report = tutor.gradeCurrentLesson({ speak: false });
-      if (report.criteria.find((c) => c.id === 'has-scene-light').passed) throw new Error('chấm chữ addLight chưa chạy');
-      await win.app.codeEditor.execute();
-      report = tutor.gradeCurrentLesson({ speak: false });
-      if (!report.criteria.find((c) => c.id === 'has-scene-light').passed || !report.passed) throw new Error('mã đã chạy + PBR phải đạt 100');
-      tutor.guidedActive = false;
-      return 'editor chưa chạy bị từ chối · execute thật → đạt 100/100';
-    }));
-
     await test('Screen 2 & Fullscreen: Workspace Viewport (không thanh dưới), Alt+Space, Ctrl+\\, Ctrl+Alt+Space', async (win) => {
       await reset(win);
       const layoutTab = win.document.querySelector('.workspace-tab[data-workspace="layout"]');

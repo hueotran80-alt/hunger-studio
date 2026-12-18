@@ -55,7 +55,7 @@ class BlendConverterUnitTests(unittest.TestCase):
                     "args = sys.argv[sys.argv.index('--') + 1:]\n"
                     "out_glb, report_json = args[0], args[1]\n"
                     "with open(out_glb, 'wb') as g: g.write(b'glTF\\x02\\x00\\x00\\x00')\n"
-                    "with open(report_json, 'w') as r: json.dump({'meshCount': 2, 'apply': '--apply-modifiers' in args}, r)\n"
+                    "with open(report_json, 'w') as r: json.dump({'meshCount': 2, 'apply': '--apply-modifiers' in args, 'argv': sys.argv}, r)\n"
                 )
             os.chmod(fake_blender, os.stat(fake_blender).st_mode | stat.S_IXUSR)
 
@@ -68,6 +68,12 @@ class BlendConverterUnitTests(unittest.TestCase):
             self.assertEqual(res["report"]["meshCount"], 2)
             self.assertEqual(res["report"]["apply"], True)
             self.assertIn("4.2.1", res["blenderVersion"])
+            argv = res["report"]["argv"]
+            in_idx = next(i for i, a in enumerate(argv) if a.endswith("input.blend"))
+            self.assertIn("--factory-startup", argv)
+            self.assertIn("--disable-autoexec", argv)
+            self.assertLess(argv.index("--factory-startup"), in_idx)
+            self.assertLess(argv.index("--disable-autoexec"), in_idx)
 
 
 class BlendServerApiTests(unittest.TestCase):

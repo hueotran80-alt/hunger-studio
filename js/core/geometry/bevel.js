@@ -336,7 +336,7 @@ function computePlanarCornerOffset(poly, k, polyEdges, beveledEdges, weldedVerti
   }
 
   // Clamp miter spike on ultra-acute angles
-  const maxOffset = effectiveWidth * 4.0;
+  const maxOffset = effectiveWidth * 2.5;
   if (offsetVec.length() > maxOffset) {
     offsetVec.setLength(maxOffset);
   }
@@ -479,9 +479,15 @@ export function bevelMesh(geometry, params = {}) {
     return geometry.clone();
   }
 
-  // 5. Overlap clamping against shortest edge adjacent to any beveled edge
+  // 5. Overlap clamping against shortest edge incident to any beveled vertex
+  const beveledVertSet = new Set();
+  for (const e of beveledEdges) {
+    beveledVertSet.add(e.v0);
+    beveledVertSet.add(e.v1);
+  }
   let minEdgeLen = Infinity;
   for (const e of edgeList) {
+    if (!beveledVertSet.has(e.v0) && !beveledVertSet.has(e.v1)) continue;
     const len = weldedVertices[e.v0].distanceTo(weldedVertices[e.v1]);
     if (len > 1e-6) minEdgeLen = Math.min(minEdgeLen, len);
   }

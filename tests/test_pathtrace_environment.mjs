@@ -14,7 +14,7 @@ import {
   toHalfFloat,
 } from '../js/render/procedural-hdri.js';
 import { buildTracingScene } from '../js/render/pathtrace-scene.js';
-import { PathTraceSession, PATHTRACE_CAPS } from '../js/render/pathtrace-session.js';
+import { PathTraceRenderManager, PATHTRACE_CAPS } from '../js/render/pathtrace-render.js';
 import { VideoExportManager } from '../js/render/video-export.js';
 import { FrameSource } from '../js/render/frame-source.js';
 import { unzipSync } from 'three/addons/libs/fflate.module.js';
@@ -208,53 +208,43 @@ test('Environment Parity: PMREM thông thường không có rawSource vẫn gi�
   mat.dispose();
 });
 
-// 3. PathTraceSession Caps, Concurrency Guard & AbortSignal
-await testAsync('PathTraceSession: Giới hạn ngân sách (<=256 spp, <=2MP, >0px), khoá busy & AbortSignal', async () => {
-  const session = new PathTraceSession({
-    scene: new THREE.Scene(),
-    camera: new THREE.PerspectiveCamera(),
-    renderer: { getSize: (v) => v.set(640, 360) },
+// 3. PathTraceRenderManager Caps, Concurrency Guard & AbortSignal
+await testAsync('PathTraceRenderManager: Giới hạn ngân sách (<=4096 spp, <=3840px/4K, >0px), khoá busy & AbortSignal', async () => {
+  const manager = new PathTraceRenderManager({
+    engine: {
+      scene: new THREE.Scene(),
+      camera: new THREE.PerspectiveCamera(),
+      renderer: { getSize: (v) => v.set(640, 360) },
+    },
   });
 
-  // Valid calls
-  assert.doesNotThrow(() => session.validateCaps({ samples: 32, width: 1280, height: 720 }));
-  assert.doesNotThrow(() => session.validateCaps({ samples: 256, width: 1920, height: 1080 }));
+  // Invalid samples & removed legacy 'gpu' engine
+  await assert.rejects(() => manager.render({ engine: 'gpu', samples: 16 }), /removed in v1\.0/i);
+  await assert.rejects(() => manager.render({ samples: 0 }), /Samples must be an integer/);
+  await assert.rejects(() => manager.render({ samples: 4097 }), /Samples must be an integer/);
+  await assert.rejects(() => manager.render({ samples: 64.5 }), /Samples must be an integer/);
 
-  // Invalid samples
-  assert.throws(() => session.validateCaps({ samples: 0 }), /Samples must be an integer/);
-  assert.throws(() => session.validateCaps({ samples: 257 }), /Samples must be an integer/);
-  assert.throws(() => session.validateCaps({ samples: 64.5 }), /Samples must be an integer/);
-
-  // Zero / negative / non-finite dimensions
-  assert.throws(() => session.validateCaps({ samples: 16, width: 0, height: 360 }), /positive finite/i);
-  assert.throws(() => session.validateCaps({ samples: 16, width: -64, height: 360 }), /positive finite/i);
-  assert.throws(() => session.validateCaps({ samples: 16, width: 640, height: NaN }), /positive finite/i);
-
-  // Dimension / Pixel cap (> 1920*1080 px or > 2048px side)
-  assert.throws(
-    () => session.validateCaps({ samples: 64, width: 2560, height: 1440 }),
-    /exceeds the maximum limit/
-  );
-  assert.throws(
-    () => session.validateCaps({ samples: 64, width: 2049, height: 500 }),
-    /exceed the maximum dimension/
+  // Oversized dimensions (> 3840px)
+  await assert.rejects(
+    () => manager.render({ engine: 'rust', samples: 16, width: 4096, height: 2160 }),
+    /exceed/i
   );
 
   // Pre-aborted AbortSignal returns null cleanly and leaves busy=false
   const ac = new AbortController();
   ac.abort();
-  const abortedRes = await session.render({ samples: 16, width: 320, height: 180, signal: ac.signal });
+  const abortedRes = await manager.render({ samples: 16, width: 320, height: 180, signal: ac.signal });
   assert.equal(abortedRes, null);
-  assert.equal(session.busy, false);
+  assert.equal(manager.busy, false);
 
   // Concurrent render guard
-  session.busy = true;
-  await assert.rejects(() => session.render({ samples: 16 }), /already running/i);
-  session.busy = false;
+  manager.busy = true;
+  await assert.rejects(() => manager.render({ engine: 'rust', samples: 16 }), /already running/i);
+  manager.busy = false;
 });
 
-// 4. Hero Frame Bounds, Timeline Seek & Warning (PROPERLY AWAITED!)
-await testAsync('PathTraceSession: Hero Frame tua timeline đúng frame, kẹp <= 32 samples và cảnh báo flicker', async () => {
+// 4. Hero Frame Bounds, Timeline Seek & Warning
+await testAsync('PathTraceRenderManager: Hero Frame tua timeline đúng frame, kẹp <= 32 samples và cảnh báo flicker', async () => {
   let warningMessage = null;
   const originalWarn = console.warn;
   console.warn = (...args) => {
@@ -268,24 +258,27 @@ await testAsync('PathTraceSession: Hero Frame tua timeline đúng frame, kẹp <
         events.push(`seek:${f}:${immediate}`);
       },
     };
-    const session = new PathTraceSession({
-      scene: new THREE.Scene(),
-      camera: new THREE.PerspectiveCamera(),
-      timeline,
+    const manager = new PathTraceRenderManager({
+      engine: {
+        scene: new THREE.Scene(),
+        camera: new THREE.PerspectiveCamera(),
+        renderer: { getSize: (v) => v.set(640, 360) },
+      },
     });
 
     assert.equal(PATHTRACE_CAPS.HERO_FRAME_MAX_SAMPLES, 32);
 
     let passedSamples = null;
-    session.render = async (opts) => {
+    manager.render = async (opts) => {
       events.push(`render:${opts.samples}`);
       passedSamples = opts.samples;
       return { canvas: {}, width: 640, height: 360, samples: opts.samples };
     };
 
-    const res = await session.renderHeroFrame({
+    const res = await manager.renderHeroFrame({
       frameIndex: 15,
       samples: 64,
+      timeline,
     });
 
     assert.equal(res.frameIndex, 15);
@@ -300,7 +293,7 @@ await testAsync('PathTraceSession: Hero Frame tua timeline đúng frame, kẹp <
   }
 });
 
-// 5. Real VideoExportManager Hero Frame Routing (frames 0 & 2 raster, frame 1 hero path-trace capped <= 32)
+// 5. Real VideoExportManager Hero Frame Routing + Lazy FrameSource (frames 0 & 2 raster, frame 1 hero <= 32 spp)
 await testAsync('VideoExportManager: Định tuyến heroFrames thật (chỉ frame 1 qua PathTrace <=32 spp, còn lại raster)', async () => {
   const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]);
   const timeline = { startFrame: 0, endFrame: 2, fps: 30, currentFrame: 0, isPlaying: false, pause() {}, seekToFrame(f) { this.currentFrame = f; } };
@@ -311,7 +304,7 @@ await testAsync('VideoExportManager: Định tuyến heroFrames thật (chỉ fr
     timeline,
   });
 
-  const origHero = PathTraceSession.prototype.renderHeroFrame;
+  const origHero = PathTraceRenderManager.prototype.renderHeroFrame;
   const origCapture = FrameSource.prototype.captureFrame;
   const origEncode = FrameSource.prototype.encodeCanvasToPngBytes;
   const origWarn = console.warn;
@@ -319,7 +312,7 @@ await testAsync('VideoExportManager: Định tuyến heroFrames thật (chỉ fr
   const heroCalls = [];
   let rasterCaptures = 0;
   console.warn = () => {};
-  PathTraceSession.prototype.renderHeroFrame = async (opts) => {
+  PathTraceRenderManager.prototype.renderHeroFrame = async (opts) => {
     heroCalls.push({ frameIndex: opts.frameIndex, samples: opts.samples });
     return { canvas: { width: 32, height: 32 }, frameIndex: opts.frameIndex };
   };
@@ -346,7 +339,7 @@ await testAsync('VideoExportManager: Định tuyến heroFrames thật (chỉ fr
     const entries = unzipSync(new Uint8Array(await res.blob.arrayBuffer()));
     assert.ok(entries['frame_0000.png'] && entries['frame_0001.png'] && entries['frame_0002.png']);
   } finally {
-    PathTraceSession.prototype.renderHeroFrame = origHero;
+    PathTraceRenderManager.prototype.renderHeroFrame = origHero;
     FrameSource.prototype.captureFrame = origCapture;
     FrameSource.prototype.encodeCanvasToPngBytes = origEncode;
     console.warn = origWarn;

@@ -1,0 +1,11 @@
+{
+  "harness2-obsidian-bootstrap": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ../scripts/harness_session_start.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

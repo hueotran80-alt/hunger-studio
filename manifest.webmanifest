@@ -1,0 +1,56 @@
+{
+  "name": "Hunger 3D Studio",
+  "short_name": "Hunger 3D",
+  "description": "Browser-native 3D modeling, parametric CAD, rigging, AI video-to-3D mocap, and WebGPU Cycles path tracing.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#181a1e",
+  "theme_color": "#d97706",
+  "icons": [
+    {
+      "src": "/assets/brand/hunger-logo-64.png",
+      "sizes": "64x64",
+      "type": "image/png"
+    },
+    {
+      "src": "/assets/brand/hunger-logo-128.png",
+      "sizes": "128x128",
+      "type": "image/png"
+    },
+    {
+      "src": "/assets/brand/hunger-logo-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Open 3D Studio",
+      "short_name": "3D Studio",
+      "description": "Launch the full browser-native 3D modeling and WebGPU path-tracing studio.",
+      "url": "/",
+      "icons": [
+        {
+          "src": "/assets/brand/hunger-logo-128.png",
+          "sizes": "128x128",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Open Hunger Motion",
+      "short_name": "Motion",
+      "description": "Convert video to 3D character animation directly in your browser.",
+      "url": "/motion",
+      "icons": [
+        {
+          "src": "/assets/brand/hunger-logo-128.png",
+          "sizes": "128x128",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

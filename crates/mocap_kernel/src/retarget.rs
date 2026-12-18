@@ -1191,9 +1191,9 @@ pub fn retarget_humanoid_ext(
     // ---- 7. BLENDER F-CURVE CLEANUP: HEMISPHERE + SPIKE DESPIKE + DT-AWARE ZERO-PHASE SLERP ----
     let dt = 1.0 / cfg.fps.max(1.0);
     let s = cfg.smoothness.clamp(0.0, 0.99);
-    let cutoff_hz = 22.0 - s * 17.5;
+    let fc = 18.0f32 * (2.5f32 / 18.0f32).powf(s.clamp(0.0, 1.0));
     let alpha = if s > 1e-4 {
-        (1.0 - (-cutoff_hz * dt).exp()).clamp(0.05, 1.0)
+        (1.0 - (-2.0 * std::f32::consts::PI * fc * dt).exp()).clamp(0.05, 0.99)
     } else {
         1.0
     };

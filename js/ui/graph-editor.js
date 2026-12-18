@@ -289,6 +289,7 @@ export class GraphEditorUI {
     const cmd = {
       name: description,
       description,
+      domain: 'timeline',
       execute: () => {
         tl.restoreTrackSnapshot(object, afterSnap);
         this._notifySceneUpdated();
@@ -300,11 +301,11 @@ export class GraphEditorUI {
         this.render();
       }
     };
-    if (typeof this.sceneManager?.recordExecutedCommand === 'function') {
-      this.sceneManager.recordExecutedCommand(cmd);
-    } else if (Array.isArray(this.sceneManager?.undoStack)) {
-      this.sceneManager.undoStack.push(cmd);
-      if (Array.isArray(this.sceneManager.redoStack)) this.sceneManager.redoStack.length = 0;
+    const sm = this.sceneManager;
+    if (typeof sm?.recordExecutedCommand === 'function') {
+      sm.recordExecutedCommand(cmd);
+    } else if (typeof sm?.executeCommand === 'function') {
+      sm.executeCommand(cmd);
     }
   }
 
@@ -1008,7 +1009,9 @@ export class GraphEditorUI {
     if (!this._dragState) return;
     const st = this._dragState;
     this._dragState = null;
-    this.canvas?.releasePointerCapture?.(e.pointerId);
+    try {
+      this.canvas?.releasePointerCapture?.(e.pointerId);
+    } catch (_) { /* pointer may not be captured */ }
 
     if (st.mode === 'handle' && st.target) {
       this._recordTrackUndo('Edit Bezier Handle', st.target, st.beforeSnap);

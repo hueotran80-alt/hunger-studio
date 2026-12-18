@@ -51,6 +51,23 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+
+def _load_studio_version():
+    """Read package.json version as single source of truth, falling back to the bundled release."""
+    pkg_path = os.path.join(BASE_DIR, 'package.json')
+    try:
+        with open(pkg_path, 'r', encoding='utf-8') as f:
+            ver = str(json.load(f).get('version') or '').strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return '0.9.0-beta.2'
+
+
+_STUDIO_VERSION = _load_studio_version()
+_TELEMETRY_RELEASE = f'hunger-motion@{_STUDIO_VERSION}'
+
 # Fix Windows stdout encoding
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -86,8 +103,6 @@ except ImportError:
         flush=True,
     )
     sys.exit(1)
-
-mocap_engine = None
 
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY_EVENTS = deque(maxlen=500)
@@ -133,7 +148,7 @@ def _record_feedback_item(payload, user_agent=''):
             'id': _FEEDBACK_SEQ,
             'ts': str(payload.get('ts') or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))[:40],
             'sessionId': str(payload.get('sessionId') or '')[:64],
-            'release': str(payload.get('release') or 'hunger-motion@0.9.0-beta.2')[:64],
+            'release': str(payload.get('release') or _TELEMETRY_RELEASE)[:64],
             'environment': 'development',
             'workspace': str(payload.get('workspace') or 'unknown')[:32],
             'templateId': str(payload.get('templateId') or '')[:48] or None,
@@ -166,7 +181,7 @@ def _check_telemetry_admin_header(headers):
     import hmac
     expected = (os.environ.get('TELEMETRY_ADMIN_TOKEN') or '').strip()
     if not expected:
-        return True
+        return False
     provided = (headers.get('X-Telemetry-Admin-Token') or '').strip()
     if not provided:
         auth = (headers.get('Authorization') or '').strip()
@@ -192,7 +207,7 @@ def _record_telemetry_events(events, batch_session_id=''):
                 'name': str(ev.get('name') or ('error_captured' if kind == 'error' else 'unknown'))[:64],
                 'ts': str(ev.get('ts') or '')[:40],
                 'sessionId': sid,
-                'release': str(ev.get('release') or 'hunger-motion@0.9.0-beta.2')[:64],
+                'release': str(ev.get('release') or _TELEMETRY_RELEASE)[:64],
                 'workspace': str(ev.get('workspace') or 'unknown')[:32],
                 'fatal': bool((ev.get('sentry') or {}).get('level') == 'fatal') if kind == 'error' else False,
                 'isSynthetic': is_synth,
@@ -300,69 +315,16 @@ def _telemetry_summary():
         },
         "funnel": {**funnel, "feedbackSubmitted": fb_count},
     }
-mocap_engine_error = None
-_mocap_load_attempted = False
-
-
-def ensure_mocap_engine():
-    """Nạp MediaPipe/mocap_engine ở lần dùng đầu tiên thay vì lúc khởi động.
-
-    Import này tốn ~2 s (MediaPipe + model ~29 MB) nên trì hoãn giúp server
-    lên ngay; endpoint /api/mocap/* vẫn hoạt động y như trước.
-    """
-    global mocap_engine, mocap_engine_error, _mocap_load_attempted
-    if _mocap_load_attempted:
-        return mocap_engine
-    _mocap_load_attempted = True
-    try:
-        import mocap_engine as _module
-        mocap_engine = _module
-    except Exception as e:
-        mocap_engine = None
-        mocap_engine_error = str(e)
-        print(
-            "[Server] Warning: mocap_engine not loaded: "
-            f"{e}\n"
-            "         Mocap tracking needs Python 3.11 with mediapipe + opencv:\n"
-            "         python3.11 -m venv .venv && .venv/bin/pip install mediapipe opencv-python-headless\n"
-            "         then restart with: .venv/bin/python server.py",
-            file=sys.stderr,
-            flush=True,
-        )
-    return mocap_engine
-
-hunyuan_engine_error = None
-try:
-    import hunyuan3d_engine
-except Exception as e:
-    hunyuan3d_engine = None
-    hunyuan_engine_error = str(e)
-    print(f"[Server] Warning: hunyuan3d_engine not loaded: {e}", flush=True)
-
 try:
     import blend_converter
 except Exception as e:
     blend_converter = None
     print(f"[Server] Warning: blend_converter not loaded: {e}", flush=True)
 
-cloud_error = None
-try:
-    from cloud.config import load_cloud_config
-    from cloud.errors import CloudError
-    from cloud.service import CloudService
-    CLOUD = CloudService(load_cloud_config())
-    if CLOUD.init_error:
-        print(f"[Cloud] Warning: {CLOUD.init_error}", flush=True)
-    elif CLOUD.config.enabled:
-        print(f"[Cloud] Provider: {CLOUD.config.provider} · storage {CLOUD.config.storage}", flush=True)
-except Exception as e:
-    CLOUD = None
-    class CloudError(Exception):
-        status = 500
-        def to_dict(self):
-            return {"success": False, "error": {"code": "E_CLOUD_DISABLED", "message": str(self)}}
-    cloud_error = str(e)
-    print(f"[Cloud] Warning: cloud layer not loaded: {e}", flush=True)
+# Cloud/Auth/Billing/AI SaaS runs exclusively on Cloudflare Edge (cloudflare/).
+# Local server.py serves static dev assets, WebSocket MCP bridge, /api/telemetry/*,
+# and optional local Blender .blend -> .glb conversion.
+CLOUD = None
 
 # =============================================================================
 # PATHS, LIMITS & HARDENING CONSTANTS
@@ -410,9 +372,10 @@ BLOCKED_ASSET_EXTENSIONS = frozenset((
     '.php', '.phtml', '.py', '.sh', '.bat', '.cmd', '.ps1',
 ))
 PROTECTED_ASSET_PREFIXES = ('/models/', '/agent_assets/', '/uploads/')
-SENSITIVE_TOP_DIRS = ('/cloud_data', '/cloud', '/supabase', '/scripts', '/crates', '/audit', '/temp', '/tmp')
+SENSITIVE_TOP_DIRS = ('/cloud_data', '/cloud', '/cloudflare', '/supabase', '/scripts', '/crates', '/audit', '/temp', '/tmp', '/.agents')
 SENSITIVE_EXACT_PATHS = frozenset((
     '/ai_config.json', '/cloud_config.json', '/cloud_config.example.json',
+    '/cloudflare.config.ts',
     '/server.py', '/mocap_engine.py', '/hunyuan3d_engine.py', '/blend_converter.py',
     '/studio_mcp.py', '/studio-cli.py', '/package.json', '/package-lock.json',
     '/vite.config.js', '/cargo.toml', '/cargo.lock',
@@ -463,6 +426,14 @@ CUSTOM_MIME_TYPES = {
     '.jpeg': 'image/jpeg',
     '.svg': 'image/svg+xml',
     '.webp': 'image/webp',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.md': 'text/markdown; charset=utf-8',
+    '.gz': 'application/gzip',
+    '.task': 'application/octet-stream',
+    '.xml': 'application/xml; charset=utf-8',
+    '.txt': 'text/plain; charset=utf-8',
+    '.webmanifest': 'application/manifest+json; charset=utf-8',
     '.hdr': 'image/vnd.radiance',
     '.blend.json': 'application/json; charset=utf-8',
     '.web3d': 'application/json; charset=utf-8',
@@ -1535,6 +1506,8 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         return super().send_error(code, message, explain)
 
     def guess_type(self, path):
+        if os.path.basename(path.split('?', 1)[0]) in ('LICENSE', 'NOTICE'):
+            return 'text/plain; charset=utf-8'
         for ext, mime in CUSTOM_MIME_TYPES.items():
             if path.lower().endswith(ext):
                 return mime
@@ -1553,12 +1526,15 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         self.send_header('Permissions-Policy', 'camera=(), geolocation=()')
         self.send_header('Accept-Ranges', 'bytes')
-        req_path = (getattr(self, 'path', '') or '').split('?', 1)[0]
-        if req_path == '/embed.html':
+        raw_path = getattr(self, 'path', '') or ''
+        req_path, _, req_query = raw_path.partition('?')
+        if req_path in ('/embed.html', '/embed', '/embed/'):
             # Allow embedding embed.html inside both COEP-isolated parents (Studio Share preview,
             # test suites) and external third-party websites without COOP popup/opener conflicts.
             self.send_header('Cross-Origin-Embedder-Policy', 'credentialless')
             self.send_header('Cross-Origin-Resource-Policy', 'cross-origin')
+            if not parse_qs(req_query).get('glb'):
+                self.send_header('X-Robots-Tag', 'noindex, nofollow')
         elif not req_path.startswith('/api/'):
             # Unlock SharedArrayBuffer for multi-threaded Rust WASM video/path-trace rendering
             # while allowing cross-origin textures/HDRIs via credentialless COEP.
@@ -1568,17 +1544,17 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         skip_csp = getattr(self, '_skip_default_csp', False)
         self._skip_default_csp = False
         if not skip_csp and not req_path.startswith('/api/'):
-            is_html = req_path in ('', '/') or req_path.endswith(('.html', '.htm'))
+            is_embed = req_path in ('/embed.html', '/embed', '/embed/')
+            is_html = req_path in ('', '/') or is_embed or req_path.endswith(('.html', '.htm'))
             if is_html:
                 sb_origin = ''
-                if CLOUD and CLOUD.config and CLOUD.config.supabase_url:
-                    cand = CLOUD.config.supabase_url.strip()
-                    if re.match(r'^https?://[A-Za-z0-9.-]+(?::\d+)?$', cand):
-                        sb_origin += ' ' + cand
+                sb_env = (os.environ.get('SUPABASE_URL') or '').strip().rstrip('/')
+                if sb_env and re.match(r'^https?://[A-Za-z0-9.-]+(?::\d+)?$', sb_env):
+                    sb_origin += ' ' + sb_env
                 r2_cdn = (os.environ.get('STUDIO_R2_PUBLIC_URL') or '').strip().rstrip('/')
                 if r2_cdn and re.match(r'^https://[A-Za-z0-9.-]+(?::\d+)?$', r2_cdn):
                     sb_origin += ' ' + r2_cdn
-                if req_path == '/embed.html':
+                if is_embed:
                     csp = (
                         "default-src 'self'; "
                         "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
@@ -1727,6 +1703,33 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         ctype = self.guess_type(fs_path)
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
         cache_ctrl = _static_cache_control(req_path)
+
+        public_origin = (os.environ.get('STUDIO_PUBLIC_ORIGIN') or '').strip().rstrip('/')
+        if (
+            public_origin
+            and public_origin != 'https://hunger.id.vn'
+            and (req_path in ('/robots.txt', '/sitemap.xml') or req_path.endswith(('.html', '.htm')))
+            and st.st_size <= 2 * 1024 * 1024
+        ):
+            try:
+                with open(fs_path, 'rb') as f:
+                    raw_bytes = f.read()
+                rewritten = raw_bytes.replace(b'https://hunger.id.vn', public_origin.encode('utf-8'))
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Cache-Control', cache_ctrl)
+                self.send_header('Content-Length', str(len(rewritten)))
+                self.send_header('Last-Modified', self.date_time_string(st.st_mtime))
+                self._skip_default_cache = True
+                self.end_headers()
+                if not head_only and rewritten:
+                    _write_all_resilient(self.wfile, rewritten)
+                return True
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return True
+            except OSError:
+                return False
 
         if _etag_matches(self.headers.get('If-None-Match'), etag):
             self.send_response(304)
@@ -1912,8 +1915,6 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             and not STUDIO_TOKEN
             and trusted_proxy
             and not self._loopback_name(host_name)
-            and CLOUD is not None
-            and CLOUD.config.enabled
             and (self.path.split('?', 1)[0] != '/api/config')
         ):
             raise AgentRequestError(
@@ -2173,113 +2174,23 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             raise AgentRequestError('E_INVALID_ARG', 'Request body must be a JSON object.', 400)
         return data
 
-    def _handle_cloud_ai_chat(self):
-        if CLOUD is None or not CLOUD.config.enabled:
-            return self._send_json(503, {"success": False, "error": {
-                "code": "E_CLOUD_DISABLED",
-                "message": "Cloud chưa được cấu hình.",
-                "hint": "Tạo cloud_config.json từ cloud_config.example.json.",
-            }})
-        try:
-            user = CLOUD.authenticate_request(dict(self.headers.items()), method='POST')
-        except Exception as err:
-            if isinstance(err, CloudError) or (hasattr(err, 'status') and callable(getattr(err, 'to_dict', None))):
-                return self._send_json(int(err.status), err.to_dict())
-            raise
-
-        if not self._enforce_rate_limit('ai_chat', 'STUDIO_RL_AI_CHAT_PER_MIN', 30):
-            return
-
-        body = self._read_json_body(MAX_JSON_BODY_BYTES)
-        byok_key = str(self.headers.get('X-AI-Provider-Key') or '').strip()
-        ai_cost = 0 if byok_key else int(CLOUD.config.costs.get('ai_chat', 0))
-        charge_key = ''
-        model_ref = str(body.get('model') or 'ai').strip()[:80]
-        try:
-            if ai_cost > 0:
-                charge_key = f"ai_chat:{uuid.uuid4().hex}"
-                remaining = CLOUD.store.charge(
-                    user['id'], ai_cost, 'ai_chat', model_ref, idempotency_key=charge_key
-                )
-            else:
-                remaining = CLOUD.store.balance(user['id'])
-        except Exception as err:
-            if isinstance(err, CloudError) or (hasattr(err, 'status') and callable(getattr(err, 'to_dict', None))):
-                return self._send_json(int(err.status), err.to_dict())
-            raise
-
-        ok, status_code, payload_dict = self._execute_ai_proxy(body, byok_key=byok_key)
-        if not ok:
-            if ai_cost > 0 and charge_key:
-                try:
-                    CLOUD.store.credit(
-                        user['id'], ai_cost, 'refund', model_ref, idempotency_key=f'refund:{charge_key}'
-                    )
-                except Exception:
-                    pass
-            return self._send_json(status_code, payload_dict)
-
-        if isinstance(payload_dict, dict):
-            payload_dict['cloudCredits'] = remaining
-        return self._send_json(200, payload_dict)
-
     def _handle_cloud(self, method, path):
         try:
             self._api_guard(check_token=False)
         except AgentRequestError as error:
             return self._send_json(error.status, {"success": False, "error": str(error)})
 
-        if method == 'POST' and path == '/api/cloud/ai/chat':
-            return self._handle_cloud_ai_chat()
-
-        if CLOUD is None:
-            if path == '/api/cloud/status':
-                return self._send_json(200, {
-                    "success": True, "enabled": False, "provider": "disabled",
-                    "error": cloud_error or "Cloud layer unavailable.",
-                })
-            return self._send_json(503, {"success": False, "error": {
-                "code": "E_CLOUD_DISABLED",
-                "message": "Cloud chưa được cấu hình.",
-                "hint": "Tạo cloud_config.json từ cloud_config.example.json.",
-            }})
-
-        raw_body = b''
-        if method == 'POST':
-            try:
-                raw_body = self._read_raw_body(CLOUD.max_body_bytes(path))
-            except AgentRequestError as error:
-                return self._send_json(error.status, {"success": False, "error": str(error)})
-
-        query = self.path.split('?', 1)[1] if '?' in self.path else ''
-        status, out_headers, payload = CLOUD.handle(
-            method, path, query, dict(self.headers.items()), raw_body,
-            client_ip=self._client_ip(),
-        )
-        ctype = str(out_headers.get('Content-Type', '') or '').lower()
-        already_encoded = any(k.lower() == 'content-encoding' for k in out_headers)
-        use_gzip = (
-            payload and len(payload) >= 1024 and not already_encoded
-            and 'application/json' in ctype and _accepts_gzip(self.headers)
-        )
-        if use_gzip:
-            compressed = gzip.compress(payload, compresslevel=5)
-            if len(compressed) < len(payload):
-                payload = compressed
-            else:
-                use_gzip = False
-        self.send_response(status)
-        for key, value in out_headers.items():
-            self.send_header(key, value)
-            if key.lower() == 'cache-control':
-                self._skip_default_cache = True
-        if use_gzip:
-            self.send_header('Content-Encoding', 'gzip')
-            self.send_header('Vary', 'Accept-Encoding')
-        self.send_header('Content-Length', str(len(payload)))
-        self.end_headers()
-        if self.command != 'HEAD' and payload:
-            _write_all_resilient(self.wfile, payload)
+        if method == 'GET' and path == '/api/cloud/status':
+            return self._send_json(200, {
+                "success": True,
+                "enabled": False,
+                "provider": "cloudflare-edge",
+                "hint": "Cloud/Auth/Billing runs exclusively on Cloudflare Edge Worker.",
+            })
+        return self._send_json(503, {"success": False, "error": {
+            "code": "E_CLOUD_EDGE_ONLY",
+            "message": "Cloud/Auth/Billing endpoints run exclusively on Cloudflare Edge (cloudflare/).",
+        }})
 
     @staticmethod
     def _num(body, key, default, minimum=None, maximum=None, integer=False):
@@ -2312,7 +2223,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 "ok": True,
                 "status": "healthy",
                 "service": "hunger-studio",
-                "release": "hunger-motion@0.9.0-beta.2",
+                "release": _TELEMETRY_RELEASE,
                 "cloudEnabled": bool(CLOUD and CLOUD.config.enabled),
                 "telemetry": True,
                 "dist": os.path.basename(os.path.abspath(self.directory)) == 'dist',
@@ -2320,17 +2231,27 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         if path in ('/motion', '/motion/', '/landing', '/landing/'):
             self.path = '/motion.html'
+            if self._serve_cached_static(head_only=False):
+                return
             return super().do_GET()
 
         if path == '/api/telemetry/summary':
+            try:
+                self._api_guard(check_token=False)
+            except AgentRequestError as error:
+                return self._send_json(error.status, {"ok": False, "error": str(error)})
             if not _check_telemetry_admin_header(self.headers):
                 return self._send_json(401, {"ok": False, "error": "Telemetry admin token required."})
             return self._send_json(200, _telemetry_summary())
 
         if path == '/api/telemetry/feedback':
+            try:
+                self._api_guard(check_token=False)
+            except AgentRequestError as error:
+                return self._send_json(error.status, {"ok": False, "error": str(error)})
             if not _check_telemetry_admin_header(self.headers):
                 return self._send_json(401, {"ok": False, "error": "Telemetry admin token required."})
-            qs = parse_qs(urlparse(self.path).query)
+            qs = parse_qs(urlsplit(self.path).query)
             limit = int((qs.get('limit') or ['50'])[0]) if str((qs.get('limit') or ['50'])[0]).isdigit() else 50
             category = (qs.get('category') or [''])[0]
             return self._send_json(200, _list_feedback_items(limit=limit, category=category))
@@ -2390,7 +2311,6 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         # REST API: Status
         if path == '/api/status':
-            cloud = CLOUD.status() if CLOUD else {"enabled": False, "error": cloud_error}
             return self._send_json(200, {
                 "success": True,
                 "server": "Web Blender Studio 2.0",
@@ -2399,9 +2319,9 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 "httpPort": getattr(self.server, "server_port", 8080),
                 "provider": bridge_hub.config.get("provider", "offline"),
                 "cloud": {
-                    "enabled": bool(cloud.get("enabled")),
-                    "provider": cloud.get("provider"),
-                    "storage": cloud.get("storage"),
+                    "enabled": False,
+                    "provider": "cloudflare-edge",
+                    "storage": "r2",
                 },
             })
 
@@ -2414,79 +2334,41 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             res = bridge_hub.send_and_wait({"action": "get_scene"})
             return self._send_json(200 if res.get("success") else 503, res)
 
-        # REST API: Mocap engine health (used by the Mocap panel)
+        # REST API: Browser-WASM Mocap health/progress/samples (Zero-Server-GPU)
         if path == '/api/mocap/health':
-            _mocap_module = ensure_mocap_engine()
-            engine = getattr(_mocap_module, 'mocap_engine', None) if _mocap_module else None
-            available = bool(_mocap_module and getattr(_mocap_module, 'MEDIAPIPE_AVAILABLE', False))
-            model = getattr(engine, 'model_path', '') if engine else ''
             return self._send_json(200, {
                 "success": True,
-                "available": available,
-                "model": os.path.basename(model) if model else "",
-                "error": None if available else (mocap_engine_error or "mediapipe/opencv not installed"),
-                "hint": "Chạy server bằng .venv Python 3.11: .venv/bin/python server.py (đã cài mediapipe + opencv-python-headless)."
+                "available": False,
+                "browserWasm": True,
+                "model": "pose_landmarker_full.task",
+                "error": None,
+                "hint": "Video-to-3D Mocap runs 100% client-side in MediaPipe WASM + Rust mocap_kernel.wasm.",
             })
 
-        # REST API: Mocap live tracking progress
         if path == '/api/mocap/progress':
-            _mocap_module = ensure_mocap_engine()
-            engine = getattr(_mocap_module, 'mocap_engine', None) if _mocap_module else None
-            prog = engine.get_progress() if (engine and hasattr(engine, 'get_progress')) else {
-                "active": False, "stage": "idle", "processed": 0, "total": 0, "percent": 0.0, "fps": 0.0, "etaSec": 0.0
-            }
-            return self._send_json(200, {"success": True, **prog})
+            return self._send_json(200, {
+                "success": True, "active": False, "stage": "idle", "processed": 0,
+                "total": 0, "percent": 0.0, "fps": 0.0, "etaSec": 0.0,
+            })
 
-        # REST API: Available Mocap Sample & Uploaded Videos
         if path == '/api/mocap/samples':
             samples = [
                 {"id": "shuffle", "name": "Shuffle Dance (shuffle_dance.mp4)", "file": "models/shuffle_dance.mp4", "desc": "Full-body shuffle dance routine (20s)"},
                 {"id": "guitarist", "name": "Guitarist Motion (sample_human_motion.webm)", "file": "models/sample_human_motion.webm", "desc": "Upper body & guitar strumming motion (56s)"},
                 {"id": "aerobics", "name": "Aerobics Workout (aerobics_exercise.webm)", "file": "models/aerobics_exercise.webm", "desc": "Full-body fitness squats and jumps (12s)"},
-
             ]
-            models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-            if os.path.isdir(models_dir):
-                known = {s["file"] for s in samples}
-                for fn in sorted(os.listdir(models_dir)):
-                    if fn.lower().endswith((".mp4", ".webm", ".mov")) and f"models/{fn}" not in known:
-                        full_path = os.path.join(models_dir, fn)
-                        if not os.path.isfile(full_path):
-                            continue
-                        samples.append({
-                            "id": os.path.splitext(fn)[0],
-                            "name": f"Uploaded: {fn}",
-                            "file": f"models/{fn}",
-                            "desc": "Custom uploaded video"
-                        })
             return self._send_json(200, {"success": True, "samples": samples})
 
-        # REST API: Hunyuan3D Status & Health
+        # Image-to-3D server backend removed (100% client-side browser architecture)
         if path == '/api/hunyuan3d/status':
-            if hunyuan3d_engine:
-                status = hunyuan3d_engine.hunyuan_engine.get_status()
-                cfg = dict(status.get("config") or {})
-                token = str(cfg.pop("hfToken", "") or "")
-                cfg.pop("providerKey", None)
-                cfg.pop("endpoint", None)
-                cfg.pop("localRepoPath", None)
-                cfg.pop("colabUrl", None)
-                cfg["hfTokenConfigured"] = bool(token) or bool(cfg.get("hfTokenConfigured"))
-                status["config"] = cfg
-                return self._send_json(200, status)
-            return self._send_json(500, {"success": False, "maintenance": True, "error": "Image-to-3D engine is unavailable."})
-
-        # REST API: Hunyuan3D Reference Samples
-        if path == '/api/hunyuan3d/samples':
-            if hunyuan3d_engine:
-                return self._send_json(200, {"success": True, "samples": hunyuan3d_engine.hunyuan_engine.get_samples()})
-            return self._send_json(500, {"success": False, "error": "Hunyuan3D engine not loaded"})
-
-        # REST API: Hunyuan3D Generation Progress
-        if path == '/api/hunyuan3d/progress':
-            if hunyuan3d_engine:
-                return self._send_json(200, {"success": True, **hunyuan3d_engine.hunyuan_engine.get_progress()})
-            return self._send_json(500, {"success": False, "error": "Hunyuan3D engine not loaded"})
+            return self._send_json(200, {
+                "success": True,
+                "engineReady": False,
+                "mode": "maintenance",
+                "message": "Local Python Image-to-3D engine removed; all core 3D/Mocap runs in browser WASM.",
+            })
+        if path in ('/api/hunyuan3d/samples', '/api/hunyuan3d/progress'):
+            return self._send_json(200, {"success": True, "samples": [], "active": False, "progress": 0})
 
         if path == '/api/screenshot':
             res = bridge_hub.send_and_wait({"action": "screenshot"})
@@ -2504,7 +2386,6 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             })
 
         if path == '/api/tts':
-            from urllib.parse import parse_qs
             qs = parse_qs(self.path.split('?', 1)[1] if '?' in self.path else '')
             text = (qs.get('text', [''])[0] or '').strip()
             lang = (qs.get('lang', ['vi'])[0] or 'vi').strip()[:10]
@@ -2733,23 +2614,29 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         path = self.path.split('?')[0]
         if path.startswith('/api/cloud/'):
             return self._handle_cloud('POST', path)
-        self._api_guard()
-        upload_paths = ('/api/mocap/upload', '/api/hunyuan3d/upload', '/api/import/blend')
-        body = self._read_json_body(MAX_UPLOAD_BODY_BYTES if path in upload_paths else MAX_JSON_BODY_BYTES)
-
-        if path == '/api/telemetry/event':
-            events = body.get('events', []) if isinstance(body, dict) else []
-            accepted = _record_telemetry_events(events, body.get('sessionId', '') if isinstance(body, dict) else '')
-            return self._send_json(202, {
-                "ok": True,
-                "accepted": accepted,
-            })
-
-        if path == '/api/telemetry/feedback':
+        if path in ('/api/telemetry/event', '/api/telemetry/feedback'):
+            self._api_guard(check_token=False)
+            if path == '/api/telemetry/feedback':
+                if not self._enforce_rate_limit('feedback', 'STUDIO_RL_FEEDBACK_PER_MIN', 10):
+                    return
+            else:
+                if not self._enforce_rate_limit('telemetry', 'STUDIO_RL_TELEMETRY_PER_MIN', 60):
+                    return
+            body = self._read_json_body(MAX_JSON_BODY_BYTES)
+            if path == '/api/telemetry/event':
+                events = body.get('events', []) if isinstance(body, dict) else []
+                accepted = _record_telemetry_events(events, body.get('sessionId', '') if isinstance(body, dict) else '')
+                return self._send_json(202, {
+                    "ok": True,
+                    "accepted": accepted,
+                })
             item = _record_feedback_item(body if isinstance(body, dict) else {}, self.headers.get('User-Agent', ''))
             if not item:
                 return self._send_json(400, {"ok": False, "error": "Please provide at least 3 characters of feedback."})
             return self._send_json(201, {"ok": True, "id": item['id'], "persisted": True})
+        self._api_guard()
+        upload_paths = ('/api/mocap/upload', '/api/hunyuan3d/upload', '/api/import/blend')
+        body = self._read_json_body(MAX_UPLOAD_BODY_BYTES if path in upload_paths else MAX_JSON_BODY_BYTES)
 
         # REST API: Headless Blender .blend -> .glb conversion
         if path == '/api/import/blend':
@@ -2803,160 +2690,11 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 "blenderVersion": res.get("blenderVersion"),
             })
 
-        # REST API: Video Mocap Tracking
-        if path == '/api/mocap/track':
-            if not self._enforce_rate_limit('heavy', 'STUDIO_RL_HEAVY_PER_MIN', 12):
-                return
-            video_rel = body.get("videoPath", "models/sample_human_motion.webm")
-            if not isinstance(video_rel, str) or not video_rel.strip():
-                raise AgentRequestError('E_INVALID_ARG', 'videoPath must be a non-empty string.', 400)
-            video_rel_norm = video_rel.strip().replace('\\', '/')
-            if os.path.isabs(video_rel) or video_rel_norm.startswith('/') or '..' in video_rel_norm.split('/'):
-                raise AgentRequestError('E_PERMISSION', 'videoPath must stay within models/.', 403)
-            rel_inside = video_rel_norm[len('models/'):] if video_rel_norm.startswith('models/') else video_rel_norm
-            if not rel_inside or '/' in rel_inside:
-                raise AgentRequestError('E_PERMISSION', 'videoPath must reference a file directly inside models/.', 403)
-            ext = os.path.splitext(rel_inside)[1].lower()
-            if ext not in MOCAP_VIDEO_EXTENSIONS:
-                raise AgentRequestError(
-                    'E_UNSUPPORTED', 'Unsupported video extension.', 415,
-                    'Allowed: ' + ', '.join(sorted(MOCAP_VIDEO_EXTENSIONS)))
-            models_root = os.path.realpath(MODELS_DIR)
-            candidate_path = os.path.join(MODELS_DIR, rel_inside)
-            video_full = os.path.realpath(candidate_path)
-            if os.path.islink(candidate_path) or os.path.commonpath([models_root, video_full]) != models_root:
-                raise AgentRequestError('E_PERMISSION', 'Unsafe videoPath outside models/.', 403)
-            if not os.path.isfile(video_full):
-                return self._send_json(404, {"success": False, "error": f"Video file not found: models/{rel_inside}"})
-
-            _mocap_module = ensure_mocap_engine()
-            if not _mocap_module:
-                return self._send_json(500, {
-                    "success": False,
-                    "error": f"MediaPipe chưa sẵn sàng: {mocap_engine_error or 'mocap_engine không khởi tạo được'}",
-                    "hint": "Cài đặt: python3.11 -m venv .venv && .venv/bin/pip install mediapipe opencv-python-headless, sau đó chạy .venv/bin/python server.py"
-                })
-            
-            raw_max = body.get("maxFrames", 0)
-            if raw_max in (None, "", "all", "full"):
-                max_frames = 0
-            else:
-                max_frames = int(self._num(body, "maxFrames", 0, 0, 100000, integer=True))
-            frame_step = int(self._num(body, "frameStep", 1, 1, 30, integer=True))
-            min_cutoff = self._num(body, "minCutoff", 1.35, 0.01, 100.0)
-            beta = self._num(body, "beta", 0.04, 0.0, 10.0)
-            
-            if not _HEAVY_JOB_SEMAPHORE.acquire(timeout=0.05):
-                return self._send_json(
-                    503,
-                    {"success": False, "error": "Server đang xử lý video Mocap khác. Vui lòng thử lại sau ít giây."},
-                    extra_headers={"Retry-After": "5"},
-                )
-            mode_label = "FULL VIDEO" if max_frames <= 0 else f"maxFrames={max_frames}"
-            _safe_log(f"[Server Mocap] Starting pose tracking on {video_rel} ({mode_label}, frameStep={frame_step})...")
-            try:
-                res = _mocap_module.mocap_engine.process_video(
-                    video_full,
-                    max_frames=max_frames,
-                    frame_step=frame_step,
-                    min_cutoff=min_cutoff,
-                    beta=beta,
-                )
-            except Exception as e:
-                _safe_log(f"[Server Mocap] Tracking crashed: {e}")
-                return self._send_json(500, {"success": False, "error": f"Lỗi xử lý video: {e}"})
-            finally:
-                _HEAVY_JOB_SEMAPHORE.release()
-            _safe_log(f"[Server Mocap] Pose tracking completed. Success={res.get('success')}")
-            return self._send_json(200 if res.get("success") else 400, res)
-
-        # REST API: Mocap Video Upload (allowlisted video types, generated safe name)
-        if path == '/api/mocap/upload':
-            file_data = body.get("fileData", "")
-            file_name = body.get("fileName", "uploaded_mocap.webm")
-            if not isinstance(file_data, str) or not file_data:
-                raise AgentRequestError('E_INVALID_ARG', 'No fileData provided.', 400)
-            if "," in file_data:
-                file_data = file_data.split(",", 1)[1]
-            ext = os.path.splitext(str(file_name))[1].lower() or ".webm"
-            if ext not in MOCAP_VIDEO_EXTENSIONS:
-                raise AgentRequestError(
-                    'E_UNSUPPORTED', 'Unsupported video extension.', 415,
-                    'Allowed: ' + ', '.join(sorted(MOCAP_VIDEO_EXTENSIONS)))
-            try:
-                raw_bytes = base64.b64decode(file_data, validate=True)
-            except (ValueError, binascii.Error):
-                raise AgentRequestError('E_INVALID_ARG', 'fileData is not valid base64.', 400) from None
-            if len(raw_bytes) > MAX_UPLOAD_BYTES:
-                raise AgentRequestError('E_TOO_LARGE', 'Video exceeds the upload limit.', 413)
-            os.makedirs(MODELS_DIR, exist_ok=True)
-            if os.path.islink(MODELS_DIR):
-                raise AgentRequestError('E_PERMISSION', 'Unsafe asset storage directory.', 403)
-            _cleanup_old_mocap_uploads(MODELS_DIR)
-            safe_name = f"uploaded_mocap_{uuid.uuid4().hex[:12]}{ext}"
-            target_rel = f"models/{safe_name}"
-            target_full = os.path.join(MODELS_DIR, safe_name)
-            with open(target_full, "wb") as f:
-                f.write(raw_bytes)
-            _safe_log(f"[Server Mocap] Uploaded video saved to {target_rel} ({len(raw_bytes)} bytes)")
-            return self._send_json(200, {
-                "success": True, "videoPath": target_rel, "fileName": safe_name, "size": len(raw_bytes),
+        if path in ('/api/mocap/track', '/api/mocap/upload') or path.startswith('/api/hunyuan3d/'):
+            return self._send_json(410, {
+                "success": False,
+                "error": "Python mocap/Hunyuan server endpoints have been removed; Mocap runs 100% client-side in Browser WASM.",
             })
-
-        # REST API: Hunyuan3D Upload Input Image
-        if path == '/api/hunyuan3d/upload':
-            if not hunyuan3d_engine:
-                return self._send_json(500, {"success": False, "error": "Hunyuan3D engine not loaded"})
-            file_data = body.get("fileData", "")
-            file_name = body.get("fileName", "input_image.png")
-            slot = body.get("slot", None)
-            if not file_data:
-                return self._send_json(400, {"success": False, "error": "No fileData provided"})
-            try:
-                res = hunyuan3d_engine.hunyuan_engine.save_uploaded_image(file_data, file_name, slot=slot)
-                return self._send_json(200, res)
-            except ValueError as e:
-                return self._send_json(getattr(e, 'status', 415), {"success": False, "error": str(e)})
-            except Exception:
-                _safe_traceback()
-                return self._send_json(500, {"success": False, "error": "Failed to save uploaded image."})
-
-        # REST API: Hunyuan3D Synthesize 4-View Orthographics (Spatial Reasoning)
-        if path == '/api/hunyuan3d/synthesize-multiview':
-            if not hunyuan3d_engine:
-                return self._send_json(500, {"success": False, "error": "Hunyuan3D engine not loaded"})
-            image_path = body.get("imagePath", "")
-            if not image_path:
-                return self._send_json(400, {"success": False, "error": "imagePath is required"})
-            try:
-                res = hunyuan3d_engine.hunyuan_engine.reason_and_synthesize_multiview(image_path)
-                return self._send_json(200 if res.get("success") else 500, res)
-            except ValueError as e:
-                return self._send_json(getattr(e, 'status', 400), {"success": False, "error": str(e)})
-            except FileNotFoundError as e:
-                return self._send_json(404, {"success": False, "error": str(e)})
-            except Exception as e:
-                return self._send_json(500, {"success": False, "error": str(e)})
-
-        # REST API: Hunyuan3D Generate 3D Model
-        if path == '/api/hunyuan3d/generate':
-            if not hunyuan3d_engine:
-                return self._send_json(500, {"success": False, "maintenance": True, "error": "Image-to-3D engine is unavailable."})
-            image_path = body.get("imagePath", "")
-            if not image_path:
-                return self._send_json(400, {"success": False, "error": "imagePath is required"})
-            options = body.get("options", {})
-            res = hunyuan3d_engine.hunyuan_engine.start_generation(image_path, options)
-            code = 200 if res.get("success") else (503 if res.get("maintenance") else int(res.get("status") or 400))
-            return self._send_json(code, res)
-
-        # REST API: Hunyuan3D Update Config
-        if path == '/api/hunyuan3d/config':
-            if not hunyuan3d_engine:
-                return self._send_json(500, {"success": False, "error": "Image-to-3D engine is unavailable."})
-            ok = hunyuan3d_engine.hunyuan_engine.save_config(body)
-            cfg = hunyuan3d_engine.hunyuan_engine._public_config()
-            return self._send_json(200 if ok else 500, {"success": ok, "config": cfg})
 
         if path == '/api/execute':
             code = body.get("code", "")
@@ -2977,7 +2715,11 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         # REST API: Export Scene (OBJ, STL, JSON)
         if path == '/api/export':
             fmt = body.get("format", "obj")
-            res = bridge_hub.send_and_wait({"action": "export", "format": fmt})
+            payload = {"action": "export", "format": fmt}
+            for opt_key in ("compression", "webpQuality", "maxTextureSize"):
+                if opt_key in body and body[opt_key] is not None:
+                    payload[opt_key] = body[opt_key]
+            res = bridge_hub.send_and_wait(payload)
             return self._send_json(200 if res.get("success") else 500, res)
 
         # REST API: Select Object
@@ -3022,7 +2764,11 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             if not self._enforce_rate_limit('ai_chat', 'STUDIO_RL_AI_CHAT_PER_MIN', 30):
                 return
             byok_key = str(self.headers.get('X-AI-Provider-Key') or '').strip()
-            ok, status_code, payload_dict = self._execute_ai_proxy(body, byok_key=byok_key)
+            ok, status_code, payload_dict = self._execute_ai_proxy(
+                body, byok_key=byok_key, stream_response=True
+            )
+            if ok and payload_dict is None:
+                return
             if not ok and status_code == 503 and isinstance(payload_dict, dict):
                 return self._send_json(503, payload_dict, extra_headers={"Retry-After": "3"})
             return self._send_json(status_code, payload_dict)
@@ -3034,7 +2780,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         return self._send_json(404, {"success": False, "error": f"Endpoint not found: {path}"})
 
-    def _execute_ai_proxy(self, body, byok_key=''):
+    def _execute_ai_proxy(self, body, byok_key='', stream_response=False):
         if 'endpoint' in body:
             raise AgentRequestError(
                 'E_INVALID_ARG',
@@ -3049,6 +2795,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         messages = _validate_messages(body.get("messages"))
         temperature = self._num(body, "temperature", 0.35, 0.0, 2.0)
         max_tokens = int(self._num(body, "max_tokens", 12288, 256, 16384))
+        want_stream = bool(body.get("stream"))
 
         base, raw_keys, default_model = _ai_endpoint_for(provider)
         byok_clean = str(byok_key or '').strip()
@@ -3060,12 +2807,15 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         endpoint = _validated_ai_url(base)
         model = str(body.get("model") or default_model).strip()[:120] or default_model
-        payload = json.dumps({
+        req_body = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-        }).encode('utf-8')
+        }
+        if want_stream:
+            req_body["stream"] = True
+        payload = json.dumps(req_body).encode('utf-8')
 
         if not _AI_CHAT_SEMAPHORE.acquire(timeout=0.5):
             return False, 503, {
@@ -3110,17 +2860,46 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             for idx, key in enumerate(ordered_keys):
                 key_label = "BYOK" if byok_clean else f"key #{idx + 1}"
                 _safe_log(f"[AI Proxy] {provider} {key_label} -> {endpoint} (model {model})")
+                req_headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {key}",
+                    "User-Agent": "WebBlenderStudio/2.0",
+                }
+                if want_stream:
+                    req_headers["Accept"] = "text/event-stream, application/json"
                 req = urllib.request.Request(
                     endpoint,
                     data=payload,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {key}",
-                        "User-Agent": "WebBlenderStudio/2.0",
-                    },
+                    headers=req_headers,
                 )
                 try:
                     with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                        resp_headers = getattr(resp, 'headers', None)
+                        ctype = str((resp_headers.get('Content-Type') if hasattr(resp_headers, 'get') else '') or '').lower()
+                        if stream_response and want_stream and 'text/event-stream' in ctype:
+                            if not byok_clean:
+                                deprioritized.discard(key)
+                                cooldowns.pop(key, None)
+                            self.close_connection = True
+                            self._skip_default_cache = True
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                            self.send_header('Cache-Control', 'no-cache, no-store')
+                            self.send_header('X-Accel-Buffering', 'no')
+                            self.send_header('Connection', 'close')
+                            self.end_headers()
+                            try:
+                                self.wfile.flush()
+                                while True:
+                                    chunk = resp.readline(16384)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+                                pass
+                            return True, 200, None
+
                         resp_data = json.loads(resp.read().decode('utf-8'))
                     if not byok_clean:
                         deprioritized.discard(key)

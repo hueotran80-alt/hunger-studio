@@ -15,6 +15,7 @@
  */
 
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 
 // Chiều cao "thật" quy ước (mét) dùng auto-scale: asset được normalize về
 // chiều cao này khi `height` không chỉ định rõ.
@@ -126,12 +127,8 @@ export class PrefabLibrary {
     const studio = this._studio;
     if (!studio) throw new Error('PrefabLibrary not bound to studio (bindStudio())');
 
-    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
-    const loader = new GLTFLoader();
-    const gltf = await new Promise((resolve, reject) => {
-      loader.load(prefab.url, resolve, undefined, reject);
-    });
-    const template = gltf.scene || gltf.scenes[0];
+    const gltf = await withGLTFLoader((loader) => loader.loadAsync(prefab.url));
+    const { root: template } = finalizeLoadedGLTF(gltf);
     // Chuẩn hoá: luôn normalize template về naturalHeight để clone không lệch scale
     if (prefab.naturalHeight > 0) {
       const box = new studio.THREE.Box3().setFromObject(template);

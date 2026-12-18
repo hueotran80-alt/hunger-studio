@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { prefabLibrary } from './prefab-library.js';
 import * as ModifierStack from '../core/modifier-stack.js';
 import { executeModifier } from '../core/modifiers.js';
@@ -3100,43 +3101,35 @@ export class RapidStudio {
     castShadow = true,
     receiveShadow = true
   } = {}) {
-    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
-    const loader = new GLTFLoader();
     const resolvedUrl = resolveCdnAssetUrl(url);
-    return new Promise((resolve, reject) => {
-      loader.load(
-        resolvedUrl,
-        (gltf) => {
-          const root = gltf.scene || gltf.scenes[0];
-          root.name = name;
-          root.animations = Array.isArray(gltf.animations) ? gltf.animations.slice() : [];
-          root.userData.animations = root.animations;
-          root.position.set(x, y, z);
-          if (typeof scale === 'number') {
-            root.scale.set(scale, scale, scale);
-          } else if (Array.isArray(scale)) {
-            root.scale.set(scale[0], scale[1], scale[2]);
+    try {
+      const gltf = await withGLTFLoader((loader) => loader.loadAsync(resolvedUrl));
+      const { root } = finalizeLoadedGLTF(gltf);
+      root.name = name;
+      root.animations = Array.isArray(gltf.animations) ? gltf.animations.slice() : [];
+      root.userData.animations = root.animations;
+      root.position.set(x, y, z);
+      if (typeof scale === 'number') {
+        root.scale.set(scale, scale, scale);
+      } else if (Array.isArray(scale)) {
+        root.scale.set(scale[0], scale[1], scale[2]);
+      }
+      root.rotation.set(rotationX, rotationY, rotationZ);
+      root.traverse((child) => {
+        if (child.isMesh) {
+          child.castShadow = castShadow;
+          child.receiveShadow = receiveShadow;
+          if (child.material) {
+            child.material.side = this.THREE.DoubleSide;
           }
-          root.rotation.set(rotationX, rotationY, rotationZ);
-          root.traverse((child) => {
-            if (child.isMesh) {
-              child.castShadow = castShadow;
-              child.receiveShadow = receiveShadow;
-              if (child.material) {
-                child.material.side = this.THREE.DoubleSide;
-              }
-            }
-          });
-          this._register(root, name);
-          resolve(root);
-        },
-        undefined,
-        (err) => {
-          console.error('Failed to load GLTF model:', err);
-          reject(err);
         }
-      );
-    });
+      });
+      this._register(root, name);
+      return root;
+    } catch (err) {
+      console.error('Failed to load GLTF model:', err);
+      throw err;
+    }
   }
 
   /**
@@ -3746,30 +3739,64 @@ export class RapidStudio {
     bitrate = 1400000,
     fileName = 'short_video.webm',
     onFrame = null,
-    onOverlay = null
+    onOverlay = null,
+    signal = null,
+    codec = 'auto',
+    allowMediaRecorderFallback = true,
+    requireFrameExact = false,
   } = {}) {
+    const checkAbort = () => {
+      if (signal?.aborted) throw new DOMException('Director WebM recording cancelled', 'AbortError');
+    };
+    checkAbort();
     const engine = (typeof window !== 'undefined') ? (window.engine || window.studioEngine) : null;
     if (!engine || !engine.renderer || !engine.camera) {
       throw new Error('3D Engine renderer/camera not initialized');
     }
 
+    // Engine construction publishes the renderer before its backend is ready.
+    // Wait before changing camera, controls or canvas state, even for fallback.
+    if (engine._rendererReady === false) {
+      let cancelled;
+      try {
+        const pending = [engine.rendererReadyPromise];
+        if (signal) pending.push(new Promise((_, reject) => {
+          cancelled = () => reject(new DOMException('Director WebM recording cancelled', 'AbortError'));
+          signal.addEventListener('abort', cancelled, { once: true });
+        }));
+        await Promise.race(pending);
+      } finally {
+        if (cancelled) signal.removeEventListener('abort', cancelled);
+      }
+      checkAbort();
+      // Engine.init logs backend failures and resolves its promise.
+      if (!engine._rendererReady) throw new Error('Director WebM renderer initialization failed');
+    }
+
     const camera = engine.camera;
     const glCanvas = engine.renderer.domElement;
     const prevRatio = engine.renderer.getPixelRatio();
-    const prevW = glCanvas.clientWidth || 800;
-    const prevH = glCanvas.clientHeight || 600;
+    const prevW = glCanvas.clientWidth || glCanvas.width || 800;
+    const prevH = glCanvas.clientHeight || glCanvas.height || 600;
     const prevAspect = camera.aspect;
     const prevLeft = camera.left;
     const prevRight = camera.right;
-    const prevControlsEnabled = engine.controls.enabled;
+    const prevControlsEnabled = engine.controls ? engine.controls.enabled : true;
     const prevEngineRunning = Boolean(engine.isRunning);
+    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
     const rasterRenderer = engine.rasterRenderer || null;
     const helpersToHide = [engine.transformControls, engine.selectionBox].filter(Boolean);
-    let stream, recorder, blob;
+    let stream = null;
+    let recorder = null;
+    let encoder = null;
+    let blob = null;
+    let frameCount = 0;
+    let directorMeta = null;
 
     try {
       if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
-      engine.controls.enabled = false;
+      if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
+      if (engine.controls) engine.controls.enabled = false;
       engine.renderer.setPixelRatio(1);
       engine.renderer.setSize(width, height, false);
       rasterRenderer?.setSize?.(width, height, 1);
@@ -3785,56 +3812,217 @@ export class RapidStudio {
       const compCanvas = document.createElement('canvas');
       compCanvas.width = width;
       compCanvas.height = height;
-      const compCtx = compCanvas.getContext('2d');
+      const compCtx = compCanvas.getContext('2d', { willReadFrequently: true });
 
-      let mimeType = 'video/webm;codecs=vp9';
-      if (typeof MediaRecorder.isTypeSupported === 'function' && !MediaRecorder.isTypeSupported(mimeType)) {
-        mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm';
+      const drawCompositedFrame = (t) => {
+        if (typeof onFrame === 'function') onFrame(t);
+        if (rasterRenderer) {
+          rasterRenderer.renderFrame({ scene: engine.scene, camera, hideHelpers: true, helpersToHide });
+        } else {
+          engine.renderer.render(engine.scene, camera);
+        }
+        compCtx.clearRect(0, 0, width, height);
+        compCtx.drawImage(glCanvas, 0, 0, width, height);
+        if (typeof onOverlay === 'function') onOverlay(compCtx, width, height, t);
+      };
+
+      let pipeline = 'webcodecs-deterministic';
+      let encoderCodec = null;
+      let encoderMuxerCodec = null;
+      let encoderColorSpace = 'unknown';
+
+      // Prefer deterministic WebCodecs + Rust BT.709 I420 pipeline (exact frame count/PTS, zero dropped frames)
+      const safeFps = Math.max(1, Number(fps) || 30);
+      const totalFrames = Math.max(2, Math.round(duration * safeFps));
+      const frameDurationUs = Math.max(1, Math.round(1_000_000 / safeFps));
+      const hasWebCodecs = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
+      if (hasWebCodecs) {
+        try {
+          const [{ VideoEncoderClient, BT709_VIDEO_COLOR_SPACE }, { initVideoKernel, rgbaToYuv420pBt709 }] = await Promise.all([
+            import('../render/video-encoder.js'),
+            import('../render/video-kernel-bridge.js'),
+          ]);
+          await initVideoKernel();
+          encoder = new VideoEncoderClient({
+            width,
+            height,
+            fps: safeFps,
+            bitrate,
+            format: 'webm',
+            videoCodec: codec,
+            keyframeInterval: Math.max(1, Math.min(safeFps, totalFrames)),
+          });
+          await encoder.init();
+          if (encoder.canEncode()) {
+            const yuvSize = (width * height) + 2 * ((width + 1) >> 1) * ((height + 1) >> 1);
+            const yuvBuf = new Uint8Array(yuvSize);
+            for (let i = 0; i < totalFrames; i++) {
+              checkAbort();
+              const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
+              drawCompositedFrame(t);
+              const img = compCtx.getImageData(0, 0, width, height);
+              const packed = rgbaToYuv420pBt709(img.data, width, height, yuvBuf);
+              const timestampUs = Math.round((i * 1_000_000) / safeFps);
+              const vf = new VideoFrame(packed.contiguous, {
+                format: 'I420',
+                codedWidth: width,
+                codedHeight: height,
+                timestamp: timestampUs,
+                duration: frameDurationUs,
+                colorSpace: BT709_VIDEO_COLOR_SPACE,
+              });
+              await encoder.addFrame(vf, i, timestampUs);
+              frameCount += 1;
+              if ((i & 3) === 3) await new Promise((r) => setTimeout(r, 0));
+            }
+            checkAbort();
+            blob = await encoder.finalize({ requireFrames: true });
+            encoderCodec = encoder.activeVideoCodec || null;
+            encoderMuxerCodec = encoder.muxerCodec || null;
+            encoderColorSpace = encoder.colorSpace || 'unknown';
+          } else {
+            const capMsg = encoder.error?.message || `WebCodecs WebM (${codec}) unsupported`;
+            encoder.dispose();
+            encoder = null;
+            if (String(codec).toLowerCase() !== 'auto' || !allowMediaRecorderFallback || requireFrameExact) {
+              const err = new Error(capMsg);
+              err.code = 'ENCODER_UNSUPPORTED';
+              throw err;
+            }
+          }
+        } catch (wcErr) {
+          try { encoder?.dispose(); } catch (_) {}
+          encoder = null;
+          throw wcErr;
+        }
+      } else if (!allowMediaRecorderFallback || requireFrameExact) {
+        const err = new Error('WebCodecs unavailable and exact/non-degraded Director WebM was requested');
+        err.code = 'ENCODER_UNSUPPORTED';
+        throw err;
       }
 
-      stream = compCanvas.captureStream(fps);
-      const chunks = [];
-      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate });
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunks.push(e.data);
-      };
-      const donePromise = new Promise((resolve, reject) => {
-        recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
-        recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
-      });
-
-      recorder.start(200);
-      const startWall = performance.now();
-      await new Promise((resolve, reject) => {
-        const step = () => {
-          try {
-            const elapsed = (performance.now() - startWall) / 1000;
-            const t = Math.min(duration, elapsed);
-            if (typeof onFrame === 'function') onFrame(t);
-            if (rasterRenderer) {
-              rasterRenderer.renderFrame({ scene: engine.scene, camera, hideHelpers: true, helpersToHide });
-            } else {
-              engine.renderer.render(engine.scene, camera);
-            }
-            compCtx.clearRect(0, 0, width, height);
-            compCtx.drawImage(glCanvas, 0, 0, width, height);
-            if (typeof onOverlay === 'function') onOverlay(compCtx, width, height, t);
-            if (elapsed >= duration) resolve();
-            else requestAnimationFrame(step);
-          } catch (error) {
-            reject(error);
-          }
+      if (!blob) {
+        pipeline = 'mediarecorder-fallback';
+        if (typeof MediaRecorder === 'undefined') {
+          throw new Error('Neither WebCodecs nor MediaRecorder is available');
+        }
+        const prefCodec = String(codec || 'auto').trim().toLowerCase();
+        const mimeCandidates = prefCodec === 'vp8'
+          ? ['video/webm;codecs=vp8']
+          : (prefCodec === 'vp9' ? ['video/webm;codecs=vp9'] : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']);
+        let mimeType = '';
+        if (typeof MediaRecorder.isTypeSupported === 'function') {
+          mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+        } else {
+          mimeType = mimeCandidates[0];
+        }
+        if (!mimeType) {
+          throw new Error(`MediaRecorder does not support requested codec "${codec}"`);
+        }
+        // Prime backing pixels before captureStream(0) so cold-start MediaRecorder encodes initial keyframe
+        drawCompositedFrame(0);
+        const canManualCapture = typeof compCanvas.captureStream === 'function';
+        stream = canManualCapture ? compCanvas.captureStream(0) : glCanvas.captureStream(safeFps);
+        const videoTrack = stream.getVideoTracks()[0] || null;
+        const chunks = [];
+        recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate });
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunks.push(e.data);
         };
-        requestAnimationFrame(step);
-      });
+        let started = false;
+        recorder.onstart = () => { started = true; };
+        const donePromise = new Promise((resolve, reject) => {
+          recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
+          recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
+        });
+        donePromise.catch(() => {}); // May reject during startup, before the final await.
+        recorder.start(100);
+        // Some browsers defer onstart until the first captured frame. Request it
+        // before advancing the scene clock. Repaint pixels without replaying onFrame.
+        const primeDeadline = performance.now() + 3000;
+        const repaint = () => {
+          videoTrack?.requestFrame?.();
+          compCtx.save();
+          compCtx.globalCompositeOperation = 'copy';
+          compCtx.drawImage(compCanvas, 0, 0);
+          compCtx.restore();
+        };
+        let nextPrime = 0;
+        while (!started && recorder.state === 'recording') {
+          checkAbort();
+          if (performance.now() >= primeDeadline) throw new Error('MediaRecorder failed to start capture');
+          if (performance.now() >= nextPrime) {
+            repaint();
+            nextPrime = performance.now() + 250;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+        const frameIntervalMs = Math.max(16, Math.round(1000 / safeFps));
+        for (let i = 0; i < totalFrames; i++) {
+          checkAbort();
+          const t = i === totalFrames - 1 ? duration : Math.min(duration, i / safeFps);
+          if (i !== 0) drawCompositedFrame(t);
+          if (i !== 0 && typeof videoTrack?.requestFrame === 'function') {
+            try { videoTrack.requestFrame(); } catch (_) {}
+          }
+          frameCount += 1;
+          await new Promise((r) => setTimeout(r, frameIntervalMs));
+        }
+        const flushDeadline = performance.now() + 2000;
+        while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline && !signal?.aborted) {
+          repaint();
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        checkAbort();
+        if (recorder.state === 'recording') {
+          recorder.stop();
+        }
+        let stopTimer = null;
+        blob = await Promise.race([
+          donePromise,
+          new Promise((_, reject) => {
+            stopTimer = setTimeout(() => reject(new Error('MediaRecorder stop timed out')), 5000);
+          }),
+        ]).finally(() => {
+          if (stopTimer !== null) clearTimeout(stopTimer);
+        });
+        encoderCodec = recorder.mimeType || mimeType;
+      }
 
-      await new Promise((r) => setTimeout(r, 200));
-      if (recorder.state !== 'inactive') recorder.stop();
-      blob = await donePromise;
+      checkAbort();
+      if (!blob || blob.size < 256) {
+        throw new Error(`recordDirectorWebM produced an empty/invalid WebM blob (${blob?.size || 0} bytes, submitted=${frameCount})`);
+      }
+
+      const { inspectWebMBuffer } = await import('../render/webm-muxer.js');
+      const inspected = inspectWebMBuffer(new Uint8Array(await blob.arrayBuffer()));
+      if (!inspected.valid || inspected.videoFrameCount <= 0) {
+        throw new Error(`recordDirectorWebM produced invalid WebM container (valid=${inspected.valid}, decodedBlocks=${inspected.videoFrameCount}, size=${blob.size})`);
+      }
+      if (requireFrameExact && inspected.videoFrameCount < totalFrames) {
+        throw new Error(`Director WebM dropped frames (${inspected.videoFrameCount}/${totalFrames} encoded blocks)`);
+      }
+
+      directorMeta = {
+        pipeline,
+        degraded: pipeline !== 'webcodecs-deterministic',
+        frameExact: pipeline === 'webcodecs-deterministic' && inspected.videoFrameCount === totalFrames,
+        encodedFrames: inspected.videoFrameCount,
+        submittedFrames: frameCount,
+        expectedFrames: totalFrames,
+        droppedFrames: Math.max(0, totalFrames - inspected.videoFrameCount),
+        codec: inspected.codecId || encoderCodec,
+        muxerCodec: inspected.codecId || encoderMuxerCodec,
+        colorSpace: pipeline === 'webcodecs-deterministic'
+          ? encoderColorSpace
+          : (inspected.isBt709 ? 'bt709' : 'unknown'),
+      };
     } finally {
-      if (recorder && recorder.state !== 'inactive') recorder.stop();
-      stream?.getTracks().forEach((track) => track.stop());
-      engine.controls.enabled = prevControlsEnabled;
+      try { encoder?.dispose(); } catch (_) {}
+      try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (_) {}
+      try { stream?.getTracks().forEach((track) => track.stop()); } catch (_) {}
+      if (engine.viewportGovernor && prevGovEnabled !== null) engine.viewportGovernor.enabled = prevGovEnabled;
+      if (engine.controls) engine.controls.enabled = prevControlsEnabled;
       engine.renderer.setPixelRatio(prevRatio);
       engine.renderer.setSize(prevW, prevH, false);
       rasterRenderer?.setSize?.(prevW, prevH, prevRatio);
@@ -3850,27 +4038,43 @@ export class RapidStudio {
     }
 
     // Upload to /api/agent/upload so CLI/MCP immediately has the file on disk
+    checkAbort();
+    const reader = new FileReader();
+    const abortRead = () => reader.abort();
     const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
+      reader.onabort = () => reject(new DOMException('Director WebM recording cancelled', 'AbortError'));
+      signal?.addEventListener('abort', abortRead, { once: true });
       reader.onload = () => resolve(String(reader.result));
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
-    });
+    }).finally(() => signal?.removeEventListener('abort', abortRead));
+    checkAbort();
     const pureBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    if (!pureBase64 || pureBase64.length === 0) {
+      throw new Error(`recordDirectorWebM encoded empty base64 payload (${blob.size} bytes)`);
+    }
 
     const resp = await fetch('/api/agent/upload', {
       method: 'POST',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fileName, fileData: pureBase64 })
     });
+    checkAbort();
+    if (!resp.ok) {
+      throw new Error(`recordDirectorWebM upload failed (${resp.status})`);
+    }
     const uploaded = await resp.json();
+    checkAbort();
     return {
       ok: true,
+      frames: directorMeta.encodedFrames,
       size: blob.size,
       duration,
       width,
       height,
       fps,
+      ...directorMeta,
       uploaded
     };
   }

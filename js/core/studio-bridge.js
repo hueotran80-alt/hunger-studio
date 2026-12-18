@@ -674,9 +674,17 @@ export class StudioBridge {
 
           let content;
           let isBase64 = false;
+          let compressionStats = null;
 
           if (format === 'glb') {
-            const res = await exp.exportGLTF(null, { binary: true, download: false });
+            const res = await exp.exportGLTF(null, {
+              binary: true,
+              download: false,
+              compression: req.compression || 'none',
+              webpQuality: req.webpQuality,
+              maxTextureSize: req.maxTextureSize,
+              lossyDataMaps: req.lossyDataMaps,
+            });
             let binaryStr = '';
             const bytes = new Uint8Array(res.buffer);
             const chunk = 8192;
@@ -686,6 +694,7 @@ export class StudioBridge {
             }
             content = btoa(binaryStr);
             isBase64 = true;
+            compressionStats = res.compressionStats || null;
           } else if (format === 'gltf') {
             const res = await exp.exportGLTF(null, { binary: false, download: false });
             content = res.json;
@@ -700,7 +709,7 @@ export class StudioBridge {
             content = exp.generateOBJString();
           }
 
-          return { success: true, format, content, isBase64 };
+          return { success: true, format, content, isBase64, compressionStats };
         } catch (err) {
           return { success: false, error: err.message };
         }

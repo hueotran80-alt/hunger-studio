@@ -126,12 +126,12 @@
     }
 
     async function testHostedModel() {
-      const frame = openEmbed('/embed.html?glb=/models/Michelle.glb&autoplay=1&grid=0');
+      const frame = openEmbed('/embed.html?glb=/models/Bot_CC0.glb&autoplay=1&grid=0');
       const win = await waitReady(frame);
       const viewer = win.studioEmbed;
       const state = viewer.getState();
       assert(win.document.getElementById('embed-host').dataset.state === 'ready', 'state is not ready');
-      assert(state.clips.includes('SambaDance'), `clips=${state.clips}`);
+      assert(state.clips.includes('Walk') && state.clips.includes('Idle'), `clips=${state.clips}`);
       assert(state.quality.triangles > 1000, `triangles=${state.quality.triangles}`);
       assert(state.playing, 'autoplay should be playing');
       const distance = viewer.camera.position.distanceTo(viewer.controls.target);
@@ -141,17 +141,18 @@
       const pausedAt = viewer.getState().time;
       await sleep(260);
       assert(Math.abs(viewer.getState().time - pausedAt) < 1e-6, 'pause did not stop time');
-      assert(viewer.seek(5) && Math.abs(viewer.getState().time - 5) < 1e-3, 'seek failed');
+      const seekTime = Math.min(1, Math.max(0.2, (state.duration || 2) * 0.4));
+      assert(viewer.seek(seekTime) && Math.abs(viewer.getState().time - seekTime) < 1e-3, 'seek failed');
       viewer.play();
-      await waitFor(() => viewer.getState().time > 5, 2500);
-      assert(viewer.getState().time > 5, 'play did not advance after seek');
+      await waitFor(() => viewer.getState().time > seekTime, 2500);
+      assert(viewer.getState().time > seekTime, 'play did not advance after seek');
       viewer.dispose();
       assert(!frame.contentDocument.querySelector('#embed-host canvas'), 'dispose left the canvas');
       return `clips ${state.clips.join(', ')} · ${state.quality.triangles} tris`;
     }
 
     async function testParamOverrides() {
-      const frame = openEmbed('/embed.html?glb=/models/Michelle.glb&autoplay=0&ui=0&grid=0&shadow=0&transparent=1');
+      const frame = openEmbed('/embed.html?glb=/models/Bot_CC0.glb&autoplay=0&ui=0&grid=0&shadow=0&transparent=1');
       const win = await waitReady(frame);
       const viewer = win.studioEmbed;
       const doc = win.document;
@@ -200,7 +201,7 @@
     }
 
     async function testPostMessageControl() {
-      const frame = openEmbed('/embed.html?glb=/models/Michelle.glb&autoplay=1&grid=0');
+      const frame = openEmbed('/embed.html?glb=/models/Bot_CC0.glb&autoplay=1&grid=0');
       const win = await waitReady(frame);
       const viewer = win.studioEmbed;
       win.postMessage({ type: 'studio-embed', action: 'pause' }, '*');
@@ -208,15 +209,16 @@
       const paused = viewer.getState().time;
       await sleep(240);
       assert(Math.abs(viewer.getState().time - paused) < 1e-6, 'postMessage pause failed');
-      win.postMessage({ type: 'studio-embed', action: 'seek', time: 2 }, '*');
+      const pmSeek = Math.min(1, Math.max(0.2, (viewer.getState().duration || 2) * 0.4));
+      win.postMessage({ type: 'studio-embed', action: 'seek', time: pmSeek }, '*');
       await sleep(120);
-      assert(Math.abs(viewer.getState().time - 2) < 1e-3, 'postMessage seek failed');
+      assert(Math.abs(viewer.getState().time - pmSeek) < 1e-3, 'postMessage seek failed');
       viewer.dispose();
       return 'pause + seek via postMessage';
     }
 
     async function testSharedOptionsRoundTrip() {
-      const frame = openEmbed('/embed.html?glb=/models/Michelle.glb&autoplay=0&loop=0&controls=0&bg=%23223344&dpr=1');
+      const frame = openEmbed('/embed.html?glb=/models/Bot_CC0.glb&autoplay=0&loop=0&controls=0&bg=%23223344&dpr=1');
       const win = await waitReady(frame);
       const viewer = win.studioEmbed;
       assert(viewer.options.loop === false, 'loop=0 ignored');

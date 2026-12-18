@@ -9,11 +9,16 @@
 
 pub mod bake;
 pub mod bvh;
+pub mod bvh_cwbvh8;
 pub mod env;
+pub mod light_bvh;
 pub mod math;
 pub mod node_vm;
 pub mod post;
+pub mod scene_abi;
+pub mod tangents;
 pub mod tex;
+pub mod tlas;
 
 use bvh::*;
 use env::Env;
@@ -47,8 +52,12 @@ pub struct Material {
     pub attenuation_color: V3,
     pub attenuation_dist: f32,
     pub normal_scale: f32,
+    pub normal_scale_y: f32,
     pub anisotropy: f32,
     pub subsurface: f32,
+    pub sss_radius: V3,
+    pub sss_scale: f32,
+    pub sss_anisotropy: f32,
     pub uv_repeat: [f32; 2],
     pub alpha_cutoff: f32,
     pub specular_intensity: f32,
@@ -74,6 +83,7 @@ pub struct Material {
     pub thickness_tex: i32,
     pub spec_color_tex: i32,
     pub irid_thick_tex: i32,
+    pub thin_walled: bool,
 }
 
 impl Default for Material {
@@ -99,8 +109,12 @@ impl Default for Material {
             attenuation_color: V3::ONE,
             attenuation_dist: 0.0,
             normal_scale: 1.0,
+            normal_scale_y: 1.0,
             anisotropy: 0.0,
             subsurface: 0.0,
+            sss_radius: v3(1.0, 0.35, 0.2),
+            sss_scale: 0.05,
+            sss_anisotropy: 0.0,
             uv_repeat: [1.0, 1.0],
             alpha_cutoff: 0.0,
             specular_intensity: 1.0,
@@ -126,6 +140,7 @@ impl Default for Material {
             thickness_tex: -1,
             spec_color_tex: -1,
             irid_thick_tex: -1,
+            thin_walled: false,
         }
     }
 }
@@ -159,16 +174,498 @@ pub struct Camera {
     pub shutter: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Volume {
     pub density: f32,
     pub anisotropy: f32,
     pub color: V3,
     pub max_dist: f32,
+    pub height_falloff: f32,
+    pub base_height: f32,
+    pub emission: V3,
+    pub noise_amount: f32,
+    pub noise_scale: f32,
+    pub has_bounds: bool,
+    pub bounds_min: V3,
+    pub bounds_max: V3,
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self {
+            density: 0.0,
+            anisotropy: 0.0,
+            color: V3::ZERO,
+            max_dist: 60.0,
+            height_falloff: 0.0,
+            base_height: 0.0,
+            emission: V3::ZERO,
+            noise_amount: 0.0,
+            noise_scale: 0.35,
+            has_bounds: false,
+            bounds_min: V3::ZERO,
+            bounds_max: V3::ZERO,
+        }
+    }
+}
+
+#[inline]
+fn vol_hash3(ip: [i32; 3]) -> f32 {
+    let mut h = (ip[0] as u32).wrapping_mul(374761393)
+        .wrapping_add((ip[1] as u32).wrapping_mul(668265263))
+        .wrapping_add((ip[2] as u32).wrapping_mul(2147483647));
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16777216.0
+}
+
+fn vol_noise3(p: V3) -> f32 {
+    let fx = p.x.floor();
+    let fy = p.y.floor();
+    let fz = p.z.floor();
+    let ix = fx as i32;
+    let iy = fy as i32;
+    let iz = fz as i32;
+    let ux = p.x - fx;
+    let uy = p.y - fy;
+    let uz = p.z - fz;
+    let sx = ux * ux * (3.0 - 2.0 * ux);
+    let sy = uy * uy * (3.0 - 2.0 * uy);
+    let sz = uz * uz * (3.0 - 2.0 * uz);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let nx00 = lerp(vol_hash3([ix, iy, iz]), vol_hash3([ix + 1, iy, iz]), sx);
+    let nx10 = lerp(vol_hash3([ix, iy + 1, iz]), vol_hash3([ix + 1, iy + 1, iz]), sx);
+    let nx01 = lerp(vol_hash3([ix, iy, iz + 1]), vol_hash3([ix + 1, iy, iz + 1]), sx);
+    let nx11 = lerp(vol_hash3([ix, iy + 1, iz + 1]), vol_hash3([ix + 1, iy + 1, iz + 1]), sx);
+    lerp(lerp(nx00, nx10, sy), lerp(nx01, nx11, sy), sz)
+}
+
+fn vol_fbm3(p: V3) -> f32 {
+    0.55 * vol_noise3(p)
+        + 0.30 * vol_noise3(p * 2.07 + v3(13.7, -5.3, 7.1))
+        + 0.15 * vol_noise3(p * 4.19 + v3(-21.1, 11.4, -9.8))
+}
+
+impl Volume {
+    #[inline]
+    pub fn is_homogeneous(&self) -> bool {
+        self.height_falloff <= 1e-5 && self.noise_amount <= 1e-4
+    }
+
+    pub fn eval_density(&self, p: V3) -> f32 {
+        let maj = self.density.max(0.0);
+        if maj <= 1e-6 || !maj.is_finite() {
+            return 0.0;
+        }
+        let h_mod = if self.height_falloff > 0.0 {
+            (-self.height_falloff * (p.y - self.base_height).max(0.0)).exp()
+        } else {
+            1.0
+        };
+        let noise_amt = self.noise_amount.clamp(0.0, 1.0);
+        let noise_mod = if noise_amt > 1e-4 {
+            let fbm = vol_fbm3(p * self.noise_scale.max(0.01));
+            let t = ((fbm - 0.18) / (0.82 - 0.18)).clamp(0.0, 1.0);
+            let shaped = t * t * (3.0 - 2.0 * t);
+            1.0 + (shaped - 1.0) * noise_amt
+        } else {
+            1.0
+        };
+        (maj * h_mod * noise_mod).clamp(0.0, maj)
+    }
+
+    pub fn intersect_domain(&self, ro: V3, rd: V3, t_max: f32) -> (f32, f32) {
+        let cap_t = t_max.min(self.max_dist.max(0.1));
+        if !self.has_bounds {
+            return (0.0, cap_t.max(0.0));
+        }
+        let inv_x = 1.0 / if rd.x.abs() < 1e-8 { if rd.x < 0.0 { -1e-8 } else { 1e-8 } } else { rd.x };
+        let inv_y = 1.0 / if rd.y.abs() < 1e-8 { if rd.y < 0.0 { -1e-8 } else { 1e-8 } } else { rd.y };
+        let inv_z = 1.0 / if rd.z.abs() < 1e-8 { if rd.z < 0.0 { -1e-8 } else { 1e-8 } } else { rd.z };
+        let (ax, bx) = ((self.bounds_min.x - ro.x) * inv_x, (self.bounds_max.x - ro.x) * inv_x);
+        let (ay, by) = ((self.bounds_min.y - ro.y) * inv_y, (self.bounds_max.y - ro.y) * inv_y);
+        let (az, bz) = ((self.bounds_min.z - ro.z) * inv_z, (self.bounds_max.z - ro.z) * inv_z);
+        let t_near = 0.0f32.max(ax.min(bx)).max(ay.min(by)).max(az.min(bz));
+        let t_far = cap_t.min(ax.max(bx)).min(ay.max(by)).min(az.max(bz));
+        (t_near, t_far)
+    }
+
+    pub fn transmittance(&self, ro: V3, rd: V3, t_max: f32, rng: &mut Sampler) -> f32 {
+        let maj = self.density.max(0.0);
+        if maj <= 1e-6 || !maj.is_finite() {
+            return 1.0;
+        }
+        let (seg_n, seg_f) = self.intersect_domain(ro, rd, t_max);
+        if seg_f <= seg_n + 1e-5 {
+            return 1.0;
+        }
+        if self.is_homogeneous() {
+            return (-maj * (seg_f - seg_n)).exp().clamp(0.0, 1.0);
+        }
+        let mut t = seg_n;
+        let mut tr = 1.0f32;
+        for _ in 0..32 {
+            let dt = -(1.0 - rng.f()).max(1e-7).ln() / maj;
+            t += dt;
+            if t >= seg_f {
+                break;
+            }
+            let d_loc = self.eval_density(ro + rd * t);
+            tr *= (1.0 - d_loc / maj).clamp(0.0, 1.0);
+            if tr < 1e-4 {
+                return 0.0;
+            }
+        }
+        if t < seg_f {
+            tr *= (-maj * (seg_f - t) * 0.5).exp();
+        }
+        tr.clamp(0.0, 1.0)
+    }
+}
+
+pub struct CpuBlas {
+    pub bvh: Bvh,
+    pub uv1s: Vec<[[f32; 2]; 3]>,
+    pub vcols: Vec<[u32; 3]>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CpuInstance {
+    pub blas_idx: usize,
+    pub m4: [f32; 16],
+    pub prev_m4: [f32; 16],
+    pub has_prev: bool,
+    pub inv_m4: [f32; 12],
+    pub normal_m3: [f32; 9],
+    pub mat_override: i32,
+    pub tint: V3,
+    pub det_sign: f32,
+    pub world_min: V3,
+    pub world_max: V3,
+    pub local_min: [f32; 3],
+    pub local_max: [f32; 3],
+}
+
+pub struct CpuTlas {
+    pub blases: Vec<CpuBlas>,
+    pub instances: Vec<CpuInstance>,
+    pub nodes: Vec<Node>,
+    pub order: Vec<u32>,
+    pub root_min: V3,
+    pub root_max: V3,
+}
+
+#[derive(Clone, Copy)]
+pub struct SceneHit {
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+    pub tri: u32,
+    pub inst_idx: i32,
+}
+
+#[inline(always)]
+fn safe_inv_f32(v: f32) -> f32 {
+    if v.abs() < 1e-20 {
+        if v.is_sign_negative() { -1e20 } else { 1e20 }
+    } else {
+        1.0 / v
+    }
+}
+
+#[inline(always)]
+fn slab_aabb(min: [f32; 3], max: [f32; 3], o: V3, inv: V3, tmax: f32) -> Option<f32> {
+    let tx1 = (min[0] - o.x) * inv.x;
+    let tx2 = (max[0] - o.x) * inv.x;
+    let ty1 = (min[1] - o.y) * inv.y;
+    let ty2 = (max[1] - o.y) * inv.y;
+    let tz1 = (min[2] - o.z) * inv.z;
+    let tz2 = (max[2] - o.z) * inv.z;
+    let t0 = tx1.min(tx2).max(ty1.min(ty2)).max(tz1.min(tz2)).max(0.0);
+    let t1 = tx1.max(tx2).min(ty1.max(ty2)).min(tz1.max(tz2)).min(tmax);
+    if t0 <= t1 * 1.0000004 { Some(t0) } else { None }
+}
+
+#[inline(always)]
+fn xform_point_3x4(m: &[f32; 12], p: V3) -> V3 {
+    v3(
+        m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+        m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+        m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+    )
+}
+
+#[inline(always)]
+fn xform_dir_3x4(m: &[f32; 12], d: V3) -> V3 {
+    v3(
+        m[0] * d.x + m[1] * d.y + m[2] * d.z,
+        m[4] * d.x + m[5] * d.y + m[6] * d.z,
+        m[8] * d.x + m[9] * d.y + m[10] * d.z,
+    )
+}
+
+#[inline(always)]
+fn xform_point_col4(m: &[f32; 16], p: V3) -> V3 {
+    v3(
+        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+    )
+}
+
+#[inline(always)]
+fn xform_dir_col4(m: &[f32; 16], d: V3) -> V3 {
+    v3(
+        m[0] * d.x + m[4] * d.y + m[8] * d.z,
+        m[1] * d.x + m[5] * d.y + m[9] * d.z,
+        m[2] * d.x + m[6] * d.y + m[10] * d.z,
+    )
+}
+
+#[inline(always)]
+fn xform_normal_m3(nm: &[f32; 9], n: V3) -> V3 {
+    let tx = nm[0] * n.x + nm[1] * n.y + nm[2] * n.z;
+    let ty = nm[3] * n.x + nm[4] * n.y + nm[5] * n.z;
+    let tz = nm[6] * n.x + nm[7] * n.y + nm[8] * n.z;
+    let l2 = tx * tx + ty * ty + tz * tz;
+    if l2 > 1e-24 && l2.is_finite() {
+        v3(tx, ty, tz) / l2.sqrt()
+    } else {
+        v3(0.0, 1.0, 0.0)
+    }
+}
+
+impl CpuTlas {
+    pub fn build(blases: Vec<CpuBlas>, instances: Vec<CpuInstance>) -> Self {
+        let mut tlas = CpuTlas {
+            blases,
+            instances,
+            nodes: Vec::new(),
+            order: Vec::new(),
+            root_min: V3::ZERO,
+            root_max: V3::ZERO,
+        };
+        tlas.rebuild_bvh();
+        tlas
+    }
+
+    pub fn rebuild_bvh(&mut self) {
+        let count = self.instances.len();
+        if count == 0 {
+            self.nodes.clear();
+            self.order.clear();
+            self.root_min = V3::ZERO;
+            self.root_max = V3::ZERO;
+            return;
+        }
+        let mut bmin = Vec::with_capacity(count * 3);
+        let mut bmax = Vec::with_capacity(count * 3);
+        for inst in &self.instances {
+            bmin.extend_from_slice(&[inst.world_min.x, inst.world_min.y, inst.world_min.z]);
+            bmax.extend_from_slice(&[inst.world_max.x, inst.world_max.y, inst.world_max.z]);
+        }
+        let res = crate::bvh_cwbvh8::build_bvh2_from_bounds(&bmin, &bmax, count, 2);
+        self.nodes.clear();
+        self.nodes.reserve(res.node_count);
+        for ni in 0..res.node_count {
+            let b = ni * 8;
+            self.nodes.push(Node {
+                min: [res.nodes_f32[b], res.nodes_f32[b + 1], res.nodes_f32[b + 2]],
+                a: res.nodes_f32[b + 3].to_bits(),
+                max: [res.nodes_f32[b + 4], res.nodes_f32[b + 5], res.nodes_f32[b + 6]],
+                meta: res.nodes_f32[b + 7].to_bits(),
+            });
+        }
+        self.order = res.order;
+        self.root_min = v3(res.root_min[0], res.root_min[1], res.root_min[2]);
+        self.root_max = v3(res.root_max[0], res.root_max[1], res.root_max[2]);
+    }
+
+    pub fn update_matrices(&mut self, matrices_f32: &[f32]) {
+        let n = self.instances.len().min(matrices_f32.len() / 16);
+        for i in 0..n {
+            let inst = &mut self.instances[i];
+            inst.prev_m4 = inst.m4;
+            inst.has_prev = true;
+            inst.m4.copy_from_slice(&matrices_f32[i * 16..i * 16 + 16]);
+            if let Some((inv, det)) = crate::tlas::invert_affine_4x4_to_3x4(&inst.m4) {
+                inst.inv_m4 = inv;
+                inst.det_sign = if det < 0.0 { -1.0 } else { 1.0 };
+                inst.normal_m3 = [
+                    inv[0], inv[4], inv[8],
+                    inv[1], inv[5], inv[9],
+                    inv[2], inv[6], inv[10],
+                ];
+                let (wmin, wmax) = crate::tlas::transform_aabb(
+                    inst.local_min,
+                    inst.local_max,
+                    &inst.m4,
+                    None,
+                    0.0,
+                );
+                inst.world_min = v3(wmin[0], wmin[1], wmin[2]);
+                inst.world_max = v3(wmax[0], wmax[1], wmax[2]);
+            } else {
+                inst.inv_m4 = [0.0; 12];
+                inst.world_min = V3::splat(1e30);
+                inst.world_max = V3::splat(-1e30);
+            }
+        }
+        self.rebuild_bvh();
+    }
+
+    #[inline]
+    pub fn bounds(&self) -> (V3, V3) {
+        (self.root_min, self.root_max)
+    }
+
+    pub fn intersect(&self, o: V3, d: V3, tmax: f32) -> Option<(Hit, usize)> {
+        if self.nodes.is_empty() || self.instances.is_empty() {
+            return None;
+        }
+        let inv = v3(safe_inv_f32(d.x), safe_inv_f32(d.y), safe_inv_f32(d.z));
+        let Some(root_t0) = slab_aabb(self.nodes[0].min, self.nodes[0].max, o, inv, tmax) else {
+            return None;
+        };
+        let mut tm = tmax;
+        let mut best: Option<(Hit, usize)> = None;
+        let mut stack = [(0u32, 0.0f32); 128];
+        stack[0] = (0, root_t0);
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let (ni, node_t0) = stack[sp];
+            if node_t0 > tm {
+                continue;
+            }
+            let n = &self.nodes[ni as usize];
+            let cnt = n.count();
+            if cnt > 0 {
+                let first = n.a as usize;
+                for k in first..first + cnt as usize {
+                    let ii = self.order[k] as usize;
+                    let inst = &self.instances[ii];
+                    if slab_aabb(
+                        [inst.world_min.x, inst.world_min.y, inst.world_min.z],
+                        [inst.world_max.x, inst.world_max.y, inst.world_max.z],
+                        o,
+                        inv,
+                        tm,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(blas) = self.blases.get(inst.blas_idx) else { continue; };
+                    if blas.bvh.nodes4.is_empty() {
+                        continue;
+                    }
+                    let o_l = xform_point_3x4(&inst.inv_m4, o);
+                    let d_l = xform_dir_3x4(&inst.inv_m4, d);
+                    if let Some(h) = blas.bvh.intersect(o_l, d_l, tm) {
+                        tm = h.t;
+                        best = Some((h, ii));
+                    }
+                }
+            } else {
+                let li = ni + 1;
+                let ri = n.a;
+                let tl = slab_aabb(self.nodes[li as usize].min, self.nodes[li as usize].max, o, inv, tm);
+                let tr = slab_aabb(self.nodes[ri as usize].min, self.nodes[ri as usize].max, o, inv, tm);
+                match (tl, tr) {
+                    (Some(t0), Some(t1)) => {
+                        if t0 <= t1 {
+                            if sp + 2 <= 128 {
+                                stack[sp] = (ri, t1);
+                                stack[sp + 1] = (li, t0);
+                                sp += 2;
+                            }
+                        } else if sp + 2 <= 128 {
+                            stack[sp] = (li, t0);
+                            stack[sp + 1] = (ri, t1);
+                            sp += 2;
+                        }
+                    }
+                    (Some(t0), None) => {
+                        if sp < 128 {
+                            stack[sp] = (li, t0);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(t1)) => {
+                        if sp < 128 {
+                            stack[sp] = (ri, t1);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        best
+    }
+
+    pub fn occluded(&self, o: V3, d: V3, tmax: f32) -> bool {
+        if self.nodes.is_empty() || self.instances.is_empty() {
+            return false;
+        }
+        let inv = v3(safe_inv_f32(d.x), safe_inv_f32(d.y), safe_inv_f32(d.z));
+        if slab_aabb(self.nodes[0].min, self.nodes[0].max, o, inv, tmax).is_none() {
+            return false;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            let n = &self.nodes[ni as usize];
+            let cnt = n.count();
+            if cnt > 0 {
+                let first = n.a as usize;
+                for k in first..first + cnt as usize {
+                    let ii = self.order[k] as usize;
+                    let inst = &self.instances[ii];
+                    if slab_aabb(
+                        [inst.world_min.x, inst.world_min.y, inst.world_min.z],
+                        [inst.world_max.x, inst.world_max.y, inst.world_max.z],
+                        o,
+                        inv,
+                        tmax,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(blas) = self.blases.get(inst.blas_idx) else { continue; };
+                    if blas.bvh.nodes4.is_empty() {
+                        continue;
+                    }
+                    let o_l = xform_point_3x4(&inst.inv_m4, o);
+                    let d_l = xform_dir_3x4(&inst.inv_m4, d);
+                    if blas.bvh.occluded(o_l, d_l, tmax) {
+                        return true;
+                    }
+                }
+            } else {
+                let li = ni + 1;
+                let ri = n.a;
+                if slab_aabb(self.nodes[li as usize].min, self.nodes[li as usize].max, o, inv, tmax).is_some() && sp < 128 {
+                    stack[sp] = li;
+                    sp += 1;
+                }
+                if slab_aabb(self.nodes[ri as usize].min, self.nodes[ri as usize].max, o, inv, tmax).is_some() && sp < 128 {
+                    stack[sp] = ri;
+                    sp += 1;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub struct Scene {
     pub bvh: Bvh,
+    pub cpu_tlas: Option<CpuTlas>,
     pub mats: Vec<Material>,
     pub lights: Vec<Light>,
     pub textures: TexStore,
@@ -181,12 +678,15 @@ pub struct Scene {
     pub uv1s: Vec<[[f32; 2]; 3]>,
     pub vcols: Vec<[u32; 3]>,
     pub shader_progs: Vec<Option<node_vm::ShaderProgram>>,
-    // Emissive mesh NEE data (BVH-reordered tri indices).
-    emissive_tris: Vec<u32>,
+    pub mat_inv_worlds: Vec<[f32; 12]>,
+    // Emissive mesh NEE data (world BVH or CpuTlas instance tri indices).
+    emissive_entries: Vec<(i32, u32)>,
     emissive_cdf: Vec<f32>,
-    emissive_power: Vec<f32>, // power per emissive tri, indexed by emissive_tris pos
+    emissive_power: Vec<f32>, // power per emissive tri, indexed by emissive_entries pos
+    emissive_area: Vec<f32>,  // world-space area (scaled if subsampled)
     emissive_total: f32,
     tri_to_emissive: Vec<i32>,
+    inst_tri_to_emissive: std::collections::HashMap<(usize, u32), i32>,
     // Previous frame state for motion-vector temporal reprojection.
     prev_tris: Vec<TriGeom>,
     prev_cam: Option<Camera>,
@@ -216,10 +716,22 @@ pub(crate) struct Sample {
 }
 
 #[inline]
-fn schlick(f0: V3, c: f32) -> V3 {
+pub(crate) fn schlick(f0: V3, c: f32) -> V3 {
+    if f0.maxc() <= 1e-6 {
+        return V3::ZERO;
+    }
     let m = (1.0 - c).clamp(0.0, 1.0);
     let m5 = m * m * m * m * m;
     f0 + (V3::ONE - f0) * m5
+}
+
+#[inline]
+fn ggx_single_scatter_albedo(nv: f32, alpha_eff: f32) -> f32 {
+    let mu = nv.clamp(0.0, 1.0);
+    let al = alpha_eff.clamp(0.0, 1.0);
+    let s = mu.sqrt();
+    let d = al * (0.1543 + 2.2989 * s - 2.7762 * mu + al * (0.3809 - 2.0986 * s + 4.2608 * mu));
+    (1.0 / (1.0 + d.max(0.0) * 0.88)).clamp(0.30, 1.0)
 }
 
 #[inline]
@@ -231,27 +743,33 @@ fn schlick_scalar(f0: f32, c: f32) -> f32 {
 
 #[inline]
 fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
-    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    let cos_i = cos_i.clamp(0.0, 1.0);
+    let eta = eta.max(1e-4);
+    let sin2_t = (1.0 - cos_i * cos_i).max(0.0) / (eta * eta);
     if sin2_t >= 1.0 { return 1.0; }
-    let cos_t = (1.0 - sin2_t).sqrt();
-    let rs = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
-    let rp = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
-    0.5 * (rs * rs + rp * rp)
+    let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+    let rs = (cos_i - eta * cos_t) / (cos_i + eta * cos_t).max(1e-6);
+    let rp = (eta * cos_i - cos_t) / (eta * cos_i + cos_t).max(1e-6);
+    let res = 0.5 * (rs * rs + rp * rp);
+    if res.is_finite() { res.clamp(0.0, 1.0) } else { 1.0 }
 }
 
 #[inline]
 fn ggx_d_aniso(hl: V3, ax: f32, ay: f32) -> f32 {
-    let d = (hl.x * hl.x) / (ax * ax) + (hl.y * hl.y) / (ay * ay) + hl.z * hl.z;
-    1.0 / (PI * ax * ay * d * d)
+    let ax = ax.max(1e-4);
+    let ay = ay.max(1e-4);
+    let d = ((hl.x * hl.x) / (ax * ax) + (hl.y * hl.y) / (ay * ay) + hl.z * hl.z).max(1e-6);
+    let res = 1.0 / (PI * ax * ay * d * d).max(1e-12);
+    if res.is_finite() { res } else { 0.0 }
 }
 
 #[inline]
 fn smith_g1_aniso(wl: V3, ax: f32, ay: f32) -> f32 {
-    if wl.z <= 0.0 { return 0.0; }
-    let ax_x = ax * wl.x;
-    let ay_y = ay * wl.y;
-    let l = (-1.0 + (1.0 + (ax_x * ax_x + ay_y * ay_y) / (wl.z * wl.z)).sqrt()) * 0.5;
-    1.0 / (1.0 + l)
+    if wl.z <= 1e-6 || !wl.z.is_finite() { return 0.0; }
+    let ax_x = ax.max(0.0) * wl.x;
+    let ay_y = ay.max(0.0) * wl.y;
+    let l = (-1.0 + (1.0 + (ax_x * ax_x + ay_y * ay_y) / (wl.z * wl.z).max(1e-12)).sqrt()) * 0.5;
+    if l.is_finite() { 1.0 / (1.0 + l.max(0.0)) } else { 0.0 }
 }
 
 /// Heitz 2018 anisotropic VNDF sampling; `v` in local frame (z = normal).
@@ -280,8 +798,17 @@ fn charlie_d(nh: f32, rough: f32) -> f32 {
 
 #[inline]
 fn power(a: f32, b: f32) -> f32 {
-    let (a2, b2) = (a * a, b * b);
-    if a2 + b2 > 0.0 { a2 / (a2 + b2) } else { 0.0 }
+    if !a.is_finite() || a <= 0.0 {
+        return 0.0;
+    }
+    if !b.is_finite() || b <= 0.0 {
+        return 1.0;
+    }
+    let m = a.max(b);
+    let sa = a / m;
+    let sb = b / m;
+    let denom = sa * sa + sb * sb;
+    if denom > 0.0 { (sa * sa) / denom } else { 0.0 }
 }
 
 /// Henyey-Greenstein phase function pdf and direction sampler.
@@ -303,6 +830,91 @@ fn hg_sample(d: V3, g: f32, u1: f32, u2: f32) -> V3 {
     let phi = 2.0 * PI * u2;
     let (t1, t2) = basis(d);
     (t1 * (sin_t * phi.cos()) + t2 * (sin_t * phi.sin()) + d * cos_t).norm()
+}
+
+/// Estevez, Lecocq & Stein (2019) smooth C^1 shadow terminator attenuation factor.
+#[inline]
+pub fn eval_shadow_terminator_factor(ng: V3, ns: V3, wi: V3) -> f32 {
+    let cos_ng_ns = ng.dot(ns).clamp(0.0, 1.0);
+    if cos_ng_ns >= 0.9999 {
+        return 1.0;
+    }
+    let cos_ng_wi = ng.dot(wi);
+    let cos_ns_wi = ns.dot(wi);
+    if cos_ng_wi <= 0.0 || cos_ns_wi <= 0.0 {
+        return 0.0;
+    }
+    let d = cos_ng_wi / (cos_ns_wi * cos_ng_ns).max(1e-6);
+    if d >= 1.0 {
+        return 1.0;
+    }
+    let t = d.clamp(0.0, 1.0);
+    -t * t + 2.0 * t
+}
+
+/// Cycles-style convex shadow terminator geometry offset (Phong tangent projection).
+/// Returns V3::ZERO for flat or concave geometry, shifting convex chord midpoints toward limit sphere.
+#[inline]
+pub fn eval_shadow_terminator_offset(
+    pt: V3,
+    ng: V3,
+    p0: V3,
+    p1: V3,
+    p2: V3,
+    n0: V3,
+    n1: V3,
+    n2: V3,
+    w0: f32,
+    u: f32,
+    v: f32,
+    bias: f32,
+) -> V3 {
+    let d0 = (pt - p0).dot(n0);
+    let d1 = (pt - p1).dot(n1);
+    let d2 = (pt - p2).dot(n2);
+    let c0 = if d0 < 0.0 { w0 * (-d0) * bias } else { 0.0 };
+    let c1 = if d1 < 0.0 { u * (-d1) * bias } else { 0.0 };
+    let c2 = if d2 < 0.0 { v * (-d2) * bias } else { 0.0 };
+    let off = n0 * c0 + n1 * c1 + n2 * c2;
+    if off.dot(ng) <= 0.0 {
+        V3::ZERO
+    } else {
+        off
+    }
+}
+
+/// Chiang et al. (2016) single-scatter albedo inversion for Random-Walk SSS,
+/// adjusted with Van de Hulst similarity relation for Henyey-Greenstein anisotropy `g`.
+#[inline]
+pub fn sss_chiang_single_scatter(a_in: f32, g_in: f32) -> f32 {
+    let g = g_in.clamp(-0.85, 0.85);
+    let a = a_in.clamp(0.0, 0.9999);
+    let disc = (9.59217 + 41.6808 * a + 17.7126 * a * a).max(0.0);
+    let s = (4.09712 + 4.20863 * a - disc.sqrt()).max(0.0);
+    let alpha_iso = (1.0 - s * s).clamp(0.0, 0.9999);
+    if g.abs() <= 1e-5 {
+        return alpha_iso.min(0.9995);
+    }
+    let denom = (1.0 - g * (1.0 - alpha_iso)).max(1e-4);
+    (alpha_iso / denom).clamp(0.0, 0.9995)
+}
+
+#[inline]
+pub fn sss_chiang_albedo(base: V3, g_in: f32) -> V3 {
+    let g = g_in.clamp(-0.85, 0.85);
+    v3(
+        sss_chiang_single_scatter(base.x, g),
+        sss_chiang_single_scatter(base.y, g),
+        sss_chiang_single_scatter(base.z, g),
+    )
+}
+
+struct SssWalkExit {
+    throughput: V3,
+    pt: V3,
+    pt_term: V3,
+    ng: V3,
+    ns: V3,
 }
 
 #[inline]
@@ -342,6 +954,7 @@ pub(crate) struct Shade {
     pub(crate) ao: f32,
     pub(crate) ps: f32,
     pub(crate) p_cc: f32,
+    pub(crate) walk_sss_prob: f32,
 }
 
 impl Shade {
@@ -367,15 +980,16 @@ impl Shade {
         let sum_w = kd_w + ks_w + cc_w;
         let p_cc = if sum_w > 1e-5 { (cc_w / sum_w).clamp(0.0, 0.7) } else { 0.0 };
         let rem = 1.0 - p_cc;
-        let ps = if kd_w < 1e-4 {
+        let ps = if ks_w <= 1e-6 {
+            0.0
+        } else if kd_w < 1e-4 {
             rem
         } else {
             ((ks_w / (ks_w + kd_w)).clamp(0.05, 0.95)) * rem
         };
         let alpha_cc = m.clearcoat_rough.clamp(0.04, 1.0).powi(2);
-        // Turquin / Blender Principled BSDF v2 Multi-Scattering GGX energy compensation
         let alpha_eff = (ax * ay).sqrt().clamp(0.0, 1.0);
-        let ess = (1.0 / (1.0 + alpha_eff * (1.35 + 0.85 * (1.0 - nv).powf(1.5)))).clamp(0.28, 1.0);
+        let ess = ggx_single_scatter_albedo(nv, alpha_eff);
         let ms_comp = V3::ONE + f0 * ((1.0 / ess) - 1.0);
         let (t1_cc, t2_cc) = if n_cc.dot(n) > 0.9999 { (t1, t2) } else { basis(n_cc) };
         Shade {
@@ -387,7 +1001,7 @@ impl Shade {
             iridescence_ior: m.iridescence_ior.max(1.0),
             iridescence_thickness: m.iridescence_thickness,
             ao: m.ao_factor.clamp(0.0, 1.0),
-            ps, p_cc,
+            ps, p_cc, walk_sss_prob: 0.0,
         }
     }
 
@@ -461,8 +1075,8 @@ impl Shade {
         let h = (l + v).norm();
         let vl = self.to_local(v);
         let hl = self.to_local(h);
-        let spec = ggx_d_aniso(hl, self.ax, self.ay) * smith_g1_aniso(vl, self.ax, self.ay) / (4.0 * nv);
-        let mut p = self.ps * spec + (1.0 - self.ps - self.p_cc).max(0.0) * nl / PI;
+        let spec = ggx_d_aniso(hl, self.ax, self.ay) * smith_g1_aniso(vl, self.ax, self.ay) / (4.0 * nv).max(1e-5);
+        let mut p = self.ps * spec + (1.0 - self.ps - self.p_cc).max(0.0) * (1.0 - self.walk_sss_prob.clamp(0.0, 0.999)) * nl / PI;
         if self.p_cc > 0.0 {
             let nl_cc = self.n_cc.dot(l);
             let nv_cc = self.n_cc.dot(v);
@@ -484,6 +1098,7 @@ impl Scene {
         let eps = ((hi - lo).len() * 2e-6).max(1e-5);
         let mut sc = Scene {
             bvh,
+            cpu_tlas: None,
             mats,
             lights,
             textures: TexStore::new(),
@@ -496,11 +1111,14 @@ impl Scene {
             uv1s: Vec::new(),
             vcols: Vec::new(),
             shader_progs: Vec::new(),
-            emissive_tris: Vec::new(),
+            mat_inv_worlds: Vec::new(),
+            emissive_entries: Vec::new(),
             emissive_cdf: Vec::new(),
             emissive_power: Vec::new(),
+            emissive_area: Vec::new(),
             emissive_total: 0.0,
             tri_to_emissive: Vec::new(),
+            inst_tri_to_emissive: std::collections::HashMap::new(),
             prev_tris: Vec::new(),
             prev_cam: None,
             prev_mean: Vec::new(),
@@ -513,26 +1131,180 @@ impl Scene {
         sc
     }
 
+    pub fn scene_bounds(&self) -> (V3, V3) {
+        let has_world = !self.bvh.nodes4.is_empty();
+        let has_tlas = self.cpu_tlas.as_ref().map_or(false, |t| !t.nodes.is_empty());
+        match (has_world, has_tlas) {
+            (true, true) => {
+                let (wlo, whi) = self.bvh.bounds();
+                let (tlo, thi) = self.cpu_tlas.as_ref().unwrap().bounds();
+                (wlo.min(tlo), whi.max(thi))
+            }
+            (true, false) => self.bvh.bounds(),
+            (false, true) => self.cpu_tlas.as_ref().unwrap().bounds(),
+            (false, false) => (V3::ZERO, V3::ZERO),
+        }
+    }
+
+    pub fn set_cpu_tlas(&mut self, tlas: Option<CpuTlas>) {
+        self.cpu_tlas = tlas;
+        let (lo, hi) = self.scene_bounds();
+        self.eps = ((hi - lo).len() * 2e-6).max(1e-5);
+        self.rebuild_emissive_table();
+    }
+
+    #[inline]
+    pub fn intersect(&self, o: V3, d: V3, tmax: f32) -> Option<SceneHit> {
+        let mut tm = tmax;
+        let mut best = self.bvh.intersect(o, d, tm).map(|h| {
+            tm = h.t;
+            SceneHit { t: h.t, u: h.u, v: h.v, tri: h.tri, inst_idx: -1 }
+        });
+        if let Some(tlas) = &self.cpu_tlas {
+            if let Some((h, ii)) = tlas.intersect(o, d, tm) {
+                best = Some(SceneHit { t: h.t, u: h.u, v: h.v, tri: h.tri, inst_idx: ii as i32 });
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub fn occluded(&self, o: V3, d: V3, tmax: f32) -> bool {
+        if self.bvh.occluded(o, d, tmax) {
+            return true;
+        }
+        if let Some(tlas) = &self.cpu_tlas {
+            if tlas.occluded(o, d, tmax) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn rebuild_emissive_table(&mut self) {
+        const MAX_INST_EM_SAMPLES: usize = 4096;
         let ntri = self.bvh.tris.len();
-        self.emissive_tris.clear();
+        self.emissive_entries.clear();
         self.emissive_cdf.clear();
         self.emissive_power.clear();
+        self.emissive_area.clear();
         self.tri_to_emissive.clear();
+        #[inline]
+        fn mat_emit_lum(m: Material) -> f32 {
+            let lum = m.emit.lum();
+            if lum <= 1e-4 { 0.0 } else if m.emit_tex >= 0 { lum.max(1.0) } else { lum }
+        }
         self.tri_to_emissive.resize(ntri, -1);
+        self.inst_tri_to_emissive.clear();
         let mut total = 0.0f32;
         self.emissive_cdf.push(0.0);
         for (i, attr) in self.bvh.attrs.iter().enumerate() {
             let m = self.material(attr.mat);
-            let e_lum = if m.emit_tex >= 0 { m.emit.lum().max(1.0) } else { m.emit.lum() };
+            let e_lum = mat_emit_lum(m);
             if e_lum > 1e-4 && attr.area > 1e-9 {
                 let p = e_lum * attr.area;
-                let idx = self.emissive_tris.len() as i32;
+                let idx = self.emissive_entries.len() as i32;
                 self.tri_to_emissive[i] = idx;
-                self.emissive_tris.push(i as u32);
+                self.emissive_entries.push((-1, i as u32));
                 self.emissive_power.push(p);
+                self.emissive_area.push(attr.area);
                 total += p;
                 self.emissive_cdf.push(total);
+            }
+        }
+
+        if let Some(tlas) = &self.cpu_tlas {
+            let mut total_inst_em: usize = 0;
+            let mut blas_em: Vec<Vec<u32>> = Vec::with_capacity(tlas.blases.len());
+            for blas in &tlas.blases {
+                let mut list = Vec::new();
+                for (ti, attr) in blas.bvh.attrs.iter().enumerate() {
+                    let m = self.material(attr.mat);
+                    let e_lum = mat_emit_lum(m);
+                    if e_lum > 1e-4 && attr.area > 1e-9 {
+                        list.push(ti as u32);
+                    }
+                }
+                blas_em.push(list);
+            }
+            for inst in &tlas.instances {
+                let Some(blas) = tlas.blases.get(inst.blas_idx) else { continue; };
+                if inst.mat_override >= 0 {
+                    let m = self.material(inst.mat_override as u32);
+                    let e_lum = mat_emit_lum(m);
+                    if e_lum > 1e-4 {
+                        total_inst_em += blas.bvh.tris.len();
+                    }
+                } else {
+                    total_inst_em += blas_em[inst.blas_idx].len();
+                }
+            }
+
+            if total_inst_em > 0 {
+                let stride = if total_inst_em <= MAX_INST_EM_SAMPLES {
+                    1.0f64
+                } else {
+                    total_inst_em as f64 / MAX_INST_EM_SAMPLES as f64
+                };
+                let area_scale = if total_inst_em <= MAX_INST_EM_SAMPLES {
+                    1.0f32
+                } else {
+                    total_inst_em as f32 / MAX_INST_EM_SAMPLES as f32
+                };
+                let mut seen: usize = 0;
+                let mut picked: usize = 0;
+                let mut next_pick: usize = 0;
+
+                'inst_loop: for (ii, inst) in tlas.instances.iter().enumerate() {
+                    let Some(blas) = tlas.blases.get(inst.blas_idx) else { continue; };
+                    let ov = inst.mat_override;
+                    let use_all = if ov >= 0 {
+                        let m = self.material(ov as u32);
+                        let e_lum = mat_emit_lum(m);
+                        e_lum > 1e-4
+                    } else {
+                        false
+                    };
+                    let iter_count = if ov >= 0 {
+                        if use_all { blas.bvh.tris.len() } else { 0 }
+                    } else {
+                        blas_em[inst.blas_idx].len()
+                    };
+                    for k in 0..iter_count {
+                        let cur = seen;
+                        seen += 1;
+                        if cur < next_pick {
+                            continue;
+                        }
+                        let ti = if ov >= 0 { k as u32 } else { blas_em[inst.blas_idx][k] };
+                        let g = &blas.bvh.tris[ti as usize];
+                        let a = &blas.bvh.attrs[ti as usize];
+                        let e1_w = xform_dir_col4(&inst.m4, g.e1);
+                        let e2_w = xform_dir_col4(&inst.m4, g.e2);
+                        let area_w = 0.5 * e1_w.cross(e2_w).len();
+                        if area_w > 1e-9 {
+                            let mat_id = if ov >= 0 { ov as u32 } else { a.mat };
+                            let m = self.material(mat_id);
+                            let e_lum = mat_emit_lum(m);
+                            let eff_area = area_w * area_scale;
+                            let p = e_lum * eff_area;
+                            if p > 0.0 {
+                                let idx = self.emissive_entries.len() as i32;
+                                self.inst_tri_to_emissive.insert((ii, ti), idx);
+                                self.emissive_entries.push((ii as i32, ti));
+                                self.emissive_power.push(p);
+                                self.emissive_area.push(eff_area);
+                                total += p;
+                                self.emissive_cdf.push(total);
+                            }
+                        }
+                        picked += 1;
+                        if picked >= MAX_INST_EM_SAMPLES {
+                            break 'inst_loop;
+                        }
+                        next_pick = (picked as f64 * stride).floor() as usize;
+                    }
+                }
             }
         }
         self.emissive_total = total;
@@ -542,7 +1314,7 @@ impl Scene {
         self.prev_tris = self.bvh.tris.clone();
         self.prev_cam = Some(self.cam);
         self.bvh.refit(pos, nrm);
-        let (lo, hi) = self.bvh.bounds();
+        let (lo, hi) = self.scene_bounds();
         self.eps = ((hi - lo).len() * 2e-6).max(1e-5);
         self.rebuild_emissive_table();
     }
@@ -571,7 +1343,7 @@ impl Scene {
             out_mean[start4..end4].copy_from_slice(&cur_mean[start4..end4]);
             return;
         };
-        if self.prev_tris.len() != self.bvh.tris.len() || w == 0 || h == 0 || blend <= 0.0 {
+        if (self.prev_tris.len() != self.bvh.tris.len() && self.cpu_tlas.is_none()) || w == 0 || h == 0 || blend <= 0.0 {
             out_mean[start4..end4].copy_from_slice(&cur_mean[start4..end4]);
             return;
         }
@@ -602,10 +1374,25 @@ impl Scene {
                     (self.cam.origin, (self.cam.fwd + self.cam.right * sx + self.cam.up * sy).norm())
                 };
 
-                let hit_opt = self.bvh.intersect(org, dir, f32::INFINITY);
+                let hit_opt = self.intersect(org, dir, f32::INFINITY);
                 let (psx, psy, is_sky) = if let Some(hit) = hit_opt {
-                    let pt_prev_t = &self.prev_tris[hit.tri as usize];
-                    let prev_pt = pt_prev_t.p0 + pt_prev_t.e1 * hit.u + pt_prev_t.e2 * hit.v;
+                    let prev_pt = if hit.inst_idx < 0 {
+                        if self.prev_tris.len() != self.bvh.tris.len() {
+                            out_mean[ci * 4..ci * 4 + 4].copy_from_slice(&cur_mean[ci * 4..ci * 4 + 4]);
+                            continue;
+                        }
+                        let pt_prev_t = &self.prev_tris[hit.tri as usize];
+                        pt_prev_t.p0 + pt_prev_t.e1 * hit.u + pt_prev_t.e2 * hit.v
+                    } else if let Some(tlas) = &self.cpu_tlas {
+                        let inst = &tlas.instances[hit.inst_idx as usize];
+                        let g = &tlas.blases[inst.blas_idx].bvh.tris[hit.tri as usize];
+                        let lp = g.p0 + g.e1 * hit.u + g.e2 * hit.v;
+                        let pm = if inst.has_prev { &inst.prev_m4 } else { &inst.m4 };
+                        xform_point_col4(pm, lp)
+                    } else {
+                        out_mean[ci * 4..ci * 4 + 4].copy_from_slice(&cur_mean[ci * 4..ci * 4 + 4]);
+                        continue;
+                    };
                     let to_p = prev_pt - pcam.origin;
                     if pcam.ortho {
                         (to_p.dot(pcam.right) / r_len2, to_p.dot(pcam.up) / u_len2, false)
@@ -733,13 +1520,13 @@ impl Scene {
     }
 
     #[inline]
-    fn tri_uvs(&self, tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, repeat: [f32; 2]) -> ((f32, f32), (f32, f32)) {
+    fn tri_uvs_from<'a>(uv1_slice: &'a [[[f32; 2]; 3]], tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, repeat: [f32; 2]) -> ((f32, f32), (f32, f32)) {
         let w0 = 1.0 - u_bary - v_bary;
         let uv0 = (
             (attr.uv0[0] * w0 + attr.uv1[0] * u_bary + attr.uv2[0] * v_bary) * repeat[0],
             (attr.uv0[1] * w0 + attr.uv1[1] * u_bary + attr.uv2[1] * v_bary) * repeat[1],
         );
-        let uv1 = if let Some(u1) = self.uv1s.get(tri_idx) {
+        let uv1 = if let Some(u1) = uv1_slice.get(tri_idx) {
             (
                 (u1[0][0] * w0 + u1[1][0] * u_bary + u1[2][0] * v_bary) * repeat[0],
                 (u1[0][1] * w0 + u1[1][1] * u_bary + u1[2][1] * v_bary) * repeat[1],
@@ -760,16 +1547,39 @@ impl Scene {
         )
     }
 
-    pub(crate) fn eval_material_hit(&self, tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, ng: V3, mut ns: V3, view_dir: V3) -> (Material, V3, V3, V3, V3) {
-        let mut m = self.material(attr.mat);
-        let (uv0, uv1) = self.tri_uvs(tri_idx, attr, u_bary, v_bary, m.uv_repeat);
+    pub(crate) fn eval_material_hit(&self, tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, ng: V3, ns: V3, view_dir: V3) -> (Material, V3, V3, V3, V3) {
+        self.eval_material_hit_inst(-1, tri_idx, attr, u_bary, v_bary, ng, ns, view_dir)
+    }
 
-        if let Some(vc) = self.vcols.get(tri_idx) {
+    pub(crate) fn eval_material_hit_inst(&self, inst_idx: i32, tri_idx: usize, attr: &TriAttr, u_bary: f32, v_bary: f32, ng: V3, mut ns: V3, view_dir: V3) -> (Material, V3, V3, V3, V3) {
+        let inst_opt = if inst_idx >= 0 {
+            self.cpu_tlas.as_ref().and_then(|t| t.instances.get(inst_idx as usize))
+        } else {
+            None
+        };
+        let eff_mat = match inst_opt {
+            Some(inst) if inst.mat_override >= 0 => inst.mat_override as u32,
+            _ => attr.mat,
+        };
+        let mut m = self.material(eff_mat);
+        let (uv1_slice, vcol_slice) = match (inst_opt, &self.cpu_tlas) {
+            (Some(inst), Some(tlas)) => {
+                let blas = &tlas.blases[inst.blas_idx];
+                (blas.uv1s.as_slice(), blas.vcols.as_slice())
+            }
+            _ => (self.uv1s.as_slice(), self.vcols.as_slice()),
+        };
+        let (uv0, uv1) = Self::tri_uvs_from(uv1_slice, tri_idx, attr, u_bary, v_bary, m.uv_repeat);
+
+        if let Some(vc) = vcol_slice.get(tri_idx) {
             if vc[0] != 0xFFFF_FFFF || vc[1] != 0xFFFF_FFFF || vc[2] != 0xFFFF_FFFF {
                 let w0 = 1.0 - u_bary - v_bary;
                 let c = Self::unpack_vcol(vc[0]) * w0 + Self::unpack_vcol(vc[1]) * u_bary + Self::unpack_vcol(vc[2]) * v_bary;
                 m.base = m.base.mulv(c);
             }
+        }
+        if let Some(inst) = inst_opt {
+            m.base = m.base.mulv(inst.tint);
         }
         if let Some(c) = self.textures.sample_pair(m.base_tex, uv0, uv1) {
             m.base = m.base.mulv(v3(c[0], c[1], c[2]));
@@ -827,10 +1637,18 @@ impl Scene {
         }
 
         // Compute orthonormal tangent frame around ns, preserving geometric UV tangent orientation.
-        let has_geo_tan = attr.tangent.dot(attr.tangent) > 1e-6;
-        let b_sign_geo = if has_geo_tan { attr.b_sign } else { 1.0 };
+        let geo_tan_w = match inst_opt {
+            Some(inst) if attr.tangent.dot(attr.tangent) > 1e-6 => xform_dir_col4(&inst.m4, attr.tangent),
+            _ => attr.tangent,
+        };
+        let has_geo_tan = geo_tan_w.dot(geo_tan_w) > 1e-6;
+        let b_sign_geo = if has_geo_tan {
+            if let Some(inst) = inst_opt { attr.b_sign * inst.det_sign } else { attr.b_sign }
+        } else {
+            1.0
+        };
         let (t1_base, t2_base) = if has_geo_tan {
-            let t = (attr.tangent - ns * ns.dot(attr.tangent)).norm();
+            let t = (geo_tan_w - ns * ns.dot(geo_tan_w)).norm();
             let b = ns.cross(t) * b_sign_geo;
             (t, b)
         } else {
@@ -854,7 +1672,7 @@ impl Scene {
 
         if let Some(nt) = self.textures.sample_rgb_pair(m.normal_tex, uv0, uv1) {
             let nx = (nt.x * 2.0 - 1.0) * m.normal_scale;
-            let ny = (nt.y * 2.0 - 1.0) * m.normal_scale;
+            let ny = (nt.y * 2.0 - 1.0) * m.normal_scale_y;
             let nz = (nt.z * 2.0 - 1.0).max(0.05);
             let mapped = (t1 * nx + t2 * ny + ns * nz).norm();
             // Keep perturbed normal in the geometric front hemisphere.
@@ -866,7 +1684,7 @@ impl Scene {
 
         let n_cc = if let Some(cnt) = self.textures.sample_rgb_pair(m.clearcoat_normal_tex, uv0, uv1) {
             let nx = (cnt.x * 2.0 - 1.0) * m.normal_scale;
-            let ny = (cnt.y * 2.0 - 1.0) * m.normal_scale;
+            let ny = (cnt.y * 2.0 - 1.0) * m.normal_scale_y;
             let nz = (cnt.z * 2.0 - 1.0).max(0.05);
             let mapped = (t1_base * nx + t2_base * ny + ns_base * nz).norm();
             if mapped.dot(ng) > 0.05 { mapped } else { (mapped + ng * 0.25).norm() }
@@ -874,8 +1692,27 @@ impl Scene {
             ns
         };
 
-        if let Some(Some(prog)) = self.shader_progs.get(attr.mat as usize) {
-            if let Some(vo) = node_vm::eval_graph(prog, uv0.0, uv0.1, uv1.0, uv1.1, ns, t1, t2, view_dir, &self.textures) {
+        if let Some(Some(prog)) = self.shader_progs.get(eff_mat as usize) {
+            let (p_obj, p_world, t1_obj, t2_obj) = match (inst_opt, &self.cpu_tlas) {
+                (Some(inst), Some(tlas)) => {
+                    let g = &tlas.blases[inst.blas_idx].bvh.tris[tri_idx];
+                    let po = g.p0 + g.e1 * u_bary + g.e2 * v_bary;
+                    (po, xform_point_col4(&inst.m4, po), xform_dir_3x4(&inst.inv_m4, t1), xform_dir_3x4(&inst.inv_m4, t2))
+                }
+                _ => {
+                    let pw = {
+                        let g = &self.bvh.tris[tri_idx];
+                        g.p0 + g.e1 * u_bary + g.e2 * v_bary
+                    };
+                    if let Some(mw) = self.mat_inv_worlds.get(eff_mat as usize) {
+                        let po = xform_point_3x4(mw, pw);
+                        (po, pw, xform_dir_3x4(mw, t1), xform_dir_3x4(mw, t2))
+                    } else {
+                        (pw, pw, t1, t2)
+                    }
+                }
+            };
+            if let Some(vo) = node_vm::eval_shader_vm_obj(prog, uv0.0, uv0.1, uv1.0, uv1.1, p_obj, p_world, ns, t1, t2, t1_obj, t2_obj, view_dir, &self.textures) {
                 if vo.has_base { m.base = vo.base; }
                 if vo.has_metal { m.metal = vo.metal; }
                 if vo.has_rough { m.rough = vo.rough; }
@@ -1000,31 +1837,43 @@ impl Scene {
     }
 
     fn sample_emissive_tri(&self, r_sel: f32, r1: f32, r2: f32) -> Option<(u32, V3, V3, V3, f32)> {
-        if self.emissive_tris.is_empty() || self.emissive_total <= 0.0 { return None; }
+        if self.emissive_entries.is_empty() || self.emissive_total <= 0.0 { return None; }
         let target = r_sel * self.emissive_total;
         let mut lo = 0usize;
-        let mut hi = self.emissive_tris.len();
+        let mut hi = self.emissive_entries.len();
         while lo + 1 < hi {
             let mid = (lo + hi) / 2;
             if self.emissive_cdf[mid] <= target { lo = mid; } else { hi = mid; }
         }
-        let tri_idx = self.emissive_tris[lo];
-        let g = &self.bvh.tris[tri_idx as usize];
-        let a = &self.bvh.attrs[tri_idx as usize];
+        let (inst_idx, tri_idx) = self.emissive_entries[lo];
         let su = r1.sqrt();
         let b0 = 1.0 - su;
         let b1 = r2 * su;
-        let lp = g.p0 + g.e1 * b0 + g.e2 * b1;
-        let ng = g.e1.cross(g.e2).norm();
-        let m = self.material(a.mat);
+        let (lp, ng, mat_id, uv1_slice, a) = if inst_idx < 0 {
+            let g = &self.bvh.tris[tri_idx as usize];
+            let a = &self.bvh.attrs[tri_idx as usize];
+            (g.p0 + g.e1 * b0 + g.e2 * b1, g.e1.cross(g.e2).norm(), a.mat, self.uv1s.as_slice(), a)
+        } else {
+            let tlas = self.cpu_tlas.as_ref()?;
+            let inst = tlas.instances.get(inst_idx as usize)?;
+            let blas = tlas.blases.get(inst.blas_idx)?;
+            let g = &blas.bvh.tris[tri_idx as usize];
+            let a = &blas.bvh.attrs[tri_idx as usize];
+            let lp_l = g.p0 + g.e1 * b0 + g.e2 * b1;
+            let ng_l = g.e1.cross(g.e2);
+            let mat_id = if inst.mat_override >= 0 { inst.mat_override as u32 } else { a.mat };
+            (xform_point_col4(&inst.m4, lp_l), xform_normal_m3(&inst.normal_m3, ng_l), mat_id, blas.uv1s.as_slice(), a)
+        };
+        let m = self.material(mat_id);
         let mut emit = m.emit;
         if m.emit_tex >= 0 {
-            let (uv0, uv1) = self.tri_uvs(tri_idx as usize, a, b0, b1, m.uv_repeat);
+            let (uv0, uv1) = Self::tri_uvs_from(uv1_slice, tri_idx as usize, a, b0, b1, m.uv_repeat);
             if let Some(c) = self.textures.sample_rgb_pair(m.emit_tex, uv0, uv1) {
                 emit = emit.mulv(c);
             }
         }
-        let area_pdf = (self.emissive_power[lo] / self.emissive_total) / a.area.max(1e-9);
+        let area_w = self.emissive_area[lo].max(1e-9);
+        let area_pdf = (self.emissive_power[lo] / self.emissive_total) / area_w;
         Some((tri_idx, lp, ng, emit, area_pdf))
     }
 
@@ -1032,11 +1881,22 @@ impl Scene {
     fn shadow_transmittance(&self, mut o: V3, d: V3, mut tmax: f32) -> V3 {
         let mut tr = V3::ONE;
         for _ in 0..8 {
-            let Some(hit) = self.bvh.intersect(o, d, tmax) else { break; };
-            let a = &self.bvh.attrs[hit.tri as usize];
-            let mut m = self.material(a.mat);
+            let Some(hit) = self.intersect(o, d, tmax) else { break; };
+            let (a, uv1_slice, mat_id, tint) = if hit.inst_idx < 0 {
+                let a = &self.bvh.attrs[hit.tri as usize];
+                (a, self.uv1s.as_slice(), a.mat, V3::ONE)
+            } else {
+                let Some(tlas) = &self.cpu_tlas else { break; };
+                let inst = &tlas.instances[hit.inst_idx as usize];
+                let blas = &tlas.blases[inst.blas_idx];
+                let a = &blas.bvh.attrs[hit.tri as usize];
+                let mid = if inst.mat_override >= 0 { inst.mat_override as u32 } else { a.mat };
+                (a, blas.uv1s.as_slice(), mid, inst.tint)
+            };
+            let mut m = self.material(mat_id);
+            m.base = m.base.mulv(tint);
             if m.base_tex >= 0 || m.alpha_tex >= 0 || m.opacity < 1.0 || m.alpha_cutoff > 0.0 {
-                let (uv0, uv1) = self.tri_uvs(hit.tri as usize, a, hit.u, hit.v, m.uv_repeat);
+                let (uv0, uv1) = Self::tri_uvs_from(uv1_slice, hit.tri as usize, a, hit.u, hit.v, m.uv_repeat);
                 if let Some(c) = self.textures.sample_pair(m.base_tex, uv0, uv1) {
                     m.base = m.base.mulv(v3(c[0], c[1], c[2]));
                     m.opacity *= c[3];
@@ -1071,29 +1931,59 @@ impl Scene {
 
     /// Direct lighting at a surface point (punctual/spot/area lights, emissive mesh NEE + HDRI with MIS).
     pub(crate) fn direct(&self, p: V3, ng: V3, sh: &Shade, v: V3, rng: &mut Sampler) -> V3 {
+        self.direct_with_term_pt(p, p, ng, sh, v, rng)
+    }
+
+    pub(crate) fn direct_with_term_pt(&self, p: V3, p_term: V3, ng: V3, sh: &Shade, v: V3, rng: &mut Sampler) -> V3 {
         let mut sum = V3::ZERO;
-        let origin_front = p + ng * self.eps;
+        let origin_front = p_term + ng * self.eps;
         let origin_back = p - ng * self.eps;
         let min_cos = if sh.subsurface > 0.0 { -0.5 } else { 0.0 };
         if !self.lights.is_empty() {
-            let nl = self.lights.len();
-            let li = ((rng.f() * nl as f32) as usize).min(nl - 1);
+            let light_weight = |l: &Light| -> f32 {
+                let d2 = if l.kind == 1 {
+                    1.0
+                } else {
+                    let to = l.pos - p;
+                    to.dot(to).max(0.04)
+                };
+                (l.color.maxc() / d2).max(1e-4)
+            };
+            let mut sum_w = 0.0f32;
+            for l in &self.lights {
+                sum_w += light_weight(l);
+            }
+            let target = rng.f() * sum_w;
+            let mut acc_w = 0.0f32;
+            let mut li = self.lights.len() - 1;
+            let mut w_li = light_weight(&self.lights[li]);
+            for (i, l) in self.lights.iter().enumerate() {
+                let w = light_weight(l);
+                acc_w += w;
+                if target <= acc_w || i + 1 == self.lights.len() {
+                    li = i;
+                    w_li = w;
+                    break;
+                }
+            }
+            let inv_pmf = sum_w / w_li.max(1e-8);
             let l = &self.lights[li];
             let (r1, r2) = rng.f2();
             if let Some((dir, dist, radiance, pdf_scale)) = self.eval_light_sample(p, l, r1, r2) {
                 let cos = sh.n.dot(dir);
                 if cos > min_cos {
                     let (sh_org, eff_cos) = if cos > 0.0 { (origin_front, cos) } else { (origin_back, 1.0) };
+                    let term_w = if cos > 0.0 { eval_shadow_terminator_factor(ng, sh.n, dir) } else { 1.0 };
                     let no_shadow = l.kind != 3 && l.area_u.z > 0.5;
                     let tmax = if dist.is_finite() { dist * 0.999 } else { f32::INFINITY };
                     let tr_shadow = if no_shadow { V3::ONE } else { self.shadow_transmittance(sh_org, dir, tmax) };
-                    if tr_shadow.maxc() > 0.0 {
-                        sum = sum + sh.eval(dir, v).mulv(radiance).mulv(tr_shadow) * (eff_cos * pdf_scale * nl as f32);
+                    if tr_shadow.maxc() > 0.0 && term_w > 0.0 {
+                        sum = sum + sh.eval(dir, v).mulv(radiance).mulv(tr_shadow) * (eff_cos * term_w * pdf_scale * inv_pmf);
                     }
                 }
             }
         }
-        if !self.emissive_tris.is_empty() {
+        if !self.emissive_entries.is_empty() {
             let r_sel = rng.f();
             let (r1, r2) = rng.f2();
             if let Some((_ti, lp, ng_l, emit, area_pdf)) = self.sample_emissive_tri(r_sel, r1, r2) {
@@ -1106,11 +1996,12 @@ impl Scene {
                     let cos_l = (-dir).dot(ng_l).abs();
                     if cos_s > min_cos && cos_l > 1e-4 {
                         let (sh_org, eff_cos) = if cos_s > 0.0 { (origin_front, cos_s) } else { (origin_back, 1.0) };
-                        let tr_shadow = self.shadow_transmittance(sh_org, dir, dist * 0.998);
+                        let term_w = if cos_s > 0.0 { eval_shadow_terminator_factor(ng, sh.n, dir) } else { 1.0 };
+                        let tr_shadow = if term_w > 0.0 { self.shadow_transmittance(sh_org, dir, dist * 0.998) } else { V3::ZERO };
                         if tr_shadow.maxc() > 0.0 {
                             let solid_pdf = area_pdf * d2 / cos_l;
                             let w = power(solid_pdf, sh.pdf(dir, v));
-                            sum = sum + sh.eval(dir, v).mulv(emit).mulv(tr_shadow) * (eff_cos * w / solid_pdf);
+                            sum = sum + sh.eval(dir, v).mulv(emit).mulv(tr_shadow) * (eff_cos * term_w * w / solid_pdf);
                         }
                     }
                 }
@@ -1122,15 +2013,203 @@ impl Scene {
                 let cos = sh.n.dot(dir);
                 if cos > min_cos {
                     let (sh_org, eff_cos) = if cos > 0.0 { (origin_front, cos) } else { (origin_back, 1.0) };
-                    let tr_shadow = self.shadow_transmittance(sh_org, dir, f32::INFINITY);
+                    let term_w = if cos > 0.0 { eval_shadow_terminator_factor(ng, sh.n, dir) } else { 1.0 };
+                    let tr_shadow = if term_w > 0.0 { self.shadow_transmittance(sh_org, dir, f32::INFINITY) } else { V3::ZERO };
                     if tr_shadow.maxc() > 0.0 {
                         let w = power(pdf, sh.pdf(dir, v));
-                        sum = sum + sh.eval(dir, v).mulv(rad).mulv(tr_shadow) * (eff_cos * w / pdf);
+                        sum = sum + sh.eval(dir, v).mulv(rad).mulv(tr_shadow) * (eff_cos * term_w * w / pdf);
                     }
                 }
             }
         }
         sum
+    }
+
+    /// Volumetric Random-Walk Subsurface Scattering inside a mesh (16/24 internal walk steps, Chiang albedo + HG phase).
+    fn random_walk_sss(
+        &self,
+        entry_pt: V3,
+        entry_ng: V3,
+        entry_ns: V3,
+        entry_inst: i32,
+        entry_mat: u32,
+        base_albedo: V3,
+        sss_radius: V3,
+        sss_scale: f32,
+        sss_aniso: f32,
+        max_walk_steps: u32,
+        rng: &mut Sampler,
+    ) -> Option<SssWalkExit> {
+        let max_abs = entry_pt.x.abs().max(entry_pt.y.abs()).max(entry_pt.z.abs());
+        let eps = self.eps.max(1e-5).max(max_abs * 2e-6);
+        let g = sss_aniso.clamp(-0.85, 0.85);
+        let scale = sss_scale.max(1e-4);
+        let d_mfp = (sss_radius * scale).max(V3::splat(1e-4));
+        let alpha = sss_chiang_albedo(base_albedo, g);
+        let denom_mfp = d_mfp.mulv(V3::ONE - alpha * g).max(V3::splat(1e-4));
+        let sigma_t = v3(1.0 / denom_mfp.x, 1.0 / denom_mfp.y, 1.0 / denom_mfp.z);
+        let sigma_s = alpha.mulv(sigma_t);
+
+        let in_n = -entry_ng;
+        let (b1, b2) = basis(in_n);
+        let (u1, u2) = rng.f2();
+        let r_cos = u1.sqrt();
+        let phi0 = 2.0 * PI * u2;
+        let mut dir = (b1 * (r_cos * phi0.cos()) + b2 * (r_cos * phi0.sin()) + in_n * (1.0 - u1).max(0.0).sqrt()).norm();
+        let mut p = entry_pt - entry_ng * (eps * 3.0);
+        let mut thr_walk = V3::ONE;
+        let base_clamped = base_albedo.clamp(0.0, 1.0);
+
+        for step in 0..max_walk_steps {
+            let hit_opt = self.intersect(p, dir, f32::INFINITY);
+            let hit_mat = |h: &SceneHit| -> u32 {
+                if h.inst_idx < 0 {
+                    self.bvh.attrs[h.tri as usize].mat
+                } else if let Some(tlas) = &self.cpu_tlas {
+                    let inst = &tlas.instances[h.inst_idx as usize];
+                    if inst.mat_override >= 0 {
+                        inst.mat_override as u32
+                    } else {
+                        tlas.blases[inst.blas_idx].bvh.attrs[h.tri as usize].mat
+                    }
+                } else {
+                    u32::MAX
+                }
+            };
+            if step == 0 {
+                let is_open_sheet = match &hit_opt {
+                    None => true,
+                    Some(h) => h.inst_idx != entry_inst || hit_mat(h) != entry_mat,
+                };
+                if is_open_sheet {
+                    let p_transmit = (0.5 + 0.35 * g).clamp(0.15, 0.85);
+                    if rng.f() < p_transmit {
+                        let sigma_a = ((V3::ONE - alpha).mulv(sigma_t)).max(V3::ZERO);
+                        let tr_thin = (-sigma_a * 0.005).exp();
+                        return Some(SssWalkExit {
+                            throughput: base_clamped.mulv(tr_thin),
+                            pt: entry_pt,
+                            pt_term: entry_pt,
+                            ng: -entry_ng,
+                            ns: -entry_ns,
+                        });
+                    }
+                    return Some(SssWalkExit {
+                        throughput: base_clamped,
+                        pt: entry_pt,
+                        pt_term: entry_pt,
+                        ng: entry_ng,
+                        ns: entry_ns,
+                    });
+                }
+            }
+            let hit = hit_opt?;
+
+            let p_raw = thr_walk.max(V3::splat(1e-4));
+            let p_chan = p_raw / (p_raw.x + p_raw.y + p_raw.z);
+            let u_chan = rng.f();
+            let sig_tc = if u_chan < p_chan.x {
+                sigma_t.x
+            } else if u_chan < p_chan.x + p_chan.y {
+                sigma_t.y
+            } else {
+                sigma_t.z
+            };
+            let u_dist = rng.f().clamp(0.0, 0.999_999);
+            let t_vol = -(1.0 - u_dist).max(1e-7).ln() / sig_tc.max(1e-4);
+
+            if hit.t <= t_vol {
+                if hit.inst_idx != entry_inst || hit_mat(&hit) != entry_mat {
+                    return None;
+                }
+                let tr = (-sigma_t * hit.t).exp();
+                let pdf_exit = p_chan.dot(tr).max(1e-12);
+                thr_walk = (thr_walk.mulv(tr) / pdf_exit).min(V3::splat(16.0));
+                if step == 0 {
+                    thr_walk = thr_walk.mulv(base_clamped);
+                }
+                let (hg, ha, inst_opt) = if hit.inst_idx < 0 {
+                    (&self.bvh.tris[hit.tri as usize], &self.bvh.attrs[hit.tri as usize], None)
+                } else {
+                    let tlas = self.cpu_tlas.as_ref()?;
+                    let inst = &tlas.instances[hit.inst_idx as usize];
+                    let blas = &tlas.blases[inst.blas_idx];
+                    (&blas.bvh.tris[hit.tri as usize], &blas.bvh.attrs[hit.tri as usize], Some(inst))
+                };
+                let pt_exit = p + dir * hit.t;
+                let ng_raw = hg.e1.cross(hg.e2);
+                let mut ng_exit = match inst_opt {
+                    Some(inst) => xform_normal_m3(&inst.normal_m3, ng_raw),
+                    None => ng_raw.norm(),
+                };
+                if ng_exit.dot(dir) < 0.0 {
+                    ng_exit = -ng_exit;
+                }
+                let hw0 = 1.0 - hit.u - hit.v;
+                let ns_raw = if ha.n0.dot(ha.n0) > 0.0 {
+                    ha.n0 * hw0 + ha.n1 * hit.u + ha.n2 * hit.v
+                } else {
+                    ng_raw
+                };
+                let mut ns_exit = match inst_opt {
+                    Some(inst) if ha.n0.dot(ha.n0) > 0.0 => xform_normal_m3(&inst.normal_m3, ns_raw),
+                    Some(_) => ng_exit,
+                    None if ha.n0.dot(ha.n0) > 0.0 => ns_raw.norm(),
+                    None => ng_exit,
+                };
+                if ns_exit.dot(ng_exit) < 0.0 {
+                    ns_exit = -ns_exit;
+                }
+                let (p0, p1, p2) = match inst_opt {
+                    Some(inst) => (
+                        xform_point_col4(&inst.m4, hg.p0),
+                        xform_point_col4(&inst.m4, hg.p0 + hg.e1),
+                        xform_point_col4(&inst.m4, hg.p0 + hg.e2),
+                    ),
+                    None => (hg.p0, hg.p0 + hg.e1, hg.p0 + hg.e2),
+                };
+                let n_world = |n_loc: V3| -> V3 {
+                    if n_loc.dot(n_loc) > 1e-8 {
+                        match inst_opt {
+                            Some(inst) => xform_normal_m3(&inst.normal_m3, n_loc),
+                            None => n_loc.norm(),
+                        }
+                    } else {
+                        ng_exit
+                    }
+                };
+                let n0_b = n_world(ha.n0);
+                let n1_b = n_world(ha.n1);
+                let n2_b = n_world(ha.n2);
+                let n0_w = if n0_b.dot(ng_exit) < 0.0 { -n0_b } else { n0_b };
+                let n1_w = if n1_b.dot(ng_exit) < 0.0 { -n1_b } else { n1_b };
+                let n2_w = if n2_b.dot(ng_exit) < 0.0 { -n2_b } else { n2_b };
+                let off = eval_shadow_terminator_offset(pt_exit, ng_exit, p0, p1, p2, n0_w, n1_w, n2_w, hw0, hit.u, hit.v, 0.5);
+                return Some(SssWalkExit {
+                    throughput: thr_walk,
+                    pt: pt_exit,
+                    pt_term: pt_exit + off,
+                    ng: ng_exit,
+                    ns: ns_exit,
+                });
+            }
+
+            let tr = (-sigma_t * t_vol).exp();
+            let pdf_scatter = p_chan.dot(sigma_t.mulv(tr)).max(1e-12);
+            thr_walk = (thr_walk.mulv(sigma_s.mulv(tr)) / pdf_scatter).min(V3::splat(16.0));
+            p = p + dir * t_vol;
+
+            if step >= 4 {
+                let rr_prob = thr_walk.maxc().clamp(0.05, 0.95);
+                if rng.f() > rr_prob {
+                    return None;
+                }
+                thr_walk = (thr_walk / rr_prob).min(V3::splat(16.0));
+            }
+            let (hu1, hu2) = rng.f2();
+            dir = hg_sample(dir, g, hu1, hu2);
+        }
+        None
     }
 
     fn direct_volume(&self, p: V3, d: V3, rng: &mut Sampler) -> V3 {
@@ -1144,7 +2223,7 @@ impl Scene {
                 let tr_shadow = self.shadow_transmittance(p, dir, tmax);
                 if tr_shadow.maxc() > 0.0 {
                     let ph = hg_phase(d.dot(dir), self.vol.anisotropy);
-                    let tr = if dist.is_finite() { (-self.vol.density * dist).exp() } else { 0.0 };
+                    let tr = self.vol.transmittance(p, dir, dist, rng);
                     sum = sum + radiance.mulv(tr_shadow) * (ph * tr * pdf_scale * nl as f32);
                 }
             }
@@ -1155,7 +2234,7 @@ impl Scene {
                 let tr_shadow = self.shadow_transmittance(p, dir, f32::INFINITY);
                 if tr_shadow.maxc() > 0.0 {
                     let ph = hg_phase(d.dot(dir), self.vol.anisotropy);
-                    let tr = (-self.vol.density * self.vol.max_dist).exp();
+                    let tr = self.vol.transmittance(p, dir, f32::INFINITY, rng);
                     sum = sum + rad.mulv(tr_shadow) * (ph * tr / pdf);
                 }
             }
@@ -1163,7 +2242,15 @@ impl Scene {
         sum
     }
 
-    pub(crate) fn trace(&self, mut o: V3, mut d: V3, rng: &mut Sampler, p: &RenderParams) -> Sample {
+    pub(crate) fn trace(&self, o: V3, d: V3, rng: &mut Sampler, p: &RenderParams) -> Sample {
+        self.trace_internal(o, d, rng, p, None)
+    }
+
+    pub(crate) fn trace_indirect_bake(&self, o: V3, d: V3, rng: &mut Sampler, p: &RenderParams, initial_pdf: f32) -> Sample {
+        self.trace_internal(o, d, rng, p, Some(initial_pdf))
+    }
+
+    fn trace_internal(&self, mut o: V3, mut d: V3, rng: &mut Sampler, p: &RenderParams, bake_initial_pdf: Option<f32>) -> Sample {
         let mut thr = V3::ONE;
         let mut rad = V3::ZERO;
         let mut alpha = 1.0;
@@ -1181,40 +2268,72 @@ impl Scene {
         loop {
             guard += 1;
             if guard > 64 { break; }
-            let hit_opt = self.bvh.intersect(o, d, f32::INFINITY);
+            let hit_opt = self.intersect(o, d, f32::INFINITY);
 
-            // Homogeneous volume scattering
+            // Volumetric scattering (homogeneous analytic or heterogeneous Woodcock tracking within domain)
             if self.vol.density > 0.0 && !inside_trans {
-                let max_t = hit_opt.as_ref().map(|h| h.t).unwrap_or(self.vol.max_dist);
-                let t_vol = -(1.0 - rng.f()).max(1e-7).ln() / self.vol.density;
-                if t_vol < max_t {
-                    let vp = o + d * t_vol;
-                    if !aov_done {
-                        albedo = self.vol.color;
-                        normal = -d;
-                        primary_rough = 1.0;
-                        aov_done = true;
+                let surf_t = hit_opt.as_ref().map(|h| h.t).unwrap_or(f32::INFINITY);
+                let (seg_n, seg_f) = self.vol.intersect_domain(o, d, surf_t);
+                if seg_f > seg_n + 1e-5 {
+                    let mut scatter_t: Option<f32> = None;
+                    if self.vol.is_homogeneous() {
+                        let t_vol = -(1.0 - rng.f()).max(1e-7).ln() / self.vol.density;
+                        let cand = seg_n + t_vol;
+                        if cand < seg_f {
+                            scatter_t = Some(cand);
+                        }
+                    } else {
+                        let mut t = seg_n;
+                        for _ in 0..64 {
+                            let dt = -(1.0 - rng.f()).max(1e-7).ln() / self.vol.density;
+                            t += dt;
+                            if t >= seg_f {
+                                break;
+                            }
+                            let dens = self.vol.eval_density(o + d * t);
+                            if rng.f() * self.vol.density < dens {
+                                scatter_t = Some(t);
+                                break;
+                            }
+                        }
                     }
-                    if bounce >= p.max_bounces { break; }
-                    thr = thr.mulv(self.vol.color);
-                    rad = rad + thr.mulv(self.direct_volume(vp, d, rng));
-                    let (u1, u2) = rng.f2();
-                    let prev_d = d;
-                    d = hg_sample(d, self.vol.anisotropy, u1, u2);
-                    o = vp;
-                    specular = false;
-                    last_pdf = hg_phase(prev_d.dot(d), self.vol.anisotropy);
-                    bounce += 1;
-                    continue;
+                    if let Some(t_scat) = scatter_t {
+                        let vp = o + d * t_scat;
+                        if !aov_done {
+                            albedo = self.vol.color;
+                            normal = -d;
+                            primary_rough = 1.0;
+                            aov_done = true;
+                        }
+                        if self.vol.emission.maxc() > 0.0 {
+                            rad = rad + thr.mulv(self.vol.emission);
+                        }
+                        if bounce >= p.max_bounces { break; }
+                        thr = thr.mulv(self.vol.color);
+                        rad = rad + thr.mulv(self.direct_volume(vp, d, rng));
+                        let (u1, u2) = rng.f2();
+                        let prev_d = d;
+                        d = hg_sample(d, self.vol.anisotropy, u1, u2);
+                        o = vp;
+                        specular = false;
+                        last_pdf = hg_phase(prev_d.dot(d), self.vol.anisotropy);
+                        bounce += 1;
+                        continue;
+                    }
                 }
             }
 
             let Some(hit) = hit_opt else {
                 if bounce == 0 {
-                    match self.bg_mode {
-                        1 => rad = rad + thr.mulv(self.bg),
-                        2 => { alpha = 0.0; }
-                        _ => rad = rad + thr.mulv(self.env.eval(d)),
+                    if let Some(b_pdf) = bake_initial_pdf {
+                        let w = if !self.env.has_image() { 1.0 } else { power(b_pdf, self.env.pdf(d)) };
+                        rad = rad + thr.mulv(self.env.eval(d)) * w;
+                    } else {
+                        match self.bg_mode {
+                            1 => rad = rad + thr.mulv(self.bg),
+                            2 => { alpha = 0.0; }
+                            _ => rad = rad + thr.mulv(self.env.eval(d)),
+                        }
                     }
                     if !aov_done {
                         albedo = V3::ZERO;
@@ -1231,13 +2350,27 @@ impl Scene {
                 break;
             };
 
-            let geom = &self.bvh.tris[hit.tri as usize];
-            let attr = &self.bvh.attrs[hit.tri as usize];
+            let (geom, attr, inst_opt) = if hit.inst_idx < 0 {
+                (&self.bvh.tris[hit.tri as usize], &self.bvh.attrs[hit.tri as usize], None)
+            } else {
+                let Some(tlas) = &self.cpu_tlas else { break; };
+                let inst = &tlas.instances[hit.inst_idx as usize];
+                let blas = &tlas.blases[inst.blas_idx];
+                (&blas.bvh.tris[hit.tri as usize], &blas.bvh.attrs[hit.tri as usize], Some(inst))
+            };
             let pt = o + d * hit.t;
-            let mut ng = geom.e1.cross(geom.e2).norm();
+            let ng_l = geom.e1.cross(geom.e2);
+            let mut ng = match inst_opt {
+                Some(inst) => xform_normal_m3(&inst.normal_m3, ng_l),
+                None => ng_l.norm(),
+            };
             let w0 = 1.0 - hit.u - hit.v;
             let mut ns = if attr.n0.dot(attr.n0) > 0.0 {
-                (attr.n0 * w0 + attr.n1 * hit.u + attr.n2 * hit.v).norm()
+                let ns_l = attr.n0 * w0 + attr.n1 * hit.u + attr.n2 * hit.v;
+                match inst_opt {
+                    Some(inst) => xform_normal_m3(&inst.normal_m3, ns_l),
+                    None => ns_l.norm(),
+                }
             } else {
                 ng
             };
@@ -1245,7 +2378,7 @@ impl Scene {
             let front = ng.dot(d) < 0.0;
             if !front { ng = -ng; ns = -ns; }
 
-            let (m, mut ns, n_cc, mut t1, mut t2) = self.eval_material_hit(hit.tri as usize, attr, hit.u, hit.v, ng, ns, -d);
+            let (m, mut ns, n_cc, mut t1, mut t2) = self.eval_material_hit_inst(hit.inst_idx, hit.tri as usize, attr, hit.u, hit.v, ng, ns, -d);
 
             // Beer-Lambert absorption when travelling inside a transmissive volume
             if inside_trans && medium_sigma.maxc() > 0.0 {
@@ -1262,20 +2395,32 @@ impl Scene {
                 continue;
             }
 
-            // Emissive contribution (with MIS if reached via non-delta indirect bounce)
+            // Emissive contribution (with MIS against NEE on non-delta indirect or bake bounce-0)
             if m.emit.maxc() > 0.0 {
-                let w_emit = if bounce == 0 || specular || self.emissive_total <= 0.0 {
-                    1.0
+                let mis_pdf = if bounce == 0 {
+                    bake_initial_pdf
+                } else if !specular {
+                    Some(last_pdf)
                 } else {
-                    let e_idx = self.tri_to_emissive[hit.tri as usize];
+                    None
+                };
+                let w_emit = if let (Some(b_pdf), true) = (mis_pdf, self.emissive_total > 0.0) {
+                    let e_idx = if hit.inst_idx < 0 {
+                        self.tri_to_emissive[hit.tri as usize]
+                    } else {
+                        self.inst_tri_to_emissive.get(&(hit.inst_idx as usize, hit.tri)).copied().unwrap_or(-1)
+                    };
                     if e_idx >= 0 {
                         let cos_l = (-d).dot(ng).abs().max(1e-4);
-                        let area_pdf = (self.emissive_power[e_idx as usize] / self.emissive_total) / attr.area.max(1e-9);
+                        let area_w = self.emissive_area[e_idx as usize].max(1e-9);
+                        let area_pdf = (self.emissive_power[e_idx as usize] / self.emissive_total) / area_w;
                         let solid_pdf = area_pdf * (hit.t * hit.t) / cos_l;
-                        power(last_pdf, solid_pdf)
+                        power(b_pdf, solid_pdf)
                     } else {
                         1.0
                     }
+                } else {
+                    1.0
                 };
                 rad = rad + thr.mulv(m.emit) * w_emit;
             }
@@ -1305,44 +2450,70 @@ impl Scene {
                 let (u1, u2) = rng.f2();
                 let hl = sample_vndf_aniso(to_local(v), alpha, alpha, u1, u2);
                 let h = (t1 * hl.x + t2 * hl.y + ns * hl.z).norm();
-                let eta = if front { m.ior } else { 1.0 / m.ior };
                 let vh = v.dot(h).max(1e-4);
-                let f = fresnel_dielectric(vh, eta);
-                let (ndir, refracted) = if rng.f() < f {
-                    (d - h * (2.0 * d.dot(h)), false)
-                } else {
-                    let r = 1.0 / eta;
-                    let c = -d.dot(h);
-                    let k = 1.0 - r * r * (1.0 - c * c);
-                    if k < 0.0 {
+                if m.thin_walled {
+                    let f_diel = fresnel_dielectric(vh, m.ior);
+                    let f_slab = (2.0 * f_diel / (1.0 + f_diel)).min(0.98);
+                    let (ndir, refracted) = if rng.f() < f_slab {
                         (d - h * (2.0 * d.dot(h)), false)
                     } else {
-                        ((d * r + h * (r * c - k.sqrt())).norm(), true)
-                    }
-                };
-                let nl_abs = ndir.dot(ns).abs().max(1e-4);
-                let g1_l = smith_g1_aniso(v3(ndir.dot(t1), ndir.dot(t2), nl_abs), alpha, alpha);
-                thr = thr * g1_l;
-
-                if refracted {
-                    if front {
-                        // Tint once on entry (matches glTF KHR_materials_transmission).
-                        thr = thr.mulv(m.base);
-                        medium_sigma = if m.attenuation_dist > 0.0 {
-                            -m.attenuation_color.clamp(1e-4, 1.0).ln() / m.attenuation_dist
+                        let cand = if m.rough > 0.02 {
+                            let c = (d + (h - ns) * (1.0 - 1.0 / m.ior.max(1.05))).norm();
+                            if c.dot(-ng) > 1e-4 { c } else { d }
                         } else {
-                            V3::ZERO
+                            d
                         };
+                        (cand, true)
+                    };
+                    let nl_abs = ndir.dot(ns).abs().max(1e-4);
+                    let g1_l = smith_g1_aniso(v3(ndir.dot(t1), ndir.dot(t2), nl_abs), alpha, alpha);
+                    thr = thr * g1_l;
+                    if refracted {
+                        thr = thr.mulv(m.base);
+                        o = pt - ng * self.eps;
                     } else {
-                        medium_sigma = V3::ZERO;
+                        o = pt + ng * self.eps;
                     }
-                    inside_trans = front;
-                    o = pt - ng * self.eps;
+                    d = ndir;
                 } else {
-                    inside_trans = !front;
-                    o = pt + ng * self.eps;
+                    let eta = if front { m.ior } else { 1.0 / m.ior };
+                    let f = fresnel_dielectric(vh, eta);
+                    let (ndir, refracted) = if rng.f() < f {
+                        (d - h * (2.0 * d.dot(h)), false)
+                    } else {
+                        let r = 1.0 / eta;
+                        let c = -d.dot(h);
+                        let k = 1.0 - r * r * (1.0 - c * c);
+                        if k < 0.0 {
+                            (d - h * (2.0 * d.dot(h)), false)
+                        } else {
+                            ((d * r + h * (r * c - k.sqrt())).norm(), true)
+                        }
+                    };
+                    let nl_abs = ndir.dot(ns).abs().max(1e-4);
+                    let g1_l = smith_g1_aniso(v3(ndir.dot(t1), ndir.dot(t2), nl_abs), alpha, alpha);
+                    thr = thr * g1_l;
+
+                    if refracted {
+                        if front {
+                            // Tint once on entry (matches glTF KHR_materials_transmission).
+                            thr = thr.mulv(m.base);
+                            medium_sigma = if m.attenuation_dist > 0.0 {
+                                -m.attenuation_color.clamp(1e-4, 1.0).ln() / m.attenuation_dist
+                            } else {
+                                V3::ZERO
+                            };
+                        } else {
+                            medium_sigma = V3::ZERO;
+                        }
+                        inside_trans = front;
+                        o = pt - ng * self.eps;
+                    } else {
+                        inside_trans = !front;
+                        o = pt + ng * self.eps;
+                    }
+                    d = ndir;
                 }
-                d = ndir;
                 // Transmissive branch does not run direct-light NEE, so skip MIS on next hit.
                 specular = true;
                 last_pdf = 1e6;
@@ -1360,12 +2531,53 @@ impl Scene {
                         t2 = b2;
                     }
                 }
-                let sh = Shade::new(&m, ns, t1, t2, n_cc, v);
-                rad = rad + thr.mulv(self.direct(pt, ng, &sh, v, rng));
+                let (p0, p1, p2) = match inst_opt {
+                    Some(inst) => (
+                        xform_point_col4(&inst.m4, geom.p0),
+                        xform_point_col4(&inst.m4, geom.p0 + geom.e1),
+                        xform_point_col4(&inst.m4, geom.p0 + geom.e2),
+                    ),
+                    None => (geom.p0, geom.p0 + geom.e1, geom.p0 + geom.e2),
+                };
+                let n_world_tri = |n_loc: V3| -> V3 {
+                    if n_loc.dot(n_loc) > 1e-8 {
+                        match inst_opt {
+                            Some(inst) => xform_normal_m3(&inst.normal_m3, n_loc),
+                            None => n_loc.norm(),
+                        }
+                    } else {
+                        ng
+                    }
+                };
+                let n0_b = n_world_tri(attr.n0);
+                let n1_b = n_world_tri(attr.n1);
+                let n2_b = n_world_tri(attr.n2);
+                let n0_w = if n0_b.dot(ng) < 0.0 { -n0_b } else { n0_b };
+                let n1_w = if n1_b.dot(ng) < 0.0 { -n1_b } else { n1_b };
+                let n2_w = if n2_b.dot(ng) < 0.0 { -n2_b } else { n2_b };
+                let term_off = eval_shadow_terminator_offset(pt, ng, p0, p1, p2, n0_w, n1_w, n2_w, w0, hit.u, hit.v, 0.5);
+                let pt_term = pt + term_off;
+
+                let p_sss = (m.subsurface * (1.0 - m.metal)).clamp(0.0, 1.0);
+                let use_walk_sss = p_sss > 0.0 && m.trans <= 0.001 && p.max_bounces >= 2 && (bounce + 1) < p.max_bounces;
+                let walk_sss_prob = if use_walk_sss { p_sss } else { 0.0 };
+                let mut m_entry = m;
+                if walk_sss_prob > 0.0 {
+                    m_entry.ao_factor = m.ao_factor * (1.0 - walk_sss_prob);
+                    m_entry.subsurface = 0.0;
+                }
+                let mut sh = Shade::new(&m_entry, ns, t1, t2, n_cc, v);
+                sh.walk_sss_prob = walk_sss_prob;
+                let indirect_clamp = if p.clamp > 0.0 { (p.clamp * 0.25).max(3.0) } else { f32::INFINITY };
+                let direct_contrib = thr.mulv(self.direct_with_term_pt(pt, pt_term, ng, &sh, v, rng));
+                rad = rad + if bounce >= 1 && indirect_clamp.is_finite() {
+                    direct_contrib.min(V3::splat(indirect_clamp))
+                } else {
+                    direct_contrib
+                };
 
                 let r_lobe = rng.f();
                 let (u1, u2) = rng.f2();
-                let (ndir, w);
                 if r_lobe < sh.p_cc {
                     let vl = sh.to_local_cc(v);
                     let hl = sample_vndf_aniso(vl, sh.alpha_cc, sh.alpha_cc, u1, u2);
@@ -1375,10 +2587,13 @@ impl Scene {
                     let nl_cc = sh.n_cc.dot(l);
                     if nl <= 0.0 || nl_cc <= 0.0 { break; }
                     let fc = sh.clearcoat * schlick_scalar(0.04, v.dot(h).max(0.0));
-                    ndir = l;
-                    w = V3::splat(fc * smith_g1_aniso(sh.to_local_cc(l), sh.alpha_cc, sh.alpha_cc) / sh.p_cc);
+                    let w = V3::splat(fc * smith_g1_aniso(sh.to_local_cc(l), sh.alpha_cc, sh.alpha_cc) / sh.p_cc);
                     specular = sh.alpha_cc < 0.01;
-                } else if r_lobe < sh.p_cc + sh.ps {
+                    last_pdf = sh.pdf(l, v);
+                    thr = thr.mulv(w);
+                    o = pt + ng * self.eps;
+                    d = l;
+                } else if sh.ps > 1e-5 && r_lobe < sh.p_cc + sh.ps {
                     let vl = sh.to_local(v);
                     let hl = sample_vndf_aniso(vl, sh.ax, sh.ay, u1, u2);
                     let h = t1 * hl.x + t2 * hl.y + ns * hl.z;
@@ -1392,34 +2607,89 @@ impl Scene {
                         f = f.lerp(irid.max(f), sh.iridescence);
                     }
                     let coat_atten = 1.0 - sh.clearcoat * schlick_scalar(0.04, ns.dot(v));
-                    ndir = l;
-                    w = f.mulv(sh.ms_comp) * (coat_atten * smith_g1_aniso(sh.to_local(l), sh.ax, sh.ay) / sh.ps);
+                    let w = f.mulv(sh.ms_comp) * (coat_atten * smith_g1_aniso(sh.to_local(l), sh.ax, sh.ay) / sh.ps);
                     specular = sh.ax.max(sh.ay) < 0.01;
+                    last_pdf = sh.pdf(l, v);
+                    thr = thr.mulv(w);
+                    o = if specular { pt + ng * self.eps } else { pt_term + ng * self.eps };
+                    d = l;
                 } else {
-                    let r = u1.sqrt();
-                    let phi = 2.0 * PI * u2;
-                    ndir = (t1 * (r * phi.cos()) + t2 * (r * phi.sin()) + ns * (1.0 - u1).max(0.0).sqrt()).norm();
                     let kd = V3::ONE - schlick(sh.f0, ns.dot(v));
                     let coat_atten = 1.0 - sh.clearcoat * schlick_scalar(0.04, ns.dot(v));
                     let p_diff = (1.0 - sh.ps - sh.p_cc).max(1e-4);
-                    let sss_front = 1.0 - sh.subsurface.clamp(0.0, 1.0) * (1.0 / 6.0);
-                    let mut diff_w = sh.base.mulv(kd) * ((1.0 - sh.metal) * sh.ao * sss_front);
-                    if sh.sheen > 0.0 {
-                        let sheen_atten = 1.0 - (sh.sheen * sh.sheen_color.maxc() * 0.45).clamp(0.0, 0.9);
-                        let h = (ndir + v).norm();
-                        let nh = ns.dot(h).max(0.0);
-                        let nl = ns.dot(ndir).max(1e-4);
-                        let nv = ns.dot(v).max(1e-4);
-                        let s_val = charlie_d(nh, sh.sheen_rough) / (4.0 * (nl + nv - nl * nv).max(0.1));
-                        diff_w = diff_w * sheen_atten + sh.sheen_color * (sh.sheen * s_val * PI);
+                    let take_sss = use_walk_sss && rng.f() < p_sss;
+                    if take_sss {
+                        let mut sss_in_w = kd * ((1.0 - sh.metal) * m.ao_factor);
+                        if sh.sheen > 0.0 {
+                            let sheen_atten = 1.0 - (sh.sheen * sh.sheen_color.maxc() * 0.45).clamp(0.0, 0.9);
+                            sss_in_w = sss_in_w * sheen_atten;
+                        }
+                        thr = thr.mulv(sss_in_w * (coat_atten / p_diff));
+                        let max_walk_steps = if p.max_bounces < 3 { 16 } else { 24 };
+                        let eff_entry_mat = match inst_opt {
+                            Some(inst) if inst.mat_override >= 0 => inst.mat_override as u32,
+                            _ => attr.mat,
+                        };
+                        if let Some(exit) = self.random_walk_sss(
+                            pt, ng, ns, hit.inst_idx, eff_entry_mat, m.base, m.sss_radius, m.sss_scale, m.sss_anisotropy, max_walk_steps, rng,
+                        ) {
+                            thr = thr.mulv(exit.throughput);
+                            let (t1_ex, t2_ex) = basis(exit.ns);
+                            let m_ex = Material {
+                                base: V3::ONE,
+                                metal: 0.0,
+                                rough: 1.0,
+                                ior: 1.0,
+                                specular_intensity: 0.0,
+                                clearcoat: 0.0,
+                                sheen: 0.0,
+                                subsurface: 0.0,
+                                iridescence: 0.0,
+                                ao_factor: 1.0,
+                                ..Material::default()
+                            };
+                            let sh_ex = Shade::new(&m_ex, exit.ns, t1_ex, t2_ex, exit.ns, exit.ns);
+                            let exit_contrib = thr.mulv(self.direct_with_term_pt(exit.pt, exit.pt_term, exit.ng, &sh_ex, exit.ns, rng));
+                            rad = rad + if bounce >= 1 && indirect_clamp.is_finite() {
+                                exit_contrib.min(V3::splat(indirect_clamp))
+                            } else {
+                                exit_contrib
+                            };
+                            let (eu1, eu2) = rng.f2();
+                            let er = eu1.sqrt();
+                            let ephi = 2.0 * PI * eu2;
+                            let ndir = (t1_ex * (er * ephi.cos()) + t2_ex * (er * ephi.sin()) + exit.ns * (1.0 - eu1).max(0.0).sqrt()).norm();
+                            last_pdf = exit.ns.dot(ndir).max(0.0) / PI;
+                            specular = false;
+                            o = exit.pt_term + exit.ng * self.eps;
+                            d = ndir;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let r = u1.sqrt();
+                        let phi = 2.0 * PI * u2;
+                        let ndir = (t1 * (r * phi.cos()) + t2 * (r * phi.sin()) + ns * (1.0 - u1).max(0.0).sqrt()).norm();
+                        let sss_front = 1.0 - sh.subsurface.clamp(0.0, 1.0) * (1.0 / 6.0);
+                        let p_not_sss = (1.0 - walk_sss_prob).max(1e-4);
+                        let mut diff_w = sh.base.mulv(kd) * ((1.0 - sh.metal) * sh.ao * sss_front);
+                        if sh.sheen > 0.0 {
+                            let sheen_atten = 1.0 - (sh.sheen * sh.sheen_color.maxc() * 0.45).clamp(0.0, 0.9);
+                            let h = (ndir + v).norm();
+                            let nh = ns.dot(h).max(0.0);
+                            let nl = ns.dot(ndir).max(1e-4);
+                            let nv = ns.dot(v).max(1e-4);
+                            let s_val = charlie_d(nh, sh.sheen_rough) / (4.0 * (nl + nv - nl * nv).max(0.1));
+                            diff_w = diff_w * sheen_atten + sh.sheen_color * (sh.sheen * s_val * PI);
+                        }
+                        let w = diff_w * (coat_atten / (p_diff * p_not_sss));
+                        specular = false;
+                        last_pdf = sh.pdf(ndir, v);
+                        thr = thr.mulv(w);
+                        o = pt_term + ng * self.eps;
+                        d = ndir;
                     }
-                    w = diff_w * (coat_atten / p_diff);
-                    specular = false;
                 }
-                last_pdf = sh.pdf(ndir, v);
-                thr = thr.mulv(w);
-                o = pt + ng * self.eps;
-                d = ndir;
             }
             bounce += 1;
             if !thr.is_finite() { thr = V3::ZERO; }
@@ -1445,8 +2715,8 @@ impl Scene {
         let sky_exit_n = if p.spp <= 4 { 3u32 } else { 4u32 };
 
         // Conservative padded scene AABB for O(1) sky-pixel rejection (zero edge aliasing)
-        let (b_lo, b_hi) = self.bvh.bounds();
-        let has_bvh = !self.bvh.nodes4.is_empty() && b_lo.x <= b_hi.x;
+        let (b_lo, b_hi) = self.scene_bounds();
+        let has_bvh = (!self.bvh.nodes4.is_empty() || self.cpu_tlas.as_ref().map_or(false, |t| !t.nodes.is_empty())) && b_lo.x <= b_hi.x;
         let (p_lo, p_hi) = if can_sky_cull && has_bvh {
             let d_lo = (b_lo - cam.origin).len();
             let d_hi = (b_hi - cam.origin).len();
@@ -1691,6 +2961,106 @@ pub fn build_tris_and_attrs(pos: &[f32], nrm: &[f32], uvs: &[f32], ids: &[u32], 
     (tris, attrs)
 }
 
+pub fn parse_materials(ms: &[f32], nmat: usize) -> Vec<Material> {
+    (0..nmat).map(|i| {
+        let b = i * MAT_STRIDE;
+        let trans = ms[b + 8];
+        let subsurface = ms[b + 29].clamp(0.0, 1.0);
+        let use_sss_slots = subsurface > 0.0 && trans <= 0.001;
+        let sss_radius = if use_sss_slots {
+            let r = v3_at(ms, b + 23);
+            v3(
+                if r.x > 0.0 { r.x.max(0.005) } else { 1.0 },
+                if r.y > 0.0 { r.y.max(0.005) } else { 0.35 },
+                if r.z > 0.0 { r.z.max(0.005) } else { 0.2 },
+            )
+        } else {
+            v3(1.0, 0.35, 0.2)
+        };
+        let sss_scale = if use_sss_slots && ms[b + 26] > 0.0 {
+            ms[b + 26].max(1e-4)
+        } else {
+            0.05
+        };
+        let sss_anisotropy = if use_sss_slots {
+            ms[b + 39].clamp(-0.85, 0.85)
+        } else {
+            0.0
+        };
+        let thin_walled = !use_sss_slots && trans > 0.001 && ms[b + 39] < -0.5;
+        Material {
+            base: v3_at(ms, b),
+            metal: ms[b + 3],
+            rough: ms[b + 4],
+            emit: v3_at(ms, b + 5),
+            trans,
+            ior: ms[b + 9].max(1.0),
+            opacity: ms[b + 10],
+            base_tex: ms[b + 11] as i32,
+            normal_tex: ms[b + 12] as i32,
+            rough_tex: ms[b + 13] as i32,
+            metal_tex: ms[b + 14] as i32,
+            emit_tex: ms[b + 15] as i32,
+            clearcoat: ms[b + 16],
+            clearcoat_rough: ms[b + 17],
+            sheen: ms[b + 18],
+            sheen_rough: ms[b + 19],
+            sheen_color: v3_at(ms, b + 20),
+            attenuation_color: v3_at(ms, b + 23),
+            attenuation_dist: ms[b + 26],
+            normal_scale: if ms[b + 27].is_finite() { ms[b + 27] } else { 1.0 },
+            normal_scale_y: if ms[b + 30].is_finite() { ms[b + 30] } else { 1.0 },
+            anisotropy: ms[b + 28],
+            subsurface,
+            sss_radius,
+            sss_scale,
+            sss_anisotropy,
+            uv_repeat: [1.0, 1.0],
+            alpha_cutoff: ms[b + 31].clamp(0.0, 1.0),
+            specular_intensity: ms[b + 32],
+            specular_color: v3_at(ms, b + 33),
+            iridescence: ms[b + 36],
+            iridescence_ior: if ms[b + 37] >= 1.0 { ms[b + 37] } else { 1.3 },
+            iridescence_thickness: if ms[b + 38] > 0.0 { ms[b + 38] } else { 400.0 },
+            thickness: if use_sss_slots || thin_walled { 0.0 } else { ms[b + 39].max(0.0) },
+            ao_tex: ms[b + 40] as i32,
+            ao_intensity: ms[b + 41],
+            ao_factor: 1.0,
+            trans_tex: ms[b + 42] as i32,
+            clearcoat_tex: ms[b + 43] as i32,
+            alpha_tex: ms[b + 44] as i32,
+            spec_tex: ms[b + 45] as i32,
+            clearcoat_rough_tex: ms[b + 46] as i32,
+            clearcoat_normal_tex: ms[b + 47] as i32,
+            light_tex: ms[b + 48] as i32,
+            light_intensity: if ms[b + 49] >= 0.0 { ms[b + 49] } else { 1.0 },
+            sheen_color_tex: ms[b + 50] as i32,
+            sheen_rough_tex: ms[b + 51] as i32,
+            irid_tex: ms[b + 52] as i32,
+            thickness_tex: ms[b + 53] as i32,
+            spec_color_tex: ms[b + 54] as i32,
+            irid_thick_tex: ms[b + 55] as i32,
+            thin_walled,
+        }
+    }).collect()
+}
+
+pub fn parse_lights(ls: &[f32], nlight: usize) -> Vec<Light> {
+    (0..nlight).map(|i| {
+        let b = i * LIGHT_STRIDE;
+        Light {
+            kind: ls[b] as u32,
+            pos: v3_at(ls, b + 1),
+            color: v3_at(ls, b + 4),
+            dir: v3_at(ls, b + 7),
+            radius: ls[b + 10],
+            param0: ls[b + 11],
+            param1: ls[b + 12],
+            area_u: v3_at(ls, b + 13),
+        }
+    }).collect()
+}
+
 /// pos/nrm: f32[ntri*9]; uvs: f32[ntri*6] (nullable); mat_ids: u32[ntri];
 /// mats: f32[nmat*32]; lights: f32[nlight*16].
 /// Returns BVH node count, or 0 on invalid input.
@@ -1714,76 +3084,10 @@ pub unsafe extern "C" fn rk_scene_load(
     let (tris, attrs) = build_tris_and_attrs(pos_s, nrm_s, uv_s, ids, ntri);
 
     let ms = f32s(mats, nmat * MAT_STRIDE);
-    let materials: Vec<Material> = (0..nmat).map(|i| {
-        let b = i * MAT_STRIDE;
-        Material {
-            base: v3_at(ms, b),
-            metal: ms[b + 3],
-            rough: ms[b + 4],
-            emit: v3_at(ms, b + 5),
-            trans: ms[b + 8],
-            ior: ms[b + 9].max(1.0),
-            opacity: ms[b + 10],
-            base_tex: ms[b + 11] as i32,
-            normal_tex: ms[b + 12] as i32,
-            rough_tex: ms[b + 13] as i32,
-            metal_tex: ms[b + 14] as i32,
-            emit_tex: ms[b + 15] as i32,
-            clearcoat: ms[b + 16],
-            clearcoat_rough: ms[b + 17],
-            sheen: ms[b + 18],
-            sheen_rough: ms[b + 19],
-            sheen_color: v3_at(ms, b + 20),
-            attenuation_color: v3_at(ms, b + 23),
-            attenuation_dist: ms[b + 26],
-            normal_scale: if ms[b + 27] > 0.0 { ms[b + 27] } else { 1.0 },
-            anisotropy: ms[b + 28],
-            subsurface: ms[b + 29],
-            uv_repeat: [
-                if ms[b + 30].abs() > 1e-6 { ms[b + 30] } else { 1.0 },
-                1.0,
-            ],
-            alpha_cutoff: ms[b + 31].clamp(0.0, 1.0),
-            specular_intensity: ms[b + 32],
-            specular_color: v3_at(ms, b + 33),
-            iridescence: ms[b + 36],
-            iridescence_ior: if ms[b + 37] >= 1.0 { ms[b + 37] } else { 1.3 },
-            iridescence_thickness: if ms[b + 38] > 0.0 { ms[b + 38] } else { 400.0 },
-            thickness: ms[b + 39].max(0.0),
-            ao_tex: ms[b + 40] as i32,
-            ao_intensity: ms[b + 41],
-            ao_factor: 1.0,
-            trans_tex: ms[b + 42] as i32,
-            clearcoat_tex: ms[b + 43] as i32,
-            alpha_tex: ms[b + 44] as i32,
-            spec_tex: ms[b + 45] as i32,
-            clearcoat_rough_tex: ms[b + 46] as i32,
-            clearcoat_normal_tex: ms[b + 47] as i32,
-            light_tex: ms[b + 48] as i32,
-            light_intensity: if ms[b + 49] >= 0.0 { ms[b + 49] } else { 1.0 },
-            sheen_color_tex: ms[b + 50] as i32,
-            sheen_rough_tex: ms[b + 51] as i32,
-            irid_tex: ms[b + 52] as i32,
-            thickness_tex: ms[b + 53] as i32,
-            spec_color_tex: ms[b + 54] as i32,
-            irid_thick_tex: ms[b + 55] as i32,
-        }
-    }).collect();
+    let materials = parse_materials(ms, nmat);
 
     let ls = f32s(lights, nlight * LIGHT_STRIDE);
-    let light_v: Vec<Light> = (0..nlight).map(|i| {
-        let b = i * LIGHT_STRIDE;
-        Light {
-            kind: ls[b] as u32,
-            pos: v3_at(ls, b + 1),
-            color: v3_at(ls, b + 4),
-            dir: v3_at(ls, b + 7),
-            radius: ls[b + 10],
-            param0: ls[b + 11],
-            param1: ls[b + 12],
-            area_u: v3_at(ls, b + 13),
-        }
-    }).collect();
+    let light_v = parse_lights(ls, nlight);
 
     let sc = Scene::new(tris, attrs, materials, light_v);
     let n = sc.bvh.nodes.len();
@@ -1812,6 +3116,46 @@ pub unsafe extern "C" fn rk_refit(pos: *const f32, nrm: *const f32, ntri: usize,
                 area_u: v3_at(ls, b + 13),
             }
         }).collect();
+    }
+    0
+}
+
+/// Fast CPU refit for hybrid world + CpuTlas scenes without rebuilding BLASes or wiping textures/temporal state.
+#[no_mangle]
+pub unsafe extern "C" fn rk_cpu_tlas_refit(
+    pos: *const f32,
+    nrm: *const f32,
+    ntri: usize,
+    inst_mats: *const f32,
+    n_inst: usize,
+    lights: *const f32,
+    nlight: usize,
+) -> i32 {
+    let Some(sc) = scene() else { return -1 };
+    if ntri != sc.bvh.tris.len() {
+        return -2;
+    }
+    if ntri > 0 {
+        if pos.is_null() {
+            return -2;
+        }
+        sc.refit(f32s(pos, ntri * 9), f32s(nrm, ntri * 9));
+    } else {
+        sc.prev_cam = Some(sc.cam);
+    }
+    if n_inst > 0 {
+        let Some(tlas) = sc.cpu_tlas.as_mut() else { return -3; };
+        if inst_mats.is_null() || n_inst != tlas.instances.len() {
+            return -3;
+        }
+        tlas.update_matrices(f32s(inst_mats, n_inst * 16));
+        let (lo, hi) = sc.scene_bounds();
+        sc.eps = ((hi - lo).len() * 2e-6).max(1e-5);
+        sc.rebuild_emissive_table();
+    }
+    if !lights.is_null() || nlight == 0 {
+        let ls = f32s(lights, nlight * LIGHT_STRIDE);
+        sc.lights = parse_lights(ls, nlight);
     }
     0
 }
@@ -1898,6 +3242,41 @@ pub unsafe extern "C" fn rk_set_volume(density: f32, anisotropy: f32, r: f32, g:
         anisotropy: anisotropy.clamp(-0.95, 0.95),
         color: v3(r, g, b).clamp(0.0, 1.0),
         max_dist: if max_dist > 0.0 { max_dist } else { 100.0 },
+        ..Default::default()
+    };
+    0
+}
+
+/// Configure full heterogeneous/bounded volumetric fog from `f32[20]` matching VolumeUniforms `p0..p4`.
+#[no_mangle]
+pub unsafe extern "C" fn rk_set_volume_ext(params: *const f32) -> i32 {
+    let Some(sc) = scene() else { return -1 };
+    if params.is_null() {
+        sc.vol = Volume::default();
+        return 0;
+    }
+    let p = f32s(params, 20);
+    let density = if p[0].is_finite() { p[0].max(0.0) } else { 0.0 };
+    if density <= 0.0 {
+        sc.vol = Volume::default();
+        return 0;
+    }
+    let bmin = v3(p[12], p[13], p[14]);
+    let bmax = v3(p[16], p[17], p[18]);
+    let has_bounds = p[19] > 0.5 && bmin.is_finite() && bmax.is_finite() && bmax.x > bmin.x && bmax.y > bmin.y && bmax.z > bmin.z;
+    sc.vol = Volume {
+        density,
+        anisotropy: p[1].clamp(-0.85, 0.85),
+        max_dist: if p[2].is_finite() && p[2] > 0.0 { p[2].clamp(0.1, 1000.0) } else { 60.0 },
+        height_falloff: if p[3].is_finite() { p[3].max(0.0) } else { 0.0 },
+        color: v3(p[4], p[5], p[6]).clamp(0.0, 1.0),
+        base_height: if p[7].is_finite() { p[7] } else { 0.0 },
+        emission: v3(p[8].max(0.0), p[9].max(0.0), p[10].max(0.0)),
+        noise_amount: p[11].clamp(0.0, 1.0),
+        noise_scale: if p[15].is_finite() { p[15].clamp(0.01, 50.0) } else { 0.35 },
+        has_bounds,
+        bounds_min: bmin,
+        bounds_max: bmax,
     };
     0
 }
@@ -2179,6 +3558,27 @@ pub unsafe extern "C" fn rk_set_shader_graph(
     0
 }
 
+/// Optional per-material 3x4 row-major inverse world transforms `f32[nmat * 12]`.
+#[no_mangle]
+pub unsafe extern "C" fn rk_set_mat_inv_worlds(ptr: *const f32, float_len: usize) -> i32 {
+    let Some(sc) = scene() else { return -1 };
+    if ptr.is_null() || float_len < 12 {
+        sc.mat_inv_worlds.clear();
+        return 0;
+    }
+    let count = float_len / 12;
+    let s = f32s(ptr, count * 12);
+    sc.mat_inv_worlds.clear();
+    sc.mat_inv_worlds.reserve(count);
+    for i in 0..count {
+        let b = i * 12;
+        let mut m = [0.0f32; 12];
+        m.copy_from_slice(&s[b..b + 12]);
+        sc.mat_inv_worlds.push(m);
+    }
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rk_denoise_prep_rows(
     accum: *const f32, aov: *const f32,
@@ -2383,10 +3783,16 @@ pub unsafe extern "C" fn rk_export_bvh2_tris(out_geom: *mut f32, out_norm: *mut 
     tris.len()
 }
 
-/// Extended GPU triangle attribute export (28 floats = 7 vec4s per tri):
-/// `[n0.xyz, uv1.x,  n1.xyz, uv1.y,  n2.xyz, uv2.x,  tan.xyz, b_sign,  uv2.y, area, emAreaPdf, bits(vc0),
-///   uv1_0.xy, uv1_1.xy,  uv1_2.xy, bits(vc1), bits(vc2)]`
-/// Pairs with `out_geom` (`[p0.xyz, bits(mat), e1.xyz, uv0.x, e2.xyz, uv0.y]`) for UV0+UV1, vertex colors, and Normal Map TBN on WebGPU.
+/// Compact GPU triangle attribute export (16 words = 64 bytes = 4 vec4s per tri for SceneAttrMegaBuf):
+/// - v0: `[oct16(n0), oct16(n1), oct16(n2), oct15_bsign_valid(tan)]`
+/// - v1: `[uv1.x, uv1.y, uv2.x, uv2.y]`
+/// - v2: `[bits(vc0), bits(vc1), bits(vc2), emAreaPdf]`
+/// - v3: `[f16x2(uv1_0), f16x2(uv1_1), f16x2(uv1_2), area]`
+#[no_mangle]
+pub extern "C" fn rk_tri_attr_stride_f32() -> usize {
+    tlas::TRI_ATTR_F32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *mut f32) -> usize {
     let Some(sc) = scene() else { return 0 };
@@ -2394,7 +3800,7 @@ pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *
     let tris = &sc.bvh.tris;
     let attrs = &sc.bvh.attrs;
     let dg = f32s_mut(out_geom, tris.len() * 12);
-    let da = f32s_mut(out_attr, tris.len() * 28);
+    let da = f32s_mut(out_attr, tris.len() * tlas::TRI_ATTR_F32);
     let has_uv1 = sc.uv1s.len() == tris.len();
     let has_vcols = sc.vcols.len() == tris.len();
     for i in 0..tris.len() {
@@ -2405,7 +3811,7 @@ pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *
         dg[bg + 4] = t.e1.x; dg[bg + 5] = t.e1.y; dg[bg + 6] = t.e1.z; dg[bg + 7] = a.uv0[0];
         dg[bg + 8] = t.e2.x; dg[bg + 9] = t.e2.y; dg[bg + 10] = t.e2.z; dg[bg + 11] = a.uv0[1];
 
-        let ba = i * 28;
+        let ba = i * tlas::TRI_ATTR_F32;
         let em_idx = sc.tri_to_emissive.get(i).copied().unwrap_or(-1);
         let em_area_pdf = if em_idx >= 0 && sc.emissive_total > 1e-12 && a.area > 1e-9 {
             sc.emissive_power[em_idx as usize] / (sc.emissive_total * a.area)
@@ -2414,41 +3820,63 @@ pub unsafe extern "C" fn rk_export_bvh2_tris_ext(out_geom: *mut f32, out_attr: *
         };
         let vc = if has_vcols { sc.vcols[i] } else { [0xFFFF_FFFF; 3] };
         let u1 = if has_uv1 { sc.uv1s[i] } else { [a.uv0, a.uv1, a.uv2] };
-        da[ba] = a.n0.x; da[ba + 1] = a.n0.y; da[ba + 2] = a.n0.z; da[ba + 3] = a.uv1[0];
-        da[ba + 4] = a.n1.x; da[ba + 5] = a.n1.y; da[ba + 6] = a.n1.z; da[ba + 7] = a.uv1[1];
-        da[ba + 8] = a.n2.x; da[ba + 9] = a.n2.y; da[ba + 10] = a.n2.z; da[ba + 11] = a.uv2[0];
-        da[ba + 12] = a.tangent.x; da[ba + 13] = a.tangent.y; da[ba + 14] = a.tangent.z; da[ba + 15] = a.b_sign;
-        da[ba + 16] = a.uv2[1]; da[ba + 17] = a.area; da[ba + 18] = em_area_pdf; da[ba + 19] = f32::from_bits(vc[0]);
-        da[ba + 20] = u1[0][0]; da[ba + 21] = u1[0][1]; da[ba + 22] = u1[1][0]; da[ba + 23] = u1[1][1];
-        da[ba + 24] = u1[2][0]; da[ba + 25] = u1[2][1]; da[ba + 26] = f32::from_bits(vc[1]); da[ba + 27] = f32::from_bits(vc[2]);
+        tlas::pack_tri_attr_64b(
+            da,
+            ba,
+            a.n0,
+            a.n1,
+            a.n2,
+            [a.tangent.x, a.tangent.y, a.tangent.z, a.b_sign],
+            a.uv1,
+            a.uv2,
+            u1[0],
+            u1[1],
+            u1[2],
+            vc[0],
+            vc[1],
+            vc[2],
+            a.area,
+            em_area_pdf,
+        );
     }
     tris.len()
 }
 
-/// Number of emissive triangles available for GPU Emissive Mesh NEE.
+/// Number of world emissive triangles available for legacy GPU Emissive Mesh NEE export.
 #[no_mangle]
 pub extern "C" fn rk_emissive_count() -> usize {
-    scene().map_or(0, |sc| if sc.emissive_total > 1e-12 { sc.emissive_tris.len() } else { 0 })
+    scene().map_or(0, |sc| {
+        if sc.emissive_total > 1e-12 {
+            sc.emissive_entries.iter().filter(|e| e.0 < 0).count()
+        } else {
+            0
+        }
+    })
 }
 
 /// Exports `count * 4` floats: `[bits(triIdx), cdfNorm, areaPdf, 0.0]` for WebGPU Emissive Mesh NEE + MIS.
 #[no_mangle]
 pub unsafe extern "C" fn rk_export_emissive_cdf(out: *mut f32) -> usize {
     let Some(sc) = scene() else { return 0 };
-    let n = sc.emissive_tris.len();
+    let world_indices: Vec<(usize, u32)> = sc
+        .emissive_entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(inst_idx, ti))| if inst_idx < 0 { Some((i, ti)) } else { None })
+        .collect();
+    let n = world_indices.len();
     if n == 0 || sc.emissive_total <= 1e-12 || out.is_null() {
         return 0;
     }
     let dst = f32s_mut(out, n * 4);
     let inv_total = 1.0 / sc.emissive_total;
-    for i in 0..n {
-        let ti = sc.emissive_tris[i];
+    for (out_i, &(ei, ti)) in world_indices.iter().enumerate() {
         let area = sc.bvh.attrs[ti as usize].area.max(1e-9);
-        let cdf_norm = (sc.emissive_cdf[i + 1] * inv_total).clamp(0.0, 1.0);
-        let area_pdf = (sc.emissive_power[i] * inv_total) / area;
-        let b = i * 4;
+        let cdf_norm = (sc.emissive_cdf[ei + 1] * inv_total).clamp(0.0, 1.0);
+        let area_pdf = (sc.emissive_power[ei] * inv_total) / area;
+        let b = out_i * 4;
         dst[b] = f32::from_bits(ti);
-        dst[b + 1] = if i + 1 == n { 1.0 } else { cdf_norm };
+        dst[b + 1] = if out_i + 1 == n { 1.0 } else { cdf_norm };
         dst[b + 2] = area_pdf;
         dst[b + 3] = 0.0;
     }
@@ -3039,7 +4467,7 @@ mod tests {
             vec![Material { emit: v3(10.0, 8.0, 6.0), ..Material::default() }],
             vec![],
         );
-        assert_eq!(sc.emissive_tris.len(), 1);
+        assert_eq!(sc.emissive_entries.len(), 1);
         assert!(sc.emissive_total > 1.0);
 
         let pos1 = vec![5.0, 0.0, 0.0, 6.0, 0.0, 0.0, 5.5, 1.0, 0.0];
@@ -3226,7 +4654,7 @@ mod tests {
     fn volume_sky_escape_no_double_attenuation_and_hg_phase_uses_scatter_angle() {
         let mut sc = Scene::new(vec![], vec![], vec![Material::default()], vec![]);
         sc.env = Env::sky(1.0, v3(2.0, 2.0, 2.0), v3(2.0, 2.0, 2.0), v3(2.0, 2.0, 2.0));
-        sc.vol = Volume { density: 0.4, color: v3(1.0, 1.0, 1.0), anisotropy: 0.75, max_dist: 4.0 };
+        sc.vol = Volume { density: 0.4, color: v3(1.0, 1.0, 1.0), anisotropy: 0.75, max_dist: 4.0, ..Default::default() };
         let params = RenderParams { spp: 1, seed: 3, sample_offset: 0, max_bounces: 2, clamp: 20.0, adaptive_threshold: 0.0 };
         let mut hits_env = 0u32;
         let mut sum = 0.0f32;
@@ -3278,5 +4706,778 @@ mod tests {
         let sh_no_sheen = Shade::new(&m, n, t1, t2, n, v);
         let val_no = sh_no_sheen.eval(l, v);
         assert!(val.x < val_no.x + 1.2 && val.x.is_finite(), "sheen should attenuate base diffuse rather than blow up energy: sheen={} base={}", val.x, val_no.x);
+    }
+
+    #[test]
+    fn shader_vm_tex_coord_3d_noise_voronoi_and_mat_inv_worlds() {
+        use crate::node_vm::*;
+        // Build OP_TEX_COORD (dst=r0 obj, a0=r1 world, a1=r2 uv, a2=r3 nrm),
+        // 3D OP_NOISE (flags=1) -> r4, 3D OP_VORONOI (flags=1, a1=r6 cell_col) -> r5,
+        // plus OP_BUMP perturbing p_obj/p_world -> r7
+        let ops: Vec<u32> = vec![
+            OP_TEX_COORD, 0, 1, 2, 3, 0, 0, 0,
+            OP_NOISE, 4, 0, 0, 0, 0, 6, 1,
+            OP_VORONOI, 5, 0, 6, 0, 0, 10, 1,
+            OP_BUMP, 7, 4, NO_REG, 3, 0, 12, 0,
+            OP_SET_OUT, 0, 6, 0, 0, 0, 0, 0,
+            OP_SET_OUT, 0, 4, 0, 0, 0, 0, 2,
+            OP_SET_OUT, 0, 7, 0, 0, 0, 0, 4,
+        ];
+        let consts: Vec<f32> = vec![
+            // 0..6: tex_coord scale=(2,2,2), off=(1,0,-1)
+            2.0, 2.0, 2.0, 1.0, 0.0, -1.0,
+            // 6..10: noise3d scale=3.5, detail=4, rough=0.5, seed=9
+            3.5, 4.0, 0.5, 9.0,
+            // 10..12: voronoi3d scale=4.0, randomness=1.0
+            4.0, 1.0,
+            // 12..15: bump strength=1.0, dist=0.2, h0_fb=0
+            1.0, 0.2, 0.0,
+        ];
+        let prog = ShaderProgram { ops, consts };
+        let tex = TexStore::new();
+        let ns = v3(0.0, 1.0, 0.0);
+        let t1 = v3(1.0, 0.0, 0.0);
+        let t2 = v3(0.0, 0.0, 1.0);
+        let view_dir = v3(0.0, 0.7, 0.7).norm();
+        // Same UV (0.5, 0.5), different 3D object positions -> 3D noise, 3D voronoi, and 3D bump must differ
+        let o1 = eval_shader_vm(&prog, 0.5, 0.5, 0.5, 0.5, v3(0.1, 0.2, 0.3), v3(10.1, 0.2, 0.3), ns, t1, t2, view_dir, &tex).unwrap();
+        let o2 = eval_shader_vm(&prog, 0.5, 0.5, 0.5, 0.5, v3(0.9, 1.4, -0.5), v3(10.9, 1.4, -0.5), ns, t1, t2, view_dir, &tex).unwrap();
+        assert!(o1.has_base && o1.has_rough && o1.has_normal);
+        assert!((o1.base - o2.base).len() > 1e-4, "3D Voronoi color must vary with 3D p_obj even at identical UV");
+        assert!((o1.rough - o2.rough).abs() > 1e-4, "3D Noise must vary with 3D p_obj even at identical UV");
+        assert!((o1.normal - ns).len() > 1e-4, "3D OP_BUMP must perturb normal via p_obj + t1/t2 * eps");
+
+        // Test OP_TEX_COORD with NO_REG for unused outputs (only normal socket connected -> dst=NO_REG, arg0=NO_REG, arg1=NO_REG, arg2=r0)
+        let ops_partial: Vec<u32> = vec![
+            OP_TEX_COORD, NO_REG, NO_REG, NO_REG, 0, 0, 0, 0,
+            OP_SET_OUT, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let prog_partial = ShaderProgram { ops: ops_partial, consts: vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0] };
+        let op = eval_shader_vm(&prog_partial, 0.2, 0.3, 0.2, 0.3, v3(1.0, 2.0, 3.0), v3(5.0, 6.0, 7.0), v3(0.25, 0.5, 0.75), t1, t2, view_dir, &tex).unwrap();
+        assert!((op.base - v3(0.25, 0.5, 0.75)).len() < 1e-5, "OP_TEX_COORD with NO_REG dst must still write arg2 normal");
+
+        // Verify Scene.mat_inv_worlds transforms world hit back to object space identically across translated meshes
+        let pos_a = vec![
+            0.0, 0.0, 0.0,  2.0, 0.0, 0.0,  2.0, 0.0, 2.0,
+            0.0, 0.0, 0.0,  2.0, 0.0, 2.0,  0.0, 0.0, 2.0,
+        ];
+        let pos_b: Vec<f32> = pos_a.chunks_exact(3).flat_map(|c| [c[0] + 100.0, c[1] - 50.0, c[2] + 25.0]).collect();
+        let nrm: Vec<f32> = [0.0f32, 1.0, 0.0].repeat(6);
+        let uvs = vec![0.0f32; 12];
+        let (ta, aa) = build_tris_and_attrs(&pos_a, &nrm, &uvs, &[0, 0], 2);
+        let (tb, ab) = build_tris_and_attrs(&pos_b, &nrm, &uvs, &[0, 0], 2);
+        let mut sc_a = Scene::new(ta, aa, vec![Material::default()], vec![]);
+        let mut sc_b = Scene::new(tb, ab, vec![Material::default()], vec![]);
+        let ops_obj: Vec<u32> = vec![
+            OP_TEX_COORD, 0, NO_REG, NO_REG, NO_REG, 0, 0, 0,
+            OP_NOISE, 1, 0, 0, 0, 0, 6, 1,
+            OP_SET_OUT, 0, 1, 0, 0, 0, 0, 0,
+        ];
+        let consts_obj = vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 3.0, 3.0, 0.5, 11.0];
+        sc_a.shader_progs = vec![Some(ShaderProgram { ops: ops_obj.clone(), consts: consts_obj.clone() })];
+        sc_b.shader_progs = vec![Some(ShaderProgram { ops: ops_obj, consts: consts_obj })];
+        // Inverse of translate(100, -50, 25) is translate(-100, +50, -25)
+        sc_b.mat_inv_worlds = vec![[1.0, 0.0, 0.0, -100.0, 0.0, 1.0, 0.0, 50.0, 0.0, 0.0, 1.0, -25.0]];
+        let (ma, ..) = sc_a.eval_material_hit(0, &sc_a.bvh.attrs[0], 0.3, 0.4, ns, ns, view_dir);
+        let (mb, ..) = sc_b.eval_material_hit(0, &sc_b.bvh.attrs[0], 0.3, 0.4, ns, ns, view_dir);
+        assert!((ma.base - mb.base).len() < 1e-4, "mat_inv_worlds must make object-space 3D noise invariant to world translation: {:?} vs {:?}", ma.base, mb.base);
+    }
+
+    #[test]
+    fn shadow_terminator_offset_and_c1_factor_match_wgsl_and_remove_sawtooth() {
+        // 1. Unit checks for eval_shadow_terminator_factor
+        let ng = v3(0.0, 1.0, 0.0);
+        let ns_flat = ng;
+        let wi_up = v3(0.0, 1.0, 0.0);
+        assert!((eval_shadow_terminator_factor(ng, ns_flat, wi_up) - 1.0).abs() < 1e-6);
+
+        // Tilted smooth normal ns facing light while geometric normal ng is grazing/behind
+        let ns_tilt = v3(0.6, 0.8, 0.0).norm();
+        let wi_behind_ng = v3(0.95, -0.312, 0.0).norm(); // ng.dot(wi) < 0, ns.dot(wi) > 0
+        assert_eq!(eval_shadow_terminator_factor(ng, ns_tilt, wi_behind_ng), 0.0);
+        let wi_grazing = v3(0.99, 0.141, 0.0).norm(); // small positive cos_ng_wi
+        let f_graz = eval_shadow_terminator_factor(ng, ns_tilt, wi_grazing);
+        assert!(f_graz > 0.0 && f_graz < 1.0, "smooth C^1 attenuation in (0, 1), got {f_graz}");
+
+        // 2. Unit check for eval_shadow_terminator_offset on convex vs flat triangle
+        let p0 = v3(-1.0, 0.0, 0.0);
+        let p1 = v3(1.0, 0.0, 0.0);
+        let p2 = v3(0.0, 0.0, 1.0);
+        let pt_mid = (p0 + p1 + p2) / 3.0;
+        let n0_conv = v3(-0.5, 0.866, 0.0).norm();
+        let n1_conv = v3(0.5, 0.866, 0.0).norm();
+        let n2_conv = v3(0.0, 0.866, 0.5).norm();
+        let off_conv = eval_shadow_terminator_offset(pt_mid, ng, p0, p1, p2, n0_conv, n1_conv, n2_conv, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.5);
+        assert!(off_conv.dot(ng) > 1e-3, "convex vertex normals must produce positive outward offset: {:?}", off_conv);
+
+        // Concave normals (tilting inward) -> must clamp to zero
+        let off_conc = eval_shadow_terminator_offset(pt_mid, ng, p0, p1, p2, -n0_conv, -n1_conv, -n2_conv, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.5);
+        assert!(off_conc.dot(ng) <= 1e-6);
+
+        // Flat normals -> zero offset
+        let off_flat = eval_shadow_terminator_offset(pt_mid, ng, p0, p1, p2, ng, ng, ng, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.5);
+        assert!(off_flat.len() < 1e-6);
+    }
+
+    #[test]
+    fn random_walk_sss_transmits_chromatic_energy_and_keeps_wrap_fallback() {
+        // Build a closed unit-ish sphere with red-dominant SSS (radius=[1.0, 0.15, 0.05], scale=0.4)
+        // Lit from behind (-Z) by a strong point light; camera looks from +Z
+        let (t_s, a_s) = sphere(v3(0.0, 0.0, 0.0), 0.6, 0);
+        let mut mat_row = [0.0f32; MAT_STRIDE];
+        mat_row[0] = 0.9; mat_row[1] = 0.85; mat_row[2] = 0.8; // base
+        mat_row[4] = 0.7; // rough
+        mat_row[9] = 1.4; // ior
+        mat_row[10] = 1.0; // opacity
+        mat_row[11..16].copy_from_slice(&[-1.0; 5]);
+        mat_row[23] = 1.0; mat_row[24] = 0.15; mat_row[25] = 0.05; // sss_radius (red travels furthest)
+        mat_row[26] = 0.4; // sss_scale
+        mat_row[29] = 1.0; // subsurface = 1.0
+        mat_row[39] = 0.25; // sss_anisotropy
+        let mats = parse_materials(&mat_row, 1);
+        assert!((mats[0].sss_radius.x - 1.0).abs() < 1e-5 && (mats[0].sss_radius.z - 0.05).abs() < 1e-5);
+        assert!((mats[0].sss_scale - 0.4).abs() < 1e-5);
+        assert!((mats[0].sss_anisotropy - 0.25).abs() < 1e-5);
+
+        let back_light = Light {
+            kind: 0,
+            pos: v3(0.0, 0.0, -1.6),
+            color: V3::splat(60.0),
+            dir: V3::ZERO,
+            radius: 0.2,
+            param0: 0.0,
+            param1: 0.0,
+            area_u: V3::ZERO,
+        };
+        let mut sc = Scene::new(t_s.clone(), a_s.clone(), mats, vec![back_light]);
+        sc.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        sc.cam = Camera {
+            origin: v3(0.0, 0.0, 2.0),
+            fwd: v3(0.0, 0.0, -1.0),
+            right: v3(0.7, 0.0, 0.0),
+            up: v3(0.0, 0.7, 0.0),
+            aperture: 0.0,
+            focus: 2.0,
+            ortho: false,
+            shutter: 0.0,
+        };
+        let (w, h) = (16usize, 16usize);
+        let (mut acc_walk, mut aov_walk) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
+        let p_walk = RenderParams { spp: 16, seed: 13, max_bounces: 4, clamp: 50.0, adaptive_threshold: 0.0, ..RenderParams::default() };
+        sc.render_rows(&mut acc_walk, &mut aov_walk, w, h, 0, h, 0, &p_walk);
+
+        let mut sum_rgb = V3::ZERO;
+        for i in 0..w * h {
+            sum_rgb = sum_rgb + v3(acc_walk[i * 4], acc_walk[i * 4 + 1], acc_walk[i * 4 + 2]);
+        }
+        let mean_rgb = sum_rgb / (w * h * 16) as f32;
+        assert!(mean_rgb.x > 0.05 && mean_rgb.is_finite(), "Random-Walk SSS should transmit backlight through sphere: {:?}", mean_rgb);
+        assert!(mean_rgb.x > mean_rgb.z * 1.5, "Chromatic SSS radius [1.0, 0.15, 0.05] must transmit more red than blue: {:?}", mean_rgb);
+
+        // Verify white furnace energy conservation with Random-Walk SSS enabled (base=1.0, subsurface=1.0)
+        let mut sc_furnace = Scene::new(
+            t_s,
+            a_s,
+            vec![Material {
+                base: V3::ONE,
+                metal: 0.0,
+                rough: 1.0,
+                ior: 1.0,
+                subsurface: 1.0,
+                sss_radius: v3(0.4, 0.4, 0.4),
+                sss_scale: 0.5,
+                sss_anisotropy: 0.0,
+                ..Material::default()
+            }],
+            vec![],
+        );
+        sc_furnace.env = Env::sky(1.0, V3::ONE, V3::ONE, V3::ONE);
+        sc_furnace.cam = sc.cam;
+        let (mut af, mut gf) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
+        let p_f = RenderParams { spp: 32, seed: 5, max_bounces: 4, clamp: 1e9, adaptive_threshold: 0.0, ..RenderParams::default() };
+        sc_furnace.render_rows(&mut af, &mut gf, w, h, 0, h, 0, &p_f);
+        let center_f = af[(8 * w + 8) * 4] / 32.0;
+        assert!(center_f > 0.65 && center_f < 1.15, "Random-Walk SSS white furnace center energy {center_f}");
+
+        // Verify max_bounces < 2 keeps existing wrap fallback on backlit quad
+        let (t_q, a_q) = quad(0.0, 4.0, 0);
+        let light_wrap = Light {
+            kind: 0,
+            pos: v3(0.0, -0.35, 1.0),
+            color: v3(12.0, 8.0, 6.0),
+            dir: V3::ZERO,
+            radius: 0.0,
+            param0: 0.0,
+            param1: 0.0,
+            area_u: V3::ZERO,
+        };
+        let mut sc_wrap = Scene::new(
+            t_q,
+            a_q,
+            vec![Material { base: V3::ONE, rough: 1.0, subsurface: 1.0, ..Material::default() }],
+            vec![light_wrap],
+        );
+        sc_wrap.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        let mut rng_w = Sampler::new(0, 0, 0, 7);
+        let smp_wrap = sc_wrap.trace(
+            v3(0.0, 2.0, 0.0),
+            v3(0.0, -1.0, 0.0),
+            &mut rng_w,
+            &RenderParams { spp: 1, seed: 7, max_bounces: 1, clamp: 50.0, adaptive_threshold: 0.0, ..RenderParams::default() },
+        );
+        assert!(smp_wrap.rad.x > 0.05, "max_bounces < 2 must keep wrap fallback illumination, got {:?}", smp_wrap.rad);
+    }
+
+    #[test]
+    fn cpu_tlas_instanced_raytrace_matches_flattened_world_scene() {
+        let (q_tris, q_attrs) = quad(0.0, 0.8, 0);
+        // Build a 1-BLAS cube/quad mesh instanced 3 times (including mirrored det<0 instance, mat_override, tint)
+        let mut blas_tris = Vec::new();
+        let mut blas_attrs = Vec::new();
+        // Front face quad at z=0 (+Z normal)
+        let mk_tri = |p0: V3, p1: V3, p2: V3| {
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let n = e1.cross(e2).norm();
+            let area = 0.5 * e1.cross(e2).len();
+            (
+                TriGeom { p0, e1, e2 },
+                TriAttr {
+                    n0: n, n1: n, n2: n,
+                    uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+                    tangent: V3::ZERO, b_sign: 1.0, mat: 0, area,
+                },
+            )
+        };
+        let t1 = mk_tri(v3(-0.5, -0.5, 0.0), v3(0.5, -0.5, 0.0), v3(0.5, 0.5, 0.0));
+        let t2 = mk_tri(v3(-0.5, -0.5, 0.0), v3(0.5, 0.5, 0.0), v3(-0.5, 0.5, 0.0));
+        blas_tris.extend([t1.0, t2.0]);
+        blas_attrs.extend([t1.1, t2.1]);
+
+        let blas_bvh = Bvh::build(blas_tris.clone(), blas_attrs.clone());
+        let (lmin, lmax) = blas_bvh.bounds();
+        let local_min = [lmin.x, lmin.y, lmin.z];
+        let local_max = [lmax.x, lmax.y, lmax.z];
+
+        let mats = vec![
+            Material { base: v3(0.8, 0.3, 0.2), rough: 0.6, ..Material::default() },
+            Material { base: v3(0.2, 0.7, 0.9), rough: 0.4, ..Material::default() },
+        ];
+        let lights = vec![Light {
+            kind: 1,
+            pos: V3::ZERO,
+            color: v3(2.5, 2.5, 2.5),
+            dir: v3(0.2, 0.4, 1.0).norm(),
+            radius: 0.0,
+            param0: 0.0,
+            param1: 0.0,
+            area_u: V3::ZERO,
+        }];
+
+        let specs: [([f32; 16], i32, V3); 3] = [
+            (
+                [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.3, 0.0, 0.0, 1.0],
+                -1,
+                v3(1.0, 1.0, 1.0),
+            ),
+            (
+                [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                1,
+                v3(0.5, 1.0, 0.5),
+            ),
+            (
+                // Mirrored negative-X scale (det < 0)
+                [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.3, 0.0, 0.0, 1.0],
+                -1,
+                v3(1.0, 1.0, 1.0),
+            ),
+        ];
+
+        // 1. Pure instanced CpuTlas scene (`sc_tlas.bvh.tris.is_empty()`)
+        let mut cpu_insts = Vec::new();
+        for (m4, mat_ov, tint) in &specs {
+            let (inv, det) = crate::tlas::invert_affine_4x4_to_3x4(m4).unwrap();
+            let (wmin, wmax) = crate::tlas::transform_aabb(local_min, local_max, m4, None, 0.0);
+            cpu_insts.push(CpuInstance {
+                blas_idx: 0,
+                m4: *m4,
+                prev_m4: *m4,
+                has_prev: false,
+                inv_m4: inv,
+                normal_m3: [inv[0], inv[4], inv[8], inv[1], inv[5], inv[9], inv[2], inv[6], inv[10]],
+                mat_override: *mat_ov,
+                tint: *tint,
+                det_sign: if det < 0.0 { -1.0 } else { 1.0 },
+                world_min: v3(wmin[0], wmin[1], wmin[2]),
+                world_max: v3(wmax[0], wmax[1], wmax[2]),
+                local_min,
+                local_max,
+            });
+        }
+        let cpu_tlas = CpuTlas::build(
+            vec![CpuBlas { bvh: blas_bvh, uv1s: Vec::new(), vcols: Vec::new() }],
+            cpu_insts,
+        );
+        let mut sc_tlas = Scene::new(Vec::new(), Vec::new(), mats.clone(), lights.clone());
+        sc_tlas.set_cpu_tlas(Some(cpu_tlas));
+        assert!(sc_tlas.bvh.tris.is_empty(), "CpuTlas scene must NOT expand instances into world tris");
+
+        // 2. Flattened world scene with identical instances + tint baked into extra materials
+        let mut flat_mats = mats.clone();
+        let mut flat_tris = Vec::new();
+        let mut flat_attrs = Vec::new();
+        for (m4, mat_ov, tint) in &specs {
+            let (_, det) = crate::tlas::invert_affine_4x4_to_3x4(m4).unwrap();
+            let flip = det < 0.0;
+            let inv_m3 = crate::tlas::invert_affine_4x4_to_3x4(m4).unwrap().0;
+            let nm = [inv_m3[0], inv_m3[4], inv_m3[8], inv_m3[1], inv_m3[5], inv_m3[9], inv_m3[2], inv_m3[6], inv_m3[10]];
+            let base_mid = if *mat_ov >= 0 { *mat_ov as usize } else { 0 };
+            let mut m_tinted = mats[base_mid];
+            m_tinted.base = m_tinted.base.mulv(*tint);
+            let tinted_id = flat_mats.len() as u32;
+            flat_mats.push(m_tinted);
+            for (g, a) in blas_tris.iter().zip(blas_attrs.iter()) {
+                let p0 = xform_point_col4(m4, g.p0);
+                let mut p1 = xform_point_col4(m4, g.p0 + g.e1);
+                let mut p2 = xform_point_col4(m4, g.p0 + g.e2);
+                let n0 = xform_normal_m3(&nm, a.n0);
+                let mut n1 = xform_normal_m3(&nm, a.n1);
+                let mut n2 = xform_normal_m3(&nm, a.n2);
+                if flip {
+                    std::mem::swap(&mut p1, &mut p2);
+                    std::mem::swap(&mut n1, &mut n2);
+                }
+                let e1 = p1 - p0;
+                let e2 = p2 - p0;
+                flat_tris.push(TriGeom { p0, e1, e2 });
+                flat_attrs.push(TriAttr {
+                    n0, n1, n2,
+                    uv0: a.uv0, uv1: a.uv1, uv2: a.uv2,
+                    tangent: V3::ZERO, b_sign: 1.0,
+                    mat: tinted_id,
+                    area: 0.5 * e1.cross(e2).len(),
+                });
+            }
+        }
+        let mut sc_flat = Scene::new(flat_tris, flat_attrs, flat_mats, lights);
+        let cam = Camera {
+            origin: v3(0.0, 0.0, 4.0),
+            fwd: v3(0.0, 0.0, -1.0),
+            right: v3(2.2, 0.0, 0.0),
+            up: v3(0.0, 1.1, 0.0),
+            aperture: 0.0, focus: 4.0, ortho: false, shutter: 0.0,
+        };
+        let env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        sc_tlas.env = env;
+        sc_flat.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        sc_tlas.cam = cam;
+        sc_flat.cam = cam;
+
+        let (w, h) = (32, 16);
+        let params = RenderParams { spp: 4, seed: 11, max_bounces: 2, clamp: 50.0, adaptive_threshold: 0.0, ..RenderParams::default() };
+        let (mut a_t, mut g_t) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
+        let (mut a_f, mut g_f) = (vec![0.0; w * h * 4], vec![0.0; w * h * AOV_STRIDE]);
+        sc_tlas.render_rows(&mut a_t, &mut g_t, w, h, 0, h, 0, &params);
+        sc_flat.render_rows(&mut a_f, &mut g_f, w, h, 0, h, 0, &params);
+
+        let mut max_diff = 0.0f32;
+        let mut hit_count = 0usize;
+        for i in 0..w * h * 4 {
+            let d = (a_t[i] / 4.0 - a_f[i] / 4.0).abs();
+            if d > max_diff { max_diff = d; }
+            if i % 4 == 0 && a_t[i] > 0.05 { hit_count += 1; }
+        }
+        assert!(hit_count > 10, "expected rendered instanced hits, got {hit_count}");
+        assert!(max_diff < 1e-3, "CpuTlas vs flattened world pixel maxDiff={max_diff}");
+        let _ = (q_tris, q_attrs);
+    }
+
+    #[test]
+    fn thin_walled_glass_transmits_straight_without_refraction_shift() {
+        // Place a red diffuse target behind a tilted thin-walled glass slab at z=0
+        let mut tris = Vec::new();
+        let mut attrs = Vec::new();
+        // Tilted thin-wall glass quad at z=0 (tilted 35 deg around X so solid glass would refract ray downward)
+        let tilt = 0.6f32;
+        let (st, ct) = (tilt.sin(), tilt.cos());
+        let xf = |x: f32, y: f32| v3(x, y * ct, y * st);
+        let g0 = xf(-2.0, -2.0);
+        let g1 = xf(2.0, -2.0);
+        let g2 = xf(2.0, 2.0);
+        let g3 = xf(-2.0, 2.0);
+        let gn = (g1 - g0).cross(g2 - g0).norm();
+        let push_tri = |tris: &mut Vec<TriGeom>, attrs: &mut Vec<TriAttr>, a: V3, b: V3, c: V3, n: V3, mat: u32| {
+            let e1 = b - a;
+            let e2 = c - a;
+            tris.push(TriGeom { p0: a, e1, e2 });
+            attrs.push(TriAttr {
+                n0: n, n1: n, n2: n,
+                uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+                tangent: V3::ZERO, b_sign: 1.0, mat, area: 0.5 * e1.cross(e2).len(),
+            });
+        };
+        push_tri(&mut tris, &mut attrs, g0, g1, g2, gn, 0);
+        push_tri(&mut tris, &mut attrs, g0, g2, g3, gn, 0);
+
+        // Small bright emissive strip strictly along z-axis at (x in -0.25..0.25, y in -0.25..0.25, z=-4.0)
+        // A refracting tilted thick-wall slab would bend the z-axis ray off-target, missing the tiny strip!
+        let e0 = v3(-0.22, -0.22, -4.0);
+        let e1 = v3(0.22, -0.22, -4.0);
+        let e2 = v3(0.22, 0.22, -4.0);
+        let e3 = v3(-0.22, 0.22, -4.0);
+        let en = v3(0.0, 0.0, 1.0);
+        push_tri(&mut tris, &mut attrs, e0, e1, e2, en, 1);
+        push_tri(&mut tris, &mut attrs, e0, e2, e3, en, 1);
+
+        let mut m_raw = vec![0.0f32; MAT_STRIDE * 2];
+        // Material 0: thin-walled glass via slot 39 = -1.0, transmission = 1.0, ior = 1.5, rough = 0.0, tint = (0.5, 0.9, 1.0)
+        m_raw[0] = 0.5; m_raw[1] = 0.9; m_raw[2] = 1.0;
+        m_raw[4] = 0.0; m_raw[8] = 1.0; m_raw[9] = 1.5; m_raw[10] = 1.0;
+        m_raw[11..16].copy_from_slice(&[-1.0; 5]);
+        m_raw[39] = -1.0;
+        // Material 1: bright emissive target
+        let b1 = MAT_STRIDE;
+        m_raw[b1 + 5] = 4.0; m_raw[b1 + 6] = 2.0; m_raw[b1 + 7] = 1.0; m_raw[b1 + 10] = 1.0;
+        m_raw[b1 + 11..b1 + 16].copy_from_slice(&[-1.0; 5]);
+
+        let mats = parse_materials(&m_raw, 2);
+        assert!(mats[0].thin_walled, "parse_materials must decode slot 39 < -0.5 as thin_walled");
+        assert!(!mats[1].thin_walled);
+
+        let mut sc_thin = Scene::new(tris.clone(), attrs.clone(), mats.clone(), vec![]);
+        sc_thin.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        let mut mats_solid = mats;
+        mats_solid[0].thin_walled = false;
+        let mut sc_solid = Scene::new(tris, attrs, mats_solid, vec![]);
+        sc_solid.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+
+        let params = RenderParams { spp: 1, seed: 7, max_bounces: 4, clamp: 100.0, adaptive_threshold: 0.0, ..RenderParams::default() };
+        let (mut sum_thin, mut sum_solid) = (V3::ZERO, V3::ZERO);
+        for s in 0..32u32 {
+            let mut rng_t = Sampler::new(0, 0, s, 7);
+            let mut rng_s = Sampler::new(0, 0, s, 7);
+            sum_thin = sum_thin + sc_thin.trace(v3(0.0, 0.0, 2.0), v3(0.0, 0.0, -1.0), &mut rng_t, &params).rad;
+            sum_solid = sum_solid + sc_solid.trace(v3(0.0, 0.0, 2.0), v3(0.0, 0.0, -1.0), &mut rng_s, &params).rad;
+        }
+        let mean_thin = sum_thin / 32.0;
+        let mean_solid = sum_solid / 32.0;
+        assert!(mean_thin.x > 1.2 && mean_thin.y > 1.0, "Thin-walled glass must transmit straight to emissive target, got {:?}", mean_thin);
+        assert!(mean_solid.x < 0.25, "Solid tilted refractive glass should bend ray away from small target, got {:?}", mean_solid);
+    }
+
+    #[test]
+    fn false_color_ev_mapping_order_and_range() {
+        // Test exposure EV stops: -10 (deep blue/violet), 0 (mid-grey 0.48 sRGB), +6.5 (clipped red)
+        let samples = [
+            0.0f32, 0.0, 0.0, 1.0,                  // EV -10 -> sRGB ~(0.05, 0.00, 0.16)
+            0.18, 0.18, 0.18, 1.0,                  // EV 0   -> sRGB ~(0.48, 0.48, 0.48)
+            0.72, 0.72, 0.72, 1.0,                  // EV +2  -> sRGB ~(0.95, 0.88, 0.12)
+            20.0, 20.0, 20.0, 1.0,                  // EV +6.5 -> sRGB ~(0.96, 0.06, 0.06)
+        ];
+        let mut rgba = vec![0u8; 16];
+        post::tonemap(&samples, &mut rgba, 1.0, 4);
+
+        // Pixel 0 (EV -10): B > R, very dark
+        assert!(rgba[2] > rgba[0] && rgba[2] > 20 && rgba[1] <= 2, "EV -10 px={:?}", &rgba[0..4]);
+        // Pixel 1 (EV 0): neutral grey ~122 (0.48 * 255 = 122.4)
+        assert!((rgba[4] as i32 - 122).abs() <= 2 && rgba[4] == rgba[5] && rgba[5] == rgba[6], "EV 0 px={:?}", &rgba[4..8]);
+        // Pixel 2 (EV +2): yellow (high R, G, low B)
+        assert!(rgba[8] > 235 && rgba[9] > 215 && rgba[10] < 40, "EV +2 px={:?}", &rgba[8..12]);
+        // Pixel 3 (EV +6.5): red clip (high R, very low G/B)
+        assert!(rgba[12] > 235 && rgba[13] < 25 && rgba[14] < 25, "EV +6.5 px={:?}", &rgba[12..16]);
+    }
+
+    #[test]
+    fn aud_rnd_04_bake_combined_no_double_count_and_metal_zero_diffuse() {
+        let mk_tri = |a: V3, b: V3, c: V3| {
+            let e1 = b - a;
+            let e2 = c - a;
+            let n = e1.cross(e2).norm();
+            (
+                TriGeom { p0: a, e1, e2 },
+                TriAttr {
+                    n0: n, n1: n, n2: n,
+                    uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+                    tangent: V3::ZERO, b_sign: 1.0, mat: 0, area: 0.5 * e1.cross(e2).len(),
+                },
+            )
+        };
+        let t0 = mk_tri(v3(-2.0, 0.0, -2.0), v3(2.0, 0.0, -2.0), v3(2.0, 0.0, 2.0));
+        let t1 = mk_tri(v3(-2.0, 0.0, -2.0), v3(2.0, 0.0, 2.0), v3(-2.0, 0.0, 2.0));
+        let tris = vec![t0.0, t1.0];
+        let attrs = vec![t0.1, t1.1];
+        let mut m = Material::default();
+        m.base = v3(0.5, 0.5, 0.5);
+        m.rough = 0.9;
+        m.metal = 0.0;
+        m.ior = 1.0;
+        m.specular_intensity = 0.0;
+        let mut sc = Scene::new(tris, attrs, vec![m], vec![]);
+        let env_rgb = vec![1.0f32; 8 * 4 * 3];
+        sc.env.intensity = 1.0;
+        sc.env.set_image(&env_rgb, 8, 4);
+
+        let tgt_pos = [
+            -2.0, 0.0, -2.0,  2.0, 0.0, -2.0,  2.0, 0.0, 2.0,
+            -2.0, 0.0, -2.0,  2.0, 0.0, 2.0,  -2.0, 0.0, 2.0,
+        ];
+        let tgt_nrm = [0.0, 1.0, 0.0].repeat(6);
+        let tgt_uv = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let mut out_rgba = vec![0u8; 8 * 8 * 4];
+        let mut out_cov = vec![0u8; 8 * 8];
+        bake::bake_rows(
+            &sc, &tgt_pos, &tgt_nrm, &tgt_uv, 2, 8, 8, 0, 8,
+            &mut out_rgba, &mut out_cov, bake::BAKE_COMBINED, 16, 0.0, 0.0,
+            v3(-2.0, -1.0, -2.0), v3(2.0, 1.0, 2.0),
+        );
+        let c = (4 * 8 + 4) * 4;
+        let srgb_to_lin = |u: u8| {
+            let s = u as f32 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        let baked_lin = srgb_to_lin(out_rgba[c]);
+        // Uniform unit HDRI over diffuse plane base=0.5 should bake near 0.50, NOT ~0.75-1.00 doubled!
+        assert!(baked_lin < 0.62 && baked_lin > 0.35, "BAKE_COMBINED double-counted HDRI: baked_lin={baked_lin}");
+
+        // Pure metal with black env + lit side wall must get 0 diffuse indirect bounce (1 - metal == 0)
+        sc.mats[0].metal = 1.0;
+        sc.mats[0].base = v3(0.8, 0.8, 0.8);
+        sc.mats[0].ior = 1.5;
+        sc.mats[0].specular_intensity = 1.0;
+        let mut out_metal = vec![0u8; 8 * 8 * 4];
+        let mut cov2 = vec![0u8; 8 * 8];
+        sc.env = Env::sky(0.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        sc.lights = vec![Light {
+            kind: 1,
+            pos: V3::ZERO,
+            dir: v3(0.0, -1.0, 0.0),
+            color: v3(5.0, 5.0, 5.0),
+            radius: 0.0,
+            param0: -1.0,
+            param1: -1.0,
+            area_u: V3::ZERO,
+        }];
+        // Overhead directional light with rough=0.9 metal baked directly under point -> specular direct is valid,
+        // wait: test metal diffuse=(1-metal)*0 explicitly with diffuse bounce off bright sky when scene.direct=0 via enclosed wall or black env?
+        // Actually: put a non-HDRI enclosed ceiling overhead so scene.direct=0 and only 1-bounce indirect sees bright emit ceiling!
+        sc.lights.clear();
+        let c0 = mk_tri(v3(-2.0, 2.0, -2.0), v3(2.0, 2.0, -2.0), v3(2.0, 2.0, 2.0));
+        let c1 = mk_tri(v3(-2.0, 2.0, -2.0), v3(2.0, 2.0, 2.0), v3(-2.0, 2.0, 2.0));
+        sc.bvh = Bvh::build(
+            vec![t0.0, t1.0, TriGeom { p0: c0.0.p0, e1: c0.0.e1, e2: c0.0.e2 }, TriGeom { p0: c1.0.p0, e1: c1.0.e1, e2: c1.0.e2 }],
+            vec![t0.1, t1.1, TriAttr { mat: 1, ..c0.1 }, TriAttr { mat: 1, ..c1.1 }],
+        );
+        let mut ceil_m = Material::default();
+        ceil_m.emit = v3(0.5, 0.5, 0.5);
+        sc.mats.push(ceil_m);
+        sc.rebuild_emissive_table();
+        bake::bake_rows(
+            &sc, &tgt_pos, &tgt_nrm, &tgt_uv, 2, 8, 8, 0, 8,
+            &mut out_metal, &mut cov2, bake::BAKE_COMBINED, 16, 0.0, 0.0,
+            v3(-2.0, -1.0, -2.0), v3(2.0, 3.0, 2.0),
+        );
+        let metal_lin = srgb_to_lin(out_metal[c]);
+        // Direct emissive NEE onto rough=0.9 metal gets specular GGX (~0.18), without u8 clipping or spurious diffuse indirect
+        assert!(metal_lin > 0.05 && metal_lin < 0.35, "Metal BAKE_COMBINED outside expected specular range: metal_lin={metal_lin}");
+    }
+
+    #[test]
+    fn aud_rnd_05_bsdf_white_furnace_schlick_zero_and_sss_pdf() {
+        // 1. schlick(V3::ZERO, 0.0) must be ZERO (no white grazing reflection when F0 == 0)
+        let f_zero = schlick(V3::ZERO, 0.0);
+        assert!(f_zero.maxc() <= 1e-6, "schlick(0, 0) leaked grazing white: {:?}", f_zero);
+
+        // 2. Colored metal (one channel zero) must still preserve grazing Fresnel
+        let f_gold = schlick(v3(1.0, 0.7, 0.0), 0.0);
+        assert!((f_gold.z - 1.0).abs() < 1e-4, "Colored metal grazing failed: {:?}", f_gold);
+
+        // 3. Shade::new with ior=1.0, specular_intensity=0.0 must set ps == 0.0 (no phantom 5% specular)
+        let mut m = Material::default();
+        m.base = v3(0.8, 0.8, 0.8);
+        m.ior = 1.0;
+        m.specular_intensity = 0.0;
+        let mut sh = Shade::new(&m, v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0));
+        assert!(sh.ps <= 1e-6, "Shade::new forced ps={} despite F0==0", sh.ps);
+
+        // 3b. walk_sss_prob scales diffuse PDF cleanly by (1 - walk_sss_prob)
+        let p_full = sh.pdf(v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0));
+        sh.walk_sss_prob = 0.5;
+        let p_half = sh.pdf(v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0));
+        assert!((p_half - p_full * 0.5).abs() < 1e-4, "walk_sss_prob failed to scale PDF: p_full={p_full}, p_half={p_half}");
+
+        // 4. White furnace GGX ms_comp check across rough & grazing nv (E_true * ms_comp <= 1.03)
+        let mut m_met = Material::default();
+        m_met.base = V3::ONE;
+        m_met.metal = 1.0;
+        for &r in &[0.3f32, 0.5, 0.75, 1.0] {
+            for &nv in &[0.1f32, 0.3, 0.6, 1.0] {
+                m_met.rough = r;
+                let v = v3((1.0 - nv * nv).max(0.0).sqrt(), nv, 0.0).norm();
+                let sh_m = Shade::new(&m_met, v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), v);
+                let vl = sh_m.to_local(v);
+                let mut e_ss = 0.0f32;
+                let n = 64usize;
+                for i in 0..n {
+                    for j in 0..n {
+                        let u1 = (i as f32 + 0.5) / n as f32;
+                        let u2 = (j as f32 + 0.5) / n as f32;
+                        let hl = sample_vndf_aniso(vl, sh_m.ax, sh_m.ay, u1, u2);
+                        let h = sh_m.t1 * hl.x + sh_m.t2 * hl.y + sh_m.n * hl.z;
+                        let l = h * (2.0 * v.dot(h)) - v;
+                        let nl = sh_m.n.dot(l);
+                        if nl > 0.0 {
+                            let p = sh_m.pdf(l, v);
+                            if p > 1e-8 {
+                                e_ss += sh_m.eval(l, v).x * nl / p;
+                            }
+                        }
+                    }
+                }
+                let furnace = e_ss / (n * n) as f32;
+                assert!(furnace >= 0.88 && furnace <= 1.03,
+                    "GGX white-furnace failed energy conservation at r={r}, nv={nv}: furnace={furnace}");
+            }
+        }
+    }
+
+    #[test]
+    fn aud_rnd_08_volume_directional_fog_nan_and_env_bilinear() {
+        // 1. Directional light (kind=1, dist=INF) inside fog must produce > 0 in-scattering!
+        let mut sc = Scene::new(vec![], vec![], vec![], vec![Light {
+            kind: 1,
+            pos: V3::ZERO,
+            dir: v3(0.0, -1.0, 0.0),
+            color: v3(10.0, 10.0, 10.0),
+            radius: 0.0,
+            param0: -1.0,
+            param1: -1.0,
+            area_u: V3::ZERO,
+        }]);
+        sc.vol = Volume { density: 0.1, anisotropy: 0.0, color: v3(0.8, 0.8, 0.8), max_dist: 20.0, ..Default::default() };
+        let mut rng = Sampler::new(1, 2, 0, 11);
+        let dv = sc.direct_volume(v3(0.0, 1.0, 0.0), v3(0.0, 0.0, -1.0), &mut rng);
+        assert!(dv.x > 0.01 && dv.is_finite(), "Directional light in fog produced zero in-scatter: {:?}", dv);
+
+        // 2. NaN guards in Fresnel / GGX / G1 / post::denoise
+        assert!(fresnel_dielectric(0.0, 1.0).is_finite());
+        assert!(ggx_d_aniso(v3(0.0, 0.0, 1.0), 0.0, 0.0).is_finite());
+        assert!(smith_g1_aniso(v3(1.0, 0.0, 1e-25), 0.5, 0.5).is_finite());
+        let accum = [0.5f32, 0.5, 0.5, 1.0,  f32::NAN, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0];
+        let aov = [1.0f32, 1.0, 1.0, 1.0,  0.0, 1.0, 0.0, 0.5].repeat(4);
+        let mut out = vec![0.0f32; 16];
+        post::denoise(&accum, &aov, &mut out, 2, 2, 1.0, 1);
+        assert!(out.iter().all(|v| v.is_finite()), "post::denoise leaked NaN: {:?}", out);
+
+        // 3. Env::eval bilinear interpolation between 0.0 and 1.0 texels must return intermediate values
+        let mut env = Env::sky(1.0, V3::ZERO, V3::ZERO, V3::ZERO);
+        let mut img = vec![0.0f32; 4 * 2 * 3];
+        for x in 0..4usize {
+            let val = if x % 2 == 1 { 1.0 } else { 0.0 };
+            for y in 0..2usize {
+                let i = (y * 4 + x) * 3;
+                img[i] = val; img[i + 1] = val; img[i + 2] = val;
+            }
+        }
+        env.set_image(&img, 4, 2);
+        let u = 1.0 / 4.0;
+        let phi = (u - 0.5) * 2.0 * PI;
+        let theta = 0.25 * PI;
+        let dir = v3(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin());
+        let ev = env.eval(dir);
+        assert!(ev.x > 0.15 && ev.x < 0.85, "Env::eval used blocky nearest-neighbor instead of bilinear: {:?}", ev);
+
+        // Env::sample sub-texel jitter: 2 samples inside uniform env must yield distinct directions
+        let uniform_img = vec![1.0f32; 2 * 2 * 3];
+        env.set_image(&uniform_img, 2, 2);
+        let d0 = env.sample(0.11, 0.11).unwrap().0;
+        let d1 = env.sample(0.19, 0.19).unwrap().0;
+        assert!((d0 - d1).len() > 1e-3, "Env::sample quantized directions to texel center: {:?} vs {:?}", d0, d1);
+    }
+
+    #[test]
+    fn aud_rnd_09_vm_pow_and_bump_object_space() {
+        // 1. OP_MATH pow(0.0, -1.0) must be 0.0 (not +Inf) and pow(0.0, 0.0) must be 1.0
+        let prog_pow = node_vm::ShaderProgram {
+            ops: vec![
+                node_vm::OP_CONST_VEC4, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0,
+                node_vm::OP_MATH, 1, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 4, 4, // pow(r0.x=0.0, const=-1.0)
+                node_vm::OP_SET_OUT, 0, 1, 0xFFFFFFFF, 0xFFFFFFFF, 0, 1, 3, // emit color = r1, strength = consts[5]=1.0
+            ],
+            consts: vec![0.0, 0.0, 0.0, 1.0, -1.0, 1.0],
+        };
+        let tex = crate::tex::TexStore::default();
+        let res = node_vm::eval_shader_vm(
+            &prog_pow, 0.5, 0.5, 0.5, 0.5, V3::ZERO, V3::ZERO,
+            v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), &tex,
+        ).unwrap();
+        assert!(res.emit.x.is_finite() && res.emit.x == 0.0, "OP_MATH pow(0, -1) returned non-finite/wrong {:?}", res.emit);
+
+        // 2. OP_BUMP on an object rotated 90 deg around Y (world X -> object -Z, world Z -> object +X):
+        // Height = Object.x (via OP_TEX_COORD -> r0). Perturbation along world t1=(1,0,0) shifts p_obj.z (dh/du == 0),
+        // while world t2=(0,0,1) shifts p_obj.x (dh/dv == +1)! Unpatched code adds world t1 to p_obj directly -> dh/du=1, dh/dv=0!
+        let mut mat = Material::default();
+        mat.normal_scale = 1.0;
+        let prog_bump = node_vm::ShaderProgram {
+            ops: vec![
+                // OP_TEX_COORD dst=0 (p_obj), consts=6 floats (scale 1,1,1, off 0,0,0)
+                node_vm::OP_TEX_COORD, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0,
+                // OP_BUMP dst=1, height=r0 (.x), strength=const(f_off=6)=1.0, sub_end=1, dist=const(f_off+1=7)=1.0
+                node_vm::OP_BUMP, 1, 0, 0xFFFFFFFF, 1, 0, 6, 0,
+                // OP_SET_OUT flags=4 (normal) = r1
+                node_vm::OP_SET_OUT, 0, 1, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 4,
+            ],
+            consts: vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        };
+        let mut sc = Scene::new(
+            vec![TriGeom { p0: v3(-1.0, 0.0, -1.0), e1: v3(2.0, 0.0, 0.0), e2: v3(0.0, 0.0, 2.0) }],
+            vec![TriAttr {
+                n0: v3(0.0, 1.0, 0.0), n1: v3(0.0, 1.0, 0.0), n2: v3(0.0, 1.0, 0.0),
+                uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+                tangent: v3(1.0, 0.0, 0.0), b_sign: 1.0, mat: 0, area: 2.0,
+            }],
+            vec![mat],
+            vec![],
+        );
+        sc.shader_progs = vec![Some(prog_bump)];
+        // Rotated 90 deg CW around Y: inv matrix maps world X -> object Z, world Z -> object +X
+        // Row 0 (obj X) = (0, 0, 1, 0), Row 1 = (0, 1, 0, 0), Row 2 = (-1, 0, 0, 0)
+        sc.mat_inv_worlds = vec![[0.0, 0.0, 1.0, 0.0,  0.0, 1.0, 0.0, 0.0,  -1.0, 0.0, 0.0, 0.0]];
+        let attr = sc.bvh.attrs[0];
+        let (_m, ns, _, _, _) = sc.eval_material_hit_inst(-1, 0, &attr, 0.25, 0.25, v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0));
+        // Object X is aligned with world +Z -> bumped normal must tilt toward -Z (ns.z < -0.1) and NOT tilt in X (|ns.x| < 1e-4)
+        assert!(ns.z < -0.1 && ns.x.abs() < 1e-4, "OP_BUMP added world-space tangent to p_obj: ns={:?}", ns);
+    }
+
+    #[test]
+    fn aud_rnd_10_normal_scale_xy_zero_and_negative() {
+        let mut sc = Scene::new(vec![], vec![], vec![], vec![]);
+        let mut ms = vec![0.0f32; crate::MAT_STRIDE];
+        ms[0] = 0.8; ms[1] = 0.8; ms[2] = 0.8;
+        ms[4] = 0.5;
+        ms[8] = 1.5; ms[9] = 1.0; ms[10] = 1.0;
+        ms[12] = 0.0; // normal_tex = 0
+        ms[27] = 0.0; // normalScale.x = 0.0 (must NOT be forced to 1.0!)
+        ms[30] = -1.0; // normalScale.y = -1.0 (DirectX normal flip)
+        ms[31] = 0.0;
+        sc.mats = parse_materials(&ms, 1);
+        assert!(sc.mats[0].normal_scale.abs() < 1e-6, "normalScale.x=0.0 was forced to {}", sc.mats[0].normal_scale);
+        assert!((sc.mats[0].normal_scale_y + 1.0).abs() < 1e-6, "normalScale.y=-1.0 was forced to {}", sc.mats[0].normal_scale_y);
+        let mut tex = crate::tex::TexStore::default();
+        // Normal map RGB = (1.0, 1.0, 0.75) -> tangent (+1.0, +1.0, 0.5)
+        let norm_img = vec![255u8, 255, 191, 255].repeat(4);
+        tex.set(&norm_img, &[0, 2, 2, 0], 1);
+        sc.textures = tex;
+        sc.bvh = Bvh::build(
+            vec![TriGeom { p0: v3(-1.0, 0.0, -1.0), e1: v3(2.0, 0.0, 0.0), e2: v3(0.0, 0.0, 2.0) }],
+            vec![TriAttr {
+                n0: v3(0.0, 1.0, 0.0), n1: v3(0.0, 1.0, 0.0), n2: v3(0.0, 1.0, 0.0),
+                uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+                tangent: v3(1.0, 0.0, 0.0), b_sign: 1.0, mat: 0, area: 2.0,
+            }],
+        );
+        let attr = sc.bvh.attrs[0];
+        let (_m, ns, _, _, _) = sc.eval_material_hit_inst(-1, 0, &attr, 0.25, 0.25, v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0));
+        // Since nx = +1 * 0.0 = 0, ns.x MUST be 0; ny = +1 * -1.0 = -1 -> ns.z != 0 with opposite sign to +1!
+        assert!(ns.x.abs() < 1e-4 && ns.z > 0.1, "normalScale (0, -1) applied wrongly: ns={:?}", ns);
     }
 }

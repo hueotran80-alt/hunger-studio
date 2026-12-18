@@ -31,6 +31,24 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[inline]
+pub(crate) fn compute_safe_knee_hint(
+    hip_w: Vec3,
+    knee_w: Vec3,
+    chord_u: Vec3,
+    len_u: f32,
+    fwd_n: Vec3,
+) -> Vec3 {
+    let raw_pole_off = knee_w.sub(hip_w);
+    let perp_knee = raw_pole_off.sub(chord_u.mul(raw_pole_off.dot(chord_u)));
+    let nominal_knee = hip_w.add(chord_u.mul(len_u * 0.5)).add(fwd_n.mul(len_u * 0.25));
+    if perp_knee.len_sq() < (len_u * 0.12).powi(2) || perp_knee.dot(fwd_n) < -len_u * 0.05 {
+        nominal_knee
+    } else {
+        knee_w.lerp(nominal_knee, 0.16)
+    }
+}
+
 /// Apply analytical reach-clamped 2-bone leg IK on `(upleg -> leg -> foot)` so `foot`
 /// reaches `target_ankle_w` without knee hyperextension, backward knee flip, or axial twist,
 /// using the solved in-plane hinge pole (`compute_in_plane_pole`).
@@ -78,20 +96,13 @@ fn apply_two_bone_leg_ik(
 
     // Guard knee hint against flipping backward past collinearity while preserving lateral turnout
     let chord_u = clamped_target_w.sub(hip_w).normalized();
-    let raw_pole_off = knee_w.sub(hip_w);
-    let perp_knee = raw_pole_off.sub(chord_u.mul(raw_pole_off.dot(chord_u)));
     let perp_fwd = knee_pole_fwd.sub(chord_u.mul(knee_pole_fwd.dot(chord_u)));
     let fwd_n = if perp_fwd.len_sq() > 1e-6 {
         perp_fwd.normalized()
     } else {
         knee_pole_fwd
     };
-    let safe_knee_hint =
-        if perp_knee.len_sq() < (len_u * 0.12).powi(2) || perp_knee.dot(fwd_n) < -len_u * 0.05 {
-            hip_w.add(chord_u.mul(len_u * 0.5)).add(fwd_n.mul(len_u * 0.25))
-        } else {
-            knee_w.lerp(hip_w.add(fwd_n.mul(0.25)), 0.16)
-        };
+    let safe_knee_hint = compute_safe_knee_hint(hip_w, knee_w, chord_u, len_u, fwd_n);
 
     let new_knee_w = solve_two_bone_mid_joint(hip_w, clamped_target_w, len_u, len_l, safe_knee_hint);
     let d_thigh = new_knee_w.sub(hip_w);

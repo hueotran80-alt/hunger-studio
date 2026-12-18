@@ -22,6 +22,7 @@ cloud_config.json
 cloud_config.local.json
 cloud_data/
 .cloudflare/
+supabase/.temp/
 
 # Python
 __pycache__/

@@ -46,9 +46,9 @@ async function assertThrows(fn, message) {
 }
 
 await test('parse: defaults when only a model is given', () => {
-  const parsed = parseEmbedLocation('?glb=/models/Michelle.glb', '');
+  const parsed = parseEmbedLocation('?glb=/models/Bot_CC0.glb', '');
   assert(parsed.error === null, 'must parse');
-  assert(parsed.src === '/models/Michelle.glb', `src=${parsed.src}`);
+  assert(parsed.src === '/models/Bot_CC0.glb', `src=${parsed.src}`);
   assert(parsed.options.autoplay === true && parsed.options.loop === true, 'play defaults');
   assert(parsed.options.bg === DEFAULT_OPTIONS.bg, 'default bg');
   assert(parsed.options.dpr === 0, 'auto dpr');

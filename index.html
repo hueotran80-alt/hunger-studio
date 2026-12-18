@@ -2,13 +2,81 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-  <meta http-equiv="Pragma" content="no-cache">
-  <meta http-equiv="Expires" content="0">
-  <title>Hunger — 3D Studio & AI CAD Environment</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Hunger 3D Studio — Web-Native 3D Modeling, Rigging, AI Mocap &amp; Path Tracing</title>
+  <meta name="description" content="Hunger 3D Studio is a browser-native 3D modeling, parametric CAD, rigging, AI video-to-3D motion capture, and WebGPU Cycles path tracing studio. Zero install, zero server GPU.">
+  <meta name="theme-color" content="#181a1e">
+  <meta name="color-scheme" content="dark light">
+  <link rel="canonical" href="https://hunger.id.vn/">
+  <link rel="alternate" hreflang="en" href="https://hunger.id.vn/">
+  <link rel="alternate" hreflang="vi" href="https://hunger.id.vn/?lang=vi">
+  <link rel="alternate" hreflang="x-default" href="https://hunger.id.vn/">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/png" href="assets/brand/hunger-logo-64.png">
   <link rel="apple-touch-icon" href="assets/brand/hunger-logo-128.png">
+
+  <!-- OpenGraph & Social Preview -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Hunger 3D Studio">
+  <meta property="og:title" content="Hunger 3D Studio — Browser-Native 3D Animation, AI Mocap &amp; CAD">
+  <meta property="og:description" content="Model, rig, animate with video-to-3D AI mocap, simulate physics, and render WebGPU path-traced scenes directly in your browser.">
+  <meta property="og:url" content="https://hunger.id.vn/">
+  <meta property="og:image" content="https://hunger.id.vn/assets/brand/hunger-og-1200x630.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="vi_VN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Hunger 3D Studio — Browser-Native 3D Studio &amp; AI Mocap">
+  <meta name="twitter:description" content="Web-native 3D modeling, rigging, AI video mocap, physics simulation, and WebGPU path tracing.">
+  <meta name="twitter:image" content="https://hunger.id.vn/assets/brand/hunger-og-1200x630.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Hunger 3D Studio",
+    "url": "https://hunger.id.vn/",
+    "applicationCategory": "DesignApplication",
+    "operatingSystem": "Web Browser (WebGPU, WebGL2, WebAssembly)",
+    "description": "Browser-native 3D modeling, parametric CAD, character rigging, client-side AI video-to-3D mocap, Rapier physics, and WebGPU Cycles path tracing.",
+    "inLanguage": ["en", "vi"],
+    "image": "https://hunger.id.vn/assets/brand/hunger-og-1200x630.png",
+    "featureList": [
+      "Parametric 3D Modeling and Boolean CAD",
+      "Client-Side AI Video-to-3D Motion Capture with Foot-Lock IK",
+      "56-Bone Humanoid Auto-Rigging and Pose Library",
+      "WebGPU Cycles Wavefront and Rust CPU WASM Path Tracing",
+      "1-Click GLB, FBX, BVH, USDZ, and 4K MP4 Export"
+    ],
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <!-- Zero-FOUC User Preferences Bootstrap -->
+  <script>
+    (() => {
+      try {
+        const raw = localStorage.getItem('hunger_user_prefs_v1');
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        const root = document.documentElement;
+        if (p.theme) root.dataset.theme = String(p.theme);
+        if (p.density) root.dataset.density = String(p.density);
+        if (Number.isFinite(p.uiScale)) root.style.setProperty('--ui-scale', String(Math.max(0.9, Math.min(1.35, p.uiScale))));
+        if (p.panelRatios && Number.isFinite(p.panelRatios.sidebarVw)) {
+          root.style.setProperty('--user-sidebar-vw', `${p.panelRatios.sidebarVw}vw`);
+        }
+        if (p.panelRatios && Number.isFinite(p.panelRatios.dockDvh)) {
+          root.style.setProperty('--user-dock-vh', `${p.panelRatios.dockDvh}dvh`);
+        }
+      } catch (_) {}
+    })();
+  </script>
 
   <!-- Lightweight viewer hand-off: index.html?view=embed[&glb=...] -->
   <script>
@@ -46,18 +114,32 @@
   {
     "imports": {
       "three": "./vendor/three/three.module.js",
+      "three/webgpu": "./vendor/three/three.webgpu.js",
+      "three/tsl": "./vendor/three/three.tsl.js",
       "three/addons/": "./vendor/three/addons/",
+      "@pixiv/three-vrm": "./vendor/three-vrm/three-vrm.module.js",
+      "@pixiv/three-vrm/nodes": "./vendor/three-vrm/three-vrm-nodes.module.js",
       "three-mesh-bvh": "./vendor/three-mesh-bvh/index.module.js",
       "three-bvh-csg": "./vendor/three-bvh-csg/index.module.js",
-      "three-gpu-pathtracer": "./vendor/three-gpu-pathtracer/index.module.js",
       "three/examples/jsm/": "./vendor/three/addons/",
       "rapier": "./vendor/rapier/rapier.mjs",
-      "mp4-muxer": "./vendor/mp4-muxer/mp4-muxer.mjs"
+      "mp4-muxer": "./vendor/mp4-muxer/mp4-muxer.mjs",
+      "manifold-3d": "./vendor/manifold-3d/manifold.js",
+      "@nasedkinpv/opensubdiv-wasm": "./vendor/opensubdiv/opensubdiv.mjs",
+      "xatlas-wasm": "./vendor/xatlas/index.mjs",
+      "meshoptimizer": "./vendor/meshoptimizer/index.js",
+      "meshoptimizer/decoder": "./vendor/meshoptimizer/meshopt_decoder.mjs",
+      "meshoptimizer/encoder": "./vendor/meshoptimizer/meshopt_encoder.js",
+      "meshoptimizer/simplifier": "./vendor/meshoptimizer/meshopt_simplifier.js",
+      "@gltf-transform/core": "./vendor/gltf-transform/core.mjs",
+      "@gltf-transform/extensions": "./vendor/gltf-transform/extensions.mjs",
+      "@gltf-transform/functions": "./vendor/gltf-transform/functions.mjs"
     }
   }
   </script>
 </head>
 <body>
+  <a class="skip-link" href="#viewport-canvas-host">Skip to 3D Viewport</a>
   <div id="blender-app" class="blender-app">
     <!-- Top Header Bar -->
     <header class="blender-header">
@@ -141,7 +223,7 @@
                     <span class="shortcut">Rust WASM</span>
                   </div>
                   <div class="dropdown-item" id="btn-import-cad">
-                    <span>CAD / Rhino / 3MF (.dxf, .3mf, .off)</span>
+                    <span>CAD / STEP / BREP / IGES / DXF / 3MF / OFF</span>
                     <span class="shortcut">Rust WASM</span>
                   </div>
                   <div class="dropdown-item" id="btn-import-stl">
@@ -226,6 +308,10 @@
               <div class="dropdown-item" id="btn-edit-redo">
                 <span>Redo</span>
                 <span class="shortcut">Ctrl+Y</span>
+              </div>
+              <div class="dropdown-item" id="btn-edit-history">
+                <span>Undo History…</span>
+                <span class="shortcut">Ctrl+Alt+Z</span>
               </div>
               <div class="dropdown-divider"></div>
               <div class="dropdown-item" id="btn-edit-duplicate">
@@ -354,7 +440,6 @@
                 <span>Foliage / GPU Scatter…</span>
                 <span class="shortcut">Rust LOD</span>
               </div>
-              <div class="dropdown-item" id="btn-add-hunyuan3d"><span>Image to 3D (Bảo trì / Blueprint)...</span></div>
             </div>
           </div>
 
@@ -375,7 +460,7 @@
             <button class="menu-btn">Help</button>
             <div class="menu-dropdown">
               <div class="dropdown-item" id="btn-help-shortcuts"><span>Keyboard Shortcuts</span></div>
-              <div class="dropdown-item" id="btn-help-stem-tutor"><span>STEM Curriculum &amp; 1-on-1 Tutor</span></div>
+              <div class="dropdown-item" id="btn-help-preferences"><span>Preferences &amp; Habits…</span><span class="shortcut">Ctrl+,</span></div>
               <div class="dropdown-item" id="btn-help-ai"><span>Open AI 3D Copilot</span></div>
               <div class="dropdown-item" id="btn-help-ai-settings"><span>AI Copilot Model Settings</span></div>
               <div class="dropdown-divider"></div>
@@ -388,7 +473,7 @@
 
         <!-- Workspaces -->
         <div class="workspace-tabs" id="workspace-tabs">
-          <div class="workspace-tab" data-workspace="motion" title="Hunger Motion — Clean Video-to-3D Mocap Workspace (Unity / VRM / TikTok)">Motion</div>
+          <div class="workspace-tab" data-workspace="motion" title="Hunger Motion — Clean Video-to-3D Mocap Workspace (Unity / VRM / Vertical 9:16)">Motion</div>
           <div class="workspace-tab active" data-workspace="layout">Layout</div>
           <div class="workspace-tab" data-workspace="viewport" title="Second Screen: Full Viewport without Bottom Dock (Alt+Space / Ctrl+\)">Viewport (Full)</div>
           <div class="workspace-tab" data-workspace="advanced" id="tab-workspace-advanced" title="Toggle Advanced 3D DCC Tools (Modeling, Sculpt, UV, Shader Nodes, Scripting, AI)">Advanced</div>
@@ -397,6 +482,8 @@
             <div class="workspace-tab" data-workspace="scripting">Scripting (DSL)</div>
             <div class="workspace-tab" data-workspace="ai">AI 3D Studio</div>
           </div>
+          <div class="workspace-custom-group" id="custom-workspace-tabs" style="display:inline-flex;align-items:center;gap:2px;"></div>
+          <button type="button" class="workspace-add-btn" id="btn-save-custom-workspace" title="Save current layout as custom workspace">+</button>
         </div>
       </div>
 
@@ -405,8 +492,10 @@
         <div class="header-stat">Objects: <span class="header-stat-val" id="stat-objects">0</span></div>
         <div class="header-stat">Verts: <span class="header-stat-val" id="stat-verts">0</span></div>
         <div class="header-stat">Faces: <span class="header-stat-val" id="stat-faces">0</span></div>
-        <div class="header-stat" title="Số khung hình/giây: càng CAO càng MƯỢT (60 FPS là mức mượt tối đa; khi đứng yên hệ thống tự nghỉ 0% GPU)">FPS: <span class="header-stat-val" id="stat-fps">60</span></div>
-        <div class="header-stat" title="Độ tải dựng 1 khung hình: càng THẤP càng NHẸ (< 16.6ms là mượt 60 FPS)">Frame: <span class="header-stat-val" id="stat-ms">1.0ms</span></div>
+        <div class="header-stat" title="Frames per second (60 FPS target; 0% idle GPU)">FPS: <span class="header-stat-val" id="stat-fps">60</span></div>
+        <div class="header-stat" title="Frame render time (< 16.6ms for 60 FPS)">Frame: <span class="header-stat-val" id="stat-ms">1.0ms</span></div>
+        <button type="button" class="header-action-btn" id="btn-cmd-palette" title="Command Palette &amp; Quick Search (Ctrl+K / Cmd+K)">Search <kbd style="opacity:0.75;font-size:10px;">Ctrl+K</kbd></button>
+        <button type="button" class="header-action-btn" id="btn-open-preferences" title="User Preferences, Theme, Keymap &amp; Layout (Ctrl+,)" aria-label="Preferences">Preferences</button>
         <button type="button" class="header-lang-toggle" id="btn-lang-toggle" data-lang="en" title="Switch Language (English / Vietnamese)" aria-label="Switch Language"><span data-lang-opt="en" class="active">EN</span><span class="lang-sep">/</span><span data-lang-opt="vi">VI</span></button>
         <button type="button" class="header-feedback-btn" id="btn-beta-feedback" title="Send Beta Feedback or Report a Bug">Feedback</button>
       </div>
@@ -478,7 +567,7 @@
           <button class="tool-btn" id="tool-npanel-toggle" data-tooltip="Toggle Sidebar (N)">
             <span style="font-weight: 700; font-size: 11px;">N</span>
           </button>
-          <button class="tool-btn" id="tool-ai-fab" data-tooltip="AI Copilot 3D (Ctrl+Space)" style="color: #bc8cff;">
+          <button class="tool-btn" id="tool-ai-fab" data-tooltip="AI Copilot 3D (Ctrl+Space)">
             <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1010 10A10 10 0 0012 2zm1 14.5h-2v-2h2zm0-4h-2V7h2z"/></svg>
           </button>
         </div>
@@ -617,28 +706,28 @@
 
                 <div style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--b-text-secondary); margin-left: 2px;">
                   <span>Radius:</span>
-                  <input type="range" id="slider-sculpt-radius" min="0.1" max="2.0" step="0.05" value="0.4" style="width: 55px; height: 4px;">
-                  <span id="val-sculpt-radius" style="color: var(--b-text-primary); min-width: 24px;">0.4</span>
+                  <input type="range" id="slider-sculpt-radius" class="ui-range-compact" min="0.1" max="2.0" step="0.05" value="0.4" style="inline-size: clamp(44px, 4.5vw, 68px); height: 4px;">
+                  <span id="val-sculpt-radius" class="tabular-nums" style="color: var(--b-text-primary); min-width: 24px;">0.4</span>
                 </div>
 
                 <div style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--b-text-secondary); margin-left: 2px;">
                   <span>Strength:</span>
-                  <input type="range" id="slider-sculpt-strength" min="0.1" max="1.0" step="0.05" value="0.5" style="width: 55px; height: 4px;">
-                  <span id="val-sculpt-strength" style="color: var(--b-text-primary); min-width: 24px;">0.5</span>
+                  <input type="range" id="slider-sculpt-strength" class="ui-range-compact" min="0.1" max="1.0" step="0.05" value="0.5" style="inline-size: clamp(44px, 4.5vw, 68px); height: 4px;">
+                  <span id="val-sculpt-strength" class="tabular-nums" style="color: var(--b-text-primary); min-width: 24px;">0.5</span>
                 </div>
 
                 <div style="width: 1px; height: 16px; background: var(--b-border-base); margin: 0 3px;"></div>
 
                 <div style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--b-text-secondary);">
                   <span>Voxel:</span>
-                  <input type="number" id="input-sculpt-voxel-size" min="0.002" max="50.0" step="0.01" value="0.10" title="Target Voxel Size" style="width: 52px; height: 20px; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-base); border-radius: 3px; padding: 0 4px; font-size: 11px;">
+                  <input type="number" id="input-sculpt-voxel-size" class="ui-num-input" min="0.002" max="50.0" step="0.01" value="0.10" title="Target Voxel Size" style="height: 20px; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-base); border-radius: 3px; padding: 0 4px; font-size: 11px;">
                   <button class="edit-action-btn" id="btn-sculpt-remesh" title="Voxel Remesh (Ctrl+R)">
                     <span>Remesh</span>
                   </button>
                   <button class="edit-action-btn" id="btn-sculpt-dyntopo" title="Toggle Dynamic Topology Subdivision (Dyntopo)">
                     <span>Dyntopo</span>
                   </button>
-                  <input type="number" id="input-sculpt-dyntopo-detail" min="0.004" max="2.0" step="0.01" value="0.08" title="Dyntopo Detail Size" style="width: 48px; height: 20px; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-base); border-radius: 3px; padding: 0 4px; font-size: 11px;">
+                  <input type="number" id="input-sculpt-dyntopo-detail" class="ui-num-input" min="0.004" max="2.0" step="0.01" value="0.08" title="Dyntopo Detail Size" style="height: 20px; background: var(--b-bg-input); color: var(--b-text-primary); border: 1px solid var(--b-border-base); border-radius: 3px; padding: 0 4px; font-size: 11px;">
                 </div>
               </div>
 
@@ -735,6 +824,10 @@
                       <input type="checkbox" id="check-fast-orbit" checked>
                       <span class="b-slider"></span>
                     </label>
+                  </div>
+                  <div class="popover-toggle-row" style="margin-top: 6px; justify-content: space-between;" title="Diagnostic AgX False Color exposure EV heatmap for Path Tracing look-dev">
+                    <span style="font-size: 11px; color: var(--b-text-primary);">Path Trace Exposure</span>
+                    <button type="button" class="popover-btn" id="btn-shading-false-color" style="flex: 0 0 auto; padding: 3px 8px;" aria-pressed="false">False Color EV</button>
                   </div>
                 </div>
 
@@ -928,51 +1021,34 @@
           <div class="bottom-dock-header">
             <div class="dock-tabs" role="tablist" aria-label="Bottom Dock Panels">
               <div class="dock-tab active" data-pane="dock-scripting" role="tab" tabindex="0" aria-selected="true" aria-controls="dock-scripting">
-                <span>Scripting Console (DSL)</span>
-                <span class="dock-tab-badge">Rapid 3D</span>
+                <span>Scripting (DSL)</span>
               </div>
               <div class="dock-tab" data-pane="dock-materials" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-materials">
                 <span>PBR Materials</span>
-                <span class="dock-tab-badge" style="background:#27ae60;">24 Mats</span>
               </div>
               <div class="dock-tab" data-pane="dock-pose" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-pose">
-                <span>Pose & Rigging</span>
-                <span class="dock-tab-badge" style="background:#e67e22;">Rig</span>
+                <span>Pose &amp; Rigging</span>
               </div>
               <div class="dock-tab" data-pane="dock-timeline" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-timeline">
                 <span>Timeline</span>
               </div>
               <div class="dock-tab" data-pane="dock-physics" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-physics">
                 <span>Physics</span>
-                <span class="dock-tab-badge" style="background:#16a085;">Rapier</span>
               </div>
               <div class="dock-tab" data-pane="dock-graph-editor" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-graph-editor">
                 <span>Graph Editor</span>
-                <span class="dock-tab-badge" style="background:#8e44ad;">F-Curve</span>
               </div>
               <div class="dock-tab" data-pane="dock-uv-editor" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-uv-editor">
                 <span>UV Editor</span>
-                <span class="dock-tab-badge" style="background:#2980b9;">UV</span>
               </div>
               <div class="dock-tab" data-pane="dock-mocap" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-mocap">
-                <span>Video Mocap (AI)</span>
-                <span class="dock-tab-badge" style="background:#e67e22;">Motion</span>
-              </div>
-              <div class="dock-tab" data-pane="dock-hunyuan3d" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-hunyuan3d">
-                <span>Image to 3D</span>
-                <span class="dock-tab-badge" style="background:#d35400;">Bảo trì</span>
-              </div>
-              <div class="dock-tab" data-pane="dock-stem" id="dock-tab-stem" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-stem">
-                <span>STEM Curriculum (1-1)</span>
-                <span class="dock-tab-badge" style="background:#00b894;">AI Tutor</span>
+                <span>AI Mocap</span>
               </div>
               <div class="dock-tab" data-pane="dock-shader-editor" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-shader-editor">
                 <span>Shader Nodes</span>
-                <span class="dock-tab-badge" style="background:#9b59b6;">Nodes</span>
               </div>
               <div class="dock-tab" data-pane="dock-asset-browser" role="tab" tabindex="0" aria-selected="false" aria-controls="dock-asset-browser">
-                <span>Asset Browser</span>
-                <span class="dock-tab-badge" style="background:#2980b9;">Assets</span>
+                <span>Asset Library</span>
               </div>
             </div>
 
@@ -983,13 +1059,13 @@
             </div>
 
             <div class="timeline-controls" id="timeline-controls-bar">
-              <button class="timeline-btn" id="btn-timeline-play">▶ Play (Space)</button>
-              <button class="timeline-btn" id="btn-timeline-rewind">⏮ Rewind</button>
+              <button class="timeline-btn" id="btn-timeline-play">Play (Space)</button>
+              <button class="timeline-btn" id="btn-timeline-rewind">Rewind</button>
               <div class="timeline-frame-scrub">
                 <span>Frame:</span>
                 <b id="timeline-current-frame" style="color: var(--b-accent-blue);">0</b>
               </div>
-              <button class="timeline-btn" id="btn-collapse-bottom-dock" title="Switch to Second Screen: Hide bottom dock (Alt+Space / Ctrl+\)">▾ Hide Dock</button>
+              <button class="timeline-btn" id="btn-collapse-bottom-dock" title="Switch to Second Screen: Hide bottom dock (Alt+Space / Ctrl+\)">Hide Dock</button>
             </div>
           </div>
 
@@ -1188,10 +1264,6 @@
             </div>
             <!-- Pane 7: Video Mocap & AI Motion Tracking -->
             <div class="dock-pane" id="dock-mocap"></div>
-            <!-- Pane 8: Tencent Hunyuan3D-2.1 Image-to-3D Synthesis -->
-            <div class="dock-pane" id="dock-hunyuan3d"></div>
-            <!-- Pane 9: STEM Curriculum & 1-on-1 AI Voice/Avatar Tutor (Stage 4.1) -->
-            <div class="dock-pane" id="dock-stem"></div>
             <!-- Pane 10: Shader Node Editor (Wave 2C) -->
             <div class="dock-pane" id="dock-shader-editor"></div>
             <!-- Pane 11: Unified Asset Browser (Wave 2D) -->
@@ -1251,23 +1323,33 @@
 
     <!-- Hidden File Inputs for Universal Blender & Rust WASM DCC Import -->
     <input type="file" id="file-input-project" accept=".json,.web3d,.wbs" style="display: none;">
-    <input type="file" id="file-input-bundle" accept=".zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.bin,.3ds,.vox,.usda,.usd,.usdz,.dae,.dxf,.3mf,.stl,.ply,.off,.png,.jpg,.jpeg,.webp,.bmp" multiple style="display: none;">
+    <input type="file" id="file-input-bundle" accept=".step,.stp,.brep,.igs,.iges,.zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.bin,.3ds,.vox,.usda,.usd,.usdz,.dae,.dxf,.3mf,.stl,.ply,.off,.png,.jpg,.jpeg,.webp,.bmp" multiple style="display: none;">
     <input type="file" id="file-input-gltf" accept=".glb,.gltf,.vrm,.bin,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-fbx" accept=".fbx,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-obj" accept=".obj,.mtl,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-3ds" accept=".3ds,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-usd" accept=".usda,.usd,.usdz,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-vox" accept=".vox,.zip" multiple style="display: none;">
-    <input type="file" id="file-input-cad" accept=".dxf,.3mf,.off,.coff,.zip" multiple style="display: none;">
+    <input type="file" id="file-input-cad" accept=".step,.stp,.brep,.igs,.iges,.dxf,.3mf,.off,.coff,.zip" multiple style="display: none;">
     <input type="file" id="file-input-stl" accept=".stl" style="display: none;">
     <input type="file" id="file-input-ply" accept=".ply" style="display: none;">
     <input type="file" id="file-input-dae" accept=".dae,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-blend" accept=".blend" style="display: none;">
-    <input type="file" id="file-input-universal" accept=".zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.3ds,.vox,.usda,.usd,.usdz,.dxf,.3mf,.off,.stl,.ply,.dae,.blend,.wbs,.json,.blend.json,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
+    <input type="file" id="file-input-universal" accept=".step,.stp,.brep,.igs,.iges,.zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.3ds,.vox,.usda,.usd,.usdz,.dxf,.3mf,.off,.stl,.ply,.dae,.blend,.wbs,.json,.blend.json,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
+    <!-- Responsive Drawer Toggle Pills (visible <= 1024px) -->
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" style="bottom: 12px; right: 12px;" aria-label="Toggle Inspector Sidebar">Inspector</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" style="bottom: 12px; left: 50%; transform: translateX(-50%);" aria-label="Toggle Bottom Dock">Dock Panels</button>
   </div>
 
   <!-- Main Application Script (ES Module) -->
   <script type="module" src="js/app.js?v=20261125_0356"></script>
+  <noscript>
+    <section style="max-width:720px;margin:48px auto;padding:24px;font-family:system-ui,sans-serif;color:#eceff4;background:#23272e;border:1px solid #2d323c;border-radius:8px;">
+      <h1>Hunger 3D Studio — Browser-Native 3D Modeling, Rigging, AI Mocap &amp; CAD</h1>
+      <p>Hunger 3D Studio requires JavaScript, WebGL2/WebGPU, and WebAssembly enabled in your browser. Features include parametric CAD modeling, 56-bone character rigging, client-side video-to-3D motion capture, Rapier rigid-body physics, and GLB/FBX/BVH/MP4 export.</p>
+      <p><a href="https://hunger.id.vn/motion" style="color:#d97706;">Explore Hunger Motion (Video-to-3D)</a></p>
+    </section>
+  </noscript>
 </body>
 </html>
 

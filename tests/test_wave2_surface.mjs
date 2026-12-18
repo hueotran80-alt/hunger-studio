@@ -15,8 +15,8 @@ import { PaintModeManager } from '../js/core/paint-mode.js';
 import { getPaintLayerStack } from '../js/core/paint-layers.js';
 import { bakeMeshTexture } from '../js/render/texture-baker.js';
 import { ShaderGraph, evaluateShaderBytecodeCPU } from '../js/core/shader-graph.js';
-import { compileShaderGraphToGLSL, applyShaderGraphToMaterial, updateShaderGraphUniforms } from '../js/core/shader-compiler-three.js';
-import { packSceneForRust } from '../js/render/rust-scene-pack.js';
+import { compileShaderGraphToTSL, applyShaderGraphToMaterial, updateShaderGraphUniforms } from '../js/core/shader-compiler-three.js';
+import { packSceneForRust } from '../js/render/scene-abi-adapter.js';
 import { renderRust } from '../js/render/rust-render-bridge.js';
 import { MaterialStudio } from '../js/core/material-studio.js';
 import { MatCapStudio } from '../js/core/matcap-studio.js';
@@ -286,7 +286,7 @@ await test('2C Shader Node IR: cycle guard, GLSL uniform-only updates, and Rust 
 
   const mat = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
   const compiled = applyShaderGraphToMaterial(mat, g);
-  assert.ok(compiled.headerGLSL.includes('sgFbmNoise') && compiled.headerGLSL.includes('sgBumpNormal'));
+  assert.ok(compiled.colorNode?.isNode && compiled.roughnessNode?.isNode && compiled.normalNode?.isNode && compiled.hashConst === 374761393);
   const prevTopo = g.topologyRevision;
 
   // Parameter drag must update uniform WITHOUT changing topologyRevision
@@ -391,9 +391,11 @@ await test('2D Regression: Asset drop & MatCap never target/mutate TransformCont
       style: {},
     };
     const tc = new TransformControls(cam, dummyDom);
-    tc.userData.isSystemObject = true;
-    tc.userData.selectable = false;
-    scene.add(tc);
+    const tcHelper = typeof tc.getHelper === 'function' ? tc.getHelper() : tc;
+    tcHelper.isTransformControls = true;
+    tcHelper.userData.isSystemObject = true;
+    tcHelper.userData.selectable = false;
+    scene.add(tcHelper);
     tc.attach(cube);
     scene.updateMatrixWorld(true);
 
@@ -407,7 +409,7 @@ await test('2D Regression: Asset drop & MatCap never target/mutate TransformCont
     const mc = new MatCapStudio({ scene });
     mc.toggleMatCapMode(true, 'clay');
     let tcOverwritten = 0;
-    tc.traverse((n) => {
+    tcHelper.traverse((n) => {
       if (n.isMesh && n.material?.isMeshMatcapMaterial) tcOverwritten += 1;
     });
     assert.equal(tcOverwritten, 0, 'MatCap must never overwrite TransformControls child meshes');
@@ -415,7 +417,7 @@ await test('2D Regression: Asset drop & MatCap never target/mutate TransformCont
 
     const ms = new MaterialStudio(THREE);
     let plane = null;
-    tc.traverse((n) => { if (n.isTransformControlsPlane) plane = n; });
+    tcHelper.traverse((n) => { if (n.isTransformControlsPlane) plane = n; });
     assert.ok(plane, 'TransformControlsPlane exists');
     assert.equal(ms.applyPreset(plane, 'gold_24k'), null, 'applyPreset must reject TransformControlsPlane');
     assert.equal(plane.material.visible, false, 'TransformControlsPlane stays invisible');

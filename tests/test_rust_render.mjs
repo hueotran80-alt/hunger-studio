@@ -7,8 +7,9 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import * as THREE from 'three';
-import { packSceneForRust, packSceneGeometryForRefit, MAT_STRIDE, LIGHT_STRIDE } from '../js/render/rust-scene-pack.js';
+import { packSceneForRust, packSceneGeometryForRefit, packSceneToRustAbi, MAT_STRIDE, LIGHT_STRIDE } from '../js/render/scene-abi-adapter.js';
 import { RenderKernel, renderRust, splitRows, encodeTonemapMode } from '../js/render/rust-render-bridge.js';
+import { ShaderGraph, setShaderGraphForMaterial } from '../js/core/shader-graph.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -101,7 +102,7 @@ await test('kernel builds BVH, exports extended GPU BVH2 + Emissive CDF + moved 
   const gpu = k.exportBvh2ForGpu(0);
   assert.ok(gpu && gpu.hasExtendedAttrs && gpu.nodeCount > 10);
   assert.strictEqual(gpu.triGeomF32.length, gpu.triCount * 12);
-  assert.strictEqual(gpu.triAttrF32.length, gpu.triCount * 28);
+  assert.strictEqual(gpu.triAttrF32.length, gpu.triCount * 16);
   assert.strictEqual(k.exportPrevTrisForGpu(), null, 'frame 0 should not have prev tris before refit');
 
   // Verify Emissive Mesh CDF export across WASM FFI (lamp PlaneGeometry = 2 emissive triangles)
@@ -116,7 +117,7 @@ await test('kernel builds BVH, exports extended GPU BVH2 + Emissive CDF + moved 
     assert.ok(cdfNorm > 0 && cdfNorm <= 1.0001, `invalid cdfNorm: ${cdfNorm}`);
     if (i > 0) assert.ok(cdfNorm >= emCdf.dataF32[(i - 1) * 4 + 1], 'emissive CDF must be monotonic');
     assert.ok(areaPdf > 0, `areaPdf must be positive: ${areaPdf}`);
-    const attrPdf = gpu.triAttrF32[triIdx * 28 + 18];
+    const attrPdf = gpu.triAttrF32[triIdx * 16 + 11];
     assert.ok(Math.abs(attrPdf - areaPdf) < 1e-4, `triAttr emAreaPdf (${attrPdf}) must match emissive CDF areaPdf (${areaPdf})`);
   }
   assert.ok(Math.abs(emCdf.dataF32[(emCdf.count - 1) * 4 + 1] - 1.0) < 1e-4, 'final emissive CDF must equal 1.0');
@@ -606,6 +607,264 @@ await test('parity: per-texture UV offset/channel(uv1), clearcoatNormalMap & alp
     height: 16,
   });
   assert.ok(ccPack.mats[47] >= 0, `clearcoatNormalMap must pack valid texture ID in row[47], got ${ccPack.mats[47]}`);
+});
+
+await test('Stage 2 Zero-Copy Scene ABI packs 518,400-tri scene <= 50 MB & matches CPU beauty luminance', async () => {
+  const abiKernel = await RenderKernel.create();
+  assert.ok(abiKernel.hasSceneAbi, 'Rust WASM must expose Stage 2 Scene ABI');
+
+  // 1. 518,400-triangle instanced benchmark memory budget check
+  const bigScene = new THREE.Scene();
+  const bigCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 200);
+  bigCam.position.set(0, 6, 18);
+  const sphereGeo = new THREE.SphereGeometry(0.8, 64, 64); // 8,064 tris × 64 = 516,096 tris (~518k class)
+  const instMesh = new THREE.InstancedMesh(sphereGeo, new THREE.MeshStandardMaterial({ color: 0x997755, roughness: 0.4 }), 64);
+  const mm = new THREE.Matrix4();
+  for (let i = 0; i < 64; i++) {
+    mm.makeTranslation((i % 8) * 2.5 - 8, 0, Math.floor(i / 8) * 2.5 - 8);
+    instMesh.setMatrixAt(i, mm);
+  }
+  bigScene.add(instMesh, new THREE.DirectionalLight(0xffffff, 2.5));
+  const abiPacked518k = packSceneToRustAbi(abiKernel, { scene: bigScene, camera: bigCam, width: 1280, height: 720, supportTlas: true });
+  assert.ok(abiPacked518k.isAbiPacked);
+  assert.strictEqual(abiPacked518k.abiViews.instanceCount, 64);
+  assert.ok(abiPacked518k.abiViews.linearBytes <= 50 * 1024 * 1024, `Linear bytes exceeded 50MB: ${abiPacked518k.abiViews.linearBytes}`);
+  assert.ok(abiPacked518k.abiViews.wasmMemoryBytes <= 50 * 1024 * 1024, `WASM total linear memory exceeded 50MB: ${abiPacked518k.abiViews.wasmMemoryBytes}`);
+
+  // 2. Compare CPU beauty render populated via buildCpuScene=true against packSceneForRust
+  const { scene: smScene } = buildScene();
+  const smCam = new THREE.PerspectiveCamera(45, 1, 0.1, 50);
+  smCam.position.set(0, 0.3, 4.5);
+  smCam.lookAt(0, 0, 0);
+  const pOld = packSceneForRust({ scene: smScene, camera: smCam, width: 16, height: 16 });
+  const rOld = await renderRust(pOld, { width: 16, height: 16, samples: 8, passSpp: 8, threads: 1, denoise: false, tonemap: 'linear' });
+
+  const abiCpu = packSceneToRustAbi(abiKernel, {
+    scene: smScene, camera: smCam, width: 16, height: 16, supportTlas: false, buildCpuScene: true,
+  });
+  abiKernel._applyEnvVolumeCamera(abiCpu);
+  const resAbi = abiKernel.renderRows({ width: 16, height: 16, y0: 0, y1: 16, spp: 8, seed: 1, maxBounces: 5, clamp: 0 });
+  const rgbaAbi = abiKernel.resolve({ accum: resAbi.accum, aov: resAbi.aov, width: 16, height: 16, spp: 8, denoise: false, tonemap: 'linear' });
+  let maxPixDiff = 0;
+  for (let i = 0; i < rgbaAbi.length; i++) maxPixDiff = Math.max(maxPixDiff, Math.abs(rgbaAbi[i] - rOld.rgba[i]));
+  assert.ok(maxPixDiff <= 2, `ABI CPU render diverged from packSceneForRust: maxDiff=${maxPixDiff}`);
+});
+
+await test('Stage 6 parity: OP_TEX_COORD (Object/World with matInvWorlds, UV, Normal) + 3D Noise & 3D Voronoi Z variation on Rust CPU', async () => {
+  const findNode = (sg, type) => Array.from(sg.nodes.values()).find((n) => n.type === type);
+
+  // 1. Object-space 3D Noise + 3D Voronoi Bump on tilted geometry with constant UV=(0.5,0.5)
+  const sgObj = ShaderGraph.createDefault();
+  const bsdfObj = findNode(sgObj, 'PrincipledBSDF');
+  bsdfObj.props.roughness = 0.65;
+  const tcObj = sgObj.addNode('TextureCoord', 40, 40, { scaleX: 1, scaleY: 1, scaleZ: 1 });
+  const noise3d = sgObj.addNode('NoiseTexture', 220, 40, { scale: 4.5, detail: 4, roughness: 0.5, seed: 7, dimensions: '3D' });
+  const vor3d = sgObj.addNode('VoronoiTexture', 220, 180, { scale: 5.5, randomness: 0.9, dimensions: '3D' });
+  const ramp = sgObj.addNode('ColorRamp', 400, 40, {
+    stops: [
+      { pos: 0.25, color: '#103080', alpha: 1 },
+      { pos: 0.75, color: '#f08820', alpha: 1 },
+    ],
+  });
+  const bump = sgObj.addNode('Bump', 400, 200, { strength: 0.75, distance: 0.2 });
+  sgObj.connect(tcObj.id, 'object', noise3d.id, 'vector');
+  sgObj.connect(tcObj.id, 'object', vor3d.id, 'vector');
+  sgObj.connect(noise3d.id, 'fac', ramp.id, 'fac');
+  sgObj.connect(ramp.id, 'color', bsdfObj.id, 'baseColor');
+  sgObj.connect(vor3d.id, 'distance', bump.id, 'height');
+  sgObj.connect(bump.id, 'normal', bsdfObj.id, 'normal');
+
+  const makeTiltedPlaneScene = (mat, tx = 0, ty = 0, tz = 0) => {
+    const sc = new THREE.Scene();
+    sc.background = new THREE.Color(0x000000);
+    const geo = new THREE.PlaneGeometry(2.6, 2.6, 1, 1);
+    // Lock ALL vertex UVs to (0.5, 0.5) so any spatial variation MUST come from 3D P_obj/P_world
+    const uvAttr = geo.attributes.uv;
+    for (let i = 0; i < uvAttr.count; i++) uvAttr.setXY(i, 0.5, 0.5);
+    uvAttr.needsUpdate = true;
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.x = -0.65;
+    mesh.position.set(tx, ty, tz);
+    const dl = new THREE.DirectionalLight(0xffffff, 3.2);
+    dl.position.set(0.4, 0.8, 1.0);
+    sc.add(mesh, dl);
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 40);
+    cam.position.set(tx, ty, tz + 3.4);
+    cam.lookAt(tx, ty, tz);
+    sc.updateMatrixWorld(true);
+    cam.updateMatrixWorld(true);
+    return { sc, cam };
+  };
+
+  const matObj = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.65 });
+  setShaderGraphForMaterial(matObj, sgObj);
+  const sOrigin = makeTiltedPlaneScene(matObj, 0, 0, 0);
+  const sShifted = makeTiltedPlaneScene(matObj, 4.5, -2.2, 3.1);
+  const pOrigin = packSceneForRust({ scene: sOrigin.sc, camera: sOrigin.cam, width: 48, height: 48 });
+  const pShifted = packSceneForRust({ scene: sShifted.sc, camera: sShifted.cam, width: 48, height: 48 });
+  assert.ok(pShifted.matInvWorlds?.[0] instanceof Float32Array && pShifted.matInvWorlds[0].length === 12,
+    'Translated ShaderGraph mesh must emit non-identity matInvWorlds');
+
+  const rOrigin = await renderRust(pOrigin, { width: 48, height: 48, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+  const rShifted = await renderRust(pShifted, { width: 48, height: 48, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+
+  const centerStats = (rgba) => {
+    let sum = 0, sumSq = 0, n = 0;
+    for (let y = 14; y < 34; y++) {
+      for (let x = 14; x < 34; x++) {
+        const o = (y * 48 + x) * 4;
+        const lum = 0.2126 * rgba[o] + 0.7152 * rgba[o + 1] + 0.0722 * rgba[o + 2];
+        sum += lum; sumSq += lum * lum; n++;
+      }
+    }
+    const mean = sum / n;
+    return { mean, std: Math.sqrt(Math.max(0, sumSq / n - mean * mean)) };
+  };
+  const stOrigin = centerStats(rOrigin.rgba);
+  assert.ok(stOrigin.std > 8.0, `3D Noise/Voronoi on OP_TEX_COORD.object with constant UV must show strong Z variation: std=${stOrigin.std.toFixed(2)}`);
+
+  let objShiftDiff = 0, objPixels = 0;
+  for (let y = 14; y < 34; y++) {
+    for (let x = 14; x < 34; x++) {
+      const o = (y * 48 + x) * 4;
+      objShiftDiff += Math.abs(rOrigin.rgba[o] - rShifted.rgba[o])
+        + Math.abs(rOrigin.rgba[o + 1] - rShifted.rgba[o + 1])
+        + Math.abs(rOrigin.rgba[o + 2] - rShifted.rgba[o + 2]);
+      objPixels += 3;
+    }
+  }
+  const meanObjDiff = objShiftDiff / objPixels;
+  assert.ok(meanObjDiff < 3.0, `OP_TEX_COORD.object with matInvWorlds must stay object-locked under translation: diff=${meanObjDiff.toFixed(2)}`);
+
+  // 2. OP_TEX_COORD.world + 3D Voronoi color MUST change when translated in world space
+  const sgWorld = ShaderGraph.createDefault();
+  const bsdfW = findNode(sgWorld, 'PrincipledBSDF');
+  const tcW = sgWorld.addNode('TextureCoord', 40, 40, { scaleX: 1, scaleY: 1, scaleZ: 1 });
+  const vorW = sgWorld.addNode('VoronoiTexture', 220, 40, { scale: 2.5, randomness: 0.9, dimensions: '3D' });
+  sgWorld.connect(tcW.id, 'world', vorW.id, 'vector');
+  sgWorld.connect(vorW.id, 'color', bsdfW.id, 'baseColor');
+  const matW = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+  setShaderGraphForMaterial(matW, sgWorld);
+  const wOrigin = makeTiltedPlaneScene(matW, 0, 0, 0);
+  const wShifted = makeTiltedPlaneScene(matW, 2.3, 1.4, -1.7);
+  const rw0 = await renderRust(packSceneForRust({ scene: wOrigin.sc, camera: wOrigin.cam, width: 48, height: 48 }), { width: 48, height: 48, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+  const rw1 = await renderRust(packSceneForRust({ scene: wShifted.sc, camera: wShifted.cam, width: 48, height: 48 }), { width: 48, height: 48, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+  let worldDiff = 0;
+  for (let y = 14; y < 34; y++) {
+    for (let x = 14; x < 34; x++) {
+      const o = (y * 48 + x) * 4;
+      worldDiff += Math.abs(rw0.rgba[o] - rw1.rgba[o]) + Math.abs(rw0.rgba[o + 1] - rw1.rgba[o + 1]) + Math.abs(rw0.rgba[o + 2] - rw1.rgba[o + 2]);
+    }
+  }
+  assert.ok(worldDiff / objPixels > 10.0, `OP_TEX_COORD.world + 3D Voronoi must change under world translation: diff=${(worldDiff / objPixels).toFixed(2)}`);
+
+  // 3. OP_TEX_COORD.uv (with non-zero offset) & OP_TEX_COORD.normal on sphere
+  const sgUvNrm = ShaderGraph.createDefault();
+  const bsdfUN = findNode(sgUvNrm, 'PrincipledBSDF');
+  const tcUN = sgUvNrm.addNode('TextureCoord', 40, 40, { scaleX: 1, scaleY: 1, scaleZ: 1 });
+  const vorUv = sgUvNrm.addNode('VoronoiTexture', 220, 40, { scale: 6.0, randomness: 0.8, dimensions: '2D' });
+  const mixUN = sgUvNrm.addNode('Mix', 400, 40, { blendMode: 'MIX', clamp: true });
+  sgUvNrm.connect(tcUN.id, 'uv', vorUv.id, 'vector');
+  sgUvNrm.connect(vorUv.id, 'color', mixUN.id, 'a');
+  sgUvNrm.connect(tcUN.id, 'normal', mixUN.id, 'b');
+  sgUvNrm.connect(mixUN.id, 'result', bsdfUN.id, 'baseColor');
+  const matUN = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+  setShaderGraphForMaterial(matUN, sgUvNrm);
+  const scUN = new THREE.Scene();
+  scUN.add(new THREE.Mesh(new THREE.SphereGeometry(1.0, 24, 16), matUN));
+  const dlUN = new THREE.DirectionalLight(0xffffff, 2.5); dlUN.position.set(1, 1, 3); scUN.add(dlUN);
+  const camUN = new THREE.PerspectiveCamera(45, 1, 0.1, 20); camUN.position.set(0, 0, 3.2);
+  const resUN = await renderRust(packSceneForRust({ scene: scUN, camera: camUN, width: 48, height: 48 }), { width: 48, height: 48, samples: 4, passSpp: 4, threads: 1, denoise: false, tonemap: 'linear' });
+  assert.ok(centerStats(resUN.rgba).std > 6.0, 'OP_TEX_COORD.uv + OP_TEX_COORD.normal must render non-uniform surface variation');
+});
+
+await test('Stage 6 parity: Shadow Terminator Geometry Offset & smooth C^1 factor on low-poly sphere (Rust CPU)', async () => {
+  const sc = new THREE.Scene();
+  sc.background = new THREE.Color(0.02, 0.02, 0.03);
+  const sphGeo = new THREE.SphereGeometry(1.0, 8, 6);
+  const sphMat = new THREE.MeshStandardMaterial({ color: 0xe6dfd6, roughness: 0.85, metalness: 0.0 });
+  sc.add(new THREE.Mesh(sphGeo, sphMat));
+  const dl = new THREE.DirectionalLight(0xffffff, 3.2);
+  dl.position.set(1.0, 0.25, 0.15);
+  sc.add(dl);
+  const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 30);
+  cam.position.set(0, 0, 3.3);
+  cam.lookAt(0, 0, 0);
+
+  const p = packSceneForRust({ scene: sc, camera: cam, width: 128, height: 128 });
+  const res = await renderRust(p, {
+    width: 128, height: 128, samples: 16, passSpp: 16, threads: 1, maxBounces: 2, denoise: false, tonemap: 'agx',
+  });
+  let termDrops = 0;
+  let termMaxLit = 0;
+  let termPrev = 0;
+  for (let x = 44; x <= 96; x++) {
+    let sumRow = 0;
+    for (let y = 58; y <= 70; y++) {
+      const o = (y * 128 + x) * 4;
+      sumRow += 0.2126 * res.rgba[o] + 0.7152 * res.rgba[o + 1] + 0.0722 * res.rgba[o + 2];
+    }
+    const rowL = sumRow / 13;
+    termMaxLit = Math.max(termMaxLit, rowL);
+    if (x > 46 && rowL < termPrev - 6.0 && rowL < 40) termDrops++;
+    termPrev = rowL;
+  }
+  assert.ok(termMaxLit > 40 && termDrops === 0,
+    `Expected smooth monotonic low-poly terminator gradient without dark drops on Rust CPU, got max=${termMaxLit.toFixed(1)}, drops=${termDrops}`);
+});
+
+await test('Stage 6 parity: Random-Walk SSS chromatic transmission vs subsurface=0 at maxBounces>=2 & 0 NaN/Inf', async () => {
+  const mkBacklitSlabScene = (sssVal, scaleVal = 0.28) => {
+    const sc = new THREE.Scene();
+    sc.background = new THREE.Color(0, 0, 0);
+    const m = new THREE.MeshPhysicalMaterial({ color: new THREE.Color(0.95, 0.85, 0.78), roughness: 0.45 });
+    m.userData = { subsurface: sssVal, subsurfaceRadius: [1.0, 0.25, 0.12], subsurfaceScale: scaleVal, subsurfaceAnisotropy: 0.3 };
+    sc.add(new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.8, 0.28), m));
+    const pl = new THREE.PointLight(0xfff4e0, 22, 0, 2);
+    pl.position.set(0, 0, -0.75);
+    sc.add(pl);
+    return sc;
+  };
+  const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 40);
+  cam.position.set(0, 0, 3.2);
+  cam.lookAt(0, 0, 0);
+
+  const readCenterStats = async (sssVal, scaleVal = 0.28) => {
+    const p = packSceneForRust({ scene: mkBacklitSlabScene(sssVal, scaleVal), camera: cam, width: 64, height: 64 });
+    const k = await RenderKernel.create();
+    k.loadScene(p);
+    const raw = k.renderRows({ width: 64, height: 64, y0: 0, y1: 64, spp: 16, seed: 401, maxBounces: 4, clamp: 50 });
+    let nonFinite = 0;
+    for (let i = 0; i < raw.accum.length; i++) {
+      if (!Number.isFinite(raw.accum[i])) nonFinite++;
+    }
+    const rgba = k.resolve({ accum: raw.accum, aov: raw.aov, width: 64, height: 64, spp: 16, denoise: false, tonemap: 'agx' });
+    let r = 0, g = 0, b = 0, cnt = 0;
+    for (let y = 22; y < 42; y++) {
+      for (let x = 22; x < 42; x++) {
+        const o = (y * 64 + x) * 4;
+        r += rgba[o]; g += rgba[o + 1]; b += rgba[o + 2]; cnt++;
+      }
+    }
+    return {
+      r: r / cnt,
+      g: g / cnt,
+      b: b / cnt,
+      lum: (0.2126 * r + 0.7152 * g + 0.0722 * b) / cnt,
+      nonFinite,
+    };
+  };
+
+  const opaque = await readCenterStats(0.0);
+  const sssLow = await readCenterStats(1.0, 0.06);
+  const sssHigh = await readCenterStats(1.0, 0.28);
+
+  assert.strictEqual(opaque.nonFinite + sssLow.nonFinite + sssHigh.nonFinite, 0, 'Random-Walk SSS produced NaN/Inf in accum buffer');
+  assert.ok(opaque.lum < 2.0, `Opaque backlit slab control must remain dark (<2), got ${opaque.lum.toFixed(2)}`);
+  assert.ok(sssHigh.r > 12 && sssHigh.r > sssHigh.g && sssHigh.g >= sssHigh.b,
+    `Expected chromatic Random-Walk SSS glow R>G>=B & R>12, got RGB=(${sssHigh.r.toFixed(1)}, ${sssHigh.g.toFixed(1)}, ${sssHigh.b.toFixed(1)})`);
+  assert.ok(sssHigh.lum > sssLow.lum,
+    `Larger subsurfaceScale must transmit more light: low=${sssLow.lum.toFixed(2)} vs high=${sssHigh.lum.toFixed(2)}`);
 });
 
 console.log(`${passed} passed`);

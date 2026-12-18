@@ -392,14 +392,22 @@ pub fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 }
 
 pub fn median_f32(vals: &mut [f32]) -> f32 {
-    if vals.is_empty() {
+    let mut finite_len = 0usize;
+    for i in 0..vals.len() {
+        if vals[i].is_finite() {
+            vals[finite_len] = vals[i];
+            finite_len += 1;
+        }
+    }
+    if finite_len == 0 {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let m = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        vals[m]
+    let slice = &mut vals[..finite_len];
+    slice.sort_by(f32::total_cmp);
+    let m = finite_len / 2;
+    if finite_len % 2 == 1 {
+        slice[m]
     } else {
-        0.5 * (vals[m - 1] + vals[m])
+        0.5 * (slice[m - 1] + slice[m])
     }
 }

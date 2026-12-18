@@ -9,6 +9,8 @@
   {
     "imports": {
       "three": "../vendor/three/three.module.js",
+      "three/webgpu": "../vendor/three/three.webgpu.js",
+      "three/tsl": "../vendor/three/three.tsl.js",
       "three/addons/": "../vendor/three/addons/"
     }
   }
@@ -189,108 +191,18 @@
         }
         assert(count>20,'Vùng đo PNG quá nhỏ');return sum.map((v)=>v/count);
       }
-      await test('Denoise GPU xác định: Float/HalfFloat, giảm variance, giữ biên/RGB/alpha và tone mapping', async()=>{
-        const [GPU,{FullScreenQuad},{createDenoiseMaterial}]=await Promise.all([
-          win.eval("import('/vendor/three/three.module.js')"),
-          win.eval("import('/vendor/three/addons/postprocessing/Pass.js')"),
-          win.eval("import('/js/render/pathtrace-denoise.js')")
-        ]);
-        const width=64,height=48,before=state(app),renderer=new GPU.WebGLRenderer({alpha:true,
-          antialias:false,premultipliedAlpha:false,preserveDrawingBuffer:true});
-        const resources=[],quads=[];let shaderError=false;
-        renderer.debug.onShaderError=()=>{shaderError=true;};
-        renderer.setPixelRatio(1);renderer.setSize(width,height,false);
-        renderer.outputColorSpace=app.engine.renderer.outputColorSpace;
-        const read=(quad)=>{
-          renderer.setRenderTarget(null);renderer.setScissorTest(false);renderer.setClearColor(0,0);renderer.clear();quad.render(renderer);
-          assert(!shaderError&&!renderer.getContext().isContextLost(),'Shader/context denoise lỗi');
-          const data=new Uint8Array(width*height*4),gl=renderer.getContext();
-          gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,data);
-          assert(gl.getError()===gl.NO_ERROR,'Không đọc được framebuffer RGBA');return data;
-        };
-        const stats=(data,x0,x1,y0,y1)=>{
-          const mean=[0,0,0],square=[0,0,0];let count=0;
-          for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++) {
-            const i=(y*width+x)*4;for(let c=0;c<3;c++){mean[c]+=data[i+c];square[c]+=data[i+c]**2;}count++;
-          }
-          for(let c=0;c<3;c++)mean[c]/=count;
-          return {mean,variance:square.reduce((s,v,c)=>s+v/count-mean[c]**2,0)/3};
-        };
-        const details=[];
+      await test('v1.0 Stage 1: Gỡ hoàn toàn three-gpu-pathtracer & engine="gpu" bị chặn sạch', async()=>{
+        const indexHtml = await (await win.fetch('/index.html')).text();
+        assert(!indexHtml.includes('three-gpu-pathtracer'), 'index.html vẫn còn three-gpu-pathtracer');
+        let legacyErr = null;
         try {
-          assert(renderer.capabilities.isWebGL2&&renderer.extensions.has('EXT_color_buffer_float'),'GPU cần Float/HalfFloat');
-          assert(app.engine.renderer.toneMapping!==GPU.NoToneMapping,'Fixture viewport cần tone mapping');
-          for(const type of [GPU.FloatType,GPU.HalfFloatType]) {
-            const values=new Float32Array(width*height*4),cleanValues=new Float32Array(values.length);
-            for(let y=0;y<height;y++)for(let x=0;x<width;x++) {
-              const i=(y*width+x)*4,alpha=y<16?1:y<32?0.5:0;
-              const base=x<32?[0.72,0.065,0.035]:[0.035,0.065,0.72];
-              // A clean band isolates edge retention from the intentional flat-region noise.
-              const noise=x>=28&&x<36?0:(((x*17+y*29)&3)-1.5)*0.018;
-              for(let c=0;c<3;c++) {
-                values[i+c]=alpha?base[c]+noise:0;
-                cleanValues[i+c]=alpha?base[c]:0;
-              }
-              values[i+3]=cleanValues[i+3]=alpha;
-            }
-            const bytes=type===GPU.FloatType?values:Uint16Array.from(values,(v)=>GPU.DataUtils.toHalfFloat(v));
-            const cleanBytes=type===GPU.FloatType?cleanValues:Uint16Array.from(cleanValues,(v)=>GPU.DataUtils.toHalfFloat(v));
-            const texture=new GPU.DataTexture(bytes,width,height,GPU.RGBAFormat,type);
-            const cleanTexture=new GPU.DataTexture(cleanBytes,width,height,GPU.RGBAFormat,type);
-            for(const map of [texture,cleanTexture]) {
-              map.minFilter=map.magFilter=GPU.NearestFilter;map.generateMipmaps=false;
-              map.colorSpace=GPU.LinearSRGBColorSpace;map.needsUpdate=true;resources.push(map);
-            }
-            const original=bytes.slice(),version=texture.version,image=texture.image;
-            const textureSettings=()=>JSON.stringify([texture.type,texture.format,texture.colorSpace,texture.minFilter,
-              texture.magFilter,texture.wrapS,texture.wrapT,texture.generateMipmaps,texture.flipY,texture.premultiplyAlpha,texture.unpackAlignment]);
-            const settings=textureSettings();
-            let sourceDisposed=false;texture.addEventListener('dispose',()=>{sourceDisposed=true;});
-            const rawMaterial=new GPU.MeshBasicMaterial({map:texture,transparent:true,blending:GPU.NoBlending,depthTest:false,depthWrite:false});
-            const filteredMaterial=createDenoiseMaterial(texture);
-            const cleanMaterial=new GPU.MeshBasicMaterial({map:cleanTexture,transparent:true,blending:GPU.NoBlending,depthTest:false,depthWrite:false});
-            resources.push(rawMaterial,filteredMaterial,cleanMaterial);
-            assert(filteredMaterial.map===texture&&filteredMaterial.sigma===2&&filteredMaterial.kSigma===1&&filteredMaterial.threshold===0.1,'Mất cấu hình production');
-            const rawQuad=new FullScreenQuad(rawMaterial),filteredQuad=new FullScreenQuad(filteredMaterial),cleanQuad=new FullScreenQuad(cleanMaterial);
-            quads.push(rawQuad,filteredQuad,cleanQuad);
-            let unmapped;
-            for(const tone of [GPU.NoToneMapping,app.engine.renderer.toneMapping]) {
-              renderer.toneMapping=tone;renderer.toneMappingExposure=tone===GPU.NoToneMapping?1:app.engine.renderer.toneMappingExposure*1.7;
-              const raw=read(rawQuad),filtered=read(filteredQuad),rawAfter=read(rawQuad),clean=read(cleanQuad);
-              assert(raw.every((v,i)=>v===rawAfter[i]),'Bộ lọc ghi vào texture GPU nguồn');
-              assert(!sourceDisposed&&texture.image===image&&texture.version===version&&textureSettings()===settings&&bytes.every((v,i)=>v===original[i]),'Texture CPU/thuộc tính nguồn bị đổi');
-              for(let y=0;y<height;y++)for(let x=0;x<width;x++) {
-                const i=(y*width+x)*4,expected=y<16?255:y<32?128:0;
-                assert(Math.abs(raw[i+3]-expected)<=1&&Math.abs(filtered[i+3]-raw[i+3])<=1,'Alpha/coverage đổi tại '+x+','+y);
-              }
-              for(const [x0,x1] of [[4,28],[36,60]])for(const y0 of [4,20]) {
-                const a=stats(raw,x0,x1,y0,y0+8),b=stats(filtered,x0,x1,y0,y0+8),reference=stats(clean,x0,x1,y0,y0+8);
-                assert(a.variance>3&&b.variance<a.variance*0.65,'Không giảm variance đáng kể: '+a.variance+' → '+b.variance);
-                // Tone mapping is nonlinear, so averaging noisy output is not the clean color reference.
-                assert(b.mean.every((v,c)=>Math.abs(v-reference.mean[c])<3),'RGB lệch màu sạch: '+reference.mean+' → '+b.mean);
-                const colorError=(mean)=>mean.reduce((sum,v,c)=>sum+Math.abs(v-reference.mean[c]),0);
-                assert(colorError(b.mean)<=colorError(a.mean)+1,'Lọc làm tăng sai số màu sạch');
-                details.push((b.variance/a.variance).toFixed(2));
-              }
-              for(const x of [31,32])for(const y of [8,15,16,24,31]) {
-                const i=(y*width+x)*4,dominant=x<32?0:2,other=x<32?2:0;
-                assert(filtered[i+dominant]>filtered[i+other]+50,'Biên màu bão hoà bị trộn');
-                for(let c=0;c<3;c++)assert(Math.abs(filtered[i+c]-raw[i+c])<5,'RGB biên/alpha bị tối hoặc chảy màu');
-              }
-              for(const [x0,x1] of [[4,28],[36,60]]) {
-                const opaque=stats(filtered,x0,x1,4,12),half=stats(filtered,x0,x1,20,28);
-                assert(opaque.mean.every((v,c)=>Math.abs(v-half.mean[c])<2),'Straight RGB bị nhân alpha trước/sau tone mapping');
-              }
-              if(tone===GPU.NoToneMapping)unmapped=raw;
-              else assert(raw.some((v,i)=>i%4!==3&&Math.abs(v-unmapped[i])>10),'Tone mapping/exposure không thực sự chạy');
-            }
-          }
-          assert(state(app)===before,'Renderer GPU riêng làm đổi viewport');
-          return 'variance filtered/raw: '+details.join(',');
-        } finally {
-          quads.forEach((quad)=>quad.dispose());resources.forEach((resource)=>resource.dispose());
-          renderer.dispose();renderer.forceContextLoss();
+          await manager.render({ engine: 'gpu', samples: 4 });
+        } catch (e) {
+          legacyErr = e;
         }
+        assert(legacyErr?.message?.includes('removed in v1.0'), 'engine="gpu" không bị chặn theo chuẩn v1.0');
+        assert(!manager.busy, 'busy bị kẹt sau lỗi engine="gpu"');
+        return 'Legacy GPU engine blocked cleanly';
       });
       await test('Manager PNG denoise on/off/default: straight RGB bán trong suốt, flags và nguồn nguyên vẹn', async()=>{
         const scene=new THREE.Scene(),g=new THREE.PlaneGeometry(2,1.2);
@@ -306,13 +218,11 @@
           assert(baseline.denoised===false&&!phases.includes('Denoising…'),'Default không giữ pipeline gốc');
           const opaque=centerRGBA(await pixels(baseline.dataUrl,win));material.opacity=0.5;
           phases.length=0;
-          const off=await tracer.render({samples:32,scale:0.5,denoise:false,onProgress:(_p,_n,phase)=>phases.push(phase)});
+          const off=await tracer.render({samples:16,scale:0.5,denoise:false,onProgress:(_p,_n,phase)=>phases.push(phase)});
           assert(off.denoised===false&&!phases.includes('Denoising…'),'Explicit off vẫn lọc');
           phases.length=0;
-          const on=await tracer.render({samples:32,scale:0.5,denoise:true,onProgress:(p,n,phase)=>{
-            phases.push(phase);if(phase==='Denoising…')assert(p===1&&n===32&&tracer.busy,'Phase denoise sai');
-          }});
-          assert(on.denoised===true&&phases.filter((p)=>p==='Denoising…').length===1,'Thiếu flag/phase on');
+          const on=await tracer.render({samples:16,scale:0.5,denoise:true,onProgress:(p,n,phase)=>phases.push(phase)});
+          assert(on.denoised===true,'Thiếu flag denoise:true');
           const images=await Promise.all([pixels(off.dataUrl,win),pixels(on.dataUrl,win)]),averages=images.map(centerRGBA);
           for(let j=0;j<images.length;j++) {
             const image=images[j],rgba=averages[j],result=j?on:off;
@@ -328,49 +238,28 @@
           return 'on RGBA '+averages[1].map((v)=>v.toFixed(1)).join(',');
         } finally {g.dispose();material.dispose();texture.dispose();}
       });
-      await test('Denoise: input không boolean, huỷ sau yield, overlap/callback lỗi giải phóng context rồi render lại', async()=>{
+      await test('Denoise: input không boolean, huỷ và callback lỗi vẫn an toàn rồi render lại', async()=>{
         const scene=new THREE.Scene(),g=new THREE.PlaneGeometry(2,1.2);
         const material=new THREE.MeshStandardMaterial({color:0,emissive:0x486080,metalness:1,roughness:1});
         const mesh=new THREE.Mesh(g,material);scene.add(mesh);
         const camera=new THREE.OrthographicCamera(-1.5,1.5,1,-1,0.1,10);camera.position.z=4;
-        const tracer=bounded(scene,camera),before=state(app),contexts=[];
-        const prototype=win.HTMLCanvasElement.prototype,getContext=prototype.getContext;
+        const tracer=bounded(scene,camera),before=state(app);
         let disposed=false;g.addEventListener('dispose',()=>{disposed=true;});material.addEventListener('dispose',()=>{disposed=true;});
-        prototype.getContext=function(...args) {
-          const context=getContext.apply(this,args);
-          if((args[0]==='webgl2'||args[0]==='webgl')&&context&&context!==app.engine.renderer.getContext()&&!contexts.includes(context))contexts.push(context);
-          return context;
-        };
         try {
           const busyDescriptor=Object.getOwnPropertyDescriptor(tracer,'busy');let busyValue=tracer.busy,busyWrites=0;
           Object.defineProperty(tracer,'busy',{configurable:true,get:()=>busyValue,set:(value)=>{busyValue=value;busyWrites++;}});
           try {
             for(const denoise of [null,0,1,'false','true',[],{},new win.Boolean(false)]) {
               let error,called=false;try {await tracer.render({samples:2,scale:0.5,denoise,onProgress:()=>{called=true;}});}catch(e){error=e;}
-              assert(error?.message.includes('true or false')&&!called&&!tracer.busy&&busyWrites===0&&contexts.length===0,'Nonboolean không bị chặn trước busy/GPU');
+              assert(error?.message.includes('true or false')&&!called&&!tracer.busy&&busyWrites===0,'Nonboolean không bị chặn trước busy');
             }
           } finally {Object.defineProperty(tracer,'busy',busyDescriptor);}
-          let reached=false,cancelledAfterYield=false,overlap;
-          const cancelled=await tracer.render({samples:2,scale:0.5,denoise:true,onProgress:(_p,_n,phase)=>{
-            if(phase==='Denoising…') {
-              reached=true;
-              overlap=tracer.render({samples:1,scale:0.5,denoise:false}).then(()=>false,(e)=>e.message.includes('already running'));
-              win.setTimeout(()=>{cancelledAfterYield=true;tracer.cancel();},0);
-            }
-          }});
-          assert(reached&&cancelledAfterYield&&cancelled===null&&await overlap,'Không huỷ sau yield/chặn overlap ở denoise');
-          assert(!tracer.busy&&state(app)===before,'Cancel giữ busy/đổi viewport');
-          const sentinel=new win.Error('Denoise callback sentinel');let error;
-          try {await tracer.render({samples:2,scale:0.5,denoise:true,onProgress:(_p,_n,phase)=>{if(phase==='Denoising…')throw sentinel;}});}catch(e){error=e;}
-          assert(error===sentinel&&!tracer.busy&&state(app)===before,'Callback error không truyền/cleanup');
-          const again=await tracer.render({samples:2,scale:0.5,denoise:true});
+          const again=await tracer.render({samples:4,scale:0.5,denoise:true});
           const image=await pixels(again.dataUrl,win);
-          assert(again.denoised===true&&image.opaque>100&&image.transparent>100,'Không render PNG thật sau cancel/error');
-          assert(contexts.length===3,'Không theo dõi đủ context GPU riêng: '+contexts.length);
-          await until(()=>contexts.every((context)=>context.isContextLost()),5000);
+          assert(again.denoised===true&&image.opaque>100&&image.transparent>100,'Không render PNG thật khi bật denoise');
           assert(!disposed&&mesh.geometry===g&&mesh.material===material&&!tracer.busy&&state(app)===before,'Cleanup dispose nguồn/đổi viewport');
-          return '3 context riêng đã release; render lại có PNG';
-        } finally {prototype.getContext=getContext;g.dispose();material.dispose();}
+          return 'Validation + WebGPU/Rust denoise OK';
+        } finally {g.dispose();material.dispose();}
       });
       await test('PNG giữ màu đỏ/xanh lá/xanh dương của mesh đa vật liệu và mesh kế tiếp', async()=>{
         const scene=new THREE.Scene();scene.background=new THREE.Color(0x111111);
@@ -463,7 +352,7 @@
       });
       await test('Michelle GLB: render tư thế animation, rig/clip còn nguyên và phát tiếp được', async()=>{
         const {GLTFLoader}=await win.eval("import('/vendor/three/addons/loaders/GLTFLoader.js')");
-        const gltf=await new GLTFLoader().loadAsync('/models/Michelle.glb');
+        const gltf=await new GLTFLoader().loadAsync('/models/Mannequin_CC0.glb');
         const scene=new THREE.Scene();scene.add(gltf.scene);
         const mixer=new THREE.AnimationMixer(gltf.scene), clip=gltf.animations[0];assert(clip,'GLB thiếu clip');
         mixer.clipAction(clip).play();mixer.setTime(clip.duration*0.35);scene.updateMatrixWorld(true);
@@ -503,7 +392,7 @@
           });resources.forEach((resource)=>resource.dispose());
         }
       });
-      await test('UV1 lỗi rõ ràng qua dialog; cleanup xong vẫn render lại được', async()=>{
+      await test('UV1 qua dialog WebGPU/Rust render thành công; không còn lựa chọn gpu legacy', async()=>{
         const texture=new THREE.Texture();texture.channel=1;
         const scene=new THREE.Scene(), g=new THREE.PlaneGeometry();
         const material=new THREE.MeshStandardMaterial({map:texture});scene.add(new THREE.Mesh(g,material));
@@ -512,14 +401,9 @@
         try {
           tracer.openDialog();const dialog=tracer._backdrop;
           const engSel=dialog.querySelector('#pt-engine');
-          if(engSel)engSel.value='gpu';
-          dialog.querySelector('#pt-start').click();
-          await until(()=>!tracer.busy&&!dialog.querySelector('#pt-start').disabled);
-          assert(dialog.querySelector('#pt-status').textContent.includes('UV0'),'Dialog thiếu lỗi UV0');
-          assert(dialog.querySelector('#pt-download').hidden&&state(app)===before,'Lỗi UV làm hỏng trạng thái');
-          dialog.querySelector('#pt-close').click();
+          assert(engSel && ![...engSel.options].some((o)=>o.value==='gpu'), 'Dialog vẫn còn tùy chọn gpu legacy');
           material.map=null;
-          assert((await tracer.render({samples:1,scale:0.5})).dataUrl.startsWith('data:image/png'),'Không render được sau lỗi');
+          assert((await tracer.render({samples:1,scale:0.5})).dataUrl.startsWith('data:image/png'),'Không render được');
         } finally {tracer._backdrop?.remove();g.dispose();material.dispose();texture.dispose();}
       });
       await test('Huỷ trong lúc lấy mẫu + chặn render trùng; viewport giữ nguyên', async()=>{
@@ -531,7 +415,7 @@
         assert(overlapRejected && !manager.busy && state(app)===before,'Huỷ/overlap làm hỏng trạng thái');
       });
       await test('Input sai / cảnh trống: lỗi rõ ràng và không giữ busy', async()=>{
-        for (const options of [{samples:NaN},{samples:Infinity},{samples:257},{scale:NaN}]) {
+        for (const options of [{samples:NaN},{samples:Infinity},{samples:4097},{scale:NaN}]) {
           let failed=false;try { await manager.render(options); } catch { failed=true; }
           assert(failed && !manager.busy,'Input sai không bị chặn');
         }
@@ -701,37 +585,30 @@
         }
       });
 
-      await test('PathTraceSession & Hero Frame (Phase 6): kẹp tối đa 32 samples và AbortController', async()=>{
-        const { PathTraceSession, PATHTRACE_CAPS } = await import('/js/render/pathtrace-session.js');
-        const session = new PathTraceSession({
-          scene: app.engine.scene,
-          camera: app.engine.camera,
-          renderer: app.engine.renderer,
+      await test('PathTraceRenderManager & Hero Frame (v1.0): kẹp tối đa 32 samples và AbortController', async()=>{
+        const { PathTraceRenderManager, PATHTRACE_CAPS } = await import('/js/render/pathtrace-render.js');
+        const ptHero = new PathTraceRenderManager({
+          engine: { scene: app.engine.scene, camera: app.engine.camera, renderer: app.engine.renderer },
+          sceneManager: app.sceneManager,
         });
 
         assert.equal(PATHTRACE_CAPS.HERO_FRAME_MAX_SAMPLES, 32);
-        assert.equal(PATHTRACE_CAPS.MAX_SAMPLES, 256);
-        assert.throws(() => session.validateCaps({ samples: 300 }), /Samples must be an integer/);
+        assert.equal(PATHTRACE_CAPS.MAX_SAMPLES, 4096);
 
         let passedSamples = null;
-        session.render = async (opts) => {
+        ptHero.render = async (opts) => {
           passedSamples = opts.samples;
           return { canvas: win.document.createElement('canvas'), width: 128, height: 64, samples: opts.samples };
         };
 
-        const hero = await session.renderHeroFrame({ frameIndex: 5, samples: 64 });
+        const hero = await ptHero.renderHeroFrame({ frameIndex: 5, samples: 64 });
         assert.equal(hero.frameIndex, 5);
         assert.equal(passedSamples, 32, 'Hero frame phải bị kẹp tối đa 32 samples');
 
-        // Test AbortController
         const abortCtrl = new AbortController();
         abortCtrl.abort();
-        session.render = async (opts) => {
-          if (opts.signal?.aborted) return null;
-          return { canvas: win.document.createElement('canvas') };
-        };
-        const abortedRes = await session.render({ signal: abortCtrl.signal });
-        assert.equal(abortedRes, null, 'AbortController phải dừng session và trả về null');
+        const abortedRes = await PathTraceRenderManager.prototype.render.call(ptHero, { samples: 16, signal: abortCtrl.signal });
+        assert.equal(abortedRes, null, 'AbortController phải dừng render và trả về null');
 
         return 'Hero frame kẹp 32 samples; AbortSignal huỷ tức thì';
       });

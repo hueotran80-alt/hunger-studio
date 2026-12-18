@@ -8,7 +8,94 @@
  *     persistent active-gesture auto-arm across reloads.
  */
 
-import { StemVoiceSession } from '../education/stem-voice-session.js';
+class StemVoiceSession {
+  constructor(opts = {}) {
+    this.lang = opts.lang || 'vi-VN';
+    this.continuous = opts.continuous !== false;
+    this.activeWindowMs = Number.isFinite(opts.activeWindowMs) ? opts.activeWindowMs : 25000;
+    this.recognitionFactory = opts.recognitionFactory || null;
+    this.onTranscript = opts.onTranscript || null;
+    this.onSubmit = opts.onSubmit || null;
+    this.onBargeIn = opts.onBargeIn || null;
+    this.onStateChange = opts.onStateChange || null;
+    this.onError = opts.onError || null;
+    this.recognition = null;
+    this.isActive = false;
+    this.isPaused = false;
+    this._awakeUntil = 0;
+    this._wakeWords = [];
+  }
+  static isSupported(scope = typeof window !== 'undefined' ? window : null) {
+    return Boolean(scope && (scope.SpeechRecognition || scope.webkitSpeechRecognition));
+  }
+  static matchWakePhrase(rawText, phrases = []) {
+    const raw = String(rawText || '').trim();
+    if (!raw || !Array.isArray(phrases) || !phrases.length) return null;
+    const lower = raw.toLowerCase();
+    for (const phrase of phrases) {
+      const p = String(phrase || '').trim().toLowerCase();
+      if (!p) continue;
+      const idx = lower.indexOf(p);
+      if (idx !== -1) {
+        const after = raw.slice(idx + p.length).replace(/^[\s,.:;!?-]+/, '').trim();
+        return { matched: true, wakeWord: phrase, wakeOnly: after.length === 0, query: after };
+      }
+    }
+    return null;
+  }
+  setWakeWords(words = []) { this._wakeWords = Array.isArray(words) ? words : []; }
+  touchAwakeWindow(ms = this.activeWindowMs) { this._awakeUntil = Date.now() + Math.max(0, Number(ms) || 0); }
+  isAwakeWindowActive() { return Date.now() < this._awakeUntil; }
+  notifyAssistantSpeaking() {}
+  notifyAssistantIdle() {}
+  pause() { this.isPaused = true; this.onStateChange?.(); }
+  resume() { this.isPaused = false; this.onStateChange?.(); }
+  start() {
+    if (this.isActive) return true;
+    const SR = this.recognitionFactory
+      ? null
+      : (typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null);
+    if (!this.recognitionFactory && !SR) return false;
+    try {
+      const rec = this.recognitionFactory ? this.recognitionFactory() : new SR();
+      rec.lang = this.lang;
+      rec.continuous = this.continuous;
+      rec.interimResults = true;
+      rec.onresult = (ev) => {
+        if (this.isPaused || !ev?.results) return;
+        let finalTxt = '';
+        let interimTxt = '';
+        for (let i = ev.resultIndex || 0; i < ev.results.length; i += 1) {
+          const r = ev.results[i];
+          const t = String(r?.[0]?.transcript || '').trim();
+          if (!t) continue;
+          if (r.isFinal) finalTxt += (finalTxt ? ' ' : '') + t;
+          else interimTxt += (interimTxt ? ' ' : '') + t;
+        }
+        if (interimTxt) this.onTranscript?.({ text: interimTxt, isFinal: false });
+        if (finalTxt) this.onSubmit?.({ text: finalTxt, isFinal: true });
+      };
+      rec.onerror = (err) => this.onError?.(err);
+      rec.onend = () => { this.isActive = false; this.onStateChange?.(); };
+      rec.start();
+      this.recognition = rec;
+      this.isActive = true;
+      this.isPaused = false;
+      this.onStateChange?.();
+      return true;
+    } catch (err) {
+      this.onError?.(err);
+      return false;
+    }
+  }
+  stop() {
+    this.isActive = false;
+    this.isPaused = false;
+    try { this.recognition?.stop?.(); } catch (_) {}
+    this.recognition = null;
+    this.onStateChange?.();
+  }
+}
 
 export const VOICE_WAKE_STORAGE_KEY = 'wbs_voice_wake_enabled_v1';
 

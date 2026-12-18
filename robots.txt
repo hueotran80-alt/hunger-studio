@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Allow: /motion
+Allow: /embed.html
+Disallow: /api/
+Disallow: /tests/
+
+Sitemap: https://hunger.id.vn/sitemap.xml

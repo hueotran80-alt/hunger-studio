@@ -11,6 +11,14 @@
  */
 
 import * as THREE from 'three';
+import {
+  initXatlas,
+  isXatlasReady,
+  unwrapGeometryXatlas,
+  unwrapGeometryXatlasSync,
+} from './xatlas-adapter.js';
+
+export { initXatlas, isXatlasReady, unwrapGeometryXatlas as unwrapWithXatlas, unwrapGeometryXatlasSync as unwrapWithXatlasSync };
 
 const QUANT = 1e5;
 
@@ -348,16 +356,41 @@ export function cloneGeometrySnapshot(geometry) {
  * Updates targetMesh.geometry or mutates targetGeom in-place safely when vertex counts match,
  * or replaces mesh.geometry if vertices had to split across newly marked seams.
  */
+function _geometriesShareExactVertexLayout(a, b) {
+  if (!a || !b) return false;
+  const posA = a.attributes?.position;
+  const posB = b.attributes?.position;
+  if (!posA || !posB || posA.count !== posB.count) return false;
+
+  const idxA = a.index;
+  const idxB = b.index;
+  const idxCountA = idxA?.count || 0;
+  const idxCountB = idxB?.count || 0;
+  if (idxCountA !== idxCountB) return false;
+
+  if (idxA && idxB) {
+    for (let i = 0; i < idxCountA; i++) {
+      if (idxA.getX(i) !== idxB.getX(i)) return false;
+    }
+  }
+  for (let i = 0; i < posA.count; i++) {
+    if (
+      Math.abs(posA.getX(i) - posB.getX(i)) > 1e-6 ||
+      Math.abs(posA.getY(i) - posB.getY(i)) > 1e-6 ||
+      Math.abs(posA.getZ(i) - posB.getZ(i)) > 1e-6
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
   if (!rebuiltGeom) return null;
   if (meshOrGeom && meshOrGeom.isMesh) {
     const oldGeom = meshOrGeom.geometry;
-    const oldCount = oldGeom?.attributes?.position?.count || 0;
-    const newCount = rebuiltGeom.attributes?.position?.count || 0;
-    const oldIdx = oldGeom?.index?.count || 0;
-    const newIdx = rebuiltGeom.index?.count || 0;
 
-    if (oldGeom && oldCount === newCount && oldIdx === newIdx) {
+    if (_geometriesShareExactVertexLayout(oldGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
       oldGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
       oldGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
@@ -371,9 +404,7 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
     return rebuiltGeom;
   }
   if (meshOrGeom && meshOrGeom.isBufferGeometry) {
-    const oldCount = meshOrGeom.attributes?.position?.count || 0;
-    const newCount = rebuiltGeom.attributes?.position?.count || 0;
-    if (oldCount === newCount && (meshOrGeom.index?.count || 0) === (rebuiltGeom.index?.count || 0)) {
+    if (_geometriesShareExactVertexLayout(meshOrGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
       meshOrGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
       meshOrGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
@@ -1184,10 +1215,27 @@ export function packUVIslandsInPlace(geometry, options = {}) {
  * ONLY for closed seamless islands that have 0 seams and 0 boundary edges).
  */
 export function unwrapMeshLSCM(geometry, options = {}) {
+  const seamSet = normalizeSeamSet(options.seamKeys);
+  const pinnedMap = options.pinnedMap instanceof Map ? options.pinnedMap : null;
+  const hasExplicitPins = Boolean(pinnedMap && pinnedMap.size >= 2);
+  if (
+    isXatlasReady() &&
+    options.solver !== 'lscm' &&
+    seamSet.size === 0 &&
+    !hasExplicitPins &&
+    options.pack !== false
+  ) {
+    const marginPx = Math.max(1, Math.round(Number(options.margin ?? 0.02) * 128));
+    const { geometry: xatlasGeom } = unwrapGeometryXatlasSync(geometry, {
+      padding: marginPx,
+      rotateCharts: options.rotate !== false,
+    });
+    return xatlasGeom;
+  }
+
   const topo = extractWeldedTopology(geometry, options.seamKeys, 180);
   if (topo.triCount === 0) return geometry.clone();
 
-  const pinnedMap = options.pinnedMap instanceof Map ? options.pinnedMap : null;
   const margin = Number(options.margin ?? 0.02);
   const cornerUVs = new Float32Array(topo.triCount * 6);
   const existingUv = geometry.attributes?.uv || null;

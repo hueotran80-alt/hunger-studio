@@ -12,6 +12,12 @@ import { shouldBlockViewportShortcut } from './interaction-guard.js';
 import * as ModifierStack from './modifier-stack.js';
 import { setCutterDisplayMode, syncBooleanCuttersInScene } from './modifiers.js';
 import { dataBlockRegistry } from './data-blocks.js';
+import {
+  userPreferences,
+  DEFAULT_KEYBINDINGS,
+  NAV_PRESET_IDS,
+  keyEventToCombo,
+} from './user-preferences.js';
 
 const KEYMAP_STORAGE_KEY = 'wbs_keymap_preset';
 const DOCK_HIDDEN_STORAGE_KEY = 'wbs_no_bottom_dock';
@@ -69,8 +75,10 @@ export class BlenderProTools {
     this.modalTransform = app.modalTransform;
     this.modelingSuite = app.modelingSuite;
 
-    // Keymap: 'blender-pro' | 'web'
-    this.keymapPreset = this._loadStoredKeymap();
+    // Navigation persona ('blender-pro' | 'industry-standard' | 'laptop-trackpad' | 'creator-simple')
+    // & legacy keymapPreset ('blender-pro' | 'web' | ...)
+    this.navigationPreset = this._loadStoredNavigationPreset();
+    this.keymapPreset = this.navigationPreset === 'creator-simple' ? 'web' : this.navigationPreset;
     this._lastDockWorkspace = 'layout';
 
     // Local View (/) state
@@ -85,11 +93,15 @@ export class BlenderProTools {
     this._tempMouseOverride = false;
     this._lmbCandidate = null;
     this._shortcutsModal = null;
+    this._spaceHeld = false;
+    this._unsubPrefs = null;
 
     this._onCapturePointerDown = this._onCapturePointerDown.bind(this);
     this._onWindowPointerMove = this._onWindowPointerMove.bind(this);
     this._onWindowPointerUp = this._onWindowPointerUp.bind(this);
     this._onWindowKeyDown = this._onWindowKeyDown.bind(this);
+    this._onWindowKeyUp = this._onWindowKeyUp.bind(this);
+    this._onTrackpadWheel = this._onTrackpadWheel.bind(this);
   }
 
   init() {
@@ -99,11 +111,22 @@ export class BlenderProTools {
       this.engine.snapEnabled = Boolean(this.engine.snapEnabled);
     }
 
+    userPreferences.applyToDOM();
+
     this._bindUIControls();
     this._bindPointerNavigation();
     window.addEventListener('keydown', this._onWindowKeyDown, true);
+    window.addEventListener('keyup', this._onWindowKeyUp, true);
 
-    this.setKeymapPreset(this.keymapPreset, false);
+    this.setNavigationPreset(this.navigationPreset, false);
+
+    if (!this._unsubPrefs) {
+      this._unsubPrefs = userPreferences.onChange((prefs) => {
+        if (prefs?.navigationPreset && prefs.navigationPreset !== this.navigationPreset) {
+          this.setNavigationPreset(prefs.navigationPreset, false);
+        }
+      });
+    }
 
     // Restore No-Bottom-Dock layout preference if stored
     try {
@@ -113,12 +136,22 @@ export class BlenderProTools {
     } catch (_) { /* ignore storage restrictions */ }
   }
 
-  _loadStoredKeymap() {
+  _loadStoredNavigationPreset() {
     try {
-      const saved = localStorage.getItem(KEYMAP_STORAGE_KEY);
-      if (saved === 'web' || saved === 'blender-pro') return saved;
+      const hasUserPrefs = typeof localStorage !== 'undefined' && Boolean(localStorage.getItem('hunger_user_prefs_v1'));
+      const storedNav = userPreferences.get('navigationPreset');
+      if (hasUserPrefs && NAV_PRESET_IDS.includes(storedNav)) return storedNav;
+      const legacy = typeof localStorage !== 'undefined' ? localStorage.getItem(KEYMAP_STORAGE_KEY) : null;
+      if (legacy === 'web') return 'creator-simple';
+      if (NAV_PRESET_IDS.includes(legacy)) return legacy;
+      if (NAV_PRESET_IDS.includes(storedNav)) return storedNav;
     } catch (_) { /* ignore */ }
     return 'blender-pro';
+  }
+
+  _loadStoredKeymap() {
+    const nav = this._loadStoredNavigationPreset();
+    return nav === 'creator-simple' ? 'web' : nav;
   }
 
   // =========================================================================
@@ -154,7 +187,7 @@ export class BlenderProTools {
     const btn = document.getElementById('btn-toggle-bottom-dock');
     if (btn) {
       btn.classList.toggle('active', shouldHide);
-      btn.textContent = shouldHide ? '⤡ Show Dock' : '⤢ No Dock';
+      btn.textContent = shouldHide ? 'Show Dock' : 'Hide Dock';
       btn.title = shouldHide
         ? 'Show bottom dock / Layout (Alt+Space or Ctrl+\\)'
         : 'Second Screen: Hide bottom dock to maximize Viewport (Alt+Space or Ctrl+\\)';
@@ -188,24 +221,47 @@ export class BlenderProTools {
   // 2. KEYMAP PRESET (BLENDER PRO vs WEB ORBIT) & MMB / ALT+LMB NAVIGATION
   // =========================================================================
 
-  setKeymapPreset(preset, persist = true) {
-    const next = preset === 'web' ? 'web' : 'blender-pro';
-    this.keymapPreset = next;
+  setNavigationPreset(preset, persist = true) {
+    const normalized = preset === 'web'
+      ? 'creator-simple'
+      : (NAV_PRESET_IDS.includes(preset) ? preset : 'blender-pro');
+
+    this.navigationPreset = normalized;
+    this.keymapPreset = normalized === 'creator-simple' ? 'web' : normalized;
+    if (normalized !== 'laptop-trackpad') {
+      this._spaceHeld = false;
+    }
 
     if (this.engine) {
-      this.engine.keymapPreset = next;
+      this.engine.keymapPreset = this.keymapPreset;
+      this.engine.navigationPreset = normalized;
       const allCtrls = typeof this.engine.getAllViewportControls === 'function'
         ? this.engine.getAllViewportControls()
         : (this.engine.controls ? [this.engine.controls] : []);
+
       for (const ctrl of allCtrls) {
         if (!ctrl) continue;
-        if (next === 'blender-pro') {
+        if (normalized === 'blender-pro') {
           ctrl.mouseButtons = {
             LEFT: null,
             MIDDLE: THREE.MOUSE.ROTATE,
             RIGHT: null
           };
+        } else if (normalized === 'industry-standard') {
+          ctrl.mouseButtons = {
+            LEFT: null,
+            MIDDLE: THREE.MOUSE.PAN,
+            RIGHT: null
+          };
+        } else if (normalized === 'laptop-trackpad') {
+          ctrl.enablePan = true;
+          ctrl.mouseButtons = {
+            LEFT: null,
+            MIDDLE: THREE.MOUSE.ROTATE,
+            RIGHT: THREE.MOUSE.PAN
+          };
         } else {
+          // creator-simple / legacy 'web'
           ctrl.mouseButtons = {
             LEFT: THREE.MOUSE.ROTATE,
             MIDDLE: THREE.MOUSE.ROTATE,
@@ -217,19 +273,41 @@ export class BlenderProTools {
 
     const btn = document.getElementById('btn-keymap-preset');
     if (btn) {
-      btn.classList.toggle('active', next === 'blender-pro');
-      btn.textContent = next === 'blender-pro' ? '⌨ Pro' : '🖱 Web';
-      btn.title = next === 'blender-pro'
-        ? 'Keymap: Blender Pro (MMB or Alt+LMB Orbit · Shift+MMB Pan · Ctrl+MMB Zoom · LMB Box Select) — Click to switch to Web Orbit'
-        : 'Keymap: Web Orbit (LMB/MMB Orbit · RMB Pan · B Box Select) — Click to switch to Blender Pro';
+      const labelMap = {
+        'blender-pro': 'Keymap: Pro',
+        'industry-standard': 'Keymap: Maya',
+        'laptop-trackpad': 'Keymap: Trackpad',
+        'creator-simple': 'Keymap: Web',
+      };
+      const titleMap = {
+        'blender-pro': 'Keymap: Blender Pro (MMB or Alt+LMB Orbit · Shift+MMB Pan · Ctrl+MMB Zoom · LMB Box Select)',
+        'industry-standard': 'Keymap: Industry Standard (Alt+LMB Orbit · Alt+MMB Pan · Alt+RMB Zoom · W/E/R Gizmo · F Focus)',
+        'laptop-trackpad': 'Keymap: Laptop Trackpad (Two-finger Pan/Orbit · Space+Drag Pan · Pinch Zoom)',
+        'creator-simple': 'Keymap: Web Orbit (LMB/MMB Orbit · RMB Pan · B Box Select)',
+      };
+      btn.classList.toggle('active', normalized === 'blender-pro');
+      btn.textContent = labelMap[normalized] || 'Keymap: Pro';
+      btn.title = titleMap[normalized] || '';
     }
 
     if (persist) {
       try {
-        localStorage.setItem(KEYMAP_STORAGE_KEY, next);
+        localStorage.setItem(KEYMAP_STORAGE_KEY, normalized === 'creator-simple' ? 'web' : normalized);
       } catch (_) { /* ignore */ }
+      if (userPreferences.get('navigationPreset') !== normalized) {
+        userPreferences.update({ navigationPreset: normalized });
+      }
     }
-    return next;
+    return normalized;
+  }
+
+  setKeymapPreset(preset, persist = true) {
+    if (preset === 'web') {
+      this.setNavigationPreset('creator-simple', persist);
+      return 'web';
+    }
+    this.setNavigationPreset(preset, persist);
+    return this.keymapPreset;
   }
 
   toggleKeymapPreset() {
@@ -282,8 +360,53 @@ export class BlenderProTools {
     const dom = this.engine?.domElement;
     if (!dom) return;
     dom.addEventListener('pointerdown', this._onCapturePointerDown, true);
+    dom.addEventListener('wheel', this._onTrackpadWheel, { passive: false, capture: true });
     window.addEventListener('pointermove', this._onWindowPointerMove, false);
     window.addEventListener('pointerup', this._onWindowPointerUp, false);
+    window.addEventListener('blur', () => { this._spaceHeld = false; }, false);
+  }
+
+  _onTrackpadWheel(e) {
+    if (this.navigationPreset !== 'laptop-trackpad') return;
+    if (e.ctrlKey || e.metaKey || shouldBlockViewportShortcut()) return;
+
+    const activePane = (this.engine?.areaManager && !this.engine.areaManager.isSingleFullViewport())
+      ? this.engine.areaManager.getPaneAtClientPoint(e.clientX, e.clientY)
+      : null;
+    const controls = activePane?.controls || this.engine?.controls;
+    const camera = controls?.object;
+    if (!controls || !camera || !controls.target) return;
+
+    const dx = Number(e.deltaX) || 0;
+    const dy = Number(e.deltaY) || 0;
+    if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const offset = camera.position.clone().sub(controls.target);
+    const dist = Math.max(0.25, offset.length());
+
+    if (e.shiftKey) {
+      // Shift + Two-finger scroll -> Smooth Orbit
+      const spherical = new THREE.Spherical().setFromVector3(offset);
+      spherical.theta -= dx * 0.005;
+      spherical.phi = Math.max(0.05, Math.min(Math.PI - 0.05, spherical.phi - dy * 0.005));
+      offset.setFromSpherical(spherical);
+      camera.position.copy(controls.target).add(offset);
+      camera.lookAt(controls.target);
+    } else {
+      // Two-finger scroll -> Smooth Pan
+      const panScale = dist * 0.0014;
+      const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+      const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+      const panDelta = right.multiplyScalar(dx * panScale).add(up.multiplyScalar(-dy * panScale));
+      camera.position.add(panDelta);
+      controls.target.add(panDelta);
+    }
+
+    controls.update?.();
+    this.sceneManager?.requestRender?.();
   }
 
   _onCapturePointerDown(e) {
@@ -308,8 +431,42 @@ export class BlenderProTools {
       return;
     }
 
-    // 3. Blender Pro Emulate 3-Button Mouse (Alt + LMB = Orbit, Alt+Shift = Pan, Alt+Ctrl = Zoom)
-    if (this.keymapPreset === 'blender-pro' && e.button === 0 && e.altKey) {
+    // 3a. Industry Standard (Maya / Unity): Alt+LMB Orbit, Alt+MMB/Alt+Shift+LMB Pan, Alt+RMB/Alt+Ctrl+LMB Zoom
+    if (this.navigationPreset === 'industry-standard' && e.altKey) {
+      if (e.button === 0) {
+        if (e.ctrlKey || e.metaKey) controls.mouseButtons.LEFT = THREE.MOUSE.DOLLY;
+        else controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE; // Shift+Rotate -> PAN inside OrbitControls
+        this._tempMouseOverride = true;
+        return;
+      }
+      if (e.button === 1) {
+        controls.mouseButtons.MIDDLE = e.shiftKey ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+        this._tempMouseOverride = true;
+        return;
+      }
+      if (e.button === 2) {
+        controls.mouseButtons.RIGHT = THREE.MOUSE.DOLLY;
+        this._tempMouseOverride = true;
+        return;
+      }
+    }
+
+    // 3b. Laptop Trackpad: Space+LMB Pan, Alt+LMB Orbit
+    if (this.navigationPreset === 'laptop-trackpad' && e.button === 0) {
+      if (this._spaceHeld) {
+        controls.mouseButtons.LEFT = e.shiftKey ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+        this._tempMouseOverride = true;
+        return;
+      }
+      if (e.altKey) {
+        controls.mouseButtons.LEFT = (e.ctrlKey || e.metaKey) ? THREE.MOUSE.DOLLY : THREE.MOUSE.ROTATE;
+        this._tempMouseOverride = true;
+        return;
+      }
+    }
+
+    // 3c. Blender Pro Emulate 3-Button Mouse (Alt + LMB = Orbit, Alt+Shift = Pan, Alt+Ctrl = Zoom)
+    if (this.navigationPreset === 'blender-pro' && e.button === 0 && e.altKey) {
       if (e.ctrlKey || e.metaKey) controls.mouseButtons.LEFT = THREE.MOUSE.DOLLY;
       else if (e.shiftKey) controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
       else controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
@@ -317,13 +474,14 @@ export class BlenderProTools {
       return;
     }
 
-    // 4. Blender Pro LMB Drag -> Marquee Box Select (when not touching gizmo, sculpt, knife, modal, or area chrome)
+    // 4. LMB Drag -> Marquee Box Select (all non-LMB-orbit presets, when not touching gizmo, sculpt, knife, modal, or area chrome)
     if (
-      this.keymapPreset === 'blender-pro' &&
+      this.navigationPreset !== 'creator-simple' &&
       e.button === 0 &&
       !e.altKey &&
       !e.ctrlKey &&
       !e.metaKey &&
+      !this._spaceHeld &&
       !this._boxState &&
       !this._circleState &&
       !this.modalTransform?.isActive &&
@@ -373,11 +531,77 @@ export class BlenderProTools {
 
     if (this._tempMouseOverride && this.engine?.controls) {
       this._tempMouseOverride = false;
-      this.setKeymapPreset(this.keymapPreset, false);
+      this.setNavigationPreset(this.navigationPreset, false);
     }
 
     if (this._boxState && this._boxState.isDragging) {
       this._finishMarqueeOverlay(e);
+    }
+  }
+
+  _onWindowKeyUp(event) {
+    if (event.code === 'Space') {
+      this._spaceHeld = false;
+    }
+  }
+
+  _runRebindableAction(actionId) {
+    switch (actionId) {
+      case 'move':
+        if (!this.modalTransform?.start?.('translate')) {
+          this.engine?.setTransformMode?.('translate');
+        }
+        return true;
+      case 'rotate':
+        if (!this.modalTransform?.start?.('rotate')) {
+          this.engine?.setTransformMode?.('rotate');
+        }
+        return true;
+      case 'scale':
+        if (!this.modalTransform?.start?.('scale')) {
+          this.engine?.setTransformMode?.('scale');
+        }
+        return true;
+      case 'focus':
+        this.engine?.focusSelection?.();
+        return true;
+      case 'toggleEdit':
+        this.engine?.toggleEditMode?.();
+        return true;
+      case 'toggleSidebar':
+        this.modelingSuite?.toggleNPanel?.();
+        return true;
+      case 'duplicate':
+        if (this.engine?.duplicateSelection?.()) {
+          this.engine?.setTransformMode?.('translate');
+        }
+        return true;
+      case 'deleteObj':
+        this.engine?.deleteSelection?.();
+        return true;
+      case 'commandPalette':
+        if (this.app?.commandPalette?.openPalette) {
+          this.app.commandPalette.openPalette();
+        } else if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('hunger:open-command-palette'));
+        }
+        return true;
+      case 'quickFavorites':
+        if (this.app?.commandPalette?.openQuickFavorites) {
+          this.app.commandPalette.openQuickFavorites();
+        } else if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('hunger:open-quick-favorites'));
+        }
+        return true;
+      case 'preferences':
+        if (this.app?.preferencesDialog?.open) {
+          this.app.preferencesDialog.open();
+        } else if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('hunger:open-preferences'));
+        }
+        return true;
+      default:
+        return false;
     }
   }
 
@@ -1357,6 +1581,9 @@ export class BlenderProTools {
     const key = event.key.toLowerCase();
 
     if (!isTyping && !event.metaKey && !shouldBlockViewportShortcut()) {
+      if (this.navigationPreset === 'laptop-trackpad' && event.code === 'Space' && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+        this._spaceHeld = true;
+      }
       if (event.code === 'Space' && event.ctrlKey && event.altKey && !event.shiftKey) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -1379,9 +1606,84 @@ export class BlenderProTools {
     }
 
     if (shouldBlockViewportShortcut()) return;
+
+    // Global Command Palette / Quick Favorites / Preferences (allow Ctrl or Cmd on macOS)
+    const pressedCombo = keyEventToCombo(event);
+    if (!isTyping && pressedCombo && !this.modalTransform?.isActive && !this.editMode?._knifeSession) {
+      for (const globalAction of ['commandPalette', 'quickFavorites', 'preferences']) {
+        if (pressedCombo === userPreferences.getEffectiveKeybinding(globalAction)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          this._runRebindableAction(globalAction);
+          return;
+        }
+      }
+    }
+
     if (event.metaKey) return; // Never hijack Cmd+* OS/Browser shortcuts
     // Yield completely while an active modal G/R/S/Slide or interactive Knife session owns keys
     if (this.modalTransform?.isActive || this.editMode?._knifeSession) return;
+
+    // Custom keybinding overrides for core actions
+    const customBindings = userPreferences.getAll().customKeybindings || {};
+    if (!isTyping && pressedCombo) {
+      const rebindableActions = ['move', 'rotate', 'scale', 'focus', 'toggleEdit', 'toggleSidebar', 'duplicate', 'deleteObj'];
+      for (const actionId of rebindableActions) {
+        if (customBindings[actionId] && pressedCombo === userPreferences.getEffectiveKeybinding(actionId)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          this._runRebindableAction(actionId);
+          return;
+        }
+      }
+      // If user explicitly rebound an action away from its default key and no other action claims that default key, swallow stale default
+      for (const actionId of rebindableActions) {
+        if (customBindings[actionId] && pressedCombo === DEFAULT_KEYBINDINGS[actionId]) {
+          const claimedByOther = Object.keys(DEFAULT_KEYBINDINGS).some(
+            (id) => id !== actionId && userPreferences.getEffectiveKeybinding(id) === pressedCombo
+          );
+          if (!claimedByOther && !(this.navigationPreset === 'industry-standard' && actionId === 'focus')) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
+        }
+      }
+    }
+
+    // Industry Standard (Maya / Unity): W/E/R gizmo & F Focus in Object Mode
+    if (
+      this.navigationPreset === 'industry-standard' &&
+      !isTyping &&
+      !this.editMode?.isActive &&
+      !(typeof window !== 'undefined' && window.sculptMode?.isActive) &&
+      !event.ctrlKey && !event.altKey && !event.shiftKey
+    ) {
+      if (event.code === 'KeyW' || key === 'w') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.engine?.setTransformMode?.('translate');
+        return;
+      }
+      if (event.code === 'KeyE' || key === 'e') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.engine?.setTransformMode?.('rotate');
+        return;
+      }
+      if (event.code === 'KeyR' || key === 'r') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.engine?.setTransformMode?.('scale');
+        return;
+      }
+      if (event.code === 'KeyF' || key === 'f') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.engine?.focusSelection?.();
+        return;
+      }
+    }
 
     // Shift + Tab -> Persistent Snap Toggle (must run before Engine's Tab Edit Mode toggle)
     if (event.code === 'Tab' && event.shiftKey && !event.ctrlKey && !event.altKey) {

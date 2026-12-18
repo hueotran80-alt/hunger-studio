@@ -9,6 +9,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 FAST_MODE="${STUDIO_FAST:-0}"
+REQUIRE_NO_SKIPS="${REQUIRE_NO_SKIPS:-0}"
 for arg in "$@"; do
   if [ "$arg" = "--fast" ]; then
     FAST_MODE=1
@@ -19,8 +20,62 @@ PY="${PYTHON:-.venv/bin/python}"
 if [ ! -x "$PY" ]; then
   PY="$(command -v python3 || command -v python)"
 fi
+command -v node >/dev/null 2>&1 || { echo "FAIL: node not found"; exit 1; }
+
+# Keep local and CI runners in sync across JS, Python, Rust crates, and Browser HTML suites.
+"$PY" - <<'PY_TESTS' || exit 1
+from pathlib import Path
+import re
+
+run_all_text = Path('tests/run_all.sh').read_text()
+commands = run_all_text.splitlines()
+
+actual_mjs = set(Path('tests').glob('test_*.mjs')) | set(Path('.').glob('test_*.mjs'))
+listed_mjs = {Path(match[1]) for line in commands
+              if not line.lstrip().startswith('#') and
+              (match := re.search(r'\bnode .*?((?:tests/)?test_[\w-]+\.mjs)\b', line))}
+if actual_mjs != listed_mjs:
+    for path in sorted(actual_mjs ^ listed_mjs):
+        print('Unregistered:' if path in actual_mjs else 'Missing:', path)
+    raise SystemExit(1)
+
+py_tests = set(Path('tests').glob('test_*.py'))
+if len(py_tests) < 4 or "-m unittest discover -s tests -p 'test_*.py'" not in run_all_text or 'test_agent_server.py' not in run_all_text:
+    print('Python test coverage incomplete in tests/run_all.sh')
+    raise SystemExit(1)
+
+actual_crates = {p.parent.name for p in Path('crates').glob('*/Cargo.toml')}
+if not all(c in run_all_text for c in actual_crates):
+    print('Rust crate missing in tests/run_all.sh:', sorted(actual_crates))
+    raise SystemExit(1)
+
+browser_runner = Path('tests/run_browser_suites.mjs').read_text()
+m_suites = re.search(r'ALL_SUITES\s*=\s*\[(.*?)\]', browser_runner, re.S)
+listed_html = set(re.findall(r"'([^']+)'", m_suites.group(1))) if m_suites else set()
+actual_html = {p.name.replace('-suite.html', '') for p in Path('tests').glob('*-suite.html')}
+if actual_html != listed_html:
+    for name in sorted(actual_html ^ listed_html):
+        print('Browser HTML suite mismatch:', name)
+    raise SystemExit(1)
+PY_TESTS
 
 status=0
+SKIPPED_GROUPS=()
+run_trackable() {
+  local label="$1"
+  shift
+  local tmp_log
+  tmp_log="$(mktemp "${TMPDIR:-/tmp}/wbs-grp.XXXXXX")"
+  "$@" 2>&1 | tee "$tmp_log"
+  local rc=${PIPESTATUS[0]}
+  if grep -qE '^SKIP:|skipping headless WebGPU' "$tmp_log"; then
+    SKIPPED_GROUPS+=("$label")
+  fi
+  rm -f "$tmp_log"
+  if [ "$rc" -ne 0 ]; then
+    status=1
+  fi
+}
 
 echo "== 1/68  Security + robustness (P0) + mocap parity =="
 "$PY" -m unittest discover -s tests -p 'test_*.py' -v || status=1
@@ -34,7 +89,8 @@ echo "== 3/68  Agent core (JS) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs test_agent_core.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -42,7 +98,8 @@ echo "== 4/68  Client-side mocap (filters, foot-lock, WASM engine) =="
 if command -v node >/dev/null 2>&1; then
   node tests/test_mocap_filters.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -50,14 +107,16 @@ echo "== 5/68  Shared mocap math (median / clamp / frame binary search) =="
 if command -v node >/dev/null 2>&1; then
   node tests/test_mocap_math.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 echo
 echo "== 6/68  Rig mapping: Mixamo / VRM-VRoid / Character Creator =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_rig_mapping.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -65,7 +124,8 @@ echo "== 7/68  GLB export with AnimationClip (parse back + re-import) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_glb_animation.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -73,43 +133,48 @@ echo "== 8/68  BVH picking + CSG Boolean (three-mesh-bvh / three-bvh-csg) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_bvh_csg.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 echo
 echo "== 9/68  Godot headless import of the exported .glb =="
-bash tests/godot_import_check.sh || status=1
+run_trackable "9/68 Godot" bash tests/godot_import_check.sh
 
 echo
 echo "== 9a/68  Blender headless CLI import of the exported .glb & Bot_CC0.glb =="
-bash tests/blender_import_check.sh || status=1
+run_trackable "9a/68 Blender" bash tests/blender_import_check.sh
 
 echo
 echo "== 10/68  Prefab library (AI Copilot assembly of .glb assets) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_prefab_library.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 echo
 echo "== 11/68  Copilot camera-guard + animate engine bridge =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_copilot_camera_guard.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 echo
 echo "== 12/68  Camera framing matches the source video =="
 if command -v node >/dev/null 2>&1; then
   node tests/test_camera_framing.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 echo
 echo "== 13/68  Timeline plays the attached AnimationClip (mocap / imported .glb) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_timeline_clip_playback.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -117,7 +182,8 @@ echo "== 14/68  Embed/share protocol (URL flags, gzip payload, link builders) ==
 if command -v node >/dev/null 2>&1; then
   node tests/test_embed_core.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -125,7 +191,8 @@ echo "== 15/68  CloudClient (sessions, Supabase refresh, errors, uploads) =="
 if command -v node >/dev/null 2>&1; then
   node tests/test_cloud_client.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -133,7 +200,8 @@ echo "== 16/68  Undo/redo command semantics (undo/redo, group, duplicate, histor
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_scene_history.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -141,7 +209,8 @@ echo "== 17/68  Light gizmos (single object, selection visibility, clone) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_light_helper.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -149,15 +218,8 @@ echo "== 18/68  Rapier rigid-body simulation (deterministic + bake) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_simulation_manager.mjs || status=1
 else
-  echo "SKIP: node not found"
-fi
-
-echo
-echo "== 19/68  STEM Mode curriculum, auto-grader, movable avatar & 1-on-1 voice =="
-if command -v node >/dev/null 2>&1; then
-  node --import ./tests/three-resolve-hooks.mjs tests/test_stem_tutor.mjs || status=1
-else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -165,7 +227,8 @@ echo "== 20/68  Path tracing scene isolation, BVH materials/colors and render bu
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_pathtrace_scene.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -173,7 +236,8 @@ echo "== 21/68  Rust WASM Mesh Kernel (high-poly welding, edges, subdivision) ==
 if command -v node >/dev/null 2>&1; then
   node tests/test_mesh_kernel.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -181,7 +245,8 @@ echo "== 22/68  Geometry Pipeline (codec, budget, mesh topology weld/UV) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_geometry_pipeline.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -189,7 +254,8 @@ echo "== 23/68  Modifier History (stack command undo/redo, byte budget, duplicat
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_modifier_history.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -197,7 +263,8 @@ echo "== 24/68  Deform Modifiers (Solidify, Displace, Smooth, Randomize, EvenEdg
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_deform_modifiers.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -205,7 +272,8 @@ echo "== 25/68  Shading & Normals (Auto-Smooth dihedral angles, Recalculate, Fli
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_shading_normals.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -213,7 +281,8 @@ echo "== 26/68  True Bevel (Edge Chamfer, Round Profile, Overlap Clamp, Angle Li
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_bevel_true.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -221,7 +290,8 @@ echo "== 27/68  True Catmull-Clark (Curvature Smoothing, Simple Mode, Crease, Bo
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_catmull_clark.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -229,7 +299,8 @@ echo "== 28/68  Look-Dev Raster & Material Realism (Principled BSDF, Procedural 
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_material_realism.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -237,7 +308,8 @@ echo "== 29/68  Video Export (Rust WASM Kernel, Deterministic Timeline Seek, Web
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_video_export.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -245,7 +317,8 @@ echo "== 30/68  Path-Tracing Parity (Procedural HalfFloat HDRI, Environment Pari
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_pathtrace_environment.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -255,11 +328,15 @@ if command -v cargo >/dev/null 2>&1; then
     echo "  -- cargo test --release --lib ($crate) --"
     (cd "crates/$crate" && cargo test --release --lib 2>&1 | tail -4) || status=1
   done
+else
+  echo "FAIL: cargo not found"
+  status=1
 fi
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_rust_render.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -267,7 +344,8 @@ echo "== 32/68  Blender Pro Modeling (Vertex/Edge Extrude, F, Dissolve, Bridge, 
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_blender_pro_tools.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -275,7 +353,8 @@ echo "== 33/68  Workspace Corner-Drag Split & Join Areas =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_workspace_areas.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -283,7 +362,8 @@ echo "== 34/68  Blender-Standard UV Pipeline (Seams, LSCM, Smart Project, Projec
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_uv_unwrap.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -291,7 +371,8 @@ echo "== 35/68  Hard-Surface & Non-Destructive Modifier Stack (Boolean, BoolTool
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_hard_surface_modifiers.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -299,7 +380,8 @@ echo "== 36/68  Sculpt Mode 2.0 (Rust WASM 10 Brushes, BVH Sphere Query, Seam We
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_sculpt_2.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -307,7 +389,8 @@ echo "== 37/68  Mouse & Navigation Interaction Regression (LMB/MMB/RMB, ViewHelp
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_mouse_interaction.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -315,7 +398,8 @@ echo "== 38/68  Image Objects (Add Reference/Background/Mesh Plane, Inspector Pr
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_image_add.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -323,7 +407,53 @@ echo "== 39/68  Pure-Rust WASM Mocap Kernel (Despike, 1-Euro, Foot-Lock IK, Reta
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_mocap_kernel.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
+fi
+
+echo
+echo "== 39a/68  VRM 0.x/1.0 Adapter (Normalized Rig, Expressions, SpringBone, GLB/BVH Bake) =="
+if command -v node >/dev/null 2>&1; then
+  node --import ./tests/three-resolve-hooks.mjs tests/test_vrm_adapter.mjs || status=1
+else
+  echo "FAIL: node not found"
+  status=1
+fi
+
+echo
+echo "== 39b/68  Unified GLTFLoader Factory (Single Instance, Draco, VRM, Meshopt) =="
+if command -v node >/dev/null 2>&1; then
+  node --import ./tests/three-resolve-hooks.mjs tests/test_gltf_loader_factory.mjs || status=1
+else
+  echo "FAIL: node not found"
+  status=1
+fi
+
+echo
+echo "== 39b/68  Track 1 Math & Algorithm Regressions (AUD-ALG-07, 08, 09, 16, 17, 18) =="
+if command -v node >/dev/null 2>&1; then
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track1_math_regressions.mjs || status=1
+else
+  echo "FAIL: node not found"
+  status=1
+fi
+
+echo
+echo "== 39c/68  Mocap FPS Timestamps Regression (processJointsWasm fps without options.times) =="
+if command -v node >/dev/null 2>&1; then
+  node --import ./tests/three-resolve-hooks.mjs tests/test_mocap_fps_times_regression.mjs || status=1
+else
+  echo "FAIL: node not found"
+  status=1
+fi
+
+echo
+echo "== 39d/68  Track 1 Challenger-2 Regressions (Timeline NLA Quaternion & Simulation Bake Branch-Cut) =="
+if command -v node >/dev/null 2>&1; then
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track1_challenger2_regressions.mjs || status=1
+else
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -331,7 +461,8 @@ echo "== 40/68  Rig System (Edit Bones, Weight Paint Brush & Tools, Capsule Auto
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_rig_system.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -339,7 +470,8 @@ echo "== 41/68  Mocap Audio Muxing, Multi-Person Subject Lock & ASCII FBX 7.4 ==
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_mocap_audio_fbx.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -347,7 +479,8 @@ echo "== 42/68  Join multi-material + merge groups + atomic undo/redo =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_join_merge.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -355,7 +488,8 @@ echo "== 43/68  Character pipeline (auto-skin, pose keys, bake, glTF skin/anim; 
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_character_pipeline.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -363,7 +497,8 @@ echo "== 44/68  Wave 0 Storage (OPFS/IDB BlobStore, Schema v5 Migration, DataBlo
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave0_storage.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -371,7 +506,8 @@ echo "== 45/68  Wave 1B/1C Interchange (Full FBX 7.4 Mesh+Skin+BlendShape, USDZ 
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave1_interchange.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -379,7 +515,8 @@ echo "== 46/68  Wave 2 Surface (Vertex/Texture Paint, Rust BVH Bake, Shader Node
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave2_surface.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -387,7 +524,8 @@ echo "== 47/68  Wave 3 Modeling (Curves/Text3D, 10 Pro Modifiers, Subdiv Levels,
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave3_modeling.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -395,7 +533,8 @@ echo "== 48/68  Wave 4A Graph Editor (Bezier F-Curve solver, handles, extrapolat
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave4a_graph_editor.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -403,7 +542,8 @@ echo "== 49/68  Wave 4B Actions, NLA Mixer & Sandboxed Drivers =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave4b_nla_drivers.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -411,7 +551,8 @@ echo "== 50/68  Wave 4C Automatic Weights (Bone Heat), Vertex Groups, Armature P
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave4c_rig_vertex.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -419,15 +560,8 @@ echo "== 51/68  Asset Library (CC0/CC-BY catalog integrity, Fab link-only, local
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_asset_library.mjs || status=1
 else
-  echo "SKIP: node not found"
-fi
-
-echo
-echo "== 52/68  STEM live voice session (continuous listening, barge-in, wake word, auto-submit) =="
-if command -v node >/dev/null 2>&1; then
-  node tests/test_stem_voice_session.mjs || status=1
-else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -435,7 +569,8 @@ echo "== 53/68  AI live scene digest (hierarchy, poly, materials, clips, selecti
 if command -v node >/dev/null 2>&1; then
   node tests/test_scene_digest.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -443,7 +578,8 @@ echo "== 54/68  Agent tool bridge (68-tool catalog, JSON tool protocol, confirm/
 if command -v node >/dev/null 2>&1; then
   node tests/test_agent_tool_bridge.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -451,7 +587,8 @@ echo "== 55/68  Copilot guard (chặn fetch/storage/API/DOM/eval + sandbox scope
 if command -v node >/dev/null 2>&1; then
   node tests/test_copilot_guard.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -459,23 +596,17 @@ echo "== 56/68  Mode Resolver (Mesh/Group/Character/Bone/Armature mode switching
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_mode_resolver.mjs || status=1
 else
-  echo "SKIP: node not found"
-fi
-
-echo
-echo "== 57/68  Copilot + STEM Wake-Word Auto-Start & Multi-Step Guided Walkthrough =="
-if command -v node >/dev/null 2>&1; then
-  node --import ./tests/three-resolve-hooks.mjs tests/test_voice_wake_and_walkthrough.mjs || status=1
-else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
 echo "== 58/68  WebGPU Cycles X GPU Suite (high-perf adapter, TDR chunks, Texture Atlas, HDRI MIS, SVGF, 720p MP4) =="
 if command -v node >/dev/null 2>&1; then
-  node tests/test_webgpu_cycles_x.mjs || status=1
+  run_trackable "58/68 WebGPU Cycles X" node tests/test_webgpu_cycles_x.mjs
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -483,7 +614,8 @@ echo "== 59/68  Concurrency, Cancellation & Face/Hand Solvers (latest-wins, Abor
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_concurrency_cancellation.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -491,7 +623,8 @@ echo "== 60/68  Rust WASM QEM Auto-LOD, Fast Orbit Governor & 50k Surface Scatte
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_rust_lod_scatter.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -499,7 +632,8 @@ echo "== 61/68  Rust WASM Multi-Format DCC/CAD/Studio Importers & Smart ZIP PBR 
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_rust_dcc_importers.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -507,7 +641,8 @@ echo "== 62/68  Wave 1 Regression Suite (Security/XSS, Rig/Exporter Integrity, M
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave1_bleeding_fixes.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -515,7 +650,8 @@ echo "== 63/68  Wave 2 Regression Suite (Look-Dev/HDRI, UV LSCM/Pins, Sculpt/WAS
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave2_fixes.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -523,7 +659,8 @@ echo "== 64/68  Wave 3 Regression Suite (Mocap/IK/Face/BVH, Render/Video, Embed/
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_wave3_fixes.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -531,7 +668,8 @@ echo "== 65/68  Copilot Worker (scene mirror, serialization, asset adoption, cap
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_copilot_worker.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -539,7 +677,8 @@ echo "== 66/68  Agent exec isolation (DOM, storage, worker, navigation denial) =
 if command -v node >/dev/null 2>&1; then
   node tests/test_agent_exec_isolation.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 echo
@@ -556,32 +695,89 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_beta_motion_telemetry.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_skeleton_templates_and_rig_pro.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_shader_round3_regressions.mjs || status=1
+  node --test tests/test_svgf_decoupled.mjs || status=1
+  node tests/test_wave_a_ux_seo.mjs || status=1
+  node tests/test_command_registry.mjs || status=1
+  node scripts/check_version_sync.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_wave_b_history_sync.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_wave_c_growth.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_wave_d_mcp_community.mjs || status=1
+  PYTHON="$PY" node --import ./tests/three-resolve-hooks.mjs tests/test_agent_sculpt_inspect.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_manifold_boolean.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_opensubdiv_wasm.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_xatlas_uv.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_meshopt_gltf_transform.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_occt_worker_isolation.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_assimp_worker.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track2_topology_regressions.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track2_data_integrity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_cad_roundtrip.mjs || status=1
+  node tests/test_track3_p0_gpu.mjs --offline || status=1
+  node tests/test_track3_pbr.mjs --offline || status=1
+  node tests/test_track3_abi_color.mjs --offline || status=1
+  node tests/test_track3_webgpu_tsl.mjs --offline || status=1
+  node tests/test_track3_video_4k.mjs --offline || status=1
+  node tests/test_track3_lifetime_scale.mjs --offline || status=1
+  node tests/test_track3_embed_e2e.mjs --offline || status=1
+  node tests/test_track3_visual_qa.mjs --offline || status=1
+  node tests/test_track39_regressions.mjs --offline || status=1
+  node tests/test_track392_closeout.mjs --offline || status=1
+  node tests/test_track0_release_integrity.mjs || status=1
+  node tests/test_release_boundaries.mjs || status=1
 else
-  echo "SKIP: node not found"
+  echo "FAIL: node not found"
+  status=1
 fi
 
 if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 67/68  All 14 Headless Browser, WebGL & Chaos UI Suites (0 failed, 0 COEP blocked, 0 uncaught) =="
-  if command -v node >/dev/null 2>&1; then
-    node tests/run_browser_suites.mjs || status=1
-  else
-    echo "SKIP: node not found"
-  fi
+  node tests/run_browser_suites.mjs || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
-  if command -v node >/dev/null 2>&1; then
-    node tests/test_dist_production.mjs --build || status=1
-  else
-    echo "SKIP: node not found"
-  fi
+  node tests/test_dist_production.mjs --build || status=1
 else
   echo
-  echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled"
+  echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled (Tier 2 browser & dist deferred)"
+  SKIPPED_GROUPS+=("67/68 Browser suites (--fast)" "68/68 Production dist (--fast)")
+fi
+
+if [ "${STUDIO_TRACK3_GPU:-0}" = "1" ]; then
+  echo
+  echo "== Tier 3  Hardware WebGPU, Video 4K FFmpeg & Deep Visual QA Runtime Suites =="
+  npm run test:track3:gpu || status=1
+else
+  echo
+  echo "SKIP Tier 3 Hardware GPU runtime suites (run 'npm run test:track3:gpu' on a WebGPU GPU host; offline contracts ran above)"
+  SKIPPED_GROUPS+=("Tier 3 Track 3 Hardware GPU runtime (STUDIO_TRACK3_GPU=0)")
 fi
 
 echo
+echo "=== RUNNER SUMMARY (MODE: FAST_MODE=$FAST_MODE | REQUIRE_NO_SKIPS=$REQUIRE_NO_SKIPS | STUDIO_TRACK3_GPU=${STUDIO_TRACK3_GPU:-0}) ==="
+if [ "${#SKIPPED_GROUPS[@]}" -gt 0 ]; then
+  echo "SKIPPED GROUPS (${#SKIPPED_GROUPS[@]}): ${SKIPPED_GROUPS[*]}"
+  if [ "$REQUIRE_NO_SKIPS" = "1" ]; then
+    for grp in "${SKIPPED_GROUPS[@]}"; do
+      case "$grp" in
+        67/*|68/*)
+          if [ "$FAST_MODE" != "1" ]; then
+            echo "FAIL: browser/dist skip disallowed when FAST_MODE=0 ($grp)"; status=1
+          fi
+          ;;
+        "Tier 3"*)
+          if [ "${STUDIO_TRACK3_GPU:-0}" = "1" ]; then
+            echo "FAIL: Tier 3 GPU skip disallowed when STUDIO_TRACK3_GPU=1 ($grp)"; status=1
+          fi
+          ;;
+        *) echo "FAIL: environment skip disallowed under REQUIRE_NO_SKIPS=1 ($grp)"; status=1 ;;
+      esac
+    done
+  fi
+else
+  echo "SKIPPED GROUPS: none"
+fi
+
 if [ "$status" -eq 0 ]; then
   echo "ALL AUTOMATED SUITES PASSED"
 else
