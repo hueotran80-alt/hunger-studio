@@ -36,7 +36,7 @@
 
 - **Ngày cập nhật:** `18/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
-- **Giai đoạn hiện hành:** Đã merge PR #22 (Track 4.3.3) vào `main` (`f0169dd`). Đã hoàn thiện & duyệt nghiệm thu độc lập (`APPROVED`, 0 P0/P1/P2) **Track 4.3.4** (xóa sạch nhánh STEM/Tutor chết + dead `createSandboxScope`, chuyển production entry sang `AgentOrchestrator`, tách `tool-call-parser.js`, và Basic Push-To-Talk Voice; 6/6 `CONSOL-01..06` + 10/10 mutation killed) trên nhánh `feat/track434-legacy-consolidation-ptt`, đang xác minh trên Draft PR CI.
+- **Giai đoạn hiện hành:** Đã merge PR #23 (chốt toàn bộ Track 4.3) vào `main` (`eabc0f1`). Đã hoàn tất & nghiệm thu độc lập (`APPROVED`, 0 P0/P1/P2) **Track 4.4** (tách lõi `sculpt-clay-ops.js` / `sculpt-mesh-diagnostics.js` / `silhouette-diff.js` và adapters `agent-sculpt-tools.js` / `agent-polypaint-tools.js` / `agent-inspect.js`, siết `readOnly`/`TxManager` undo/`voxelRemesh finally`/`AbortSignal`, gỡ legacy `sculptMode.enter`/`exit` khỏi Copilot Worker; 6/6 `SCULPT-01..06` + 10/10 mutation killed) trên nhánh `feat/track44-sculpt-inspect-modularization`.
 - **Track 4.3.1C Checkpoint (`18/12/2026` — Draft PR #19):**
   - `Last Verified SHA` — `5ca8b0153875a8fe92e2d4f206b290562717bd4d`.
   - `Last Green CI` — [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4.

@@ -41,7 +41,7 @@ const LIVE_COMMANDS = new Set([
   'editMode.bevel', 'editMode.deleteSelection', 'Modifiers.applyModifier', 'Modifiers.applyBoolean',
   'Modifiers.updateModifier', 'Modifiers.removeModifier', 'simulationManager.setConfig',
   'simulationManager.ensureInit', 'setViewportMode',
-  'setEditSelectionMode', 'sculptMode.enter', 'sculptMode.exit'
+  'setEditSelectionMode'
 ]);
 
 const ASSET_METHODS = new Set([
@@ -587,7 +587,6 @@ function resolveLiveCommand(method, context) {
     editMode: context.editMode,
     Modifiers: context.modifiers,
     simulationManager: context.simulationManager,
-    sculptMode: context.sculptMode,
   };
   if (method === 'setViewportMode') return context.setViewportMode;
   if (method === 'setEditSelectionMode') return context.setEditSelectionMode;
@@ -648,8 +647,6 @@ const LIVE_COMMAND_META = Object.freeze({
   'studio.batchToInstances': { mutatesScene: true, mutatesSelection: true },
   'studio.scatter': { mutatesScene: true },
   'studio.simplify': { mutatesScene: true },
-  'sculptMode.enter': { mutatesEditMode: true },
-  'sculptMode.exit': { mutatesEditMode: true },
   'simulationManager.setConfig': { mutatesScene: true },
   'simulationManager.ensureInit': { mutatesScene: true },
 });
@@ -668,12 +665,6 @@ function resolveLiveCommandTargets(command, args, context) {
     const object = context.editMode?.targetMesh
       || context.editMode?.selectedObject
       || context.editMode?.mesh
-      || args.find((v) => v?.isObject3D)
-      || context.sceneManager?.getActiveObject?.();
-    return object?.isObject3D ? [object] : [];
-  }
-  if (command.startsWith('sculptMode.')) {
-    const object = context.sculptMode?.mesh
       || args.find((v) => v?.isObject3D)
       || context.sceneManager?.getActiveObject?.();
     return object?.isObject3D ? [object] : [];
@@ -1207,7 +1198,6 @@ export class CopilotRuntime {
     this.editMode = options.editMode;
     this.modifiers = options.modifiers;
     this.simulationManager = options.simulationManager;
-    this.sculptMode = options.sculptMode;
     this.setViewportMode = options.setViewportMode;
     this.setEditSelectionMode = options.setEditSelectionMode;
     this.activeSession = null;
@@ -1328,7 +1318,6 @@ export class CopilotRuntime {
         editMode: this.editMode,
         modifiers: this.modifiers,
         simulationManager: this.simulationManager,
-        sculptMode: this.sculptMode,
         setViewportMode: this.setViewportMode,
         setEditSelectionMode: this.setEditSelectionMode,
         THREE: this.THREE,
