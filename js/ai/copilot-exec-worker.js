@@ -1298,7 +1298,6 @@ function buildFacades(initial) {
     editMode: editModeFacade,
     modifiers: modifiersFacade,
     Modifiers: modifiersFacade,
-    sculptMode: Object.freeze({ isActive: false, enter: () => queueLive('sculptMode.enter', []), exit: () => queueLive('sculptMode.exit', []) }),
     simulationManager: simulationManagerFacade,
     bpy: studio.bpy,
     print: printFacade,
@@ -1376,7 +1375,7 @@ self.onmessage = async (event) => {
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const parameters = [
       'THREE', 'scene', 'studio', 'sceneManager', 'camera', 'renderer', 'OrbitControls',
-      'window', 'document', 'engine', 'editMode', 'modifiers', 'Modifiers', 'sculptMode',
+      'window', 'document', 'engine', 'editMode', 'modifiers', 'Modifiers',
       'simulationManager', 'bpy', 'print', 'setViewportMode', 'setEditSelectionMode',
       'extrude', 'inset', 'subdivide', 'bevel', 'deleteSelection'
     ];
@@ -1384,7 +1383,7 @@ self.onmessage = async (event) => {
       THREE, sceneFacade, studio, sceneManagerFacade, cameraMirror, rendererFacade,
       function OrbitControls() { return controlsMirror; }, windowFacade, documentFacade,
       engineFacade, editModeFacade, modifiersFacade, modifiersFacade,
-      windowFacade.sculptMode, simulationManagerFacade, studio.bpy,
+      simulationManagerFacade, studio.bpy,
       printFacade, setViewportModeFacade, setEditSelectionModeFacade,
       studio.extrude.bind(studio), studio.inset.bind(studio), studio.subdivide.bind(studio),
       studio.bevel.bind(studio), studio.deleteSelection.bind(studio)

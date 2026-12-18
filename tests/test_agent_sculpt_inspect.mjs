@@ -8,10 +8,12 @@ import { fileURLToPath } from 'node:url';
 import {
   buildClayGeometry,
   buildClayGeometryFromBalls,
+} from '../js/core/geometry/sculpt-clay-ops.js';
+import {
   removeMeshIslands,
-  diagnoseGeometry
-} from '../js/agent/agent-sculpt.js';
-import { computeSilhouetteDiffMetrics } from '../js/agent/agent-inspect.js';
+  diagnoseGeometry,
+} from '../js/core/geometry/sculpt-mesh-diagnostics.js';
+import { computeSilhouetteDiffMetrics } from '../js/core/geometry/silhouette-diff.js';
 import { initMeshKernel, voxelRemeshInWasm } from '../js/core/mesh-kernel-bridge.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

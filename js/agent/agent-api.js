@@ -8,7 +8,7 @@ import { createAssetTools } from './agent-assets.js';
 import { createGeometryTools } from './agent-geometry.js';
 import { createAnimationTools } from './agent-animation.js';
 import { createTutorialTools } from './agent-tutorial.js';
-import { createSculptTools } from './agent-sculpt.js';
+import { createSculptTools } from './agent-sculpt-tools.js';
 import { createInspectTools } from './agent-inspect.js';
 import { createObjectTools } from './agent-object-tools.js';
 import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
@@ -800,14 +800,13 @@ export async function createAgent(app) {
     const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h; canvas.getContext('2d').drawImage(source, 0, 0, w, h);
     return canvas.toDataURL(`image/${format}`, .88);
   };
-  const inspectTools = createInspectTools(ctx);
   const observe = namespace('observe', {
     screenshot: ctx.screenshot,
-    inspectSheet: inspectTools.inspectSheet,
+    inspectSheet: (reqCtx, opts) => createInspectTools(reqCtx).inspectSheet(opts),
     logs: opts => ctx.log.query(opts),
     state: () => ({ activePanel: ctx.ui.activePanel(), selection: sm.getSelectedObjects().map(o => ctx.ids.assign(o)), mode: app.sculptMode?.isActive ? 'sculpt' : app.editMode?.isActive ? 'edit' : 'object', dirty: sm.canUndo(), objectCount: ctx.scan().length, fps: Number(document.getElementById('stat-fps')?.textContent) || 0 }),
     performance: () => ({ fps: Number(document.getElementById('stat-fps')?.textContent) || 0, drawCalls: app.engine.renderer.isWebGPURenderer ? app.engine.renderer.info.render.drawCalls : app.engine.renderer.info.render.calls, tris: app.engine.renderer.info.render.triangles, textures: app.engine.renderer.info.memory.textures, gpuMemMB: null })
-  });
+  }, { inspectSheet: { passReqCtx: true } });
   const geometry = createGeometryTools(ctx);
   const uv = namespace('uv', geometry.uv, Object.fromEntries(['unwrap', 'project', 'pack', 'transform'].map(k => [k, { write: true, bucket: 'scene' }])));
   const decal = namespace('decal', geometry.decal, { project: { write: true, bucket: 'scene' } });

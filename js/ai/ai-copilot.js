@@ -3705,7 +3705,6 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         editMode: win?.editMode || null,
         modifiers: win?.modifiers || win?.Modifiers || null,
         simulationManager: win?.simulationManager || null,
-        sculptMode: win?.sculptMode || null,
         setViewportMode: (mode) => {
           const sel = typeof document !== 'undefined' ? document.getElementById('viewport-mode') : null;
           if (!sel || !mode) return false;
