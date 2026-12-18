@@ -775,7 +775,9 @@ export class TxManager {
     }
     const smRef = this.ctx.sceneManager;
     const activeSceneLease = getActiveSceneWriteLease(smRef);
-    const foreignSceneLease = Boolean(activeSceneLease && (!ownerToken || activeSceneLease.ownerToken !== ownerToken));
+    const ownSceneLease = Boolean(this.stack.length > 0 && this.activeOwnerToken && activeSceneLease?.ownerToken === this.activeOwnerToken);
+    const effectiveLeaseOwner = ownerToken || (ownSceneLease ? this.activeOwnerToken : null);
+    const foreignSceneLease = Boolean(activeSceneLease && (!effectiveLeaseOwner || activeSceneLease.ownerToken !== effectiveLeaseOwner));
     const openBatchOnScene = Array.isArray(smRef?._batchStack) && smRef._batchStack.length > 0;
     if (foreignSceneLease || openBatchOnScene) {
       throw new AgentError('E_TX_CONFLICT', 'Another scene transaction or batch currently holds the SceneManager.', 'Retry after the active scene transaction finishes.', 'tx.begin');
