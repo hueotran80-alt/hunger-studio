@@ -59,7 +59,7 @@ export function createTrack431dToolProbes(deps = {}) {
             }],
           }));
         });
-        const copilot = createDomlessCopilot({ CopilotClass, autoRunCode: false });
+        const copilot = createDomlessCopilot({ CopilotClass, autoRunCode: true });
         const tool1Entered = createBarrier();
         const tool1Release = createBarrier();
         let tool1Calls = 0;
@@ -147,7 +147,7 @@ export function createTrack431dToolProbes(deps = {}) {
               res.end(JSON.stringify({ choices: [{ message: { content: 'Late hop 2 reply' } }] }));
             }
           });
-          const copilot2 = createDomlessCopilot({ CopilotClass, autoRunCode: false });
+          const copilot2 = createDomlessCopilot({ CopilotClass, autoRunCode: true });
           let pHop2 = null;
           try {
             if (hop2Mode === 'reject') {

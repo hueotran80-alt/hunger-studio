@@ -279,9 +279,13 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
       } finally { await srv.close(); }
     }),
     probe('DUP-TURN-08f', async (mode) => {
-      await withCopilotMode(mode, { deps }, async ({ copilot, host }) => {
+      await withCopilotMode(mode, { deps, autoRunCode: true }, async ({ copilot, host }) => {
         globalThis.window = { sceneManager: host.sm, aiCopilot: copilot };
         if (deps.StudioBridge) Object.setPrototypeOf(host.bridge, deps.StudioBridge.prototype);
+        const disabledOut = await withBoundedTimeout(host.bridge.handleRequest({ action: 'generate', prompt: 'disabled' }), 3000);
+        assert.equal(disabledOut.success, false, `StudioBridge(generate) must stay disabled, got ${JSON.stringify(disabledOut)}`);
+        assert.equal(disabledOut.code || disabledOut.error?.code, 'E_DISABLED', `StudioBridge(generate) must return E_DISABLED, got ${JSON.stringify(disabledOut)}`);
+
         const cases = [
           ['write', 'scene.rename', [host.cubeId, 'Changed'], true],
           ['read', 'scene.tree', [], false],
@@ -300,9 +304,9 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
         });
         try {
           await withLoopbackFetch(srv.baseUrl, async () => {
-            for (const [label, tool, , expected] of cases) {
+            for (const [label, tool, , expectedCommit] of cases) {
               const start = srv.requests.length;
-              const out = await withBoundedTimeout(host.bridge.handleRequest({ action: 'generate', prompt: label }), 3000);
+              const out = await withBoundedTimeout(copilot.sendPrompt(label), 3000);
               assert.equal(srv.requests.length, start + 2);
               const text = srv.requests.at(-1).body.messages.at(-1).content;
               assert.ok(text.startsWith(TOOL_RESULT_PREFIX));
@@ -310,7 +314,7 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
               assert.equal(obs.tool, tool);
               assert.equal(obs.ok, label !== 'failed');
               assert.equal(host.cube.name, 'Changed');
-              assert.equal(out.success, expected, 'tool outcome mismatch: ' + label);
+              assert.equal(Boolean(out.toolCommitId), expectedCommit, 'tool outcome mismatch: ' + label);
             }
           });
         } finally { await srv.close(); }

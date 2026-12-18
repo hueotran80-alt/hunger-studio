@@ -300,33 +300,24 @@ export function createTrack431a1FallbackResetProbes(deps = {}) {
       bridge.ws = null;
       bridge._inflightRequests = new Map();
       const sm = { _sceneEpoch: 10, objects: new Map() };
-      let nextMock = null;
-      globalThis.window = { sceneManager: sm, aiCopilot: { sendPrompt: async () => await nextMock() } };
+      let sendPromptCalls = 0;
+      globalThis.window = {
+        sceneManager: sm,
+        aiCopilot: {
+          sendPrompt: async () => {
+            sendPromptCalls += 1;
+            return { ok: true, code: 'studio.addCube();', executed: true, executionStatus: 'executed' };
+          },
+        },
+      };
       try {
-        const variants = [
-          ['failed', () => ({ ok: true, code: 'studio.addCube();', executed: false, executionStatus: 'failed', executionError: 'RuntimeError' }), false],
-          ['blocked', () => ({ ok: false, blocked: true, executed: false, executionStatus: 'blocked', error: 'Blocked' }), false],
-          ['aborted', () => ({ ok: false, aborted: true, executed: false, executionStatus: 'aborted' }), false],
-          ['generated_only', () => ({ ok: true, code: 'studio.addCube();', executed: false, executionStatus: 'not_executed' }), false],
-          ['prose_only', () => ({ ok: true, code: null, explanation: 'Done', executed: false, executionStatus: 'not_executed' }), false],
-          ['missing_executed', () => ({ ok: true, code: 'studio.addCube();' }), false],
-          ['contradictory_A', () => ({ ok: true, code: 'studio.addCube();', executed: true, executionStatus: 'failed' }), false],
-          ['contradictory_B', () => ({ ok: true, code: 'studio.addCube();', executed: false, executionStatus: 'executed' }), false],
-          ['readonly_tool', () => ({ ok: true, code: null, explanation: 'Tree', executed: false, executionStatus: 'not_executed', sceneMutated: false, toolCalls: [{ tool: 'scene.tree', ok: true }] }), false],
-          ['spoofed_tool', () => ({ ok: true, code: null, explanation: 'Spoof', sceneMutated: true, toolCalls: [{ tool: 'scene.rename', ok: true }] }), false],
-          ['executed_true', () => ({ ok: true, code: 'studio.addCube();', executed: true, executionStatus: 'executed' }), true],
-          ['repaired_true', () => ({ ok: true, code: 'studio.addCube();', executed: true, executionStatus: 'repaired' }), true],
-          ['failed_tool_claim', () => ({ ok: true, executionStatus: 'failed', executed: false, toolCommitId: 'tx_1' }), false],
-          ['aborted_code', () => ({ ok: true, aborted: true, code: 'code', executionStatus: 'executed', executed: true }), false],
-          ['mutating_tool', () => ({ ok: true, code: null, explanation: 'Renamed', executed: false, executionStatus: 'not_executed', toolCommitId: 'tx_1' }), true],
-        ];
-        for (const [label, fn, expectedSuccess] of variants) {
-          nextMock = fn;
-          const out = await bridge.handleRequest({ action: 'generate', prompt: 'Make cube' });
-          assert.equal(out.success, expectedSuccess,
-            `StudioBridge must return success=${expectedSuccess} for variant "${label}", got ${JSON.stringify(out)}`);
-          if (!expectedSuccess) assert.notEqual(out.explanation, 'Generated 3D asset');
+        for (const prompt of ['Make cube', '', 'Rename mesh']) {
+          const out = await bridge.handleRequest({ action: 'generate', prompt });
+          assert.equal(out.success, false, `StudioBridge(generate) must return success=false, got ${JSON.stringify(out)}`);
+          assert.equal(out.ok, false, `StudioBridge(generate) must return ok=false, got ${JSON.stringify(out)}`);
+          assert.equal(out.code || out.error?.code, 'E_DISABLED', `StudioBridge(generate) must return E_DISABLED, got ${JSON.stringify(out)}`);
         }
+        assert.equal(sendPromptCalls, 0, 'Disabled StudioBridge(generate) must invoke aiCopilot.sendPrompt 0 times');
       } finally {
         if (prevWin === undefined) delete globalThis.window;
         else globalThis.window = prevWin;

@@ -36,7 +36,7 @@ export const EXPECTED_TRACK430_CHAT_INVENTORY = Object.freeze([
   { id: 'CHAT-SSE-01', phase: '4.3.0', suite: 'chat', category: 'sse_positive_control', classification: 'runtime', expectRed: false },
   { id: 'CHAT-SSE-02', phase: '4.3.0', suite: 'chat', category: 'integration_bug', classification: 'characterization-only', expectRed: false },
   { id: 'CHAT-ISO-01', phase: '4.3.0', suite: 'chat', category: 'chat_isolation', classification: 'runtime', expectRed: false },
-  { id: 'CHAT-ISO-02', phase: '4.3.0', suite: 'chat', category: 'chat_isolation', classification: 'runtime', expectRed: true },
+  { id: 'CHAT-ISO-02', phase: '4.3.0', suite: 'chat', category: 'chat_isolation', classification: 'runtime', expectRed: false },
   { id: 'CHAT-MCP-01', phase: '4.3.0', suite: 'chat', category: 'mcp_isolation', classification: 'runtime', expectRed: false },
   { id: 'CHAT-CONC-01a', phase: '4.3.0', suite: 'chat', category: 'concurrency_lifecycle', classification: 'runtime', expectRed: false },
   { id: 'CHAT-CONC-01b', phase: '4.3.0', suite: 'chat', category: 'concurrency_lifecycle', classification: 'preventive', expectRed: false },

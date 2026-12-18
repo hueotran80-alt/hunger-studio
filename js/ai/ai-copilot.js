@@ -67,6 +67,7 @@ import {
   buildOpenAIMessageList,
 } from './conversation-turns.js';
 import { createTurnEpochController } from './turn-epoch-controller.js';
+import { resolveCopilotExecutionPolicy } from './execution-policy.js';
 import { iconSvg } from '../ui/icons.js';
 
 const ALLOWED_COPILOT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
@@ -2765,7 +2766,10 @@ export class AICopilot {
         let executionStatus = 'not_executed';
         let executionError = null;
 
-        if (this.settings.autoRunCode) {
+        const allowCodeExecution = turnPlan?.execPolicy
+          ? turnPlan.execPolicy.allowCodeExecution
+          : Boolean(this.settings.autoRunCode);
+        if (allowCodeExecution) {
           const ran = await this.executeGeneratedCode(finalCode, { turn });
           if (!turn.isActive()) {
             if (turn.isCurrent()) this._hideThinking();
@@ -3045,7 +3049,10 @@ export class AICopilot {
       // Fallback 2: Nếu là yêu cầu dựng hình 3D (chỉ ở managed mode) -> chạy bộ dựng hình Procedural nội bộ
       const localPlan = allowLocalFallback ? this._buildLocalProceduralFallback(effectivePrompt) : null;
       if (localPlan && localPlan.code) {
-        if (!this.settings.autoRunCode) {
+        const allowLocalCodeExecution = turnPlan?.execPolicy
+          ? turnPlan.execPolicy.allowCodeExecution
+          : Boolean(this.settings.autoRunCode);
+        if (!allowLocalCodeExecution) {
           this._hideThinking();
           this._addBotMessage(
             `⚡ Cloud AI tạm gián đoạn (${err.message || 'máy chủ bận'}), Copilot đã đề xuất mã **dựng 3D nội bộ** (chưa tự động thực thi):\n\n${localPlan.explanation}`,
@@ -3269,6 +3276,10 @@ export class AICopilot {
       `Critique what looks blocky, misaligned, floating, untextured, or under-detailed in the attached 3D viewport render, then output ONE complete upgraded \`\`\`javascript ... \`\`\` script starting with \`studio.clearScene();\` that significantly elevates silhouette accuracy, CAD curvature/recesses (\`addExtrude\` with \`holes\`, \`addSweep\`, \`addLoft\`, \`addLathe\`, \`addInstancedMesh\`), procedural PBR (\`await studio.applyProceduralPBR(...)\`), grounding at \`y=0\`, and 4K lighting (\`studio.setupSunLight\`).`;
 
     const plan = turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(visionImages);
+    const visionPolicy = plan?.execPolicy || resolveCopilotExecutionPolicy(this);
+    if (!visionPolicy.allowCodeExecution) {
+      return { ok: false, reason: 'Code execution is disabled in read-only mode' };
+    }
     if (activeTurn && !plan.turn) {
       plan.turn = activeTurn;
       plan.signal = activeTurn.signal;
@@ -3378,6 +3389,7 @@ export class AICopilot {
       turnPlan: activePlan,
       signal: activePlan.signal || activeTurn?.signal || null,
       turn: activeTurn,
+      execPolicy: activePlan.execPolicy || resolveCopilotExecutionPolicy(this),
     };
     const primary = normalizeClientProvider(activePlan.provider || primaryProvider, this.serverCapabilities);
     try {
@@ -4160,6 +4172,8 @@ ${skillsSection}
       ? { provider: altProvider, model: this._modelForProvider(altProvider) }
       : null;
 
+    const execPolicy = resolveCopilotExecutionPolicy(this);
+
     return {
       provider,
       model,
@@ -4173,6 +4187,7 @@ ${skillsSection}
       allowAutoFailover,
       failoverUsed: false,
       failoverTarget,
+      execPolicy,
       streamStarted: false,
       toolDispatched: false,
     };

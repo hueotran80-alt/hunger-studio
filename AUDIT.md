@@ -8,6 +8,10 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **18/12/2026 — Track 4.3.2 APPROVED sau review độc lập 2 vòng (subagent reviewer) trên nhánh `feat/track432-execution-policy` từ `d82fa57` (PR #20 CI 4/4 PASS `#50297112749`).** Thêm `js/ai/execution-policy.js` (`166L`, Unified Execution Policy + cap-scoped `readOnly` khóa bất biến theo `turnPlan`), khóa 4 tầng cho `autoRunCode=false` (lọc catalog prompt động, chặn executor + `guardedExecutor` trước `approve()`/`onConfirmedDestructive()`, chặn nguyên batch multi-tool, truyền `readOnly: true` xuống `agent._invokeWithContext`, và khóa mid-turn `autoRunCode` trên cả JS code / `local-3d` / `refineCurrentSceneWithVision`) → đóng `CHAT-ISO-02` đưa `4.3.0.1` lên **`35/35 PASS` (`0 EXPECTED_RED`)**; đồng thời đóng `studio_generate_3d` & `/api/generate` với mã `E_DISABLED` đồng nhất qua cả 5 biên (`core.json`, `studio_mcp.py`, `server.py`, `cloudflare/mcp-endpoint.js`, `studio-bridge.js`) với `isBridgeTokenAuthorized` fail-closed giữ nguyên `401` auth precedence kể cả khi `STUDIO_BRIDGE_TOKEN` trống và giữ parity `tools/list` 30 tool. Vòng 1 reviewer bắt 2 P0 (leo thang `autoRunCode` giữa lượt ở nhánh code/`local-3d` và fail-open auth khi `STUDIO_BRIDGE_TOKEN=""`), cả 2 đã vá dứt điểm và xác minh lại vòng 2 PASS (`4.3.2` `5/5`, gate `15/15`). Đủ điều kiện commit/mở PR & đẩy CI.
+>
+> **Backlog P2 · `observe.inspectSheet` (`compare_ref`, pre-existing):** `js/agent/agent-inspect.js:206,551` vẫn nạp trực tiếp `refImage` vào `new Image().src`; cần siết chỉ nhận `data:` hoặc same-origin URL ở track sau.
+
 > **18/12/2026 — Review lại 4.3.1D trên nền `30e8e18`, đủ điều kiện đưa lên CI.** `node --import ./tests/three-resolve-hooks.mjs tests/test_track431d_turn_epoch.mjs` PASS 18/18, gate D PASS 32/32. Tiêm lại độc lập hai mutation rollback và mất quyền ghi sau timeout đều làm CONC-D-05e thất bại đúng lý do. Đã xác minh animation, hủy HTTP hop 2 và batch ngoài. Chờ CI của diff D.
 >
 > **Backlog P2 · CommandRegistry** — Khi handler tùy chỉnh cùng owner đang await trong transaction non-explicit không gắn session, lời gọi trực tiếp `agent.scene.rename` bên ngoài có thể mượn `_scopedOwnerToken` rồi bị rollback cùng handler. Bridge có owner riêng và explicit transaction gắn session đã chặn trong thử nghiệm. Nên truyền quyền ghi theo từng lời gọi và kiểm thử xen kẽ khi mở rộng handler.
@@ -32,7 +36,7 @@
 
 - **Ngày cập nhật:** `18/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
-- **Giai đoạn hiện hành:** 4.3.1D đã qua review cục bộ trên nền Draft PR #19. Chờ CI, chưa merge.
+- **Giai đoạn hiện hành:** Track 4.3.2 đã qua nghiệm thu độc lập (APPROVED) trên nhánh `feat/track432-execution-policy` từ `d82fa57` (Draft PR #20). Sẵn sàng commit/push chạy CI.
 - **Track 4.3.1C Checkpoint (`18/12/2026` — Draft PR #19):**
   - `Last Verified SHA` — `5ca8b0153875a8fe92e2d4f206b290562717bd4d`.
   - `Last Green CI` — [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4.

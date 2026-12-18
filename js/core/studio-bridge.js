@@ -20,6 +20,7 @@ import {
 } from './execution-lifecycle.js';
 import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { createMutationGuard } from './mutation-guard.js';
+import { buildStudioGenerateDisabledPayload } from '../ai/execution-policy.js';
 
 export function safeJsonSerialize(value, maxDepth = 6) {
   const seen = new WeakSet();
@@ -730,53 +731,9 @@ export class StudioBridge {
         });
       }
 
-      // 2. TRIGGER AI 3D GENERATION
+      // 2. TRIGGER AI 3D GENERATION (temporarily disabled until Track 4.11)
       case 'generate': {
-        const prompt = req.prompt;
-        if (!prompt) return { success: false, error: 'No prompt provided' };
-        return this._runWithLifecycle(req, {
-          defaultTimeoutMs: 105000,
-          label: 'generate',
-          onTimeout: (code, reason) => ({ success: false, ok: false, error: reason?.message || code }),
-          run: async () => {
-            try {
-              if (!window.aiCopilot) throw new Error('AI Copilot module not initialized in browser');
-              const sm = window.sceneManager || null;
-              const sceneEpochBefore = typeof sm?._sceneEpoch === 'number' ? sm._sceneEpoch : null;
-              const result = await window.aiCopilot.sendPrompt(prompt);
-              const valid = result?.ok === true && !result.aborted && !result.blocked && !result.executionError;
-              const codeExecuted = valid && result.executed === true && Boolean(result.code)
-                && (result.executionStatus === 'executed' || result.executionStatus === 'repaired');
-              // An epoch change means the scene was replaced, not that this tool wrote it.
-              const toolMutatedScene = valid && !result.code && result.executed === false
-                && result.executionStatus === 'not_executed'
-                && typeof result.toolCommitId === 'string' && result.toolCommitId.length > 0
-                && sm && sm === window.sceneManager && sceneEpochBefore === sm._sceneEpoch;
-              if (!codeExecuted && !toolMutatedScene) {
-                return {
-                  success: false,
-                  error: result?.executionError || result?.error || 'AI generation did not execute a verified 3D scene mutation',
-                  executionStatus: result?.executionStatus || 'failed',
-                  executed: false,
-                  explanation: result?.explanation || null,
-                  code: result?.code || null,
-                  objectsCount: sm ? sm.objects.size : 0,
-                };
-              }
-              return {
-                success: true,
-                executed: true,
-                executionStatus: codeExecuted ? result.executionStatus : 'executed',
-                ...(toolMutatedScene ? { sceneMutated: true } : {}),
-                explanation: result.explanation || 'Generated 3D asset',
-                code: result.code || null,
-                objectsCount: sm ? sm.objects.size : 0,
-              };
-            } catch (err) {
-              return { success: false, error: err.message };
-            }
-          },
-        });
+        return buildStudioGenerateDisabledPayload();
       }
 
       // 3. GET SCENE OBJECTS & HIERARCHY

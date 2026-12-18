@@ -12,6 +12,7 @@
  */
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
+import { buildStudioGenerateDisabledPayload } from '../js/ai/execution-policy.js';
 import { glbByteLength } from './glb-payload.js';
 import { assertExportActive, runExportStage, validateExportOptions } from '../js/exporters/export-lifecycle.js';
 import { createExecutionContext } from '../js/core/execution-lifecycle.js';
@@ -65,6 +66,14 @@ function validateProxyTargetUrl(rawUrl, baseUrl = undefined) {
     return { ok: false, status: 403, error: 'Host not in proxy allowlist' };
   }
   return { ok: true, url: parsed };
+}
+
+function isBridgeTokenAuthorized(env, token) {
+  const clean = String(token || '').trim();
+  if (!clean || clean.length < 12) return false;
+  const expectedToken = String(env?.STUDIO_BRIDGE_TOKEN || '').trim();
+  if (!expectedToken) return false;
+  return timingSafeEqualStr(clean, expectedToken);
 }
 
 function isProxyCallerAuthorized(request, url, env, token) {
@@ -522,8 +531,16 @@ export async function handleBridgeRoute(request, env, url, worker) {
       timeoutMs: (Number(body.timeout) || 90) * 1000,
     };
   } else if (path === '/api/generate' && method === 'POST') {
-    const body = await readJsonSafe(request);
-    commandPayload = { action: 'generate', prompt: String(body.prompt || ''), timeoutMs: 105000 };
+    if (!isBridgeTokenAuthorized(env, token)) {
+      return Response.json(
+        { success: false, ok: false, error: 'Unauthorized: invalid or missing studio bridge token.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+    return Response.json(
+      buildStudioGenerateDisabledPayload(),
+      { status: 503, headers: { 'Cache-Control': 'no-store' } },
+    );
   } else if (path === '/api/scene' && method === 'GET') {
     commandPayload = { action: 'get_scene' };
   } else if (path === '/api/screenshot' && method === 'GET') {
@@ -792,8 +809,16 @@ export async function handleMcpEndpoint(request, env, url, worker) {
         commandPayload = { action: 'execute', code: String(args.code || ''), timeoutMs: 90000 };
         break;
       case 'studio_generate_3d':
-        commandPayload = { action: 'generate', prompt: String(args.prompt || ''), timeoutMs: 105000 };
-        break;
+        if (!isBridgeTokenAuthorized(env, token)) {
+          return mcpError(id, -32001, 'Unauthorized: invalid or missing studio bridge token.', 401);
+        }
+        return mcpResult(id, {
+          content: [{
+            type: 'text',
+            text: JSON.stringify(buildStudioGenerateDisabledPayload()),
+          }],
+          isError: true,
+        });
       case 'studio_get_scene':
         commandPayload = { action: 'get_scene' };
         break;

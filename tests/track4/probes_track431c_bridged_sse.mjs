@@ -173,7 +173,7 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
         });
         try {
           await withBrowserEnv({ origin: 'https://studio.example' }, async () => {
-            const copilot = createDomlessCopilot({ autoRunCode: false, CopilotClass });
+            const copilot = createDomlessCopilot({ autoRunCode: true, CopilotClass });
             copilot.settings.provider = 'anthropic';
             copilot.settings.anthropicModel = 'claude-sonnet-4-6';
             copilot._setByokKey('anthropic', antByok);
@@ -237,7 +237,7 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
           res.end();
         });
         try {
-          const copilot = createDomlessCopilot({ autoRunCode: false, CopilotClass });
+          const copilot = createDomlessCopilot({ autoRunCode: true, CopilotClass });
           await withDomStubs(async () => {
             await installBridge(copilot, { agent, definitions: defs, maxSteps: 2, approve: () => false });
             try {
@@ -304,10 +304,10 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
         try {
           await withBrowserEnv({ origin: 'https://studio.example' }, async () => {
             const { agent: a1, defs } = makeFakeToolAgent();
-            const c1 = createDomlessCopilot({ autoRunCode: false, CopilotClass });
-            const c2 = createDomlessCopilot({ autoRunCode: false, CopilotClass });
-            const c3 = createDomlessCopilot({ autoRunCode: false, CopilotClass });
-            const c4 = createDomlessCopilot({ autoRunCode: false, CopilotClass });
+            const c1 = createDomlessCopilot({ autoRunCode: true, CopilotClass });
+            const c2 = createDomlessCopilot({ autoRunCode: true, CopilotClass });
+            const c3 = createDomlessCopilot({ autoRunCode: true, CopilotClass });
+            const c4 = createDomlessCopilot({ autoRunCode: true, CopilotClass });
             // 1. Mid-stream abort
             c1._createStreamUiController = () => ({
               hooks: { onTextDelta: () => { c1.stopGeneration(); } },

@@ -301,7 +301,7 @@ export function createTrack431cHardeningProbes(deps = {}) {
 
             modeCase = 'bridged';
             const { agent, defs, getCount } = makeRenameAgent();
-            const cBr = createDomlessCopilot({ autoRunCode: false, CopilotClass });
+            const cBr = createDomlessCopilot({ autoRunCode: true, CopilotClass });
             cBr.settings.provider = 'anthropic';
             let ui = '';
             cBr._createStreamUiController = () => ({ hooks: { onTextDelta: (d) => { ui += d; } }, destroy() {} });
@@ -351,7 +351,7 @@ export function createTrack431cHardeningProbes(deps = {}) {
               hop = 0;
               curPayload = sc.payload;
               const { agent, defs, getCount } = makeRenameAgent();
-              const copilot = createDomlessCopilot({ autoRunCode: false, CopilotClass });
+              const copilot = createDomlessCopilot({ autoRunCode: true, CopilotClass });
               copilot.settings.provider = 'anthropic';
               let ui = '';
               copilot._createStreamUiController = () => ({ hooks: { onTextDelta: (d) => { ui += d; } }, destroy() {} });
@@ -405,7 +405,7 @@ export function createTrack431cHardeningProbes(deps = {}) {
               mode = m;
               hop = 0;
               const { agent, defs, getCount } = makeRenameAgent();
-              const copilot = createDomlessCopilot({ autoRunCode: false, CopilotClass });
+              const copilot = createDomlessCopilot({ autoRunCode: true, CopilotClass });
               copilot.settings.provider = 'anthropic';
               let ui = '';
               copilot._createStreamUiController = () => ({ hooks: { onTextDelta: (d) => { ui += d; } }, destroy() {} });
