@@ -68,6 +68,7 @@ export function makeSceneFixture() {
     on(e, f) { if (!this._listeners.has(e)) this._listeners.set(e, new Set()); this._listeners.get(e).add(f); },
     emit(e, p) { this._listeners.get(e)?.forEach((f) => f(p)); },
     getSelectedObjects() { return [...selected]; },
+    isSelected(o) { return selected.has(o); },
     setSelection(list) {
       selected.clear();
       for (const o of list || []) selected.add(o);
@@ -98,8 +99,8 @@ export function makeSceneFixture() {
     },
     canUndo() { return this.undoStack.length > 0; },
     canRedo() { return this.redoStack.length > 0; },
-    undo() { const c = this.undoStack.pop(); c?.undo?.(); if (c) this.redoStack.push(c); },
-    redo() { const c = this.redoStack.pop(); c?.execute?.(); if (c) this.undoStack.push(c); },
+    undo() { const c = this.undoStack.pop(); c?.undo?.(); if (c) { this.redoStack.push(c); this.emit('historyChanged', { action: 'undo', command: c }); } },
+    redo() { const c = this.redoStack.pop(); c?.execute?.(); if (c) { this.undoStack.push(c); this.emit('historyChanged', { action: 'redo', command: c }); } },
     clearHistory() { this.undoStack.length = 0; this.redoStack.length = 0; },
     requestRender() {},
   };

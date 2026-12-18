@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::slice;
 
 pub mod importers;
+pub mod spatial_select;
+pub mod uv_ops;
 
 #[no_mangle]
 pub extern "C" fn mesh_kernel_version() -> u32 {
@@ -35,15 +37,16 @@ pub extern "C" fn mesh_kernel_free(ptr: *mut u8, size: usize) {
 // Thread-local / Single-threaded WASM Output Buffers
 // ---------------------------------------------------------------------------
 
-struct OutputBuffers {
-    vertices: Vec<f32>,
-    indices: Vec<u32>,
-    edges: Vec<u32>,
-    normals: Vec<f32>,
-    map: Vec<u32>,
-    uvs: Vec<f32>,
-    matrices: Vec<f32>,
-    lod_counts: [u32; 4],
+pub(crate) struct OutputBuffers {
+    pub(crate) vertices: Vec<f32>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) edges: Vec<u32>,
+    pub(crate) normals: Vec<f32>,
+    pub(crate) map: Vec<u32>,
+    pub(crate) uvs: Vec<f32>,
+    pub(crate) matrices: Vec<f32>,
+    pub(crate) lod_counts: [u32; 4],
+    pub(crate) uv_metrics: [f64; 16],
 }
 
 struct SyncBuffers(UnsafeCell<OutputBuffers>);
@@ -58,15 +61,16 @@ static BUFFERS: SyncBuffers = SyncBuffers(UnsafeCell::new(OutputBuffers {
     uvs: Vec::new(),
     matrices: Vec::new(),
     lod_counts: [0; 4],
+    uv_metrics: [0.0; 16],
 }));
 
 #[inline(always)]
-fn get_buffers_mut() -> &'static mut OutputBuffers {
+pub(crate) fn get_buffers_mut() -> &'static mut OutputBuffers {
     unsafe { &mut *BUFFERS.0.get() }
 }
 
 #[inline(always)]
-fn get_buffers() -> &'static OutputBuffers {
+pub(crate) fn get_buffers() -> &'static OutputBuffers {
     unsafe { &*BUFFERS.0.get() }
 }
 
@@ -2002,5 +2006,185 @@ mod tests {
         let counts = unsafe { slice::from_raw_parts(mesh_kernel_get_out_lod_counts_ptr(), 4) };
         assert_eq!(counts[0] + counts[1] + counts[2], vis);
         assert_eq!(vis + counts[3], spawned);
+    }
+
+    #[test]
+    fn test_uv_diagnose_flipped_and_stretch() {
+        let _guard = KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Two unit-square triangles (1 island): tri 0 normal winding, tri 1 flipped UV winding
+        let pos: [f32; 12] = [
+            0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 0.0,
+        ];
+        let uvs: [f32; 8] = [
+            0.0, 0.0,
+            1.0, 0.0,
+            1.0, 1.0,
+            0.0, 1.0,
+        ];
+        // tri 0: 0,1,2 (+area); tri 1: 0,3,2 (flipped UV area < 0)
+        let idx: [u32; 6] = [0, 1, 2, 0, 3, 2];
+        let ok = uv_ops::mesh_kernel_uv_diagnose(
+            pos.as_ptr(),
+            pos.len(),
+            uvs.as_ptr(),
+            uvs.len(),
+            idx.as_ptr(),
+            idx.len(),
+            1024.0,
+        );
+        assert_eq!(ok, 1);
+        let m = unsafe { slice::from_raw_parts(uv_ops::mesh_kernel_get_out_uv_metrics_ptr(), 16) };
+        assert_eq!(m[0] as u32, 2); // triangle_count
+        assert_eq!(m[1] as u32, 1); // islands
+        assert_eq!(m[2] as u32, 1); // flipped_triangles
+        assert_eq!(m[3] as u32, 0); // out_of_bounds_count
+        assert!((m[8] - 1.0).abs() < 1e-5, "utilization={}", m[8]);
+        assert!(m[9] < 1e-4, "angle_stretch_mean={}", m[9]);
+        assert!(m[11] < 1e-4, "area_stretch_mean={}", m[11]);
+        assert!((m[13] - 1024.0).abs() < 1e-2, "texel_density_mean={}", m[13]);
+    }
+
+    #[test]
+    fn test_uv_lscm_island_planar_grid() {
+        let _guard = KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 2x2 unit planar quad (4 verts, 2 tris), pin verts 0 and 2
+        let pos: [f32; 12] = [
+            0.0, 0.0, 0.0,
+            2.0, 0.0, 0.0,
+            2.0, 2.0, 0.0,
+            0.0, 2.0, 0.0,
+        ];
+        let tris: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let pin_flags: [u8; 4] = [1, 0, 1, 0];
+        let pin_uvs: [f32; 8] = [
+            0.0, 0.0,
+            0.0, 0.0,
+            1.0, 1.0,
+            0.0, 0.0,
+        ];
+        let ok = uv_ops::mesh_kernel_uv_lscm_island(
+            pos.as_ptr(),
+            4,
+            tris.as_ptr(),
+            2,
+            pin_flags.as_ptr(),
+            pin_uvs.as_ptr(),
+            1,
+        );
+        assert_eq!(ok, 1);
+        assert_eq!(mesh_kernel_get_out_uvs_len(), 8);
+        let out = unsafe { slice::from_raw_parts(mesh_kernel_get_out_uvs_ptr(), 8) };
+        assert!((out[2] - 1.0).abs() < 1e-4 && out[3].abs() < 1e-4, "v1=({}, {})", out[2], out[3]);
+        assert!(out[6].abs() < 1e-4 && (out[7] - 1.0).abs() < 1e-4, "v3=({}, {})", out[6], out[7]);
+    }
+
+    #[test]
+    fn test_uv_pack_two_islands_with_average_scale() {
+        let _guard = KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Two disjoint triangles of equal 3D size, island 1 has 10x smaller UV -> averageScale equalizes them
+        let pos: [f32; 18] = [
+            0.0, 0.0, 0.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,
+            5.0, 0.0, 0.0,  6.0, 0.0, 0.0,  5.0, 1.0, 0.0,
+        ];
+        let uvs: [f32; 12] = [
+            0.0, 0.0,  1.0, 0.0,  0.0, 1.0,
+            0.0, 0.0,  0.1, 0.0,  0.0, 0.1,
+        ];
+        let islands = uv_ops::mesh_kernel_uv_pack(
+            pos.as_ptr(),
+            pos.len(),
+            uvs.as_ptr(),
+            uvs.len(),
+            std::ptr::null(),
+            0,
+            0.02,
+            3, // rotate | average_scale
+        );
+        assert_eq!(islands, 2);
+        let out = unsafe { slice::from_raw_parts(mesh_kernel_get_out_uvs_ptr(), 12) };
+        for &coord in out {
+            assert!(coord.is_finite() && coord >= -1e-5 && coord <= 1.0 + 1e-5, "coord={}", coord);
+        }
+        let a0 = ((out[2] - out[0]) * (out[5] - out[1]) - (out[4] - out[0]) * (out[3] - out[1])).abs();
+        let a1 = ((out[8] - out[6]) * (out[11] - out[7]) - (out[10] - out[6]) * (out[9] - out[7])).abs();
+        assert!((a0 - a1).abs() < 1e-3, "averageScale mismatch: a0={}, a1={}", a0, a1);
+    }
+
+    #[test]
+    fn test_spatial_face_selection_box_sphere_normal() {
+        let _guard = KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Tri 0 faces +Z near origin; Tri 1 faces +Y near (10, 0, 0): (1,0,0) x (0,0,-1) = (0,+1,0)
+        let pos: [f32; 18] = [
+            0.0, 0.0, 0.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,
+            10.0, 0.0, 0.0, 11.0, 0.0, 0.0, 10.0, 0.0, -1.0,
+        ];
+        let box_params: [f32; 6] = [-1.0, -1.0, -1.0, 2.0, 2.0, 2.0];
+        assert_eq!(
+            spatial_select::mesh_kernel_select_faces_spatial(
+                pos.as_ptr(), pos.len(), std::ptr::null(), 0, 0, box_params.as_ptr(), box_params.len()
+            ),
+            1
+        );
+        let out_box = unsafe { slice::from_raw_parts(mesh_kernel_get_out_map_ptr(), mesh_kernel_get_out_map_len()) };
+        assert_eq!(out_box, &[0]);
+
+        let norm_params: [f32; 5] = [0.0, 1.0, 0.0, 0.9, 1.0];
+        assert_eq!(
+            spatial_select::mesh_kernel_select_faces_spatial(
+                pos.as_ptr(), pos.len(), std::ptr::null(), 0, 2, norm_params.as_ptr(), norm_params.len()
+            ),
+            1
+        );
+        let out_norm = unsafe { slice::from_raw_parts(mesh_kernel_get_out_map_ptr(), mesh_kernel_get_out_map_len()) };
+        assert_eq!(out_norm, &[1]);
+
+        // Negative controls: negative radius, NaN normal, inverted box must return 0 safely
+        let bad_sphere: [f32; 4] = [0.0, 0.0, 0.0, -5.0];
+        assert_eq!(
+            spatial_select::mesh_kernel_select_faces_spatial(
+                pos.as_ptr(), pos.len(), std::ptr::null(), 0, 1, bad_sphere.as_ptr(), bad_sphere.len()
+            ),
+            0
+        );
+        let bad_norm: [f32; 5] = [f32::NAN, 1.0, 0.0, 0.9, 1.0];
+        assert_eq!(
+            spatial_select::mesh_kernel_select_faces_spatial(
+                pos.as_ptr(), pos.len(), std::ptr::null(), 0, 2, bad_norm.as_ptr(), bad_norm.len()
+            ),
+            0
+        );
+        let bad_box: [f32; 6] = [5.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        assert_eq!(
+            spatial_select::mesh_kernel_select_faces_spatial(
+                pos.as_ptr(), pos.len(), std::ptr::null(), 0, 0, bad_box.as_ptr(), bad_box.len()
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn test_uv_lscm_bounds_and_nonfinite_rejection() {
+        let _guard = KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // All vertices pinned (free_count == 0) with out-of-bounds triangle index must return 0, never trap
+        let pos: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let bad_tris: [u32; 3] = [0, 1, 99];
+        let all_pinned: [u8; 3] = [1, 1, 1];
+        let pin_uvs: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            uv_ops::mesh_kernel_uv_lscm_island(
+                pos.as_ptr(), 3, bad_tris.as_ptr(), 1, all_pinned.as_ptr(), pin_uvs.as_ptr(), 0
+            ),
+            0
+        );
+        // Infinite texture_res must return 0 in uv_diagnose
+        assert_eq!(
+            uv_ops::mesh_kernel_uv_diagnose(
+                pos.as_ptr(), pos.len(), pin_uvs.as_ptr(), pin_uvs.len(), std::ptr::null(), 0, f32::INFINITY
+            ),
+            0
+        );
     }
 }

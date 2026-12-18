@@ -52,6 +52,6 @@
   "ui.waitFor": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "util.hash": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "util.raycast": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
-  "uv.selectRegion": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
+  "uv.selectRegion": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "uv.transform": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 30000, "maxMs": 120000 }
 }

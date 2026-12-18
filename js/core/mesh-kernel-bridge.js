@@ -975,3 +975,285 @@ export function parseDccModelInWasm(format, dataBytes, auxBytes = null) {
     if (dataPtr) wasmExports.mesh_kernel_free(dataPtr, mainLen);
   }
 }
+
+function _asFloat32(arr) {
+  if (!arr) return null;
+  return arr instanceof Float32Array ? arr : new Float32Array(arr);
+}
+
+function _asUint32(arr) {
+  if (!arr) return null;
+  return arr instanceof Uint32Array ? arr : new Uint32Array(arr);
+}
+
+/**
+ * Single-pass fused SOTA UV diagnostics in Rust WASM.
+ * Returns null if WASM kernel or export is unavailable.
+ */
+export function diagnoseUVInWasm(positions, uvs, indices = null, textureResolution = 1024) {
+  if (!wasmExports || typeof wasmExports.mesh_kernel_uv_diagnose !== 'function') return null;
+  const posArr = _asFloat32(positions);
+  const uvArr = _asFloat32(uvs);
+  const idxArr = indices ? _asUint32(indices) : null;
+  if (!posArr || !uvArr || posArr.length < 9 || uvArr.length < 6) return null;
+
+  let posPtr = 0;
+  let uvPtr = 0;
+  let idxPtr = 0;
+  try {
+    posPtr = wasmExports.mesh_kernel_alloc(posArr.byteLength);
+    uvPtr = wasmExports.mesh_kernel_alloc(uvArr.byteLength);
+    if (!posPtr || !uvPtr) return null;
+    if (idxArr && idxArr.length >= 3) {
+      idxPtr = wasmExports.mesh_kernel_alloc(idxArr.byteLength);
+      if (!idxPtr) return null;
+    }
+
+    const memIn = wasmExports.memory.buffer;
+    new Float32Array(memIn, posPtr, posArr.length).set(posArr);
+    new Float32Array(memIn, uvPtr, uvArr.length).set(uvArr);
+    if (idxPtr && idxArr) {
+      new Uint32Array(memIn, idxPtr, idxArr.length).set(idxArr);
+    }
+
+    const ok = wasmExports.mesh_kernel_uv_diagnose(
+      posPtr,
+      posArr.length,
+      uvPtr,
+      uvArr.length,
+      idxPtr,
+      idxArr ? idxArr.length : 0,
+      Number(textureResolution) || 1024,
+    ) >>> 0;
+    if (!ok) return null;
+
+    const memOut = wasmExports.memory.buffer;
+    const metricsPtr = wasmExports.mesh_kernel_get_out_uv_metrics_ptr();
+    const m = new Float64Array(memOut, metricsPtr, 16);
+    return {
+      triangleCount: Math.round(m[0]),
+      islands: Math.round(m[1]),
+      flippedTriangles: Math.round(m[2]),
+      outOfBoundsCount: Math.round(m[3]),
+      bounds: { min: [m[4], m[5]], max: [m[6], m[7]] },
+      utilization: m[8],
+      angleStretch: { mean: m[9], max: m[10] },
+      areaStretch: { mean: m[11], max: m[12] },
+      texelDensity: {
+        textureResolution: Math.max(1, Number(textureResolution) || 1024),
+        meanPxPerUnit: m[13],
+        minPxPerUnit: m[14],
+        maxPxPerUnit: m[15],
+      },
+      accelBackend: 'rust-wasm',
+    };
+  } finally {
+    if (idxPtr && idxArr) wasmExports.mesh_kernel_free(idxPtr, idxArr.byteLength);
+    if (uvPtr) wasmExports.mesh_kernel_free(uvPtr, uvArr.byteLength);
+    if (posPtr) wasmExports.mesh_kernel_free(posPtr, posArr.byteLength);
+  }
+}
+
+/**
+ * Solves a single LSCM island in Rust WASM (CSR normal equations + Jacobi-PCG f64).
+ */
+export function solveLSCMIslandInWasm(positions3d, flatTris, pinFlags, pinUvs, usedUserPins = false) {
+  if (!wasmExports || typeof wasmExports.mesh_kernel_uv_lscm_island !== 'function') return null;
+  const posArr = _asFloat32(positions3d);
+  const triArr = _asUint32(flatTris);
+  const flagArr = pinFlags ? (pinFlags instanceof Uint8Array ? pinFlags : new Uint8Array(pinFlags)) : null;
+  const pinUvArr = _asFloat32(pinUvs);
+  if (!posArr || !triArr || !flagArr || !pinUvArr) return null;
+  const vCount = Math.floor(posArr.length / 3);
+  const triCount = Math.floor(triArr.length / 3);
+  if (vCount === 0 || triCount === 0 || flagArr.length !== vCount || pinUvArr.length !== vCount * 2) {
+    return null;
+  }
+
+  let posPtr = 0;
+  let triPtr = 0;
+  let flagPtr = 0;
+  let pinUvPtr = 0;
+  try {
+    posPtr = wasmExports.mesh_kernel_alloc(posArr.byteLength);
+    triPtr = wasmExports.mesh_kernel_alloc(triArr.byteLength);
+    flagPtr = wasmExports.mesh_kernel_alloc(flagArr.byteLength);
+    pinUvPtr = wasmExports.mesh_kernel_alloc(pinUvArr.byteLength);
+    if (!posPtr || !triPtr || !flagPtr || !pinUvPtr) return null;
+
+    const memIn = wasmExports.memory.buffer;
+    new Float32Array(memIn, posPtr, posArr.length).set(posArr);
+    new Uint32Array(memIn, triPtr, triArr.length).set(triArr);
+    new Uint8Array(memIn, flagPtr, flagArr.length).set(flagArr);
+    new Float32Array(memIn, pinUvPtr, pinUvArr.length).set(pinUvArr);
+
+    const ok = wasmExports.mesh_kernel_uv_lscm_island(
+      posPtr,
+      vCount,
+      triPtr,
+      triCount,
+      flagPtr,
+      pinUvPtr,
+      usedUserPins ? 1 : 0,
+    ) >>> 0;
+    if (!ok) return null;
+
+    const memOut = wasmExports.memory.buffer;
+    const outLen = wasmExports.mesh_kernel_get_out_uvs_len();
+    if (outLen !== vCount * 2) return null;
+    const raw = new Float32Array(memOut, wasmExports.mesh_kernel_get_out_uvs_ptr(), outLen);
+    const u = new Float64Array(vCount);
+    const v = new Float64Array(vCount);
+    for (let i = 0; i < vCount; i++) {
+      u[i] = raw[i * 2];
+      v[i] = raw[i * 2 + 1];
+    }
+    return { u, v, usedUserPins: Boolean(usedUserPins), accelBackend: 'rust-wasm' };
+  } finally {
+    if (pinUvPtr) wasmExports.mesh_kernel_free(pinUvPtr, pinUvArr.byteLength);
+    if (flagPtr) wasmExports.mesh_kernel_free(flagPtr, flagArr.byteLength);
+    if (triPtr) wasmExports.mesh_kernel_free(triPtr, triArr.byteLength);
+    if (posPtr) wasmExports.mesh_kernel_free(posPtr, posArr.byteLength);
+  }
+}
+
+/**
+ * High-speed UV island packing + optional texel-density equalization in Rust WASM.
+ */
+export function packUVsInWasm(positions, uvs, indices = null, { margin = 0.02, rotate = true, averageScale = false } = {}) {
+  if (!wasmExports || typeof wasmExports.mesh_kernel_uv_pack !== 'function') return null;
+  const posArr = _asFloat32(positions);
+  const uvArr = _asFloat32(uvs);
+  const idxArr = indices ? _asUint32(indices) : null;
+  if (!posArr || !uvArr || posArr.length < 9 || uvArr.length < 6) return null;
+
+  let posPtr = 0;
+  let uvPtr = 0;
+  let idxPtr = 0;
+  try {
+    posPtr = wasmExports.mesh_kernel_alloc(posArr.byteLength);
+    uvPtr = wasmExports.mesh_kernel_alloc(uvArr.byteLength);
+    if (!posPtr || !uvPtr) return null;
+    if (idxArr && idxArr.length >= 3) {
+      idxPtr = wasmExports.mesh_kernel_alloc(idxArr.byteLength);
+      if (!idxPtr) return null;
+    }
+
+    const memIn = wasmExports.memory.buffer;
+    new Float32Array(memIn, posPtr, posArr.length).set(posArr);
+    new Float32Array(memIn, uvPtr, uvArr.length).set(uvArr);
+    if (idxPtr && idxArr) {
+      new Uint32Array(memIn, idxPtr, idxArr.length).set(idxArr);
+    }
+
+    const flags = (rotate ? 1 : 0) | (averageScale ? 2 : 0);
+    const islands = wasmExports.mesh_kernel_uv_pack(
+      posPtr,
+      posArr.length,
+      uvPtr,
+      uvArr.length,
+      idxPtr,
+      idxArr ? idxArr.length : 0,
+      Number(margin) || 0,
+      flags,
+    ) >>> 0;
+    if (!islands) return null;
+
+    const memOut = wasmExports.memory.buffer;
+    const outLen = wasmExports.mesh_kernel_get_out_uvs_len();
+    const packedUvs = new Float32Array(memOut, wasmExports.mesh_kernel_get_out_uvs_ptr(), outLen).slice();
+    const m = new Float64Array(memOut, wasmExports.mesh_kernel_get_out_uv_metrics_ptr(), 1);
+    return {
+      uvs: packedUvs,
+      charts: islands,
+      packingScale: m[0],
+      margin,
+      rotate: Boolean(rotate),
+      averageScale: Boolean(averageScale),
+      accelBackend: 'rust-wasm',
+    };
+  } finally {
+    if (idxPtr && idxArr) wasmExports.mesh_kernel_free(idxPtr, idxArr.byteLength);
+    if (uvPtr) wasmExports.mesh_kernel_free(uvPtr, uvArr.byteLength);
+    if (posPtr) wasmExports.mesh_kernel_free(posPtr, posArr.byteLength);
+  }
+}
+
+/**
+ * High-speed spatial/normal triangle face selection in Rust WASM.
+ * @param {Float32Array} positions
+ * @param {Uint32Array|Uint16Array|null} indices
+ * @param {{ mode: 'box'|'sphere'|'normal', min?: number[], max?: number[], center?: number[], radius?: number, normal?: number[], cosLimit?: number, handedness?: number }} descriptor
+ * @returns {number[]|null}
+ */
+export function selectFacesSpatialInWasm(positions, indices = null, descriptor = {}) {
+  if (!wasmExports || typeof wasmExports.mesh_kernel_select_faces_spatial !== 'function') return null;
+  const posArr = _asFloat32(positions);
+  const idxArr = indices ? _asUint32(indices) : null;
+  if (!posArr || posArr.length < 9) return null;
+
+  let modeId = -1;
+  let params;
+  if (descriptor.mode === 'box' && Array.isArray(descriptor.min) && Array.isArray(descriptor.max)) {
+    modeId = 0;
+    params = new Float32Array([
+      descriptor.min[0], descriptor.min[1], descriptor.min[2],
+      descriptor.max[0], descriptor.max[1], descriptor.max[2],
+    ]);
+  } else if (descriptor.mode === 'sphere' && Array.isArray(descriptor.center)) {
+    modeId = 1;
+    params = new Float32Array([
+      descriptor.center[0], descriptor.center[1], descriptor.center[2],
+      Number(descriptor.radius) || 0,
+    ]);
+  } else if (descriptor.mode === 'normal' && Array.isArray(descriptor.normal)) {
+    modeId = 2;
+    params = new Float32Array([
+      descriptor.normal[0], descriptor.normal[1], descriptor.normal[2],
+      Number.isFinite(descriptor.cosLimit) ? descriptor.cosLimit : Math.cos(Math.PI / 6),
+      descriptor.handedness < 0 ? -1 : 1,
+    ]);
+  } else {
+    return null;
+  }
+
+  let posPtr = 0;
+  let idxPtr = 0;
+  let paramsPtr = 0;
+  try {
+    posPtr = wasmExports.mesh_kernel_alloc(posArr.byteLength);
+    paramsPtr = wasmExports.mesh_kernel_alloc(params.byteLength);
+    if (!posPtr || !paramsPtr) return null;
+    if (idxArr && idxArr.length >= 3) {
+      idxPtr = wasmExports.mesh_kernel_alloc(idxArr.byteLength);
+      if (!idxPtr) return null;
+    }
+
+    const memIn = wasmExports.memory.buffer;
+    new Float32Array(memIn, posPtr, posArr.length).set(posArr);
+    new Float32Array(memIn, paramsPtr, params.length).set(params);
+    if (idxPtr && idxArr) {
+      new Uint32Array(memIn, idxPtr, idxArr.length).set(idxArr);
+    }
+
+    const ok = wasmExports.mesh_kernel_select_faces_spatial(
+      posPtr,
+      posArr.length,
+      idxPtr,
+      idxArr ? idxArr.length : 0,
+      modeId,
+      paramsPtr,
+      params.length,
+    ) >>> 0;
+    if (!ok) return null;
+
+    const memOut = wasmExports.memory.buffer;
+    const len = wasmExports.mesh_kernel_get_out_map_len();
+    if (len === 0) return [];
+    return Array.from(new Uint32Array(memOut, wasmExports.mesh_kernel_get_out_map_ptr(), len));
+  } finally {
+    if (paramsPtr) wasmExports.mesh_kernel_free(paramsPtr, params.byteLength);
+    if (idxPtr && idxArr) wasmExports.mesh_kernel_free(idxPtr, idxArr.byteLength);
+    if (posPtr) wasmExports.mesh_kernel_free(posPtr, posArr.byteLength);
+  }
+}
