@@ -3880,33 +3880,60 @@ export class RapidStudio {
           if (e.data && e.data.size > 0) chunks.push(e.data);
         };
         let started = false;
+        let recorderError = null;
         recorder.onstart = () => { started = true; };
         const donePromise = new Promise((resolve, reject) => {
-          recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
+          recorder.onerror = (e) => {
+            recorderError = e.error || new Error('MediaRecorder error');
+            reject(recorderError);
+          };
           recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
         });
         donePromise.catch(() => {}); // May reject during startup, before the final await.
         recorder.start(100);
-        // Some browsers defer onstart until the first captured frame. Request it
-        // before advancing the scene clock. Repaint pixels without replaying onFrame.
-        const primeDeadline = performance.now() + 3000;
+        // Some browsers defer onstart until the first captured frame. Force a real
+        // backing-store pixel write BEFORE requestFrame() (without replaying onFrame
+        // or reading back glCanvas) and pump a compositor frame while engine is stopped.
+        const primeDeadline = performance.now() + 10000;
         const repaint = () => {
-          videoTrack?.requestFrame?.();
-          compCtx.save();
-          compCtx.globalCompositeOperation = 'copy';
-          compCtx.drawImage(compCanvas, 0, 0);
-          compCtx.restore();
+          try {
+            const snap = compCtx.getImageData(0, 0, width, height);
+            compCtx.putImageData(snap, 0, 0);
+          } catch (_) {
+            compCtx.save();
+            compCtx.globalCompositeOperation = 'copy';
+            compCtx.drawImage(compCanvas, 0, 0);
+            compCtx.restore();
+          }
+          try { videoTrack?.requestFrame?.(); } catch (_) {}
         };
+        const waitPrimeTick = () => new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const timer = setTimeout(finish, 24);
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              clearTimeout(timer);
+              finish();
+            });
+          }
+        });
         let nextPrime = 0;
         while (!started && recorder.state === 'recording') {
           checkAbort();
+          if (recorderError) throw recorderError;
           if (performance.now() >= primeDeadline) throw new Error('MediaRecorder failed to start capture');
           if (performance.now() >= nextPrime) {
             repaint();
-            nextPrime = performance.now() + 250;
+            nextPrime = performance.now() + 150;
           }
-          await new Promise((resolve) => setTimeout(resolve, 16));
+          await waitPrimeTick();
         }
+        if (recorderError) throw recorderError;
         const frameIntervalMs = Math.max(16, Math.round(1000 / safeFps));
         for (let i = 0; i < totalFrames; i++) {
           checkAbort();
@@ -3918,7 +3945,7 @@ export class RapidStudio {
           frameCount += 1;
           await new Promise((r) => setTimeout(r, frameIntervalMs));
         }
-        const flushDeadline = performance.now() + 2000;
+        const flushDeadline = performance.now() + 5000;
         while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline && !signal?.aborted) {
           repaint();
           await new Promise((r) => setTimeout(r, 60));
