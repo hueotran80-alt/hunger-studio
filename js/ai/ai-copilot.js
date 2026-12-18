@@ -32,6 +32,7 @@ import { studio } from '../scripting/rapid-api.js';
 import { prefabLibrary } from '../scripting/prefab-library.js';
 import { buildSceneDigest, formatSceneDigestForPrompt, stripThinkingTags } from './scene-digest.js';
 import { escapeHtml } from '../core/escape-html.js';
+import { undoAgentTurnTrace } from './agent-orchestrator.js';
 import {
   AI_PROVIDER_CATALOG,
   LEGACY_STORAGE_KEYS,
@@ -2552,6 +2553,37 @@ export class AICopilot {
     return { ok: false, error: 'AI Copilot input unavailable', explanation: null, code: null };
   }
 
+  /**
+   * Reverts every scene transaction committed by the most recent structured Agent turn.
+   * Fails closed while generating, when autoRunCode=false (read-only), or when already undone.
+   */
+  async undoLastAgentTurn() {
+    if (this._undoingAgentTurn) {
+      return { ok: false, code: 'E_BUSY', error: 'Đang thực hiện hoàn tác lượt Agent trước đó.', undoneSteps: 0 };
+    }
+    const trace = this._lastAgentTurnTrace || null;
+    const execPolicy = resolveCopilotExecutionPolicy(this);
+    const orchestrator = this.__agentToolBridge?.orchestrator || null;
+    this._undoingAgentTurn = true;
+    try {
+      const res = orchestrator
+        ? await orchestrator.undoTurn(trace)
+        : await undoAgentTurnTrace({
+            trace,
+            commandRegistry: typeof window !== 'undefined' ? window.commandRegistry || null : null,
+            agent: typeof window !== 'undefined' ? window.agent || null : null,
+            execPolicy,
+            isGenerating: Boolean(this.isGenerating),
+          });
+      if (res.ok) {
+        this._lastAgentTurnTrace = null;
+      }
+      return res;
+    } finally {
+      this._undoingAgentTurn = false;
+    }
+  }
+
   async handleUserSubmit() {
     const rawPrompt = this.textarea.value.trim();
     const currentImages = [...this.attachedImages];
@@ -2562,6 +2594,9 @@ export class AICopilot {
     if (!turn) {
       return { ok: false, error: 'Empty prompt or generation already in progress', explanation: null, code: null };
     }
+    // Invalidate any prior turn's undo trace as soon as a new turn is admitted
+    // so subsequent code-gen, mixed, fallback, or aborted turns never leave a stale trace.
+    this._lastAgentTurnTrace = null;
     const buildAbortedReturn = (err = null) => {
       const committedTxIds = Array.isArray(err?.committedTxIds)
         ? err.committedTxIds.map((id) => String(id)).filter(Boolean)
@@ -2985,6 +3020,7 @@ export class AICopilot {
           code: null,
         });
         this._updateContextBadge();
+        this._lastAgentTurnTrace = result.turnTrace || null;
         return {
           ok: true,
           explanation: result.explanation,
@@ -2992,6 +3028,8 @@ export class AICopilot {
           executed: false,
           executionStatus: 'not_executed',
           toolCommitId: result.toolCommitId,
+          ...(Array.isArray(result.committedTxIds) && result.committedTxIds.length ? { committedTxIds: result.committedTxIds } : {}),
+          ...(result.turnTrace ? { turnTrace: result.turnTrace } : {}),
         };
       }
 

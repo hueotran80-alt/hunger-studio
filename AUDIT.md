@@ -36,7 +36,7 @@
 
 - **Ngày cập nhật:** `18/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
-- **Giai đoạn hiện hành:** Track 4.3.2 đã qua nghiệm thu độc lập (APPROVED) trên nhánh `feat/track432-execution-policy` từ `d82fa57` (Draft PR #20). Sẵn sàng commit/push chạy CI.
+- **Giai đoạn hiện hành:** Đã merge sạch PR `#16..#21` vào `main` (`2653580`). Track 4.3.3 (Minimal Working Agent Vertical Slice: `object.create`/`object.transform`, `CommandRegistry` routing, top-level `undo`/`redo`, observation compression, turn-level undo) đã qua nghiệm thu độc lập vòng 2 (`APPROVED`, `6/6` SLICE, `16/16` mutations) trên nhánh `feat/track433-agent-vertical-slice`.
 - **Track 4.3.1C Checkpoint (`18/12/2026` — Draft PR #19):**
   - `Last Verified SHA` — `5ca8b0153875a8fe92e2d4f206b290562717bd4d`.
   - `Last Green CI` — [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4.

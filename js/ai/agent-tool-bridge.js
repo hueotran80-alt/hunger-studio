@@ -32,6 +32,8 @@ import {
   isToolAllowedUnderPolicy,
   filterCatalogForExecutionPolicy,
 } from './execution-policy.js';
+import { serializeToolObservation, buildAgentTurnTrace } from './agent-observation.js';
+import { createAgentOrchestrator } from './agent-orchestrator.js';
 
 export const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete']);
 export const TOOL_RESULT_PREFIX = 'TOOL_RESULT';
@@ -39,31 +41,7 @@ const DEFAULT_MAX_ARGS_BYTES = 200_000;
 const MAX_TOOL_RESULT_CHARS = 8000;
 
 function serializeToolResult(result) {
-  const payload = {
-    tool: result.tool,
-    ok: result.ok,
-    data: result.data ?? null,
-    error: result.error ?? null,
-  };
-  let json = '';
-  try {
-    json = JSON.stringify(payload);
-  } catch (_) {
-    json = JSON.stringify({ tool: result.tool, ok: result.ok, data: String(result.data ?? ''), error: result.error ?? null });
-  }
-  if (json.length <= MAX_TOOL_RESULT_CHARS) return json;
-  const previewLen = Math.max(256, MAX_TOOL_RESULT_CHARS - 350);
-  const rawData = typeof result.data === 'string' ? result.data : (() => { try { return JSON.stringify(result.data); } catch (_) { return String(result.data); } })();
-  return JSON.stringify({
-    tool: result.tool,
-    ok: result.ok,
-    data: {
-      truncated: true,
-      originalChars: rawData.length,
-      preview: rawData.slice(0, previewLen),
-    },
-    error: result.error ?? null,
-  });
+  return serializeToolObservation(result, { maxChars: MAX_TOOL_RESULT_CHARS });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -465,11 +443,19 @@ export function createAgentExecutor(agent, options = {}) {
   const approve = typeof options.approve === 'function' ? options.approve : null;
   const onConfirmedDestructive = typeof options.onConfirmedDestructive === 'function' ? options.onConfirmedDestructive : null;
 
+  const FORBIDDEN_SEGMENTS = new Set(['prototype', 'constructor', '__proto__']);
   const resolve = (toolId) => {
-    const parts = String(toolId || '').split('.');
-    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-    const namespace = agent ? agent[parts[0]] : null;
-    const fn = namespace ? namespace[parts[1]] : null;
+    const clean = String(toolId || '').trim();
+    if (!clean) return null;
+    const parts = clean.split('.');
+    if (parts.some((p) => !p || FORBIDDEN_SEGMENTS.has(p))) return null;
+    if (parts.length === 1) {
+      const fn = agent && Object.hasOwn(agent, parts[0]) ? agent[parts[0]] : null;
+      return typeof fn === 'function' ? fn : null;
+    }
+    if (parts.length !== 2) return null;
+    const namespace = agent && Object.hasOwn(agent, parts[0]) ? agent[parts[0]] : null;
+    const fn = namespace && Object.hasOwn(namespace, parts[1]) ? namespace[parts[1]] : null;
     return typeof fn === 'function' ? fn : null;
   };
 
@@ -644,6 +630,8 @@ export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
   ];
   if (catalog?.readOnly) {
     lines.push('- [READ-ONLY MODE] autoRunCode is disabled: ONLY read-only inspection tools are allowed; scene writes, deletions, exports, and code execution are forbidden.');
+  } else if (catalog?.defs instanceof Map && catalog.defs.has('object.create')) {
+    lines.push('- Prefer structured JSON tools (`object.create`, `object.transform`, `material.set`, `scene.rename`, `camera.frame`, `undo`) for standard scene edits. Use a ```javascript``` block ONLY when complex procedural geometry is required. NEVER claim scene changes without a tool call or code block.');
   } else {
     lines.push('- To CREATE, EDIT, or CLEAR objects (`studio.addCube`, `studio.clearScene()`), prefer replying with ONE ```javascript``` block instead of JSON tools. NEVER say "Đã thêm/xoá" without a ```javascript``` block or JSON tool call.');
   }
@@ -868,7 +856,20 @@ export async function installToolCalling(copilot, options = {}) {
     allowExec: false,
     exclude: [...(options.exclude || []), 'exec']
   });
-  const executor = options.executor || createAgentExecutor(agent, { ...options, defs: catalog.defs });
+  const commandRegistry = options.commandRegistry || null;
+  const orchestrator = (!options.executor && commandRegistry && typeof commandRegistry.invokeTool === 'function')
+    ? createAgentOrchestrator({
+        copilot,
+        commandRegistry,
+        agent,
+        defs: catalog.defs,
+        timeoutMs: options.timeoutMs,
+        maxArgBytes: options.maxArgBytes,
+        approve: options.approve,
+        onConfirmedDestructive: options.onConfirmedDestructive,
+      })
+    : null;
+  const executor = options.executor || orchestrator?.executor || createAgentExecutor(agent, { ...options, defs: catalog.defs });
   const maxSteps = Number.isFinite(options.maxSteps) ? options.maxSteps : 6;
   const transport = typeof options.transport === 'function' ? options.transport : createBridgeStreamTransport(copilot, options);
 
@@ -915,6 +916,7 @@ export async function installToolCalling(copilot, options = {}) {
         }
       : undefined;
 
+    const undoDepthBefore = orchestrator ? orchestrator.captureUndoDepth() : null;
     const loop = await runToolLoop({
       chat: (messages, stepOpts) => transport(messages, lockedProvider, turnPlan, { ...stepOpts, signal, turn }),
       messages: baseMessages,
@@ -945,12 +947,32 @@ export async function installToolCalling(copilot, options = {}) {
     const parsed = typeof copilot._parseLLMResponse === 'function'
       ? copilot._parseLLMResponse(loop.text)
       : { explanation: stripThinkingTags(loop.text), code: null };
+    const committedTxIds = loop.observations
+      .filter((obs) => obs.ok === true && obs.committedTxId)
+      .map((obs) => String(obs.committedTxId));
+    const turnTrace = orchestrator
+      ? orchestrator.finalizeTurnTrace({
+          steps: loop.steps,
+          toolCalls: loop.toolCalls,
+          observations: loop.observations,
+          undoDepthBefore,
+          execPolicy,
+        })
+      : buildAgentTurnTrace({
+          steps: loop.steps,
+          toolCalls: loop.toolCalls,
+          observations: loop.observations,
+          execPolicy,
+          routedViaRegistry: Boolean(executor?.routedViaRegistry),
+        });
     return {
       ...parsed,
       _usedProvider: lockedProvider,
       _usedModel: turnPlan?.model || (typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(lockedProvider) : undefined),
       _toolCallsCount: loop.toolCalls.length,
-      toolCommitId: loop.observations.find(obs => obs.ok === true && obs.committedTxId)?.committedTxId,
+      toolCommitId: committedTxIds[0],
+      committedTxIds,
+      turnTrace,
       toolCalls: loop.toolCalls
     };
   };
@@ -960,13 +982,15 @@ export async function installToolCalling(copilot, options = {}) {
     ids: catalog.ids,
     policy: 'copilot-scene-only',
     execBlocked: true,
+    routedViaRegistry: Boolean(orchestrator || executor?.routedViaRegistry),
+    orchestrator,
     catalog,
     uninstall() {
       copilot._callProxyAPI = original;
       delete copilot.__agentToolBridge;
     }
   };
-  copilot.__agentToolBridge = { handle, original };
+  copilot.__agentToolBridge = { handle, original, orchestrator };
   return handle;
 }
 
