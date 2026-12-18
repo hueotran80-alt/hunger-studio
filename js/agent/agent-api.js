@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { AgentError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
+import { acquireSceneWriteLease, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSync } from '../core/mutation-guard.js';
 import { AgentUI } from './agent-ui.js';
 import { AgentManifest, SHORTCUTS } from './agent-manifest.js';
 import { createAssetTools } from './agent-assets.js';
@@ -151,6 +152,7 @@ export async function createAgent(app) {
         readOnly: Boolean(trustedExec?.readOnly),
         signal: trustedExec ? trustedExec.signal : (mutOpts.signal ?? null),
         ownerToken: trustedExec ? trustedExec.ownerToken : (mutOpts.ownerToken ?? null),
+        sessionToken: trustedExec ? trustedExec.sessionToken : (mutOpts.sessionToken ?? null),
         guard: trustedExec ? trustedExec.guard : (mutOpts.guard ?? null),
         sceneEpoch: trustedExec ? trustedExec.sceneEpoch : (mutOpts.sceneEpoch ?? sm._sceneEpoch),
         onCommit,
@@ -159,24 +161,69 @@ export async function createAgent(app) {
     return Object.freeze(reqCtx);
   };
 
-  ctx.mutate = async (label, fn, { deep = false, txMode = null, readOnly = false, ownerToken = null, signal = null, guard = null, sceneEpoch = null, targetObjects = null, onCommit = null } = {}) => {
+  ctx.mutate = async (label, fn, { deep = false, txMode = null, readOnly = false, ownerToken = null, sessionToken = null, signal = null, guard = null, sceneEpoch = null, targetObjects = null, onCommit = null } = {}) => {
     if (readOnly === true || txMode === 'none') {
       throw new AgentError('E_PERMISSION', `readOnly context forbids mutating scene ("${label}").`);
     }
     if (signal?.aborted || guard?.isRevoked?.()) {
       throw abortErrorFromExecCtx({ signal, toolId: label });
     }
+    const rootTx = tx.stack[0] || null;
     const sameOwner = Boolean(ownerToken && tx.activeOwnerToken && ownerToken === tx.activeOwnerToken);
-    if (busy && !sameOwner) throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
+    const canJoinExplicit = Boolean(
+      !ownerToken
+      && !busy
+      && tx.open
+      && tx.activeOwnerToken
+      && (
+        (rootTx?.explicit === true && (!rootTx.sessionToken || rootTx.sessionToken === sessionToken))
+        || (tx._scopedOwnerToken && tx._scopedOwnerToken === tx.activeOwnerToken)
+      )
+    );
+    const effectiveOwner = ownerToken || (canJoinExplicit ? tx.activeOwnerToken : Symbol(label));
+    let leaseHandle = null;
+    if (!sameOwner) {
+      const leaseOpts = {
+        kind: 'agent',
+        label,
+        ownerToken: effectiveOwner,
+        signal,
+        waitUnwindingMs: 5000,
+        isUnwinding: () => Boolean(signal?.aborted || guard?.isRevoked?.()),
+      };
+      try {
+        const existingLease = getActiveSceneWriteLease(sm);
+        if (existingLease && existingLease.ownerToken !== effectiveOwner) {
+          if (!existingLease.isUnwinding()) {
+            throw new AgentError('E_TX_CONFLICT', `Another ${existingLease.kind} scene transaction currently holds the SceneManager.`, 'Await the previous call before starting another write.', label);
+          }
+          leaseHandle = await acquireSceneWriteLease(sm, leaseOpts);
+        } else {
+          leaseHandle = tryAcquireSceneWriteLeaseSync(sm, leaseOpts);
+        }
+      } catch (leaseErr) {
+        if (leaseErr instanceof AgentError) throw leaseErr;
+        if (leaseErr?.code === 'E_CANCELLED' || leaseErr?.code === 'E_TIMEOUT') {
+          throw new AgentError(leaseErr.code, leaseErr.message, '', label);
+        }
+        throw new AgentError('E_TX_CONFLICT', leaseErr?.message || 'Another scene transaction is running.', 'Await the previous call before starting another write.', label);
+      }
+    }
+    if (busy && !sameOwner) {
+      leaseHandle?.release?.();
+      throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
+    }
     const tookBusy = !busy;
     busy = true;
     try {
       const root = !tx.current;
-      const outcome = await tx.run(label, fn, { deep, txMode, readOnly, ownerToken, signal, guard, sceneEpoch, targetObjects });
+      const outcome = await tx.run(label, fn, { deep, txMode, readOnly, ownerToken: effectiveOwner, signal, guard, sceneEpoch, targetObjects });
       if (root && outcome.tx.committed) onCommit?.(outcome.tx.txId);
       return outcome.result;
+    } finally {
+      if (tookBusy) busy = false;
+      leaseHandle?.release?.();
     }
-    finally { if (tookBusy) busy = false; }
   };
   ctx.detach = object => {
     object.traverse(o => { if (o.userData.id && sm.objects.has(o.userData.id)) sm.objects.delete(o.userData.id); });

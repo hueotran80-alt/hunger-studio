@@ -8,6 +8,16 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **18/12/2026 — Review lại 4.3.1D trên nền `30e8e18`, đủ điều kiện đưa lên CI.** `node --import ./tests/three-resolve-hooks.mjs tests/test_track431d_turn_epoch.mjs` PASS 18/18, gate D PASS 32/32. Tiêm lại độc lập hai mutation rollback và mất quyền ghi sau timeout đều làm CONC-D-05e thất bại đúng lý do. Đã xác minh animation, hủy HTTP hop 2 và batch ngoài. Chờ CI của diff D.
+>
+> **Backlog P2 · CommandRegistry** — Khi handler tùy chỉnh cùng owner đang await trong transaction non-explicit không gắn session, lời gọi trực tiếp `agent.scene.rename` bên ngoài có thể mượn `_scopedOwnerToken` rồi bị rollback cùng handler. Bridge có owner riêng và explicit transaction gắn session đã chặn trong thử nghiệm. Nên truyền quyền ghi theo từng lời gọi và kiểm thử xen kẽ khi mở rộng handler.
+
+> **18/12/2026 — Chưa nghiệm thu 4.3.1D** trên working tree từ `30e8e18`. Sáu gate mutation qua 3 vòng tuần tự, mỗi vòng 282 ca. Suite D qua 17 probe nhưng bỏ lọt hai mutation độc lập về rollback và quyền ghi sau timeout. Đã tái hiện animation A ghi đè B sau Stop, mất mã giao dịch khi hủy request thứ hai và đóng nhầm batch khi có batch khác trên đỉnh stack.
+
+> 18/12/2026 — Notebook HUNGER Motion Denoiser v0.1 lưu ngoài repo trong Downloads. Không rà soát 4.3.1D.
+
+> **18/12/2026 — 4.3.1D, chỉ lập kế hoạch.** Nhánh local `feat/track431d-turn-epoch` từ #19 tại `30e8e18`, [CI 4/4](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50146137737). Baseline SSE 24/0 và chat 8/3. Phạm vi D gồm `CHAT-CONC-01b` và `CHAT-CONC-02`. Chờ review plan trước khi sửa code.
+
 > **18/12/2026 — Nghiệm thu lại Track 4.3.1C trên nhánh riêng từ `0c1fede`**. Đã đóng `AUD-HYG-01` sau [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4 tại `5ca8b01` trên [Draft PR #19](https://github.com/hueotran80-alt/hunger-studio/pull/19). Docker build sạch và runtime 17/17 PASS trên GitHub. Test video 3.9.2 chạy SwiftShader trên Linux và GPU thật ở local. Đã chặn dấu kết thúc có khoảng trắng, ẩn JSON tool dạng `name` và JSON vượt 64 KiB trong bản xem trước, xử lý khóa xuyên block trước khi lọc từng trường, cô lập callback cấu hình của ANT-12. Kiểm tra độc lập 42 điểm cắt × 5 dạng phản hồi × Local/Edge giảm từ 64 sai khác xuống 0/420.
 >
 > `REQUIRE_NO_SKIPS=1 npm run test:fast` PASS, 257/257 mutation (48 + 41 + 78 + 32 + 58), 16/16 probe C, 32/32 lượt theo chế độ. Chạy riêng `npm run test:track3:gpu` PASS, `npm run test:browser` 14/14 (206 checks), `test_track41_parity_e2e.mjs` 7/7, `npm run test:dist` 11/11, `test_track431a2_dist_worker_smoke.mjs` 3/3, Worker 19/19 và Python security 36/36 PASS. `docker build` dùng cache dependency và `verify_docker_runtime.mjs --skip-build` trên image mới PASS 17/17. Build không cache lỗi tải websockets qua pip. Chưa gọi API trả phí. PR riêng của C lấy nhánh `feat/track4-external-mcp` làm base.
@@ -22,7 +32,7 @@
 
 - **Ngày cập nhật:** `18/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
-- **Giai đoạn hiện hành:** Track 4.3.1C đã nghiệm thu trên Draft PR #19, base là nhánh của #17. Chưa merge.
+- **Giai đoạn hiện hành:** 4.3.1D đã qua review cục bộ trên nền Draft PR #19. Chờ CI, chưa merge.
 - **Track 4.3.1C Checkpoint (`18/12/2026` — Draft PR #19):**
   - `Last Verified SHA` — `5ca8b0153875a8fe92e2d4f206b290562717bd4d`.
   - `Last Green CI` — [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4.
@@ -95,7 +105,13 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
-> 18/12/2026 — Đóng `AUD-HYG-01` sau nghiệm thu C trên #19. P1 mở giảm một, tổng số đã đóng tăng một.
+> 18/12/2026 — Giữ nguyên bộ đếm sau kiểm chứng D cục bộ. Theo dõi trường hợp handler tùy chỉnh tại §0.
+
+> 18/12/2026 — Giữ nguyên bộ đếm khi review D. Chưa đóng thêm mục nào.
+
+> 18/12/2026 — Thử nghiệm Colab độc lập, giữ nguyên bộ đếm.
+
+> 18/12/2026 — Giữ nguyên bộ đếm sau C khi lập kế hoạch D. Đóng `AUD-HYG-01` sau nghiệm thu C trên #19. P1 mở giảm một, tổng số đã đóng tăng một.
 > 17/12/2026 — Tích hợp #18 vào #16 giữ nguyên bộ đếm của nhánh. Điều kiện phân phối và kiểm định tích hợp được theo dõi tại §0.
 
 

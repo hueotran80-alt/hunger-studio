@@ -47,10 +47,36 @@ class NonAbortingStop extends AICopilot {
   stopGeneration() {}
 }
 
-class OverlapNoGuard extends AICopilot {
-  stopGeneration() {
-    super.stopGeneration();
-    this.isGenerating = false;
+class LateFinallyClobbersActiveTurn extends AICopilot {
+  constructor(opts) {
+    super(opts);
+    // Single-cause fault: finishTurn ignores activeTurn ownership so late A resets B's isGenerating.
+    this._turnController.finishTurn = () => true;
+  }
+}
+
+class LateStaleTurnWritesAfterB extends AICopilot {
+  constructor(opts) {
+    super(opts);
+    // Single-cause fault: cancelled epoch-1 turn stays active and writes late A output after B settles.
+    const origBegin = this._turnController.beginTurn;
+    this._turnController.beginTurn = () => {
+      const turn = origBegin();
+      if (turn && turn.epoch === 1) {
+        turn.isActive = () => true;
+      }
+      return turn;
+    };
+  }
+  async _callProxyAPI(provider, prompt, images, hooks, callOpts) {
+    try {
+      return await super._callProxyAPI(provider, prompt, images, hooks, callOpts);
+    } catch (err) {
+      if (err?.code === 'E_ABORTED' && String(prompt).includes('Prompt_A')) {
+        return { explanation: 'A_LATE_AFTER_B', code: null };
+      }
+      throw err;
+    }
   }
 }
 
@@ -94,13 +120,13 @@ export function buildChatMutations() {
   copilot('M16', 'CHAT-MCP-01', NoDeltaCallback, 'FAIL', /^Client never received first SSE token via onTextDelta/);
   copilot('M17', 'CHAT-CONC-01a', NonAbortingStop, 'FAIL', /^Expected A aborted=true, got .*Late_NonCoop_A/,
     { conc01aLateTransport: true });
-  copilot('M17', 'CHAT-CONC-01b', WrongRejection, 'ERROR', /Wrong rejection for overlapping prompt/);
+  copilot('M17', 'CHAT-CONC-01b', WrongRejection, 'FAIL', /Wrong rejection for overlapping prompt/);
   for (const target of ['CHAT-CONC-01b', 'CHAT-CONC-02']) {
-    copilot('M17', target, FailedTurn, 'ERROR', /Expected aborted turn.*unexpected_cleanup_failure/);
+    copilot('M17', target, FailedTurn, 'FAIL', /Expected aborted turn.*unexpected_cleanup_failure/);
   }
-  copilot('M18', 'CHAT-CONC-02', OverlapNoGuard, 'ERROR',
-    /M18: A finally reset isGenerating.*A_LATE_DURING_B.*"signalBAbortedOnStop":false/, { conc02SettlePhase: 'during_b' });
-  copilot('M19', 'CHAT-CONC-02', OverlapNoGuard, 'ERROR',
+  copilot('M18', 'CHAT-CONC-02', LateFinallyClobbersActiveTurn, 'FAIL',
+    /M18: A finally reset isGenerating while B active.*"isGeneratingAfterASettle":false/, { conc02SettlePhase: 'during_b' });
+  copilot('M19', 'CHAT-CONC-02', LateStaleTurnWritesAfterB, 'FAIL',
     /M19: late A mutated UI[/]history.*botMsgsAfterLateA.*Response_B.*A_LATE_AFTER_B.*turnsAfterLateA.*Response_B.*A_LATE_AFTER_B/, { conc02SettlePhase: 'after_b' });
   return cases;
 }

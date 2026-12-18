@@ -66,6 +66,7 @@ import {
   commitCompletedTurn,
   buildOpenAIMessageList,
 } from './conversation-turns.js';
+import { createTurnEpochController } from './turn-epoch-controller.js';
 import { iconSvg } from '../ui/icons.js';
 
 const ALLOWED_COPILOT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
@@ -144,6 +145,7 @@ export class AICopilot {
     this._byokEpoch = 0;
     this._byokMemCache = new Map();
     this._activeTurnPlan = null;
+    this._turnController = createTurnEpochController();
 
     this._loadSettings();
 
@@ -2364,8 +2366,10 @@ export class AICopilot {
     }
   }
 
-  _createStreamUiController() {
-    this._destroyLiveStreamBubble();
+  _createStreamUiController(turn = null) {
+    if (!turn || turn.isActive()) {
+      this._destroyLiveStreamBubble();
+    }
     let prose = '';
     let isThinking = false;
     let inCode = false;
@@ -2379,10 +2383,11 @@ export class AICopilot {
     let codeBadgeEl = null;
     let rafId = null;
     let destroyed = false;
+    const isOwnerActive = () => !destroyed && (!turn || turn.isActive());
 
     const renderNow = () => {
       rafId = null;
-      if (destroyed || !this.messageList || typeof document === 'undefined') return;
+      if (!isOwnerActive() || !this.messageList || typeof document === 'undefined') return;
       if (!el) {
         this._hideThinking();
         el = document.createElement('div');
@@ -2440,7 +2445,7 @@ export class AICopilot {
     };
 
     const scheduleRender = () => {
-      if (destroyed) return;
+      if (!isOwnerActive()) return;
       if (typeof requestAnimationFrame === 'function') {
         if (rafId === null) {
           rafId = requestAnimationFrame(renderNow);
@@ -2453,13 +2458,14 @@ export class AICopilot {
     const controller = {
       hooks: {
         onTextDelta: (delta) => {
-          if (!delta) return;
+          if (!delta || !isOwnerActive()) return;
           isThinking = false;
           inCode = false;
           prose += delta;
           scheduleRender();
         },
         onThinkingState: (thinking) => {
+          if (!isOwnerActive()) return;
           isThinking = Boolean(thinking);
           if (isThinking) {
             scheduleRender();
@@ -2468,13 +2474,14 @@ export class AICopilot {
           }
         },
         onCodeProgress: (lines) => {
+          if (!isOwnerActive()) return;
           isThinking = false;
           inCode = true;
           codeLines = Math.max(codeLines, Number(lines) || 0);
           scheduleRender();
         },
         onModel: (model) => {
-          if (model) {
+          if (model && isOwnerActive()) {
             streamModel = String(model);
             if (el) scheduleRender();
           }
@@ -2488,12 +2495,19 @@ export class AICopilot {
         rafId = null;
         if (el && el.parentNode) {
           el.parentNode.removeChild(el);
+        } else if (el && typeof el.remove === 'function') {
+          el.remove();
         }
         el = null;
+        if (this._activeStreamController === controller) {
+          this._activeStreamController = null;
+        }
       },
     };
 
-    this._activeStreamController = controller;
+    if (!turn || turn.isActive()) {
+      this._activeStreamController = controller;
+    }
     return controller;
   }
 
@@ -2540,9 +2554,29 @@ export class AICopilot {
   async handleUserSubmit() {
     const rawPrompt = this.textarea.value.trim();
     const currentImages = [...this.attachedImages];
-    if ((!rawPrompt && currentImages.length === 0) || this.isGenerating) {
+    if (!rawPrompt && currentImages.length === 0) {
       return { ok: false, error: 'Empty prompt or generation already in progress', explanation: null, code: null };
     }
+    const turn = this._turnController.beginTurn();
+    if (!turn) {
+      return { ok: false, error: 'Empty prompt or generation already in progress', explanation: null, code: null };
+    }
+    const buildAbortedReturn = (err = null) => {
+      const committedTxIds = Array.isArray(err?.committedTxIds)
+        ? err.committedTxIds.map((id) => String(id)).filter(Boolean)
+        : [];
+      const partialSideEffects = Boolean(err?.partialSideEffects || committedTxIds.length > 0);
+      return {
+        ok: false,
+        aborted: true,
+        error: 'Aborted by user',
+        explanation: null,
+        code: null,
+        executed: false,
+        executionStatus: 'aborted',
+        ...(partialSideEffects ? { partialSideEffects: true, committedTxIds } : {}),
+      };
+    };
 
     const promptText = rawPrompt || (currentImages.length > 0 ? "Build a 3D model matching this attached reference image." : "");
 
@@ -2565,21 +2599,25 @@ export class AICopilot {
         this._addBotMessage(
           `🧩 **Hunger Copilot Skills** (Chế độ: **${pinnedList.length ? `Ghim ${pinnedList.join(', ')}` : 'Auto'}**):\n${lines.join('\n')}\n\nGõ \`/skill cad-modeling\` để ghim hoặc \`/skill auto\` để về tự động.`
         );
+        this._turnController.finishTurn(turn);
         return { ok: true, explanation: 'Listed Copilot skills', code: null };
       }
       if (/^(auto|reset|clear)$/i.test(arg)) {
         this.setPinnedSkills([]);
         this._addBotMessage('✨ Đã chuyển kỹ năng Copilot về chế độ **Auto** (tự chọn theo yêu cầu & ảnh tham chiếu).');
+        this._turnController.finishTurn(turn);
         return { ok: true, explanation: 'Copilot skills set to Auto', code: null };
       }
       const tokens = arg.split(/[\s,]+/).filter(Boolean);
       const validIds = tokens.map((t) => resolveCopilotSkillId(t)).filter(Boolean);
       if (validIds.length === 0) {
         this._addBotMessage(`⚠️ Không tìm thấy kỹ năng \`${arg}\`. Gõ \`/skill list\` để xem danh sách.`);
+        this._turnController.finishTurn(turn);
         return { ok: false, error: 'Unknown skill', explanation: null, code: null };
       }
       const active = this.setPinnedSkills(validIds);
       this._addBotMessage(`📌 Đã ghim kỹ năng Copilot: **${active.join(', ')}** (gõ \`/skill auto\` để bỏ ghim).`);
+      this._turnController.finishTurn(turn);
       return { ok: true, explanation: `Pinned skills: ${active.join(', ')}`, code: null };
     }
 
@@ -2588,24 +2626,42 @@ export class AICopilot {
       const wakeDecision = routeVoiceUtterance(promptText, { requireWakeWord: true });
       const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
       if (wakeDecision.target === 'command' && tutorInst?._handleVoiceCommand) {
-        await tutorInst._handleVoiceCommand(wakeDecision);
-        this._addBotMessage(`⚡ Đã thực thi lệnh điều khiển: **${wakeDecision.query || wakeDecision.command}**.`);
-        return { ok: true, explanation: wakeDecision.command, code: null };
+        try {
+          await tutorInst._handleVoiceCommand(wakeDecision);
+          if (turn.isActive()) {
+            this._addBotMessage(`⚡ Đã thực thi lệnh điều khiển: **${wakeDecision.query || wakeDecision.command}**.`);
+          }
+          return turn.isActive()
+            ? { ok: true, explanation: wakeDecision.command, code: null }
+            : buildAbortedReturn();
+        } finally {
+          this._turnController.finishTurn(turn);
+        }
       }
       if (wakeDecision.target === 'stem') {
         if (wakeDecision.wakeOnly && tutorInst?._onStemWakeOnly) {
           tutorInst._onStemWakeOnly();
           this._addBotMessage('🎓 Đã triệu hồi **Giáo viên AI 1-1**!');
+          this._turnController.finishTurn(turn);
           return { ok: true, explanation: 'Đã mở Giáo viên AI 1-1', code: null };
         }
         if (tutorInst?.askAICoach && wakeDecision.query) {
-          const coachRes = await tutorInst.askAICoach(wakeDecision.query, { speak: true });
-          this._addBotMessage(`🎓 Đã chuyển câu hỏi sang **Giáo viên AI 1-1** (${coachRes?.stepsCount || 1} bước tương tác).`);
-          return { ok: true, explanation: 'Đã mở hướng dẫn STEM 1-1', code: null, routedTo: 'stem' };
+          try {
+            const coachRes = await tutorInst.askAICoach(wakeDecision.query, { speak: true });
+            if (turn.isActive()) {
+              this._addBotMessage(`🎓 Đã chuyển câu hỏi sang **Giáo viên AI 1-1** (${coachRes?.stepsCount || 1} bước tương tác).`);
+            }
+            return turn.isActive()
+              ? { ok: true, explanation: 'Đã mở hướng dẫn STEM 1-1', code: null, routedTo: 'stem' }
+              : buildAbortedReturn();
+          } finally {
+            this._turnController.finishTurn(turn);
+          }
         }
       }
       if (wakeDecision.target === 'copilot' && wakeDecision.wakeOnly) {
         this._addBotMessage('👋 **Copilot đây!** Hãy gõ hoặc nói yêu cầu dựng hình 3D của bạn.');
+        this._turnController.finishTurn(turn);
         return { ok: true, explanation: 'Copilot ready', code: null };
       }
     }
@@ -2622,7 +2678,8 @@ export class AICopilot {
 
     this.isGenerating = true;
     this._userAborted = false;
-    this._activeAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this._activeAbortController = turn.abortController;
+    this._activeTurnPlan = null;
     this.sendBtn.disabled = true;
     if (this.stopBtn) this.stopBtn.hidden = false;
 
@@ -2631,12 +2688,17 @@ export class AICopilot {
     try {
       turnPlan = this._createTurnExecutionPlan(currentImages);
     } catch (planErr) {
-      this._activeAbortController = null;
-      this.isGenerating = false;
-      this.sendBtn.disabled = false;
-      if (this.stopBtn) this.stopBtn.hidden = true;
+      if (this._turnController.finishTurn(turn)) {
+        this._activeAbortController = null;
+        this._activeTurnPlan = null;
+        this.isGenerating = false;
+        this.sendBtn.disabled = false;
+        if (this.stopBtn) this.stopBtn.hidden = true;
+      }
       const cleanErr = redactSecrets(planErr?.message || 'Cấu hình AI không hợp lệ.');
-      this._addBotMessage(`❌ **Không thể gửi yêu cầu AI**: ${cleanErr}`);
+      if (turn.isCurrent() || !this._turnController.hasActiveTurn()) {
+        this._addBotMessage(`❌ **Không thể gửi yêu cầu AI**: ${cleanErr}`);
+      }
       return {
         ok: false,
         error: cleanErr,
@@ -2647,6 +2709,9 @@ export class AICopilot {
         executionStatus: 'failed',
       };
     }
+    turnPlan.turn = turn;
+    turnPlan.signal = turn.signal;
+    turn.setTurnPlan(turnPlan);
     this._activeTurnPlan = turnPlan;
     const provName = AI_PROVIDER_CATALOG.providers[turnPlan.provider]?.displayName || turnPlan.provider;
     const modelTag = turnPlan.model;
@@ -2657,16 +2722,17 @@ export class AICopilot {
     this._showThinking(`📡 <b>Step 1/4</b>: Đang gửi yêu cầu tới ${this._escapeHTML(provName)} (<code>${this._escapeHTML(modelTag)}</code>${this._escapeHTML(skillTag)})...`);
 
     try {
-      const streamUi = this._createStreamUiController();
+      const streamUi = this._createStreamUiController(turn);
+      turn.attachStreamUi(streamUi);
       let result;
       try {
         result = await this._callWithFailover(turnPlan.provider, effectivePrompt, currentImages, streamUi.hooks, turnPlan);
       } finally {
-        this._destroyLiveStreamBubble();
+        turn.destroyStreamUi();
       }
-      if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-        this._hideThinking();
-        return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+      if (!turn.isActive()) {
+        if (turn.isCurrent()) this._hideThinking();
+        return buildAbortedReturn();
       }
 
       // If user explicitly asked to build/modify/clear 3D objects and LLM answered only prose with 0 code & 0 tool calls, ask once for executable code.
@@ -2679,9 +2745,9 @@ export class AICopilot {
           `Bạn vừa trả lời bằng chữ nhưng CHƯA có mã JavaScript hoặc JSON tool call nên màn hình chưa thay đổi.\n` +
           `Hãy trả về DUY NHẤT 1 khối \`\`\`javascript ... \`\`\` dùng API \`studio\` (ví dụ \`studio.addCube(...)\`, \`studio.clearScene()\`, \`window.scene.getObjectByName(...)\`). KHÔNG giải thích suông.`;
         const retryRes = await this._callWithFailover(turnPlan.provider, fixPrompt, [], null, turnPlan);
-        if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-          this._hideThinking();
-          return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+        if (!turn.isActive()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn();
         }
         if (retryRes && (retryRes.code || retryRes._toolCallsCount > 0)) {
           result = retryRes;
@@ -2700,10 +2766,10 @@ export class AICopilot {
         let executionError = null;
 
         if (this.settings.autoRunCode) {
-          const ran = await this.executeGeneratedCode(finalCode);
-          if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-            this._hideThinking();
-            return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+          const ran = await this.executeGeneratedCode(finalCode, { turn });
+          if (!turn.isActive()) {
+            if (turn.isCurrent()) this._hideThinking();
+            return buildAbortedReturn();
           }
           if (ran) {
             executed = true;
@@ -2731,15 +2797,15 @@ export class AICopilot {
                 `Đoạn mã gây lỗi:\n\`\`\`javascript\n${String(finalCode || '').slice(0, 6000)}\n\`\`\`\n` +
                 `Yêu cầu gốc: "${effectivePrompt}"\nHãy sửa lỗi cụ thể dựa trên lỗi/code trên và trả về DUY NHẤT 1 khối \`\`\`javascript ... \`\`\` chạy hoàn chỉnh.`;
               const repaired = await this._callWithFailover(turnPlan.provider, repairPrompt, [], null, turnPlan);
-              if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-                this._hideThinking();
-                return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+              if (!turn.isActive()) {
+                if (turn.isCurrent()) this._hideThinking();
+                return buildAbortedReturn();
               }
               if (repaired && repaired.code) {
-                const retryOk = await this.executeGeneratedCode(repaired.code);
-                if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-                  this._hideThinking();
-                  return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+                const retryOk = await this.executeGeneratedCode(repaired.code, { turn });
+                if (!turn.isActive()) {
+                  if (turn.isCurrent()) this._hideThinking();
+                  return buildAbortedReturn();
                 }
                 if (retryOk) {
                   executed = true;
@@ -2767,6 +2833,10 @@ export class AICopilot {
                 executionError = this._lastExecutionError?.message || 'Auto-repair produced no executable code';
               }
             } catch (repairErr) {
+              if (!turn.isActive()) {
+                if (turn.isCurrent()) this._hideThinking();
+                return buildAbortedReturn(repairErr);
+              }
               executionStatus = 'failed';
               executionError = repairErr?.message || this._lastExecutionError?.message || 'Auto-repair failed';
             }
@@ -2776,7 +2846,7 @@ export class AICopilot {
           }
 
           // Auto-fit 4K shadow frustum for hero builds so architectural/medium scenes never suffer clipped shadows
-          if (executed && typeof window !== 'undefined') {
+          if (executed && turn.isActive() && typeof window !== 'undefined') {
             this._lastHeroPrompt = effectivePrompt;
             this._lastHeroImages = currentImages;
             try {
@@ -2795,10 +2865,11 @@ export class AICopilot {
                   referenceImages: currentImages,
                   previousCode: finalCode,
                   turnPlan,
+                  turn,
                 });
-                if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-                  this._hideThinking();
-                  return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+                if (!turn.isActive()) {
+                  if (turn.isCurrent()) this._hideThinking();
+                  return buildAbortedReturn();
                 }
                 if (refined?.ok && refined.code) {
                   finalCode = refined.code;
@@ -2808,6 +2879,10 @@ export class AICopilot {
                   finalExplanation = (refined.explanation || finalExplanation) + `\n\n${metaLine}`;
                 }
               } catch (visErr) {
+                if (!turn.isActive()) {
+                  if (turn.isCurrent()) this._hideThinking();
+                  return buildAbortedReturn(visErr);
+                }
                 console.warn('[AICopilot Vision QA] Pass 2 skipped cleanly; keeping Pass 1 result:', visErr?.message || visErr);
               }
             }
@@ -2818,9 +2893,9 @@ export class AICopilot {
           finalExplanation += `\n\n*(⚡ Lưu ý: model \`${modelTag}\` tạm bận nên hệ thống đã tự chuyển dự phòng sang \`${result._usedModel}\`.)*`;
         }
 
-        if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-          this._hideThinking();
-          return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+        if (!turn.isActive()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn();
         }
 
         // Bảo đảm nếu người dùng hỏi "hướng dẫn / từng bước" mà AI trả code dựng khối mà quên gọi studio.tutor.guideSteps -> tự chạy walkthrough
@@ -2848,11 +2923,12 @@ export class AICopilot {
             : '⚠️ <b>Step 4/4</b>: Mã 3D chưa thực thi được trong Viewport.');
         this._updateThinkingStep(step4Msg, 100);
         await new Promise(r => setTimeout(r, 350));
-        this._hideThinking();
 
-        if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-          return { ok: false, aborted: true, executed: false, executionStatus: 'aborted', explanation: null, code: null };
+        if (!turn.isActive()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn();
         }
+        this._hideThinking();
 
         this._addBotMessage(finalExplanation, finalCode);
 
@@ -2887,6 +2963,10 @@ export class AICopilot {
       }
 
       if (result && result.explanation) {
+        if (!turn.isActive()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn();
+        }
         this._hideThinking();
         const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
         if (tutorInst && /(hướng\s+dẫn|chỉ\s+(?:tôi|mình)|dạy\s+(?:tôi|mình)|từng\s+bước)/i.test(effectivePrompt)) {
@@ -2911,16 +2991,19 @@ export class AICopilot {
         };
       }
 
+      if (!turn.isActive()) {
+        if (turn.isCurrent()) this._hideThinking();
+        return buildAbortedReturn();
+      }
       this._hideThinking();
       const emptyMsg = 'AI chưa tạo được mã cho yêu cầu này. Hãy thử mô tả chi tiết hơn.';
       this._addBotMessage(emptyMsg);
       this._updateContextBadge();
       return { ok: false, error: emptyMsg, explanation: emptyMsg, code: null, executed: false, executionStatus: 'not_executed' };
     } catch (err) {
-      if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-        this._hideThinking();
-        this._addBotMessage('⏹ Đã dừng tạo phản hồi AI theo yêu cầu của bạn.');
-        return { ok: false, aborted: true, error: 'Aborted by user', explanation: null, code: null, executed: false, executionStatus: 'aborted' };
+      if (!turn.isActive()) {
+        if (turn.isCurrent()) this._hideThinking();
+        return buildAbortedReturn(err);
       }
       // Local fallbacks are strictly forbidden for BYOK turns, post-tool/post-stream failures,
       // uncertain transport/network/timeout failures, or auth/validation/quota/policy errors.
@@ -2946,6 +3029,10 @@ export class AICopilot {
           const localCoach = tutorInst._buildSmartLocalModelingCoachPlan?.(effectivePrompt, { meshCount: 0, totalVertices: 0, activeMode: 'object' });
           if (localCoach) {
             await tutorInst.executeAICommand(localCoach, { speak: true, autoAdvance: true, sourceBadge: 'AI Coach Dự phòng' });
+            if (!turn.isActive()) {
+              if (turn.isCurrent()) this._hideThinking();
+              return buildAbortedReturn();
+            }
             this._hideThinking();
             this._addBotMessage(
               `⚡ Cloud AI tạm bận (${err.message || 'timeout'}), mình đã tự kích hoạt **Giáo viên AI 1-1 Nội bộ** để hướng dẫn đầy đủ ${localCoach.steps?.length || 1} bước ngay trên màn hình!`
@@ -2975,11 +3062,10 @@ export class AICopilot {
           };
         }
 
-        const ranLocal = await this.executeGeneratedCode(localPlan.code);
-        if (this._userAborted || this._activeAbortController?.signal?.aborted) {
-          this._hideThinking();
-          this._addBotMessage('⏹ Đã dừng tạo phản hồi AI theo yêu cầu của bạn.');
-          return { ok: false, aborted: true, explanation: null, code: null, executed: false, executionStatus: 'aborted' };
+        const ranLocal = await this.executeGeneratedCode(localPlan.code, { turn });
+        if (!turn.isActive()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn();
         }
         this._hideThinking();
         if (ranLocal) {
@@ -3020,13 +3106,15 @@ export class AICopilot {
         executionStatus: this._lastExecutionError?.blocked ? 'blocked' : 'failed',
       };
     } finally {
-      this._activeTurnPlan = null;
-      this._destroyLiveStreamBubble();
-      this._activeAbortController = null;
-      this.isGenerating = false;
-      this.sendBtn.disabled = false;
-      if (this.stopBtn) this.stopBtn.hidden = true;
-      this.textarea.focus();
+      turn.destroyStreamUi();
+      if (this._turnController.finishTurn(turn)) {
+        this._activeTurnPlan = null;
+        this._activeAbortController = null;
+        this.isGenerating = false;
+        this.sendBtn.disabled = false;
+        if (this.stopBtn) this.stopBtn.hidden = true;
+        this.textarea.focus();
+      }
     }
   }
 
@@ -3155,7 +3243,9 @@ export class AICopilot {
     return dataUrl ? { dataUrl, metrics } : null;
   }
 
-  async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null } = {}) {
+  async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null, turn = null } = {}) {
+    const activeTurn = turn || turnPlan?.turn || null;
+    if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
     const snap = this._captureDiagnosticSnapshot();
     if (!snap?.dataUrl) return { ok: false, reason: 'Viewport snapshot unavailable' };
     const m = snap.metrics;
@@ -3179,16 +3269,15 @@ export class AICopilot {
       `Critique what looks blocky, misaligned, floating, untextured, or under-detailed in the attached 3D viewport render, then output ONE complete upgraded \`\`\`javascript ... \`\`\` script starting with \`studio.clearScene();\` that significantly elevates silhouette accuracy, CAD curvature/recesses (\`addExtrude\` with \`holes\`, \`addSweep\`, \`addLoft\`, \`addLathe\`, \`addInstancedMesh\`), procedural PBR (\`await studio.applyProceduralPBR(...)\`), grounding at \`y=0\`, and 4K lighting (\`studio.setupSunLight\`).`;
 
     const plan = turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(visionImages);
-    const upgraded = await this._callWithFailover(plan.provider, critiquePrompt, visionImages, null, plan);
-    if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
-    const prevHuman = this.settings.humanConstructionMode;
-    this.settings.humanConstructionMode = false; // Pass 2 applies instantaneously without replaying bounce animation
-    let ok = false;
-    try {
-      ok = await this.executeGeneratedCode(upgraded.code);
-    } finally {
-      this.settings.humanConstructionMode = prevHuman;
+    if (activeTurn && !plan.turn) {
+      plan.turn = activeTurn;
+      plan.signal = activeTurn.signal;
     }
+    const upgraded = await this._callWithFailover(plan.provider, critiquePrompt, visionImages, null, plan);
+    if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
+    if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
+    const ok = await this.executeGeneratedCode(upgraded.code, { turn: activeTurn, skipHumanAnimation: true });
+    if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
     if (!ok) return { ok: false, reason: this._lastExecutionError?.message || 'Pass 2 execution error' };
     try { window.engine?.fitShadowFrustumToScene?.(); } catch (_) {}
     const afterMetrics = this._computeSceneDiagnostics() || m;
@@ -3202,19 +3291,30 @@ export class AICopilot {
   }
 
   async _runInteractiveVisionRefine(originalPrompt, previousCode) {
-    if (this.isGenerating) return;
+    const turn = this._turnController.beginTurn();
+    if (!turn) return;
     this.isGenerating = true;
     this._userAborted = false;
-    this._activeAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this._activeAbortController = turn.abortController;
+    this._activeTurnPlan = null;
     if (this.sendBtn) this.sendBtn.disabled = true;
     if (this.stopBtn) this.stopBtn.hidden = false;
     this._showThinking('🔍 <b>Vision Refine</b>: Đang chụp ảnh 3D hiện tại & gửi cho AI thẩm định nâng cấp chi tiết...');
     try {
+      const refImages = this._lastHeroImages || [];
+      const turnPlan = this._createTurnExecutionPlan(refImages);
+      turnPlan.turn = turn;
+      turnPlan.signal = turn.signal;
+      turn.setTurnPlan(turnPlan);
+      this._activeTurnPlan = turnPlan;
       const res = await this.refineCurrentSceneWithVision({
         originalPrompt,
-        referenceImages: this._lastHeroImages || [],
+        referenceImages: refImages,
         previousCode,
+        turnPlan,
+        turn,
       });
+      if (!turn.isActive()) return;
       this._hideThinking();
       if (res?.ok && res.code) {
         const m = res.metrics;
@@ -3224,31 +3324,66 @@ export class AICopilot {
         this._addBotMessage(`⚠️ Chưa thể nâng cấp Vision Refine: ${res?.reason || 'Không nhận được mã nâng cấp'}. Mô hình cũ vẫn được giữ nguyên.`);
       }
     } catch (err) {
+      if (!turn.isActive()) return;
       this._hideThinking();
       this._addBotMessage(`⚠️ Vision Refine gặp lỗi: ${err?.message || err}`);
     } finally {
-      this._activeAbortController = null;
-      this.isGenerating = false;
-      if (this.sendBtn) this.sendBtn.disabled = false;
-      if (this.stopBtn) this.stopBtn.hidden = true;
+      turn.destroyStreamUi();
+      if (this._turnController.finishTurn(turn)) {
+        this._activeTurnPlan = null;
+        this._activeAbortController = null;
+        this.isGenerating = false;
+        if (this.sendBtn) this.sendBtn.disabled = false;
+        if (this.stopBtn) this.stopBtn.hidden = true;
+      }
     }
   }
 
-  stopGeneration() {
-    this._userAborted = true;
+  _cancelActiveBuildAnimation() {
+    const cleanup = this._activeBuildAnimCleanup;
+    this._activeBuildAnimCleanup = null;
+    if (typeof cleanup === 'function') {
+      try { cleanup(); } catch (_) {}
+    }
     this._buildAnimToken = (this._buildAnimToken || 0) + 1;
-    try { this._activeAbortController?.abort(); } catch (_) {}
-    this._destroyLiveStreamBubble();
+  }
+
+  stopGeneration() {
+    const prev = this._turnController.detachActive();
+    const capturedAbort = this._activeAbortController;
+    const capturedPlan = this._activeTurnPlan;
+    const fallbackAbort = (capturedAbort && capturedAbort !== prev?.abortController) ? capturedAbort : null;
+
+    this._userAborted = true;
+    this._cancelActiveBuildAnimation();
+    if (this._activeAbortController === capturedAbort) this._activeAbortController = null;
+    if (this._activeTurnPlan === capturedPlan) this._activeTurnPlan = null;
+    this.isGenerating = false;
+    if (prev) prev.destroyStreamUi();
+    else this._destroyLiveStreamBubble();
     this._hideThinking();
+    if (this.sendBtn) this.sendBtn.disabled = false;
+    if (this.stopBtn) this.stopBtn.hidden = true;
+
+    if (prev) prev.finalizeCancel();
+    if (fallbackAbort) {
+      try { fallbackAbort.abort(); } catch (_) {}
+    }
   }
 
   async _callWithFailover(primaryProvider, userPrompt, images = [], streamHooks = null, turnPlan = null) {
     const activePlan = turnPlan || this._createTurnExecutionPlan(images, primaryProvider);
+    const activeTurn = activePlan.turn || null;
+    const callOpts = {
+      turnPlan: activePlan,
+      signal: activePlan.signal || activeTurn?.signal || null,
+      turn: activeTurn,
+    };
     const primary = normalizeClientProvider(activePlan.provider || primaryProvider, this.serverCapabilities);
     try {
-      return await this._callProxyAPI(primary, userPrompt, images, streamHooks, { turnPlan: activePlan });
+      return await this._callProxyAPI(primary, userPrompt, images, streamHooks, callOpts);
     } catch (primaryErr) {
-      if (this._userAborted || this._activeAbortController?.signal?.aborted) {
+      if (activeTurn ? !activeTurn.isActive() : (this._userAborted || this._activeAbortController?.signal?.aborted)) {
         throw primaryErr;
       }
       const lockedAlt = activePlan.failoverTarget;
@@ -3275,9 +3410,12 @@ export class AICopilot {
       activePlan.credentialRef = null;
 
       const altName = AI_PROVIDER_CATALOG.providers[alt]?.displayName || alt;
-      this._destroyLiveStreamBubble();
-      this._updateThinkingStep(`🔄 Nguồn chính tạm bận (${this._escapeHTML(redactSecrets(primaryErr.message || ''))}). Đang chuyển sang **${this._escapeHTML(altName)}**...`, 45);
-      return await this._callProxyAPI(alt, userPrompt, images, streamHooks, { turnPlan: activePlan });
+      if (activeTurn) activeTurn.destroyStreamUi();
+      else this._destroyLiveStreamBubble();
+      if (!activeTurn || activeTurn.isActive()) {
+        this._updateThinkingStep(`🔄 Nguồn chính tạm bận (${this._escapeHTML(redactSecrets(primaryErr.message || ''))}). Đang chuyển sang **${this._escapeHTML(altName)}**...`, 45);
+      }
+      return await this._callProxyAPI(alt, userPrompt, images, streamHooks, callOpts);
     }
   }
 
@@ -3357,10 +3495,12 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
    * Human-like Step-by-Step 3D Construction Animator
    * Plays the sequential creation of groups, blocks, and meshes with live viewport HUD & bounce-in.
    */
-  async _playHumanConstructionSequence(newItems, sm, scene) {
+  async _playHumanConstructionSequence(newItems, sm, scene, turn = null) {
     if (!newItems || newItems.length === 0) return;
+    this._cancelActiveBuildAnimation();
     const animToken = (this._buildAnimToken = (this._buildAnimToken || 0) + 1);
-    const isCancelled = () => animToken !== this._buildAnimToken || this._userAborted;
+    const isCancelled = () => animToken !== this._buildAnimToken || (turn ? !turn.isActive() : this._userAborted);
+    if (isCancelled()) return;
 
     // Filter into groups and visual meshes (bỏ qua helper/gizmo/system overlays)
     const groups = newItems.filter(o => o.isGroup && !o.userData?.isHelper && !o.userData?.isSystemObject && !o.userData?.isGizmo);
@@ -3395,15 +3535,43 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
     let skipRequested = false;
     if (hudSkip) {
       hudSkip.onclick = () => {
+        if (animToken !== this._buildAnimToken) return;
         skipRequested = true;
         if (hudTitle) hudTitle.textContent = '⚡ Completing immediately...';
       };
     }
 
-    // 2. Snapshot original scales and hide meshes initially
-    const originalScales = new Map();
+    // 2. Snapshot original scales & visibility and register owner-scoped cleanup BEFORE mutating meshes
+    const originalState = new Map();
     for (const m of meshes) {
-      originalScales.set(m, m.scale.clone());
+      originalState.set(m, { scale: m.scale.clone(), visible: m.visible });
+    }
+    let cleanedUp = false;
+    const restoreOwnerState = ({ hideHud = false } = {}) => {
+      if (cleanedUp || animToken !== this._buildAnimToken) return;
+      cleanedUp = true;
+      if (this._activeBuildAnimCleanup === onCancelCleanup) {
+        this._activeBuildAnimCleanup = null;
+      }
+      for (const [m, st] of originalState.entries()) {
+        m.scale.copy(st.scale);
+        m.visible = st.visible;
+      }
+      if (hideHud && hud) {
+        hud.classList.add('hud-hidden');
+      }
+    };
+    const onCancelCleanup = () => restoreOwnerState({ hideHud: true });
+    this._activeBuildAnimCleanup = onCancelCleanup;
+    const turnSignal = turn?.signal || null;
+    if (turnSignal) {
+      if (turnSignal.aborted) {
+        onCancelCleanup();
+        return;
+      }
+      turnSignal.addEventListener('abort', onCancelCleanup, { once: true });
+    }
+    for (const m of meshes) {
       m.scale.set(0.0001, 0.0001, 0.0001);
       m.visible = false;
     }
@@ -3428,6 +3596,7 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         }
 
         await new Promise(r => setTimeout(r, Math.min(80, baseSpeed * 0.6)));
+        if (isCancelled()) break;
       }
 
       // 4. Step B: Sequentially create, position, and bounce-in each mesh block
@@ -3435,7 +3604,8 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         if (skipRequested || isCancelled()) break;
         stepIndex++;
         const mesh = meshes[i];
-        const targetScale = originalScales.get(mesh) || new THREE.Vector3(1, 1, 1);
+        const origMeshState = originalState.get(mesh);
+        const targetScale = origMeshState?.scale || new THREE.Vector3(1, 1, 1);
 
         // Extract descriptive name
         let blockName = mesh.name;
@@ -3493,17 +3663,22 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
           }
           await new Promise(r => requestAnimationFrame(r));
         }
+        if (isCancelled()) break;
         mesh.scale.copy(targetScale);
+        mesh.visible = origMeshState ? origMeshState.visible : true;
 
         if (isCancelled()) break;
         // Short breathing pause between components
         await new Promise(r => setTimeout(r, Math.min(45, baseSpeed * 0.3)));
+        if (isCancelled()) break;
       }
     } finally {
-      // 5. Finalize: always restore original scales & visibility even if skipped or superseded
-      for (const [m, s] of originalScales.entries()) {
-        m.scale.copy(s);
-        m.visible = true;
+      if (turnSignal) {
+        try { turnSignal.removeEventListener('abort', onCancelCleanup); } catch (_) {}
+      }
+      // 5. Finalize only if this animation is still the active owner (never overwrite a later turn B)
+      if (!cleanedUp && animToken === this._buildAnimToken) {
+        restoreOwnerState({ hideHud: isCancelled() });
       }
     }
 
@@ -3524,8 +3699,10 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
     }, 2000);
   }
 
-  async executeGeneratedCode(code) {
+  async executeGeneratedCode(code, { turn = null, skipHumanAnimation = false } = {}) {
+    if (turn && !turn.isActive()) return false;
     this._lastExecutionError = null;
+    let runtime = null;
     try {
       const win = typeof window !== 'undefined' ? window : null;
       const studioInst = this.studio || win?.studio || null;
@@ -3561,15 +3738,18 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         const reason = describeViolations(guardVerdict.violations);
         this._lastExecutionError = { blocked: true, message: reason };
         console.warn('[AICopilot Guard] Đã chặn code AI:', guardVerdict.violations);
-        this._addBotMessage(
-          `🛡️ Đã chặn code AI vì ${reason}. Copilot chỉ được thao tác cảnh 3D — ` +
-          'không được đọc/ghi dữ liệu dự án, gọi API backend hay sửa giao diện.'
-        );
+        if (!turn || turn.isActive()) {
+          this._addBotMessage(
+            `🛡️ Đã chặn code AI vì ${reason}. Copilot chỉ được thao tác cảnh 3D — ` +
+            'không được đọc/ghi dữ liệu dự án, gọi API backend hay sửa giao diện.'
+          );
+        }
         return false;
       }
 
+      if (turn && !turn.isActive()) return false;
       this._copilotRuntime?.stop();
-      const runtime = new CopilotRuntime({
+      runtime = new CopilotRuntime({
         sceneManager: sm,
         studio: studioInst,
         THREE,
@@ -3585,22 +3765,37 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         setEditSelectionMode: (mode) => win?.editMode?.setMode?.(mode) || false,
       });
       this._copilotRuntime = runtime;
+      turn?.attachRuntime(runtime);
       const result = await runtime.execute(cleanCode, {
+        signal: turn?.signal || null,
         onLog: (entry) => {
+          if (turn && !turn.isActive()) return;
           const message = entry.args.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ');
           win?.app?.codeEditor?.log?.(entry.level === 'error' ? 'error' : 'success', message);
           console.log('[Copilot Script]', message);
         },
       });
+      if (turn && !turn.isActive()) {
+        try { result.stop?.(); } catch (_) {}
+        return false;
+      }
 
       const newCreatedObjects = result.newObjects || [];
       const isTutorOrInteractiveMode = /studio\.tutor\.(?:guideSteps|command)|window\.editMode\b/.test(cleanCode)
         || Boolean(win?.editMode?.isActive || win?.sculptMode?.isActive);
-      if (this.settings.humanConstructionMode !== false && newCreatedObjects.length > 0 && !isTutorOrInteractiveMode) {
-        await this._playHumanConstructionSequence(newCreatedObjects, sm, scene);
+      if (!skipHumanAnimation && this.settings.humanConstructionMode !== false && newCreatedObjects.length > 0 && !isTutorOrInteractiveMode) {
+        await this._playHumanConstructionSequence(newCreatedObjects, sm, scene, turn);
+        if (turn && !turn.isActive()) {
+          try { result.stop?.(); } catch (_) {}
+          return false;
+        }
       } else if (newCreatedObjects.length > 0) {
         const firstRoot = newCreatedObjects.find((object) => object.parent === sm.rootContainer) || newCreatedObjects[0];
         try { sm.select(firstRoot, false); } catch (_) {}
+      }
+      if (turn && !turn.isActive()) {
+        try { result.stop?.(); } catch (_) {}
+        return false;
       }
       result.resume();
 
@@ -3616,6 +3811,10 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       console.log('[AICopilot 2.0] Code executed successfully.');
       return true;
     } catch (err) {
+      if (turn && !turn.isActive()) {
+        try { runtime?.stop?.(); } catch (_) {}
+        return false;
+      }
       this._lastExecutionError = {
         blocked: err?.code === 'E_PERMISSION',
         code: err?.code || null,
@@ -3840,9 +4039,11 @@ ${skillsSection}
     if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0, anthropic: 0 };
     this._byokProviderVersions[p] = (this._byokProviderVersions[p] || 0) + 1;
     const provVer = this._byokProviderVersions[p];
-    if (this._activeTurnPlan?.authMode === 'byok' && this._activeTurnPlan.provider === p) {
-      this._activeTurnPlan.credentialRef?.revoke?.();
-      try { this._activeAbortController?.abort(); } catch (_) {}
+    const activeTurn = this._turnController?.getActiveTurn?.() || null;
+    const activePlan = activeTurn?.getTurnPlan?.() || this._activeTurnPlan;
+    if (activePlan?.authMode === 'byok' && activePlan.provider === p) {
+      activePlan.credentialRef?.revoke?.();
+      try { (activeTurn?.abortController || this._activeAbortController)?.abort(); } catch (_) {}
     }
     if (clean) {
       this._byokMemCache.set(p, {
@@ -3887,9 +4088,11 @@ ${skillsSection}
       const inp = this.panel?.querySelector?.('#settings-byok-key');
       if (inp) inp.value = '';
     } catch (_) {}
-    this._activeTurnPlan?.credentialRef?.revoke?.();
-    if (this._activeTurnPlan?.authMode === 'byok') {
-      try { this._activeAbortController?.abort(); } catch (_) {}
+    const activeTurn = this._turnController?.getActiveTurn?.() || null;
+    const activePlan = activeTurn?.getTurnPlan?.() || this._activeTurnPlan;
+    activePlan?.credentialRef?.revoke?.();
+    if (activePlan?.authMode === 'byok') {
+      try { (activeTurn?.abortController || this._activeAbortController)?.abort(); } catch (_) {}
     }
   }
 
@@ -3982,12 +4185,13 @@ ${skillsSection}
    */
   async _callProxyAPI(provider, userPrompt, images = [], streamHooks = null, callOpts = null) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const parentSignal = this._activeAbortController?.signal || null;
+    const turnPlan = callOpts?.turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(images, provider);
+    const callTurn = callOpts?.turn || turnPlan?.turn || null;
+    const parentSignal = callOpts?.signal || callTurn?.signal || turnPlan?.signal || this._activeAbortController?.signal || null;
     if (parentSignal?.aborted && controller) controller.abort();
     const onParentAbort = () => controller?.abort();
     parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
     const timer = controller ? setTimeout(() => controller.abort(), 150000) : null;
-    const turnPlan = callOpts?.turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(images, provider);
     const effectiveProvider = turnPlan.provider;
     const usedModel = turnPlan.model;
     const authMode = turnPlan.authMode;
@@ -4016,6 +4220,13 @@ ${skillsSection}
       url = executed.url;
       activeSecrets = executed.activeSecrets;
       const resp = executed.resp;
+      if (parentSignal?.aborted || (callTurn && !callTurn.isActive())) {
+        try { resp?.body?.cancel?.().catch?.(() => {}); } catch (_) {}
+        const abortErr = new Error('Đã dừng yêu cầu AI theo thao tác của bạn.');
+        abortErr.name = 'AbortError';
+        abortErr.code = 'E_ABORTED';
+        throw abortErr;
+      }
 
       if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
         throw Object.assign(
@@ -4105,7 +4316,8 @@ ${skillsSection}
       };
     } catch (err) {
       if (err && err.name === 'AbortError') {
-        if (this._userAborted || parentSignal?.aborted) {
+        const userAborted = parentSignal ? parentSignal.aborted : Boolean(callTurn ? !callTurn.isActive() : this._userAborted);
+        if (userAborted) {
           throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', retryableSafe: false });
         }
         throw Object.assign(new Error('AI không phản hồi sau 60 giây. Hãy thử lại hoặc chọn model khác.'), { code: 'E_TIMEOUT', retryableSafe: false });

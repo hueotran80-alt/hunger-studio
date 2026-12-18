@@ -552,7 +552,7 @@ class BlenderApp {
         { WorkspaceAreaManager },
         { PathTraceRenderManager },
         { createAgent },
-        { installToolCalling },
+        { installToolCalling, createConfirmedDestructiveHandler },
       ] = await Promise.all([
         import('./ui/inspector.js'),
         import('./core/edit-mode.js'),
@@ -755,37 +755,12 @@ class BlenderApp {
               }
               return false;
             },
-            onConfirmedDestructive: async (tool, args = []) => {
-              const sm = this.sceneManager;
-              if (tool === 'scene.clear') {
-                studio.clearScene();
-                if (this.aiCopilot?.conversationContext) {
-                  this.aiCopilot.conversationContext.createdObjects = [];
-                  this.aiCopilot.conversationContext.lastModelType = null;
-                }
-                this.outliner?.render?.();
-                window.dispatchEvent(new CustomEvent('blender:scene-updated'));
-                return { cleared: true };
-              }
-              if (tool === 'scene.delete' && args[0] && sm) {
-                const targetId = String(args[0]);
-                let obj = [...(sm.objects?.values?.() || [])].find(
-                  (o) => o?.userData?.agentId === targetId || o?.userData?.id === targetId || o?.uuid === targetId || o?.name === targetId
-                );
-                if (!obj && window.agent?.scene?.info) {
-                  const info = await window.agent.scene.info(targetId).catch(() => null);
-                  const uuid = info?.data?.uuid;
-                  if (uuid) obj = [...(sm.objects?.values?.() || [])].find((o) => o?.uuid === uuid);
-                }
-                if (obj) {
-                  sm.removeObject(obj, true, false);
-                  this.outliner?.render?.();
-                  window.dispatchEvent(new CustomEvent('blender:scene-updated'));
-                  return { agentId: targetId, deleted: true };
-                }
-              }
-              return null;
-            },
+            onConfirmedDestructive: createConfirmedDestructiveHandler({
+              sceneManager: this.sceneManager,
+              studio,
+              aiCopilot: this.aiCopilot,
+              outliner: this.outliner,
+            }),
             onEvent: (ev) => {
               if (ev?.type === 'tool' && this.aiCopilot?.isGenerating) {
                 this.aiCopilot._updateThinkingStep?.(

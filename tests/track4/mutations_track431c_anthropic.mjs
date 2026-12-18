@@ -165,7 +165,7 @@ export function buildTrack431cMutations() {
       /if \(strictBatchValidation && calls\.length > 1\) \{/,
       (hit) => `if (strictBatchValidation && calls.length > 1) { (${hit}); } if (false) {`),
     esm('M-C-09b', BR, 'ANT-10', /abort between tools must skip remaining tools/,
-      /for \(const call of calls\) \{\n\s*assertNotAborted\(\);\n\s*const result = await executor\.execute\(call\);\n\s*assertNotAborted\(\);/,
+      /for \(const call of calls\) \{\n\s*assertNotAborted\(\);\n\s*const result = await executor\.execute\(call, \{ signal \}\);\n\s*if \(signal\?\.aborted\) \{\n\s*if \(isCommittedResult\(result\)\) \{\n\s*toolCalls\.push\(call\);\n\s*observations\.push\(result\);\n\s*\}\n\s*assertNotAborted\(\);\n\s*\}/,
       (hit) => `for (const call of calls) { (${hit}); const result = await executor.execute(call);`),
     esm('M-C-09c', BR, 'ANT-09', /E_MAX_STEPS must NOT return ok=true/,
       /if \(loop\.error === 'E_MAX_STEPS'\) \{/,

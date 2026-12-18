@@ -26,6 +26,7 @@
 
 import { stripThinkingTags } from './scene-digest.js';
 import { createBridgeStreamTransport } from './bridge-stream-transport.js';
+import { acquireSceneWriteLease } from '../core/mutation-guard.js';
 
 export const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete']);
 export const TOOL_RESULT_PREFIX = 'TOOL_RESULT';
@@ -469,12 +470,13 @@ export function createAgentExecutor(agent, options = {}) {
 
   const validateStatic = (call) => validateToolCallStatic(call, defs, { maxArgBytes, resolve });
 
-  const execute = async ({ tool, args } = {}) => {
+  const execute = async ({ tool, args } = {}, { signal = null } = {}) => {
     const toolId = String(tool || '');
     const def = defs.get(toolId);
     const callArgs = Array.isArray(args) ? args : [];
     const staticErr = validateStatic({ tool: toolId, args: callArgs });
     if (staticErr) return fail(toolId, staticErr.code, staticErr.message);
+    if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
 
     const destructive = Boolean(def && def.requiresConfirm) || DESTRUCTIVE_TOOLS.includes(toolId);
     if (destructive) {
@@ -483,11 +485,15 @@ export function createAgentExecutor(agent, options = {}) {
       }
       let approved = false;
       try {
-        approved = await approve({ tool: toolId, args: callArgs });
+        approved = await approve({ tool: toolId, args: callArgs, signal });
       } catch (_) {
         approved = false;
       }
-      if (!approved) return fail(toolId, 'E_CONFIRM_REQUIRED', `Người dùng chưa xác nhận '${toolId}'.`);
+      if (!approved) {
+        return signal?.aborted
+          ? fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.')
+          : fail(toolId, 'E_CONFIRM_REQUIRED', `Người dùng chưa xác nhận '${toolId}'.`);
+      }
     }
 
     const fn = resolve(toolId);
@@ -496,11 +502,28 @@ export function createAgentExecutor(agent, options = {}) {
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => reject(Object.assign(new Error('timeout'), { code: 'E_TIMEOUT' })), timeoutMs);
       });
-      const result = await Promise.race([Promise.resolve().then(() => fn(...callArgs)), timeout]);
+      const result = await Promise.race([
+        Promise.resolve().then(() => {
+          if (signal?.aborted) {
+            throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED' });
+          }
+          if (typeof agent?._invokeWithContext === 'function') {
+            return agent._invokeWithContext(toolId, callArgs, {
+              signal,
+              toolId,
+              ownerToken: Symbol(`bridge:${toolId}`),
+            });
+          }
+          return fn(...callArgs);
+        }),
+        timeout,
+      ]);
       if (result && typeof result === 'object' && 'ok' in result) {
         if (!result.ok && destructive && result.error?.code === 'E_NEEDS_CONFIRM' && onConfirmedDestructive) {
-          const fallbackData = await onConfirmedDestructive(toolId, callArgs);
+          if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
+          const fallbackData = await onConfirmedDestructive(toolId, callArgs, { signal });
           if (fallbackData) return { tool: toolId, ok: true, data: fallbackData };
+          if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
         }
         return result.ok
           ? { tool: toolId, ok: true, data: result.data ?? result.value ?? null,
@@ -510,10 +533,15 @@ export function createAgentExecutor(agent, options = {}) {
       return { tool: toolId, ok: true, data: result ?? null };
     } catch (err) {
       const code = err && err.code ? String(err.code) : 'E_TOOL';
+      if (code === 'E_ABORTED') {
+        return fail(toolId, 'E_ABORTED', err?.message || 'Đã dừng yêu cầu AI theo thao tác của bạn.');
+      }
       if (destructive && code === 'E_NEEDS_CONFIRM' && onConfirmedDestructive) {
+        if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
         try {
-          const fallbackData = await onConfirmedDestructive(toolId, callArgs);
+          const fallbackData = await onConfirmedDestructive(toolId, callArgs, { signal });
           if (fallbackData) return { tool: toolId, ok: true, data: fallbackData };
+          if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
         } catch (fbErr) {
           return fail(toolId, fbErr?.code || 'E_TOOL', fbErr?.message || String(fbErr));
         }
@@ -529,6 +557,65 @@ export function createAgentExecutor(agent, options = {}) {
 
 function fail(tool, code, message) {
   return { tool, ok: false, error: { code, message } };
+}
+
+/**
+ * Shared production handler for confirmed destructive Copilot tools (`scene.clear` / `scene.delete`),
+ * wired by js/app.js. Guards every mutation point (including after async `agent.scene.info`)
+ * against abort signals and acquires the shared SceneManager write lease.
+ */
+export function createConfirmedDestructiveHandler({ sceneManager, studio, aiCopilot = null, outliner = null } = {}) {
+  return async function onConfirmedDestructive(tool, args = [], opts = {}) {
+    const signal = opts?.signal || null;
+    if (signal?.aborted) return null;
+    const sm = sceneManager;
+    if (tool === 'scene.clear') {
+      const lease = sm
+        ? await acquireSceneWriteLease(sm, { kind: 'destructive', label: 'scene.clear', signal, waitUnwindingMs: 5000 })
+        : null;
+      try {
+        if (signal?.aborted) return null;
+        studio?.clearScene?.();
+        if (aiCopilot?.conversationContext) {
+          aiCopilot.conversationContext.createdObjects = [];
+          aiCopilot.conversationContext.lastModelType = null;
+        }
+        outliner?.render?.();
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('blender:scene-updated'));
+        }
+        return { cleared: true };
+      } finally {
+        lease?.release?.();
+      }
+    }
+    if (tool === 'scene.delete' && args[0] && sm) {
+      const targetId = String(args[0]);
+      let obj = [...(sm.objects?.values?.() || [])].find(
+        (o) => o?.userData?.agentId === targetId || o?.userData?.id === targetId || o?.uuid === targetId || o?.name === targetId,
+      );
+      if (!obj && typeof window !== 'undefined' && window.agent?.scene?.info) {
+        if (signal?.aborted) return null;
+        const info = await window.agent.scene.info(targetId).catch(() => null);
+        const uuid = info?.data?.uuid;
+        if (uuid) obj = [...(sm.objects?.values?.() || [])].find((o) => o?.uuid === uuid);
+      }
+      if (signal?.aborted || !obj) return null;
+      const lease = await acquireSceneWriteLease(sm, { kind: 'destructive', label: 'scene.delete', signal, waitUnwindingMs: 5000 });
+      try {
+        if (signal?.aborted || !obj.parent) return null;
+        sm.removeObject(obj, true, false);
+        outliner?.render?.();
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('blender:scene-updated'));
+        }
+        return { agentId: targetId, deleted: true };
+      } finally {
+        lease?.release?.();
+      }
+    }
+    return null;
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -591,10 +678,22 @@ export async function runToolLoop({
   if (typeof chat !== 'function') throw new Error('runToolLoop: chat() là bắt buộc.');
   if (!executor || typeof executor.execute !== 'function') throw new Error('runToolLoop: executor là bắt buộc.');
 
+  const isCommittedResult = (obs) => Boolean(
+    obs?.ok === true && (obs?.committedTxId || obs?.data?.deleted || obs?.data?.cleared)
+  );
   const assertNotAborted = () => {
     if (signal?.aborted) {
       const abortErr = new Error('Đã dừng yêu cầu AI theo thao tác của bạn.');
       abortErr.name = 'AbortError';
+      abortErr.code = 'E_ABORTED';
+      const committedTxIds = observations
+        .filter((obs) => obs?.ok === true && obs?.committedTxId)
+        .map((obs) => String(obs.committedTxId));
+      const partialSideEffects = observations.some(isCommittedResult);
+      if (partialSideEffects) {
+        abortErr.partialSideEffects = true;
+        abortErr.committedTxIds = committedTxIds;
+      }
       throw abortErr;
     }
   };
@@ -633,7 +732,16 @@ export async function runToolLoop({
         }
       : null;
 
-    text = String((await chat(history, { step, streamHooks: stepStreamHooks, signal })) || '');
+    let rawChatReply;
+    try {
+      rawChatReply = await chat(history, { step, streamHooks: stepStreamHooks, signal });
+    } catch (chatErr) {
+      if (signal?.aborted) {
+        assertNotAborted();
+      }
+      throw chatErr;
+    }
+    text = String(rawChatReply || '');
     assertNotAborted();
     emit(onEvent, { type: 'model', step, text });
 
@@ -662,8 +770,14 @@ export async function runToolLoop({
     const roundResultLines = [];
     for (const call of calls) {
       assertNotAborted();
-      const result = await executor.execute(call);
-      assertNotAborted();
+      const result = await executor.execute(call, { signal });
+      if (signal?.aborted) {
+        if (isCommittedResult(result)) {
+          toolCalls.push(call);
+          observations.push(result);
+        }
+        assertNotAborted();
+      }
       toolCalls.push(call);
       observations.push(result);
       emit(onEvent, { type: 'tool', step, call, result });
@@ -735,25 +849,34 @@ export async function installToolCalling(copilot, options = {}) {
 
   const patched = async function toolCallingProxy(provider, userPrompt, images = [], streamHooks = null, callOpts = null) {
     const turnPlan = callOpts?.turnPlan || copilot._activeTurnPlan || null;
+    const turn = callOpts?.turn || turnPlan?.turn || null;
     const lockedProvider = turnPlan?.provider || provider;
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
       ? copilot._buildOpenAIMessages(userPrompt, images)
       : [{ role: 'system', content: '' }, { role: 'user', content: String(userPrompt) }];
-    const signal = copilot._activeAbortController?.signal || null;
+    const signal = callOpts?.signal || turn?.signal || turnPlan?.signal || copilot._activeAbortController?.signal || null;
+    const isStale = () => Boolean(signal?.aborted || (turn && !turn.isActive()));
     const guardedExecutor = {
-      execute: async (call) => {
+      execute: async (call, execOpts = null) => {
         if (turnPlan) turnPlan.toolDispatched = true;
-        return await executor.execute(call);
+        return await executor.execute(call, execOpts || undefined);
       },
+      validateStatic: executor.validateStatic,
     };
+    const guardedOnEvent = typeof options.onEvent === 'function'
+      ? (ev) => {
+          if (isStale()) return;
+          options.onEvent(ev);
+        }
+      : undefined;
 
     const loop = await runToolLoop({
-      chat: (messages, stepOpts) => transport(messages, lockedProvider, turnPlan, stepOpts),
+      chat: (messages, stepOpts) => transport(messages, lockedProvider, turnPlan, { ...stepOpts, signal, turn }),
       messages: baseMessages,
       catalog,
       executor: guardedExecutor,
       maxSteps,
-      onEvent: options.onEvent,
+      onEvent: guardedOnEvent,
       signal,
       streamHooks,
       strictBatchValidation: true,

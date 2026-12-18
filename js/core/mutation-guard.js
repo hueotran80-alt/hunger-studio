@@ -6,6 +6,120 @@
 
 export const VALID_TX_MODES = Object.freeze(['none', 'shallow', 'deep', 'delta', 'staged', 'external']);
 
+const sceneWriteLeases = new WeakMap();
+
+export function getActiveSceneWriteLease(sceneManager) {
+  if (!sceneManager || typeof sceneManager !== 'object') return null;
+  return sceneWriteLeases.get(sceneManager) || null;
+}
+
+function makeSceneLeaseError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function installSceneLease(sceneManager, { kind = 'agent', label = 'scene', ownerToken = null, isUnwinding = null } = {}) {
+  const token = ownerToken || Symbol(label);
+  let settledResolve = null;
+  const settled = new Promise((resolve) => { settledResolve = resolve; });
+  let released = false;
+  let manualUnwinding = false;
+  const lease = {
+    ownerToken: token,
+    kind,
+    label,
+    settled,
+    markUnwinding() {
+      manualUnwinding = true;
+    },
+    isUnwinding() {
+      if (released) return true;
+      if (manualUnwinding) return true;
+      return typeof isUnwinding === 'function' ? Boolean(isUnwinding()) : false;
+    },
+    release() {
+      if (released) return;
+      released = true;
+      if (sceneWriteLeases.get(sceneManager) === lease) {
+        sceneWriteLeases.delete(sceneManager);
+      }
+      settledResolve?.();
+    },
+  };
+  sceneWriteLeases.set(sceneManager, lease);
+  return lease;
+}
+
+export function tryAcquireSceneWriteLeaseSync(sceneManager, opts = {}) {
+  if (!sceneManager || typeof sceneManager !== 'object') {
+    return { acquired: false, ownerToken: opts.ownerToken || Symbol(opts.label || 'scene'), lease: null, release() {} };
+  }
+  const existing = sceneWriteLeases.get(sceneManager);
+  if (existing) {
+    if (opts.ownerToken && existing.ownerToken === opts.ownerToken) {
+      return { acquired: false, ownerToken: existing.ownerToken, lease: existing, release() {} };
+    }
+    throw makeSceneLeaseError('E_TX_CONFLICT', `Another ${existing.kind} scene transaction currently holds the SceneManager.`);
+  }
+  const lease = installSceneLease(sceneManager, opts);
+  return { acquired: true, ownerToken: lease.ownerToken, lease, release: () => lease.release() };
+}
+
+export async function acquireSceneWriteLease(sceneManager, {
+  kind = 'agent',
+  label = 'scene',
+  ownerToken = null,
+  signal = null,
+  waitUnwindingMs = 5000,
+  isUnwinding = null,
+} = {}) {
+  if (signal?.aborted) {
+    throw makeSceneLeaseError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'Operation cancelled before acquiring scene lock.');
+  }
+  if (!sceneManager || typeof sceneManager !== 'object') {
+    return { acquired: false, ownerToken: ownerToken || Symbol(label), lease: null, release() {} };
+  }
+  const deadlineAt = Date.now() + Math.max(0, Number(waitUnwindingMs) || 0);
+  while (true) {
+    if (signal?.aborted) {
+      throw makeSceneLeaseError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'Operation cancelled while waiting for scene lock.');
+    }
+    const existing = sceneWriteLeases.get(sceneManager);
+    if (!existing) {
+      const lease = installSceneLease(sceneManager, { kind, label, ownerToken, isUnwinding });
+      return { acquired: true, ownerToken: lease.ownerToken, lease, release: () => lease.release() };
+    }
+    if (ownerToken && existing.ownerToken === ownerToken) {
+      return { acquired: false, ownerToken: existing.ownerToken, lease: existing, release() {} };
+    }
+    if (!existing.isUnwinding()) {
+      throw makeSceneLeaseError('E_TX_CONFLICT', `Another ${existing.kind} scene transaction currently holds the SceneManager.`);
+    }
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      throw makeSceneLeaseError('E_TX_CONFLICT', 'Previous scene transaction did not finish unwinding in time.');
+    }
+    let timer = null;
+    let onAbort = null;
+    try {
+      await Promise.race([
+        existing.settled,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(makeSceneLeaseError('E_TX_CONFLICT', 'Previous scene transaction did not finish unwinding in time.')), remaining);
+        }),
+        ...(signal ? [new Promise((_, reject) => {
+          onAbort = () => reject(makeSceneLeaseError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'Operation cancelled while waiting for scene lock.'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        })] : []),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 export function normalizeTxMode(txMode, { deep = false, readOnly = false } = {}) {
   if (readOnly) return 'none';
   if (txMode && VALID_TX_MODES.includes(txMode)) return txMode;
