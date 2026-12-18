@@ -10,6 +10,8 @@ import * as THREE from 'three';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
 import { rehydrateShaderGraphIfPresent } from './shader-compiler-three.js';
 import { buildPBRPresetMaterial } from './pbr-preset-defs.js';
+import { editableMaterial, setEditableMaterial } from './editable-material.js';
+import { materialHistoryResources } from './history-resource-budget.js';
 
 export class MaterialStudio {
   /**
@@ -1413,16 +1415,14 @@ export class MaterialStudio {
     const assignMeshMaterial = (mesh) => {
       if (!mesh?.isMesh || this._isSystemObject(mesh)) return;
       mesh.userData = mesh.userData || {};
-      const prevMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
-      const prevOriginal = Array.isArray(mesh.userData.__originalMaterial)
-        ? mesh.userData.__originalMaterial.slice()
-        : (mesh.userData.__originalMaterial ?? undefined);
+      const source = editableMaterial(mesh);
+      const prevMaterial = Array.isArray(source) ? source.slice() : source;
       const prevImported = Array.isArray(mesh.userData.__importedMaterial)
         ? mesh.userData.__importedMaterial.slice()
         : (mesh.userData.__importedMaterial ?? undefined);
 
-      const prevMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      const hasMultiSlots = Array.isArray(mesh.material) && mesh.material.length > 1;
+      const prevMats = Array.isArray(source) ? source : [source];
+      const hasMultiSlots = prevMats.length > 1;
       const targetSlotIdx = hasMultiSlots && options.replaceAllSlots !== true
         ? Math.max(0, Math.min(prevMats.length - 1, Number.isInteger(options.slotIndex) ? options.slotIndex : (Number(mesh.userData?._activeMatSlotIndex) || 0)))
         : null;
@@ -1431,30 +1431,17 @@ export class MaterialStudio {
       const slotMat = keepVertexColors ? Object.assign(newMaterial.clone(), { vertexColors: true }) : newMaterial;
       const targetMat = targetSlotIdx !== null
         ? prevMats.map((m, idx) => (idx === targetSlotIdx ? slotMat : m))
-        : (Array.isArray(mesh.material) ? [slotMat] : slotMat);
-      if (!mesh.userData.__importedMaterial && mesh.material) {
+        : (Array.isArray(source) ? prevMats.map(() => slotMat) : slotMat);
+      if (!mesh.userData.__importedMaterial && source) {
         if (prevMats.some((m) => m && !m.userData?.isDefaultClay)) {
-          mesh.userData.__importedMaterial = Array.isArray(mesh.material)
-            ? mesh.material.map((m) => m?.clone?.() || m)
-            : (mesh.material.clone?.() || mesh.material);
+          mesh.userData.__importedMaterial = Array.isArray(source)
+            ? source.map((m) => m?.clone?.() || m)
+            : (source.clone?.() || source);
         }
       }
-      if (mesh.userData?.__originalMaterial) {
-        // Keep MatCap backup in sync so restoring shading never reverts to stale material
-        mesh.userData.__originalMaterial = Array.isArray(targetMat) ? targetMat.slice() : targetMat;
-        if (!mesh.material?.isMeshMatcapMaterial) {
-          mesh.material = targetMat;
-          (Array.isArray(targetMat) ? targetMat : [targetMat]).forEach((m) => { if (m) m.needsUpdate = true; });
-        }
-      } else {
-        mesh.material = targetMat;
-        (Array.isArray(targetMat) ? targetMat : [targetMat]).forEach((m) => { if (m) m.needsUpdate = true; });
-      }
+      setEditableMaterial(mesh, targetMat);
 
-      const nextMaterial = Array.isArray(mesh.material) ? mesh.material.slice() : mesh.material;
-      const nextOriginal = Array.isArray(mesh.userData.__originalMaterial)
-        ? mesh.userData.__originalMaterial.slice()
-        : (mesh.userData.__originalMaterial ?? undefined);
+      const nextMaterial = Array.isArray(targetMat) ? targetMat.slice() : targetMat;
       const nextImported = Array.isArray(mesh.userData.__importedMaterial)
         ? mesh.userData.__importedMaterial.slice()
         : (mesh.userData.__importedMaterial ?? undefined);
@@ -1463,8 +1450,6 @@ export class MaterialStudio {
         mesh,
         prevMaterial,
         nextMaterial,
-        prevOriginal,
-        nextOriginal,
         prevImported,
         nextImported,
       });
@@ -1495,26 +1480,20 @@ export class MaterialStudio {
 
     if (options.recordHistory !== false && sm && typeof sm.recordExecutedCommand === 'function' && undoRecords.length > 0) {
       const studio = this;
-      const oldMaterials = undoRecords.flatMap((r) => (Array.isArray(r.prevMaterial) ? r.prevMaterial : [r.prevMaterial])).filter(Boolean);
-      const newMaterials = undoRecords.flatMap((r) => (Array.isArray(r.nextMaterial) ? r.nextMaterial : [r.nextMaterial])).filter(Boolean);
       const restoreSlot = (rec, useNext) => {
         const ud = rec.mesh.userData || (rec.mesh.userData = {});
         const mat = useNext ? rec.nextMaterial : rec.prevMaterial;
-        const orig = useNext ? rec.nextOriginal : rec.prevOriginal;
         const imp = useNext ? rec.nextImported : rec.prevImported;
-        rec.mesh.material = Array.isArray(mat) ? mat.slice() : mat;
-        if (orig === undefined) delete ud.__originalMaterial;
-        else ud.__originalMaterial = Array.isArray(orig) ? orig.slice() : orig;
+        setEditableMaterial(rec.mesh, Array.isArray(mat) ? mat.slice() : mat);
         if (imp === undefined) delete ud.__importedMaterial;
         else ud.__importedMaterial = Array.isArray(imp) ? imp.slice() : imp;
-        const mats = Array.isArray(rec.mesh.material) ? rec.mesh.material : [rec.mesh.material];
-        mats.forEach((m) => { if (m) m.needsUpdate = true; });
       };
       sm.recordExecutedCommand({
         description: `Apply Material Preset (${presetKey})`,
         objects: undoRecords.map((r) => r.mesh),
-        oldMaterials,
-        newMaterials,
+        ...materialHistoryResources(sm,
+          undoRecords.flatMap(r => [r.prevMaterial, r.prevImported]),
+          undoRecords.flatMap(r => [r.nextMaterial, r.nextImported])),
         execute() {
           for (const rec of undoRecords) restoreSlot(rec, true);
           studio.activeMaterial = newMaterial;

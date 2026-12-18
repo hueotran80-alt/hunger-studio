@@ -73,13 +73,32 @@ function geometryByteLength(geom) {
   return total;
 }
 
+function hasResourceOwners(command) {
+  return typeof command?.visitRetainedResources === 'function' ||
+    (Array.isArray(command?.commands) && command.commands.some(hasResourceOwners));
+}
+
 /**
  * Computes approximate byte footprint for a history command.
  * @param {Object|null} command
  * @returns {number}
  */
-export function computeCommandBytes(command) {
+export function computeCommandBytes(command, seenResources = new Set()) {
   if (!command || typeof command !== 'object') return 0;
+  if (typeof command.visitRetainedResources === 'function') {
+    let total = 0;
+    command.visitRetainedResources((resource, bytes) => {
+      if (!resource || seenResources.has(resource) || !Number.isFinite(bytes) || bytes <= 0) return;
+      seenResources.add(resource);
+      total += bytes;
+    });
+    return total;
+  }
+  // A composite's cached scalar is only the sum of its children. Revisit
+  // resource-aware children in the same ledger, preserving opaque costs.
+  if (Array.isArray(command.commands) && command.commands.some(hasResourceOwners)) {
+    return command.commands.reduce((n, child) => n + computeCommandBytes(child, seenResources), 0);
+  }
   if (typeof command.bytes === 'number' && Number.isFinite(command.bytes) && command.bytes >= 0) {
     return command.bytes;
   }
@@ -108,7 +127,7 @@ export function computeCommandBytes(command) {
 
   if (Array.isArray(command.commands)) {
     for (const child of command.commands) {
-      total += computeCommandBytes(child);
+      total += computeCommandBytes(child, seenResources);
     }
   }
   return total;
@@ -466,8 +485,9 @@ export class UnifiedHistoryBus {
     const undoStack = Array.isArray(sm.undoStack) ? sm.undoStack : [];
     const redoStack = Array.isArray(sm.redoStack) ? sm.redoStack : [];
     let usedBytes = 0;
-    for (const cmd of undoStack) usedBytes += computeCommandBytes(cmd);
-    for (const cmd of redoStack) usedBytes += computeCommandBytes(cmd);
+    const seenResources = new Set();
+    for (const cmd of undoStack) usedBytes += computeCommandBytes(cmd, seenResources);
+    for (const cmd of redoStack) usedBytes += computeCommandBytes(cmd, seenResources);
     const maxBytes = Number.isFinite(Number(sm.maxHistoryBytes))
       ? Math.max(0, Number(sm.maxHistoryBytes))
       : this._maxBytesDefault;

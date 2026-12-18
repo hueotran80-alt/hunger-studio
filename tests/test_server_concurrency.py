@@ -35,13 +35,11 @@ class ServerConcurrencyTests(unittest.TestCase):
         SERVER.bridge_hub.config_file = os.path.join(self.tmp.name, "ai_config.json")
         SERVER.bridge_hub.config.update({
             "geminiKey": helpers.FAKE_GEMINI,
+            "geminiKeys": [helpers.FAKE_GEMINI],
             "openAiKey": helpers.FAKE_OPENAI,
-            "customKey": helpers.FAKE_CUSTOM,
-            "customKeys": [helpers.FAKE_CUSTOM],
-            "geminiModel": "gemini-test",
-            "customModel": "custom-test",
-            "customEndpoint": "https://motapis.com/v1",
-            "provider": "motapis",
+            "openAiKeys": [helpers.FAKE_OPENAI],
+            "openAiModel": "gpt-4o-mini",
+            "provider": "openai",
         })
         SERVER.bridge_hub._config_file_stat = None
         SERVER.STUDIO_TOKEN = ""
@@ -302,10 +300,10 @@ class ServerConcurrencyTests(unittest.TestCase):
 
         SERVER._RATE_LIMITER.reset()
         with patch.dict(os.environ, {"STUDIO_RL_AI_CHAT_PER_MIN": "3"}), \
-             patch("urllib.request.urlopen", return_value=FakeResp({"choices": [{"message": {"content": "ok"}}]})):
+             patch.object(SERVER, "_ai_urlopen", return_value=FakeResp({"choices": [{"message": {"content": "ok"}}]})):
             for idx in range(3):
                 st, _, data = helpers.request(self.host, "POST", "/api/ai/chat", {
-                    "provider": "motapis",
+                    "provider": "openai",
                     "messages": [{"role": "user", "content": f"hello {idx}"}],
                 })
                 self.assertEqual(st, 200)
@@ -313,7 +311,7 @@ class ServerConcurrencyTests(unittest.TestCase):
 
             # 4th call from same IP hits 429 rate limit
             st4, hdrs4, data4 = helpers.request(self.host, "POST", "/api/ai/chat", {
-                "provider": "motapis",
+                "provider": "openai",
                 "messages": [{"role": "user", "content": "over limit"}],
             })
             self.assertEqual(st4, 429)
@@ -328,7 +326,7 @@ class ServerConcurrencyTests(unittest.TestCase):
             with patch.dict(os.environ, {"STUDIO_RL_AI_CHAT_PER_MIN": "100"}), \
                  patch.object(SERVER, "_AI_CHAT_SEMAPHORE", tiny_sem):
                 st503, hdrs503, data503 = helpers.request(self.host, "POST", "/api/ai/chat", {
-                    "provider": "motapis",
+                    "provider": "openai",
                     "messages": [{"role": "user", "content": "busy test"}],
                 })
                 self.assertEqual(st503, 503)

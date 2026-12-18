@@ -451,15 +451,18 @@ await test('v1.0 Stage 1 removes three-gpu-pathtracer wrappers and defaults path
   assert.ok(src.includes("engineKind = 'auto'") && src.includes('renderHeroFrame'));
 });
 
-await test('motapis model list preserves all 12 verified models and adds new working models', () => {
-  const pySrc = fs.readFileSync(new URL('../server.py', import.meta.url), 'utf8');
-  for (const m of [
-    'claude-sonnet-4-6', 'claude-sonnet-5-5', 'gpt-6-luna', 'gpt-6-astra', 'gpt-5.6-sol',
-    'deepseek-v4-flash', 'DeepSeek-V4-Flash-0731', 'deepseek-v4.1-flash-1017',
-    'gemini-4-hydrogen', 'grok-4.5', 'glm-5.3-flash', 'minimax-m3', 'minimax-m2.7',
-    'kimi-k3.1-pro', 'hy4-preview'
-  ]) {
-    assert.ok(pySrc.includes(`"${m}"`), `Missing motapis model in server.py: ${m}`);
+await test('single-source AI provider catalog exposes official Gemini/OpenAI models with zero motapis', () => {
+  const catalog = JSON.parse(fs.readFileSync(new URL('../js/ai/ai-provider-catalog.json', import.meta.url), 'utf8'));
+  assert.strictEqual(catalog.providers.motapis, undefined);
+  assert.strictEqual(catalog.providers.anthropic.available, false);
+  assert.strictEqual(catalog.providers.custom.byokAllowed, false);
+  const geminiIds = catalog.providers.gemini.models.map((m) => m.id);
+  const openaiIds = catalog.providers.openai.models.map((m) => m.id);
+  for (const m of ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemma-4-31b-it']) {
+    assert.ok(geminiIds.includes(m), `Missing verified Gemini model in catalog: ${m}`);
+  }
+  for (const m of ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1']) {
+    assert.ok(openaiIds.includes(m), `Missing verified OpenAI model in catalog: ${m}`);
   }
 });
 

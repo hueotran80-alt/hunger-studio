@@ -1,0 +1,204 @@
+[
+  {
+    "name": "studio_material_catalog",
+    "domain": "material",
+    "description": "Return the versioned Hunger PBR archetype catalog and provenance notes.",
+    "inputSchema": { "type": "object", "properties": {} },
+    "target": { "kind": "hybrid", "action": "material.catalog", "methods": [], "hasLocalFallback": true },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_material_calibrate",
+    "domain": "material",
+    "description": "Normalize a PBR spec without changing the scene; returns scalar, color-space and capability issues.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "spec": { "type": "object", "description": "PBR specification object" },
+        "options": { "type": "object", "description": "Calibration options", "default": {} }
+      },
+      "required": ["spec"]
+    },
+    "target": { "kind": "agent", "methods": ["material.calibrate"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_material_apply",
+    "domain": "material",
+    "description": "Apply a calibrated archetype or full PBR spec to a mesh in one undoable agent transaction.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "Scene mesh agentId" },
+        "archetype": { "type": "string", "description": "PBR archetype ID from studio_material_catalog", "default": "" },
+        "finish": { "type": "string", "description": "Archetype finish variant", "default": "" },
+        "spec": { "type": "object", "description": "PBR spec or archetype overrides" },
+        "slot_index": { "type": "integer", "description": "Optional zero-based material slot index" },
+        "options": { "type": "object", "description": "Apply options (materialName, albedoPolicy, etc.)" }
+      },
+      "required": ["target"]
+    },
+    "target": { "kind": "agent", "methods": ["material.applySpec"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 30000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_material_validate",
+    "domain": "material",
+    "description": "Validate a live mesh material, including color spaces, UVs, physical layers and texture budgets.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "Scene mesh agentId" },
+        "options": { "type": "object", "description": "Validation options", "default": {} }
+      },
+      "required": ["target"]
+    },
+    "target": { "kind": "agent", "methods": ["material.validate"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_material_ingest",
+    "domain": "material",
+    "description": "Attach baseColor/normal/roughness/metalness/ao/emissive/height textures in one undoable transaction.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "Scene mesh agentId" },
+        "maps": { "type": "object", "description": "Map of PBR slot names to textureIds" },
+        "options": { "type": "object", "description": "Ingest options (normalConvention, roughnessMode, uvChannel, etc.)", "default": {} }
+      },
+      "required": ["target", "maps"]
+    },
+    "target": { "kind": "agent", "methods": ["material.ingest"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": true },
+    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_material_set",
+    "domain": "material",
+    "description": "Update live PBR material properties (including thickness and thinWalled) on a mesh.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "Scene mesh agentId" },
+        "patch": { "type": "object", "description": "PBR property patch object" }
+      },
+      "required": ["target", "patch"]
+    },
+    "target": { "kind": "agent", "methods": ["material.set"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_camera_list",
+    "domain": "camera",
+    "description": "List all scene cameras with active/view state, world position, optics and clip planes.",
+    "inputSchema": { "type": "object", "properties": {} },
+    "target": { "kind": "agent", "methods": ["camera.list"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_camera_create",
+    "domain": "camera",
+    "description": "Create a scene camera object with physical lens, sensor, shift, DOF and clip settings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "options": { "type": "object", "description": "Camera creation options", "default": {} }
+      }
+    },
+    "target": { "kind": "agent", "methods": ["camera.create"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_camera_frame",
+    "domain": "camera",
+    "description": "Position and aim a scene camera to frame target objects or current selection.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "agent_id": { "type": "string", "description": "Camera agentId" },
+        "target_ids": { "type": "array", "items": { "type": "string" }, "description": "Target object agentIds", "default": [] },
+        "options": { "type": "object", "description": "Framing options (fillRatio, padding)", "default": {} }
+      },
+      "required": ["agent_id"]
+    },
+    "target": { "kind": "agent", "methods": ["camera.frame"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_render_pathtrace",
+    "domain": "render",
+    "description": "Render a Cycles-style path-traced frame (WebGPU or Rust CPU WASM) and return PNG + metadata.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "samples": { "type": "integer", "description": "Samples per pixel", "default": 32 },
+        "width": { "type": "integer", "description": "Optional render width in px (0 = viewport)", "default": 0 },
+        "height": { "type": "integer", "description": "Optional render height in px (0 = viewport)", "default": 0 },
+        "scale": { "type": "number", "description": "Resolution scale when width/height are 0", "default": 0.5 },
+        "denoise": { "type": "boolean", "description": "Enable path-trace denoising", "default": true },
+        "engine": { "type": "string", "description": "Path tracing engine (auto, webgpu, rust)", "default": "auto" },
+        "tonemap": { "type": "string", "description": "Tonemapper (auto, agx, aces, neutral, linear)", "default": "auto" },
+        "save_path": { "type": "string", "description": "Optional local file path hint (ignored in remote mode)", "default": "" }
+      }
+    },
+    "target": { "kind": "agent", "methods": ["render.pathtrace"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": true },
+    "timeout": { "defaultMs": 120000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "image+text", "errorCodes": ["E_INVALID_ARG", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_set_lookdev",
+    "domain": "render",
+    "description": "Configure viewport shading mode and/or Look-Dev raster preset, false color, and fast orbit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "shading_mode": { "type": "string", "description": "Shading mode (wireframe, solid, material, rendered)", "default": "" },
+        "raster_preset": { "type": "string", "description": "Look-Dev quality preset (fast, studio, cinematic)", "default": "" },
+        "false_color": { "type": "boolean", "description": "Toggle false-color exposure view" },
+        "fast_orbit": { "type": "boolean", "description": "Toggle fast orbit viewport LOD" }
+      }
+    },
+    "target": { "kind": "agent", "methods": ["render.setShading", "render.setLookDev"] },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 20000, "maxMs": 60000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_export_model",
+    "domain": "export",
+    "description": "Export the active 3D scene as GLB, GLTF, OBJ, STL, PLY, or JSON with optional compression.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "format": { "type": "string", "enum": ["glb", "gltf", "obj", "stl", "ply", "json"], "default": "glb" },
+        "save_path": { "type": "string", "description": "Optional local file path hint (ignored in remote mode)", "default": "" },
+        "compression": { "type": "string", "enum": ["none", "quantize", "quantize_webp", "meshopt", "meshopt_webp"], "description": "GLB compression mode (none, quantize, quantize_webp, meshopt, meshopt_webp)", "default": "none" },
+        "webp_quality": { "type": "number", "description": "WebP texture quality (0..1)", "default": 0.85 },
+        "max_texture_size": { "type": "integer", "description": "Maximum texture size in pixels", "default": 1024 }
+      }
+    },
+    "target": { "kind": "action", "action": "export", "methods": ["export.glb"] },
+    "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "external", "externalSideEffect": true },
+    "timeout": { "defaultMs": 90000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_TIMEOUT", "E_CANCELLED"] }
+  }
+]

@@ -197,7 +197,7 @@ for req in ("studio_sculpt_control", "studio_paint_control", "studio_inspect_vis
     assert req in names, f"Missing tool {req}"
 
 # Mock _request to verify ImageContent + TextContent return from studio_inspect_visual
-studio_mcp._request = lambda ep, data=None, method="GET": {
+studio_mcp._request = lambda ep, data=None, method="GET", timeout_s=None: {
     "ok": True,
     "data": {
         "preset": "sculpt_qa",

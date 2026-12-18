@@ -352,7 +352,7 @@ export class AgentUI {
   // Actions
   // ---------------------------------------------------------------------------
 
-  async click(id, { confirm } = {}) {
+  async click(id, { confirm } = {}, reqCtx = null) {
     const el = this.resolve(id, 'ui.click');
     if (this._disabled(el)) {
       throw new AgentError('E_DISABLED', `Control '${id}' is disabled`,
@@ -364,19 +364,24 @@ export class AgentUI {
         throw new AgentError('E_NEEDS_CONFIRM', `'${id}' is destructive and needs confirmation`,
           `Call agent.ui.click('${id}', {confirm:true}) to ask the user via agent.session.confirm().`, 'ui.click');
       }
-      const okUser = await this.confirm({ title: 'Agent wants to perform a destructive action', message: `${def.label} (${id})`, danger: true });
+      const okUser = await (reqCtx || this).confirm({ title: 'Agent wants to perform a destructive action', message: `${def.label} (${id})`, danger: true });
       if (!okUser) throw new AgentError('E_PERMISSION', 'User denied the action', 'Ask the user or choose a non-destructive alternative.', 'ui.click');
     }
-    this.highlight(id, 600);
-    const origConfirm = window.confirm;
-    if (def?.requiresConfirm) window.confirm = () => true;
-    try {
-      if (el.tagName === 'SUMMARY') el.parentElement.open = !el.parentElement.open;
-      else if (el.tagName === 'CANVAS') throw new AgentError('E_UNSUPPORTED', 'Clicking the viewport canvas is not supported', 'Use agent.scene.select(agentId) or agent.util.raycast({x,y}).', 'ui.click');
-      else el.click();
-    } finally {
-      window.confirm = origConfirm;
-    }
+    reqCtx?.assertActive();
+    const dispatch = () => {
+      this.highlight(id, 600);
+      const origConfirm = window.confirm;
+      if (def?.requiresConfirm) window.confirm = () => true;
+      try {
+        if (el.tagName === 'SUMMARY') el.parentElement.open = !el.parentElement.open;
+        else if (el.tagName === 'CANVAS') throw new AgentError('E_UNSUPPORTED', 'Clicking the viewport canvas is not supported', 'Use agent.scene.select(agentId) or agent.util.raycast({x,y}).', 'ui.click');
+        else el.click();
+      } finally {
+        window.confirm = origConfirm;
+      }
+    };
+    if (reqCtx) await reqCtx.mutate('ui.click', dispatch);
+    else dispatch();
     await new Promise(r => setTimeout(r, 30));
     return { id, value: this._value(el), activePanel: this.activePanel() };
   }
@@ -535,7 +540,7 @@ export class AgentUI {
       'Open the owning panel first (agent.ui.openPanel) or increase timeout.', 'ui.waitFor');
   }
 
-  async shortcut(keys, opts = {}) {
+  async shortcut(keys, opts = {}, reqCtx = null) {
     if (typeof keys !== 'string' || !keys.trim()) {
       throw new AgentError('E_INVALID_ARG', 'shortcut needs a key combo string', "e.g. agent.ui.shortcut('Shift+D') or 'Numpad1'", 'ui.shortcut');
     }
@@ -552,8 +557,9 @@ export class AgentUI {
     const isDeleteShortcut = /^(delete|del|x)$/i.test(String(main || '')) && !mods.ctrlKey && !mods.altKey && !mods.metaKey;
     if (isDeleteShortcut) {
       if (!opts.confirm) throw new AgentError('E_NEEDS_CONFIRM', 'Delete shortcut needs user confirmation.', 'Pass {confirm:true} to ask the user.', 'ui.shortcut');
-      if (!await this.confirm({ title: 'Delete selection', message: 'Delete selected object(s)?', danger: true })) throw new AgentError('E_PERMISSION', 'User declined deletion.');
+      if (!await (reqCtx || this).confirm({ title: 'Delete selection', message: 'Delete selected object(s)?', danger: true })) throw new AgentError('E_PERMISSION', 'User declined deletion.');
     }
+    reqCtx?.assertActive();
     let key = main;
     let code;
     const named = { space: ' ', esc: 'Escape', escape: 'Escape', del: 'Delete', delete: 'Delete', tab: 'Tab', enter: 'Enter', period: '.', dot: '.' };
@@ -610,7 +616,8 @@ export class AgentUI {
   }
 
   /** User-facing confirmation; only a trusted (real) click resolves `true`. */
-  confirm({ title = 'Confirm', message = '', danger = false, timeoutMs = 120000 } = {}) {
+  confirm({ title = 'Confirm', message = '', danger = false, timeoutMs = 120000, signal = null } = {}) {
+    if (signal?.aborted) return Promise.resolve(false);
     if (this.autoConfirm && !danger) return Promise.resolve(true);
     if (this.autoConfirm && danger && this.autoConfirmDanger) return Promise.resolve(true);
     return new Promise(resolve => {
@@ -630,14 +637,22 @@ export class AgentUI {
       root.querySelector('.agent-confirm-title').textContent = title;
       root.querySelector('.agent-confirm-msg').textContent = message;
       let done = false;
+      let onSignalAbort = null;
       const finish = (val) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (signal && onSignalAbort) {
+          try { signal.removeEventListener('abort', onSignalAbort); } catch (_) {}
+        }
         root.remove();
         this.ctx.log.push({ level: 'info', source: 'agent', message: `confirm "${title}" -> ${val ? 'allowed' : 'denied'}` });
         resolve(val);
       };
+      if (signal && typeof signal.addEventListener === 'function') {
+        onSignalAbort = () => finish(false);
+        signal.addEventListener('abort', onSignalAbort, { once: true });
+      }
       root.querySelector('.agent-confirm-allow').addEventListener('click', (e) => {
         if (!e.isTrusted) return;
         if (root.querySelector('.agent-confirm-auto input').checked) {

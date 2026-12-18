@@ -369,12 +369,12 @@ async function proxyToApiOrigin(request, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
     if (pathname === '/mcp') {
-      return handleMcpEndpoint(request, env, url);
+      return handleMcpEndpoint(request, env, url, ctx);
     }
 
     if (pathname.startsWith('/api/cloud/') || NATIVE_API_PATHS.has(pathname)) {
@@ -382,7 +382,7 @@ export default {
     }
 
     if (pathname.startsWith('/api/')) {
-      const bridgeRes = await handleBridgeRoute(request, env, url);
+      const bridgeRes = await handleBridgeRoute(request, env, url, ctx);
       if (bridgeRes) return bridgeRes;
       return proxyToApiOrigin(request, env, url);
     }

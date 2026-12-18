@@ -11,6 +11,16 @@
  * - Export models (OBJ, STL, JSON)
  */
 
+import {
+  createExecutionContext,
+  clampTimeoutMs,
+  MAX_TOOL_TIMEOUT_MS,
+  RequestIdempotencyStore,
+  computePayloadFingerprint,
+} from './execution-lifecycle.js';
+import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
+import { createMutationGuard } from './mutation-guard.js';
+
 export function safeJsonSerialize(value, maxDepth = 6) {
   const seen = new WeakSet();
   const sanitize = (val, depth) => {
@@ -90,7 +100,9 @@ export class StudioBridge {
     this._popoverEl = null;
 
     this._initUI();
-    this.connect();
+    if (options.autoConnect !== false) {
+      this.connect();
+    }
   }
 
   _initUI() {
@@ -379,9 +391,17 @@ export class StudioBridge {
 
       this.ws.onclose = () => {
         if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+        this.cancelAllRequests('disconnected');
         this._updateBadge(false);
         this._scheduleReconnect();
       };
+
+      if (!this._unloadHooked && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        this._unloadHooked = true;
+        const abortAll = () => this.cancelAllRequests('unload');
+        window.addEventListener('pagehide', abortAll);
+        window.addEventListener('beforeunload', abortAll);
+      }
 
       this.ws.onerror = () => {
         this._updateBadge(false);
@@ -415,332 +435,564 @@ export class StudioBridge {
     }, 2500);
   }
 
+  _ensureLifecycleState() {
+    if (!(this._activeRequests instanceof Map)) this._activeRequests = new Map();
+    const sm = window.commandRegistry?.sceneManager || window.sceneManager;
+    if (!this._sessionToken || this._sessionId !== this.sessionId) {
+      this._releaseSession();
+      this._sessionToken = Symbol('bridge session');
+      this._sessionId = this.sessionId;
+      this._idempotency = null;
+    }
+    if (!this._idempotency || this._scene !== sm || this._sceneEpoch !== sm?._sceneEpoch) {
+      this._scene = sm;
+      this._sceneEpoch = sm?._sceneEpoch;
+      this._idempotency = new RequestIdempotencyStore();
+    }
+    return { active: this._activeRequests, idempotency: this._idempotency };
+  }
+
+  cancelRequest(requestId, reason = 'cancelled') {
+    const { active } = this._ensureLifecycleState();
+    const key = String(requestId || '').trim();
+    if (!key) return false;
+    const entry = active.get(key);
+    if (!entry) return false;
+    entry.ctx.cancel(reason);
+    return true;
+  }
+
+  cancelAllRequests(reason = 'disconnected') {
+    this._releaseSession(reason);
+    this._sessionToken = null;
+  }
+
+  _releaseSession(reason = 'disconnected') {
+    if (!this._sessionToken) return;
+    for (const entry of this._activeRequests.values()) entry.ctx.cancel(reason);
+    const tx = window.commandRegistry?.txManager;
+    tx?._discardStale?.();
+    const root = tx?.stack?.[0];
+    if (root?.sessionToken === this._sessionToken) {
+      while (tx.open) tx.rollback(tx.current.txId);
+    }
+  }
+
+  async _runWithLifecycle(req, { defaultTimeoutMs = 20000, label = 'bridge', onTimeout = null, run }) {
+    const { active, idempotency } = this._ensureLifecycleState();
+    const reqId = req?.requestId ? String(req.requestId).trim() : '';
+    const activeKey = reqId || `${label}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const timeoutMs = clampTimeoutMs(req?.remainingMs ?? req?.timeoutMs ?? req?.timeout, {
+      defaultMs: defaultTimeoutMs,
+      minMs: 1,
+      maxMs: MAX_TOOL_TIMEOUT_MS,
+    });
+    const txMgr = window.commandRegistry?.txManager || window.txManager || window.app?._agentTx || window.agent?._tx || null;
+    const execCtx = createExecutionContext({
+      requestId: reqId || activeKey,
+      timeoutMs,
+      caller: 'bridge',
+      confirmed: Boolean(req?.confirm),
+    });
+    const mutationGuard = createMutationGuard({
+      txManager: txMgr,
+      signal: execCtx.signal,
+      requestId: execCtx.requestId,
+      label,
+    });
+    execCtx.sessionToken = this._sessionToken;
+    const invalidate = () => execCtx.cancel('scene replaced');
+    const sm = this._scene;
+    if (sm?.off) sm.on?.('sceneInvalidated', invalidate);
+    execCtx.guard = mutationGuard.guard;
+    execCtx.ownerToken = mutationGuard.ownerToken;
+    active.set(activeKey, { ctx: execCtx, method: label });
+    let fp;
+    try {
+      // Reserve the request ID before asynchronous hashing, including cancellation.
+      const invokePromise = Promise.resolve().then(async () => {
+        if (execCtx.signal.aborted) return;
+        if (reqId) {
+          try { fp = await computePayloadFingerprint(req); }
+          catch { return { ok: false, success: false, error: { code: 'E_INVALID_ARG', message: 'Cannot fingerprint request payload.' } }; }
+          if (execCtx.signal.aborted) return;
+          const cached = idempotency.lookup(reqId, fp);
+          if (cached.status !== 'miss') {
+            fp = null;
+            return cached.response ?? { ok: false, success: false, error: cached.error };
+          }
+        }
+        if (!execCtx.signal.aborted) return run(execCtx, mutationGuard, timeoutMs);
+      });
+      const abortPromise = new Promise((resolve) => {
+        const onAbort = () => {
+          mutationGuard?.revoke(execCtx.signal.reason || 'aborted');
+          const isTimeout = execCtx.signal.reason?.code === 'E_TIMEOUT';
+          const fallback = typeof onTimeout === 'function'
+            ? onTimeout(isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED', execCtx.signal.reason)
+            : {
+                ok: false,
+                success: false,
+                error: {
+                  code: isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
+                  message: execCtx.signal.reason?.message || (isTimeout ? 'Bridge browser call timed out.' : 'Bridge browser call cancelled.'),
+                  hint: '',
+                },
+              };
+          resolve(fallback);
+        };
+        if (execCtx.signal.aborted) onAbort();
+        else execCtx.signal.addEventListener('abort', onAbort, { once: true });
+      });
+      const res = await Promise.race([invokePromise, abortPromise]);
+      if (reqId && fp && res && typeof res === 'object') {
+        idempotency.record(reqId, fp, res);
+      }
+      return res;
+    } finally {
+      sm?.off?.('sceneInvalidated', invalidate);
+      mutationGuard?.dispose();
+      active.delete(activeKey);
+      execCtx?.dispose();
+    }
+  }
+
   /**
    * Handles commands from Python server/CLI/MCP
    */
   async handleRequest(req) {
     const { action } = req;
+    const { active } = this._ensureLifecycleState();
 
+    if (action === 'cancel') {
+      const okCancel = this.cancelRequest(req.requestId || req.id, req.reason || 'cancelled');
+      return { ok: true, success: true, cancelled: okCancel };
+    }
+
+    const reqId = req?.requestId ? String(req.requestId).trim() : '';
+    if (reqId.length > 128) {
+      return { ok: false, success: false, error: { code: 'E_INVALID_ARG', message: 'requestId exceeds 128 characters.' } };
+    }
+    if (reqId && active.has(reqId)) {
+      return {
+        ok: false,
+        success: false,
+        error: { code: 'E_DUPLICATE_REQUEST', message: `Duplicate active requestId "${reqId}".`, hint: '' },
+      };
+    }
     switch (action) {
       case 'agent': {
         let toolId = null;
         const fail = (code, message, hint = '') =>
           ({ ok: false, error: { code, message, hint, toolId } });
-        try {
-          if (typeof req.method !== 'string' || req.method.length > 256 ||
-              (req.args !== undefined && !Array.isArray(req.args))) {
-            return fail('E_INVALID_ARG', 'Provide a public method path and an args array.');
-          }
-          const method = req.method.replace(/^agent\./, '');
-          const parts = method.split('.');
-          const forbidden = new Set(['prototype', 'constructor', 'token', 'private', 'caller', 'callee', 'arguments']);
-          if (parts.some(part => !/^[A-Za-z][A-Za-z0-9_]*$/.test(part) || forbidden.has(part.toLowerCase()))) {
-            return fail('E_PERMISSION', 'Only public agent method paths are callable.');
-          }
-          toolId = method;
-          // Read data descriptors only: no inherited members or accessor side effects.
-          const root = Object.getOwnPropertyDescriptor(window, 'agent');
-          let owner = root && Object.hasOwn(root, 'value') ? root.value : null;
-          if (!owner || typeof owner !== 'object') {
-            return fail('E_DISABLED', 'Agent API is not initialized.', 'Open a studio with window.agent enabled.');
-          }
-          let callable;
-          for (let i = 0; i < parts.length; i++) {
-            const descriptor = Object.getOwnPropertyDescriptor(owner, parts[i]);
-            if (!descriptor || !Object.hasOwn(descriptor, 'value')) {
-              return fail('E_NOT_FOUND', 'Public agent method was not found.');
-            }
-            if (i === parts.length - 1) {
-              callable = descriptor.value;
-            } else {
-              owner = descriptor.value;
-              if (!owner || typeof owner !== 'object') {
-                return fail('E_PERMISSION', 'Method traversal must stay within public agent objects.');
-              }
-            }
-          }
-          if (typeof callable !== 'function') {
-            return fail('E_NOT_FOUND', 'Agent path is not callable.');
-          }
-          // Root exec is intentionally allowed: its trusted agent implementation owns
-          // worker isolation. Never route it through the legacy execute/eval action.
-          let timer;
-          const timeoutMs = Number.isFinite(req.timeoutMs) ? Math.max(1, Math.min(120000, req.timeoutMs)) : 20000;
-          const callArgs = Array.isArray(req.args) ? [...req.args] : [];
-          // Align agent.exec worker timeout to never outlive the bridge call deadline
-          if (req.method === 'exec' && callArgs.length >= 1) {
-            const execOpts = (callArgs[1] && typeof callArgs[1] === 'object') ? { ...callArgs[1] } : {};
-            const reqExecTimeout = Number.isFinite(Number(execOpts.timeout)) ? Number(execOpts.timeout) : timeoutMs;
-            execOpts.timeout = Math.max(1, Math.min(timeoutMs, reqExecTimeout));
-            callArgs[1] = execOpts;
-          }
-          try {
-            let result;
-            if (req.method === 'exec') {
-              // agent.exec owns its own hard Worker timeout + busy lifecycle; await it directly so bridge never unlocks early
-              result = await Promise.resolve().then(() => Reflect.apply(callable, owner, callArgs));
-            } else {
-              result = await Promise.race([
-                Promise.resolve().then(() => Reflect.apply(callable, owner, callArgs)),
-                new Promise(resolve => {
-                  timer = setTimeout(() => resolve(fail('E_TIMEOUT', 'Agent browser call timed out.')), timeoutMs);
-                })
-              ]);
-            }
-            const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
-              ? result : { ok: true, data: result === undefined ? null : result };
-            // Fail here (with the agent contract), not later in WebSocket serialization.
-            JSON.stringify(response);
-            return response;
-          } finally {
-            clearTimeout(timer);
-          }
-        } catch (err) {
-          const codes = new Set(['E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-            'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT']);
-          if (typeof err?.toolId === 'string') toolId = err.toolId;
-          return fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
-            err?.message || 'Agent method failed.', typeof err?.hint === 'string' ? err.hint : '');
+        if (typeof req.method !== 'string' || req.method.length > 256 ||
+            (req.args !== undefined && !Array.isArray(req.args))) {
+          return fail('E_INVALID_ARG', 'Provide a public method path and an args array.');
         }
+        const method = req.method.replace(/^agent\./, '');
+        const parts = method.split('.');
+        const forbidden = new Set(['prototype', 'constructor', 'token', 'private', 'caller', 'callee', 'arguments']);
+        if (parts.some(part => !/^[A-Za-z][A-Za-z0-9_]*$/.test(part) || forbidden.has(part.toLowerCase()))) {
+          return fail('E_PERMISSION', 'Only public agent method paths are callable.');
+        }
+        toolId = method;
+        const registry = window.commandRegistry;
+        const registryReady = Boolean(
+          registry && typeof registry.invokeTool === 'function'
+          && (registry.getTool(method) || registry.listTools({ source: 'agent' }).length > 0),
+        );
+        if (!registryReady) {
+          return fail('E_DISABLED', 'Agent CommandRegistry is not initialized.', 'Open a studio with CommandRegistry initialized.');
+        }
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 20000,
+          label: method,
+          onTimeout: (code, reason) => fail(code, reason?.message || 'Agent browser call timed out.'),
+          run: async (execCtx, mutationGuard, timeoutMs) => {
+            try {
+              const callArgs = Array.isArray(req.args) ? [...req.args] : [];
+              if (method === 'exec' && callArgs.length >= 1) {
+                const execOpts = (callArgs[1] && typeof callArgs[1] === 'object') ? { ...callArgs[1] } : {};
+                const reqExecTimeout = Number.isFinite(Number(execOpts.timeout)) ? Number(execOpts.timeout) : timeoutMs;
+                execOpts.timeout = Math.max(1, Math.min(timeoutMs, reqExecTimeout));
+                callArgs[1] = execOpts;
+              }
+              const result = await registry.invokeTool(method, callArgs, {
+                enforcePolicy: true,
+                caller: 'bridge',
+                confirmed: Boolean(req.confirm),
+                timeoutMs,
+                deadlineAtMs: execCtx.deadlineAtMs,
+                signal: execCtx.signal,
+                requestId: execCtx.requestId,
+                guard: mutationGuard.guard,
+                sessionToken: execCtx.sessionToken,
+                ownerToken: mutationGuard.ownerToken,
+              });
+              const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
+                ? result : { ok: true, data: result === undefined ? null : result };
+              JSON.stringify(response);
+              return response;
+            } catch (err) {
+              if (method === 'export.glb' && ['E_TIMEOUT', 'E_CANCELLED', 'E_BUSY', 'E_EXPORT'].includes(err?.code)) {
+                const failure = exportFailure(err);
+                return fail(failure.code, failure.message);
+              }
+              const codes = new Set(['E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
+                'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_CONFIRM_REQUIRED', 'E_TX_CONFLICT', 'E_CANCELLED', 'E_IDEMPOTENCY_CONFLICT']);
+              if (typeof err?.toolId === 'string') toolId = err.toolId;
+              return fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
+                err?.message || 'Agent method failed.', typeof err?.hint === 'string' ? err.hint : '');
+            }
+          },
+        });
       }
 
-      // 1. EXECUTE DSL SCRIPT
+      // 1. EXECUTE DSL SCRIPT (routed through CommandRegistry + isolated agent-exec-worker)
       case 'execute': {
+        if (req.privileged === true) {
+          return {
+            success: false,
+            ok: false,
+            isolated: true,
+            code: 'E_PERMISSION',
+            error: { code: 'E_PERMISSION', message: 'Remote privileged execution is disabled.' },
+          };
+        }
         const code = req.code;
-        if (!code) return { success: false, error: 'No code provided' };
-
-        // Default to isolated Worker + transaction path; never silently bypass into main-realm AsyncFunction
-        const usePrivileged = Boolean(req.privileged === true);
-        if (!usePrivileged) {
-          if (!window.agent || typeof window.agent.exec !== 'function') {
-            return {
-              success: false,
-              isolated: true,
-              code: 'E_UNAVAILABLE',
-              error: 'Isolated agent.exec Worker is not ready yet; refusing silent main-realm fallback.',
-            };
-          }
-          try {
-            const rawTimeout = req.timeout ?? req.timeoutMs;
-            const timeout = Number.isFinite(Number(rawTimeout))
-              ? Math.max(1000, Math.min(120000, Math.round(Number(rawTimeout))))
-              : 30000;
-            const res = await window.agent.exec(code, { timeout });
-            if (res && res.ok === false) {
+        if (!code) return { success: false, ok: false, error: 'No code provided' };
+        const registry = window.commandRegistry;
+        if (!registry || typeof registry.invokeTool !== 'function' || !registry.getTool('exec')) {
+          return {
+            success: false,
+            ok: false,
+            isolated: true,
+            code: 'E_UNAVAILABLE',
+            error: 'Isolated agent.exec CommandRegistry tool is not ready yet; refusing unguarded fallback.',
+          };
+        }
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 30000,
+          label: 'execute',
+          onTimeout: (errCode, reason) => ({
+            success: false,
+            ok: false,
+            isolated: true,
+            code: errCode,
+            error: reason?.message || 'Isolated script execution timed out.',
+          }),
+          run: async (execCtx, mutationGuard, timeoutMs) => {
+            try {
+              const res = await registry.invokeTool('exec', [code, {
+                timeout: Math.max(1, Math.min(120000, timeoutMs)),
+                confirm: Boolean(req.confirm),
+              }], {
+                enforcePolicy: true,
+                caller: 'bridge',
+                confirmed: Boolean(req.confirm),
+                timeoutMs,
+                deadlineAtMs: execCtx.deadlineAtMs,
+                signal: execCtx.signal,
+                requestId: execCtx.requestId,
+                guard: mutationGuard.guard,
+                sessionToken: execCtx.sessionToken,
+                ownerToken: mutationGuard.ownerToken,
+              });
+              if (res && res.ok === false) {
+                return {
+                  success: false,
+                  ok: false,
+                  isolated: true,
+                  code: res.error?.code || 'E_EXEC_FAILED',
+                  error: res.error?.message || String(res.error || 'Isolated script execution failed'),
+                  result: res,
+                };
+              }
+              window.engine?.markShadowDirty?.();
+              window.engine?.requestRender?.();
+              return {
+                success: true,
+                ok: true,
+                isolated: true,
+                message: 'Script executed in isolated agent.exec Worker',
+                result: res?.data !== undefined ? res.data : (res !== undefined ? res : null),
+              };
+            } catch (err) {
               return {
                 success: false,
+                ok: false,
                 isolated: true,
-                code: res.error?.code || 'E_EXEC_FAILED',
-                error: res.error?.message || String(res.error || 'Isolated script execution failed'),
-                result: res,
+                code: err?.code || 'E_EXEC_FAILED',
+                error: err?.message || String(err),
               };
             }
-            window.engine?.markShadowDirty?.();
-            window.engine?.requestRender?.();
-            return {
-              success: true,
-              isolated: true,
-              message: 'Script executed in isolated agent.exec Worker',
-              result: res?.data !== undefined ? res.data : (res !== undefined ? res : null),
-            };
-          } catch (err) {
-            return { success: false, isolated: true, code: err?.code || 'E_EXEC_FAILED', error: err?.message || String(err) };
-          }
-        }
-
-        try {
-          console.warn('[StudioBridge] Executing DSL in privileged main-realm mode (explicit opt-in).');
-          const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-          const body = code.trim();
-          let ret;
-          try {
-            const exprFn = new AsyncFunction('studio', 'sceneManager', `"use strict";\nreturn (${body});`);
-            ret = await exprFn(window.studio, window.sceneManager);
-          } catch (syntaxErr) {
-            const runFn = new AsyncFunction('studio', 'sceneManager', `"use strict";\n${body}`);
-            ret = await runFn(window.studio, window.sceneManager);
-          }
-          window.engine?.markShadowDirty?.();
-          window.engine?.requestRender?.();
-          return { success: true, isolated: false, message: 'Script executed in privileged mode', result: ret !== undefined ? ret : null };
-        } catch (err) {
-          return { success: false, isolated: false, error: err.message, stack: err.stack };
-        }
+          },
+        });
       }
 
       // 2. TRIGGER AI 3D GENERATION
       case 'generate': {
         const prompt = req.prompt;
         if (!prompt) return { success: false, error: 'No prompt provided' };
-
-        try {
-          if (!window.aiCopilot) throw new Error('AI Copilot module not initialized in browser');
-          const result = await window.aiCopilot.sendPrompt(prompt);
-          if (!result || result.ok === false) {
-            return {
-              success: false,
-              error: result?.error || 'AI generation failed',
-              explanation: result?.explanation || null,
-              code: null,
-              objectsCount: window.sceneManager ? window.sceneManager.objects.size : 0
-            };
-          }
-          return {
-            success: true,
-            explanation: result.explanation || 'Generated 3D asset',
-            code: result.code || null,
-            objectsCount: window.sceneManager ? window.sceneManager.objects.size : 0
-          };
-        } catch (err) {
-          return { success: false, error: err.message };
-        }
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 105000,
+          label: 'generate',
+          onTimeout: (code, reason) => ({ success: false, ok: false, error: reason?.message || code }),
+          run: async () => {
+            try {
+              if (!window.aiCopilot) throw new Error('AI Copilot module not initialized in browser');
+              const sm = window.sceneManager || null;
+              const sceneEpochBefore = typeof sm?._sceneEpoch === 'number' ? sm._sceneEpoch : null;
+              const result = await window.aiCopilot.sendPrompt(prompt);
+              const valid = result?.ok === true && !result.aborted && !result.blocked && !result.executionError;
+              const codeExecuted = valid && result.executed === true && Boolean(result.code)
+                && (result.executionStatus === 'executed' || result.executionStatus === 'repaired');
+              // An epoch change means the scene was replaced, not that this tool wrote it.
+              const toolMutatedScene = valid && !result.code && result.executed === false
+                && result.executionStatus === 'not_executed'
+                && typeof result.toolCommitId === 'string' && result.toolCommitId.length > 0
+                && sm && sm === window.sceneManager && sceneEpochBefore === sm._sceneEpoch;
+              if (!codeExecuted && !toolMutatedScene) {
+                return {
+                  success: false,
+                  error: result?.executionError || result?.error || 'AI generation did not execute a verified 3D scene mutation',
+                  executionStatus: result?.executionStatus || 'failed',
+                  executed: false,
+                  explanation: result?.explanation || null,
+                  code: result?.code || null,
+                  objectsCount: sm ? sm.objects.size : 0,
+                };
+              }
+              return {
+                success: true,
+                executed: true,
+                executionStatus: codeExecuted ? result.executionStatus : 'executed',
+                ...(toolMutatedScene ? { sceneMutated: true } : {}),
+                explanation: result.explanation || 'Generated 3D asset',
+                code: result.code || null,
+                objectsCount: sm ? sm.objects.size : 0,
+              };
+            } catch (err) {
+              return { success: false, error: err.message };
+            }
+          },
+        });
       }
 
       // 3. GET SCENE OBJECTS & HIERARCHY
       case 'get_scene': {
-        try {
-          const sm = window.sceneManager;
-          const objects = [];
-          if (sm && sm.objects) {
-            sm.objects.forEach((obj, uuid) => {
-              let geomInfo = { vertices: 0, faces: 0, type: obj.isInstancedMesh ? 'InstancedMesh' : obj.type, instances: obj.isInstancedMesh ? obj.count : 1 };
-              if (obj.geometry) {
-                geomInfo.vertices = obj.geometry.attributes?.position?.count || 0;
-                geomInfo.faces = obj.geometry.index ? Math.floor(obj.geometry.index.count / 3) : Math.floor(geomInfo.vertices / 3);
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 20000,
+          label: 'get_scene',
+          run: async () => {
+            try {
+              const sm = window.sceneManager;
+              const objects = [];
+              if (sm && sm.objects) {
+                sm.objects.forEach((obj, uuid) => {
+                  const geomInfo = { vertices: 0, faces: 0, type: obj.isInstancedMesh ? 'InstancedMesh' : obj.type, instances: obj.isInstancedMesh ? obj.count : 1 };
+                  if (obj.geometry) {
+                    geomInfo.vertices = obj.geometry.attributes?.position?.count || 0;
+                    geomInfo.faces = obj.geometry.index ? Math.floor(obj.geometry.index.count / 3) : Math.floor(geomInfo.vertices / 3);
+                  }
+                  let matInfo = null;
+                  if (obj.material) {
+                    const m = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+                    matInfo = {
+                      color: m.color ? '#' + m.color.getHexString() : null,
+                      roughness: m.roughness,
+                      metalness: m.metalness,
+                      wireframe: !!m.wireframe,
+                    };
+                  }
+                  objects.push({
+                    id: obj.userData?.id || uuid,
+                    name: obj.name || 'Unnamed',
+                    type: obj.type,
+                    visible: obj.visible,
+                    position: [Number(obj.position.x.toFixed(3)), Number(obj.position.y.toFixed(3)), Number(obj.position.z.toFixed(3))],
+                    rotation: [Number(obj.rotation.x.toFixed(3)), Number(obj.rotation.y.toFixed(3)), Number(obj.rotation.z.toFixed(3))],
+                    scale: [Number(obj.scale.x.toFixed(3)), Number(obj.scale.y.toFixed(3)), Number(obj.scale.z.toFixed(3))],
+                    geometry: geomInfo,
+                    material: matInfo,
+                    selected: sm.isSelected ? sm.isSelected(obj) : (sm.getActiveObject() === obj),
+                  });
+                });
               }
-              let matInfo = null;
-              if (obj.material) {
-                const m = Array.isArray(obj.material) ? obj.material[0] : obj.material;
-                matInfo = {
-                  color: m.color ? '#' + m.color.getHexString() : null,
-                  roughness: m.roughness,
-                  metalness: m.metalness,
-                  wireframe: !!m.wireframe
-                };
-              }
-              objects.push({
-                id: obj.userData?.id || uuid,
-                name: obj.name || 'Unnamed',
-                type: obj.type,
-                visible: obj.visible,
-                position: [Number(obj.position.x.toFixed(3)), Number(obj.position.y.toFixed(3)), Number(obj.position.z.toFixed(3))],
-                rotation: [Number(obj.rotation.x.toFixed(3)), Number(obj.rotation.y.toFixed(3)), Number(obj.rotation.z.toFixed(3))],
-                scale: [Number(obj.scale.x.toFixed(3)), Number(obj.scale.y.toFixed(3)), Number(obj.scale.z.toFixed(3))],
-                geometry: geomInfo,
-                material: matInfo,
-                selected: sm.isSelected ? sm.isSelected(obj) : (sm.getActiveObject() === obj)
-              });
-            });
-          }
-
-          const active = sm ? sm.getActiveObject() : null;
-          return {
-            success: true,
-            scene: {
-              totalObjects: objects.length,
-              activeObject: active ? active.name : null,
-              objects: objects
+              const activeObj = sm ? sm.getActiveObject() : null;
+              return {
+                success: true,
+                scene: {
+                  totalObjects: objects.length,
+                  activeObject: activeObj ? activeObj.name : null,
+                  objects,
+                },
+              };
+            } catch (err) {
+              return { success: false, error: err.message };
             }
-          };
-        } catch (err) {
-          return { success: false, error: err.message };
-        }
+          },
+        });
       }
 
       // 4. CAPTURE VIEWPORT SCREENSHOT
       case 'screenshot': {
-        try {
-          if (!window.exporter) throw new Error('Exporter module not available');
-          const exp = window.exporter;
-          const shotFn = (exp.captureViewport || exp.captureRenderPNG).bind(exp);
-          const shot = await shotFn({ scale: req.scale || 1, download: false });
-          return {
-            success: true,
-            dataUrl: shot.dataUrl,
-            width: shot.width,
-            height: shot.height
-          };
-        } catch (err) {
-          return { success: false, error: err.message };
-        }
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 20000,
+          label: 'screenshot',
+          run: async () => {
+            try {
+              if (!window.exporter) throw new Error('Exporter module not available');
+              const exp = window.exporter;
+              const shotFn = (exp.captureViewport || exp.captureRenderPNG).bind(exp);
+              const shot = await shotFn({ scale: req.scale || 1, download: false });
+              return { success: true, dataUrl: shot.dataUrl, width: shot.width, height: shot.height };
+            } catch (err) {
+              return { success: false, error: err.message };
+            }
+          },
+        });
       }
 
       // 5. EXPORT 3D MODEL
       case 'export': {
-        try {
-          const format = (req.format || 'obj').toLowerCase();
-          const exp = window.exporter;
-          if (!exp) throw new Error('Exporter module not available');
-
-          let content;
-          let isBase64 = false;
-          let compressionStats = null;
-
-          if (format === 'glb') {
-            const res = await exp.exportGLTF(null, {
-              binary: true,
-              download: false,
-              compression: req.compression || 'none',
-              webpQuality: req.webpQuality,
-              maxTextureSize: req.maxTextureSize,
-              lossyDataMaps: req.lossyDataMaps,
-            });
-            let binaryStr = '';
-            const bytes = new Uint8Array(res.buffer);
-            const chunk = 8192;
-            for (let i = 0; i < bytes.byteLength; i += chunk) {
-              const sub = bytes.subarray(i, i + chunk);
-              binaryStr += String.fromCharCode.apply(null, sub);
-            }
-            content = btoa(binaryStr);
-            isBase64 = true;
-            compressionStats = res.compressionStats || null;
-          } else if (format === 'gltf') {
-            const res = await exp.exportGLTF(null, { binary: false, download: false });
-            content = res.json;
-          } else if (format === 'ply') {
-            const res = await exp.exportPLY(null, { binary: false, download: false });
-            content = typeof res.result === 'string' ? res.result : safeJsonSerialize(res.result);
-          } else if (format === 'stl') {
-            content = exp.exportSTL(null, { binary: false, download: false });
-          } else if (format === 'json') {
-            content = safeJsonSerialize(exp.serializeProject(), 10);
-          } else {
-            content = exp.generateOBJString();
-          }
-
-          return { success: true, format, content, isBase64, compressionStats };
-        } catch (err) {
-          return { success: false, error: err.message };
-        }
+        const failure = err => {
+          const error = exportFailure(err);
+          return { success: false, ok: false, code: error.code, error };
+        };
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 90000,
+          label: 'export',
+          onTimeout: code => failure({ code }),
+          run: async (execCtx) => {
+            try {
+              assertExportActive(execCtx);
+              const { format = 'glb', compression = 'none', webpQuality, maxTextureSize, meshoptLevel,
+                lossyDataMaps, quiet = true } = req;
+              validateExportOptions(req);
+              const exp = window.exporter;
+              if (!exp) return failure({ code: 'E_UNSUPPORTED' });
+              const options = { download: false, quiet, signal: execCtx.signal, deadlineAtMs: execCtx.deadlineAtMs };
+              let content;
+              let compressionStats = null;
+              const isBase64 = format === 'glb';
+              if (isBase64 || format === 'gltf') {
+                const res = await exp.exportGLTF(null, {
+                  ...options, binary: isBase64, compression, webpQuality, maxTextureSize, meshoptLevel, lossyDataMaps,
+                });
+                assertExportActive(execCtx);
+                content = isBase64 ? exportBase64(res.buffer, execCtx) : res.json;
+                compressionStats = res.compressionStats || null;
+              } else if (format === 'ply') {
+                const res = await exp.exportPLY(null, { ...options, binary: false });
+                assertExportActive(execCtx);
+                content = res.result;
+              } else if (format === 'stl') {
+                content = exp.exportSTL(null, { ...options, binary: false });
+              } else if (format === 'json') {
+                content = safeJsonSerialize(exp.serializeProject(), 10);
+              } else {
+                content = exp.generateOBJString();
+              }
+              assertExportActive(execCtx);
+              if (typeof content !== 'string' || !content) return failure({ code: 'E_EXPORT' });
+              return { success: true, format, content, isBase64, compressionStats };
+            } catch (err) { return failure(err); }
+          },
+        });
       }
 
       // 6. SELECT OBJECT
       case 'select': {
-        try {
-          const sm = window.sceneManager;
-          if (!sm) throw new Error('SceneManager not available');
-          const target = sm.resolveObject(req.name);
-          if (target) {
-            sm.select(target);
-            return { success: true, selected: target.name };
-          }
-          return { success: false, error: `Object '${req.name}' not found` };
-        } catch (err) {
-          return { success: false, error: err.message };
-        }
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 20000,
+          label: 'select',
+          run: async () => {
+            try {
+              const sm = window.sceneManager;
+              if (!sm) throw new Error('SceneManager not available');
+              const target = sm.resolveObject(req.name);
+              if (target) {
+                sm.select(target);
+                return { success: true, selected: target.name };
+              }
+              return { success: false, error: `Object '${req.name}' not found` };
+            } catch (err) {
+              return { success: false, error: err.message };
+            }
+          },
+        });
       }
 
-      // 7. CLEAR SCENE
+      // 7. CLEAR SCENE (routes strictly through CommandRegistry -> AgentAPI -> UI confirm + TxManager)
       case 'clear': {
-        try {
-          if (window.studio && typeof window.studio.clearScene === 'function') {
-            window.studio.clearScene();
-          }
-          return { success: true, message: 'Scene cleared' };
-        } catch (err) {
-          return { success: false, error: err.message };
+        if (req.confirm !== true) {
+          return {
+            success: false,
+            ok: false,
+            error: {
+              code: 'E_CONFIRM_REQUIRED',
+              message: 'Scene clear requires explicit confirmation (confirm: true).',
+              hint: 'Re-run with confirm: true after obtaining confirmation.',
+            },
+          };
         }
+        const registry = window.commandRegistry;
+        if (!registry || typeof registry.invokeTool !== 'function' || !registry.getTool('scene.clear')) {
+          return {
+            success: false,
+            ok: false,
+            error: {
+              code: 'E_DISABLED',
+              message: 'CommandRegistry scene.clear is unavailable; refusing unguarded clear bypass.',
+              hint: '',
+            },
+          };
+        }
+        return this._runWithLifecycle(req, {
+          defaultTimeoutMs: 20000,
+          label: 'clear',
+          onTimeout: (code, reason) => ({
+            success: false,
+            ok: false,
+            error: { code, message: reason?.message || 'Clear timed out.', hint: '' },
+          }),
+          run: async (execCtx, mutationGuard, timeoutMs) => {
+            try {
+              const res = await registry.invokeTool('scene.clear', [{ confirm: true }], {
+                enforcePolicy: true,
+                caller: 'bridge',
+                confirmed: true,
+                timeoutMs,
+                signal: execCtx.signal,
+                requestId: execCtx.requestId,
+                guard: mutationGuard.guard,
+                sessionToken: execCtx.sessionToken,
+                ownerToken: mutationGuard.ownerToken,
+              });
+              if (res && res.ok === false) {
+                return {
+                  success: false,
+                  ok: false,
+                  error: res.error || { code: 'E_PERMISSION', message: 'Scene clear rejected.' },
+                };
+              }
+              window.engine?.markShadowDirty?.();
+              window.engine?.requestRender?.();
+              return { success: true, ok: true, cleared: true, message: 'Scene cleared' };
+            } catch (err) {
+              return {
+                success: false,
+                ok: false,
+                error: {
+                  code: err?.code || 'E_PERMISSION',
+                  message: err?.message || String(err),
+                  hint: err?.hint || '',
+                },
+              };
+            }
+          },
+        });
       }
 
       default:

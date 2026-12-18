@@ -11,6 +11,12 @@
  *     - Exposes all 28 Hunger 3D Studio MCP tools directly over HTTPS!
  */
 
+import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
+import { glbByteLength } from './glb-payload.js';
+import { assertExportActive, runExportStage, validateExportOptions } from '../js/exporters/export-lifecycle.js';
+import { createExecutionContext } from '../js/core/execution-lifecycle.js';
+import PBR_ARCHETYPES_CATALOG from '../.agents/skills/hunger-surface-pbr/references/pbr-archetypes.json' with { type: 'json' };
+
 const SAFE_SESSION_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const PROXY_ALLOWLIST = new Set([
   'dl.polyhaven.org',
@@ -129,36 +135,6 @@ const MOCAP_SAMPLES = Object.freeze([
   { id: 'aerobics', name: 'Aerobics Workout (aerobics_exercise.webm)', file: 'models/aerobics_exercise.webm', desc: 'Full-body fitness squats and jumps (12s)' },
 ]);
 const HUNYUAN_SAMPLES = Object.freeze([]);
-
-const PBR_ARCHETYPES_CATALOG = Object.freeze({
-  schemaVersion: 1,
-  units: 'meters',
-  colorConvention: 'colorLinear is linear RGB; baseColor is sRGB #rrggbb',
-  defaults: {
-    albedoPolicy: 'realtime',
-    albedoSrgbRange: [30, 240],
-    allowLayeredMetalness: false,
-  },
-  materials: {
-    gold: { label: 'Gold', class: 'metal', baseColor: '#ffe496', colorLinear: [1.059, 0.773, 0.307], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.15, satin: 0.25, weathered: 0.6 }, defaultFinish: 'satin', confidence: 'mixed' },
-    copper: { label: 'Copper', class: 'metal', baseColor: '#f7cfbf', colorLinear: [0.932, 0.623, 0.522], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.15, satin: 0.25, oxidized: 0.6 }, defaultFinish: 'satin', confidence: 'mixed' },
-    iron: { label: 'Iron', class: 'metal', baseColor: '#c0bebb', colorLinear: [0.53, 0.513, 0.494], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.1, brushed: 0.35, weathered: 0.6 }, defaultFinish: 'brushed', confidence: 'mixed' },
-    steel: { label: 'Steel', class: 'metal', baseColor: '#dadada', colorLinear: [0.7, 0.7, 0.7], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.1, brushed: 0.32, weathered: 0.6 }, defaultFinish: 'brushed', confidence: 'practice' },
-    chrome: { label: 'Chromium', class: 'metal', baseColor: '#d3d8da', colorLinear: [0.654, 0.685, 0.701], metalness: 1, ior: 1.5, roughnessByFinish: { polished: 0.03 }, defaultFinish: 'polished', confidence: 'mixed' },
-    concrete: { label: 'Concrete', class: 'dielectric', baseColor: '#bdbdbd', colorLinear: [0.51, 0.51, 0.51], metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.85, damp: 0.55 }, defaultFinish: 'matte', confidence: 'mixed' },
-    porcelain: { label: 'Porcelain', class: 'dielectric', baseColor: '#e0e0dd', colorLinear: [0.745, 0.745, 0.723], metalness: 0, ior: 1.5, roughnessByFinish: { glazed: 0.2, unglazed: 0.7 }, defaultFinish: 'glazed', confidence: 'mixed' },
-    nano_matte: { label: 'Ultra-matte laminate', class: 'dielectric', baseColor: '#d6d2ca', metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.7 }, defaultFinish: 'matte', requiresOverride: ['baseColor'], confidence: 'practice' },
-    water: { label: 'Water', class: 'transmissive', baseColor: '#fbffff', colorLinear: [0.969, 0.996, 0.997], metalness: 0, ior: 1.333, transmission: 1, roughnessByFinish: { still: 0.02 }, defaultFinish: 'still', confidence: 'mixed' },
-    glass: { label: 'Float glass', class: 'transmissive', baseColor: '#ffffff', colorLinear: [1, 1, 1], metalness: 0, ior: 1.52, transmission: 1, roughnessByFinish: { clear: 0 }, defaultFinish: 'clear', confidence: 'practice' },
-    car_paint: { label: 'Coated car paint', class: 'coated', baseColor: '#c31e1e', metalness: 0, ior: 1.5, roughnessByFinish: { gloss: 0.3 }, defaultFinish: 'gloss', clearcoat: 1, clearcoatRoughness: 0.05, requiresOverride: ['baseColor'], confidence: 'practice' },
-    skin: { label: 'Human skin base', class: 'organic', baseColor: '#e8beac', metalness: 0, ior: 1.4, roughnessByFinish: { natural: 0.5 }, defaultFinish: 'natural', unsupported: ['subsurface'], confidence: 'practice' },
-    velvet: { label: 'Velvet', class: 'fabric', baseColor: '#24214f', metalness: 0, ior: 1.5, roughnessByFinish: { soft: 0.8 }, defaultFinish: 'soft', sheen: 0.5, sheenRoughness: 0.5, confidence: 'practice' },
-    rubber: { label: 'Matte rubber', class: 'dielectric', baseColor: '#222428', metalness: 0, ior: 1.45, roughnessByFinish: { matte: 0.92 }, defaultFinish: 'matte', confidence: 'practice' },
-    wood: { label: 'Varnished wood', class: 'dielectric', baseColor: '#8b5a2b', metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.65, varnished: 0.4 }, defaultFinish: 'varnished', clearcoat: 0.25, clearcoatRoughness: 0.25, confidence: 'practice' },
-    fabric: { label: 'Woven fabric', class: 'fabric', baseColor: '#64748b', metalness: 0, ior: 1.5, roughnessByFinish: { matte: 0.9 }, defaultFinish: 'matte', sheen: 0.3, sheenRoughness: 0.65, confidence: 'practice' },
-  },
-});
-
 const ARCHETYPE_SPEC_KEYS = ['baseColor', 'colorLinear', 'metalness', 'ior', 'clearcoat', 'clearcoatRoughness', 'transmission', 'sheen', 'sheenRoughness'];
 
 function isPlainObject(v) {
@@ -191,380 +167,149 @@ function resolveMaterialArchetype(archetypeId, finish, overrides) {
   if (selectedFinish) {
     spec.roughness = finishes[selectedFinish];
   }
+  if (('baseColor' in ov || 'color' in ov) && !('colorLinear' in ov)) {
+    delete spec.colorLinear;
+  } else if ('colorLinear' in ov && !('baseColor' in ov) && !('color' in ov)) {
+    delete spec.baseColor;
+    delete spec.color;
+  }
   Object.assign(spec, ov);
   return { spec, selectedFinish, entry };
 }
 
-function buildExportCommand(params = {}) {
-  const format = String(params.format || 'glb').toLowerCase();
-  const compression = String(params.compression || 'none').trim().toLowerCase() || 'none';
-  const rawQuality = params.webpQuality ?? params.webp_quality;
-  const webpQuality = Number.isFinite(Number(rawQuality)) ? Math.max(0, Math.min(1, Number(rawQuality))) : 0.85;
-  const rawMaxTex = params.maxTextureSize ?? params.max_texture_size;
-  const maxTextureSize = Number.isFinite(Number(rawMaxTex)) ? Math.max(64, Math.round(Number(rawMaxTex))) : 1024;
-  return {
-    action: 'export',
-    format,
-    compression,
-    webpQuality,
-    maxTextureSize,
-  };
+const EXPORT_TOOL = getToolContract('studio_export_model');
+const REST_EXPORT_KEYS = new Set(['webpQuality', 'maxTextureSize', 'timeoutMs', 'requestId']);
+
+function buildExportCommand(params, rest) {
+  const props = EXPORT_TOOL.inputSchema.properties;
+  if (!isPlainObject(params) || Object.keys(params).some(key =>
+    !Object.hasOwn(props, key) && !(rest && REST_EXPORT_KEYS.has(key)))) {
+    throw new Error('Expected an object with supported export arguments.');
+  }
+  // The catalog permits a local path hint; never send it to the remote browser.
+  if ('save_path' in params && (typeof params.save_path !== 'string' || params.save_path.includes('\0'))) {
+    throw new Error('Invalid save_path.');
+  }
+  if (('webpQuality' in params && 'webp_quality' in params)
+    || ('maxTextureSize' in params && 'max_texture_size' in params)) {
+    throw new Error('Duplicate export option.');
+  }
+  const { format = props.format.default, compression = props.compression.default,
+    webpQuality = props.webp_quality.default, maxTextureSize = props.max_texture_size.default,
+    webp_quality: quality = webpQuality, max_texture_size: size = maxTextureSize,
+    timeoutMs = EXPORT_TOOL.timeout.defaultMs, requestId } = params;
+  const command = { action: 'export', format, compression, webpQuality: quality, maxTextureSize: size, timeoutMs };
+  validateExportOptions(command);
+  if (timeoutMs !== resolveToolTimeoutMs(EXPORT_TOOL.name, timeoutMs)) throw new Error('Invalid timeoutMs.');
+  if (requestId !== undefined) {
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 128) throw new Error('Invalid requestId.');
+    command.requestId = requestId;
+  }
+  return command;
 }
 
-export const MCP_TOOLS = Object.freeze([
-  {
-    name: 'studio_agent_call',
-    description: 'Call a public window.agent method (e.g. scene.tree, object.create, camera.frame) with positional args.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        method: { type: 'string', description: 'Dotted agent method name, e.g. "scene.tree"' },
-        args: { type: 'array', items: {}, description: 'Positional arguments array', default: [] },
-      },
-      required: ['method'],
+// A TCP FIN alone does not abort workerd's request signal. For slow MCP
+// exports, write legal leading JSON whitespace to detect a closed reader.
+// Fast responses and REST (which uses distinct HTTP status codes) stay intact.
+async function streamMcpExport(pending, ctx) {
+  let timer;
+  const early = await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 500); })]);
+  clearTimeout(timer);
+  if (early) return early;
+  const stream = new ReadableStream({
+    start(controller) {
+      const heartbeat = () => {
+        if (controller.desiredSize > 0) controller.enqueue(Uint8Array.of(32));
+      };
+      heartbeat();
+      timer = setInterval(heartbeat, 500);
+      pending.then(async response => {
+        clearInterval(timer);
+        if (controller.desiredSize === null) return;
+        for await (const chunk of response.body) controller.enqueue(chunk);
+        controller.close();
+      }).catch(err => {
+        clearInterval(timer);
+        controller.error(err);
+      });
     },
-  },
-  {
-    name: 'studio_list_agent_tools',
-    description: 'Discover available window.agent tools and capability contracts, or search docs by keyword.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Optional keyword to search docs.search; empty returns caps summary', default: '' },
-      },
+    cancel() {
+      clearInterval(timer);
+      ctx.cancel('cancelled');
     },
-  },
-  {
-    name: 'studio_execute_dsl',
-    description: 'Execute JavaScript 3D modeling DSL code in the live Hunger 3D Studio viewport.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        code: { type: 'string', description: 'JavaScript code using studio.* DSL and THREE' },
-      },
-      required: ['code'],
-    },
-  },
-  {
-    name: 'studio_generate_3d',
-    description: 'Prompt Hunger AI Copilot to generate or modify a 3D scene from natural language.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        prompt: { type: 'string', description: 'Natural language 3D modeling instruction' },
-      },
-      required: ['prompt'],
-    },
-  },
-  {
-    name: 'studio_get_scene',
-    description: 'Inspect all active 3D meshes, hierarchy, polygon/vertex counts, materials, transforms, and selection.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_capture_viewport',
-    description: 'Capture a PNG screenshot of the live 3D viewport in Hunger 3D Studio.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        save_path: { type: 'string', description: 'Optional local file path hint (ignored in remote mode)', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_export_model',
-    description: 'Export the active 3D scene as GLB, GLTF, OBJ, STL, PLY, or JSON with optional compression.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        format: { type: 'string', enum: ['glb', 'gltf', 'obj', 'stl', 'ply', 'json'], default: 'glb' },
-        save_path: { type: 'string', description: 'Optional local file path hint (ignored in remote mode)', default: '' },
-        compression: { type: 'string', description: 'Compression mode (none, meshopt, draco, webp)', default: 'none' },
-        webp_quality: { type: 'number', description: 'WebP texture quality (0..1)', default: 0.85 },
-        max_texture_size: { type: 'integer', description: 'Maximum texture size in pixels', default: 1024 },
-      },
-    },
-  },
-  {
-    name: 'studio_select_object',
-    description: 'Select a specific 3D object by its name or ID in the Hunger viewport.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        name: { type: 'string', description: 'Object name or UUID' },
-      },
-      required: ['name'],
-    },
-  },
-  {
-    name: 'studio_clear_scene',
-    description: 'Clear all objects and reset the 3D scene in Hunger 3D Studio.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_material_catalog',
-    description: 'Return the versioned Hunger PBR archetype catalog and provenance notes.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_material_calibrate',
-    description: 'Normalize a PBR spec without changing the scene; returns scalar, color-space and capability issues.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        spec: { type: 'object', description: 'PBR specification object' },
-        options: { type: 'object', description: 'Calibration options', default: {} },
-      },
-      required: ['spec'],
-    },
-  },
-  {
-    name: 'studio_material_apply',
-    description: 'Apply a calibrated archetype or full PBR spec to a mesh in one undoable agent transaction.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        archetype: { type: 'string', description: 'PBR archetype ID from studio_material_catalog', default: '' },
-        finish: { type: 'string', description: 'Archetype finish variant', default: '' },
-        spec: { type: 'object', description: 'PBR spec or archetype overrides' },
-        slot_index: { type: 'integer', description: 'Optional zero-based material slot index' },
-        options: { type: 'object', description: 'Apply options (materialName, albedoPolicy, etc.)' },
-      },
-      required: ['target'],
-    },
-  },
-  {
-    name: 'studio_material_validate',
-    description: 'Validate a live mesh material, including color spaces, UVs, physical layers and texture budgets.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        options: { type: 'object', description: 'Validation options', default: {} },
-      },
-      required: ['target'],
-    },
-  },
-  {
-    name: 'studio_material_ingest',
-    description: 'Attach baseColor/normal/roughness/metalness/ao/emissive/height textures in one undoable transaction.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        maps: { type: 'object', description: 'Map of PBR slot names to textureIds' },
-        options: { type: 'object', description: 'Ingest options (normalConvention, roughnessMode, uvChannel, etc.)', default: {} },
-      },
-      required: ['target', 'maps'],
-    },
-  },
-  {
-    name: 'studio_material_set',
-    description: 'Update live PBR material properties (including thickness and thinWalled) on a mesh.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'Scene mesh agentId' },
-        patch: { type: 'object', description: 'PBR property patch object' },
-      },
-      required: ['target', 'patch'],
-    },
-  },
-  {
-    name: 'studio_camera_list',
-    description: 'List all scene cameras with active/view state, world position, optics and clip planes.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_camera_create',
-    description: 'Create a scene camera object with physical lens, sensor, shift, DOF and clip settings.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        options: { type: 'object', description: 'Camera creation options', default: {} },
-      },
-    },
-  },
-  {
-    name: 'studio_camera_frame',
-    description: 'Position and aim a scene camera to frame target objects or current selection.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agent_id: { type: 'string', description: 'Camera agentId' },
-        target_ids: { type: 'array', items: { type: 'string' }, description: 'Target object agentIds', default: [] },
-        options: { type: 'object', description: 'Framing options (fillRatio, padding)', default: {} },
-      },
-      required: ['agent_id'],
-    },
-  },
-  {
-    name: 'studio_render_pathtrace',
-    description: 'Render a Cycles-style path-traced frame (WebGPU or Rust CPU WASM) and return PNG + metadata.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        samples: { type: 'integer', description: 'Samples per pixel', default: 32 },
-        width: { type: 'integer', description: 'Optional render width in px (0 = viewport)', default: 0 },
-        height: { type: 'integer', description: 'Optional render height in px (0 = viewport)', default: 0 },
-        scale: { type: 'number', description: 'Resolution scale when width/height are 0', default: 0.5 },
-        denoise: { type: 'boolean', description: 'Enable path-trace denoising', default: true },
-        engine: { type: 'string', description: 'Path tracing engine (auto, webgpu, rust)', default: 'auto' },
-        tonemap: { type: 'string', description: 'Tonemapper (auto, agx, aces, neutral, linear)', default: 'auto' },
-        save_path: { type: 'string', description: 'Optional local file path hint (ignored in remote mode)', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_set_lookdev',
-    description: 'Configure viewport shading mode and/or Look-Dev raster preset, false color, and fast orbit.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        shading_mode: { type: 'string', description: 'Shading mode (wireframe, solid, material, rendered)', default: '' },
-        raster_preset: { type: 'string', description: 'Look-Dev quality preset (fast, studio, cinematic)', default: '' },
-        false_color: { type: 'boolean', description: 'Toggle false-color exposure view' },
-        fast_orbit: { type: 'boolean', description: 'Toggle fast orbit viewport LOD' },
-      },
-    },
-  },
-  {
-    name: 'studio_history_inspect',
-    description: 'Inspect the Studio undo/redo history stack and memory snapshot.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'studio_history_jump',
-    description: 'Navigate or clear the Studio history stack (jump, undo, redo, or clear).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['jump', 'undo', 'redo', 'clear'], default: 'jump' },
-        index: { type: 'integer', description: 'Target history index when action is jump', default: -1 },
-      },
-    },
-  },
-  {
-    name: 'studio_animation_control',
-    description: 'Control timeline or character animation playback (clips, play, pause, stop, seek).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['clips', 'play', 'pause', 'stop', 'seek'], default: 'clips' },
-        clip: { type: 'string', description: 'Clip ID or name for play', default: '' },
-        time: { type: 'number', description: 'Seek time in seconds', default: 0.0 },
-        loop: { type: 'boolean', description: 'Loop playback', default: true },
-        agent_id: { type: 'string', description: 'Optional target object agentId', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_uv_unwrap',
-    description: 'Inspect, unwrap, project, or pack UVs for a mesh (smart, cube, pack, or list).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agent_id: { type: 'string', description: 'Mesh agentId' },
-        method: { type: 'string', description: 'UV operation (smart, cube, pack, list)', default: 'smart' },
-        options: { type: 'object', description: 'UV operation options', default: {} },
-      },
-      required: ['agent_id'],
-    },
-  },
-  {
-    name: 'studio_physics_control',
-    description: 'Inspect, configure, bind rigid bodies, or step/bake Rapier physics (status, configure, set_body, step).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['status', 'configure', 'set_body', 'step'], default: 'status' },
-        agent_id: { type: 'string', description: 'Target object agentId for set_body', default: '' },
-        config: { type: 'object', description: 'Physics world or rigid body configuration', default: {} },
-        frames: { type: 'integer', description: 'Number of simulation frames to step', default: 30 },
-        bake: { type: 'boolean', description: 'Bake stepped simulation to timeline keyframes', default: false },
-      },
-    },
-  },
-  {
-    name: 'studio_preferences',
-    description: 'Get or update Studio user preferences (get or update).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['get', 'update'], default: 'get' },
-        patch: { type: 'object', description: 'Preferences patch object when action is update' },
-      },
-    },
-  },
-  {
-    name: 'studio_community_list',
-    description: 'Browse or search published Hunger 3D Studio community scenes and assets.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        category: { type: 'string', description: 'Category filter', default: 'all' },
-        query: { type: 'string', description: 'Search keyword', default: '' },
-      },
-    },
-  },
-  {
-    name: 'studio_sculpt_control',
-    description: 'Run Sculpt Mode 2.0 & Rust WASM operations (enter, exit, build_clay, fuse_meshes, voxel_remesh, subdivide, smooth_mesh, remove_islands, diagnose, stroke_batch, stroke_paths, guided_pass, shrinkwrap).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['enter', 'exit', 'build_clay', 'fuse_meshes', 'voxel_remesh', 'subdivide', 'smooth_mesh', 'remove_islands', 'diagnose', 'stroke_batch', 'stroke_paths', 'guided_pass', 'shrinkwrap'], default: 'diagnose' },
-        agent_id: { type: 'string', default: '' },
-        target_id: { type: 'string', default: '' },
-        agent_ids: { type: 'array', items: { type: 'string' } },
-        primitives: { type: 'array' },
-        balls: { type: 'array' },
-        strokes: { type: 'array' },
-        paths: { type: 'array' },
-        options: { type: 'object', additionalProperties: true },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'studio_paint_control',
-    description: 'Run 3D Vertex Polypaint tools (curvature_tint, stroke_paths, dirty_vertex_colors, project_guide_colors).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['curvature_tint', 'stroke_paths', 'dirty_vertex_colors', 'project_guide_colors'], default: 'curvature_tint' },
-        agent_id: { type: 'string', default: '' },
-        paths: { type: 'array' },
-        options: { type: 'object', additionalProperties: true },
-      },
-      required: ['agent_id'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'studio_inspect_visual',
-    description: 'Capture an auto-framed multi-angle visual QA sheet (sculpt_qa, closeup, turnaround, compare_ref) with Clay/Normal MatCap + Wireframe overlays, optional Silhouette IoU diff map, and mesh topology diagnostics.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        preset: { type: 'string', enum: ['sculpt_qa', 'closeup', 'turnaround', 'compare_ref'], default: 'sculpt_qa' },
-        agent_id: { type: 'string', default: '' },
-        targets: { type: 'array' },
-        ref_image_url: { type: 'string', default: '' },
-        ref_azimuth: { type: 'number', default: 0 },
-        ref_elevation: { type: 'number', default: 4 },
-        shading: { type: 'string', enum: ['shaded', 'clay', 'red-wax', 'normal', 'normal_wire'], default: 'shaded' },
-        include_diagnostics: { type: 'boolean', default: true },
-        width: { type: 'integer', minimum: 512, maximum: 2560 },
-        height: { type: 'integer', minimum: 512, maximum: 2048 },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-]);
+  });
+  return new Response(stream, { headers: MCP_RESULT_HEADERS });
+}
+
+// Export uses the same validation and bridge failure envelope for REST and MCP.
+// Never forward raw bridge messages, paths, exception text or rejected values.
+async function dispatchExport(request, env, sessionId, token, args, respond, worker, rest = false, mcpRequestId) {
+  const fail = (status, code, message) => respond(status, {
+    success: false, ok: false, error: { code, message, hint: '', toolId: null },
+  });
+  let command;
+  try {
+    command = buildExportCommand(args, rest);
+    if (mcpRequestId != null) command.mcpRequestId = mcpRequestId;
+  } catch (err) {
+    return fail(400, 'E_INVALID_ARG', err.message);
+  }
+  const ctx = createExecutionContext({ signal: request.signal, timeoutMs: command.timeoutMs });
+  const pending = completeExport();
+  if (!worker?.waitUntil) return pending;
+  // A disconnected invocation may be destroyed before a subrequest abort
+  // reaches the DO. Keep the targeted cleanup alive, including for REST.
+  worker.waitUntil(pending.then(async () => {
+    if (ctx.signal.aborted) await dispatchBridgeCommand(env, sessionId, token,
+      { action: 'cancel_export', dispatchKey: command.dispatchKey });
+  }));
+  return rest ? pending : streamMcpExport(pending, ctx);
+
+  async function completeExport() {
+    command.dispatchKey = crypto.randomUUID();
+    let response;
+    try {
+      const { status, data } = await runExportStage(ctx, () => dispatchBridgeCommand(env, sessionId, token, {
+        ...command, remainingMs: Math.max(1, ctx.remainingMs()),
+      }, ctx.signal));
+      assertExportActive(ctx);
+      if (status >= 400 || data?.success !== true || data.ok === false || data.error) {
+        const raw = data?.error?.code ?? data?.code;
+        const code = typeof raw === 'string' && /^E_[A-Z][A-Z0-9_]{0,47}$/.test(raw)
+          ? raw : status === 504 ? 'E_TIMEOUT' : 'E_EXPORT';
+        return fail(status >= 400 ? status : 500, code, `Model export failed (${code}).`);
+      }
+      if ((data.format !== undefined && data.format !== command.format)
+        || typeof data.content !== 'string' || !data.content || data.isBase64 !== (command.format === 'glb')) {
+        return fail(502, 'E_EXPORT', 'Invalid export payload.');
+      }
+      let byteLength;
+      if (data.isBase64) {
+        try { byteLength = glbByteLength(data.content, data.compressionStats); }
+        catch { byteLength = 0; }
+        assertExportActive(ctx);
+        if (!byteLength) return fail(502, 'E_EXPORT', 'Invalid GLB payload.');
+      }
+      // Formatting and JSON serialization can be sizeable synchronous stages.
+      // Do not publish a body constructed after the original deadline.
+      response = respond(status, { ...data, format: command.format }, byteLength);
+      assertExportActive(ctx);
+      return response;
+    } catch (err) {
+      if (response?.body) void response.body.cancel().catch(() => {});
+      if (err?.code === 'E_TIMEOUT' || err?.code === 'E_CANCELLED') {
+        const timeout = err.code === 'E_TIMEOUT';
+        ctx.cancel(timeout ? 'timeout' : 'cancelled');
+        return fail(timeout ? 504 : 499, err.code, timeout ? 'Export deadline exceeded.' : 'Export cancelled.');
+      }
+      return fail(502, 'E_EXPORT', 'Export bridge unavailable.');
+    } finally {
+      ctx.dispose();
+    }
+  }
+}
+
+export const MCP_TOOLS = toMcpToolDefinitions({ transport: 'edge' });
 
 function extractSessionAndToken(request, url) {
   const rawSession = (
@@ -605,7 +350,7 @@ export async function getBridgeConnectedCount(env, sessionId = 'default') {
   }
 }
 
-async function dispatchBridgeCommand(env, sessionId, token, payload) {
+async function dispatchBridgeCommand(env, sessionId, token, payload, signal) {
   const stub = getHubStub(env, sessionId);
   if (!stub) {
     return {
@@ -619,11 +364,15 @@ async function dispatchBridgeCommand(env, sessionId, token, payload) {
   }
   const headers = { 'Content-Type': 'application/json', 'X-Studio-Session': sessionId };
   if (token) headers['X-Studio-Token'] = token;
+  const bodyPayload = payload && !payload.requestId
+    ? { ...payload, requestId: crypto.randomUUID() }
+    : payload;
   const resp = await stub.fetch(
     new Request(`https://bridge.internal/command?session=${encodeURIComponent(sessionId)}`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(payload),
+      body: JSON.stringify(bodyPayload),
+      signal,
     }),
   );
   const data = await resp.json().catch(() => ({ success: false, ok: false, error: 'Invalid bridge response' }));
@@ -641,7 +390,7 @@ async function readJsonSafe(request) {
   }
 }
 
-export async function handleBridgeRoute(request, env, url) {
+export async function handleBridgeRoute(request, env, url, worker) {
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const { sessionId, token } = extractSessionAndToken(request, url);
@@ -751,9 +500,22 @@ export async function handleBridgeRoute(request, env, url) {
   let commandPayload = null;
   if (path === '/api/agent/call' && method === 'POST') {
     const body = await readJsonSafe(request);
-    commandPayload = { action: 'agent', method: body.method, args: Array.isArray(body.args) ? body.args : [] };
+    commandPayload = {
+      action: 'agent',
+      method: body.method,
+      args: Array.isArray(body.args) ? body.args : [],
+      ...(Number.isFinite(Number(body.timeoutMs)) ? { timeoutMs: Number(body.timeoutMs) } : {}),
+      ...(body.requestId ? { requestId: String(body.requestId).slice(0, 128) } : {}),
+      ...(body.confirm === true ? { confirm: true } : {}),
+    };
   } else if (path === '/api/execute' && method === 'POST') {
     const body = await readJsonSafe(request);
+    if (body.privileged === true) {
+      return Response.json(
+        { success: false, ok: false, error: { code: 'E_PERMISSION', message: 'Remote privileged execution is disabled.' } },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
     commandPayload = {
       action: 'execute',
       code: String(body.code || ''),
@@ -766,34 +528,42 @@ export async function handleBridgeRoute(request, env, url) {
     commandPayload = { action: 'get_scene' };
   } else if (path === '/api/screenshot' && method === 'GET') {
     commandPayload = { action: 'screenshot' };
-  } else if (path === '/api/export' && method === 'POST') {
+  } else if (path === '/api/export/cancel' && method === 'POST') {
     const body = await readJsonSafe(request);
-    commandPayload = buildExportCommand(body);
+    if (typeof body?.requestId !== 'string' || !body.requestId.trim() || body.requestId.length > 128) {
+      return Response.json({ success: false }, { status: 400 });
+    }
+    commandPayload = { action: 'cancel_export', targetRequestId: body.requestId };
+  } else if (path === '/api/export' && method === 'POST') {
+    const body = await request.json().catch(() => null);
+    return dispatchExport(request, env, sessionId, token, body,
+      (status, data) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } }), worker, true);
   } else if (path === '/api/select' && method === 'POST') {
     const body = await readJsonSafe(request);
     commandPayload = { action: 'select', name: String(body.name || '') };
   } else if (path === '/api/clear' && method === 'POST') {
-    commandPayload = { action: 'clear' };
+    const body = await readJsonSafe(request);
+    commandPayload = { action: 'clear', confirm: body.confirm === true };
   }
 
   if (!commandPayload) return null;
 
+  commandPayload.timeoutMs = resolveToolTimeoutMs(
+    commandPayload.method || commandPayload.action,
+    commandPayload.timeoutMs,
+  );
   const { status, data } = await dispatchBridgeCommand(env, sessionId, token, commandPayload);
   return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 }
 
+const MCP_RESULT_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'Access-Control-Allow-Origin': '*',
+};
+
 function mcpResult(id, result) {
-  return Response.json(
-    { jsonrpc: '2.0', id, result },
-    {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*',
-      },
-    },
-  );
+  return Response.json({ jsonrpc: '2.0', id, result }, { headers: MCP_RESULT_HEADERS });
 }
 
 function mcpError(id, code, message, httpStatus = 200) {
@@ -827,7 +597,7 @@ function formatSceneText(scene = {}) {
   return lines.join('\n');
 }
 
-export async function handleMcpEndpoint(request, env, url) {
+export async function handleMcpEndpoint(request, env, url, worker) {
   const method = request.method.toUpperCase();
   if (method === 'OPTIONS') {
     return new Response(null, {
@@ -864,6 +634,7 @@ export async function handleMcpEndpoint(request, env, url) {
     return mcpError(req?.id ?? null, -32600, 'Invalid Request: expected JSON-RPC 2.0 object', 400);
   }
 
+  const { sessionId, token } = extractSessionAndToken(request, url);
   const { id, method: rpcMethod, params = {} } = req;
 
   if (rpcMethod === 'initialize') {
@@ -872,6 +643,15 @@ export async function handleMcpEndpoint(request, env, url) {
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: 'hunger-3d-studio', version: '2.0.0' },
     });
+  }
+  if (rpcMethod === 'notifications/cancelled') {
+    const target = params?.requestId;
+    if (typeof target !== 'string' && !Number.isSafeInteger(target)) {
+      return mcpError(id, -32602, 'Invalid cancellation requestId.');
+    }
+    const { status } = await dispatchBridgeCommand(env, sessionId, token,
+      { action: 'cancel_export', mcpRequestId: target });
+    return new Response(null, { status: status >= 400 ? status : 202, headers: { 'Access-Control-Allow-Origin': '*' } });
   }
   if (rpcMethod === 'notifications/initialized') {
     return new Response(null, { status: 202, headers: { 'Access-Control-Allow-Origin': '*' } });
@@ -888,13 +668,29 @@ export async function handleMcpEndpoint(request, env, url) {
 
   const toolName = String(params?.name || '');
   const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-  const { sessionId, token } = extractSessionAndToken(request, url);
 
   const toolArgError = (code, message, hint = '') =>
     mcpResult(id, {
       content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { code, message, hint, toolId: null } }) }],
       isError: true,
     });
+
+  if (toolName === EXPORT_TOOL.name) {
+    if (id != null && typeof id !== 'string' && !Number.isSafeInteger(id)) {
+      return mcpError(null, -32600, 'Invalid export request id.');
+    }
+    if (params.arguments != null && !isPlainObject(params.arguments)) {
+      return mcpError(id, -32602, 'Invalid params: arguments must be an object.');
+    }
+    return dispatchExport(request, env, sessionId, token,
+      params.arguments === undefined ? {} : params.arguments, (_status, data, byteLength) => {
+        if (!data.success) return toolArgError(data.error.code, data.error.message);
+        const { format, isBase64, content, compressionStats } = data;
+        const sizeKb = (byteLength ?? content.length) / 1024;
+        const out = { format, isBase64, sizeKb: Number(sizeKb.toFixed(1)), content, compressionStats };
+        return mcpResult(id, { content: [{ type: 'text', text: JSON.stringify(out) }] });
+      }, worker, false, id);
+  }
 
   const requireAgentIdArg = (val, field = 'agent_id') => {
     if (typeof val !== 'string' || !val.trim() || val.length > 200) {
@@ -1004,14 +800,11 @@ export async function handleMcpEndpoint(request, env, url) {
       case 'studio_capture_viewport':
         commandPayload = { action: 'screenshot' };
         break;
-      case 'studio_export_model':
-        commandPayload = buildExportCommand(args);
-        break;
       case 'studio_select_object':
         commandPayload = { action: 'select', name: String(args.name || '') };
         break;
       case 'studio_clear_scene':
-        commandPayload = { action: 'clear' };
+        commandPayload = { action: 'clear', confirm: args.confirm === true };
         break;
       case 'studio_material_calibrate': {
         if (!isPlainObject(args.spec)) throw new Error('spec must be a JSON object.');
@@ -1099,13 +892,22 @@ export async function handleMcpEndpoint(request, env, url) {
         if (args.target_ids !== undefined && args.target_ids !== null && !Array.isArray(args.target_ids)) {
           throw new Error('target_ids must be an array of agentIds.');
         }
+        const cleanTargets = [];
+        for (let i = 0; i < (args.target_ids || []).length; i += 1) {
+          const tid = args.target_ids[i];
+          if (typeof tid !== 'string' || !tid.trim()) {
+            throw new Error(`target_ids[${i}] must be a non-empty scene agentId.`);
+          }
+          cleanTargets.push(tid.trim());
+        }
         if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
           throw new Error('options must be a JSON object.');
         }
+        const targetArg = cleanTargets.length === 0 ? null : (cleanTargets.length === 1 ? cleanTargets[0] : cleanTargets);
         commandPayload = {
           action: 'agent',
           method: 'camera.frame',
-          args: [cid, Array.isArray(args.target_ids) ? args.target_ids : [], args.options || {}],
+          args: [cid, targetArg, args.options || {}],
         };
         break;
       }
@@ -1144,23 +946,23 @@ export async function handleMcpEndpoint(request, env, url) {
       }
       case 'studio_animation_control': {
         const act = String(args.action || 'clips').trim().toLowerCase();
-        const aid = String(args.agent_id || '').trim();
+        const rawAid = String(args.agent_id || '').trim();
+        const aid = rawAid || null;
         const clipRef = String(args.clip || '').trim();
         const loopFlag = args.loop !== undefined ? Boolean(args.loop) : true;
         if (act === 'clips') {
-          commandPayload = { action: 'agent', method: 'anim.clips', args: aid ? [aid] : [] };
+          commandPayload = { action: 'agent', method: 'anim.clips', args: [aid] };
         } else if (act === 'play') {
-          const playArgs = aid
-            ? [aid, clipRef, { loop: loopFlag }]
-            : (clipRef ? [clipRef, { loop: loopFlag }] : []);
-          commandPayload = { action: 'agent', method: 'anim.play', args: playArgs };
+          if (!clipRef) throw new Error('clip is required for action="play".');
+          commandPayload = { action: 'agent', method: 'anim.play', args: [aid, clipRef, { loop: loopFlag }] };
         } else if (act === 'pause') {
-          commandPayload = { action: 'agent', method: 'anim.pause', args: aid ? [aid] : [] };
+          commandPayload = { action: 'agent', method: 'anim.pause', args: [aid] };
         } else if (act === 'stop') {
-          commandPayload = { action: 'agent', method: 'anim.stop', args: aid ? [aid] : [] };
+          commandPayload = { action: 'agent', method: 'anim.stop', args: [aid] };
         } else if (act === 'seek') {
-          const t = Number.isFinite(Number(args.time)) ? Number(args.time) : 0;
-          commandPayload = { action: 'agent', method: 'anim.seek', args: aid ? [aid, t] : [t] };
+          const t = args.time !== undefined ? Number(args.time) : 0;
+          if (!Number.isFinite(t) || t < 0) throw new Error('time must be a finite number >= 0.');
+          commandPayload = { action: 'agent', method: 'anim.seek', args: [aid, t] };
         } else {
           throw new Error(`Unknown animation action '${args.action}'. Use clips, play, pause, stop, or seek.`);
         }
@@ -1177,10 +979,8 @@ export async function handleMcpEndpoint(request, env, url) {
           commandPayload = { action: 'agent', method: 'uv.list', args: [aid] };
         } else if (m === 'pack') {
           commandPayload = { action: 'agent', method: 'uv.pack', args: [aid, opts] };
-        } else if (m === 'cube') {
-          commandPayload = { action: 'agent', method: 'uv.project', args: [aid, opts] };
         } else {
-          const unwrapOpts = 'method' in opts ? opts : { method: m, ...opts };
+          const unwrapOpts = { ...opts, method: m };
           commandPayload = { action: 'agent', method: 'uv.unwrap', args: [aid, unwrapOpts] };
         }
         break;
@@ -1309,6 +1109,11 @@ export async function handleMcpEndpoint(request, env, url) {
     return toolArgError('E_INVALID_ARG', err?.message || 'Invalid tool arguments.');
   }
 
+  const toolContract = getToolContract(toolName);
+  commandPayload.timeoutMs = resolveToolTimeoutMs(
+    toolName === 'studio_agent_call' ? commandPayload.method : toolName,
+    commandPayload.timeoutMs ?? toolContract?.timeout?.defaultMs,
+  );
   const { status, data } = await dispatchBridgeCommand(env, sessionId, token, commandPayload);
 
   if (toolName === 'studio_render_pathtrace') {
@@ -1412,18 +1217,6 @@ export async function handleMcpEndpoint(request, env, url) {
         { type: 'image', data: base64, mimeType: 'image/png' },
         { type: 'text', text: `Captured viewport (${data.width || 0}x${data.height || 0})` },
       ],
-    });
-  }
-  if (toolName === 'studio_export_model') {
-    const fmt = String(args.format || 'glb').toLowerCase();
-    const content = String(data.content || '');
-    const sizeKb = (data.isBase64 ? (content.length * 0.75) : content.length) / 1024;
-    const out = { format: fmt, isBase64: Boolean(data.isBase64), sizeKb: Number(sizeKb.toFixed(1)), content };
-    if (data.compressionStats !== undefined) {
-      out.compressionStats = data.compressionStats;
-    }
-    return mcpResult(id, {
-      content: [{ type: 'text', text: JSON.stringify(out) }],
     });
   }
 

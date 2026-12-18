@@ -7,6 +7,8 @@
  * tốn bộ nhớ main-thread; history byte-budget chịu trách nhiệm eviction.
  */
 
+import { visitGeometrySnapshotBuffers } from './history-resource-budget.js';
+
 export class ModifierStackCommand {
   constructor({ mesh, before, after, description = 'Modifier stack', onApply = null }) {
     this.mesh = mesh;
@@ -36,6 +38,8 @@ export class ModifierStackCommand {
     total += g.index?.array?.byteLength || 0;
     return total;
   }
+
+  visitRetainedResources(visit) { visitGeometrySnapshotBuffers(this, visit); }
 }
 
 /** Gộp nhiều command thành một bước undo (vd shading + material nhiều object). */

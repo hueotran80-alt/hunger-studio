@@ -7,12 +7,23 @@
  * Required Cloudflare Worker Secrets (set via `cf` / `wrangler secret put`):
  *   - SUPABASE_SERVICE_KEY  (server-only; never exposed to browser)
  * Optional Secrets:
- *   - GEMINI_API_KEY, MOTAPIS_API_KEY, OPENAI_API_KEY
+ *   - GEMINI_API_KEY, GEMINI_API_KEYS, OPENAI_API_KEY, OPENAI_API_KEYS, CUSTOM_API_KEYS
  *   - SEPAY_WEBHOOK_SECRET, SEPAY_API_KEY, LEMONSQUEEZY_API_KEY, LEMONSQUEEZY_SIGNING_SECRET
  */
 
 import { getBridgeConnectedCount } from './mcp-endpoint.js';
 import { TELEMETRY_RELEASE } from '../js/core/version.js';
+import {
+  buildPublicProviderConfig,
+  classifyUpstreamHttpError,
+  parseKeyPool,
+  redactSecrets,
+  validateAiChatRequest,
+} from '../js/ai/provider-config.js';
+import {
+  createSecretRedactingStream,
+  redactJsonText,
+} from '../js/ai/secret-stream-redactor.js';
 
 const COMMUNITY_CATEGORIES = Object.freeze([
   'environments', 'vegetation', 'materials', 'architecture', 'characters', 'props', 'scenes',
@@ -52,7 +63,8 @@ async function checkEdgeRateLimit(request, env, scope = 'ai', user = null, overr
                 'E_RATE_LIMIT',
                 `Bạn đã vượt giới hạn ${limit} lượt/phút. Vui lòng thử lại sau ${retryAfterSec} giây.`,
                 429,
-                `Retry-After: ${retryAfterSec}s`
+                `Retry-After: ${retryAfterSec}s`,
+                { category: 'app_rate_limit', retryableSafe: false },
               );
             }
             return;
@@ -83,22 +95,11 @@ async function checkEdgeRateLimit(request, env, scope = 'ai', user = null, overr
       'E_RATE_LIMIT',
       `Bạn đã vượt giới hạn ${limit} lượt/phút. Vui lòng thử lại sau ${retryAfterSec} giây.`,
       429,
-      `Retry-After: ${retryAfterSec}s`
+      `Retry-After: ${retryAfterSec}s`,
+      { category: 'app_rate_limit', retryableSafe: false },
     );
   }
 }
-const FREE_TIER_MODELS = Object.freeze({
-  motapis: [
-    'claude-sonnet-4-6', 'claude-sonnet-5-5', 'gpt-6-luna', 'gpt-6-astra', 'gpt-5.6-sol',
-    'deepseek-v4-flash', 'DeepSeek-V4-Flash-0731', 'deepseek-v4.1-flash-1017',
-    'gemini-4-hydrogen', 'grok-4.5', 'glm-5.3-flash', 'minimax-m3', 'minimax-m2.7',
-    'kimi-k3.1-pro', 'hy4-preview',
-  ],
-  gemini: [
-    'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite',
-    'gemini-3.1-flash-lite-preview', 'gemini-3.8-flash', 'gemma-4-31b-it',
-  ],
-});
 const DEFAULT_PLANS = Object.freeze([
   { id: 'starter', label: 'Starter', credits: 300, priceVnd: 69000 },
   { id: 'pro', label: 'Pro', credits: 1200, priceVnd: 199000 },
@@ -116,15 +117,16 @@ const SAFE_BANK_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const SAFE_ACCOUNT_RE = /^[A-Za-z0-9]{4,40}$/;
 
 class CloudError extends Error {
-  constructor(code, message, status = 400, hint = '') {
+  constructor(code, message, status = 400, hint = '', meta = null) {
     super(message);
     this.code = code;
     this.status = status;
     this.hint = hint;
+    this.meta = meta;
   }
   toResponse() {
     return jsonResponse(
-      { success: false, error: { code: this.code, message: this.message, hint: this.hint } },
+      { success: false, error: { code: this.code, message: this.message, hint: this.hint, ...(this.meta || {}) } },
       this.status,
       { 'Cache-Control': 'no-store' },
     );
@@ -614,32 +616,38 @@ function validateAiMessages(messages) {
 async function handleAiChat(request, env, cfg, user) {
   await checkEdgeRateLimit(request, env, 'ai', user);
   const { data: body } = await readJsonBody(request, 2 * 1024 * 1024);
-  if ('endpoint' in body) {
-    throw new CloudError('E_INVALID_ARG', 'Không được ghi đè endpoint từ client.', 400);
-  }
-  let provider = String(body.provider || env.AI_PROVIDER || 'motapis').trim().toLowerCase();
-  if (provider === 'custom') provider = 'motapis';
-  if (!['motapis', 'gemini', 'openai'].includes(provider)) {
-    throw new CloudError('E_INVALID_ARG', 'Nguồn AI không hợp lệ.', 400);
+  const byokHeaderPresent = request.headers.has('x-ai-provider-key');
+  const byokHeaderRaw = request.headers.get('x-ai-provider-key') || '';
+  const validated = validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, env });
+  if (!validated.ok) {
+    throw new CloudError(validated.code, validated.message, validated.status, '', {
+      category: 'validation',
+      retryableSafe: false,
+    });
   }
   const messages = validateAiMessages(body.messages);
-  const temperature = typeof body.temperature === 'number' && Number.isFinite(body.temperature)
-    ? Math.max(0, Math.min(2, body.temperature))
-    : 0.35;
-  const maxTokens = typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
-    ? Math.max(256, Math.min(16384, Math.round(body.max_tokens)))
-    : 12288;
+  const { provider, model, authMode, byokKey, endpoint, keys, temperature, maxTokens } = validated;
 
-  const byokKey = String(request.headers.get('x-ai-provider-key') || '').trim();
-  const aiCost = byokKey ? 0 : cfg.costs.ai_chat;
+  const aiCost = authMode === 'byok' ? 0 : cfg.costs.ai_chat;
   if (!user && aiCost > 0) {
     throw new CloudError(
       'E_UNAUTHORIZED',
       'Cần đăng nhập (qua /api/cloud/ai/chat) hoặc cung cấp BYOK key (X-AI-Provider-Key) để dùng AI Chat.',
       401,
-      'Sign in or supply X-AI-Provider-Key.'
+      'Sign in or supply X-AI-Provider-Key.',
+      { category: 'auth', retryableSafe: false },
     );
   }
+  if (!keys.length) {
+    throw new CloudError(
+      'E_PROVIDER_KEY_MISSING',
+      `Chưa cấu hình API key cho provider "${provider}". Bạn có thể nhập BYOK key trong Cài đặt AI.`,
+      503,
+      '',
+      { category: 'configuration', retryableSafe: false },
+    );
+  }
+
   let chargeKey = '';
   if (user && aiCost > 0) {
     chargeKey = `ai:${crypto.randomUUID()}`;
@@ -652,28 +660,18 @@ async function handleAiChat(request, env, cfg, user) {
     });
   }
 
-  try {
-    let endpoint;
-    let keys;
-    let model;
-    if (provider === 'gemini') {
-      keys = byokKey ? [byokKey] : parseSecretKeyList(env.GEMINI_API_KEY);
-      model = String(body.model || env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim().slice(0, 120);
-      endpoint = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
-    } else if (provider === 'openai') {
-      keys = byokKey ? [byokKey] : parseSecretKeyList(env.OPENAI_API_KEY);
-      model = String(body.model || env.OPENAI_MODEL || 'gpt-4o-mini').trim().slice(0, 120);
-      endpoint = 'https://api.openai.com/v1/chat/completions';
-    } else {
-      keys = byokKey ? [byokKey] : parseSecretKeyList(env.MOTAPIS_API_KEYS, env.MOTAPIS_API_KEY);
-      model = String(body.model || env.MOTAPIS_MODEL || 'gpt-6-astra').trim().slice(0, 120);
-      const base = String(env.MOTAPIS_ENDPOINT || 'https://motapis.com/v1').trim().replace(/\/+$/, '');
-      endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-    }
-    if (!keys.length) {
-      throw new CloudError('E_PROVIDER', `Chưa cấu hình API key cho provider "${provider}". Bạn có thể nhập BYOK key trong Cài đặt AI.`, 503);
-    }
+  const allSecrets = [
+    ...keys,
+    ...(byokKey ? [byokKey] : []),
+    ...parseKeyPool(
+      env.OPENAI_API_KEYS, env.OPENAI_API_KEY,
+      env.GEMINI_API_KEYS, env.GEMINI_API_KEY,
+      env.CUSTOM_API_KEYS, env.CUSTOM_API_KEY,
+    ),
+  ];
 
+  let upstreamErrorMeta = null;
+  try {
     const wantStream = body.stream === true;
     const reqPayload = JSON.stringify({
       model,
@@ -682,12 +680,13 @@ async function handleAiChat(request, env, cfg, user) {
       max_tokens: maxTokens,
       ...(wantStream ? { stream: true } : {}),
     });
-    let primaryStatus = null;
-    let primaryDetail = '';
+    let lastOutcome = null;
+    let isRedirect = false;
     for (const apiKey of keys) {
       try {
         const upstream = await fetch(endpoint, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
             ...(wantStream ? { Accept: 'text/event-stream, application/json' } : {}),
@@ -696,10 +695,17 @@ async function handleAiChat(request, env, cfg, user) {
           },
           body: reqPayload,
         });
+        if (upstream.status >= 300 && upstream.status < 400) {
+          isRedirect = true;
+          lastOutcome = { status: upstream.status, outStatus: 502, code: 'E_UPSTREAM_REDIRECT', category: 'upstream_redirect', canRotateKey: false, retryableSafe: false };
+          break;
+        }
         if (upstream.ok) {
           const ctype = String(upstream.headers.get('content-type') || '').toLowerCase();
-          if (wantStream && ctype.includes('text/event-stream') && upstream.body) {
-            return new Response(upstream.body, {
+          if (wantStream && ctype.includes('text/event-stream')) {
+            if (!upstream.body) throw new Error('Missing SSE body');
+            const safeBody = createSecretRedactingStream(upstream.body, allSecrets);
+            return new Response(safeBody, {
               status: 200,
               headers: {
                 'Content-Type': 'text/event-stream; charset=utf-8',
@@ -708,41 +714,67 @@ async function handleAiChat(request, env, cfg, user) {
               },
             });
           }
-          const text = await upstream.text();
-          return new Response(text, {
+          const rawText = await upstream.text();
+          const safeText = redactJsonText(rawText, allSecrets);
+          return new Response(safeText, {
             status: 200,
             headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
           });
         }
-        const text = await upstream.text();
-        if (primaryStatus === null) {
-          primaryStatus = upstream.status;
-          primaryDetail = text.slice(0, 300);
-        }
-        // Fail over to next key on auth/rate-limit/quota/5xx errors
-        if (upstream.status === 400 || upstream.status === 404) break;
-      } catch (fetchErr) {
-        if (primaryStatus === null) {
-          primaryStatus = 502;
-          primaryDetail = String(fetchErr?.message || fetchErr).slice(0, 200);
-        }
+        const rawErrText = await upstream.text();
+        const safeErrText = redactSecrets(rawErrText, allSecrets);
+        const classified = classifyUpstreamHttpError(upstream.status, safeErrText);
+        lastOutcome = classified;
+        // Only rotate managed keys on eligible pre-stream transient 429 (non-quota) or 5xx (non-504).
+        if (authMode === 'byok' || !classified.canRotateKey) break;
+      } catch (_fetchErr) {
+        // Transport / timeout / lost response / body read failure: outcome on upstream is uncertain.
+        // Stop immediately (0 rotation, retryableSafe=false).
+        lastOutcome = {
+          status: 502,
+          outStatus: 502,
+          code: 'E_UPSTREAM_UNCERTAIN',
+          category: 'upstream_uncertain',
+          canRotateKey: false,
+          retryableSafe: false,
+        };
+        break;
       }
     }
 
-    const low = primaryDetail.toLowerCase();
-    let friendly;
-    if (primaryStatus === 404) {
-      friendly = `Model '${model}' không còn khả dụng. Vui lòng chọn model khác trong Cài đặt AI.`;
-    } else if (primaryStatus === 429 || low.includes('quota') || low.includes('rate') || low.includes('insufficient')) {
-      friendly = `Model '${model}' đang chạm giới hạn hoặc hết hạn mức. Vui lòng thử lại sau hoặc đổi sang Gemini 3.5 Flash-Lite / Claude Sonnet 4.6.`;
-    } else if (primaryStatus === 401 || primaryStatus === 403) {
-      friendly = `Nguồn AI hiện tại chưa cấp quyền cho model '${model}'. Vui lòng đổi sang model hoặc nguồn AI khác.`;
-    } else {
-      friendly = `Máy chủ AI đang bận hoặc phản hồi lỗi (HTTP ${primaryStatus || 502}) cho model '${model}'. Vui lòng thử lại sau.`;
+    if (isRedirect) {
+      upstreamErrorMeta = { category: 'upstream_redirect', retryableSafe: false };
+      throw new CloudError('E_UPSTREAM_REDIRECT', 'Đích AI phản hồi chuyển hướng không được phép.', 502, '', upstreamErrorMeta);
     }
-    const outStatus = [400, 401, 403, 404, 429].includes(primaryStatus) ? primaryStatus : 502;
-    throw new CloudError('E_PROVIDER', friendly, outStatus);
+
+    const finalOut = lastOutcome || {
+      status: 502,
+      outStatus: 502,
+      code: 'E_UPSTREAM_UNCERTAIN',
+      category: 'upstream_uncertain',
+      retryableSafe: false,
+    };
+    let friendly;
+    if (finalOut.status === 404) {
+      friendly = `Model '${model}' không còn khả dụng. Vui lòng chọn model khác trong Cài đặt AI.`;
+    } else if (finalOut.category === 'provider_quota') {
+      friendly = `Nguồn AI đã chạm hạn mức tài khoản (quota) cho model '${model}'. Vui lòng kiểm tra hạn mức hoặc đổi nguồn AI.`;
+    } else if (finalOut.status === 429) {
+      friendly = `Model '${model}' đang chạm giới hạn tốc độ. Vui lòng thử lại sau hoặc đổi sang model khác trong Cài đặt AI.`;
+    } else if (finalOut.status === 401 || finalOut.status === 403) {
+      friendly = `Nguồn AI hiện tại chưa cấp quyền cho model '${model}'. Vui lòng kiểm tra khóa API hoặc đổi nguồn AI.`;
+    } else if (finalOut.category === 'upstream_uncertain') {
+      friendly = `Mất kết nối hoặc phản hồi không xác định từ máy chủ AI cho model '${model}'.`;
+    } else {
+      friendly = `Máy chủ AI đang bận hoặc phản hồi lỗi (HTTP ${finalOut.status || 502}) cho model '${model}'. Vui lòng thử lại sau.`;
+    }
+    upstreamErrorMeta = {
+      category: finalOut.category,
+      retryableSafe: finalOut.retryableSafe === true,
+    };
+    throw new CloudError(finalOut.code, friendly, finalOut.outStatus, '', upstreamErrorMeta);
   } catch (err) {
+    let refunded;
     if (user && aiCost > 0 && chargeKey) {
       try {
         await sbRpc(cfg, 'cloud_credit', {
@@ -752,9 +784,15 @@ async function handleAiChat(request, env, cfg, user) {
           p_ref: provider,
           p_key: `refund:${chargeKey}`,
         });
+        refunded = true;
       } catch {
-        // best effort refund
+        refunded = false;
       }
+    }
+    if (err instanceof CloudError && refunded !== undefined) {
+      const nextMeta = { ...(err.meta || {}), refunded };
+      if (refunded === false) nextMeta.retryableSafe = false;
+      err.meta = nextMeta;
     }
     throw err;
   }
@@ -1287,8 +1325,10 @@ export async function handleCloudBff(request, env, url) {
     if (method === 'GET' && path === '/api/status') {
       const sessionId = (url.searchParams.get('session') || request.headers.get('x-studio-session') || 'default').trim();
       const connectedBrowsers = await getBridgeConnectedCount(env, /^[A-Za-z0-9_-]{4,64}$/.test(sessionId) ? sessionId : 'default');
-      const motapisKeys = parseSecretKeyList(env.MOTAPIS_API_KEYS, env.MOTAPIS_API_KEY);
-      const activeProvider = env.AI_PROVIDER || (motapisKeys.length ? 'motapis' : (env.GEMINI_API_KEY ? 'gemini' : 'offline'));
+      const pubAi = buildPublicProviderConfig(env);
+      const activeProvider = (pubAi.geminiConfigured || pubAi.openAiConfigured || pubAi.customConfigured)
+        ? pubAi.provider
+        : 'byok';
       return jsonResponse({
         success: true,
         status: 'online',
@@ -1303,24 +1343,7 @@ export async function handleCloudBff(request, env, url) {
       }, 200, { 'Cache-Control': 'no-store' });
     }
     if (method === 'GET' && path === '/api/config') {
-      const motapisKeys = parseSecretKeyList(env.MOTAPIS_API_KEYS, env.MOTAPIS_API_KEY);
-      const hasGemini = Boolean(String(env.GEMINI_API_KEY || '').trim());
-      const hasOpenAi = Boolean(String(env.OPENAI_API_KEY || '').trim());
-      const configuredProvider = String(env.AI_PROVIDER || '').trim().toLowerCase();
-      const provider = ['motapis', 'gemini', 'openai'].includes(configuredProvider)
-        ? configuredProvider
-        : (motapisKeys.length ? 'motapis' : (hasGemini ? 'gemini' : 'motapis'));
-      return jsonResponse({
-        provider,
-        geminiModel: env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-        customModel: env.MOTAPIS_MODEL || 'gpt-6-astra',
-        openAiModel: env.OPENAI_MODEL || 'gpt-4o-mini',
-        geminiConfigured: hasGemini,
-        openAiConfigured: hasOpenAi,
-        hasCustomKeys: motapisKeys.length > 0,
-        customKeysCount: motapisKeys.length,
-        freeModels: FREE_TIER_MODELS,
-      }, 200, { 'Cache-Control': 'no-store' });
+      return jsonResponse(buildPublicProviderConfig(env), 200, { 'Cache-Control': 'no-store' });
     }
     if (method === 'POST' && path === '/api/config') {
       return jsonResponse({ success: true }, 200, { 'Cache-Control': 'no-store' });

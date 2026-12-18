@@ -366,12 +366,15 @@ class BridgeAndMCPTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node is required for browser bridge tests')
     def test_javascript_public_dispatch_contract_and_exec(self):
         script = r"""
-import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 globalThis.window = { addEventListener() {} };
-const source = fs.readFileSync(process.argv[1], 'utf8');
-const { StudioBridge } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { StudioBridge } = await import(pathToFileURL(process.argv[1]).href);
+const { CommandRegistry } = await import(pathToFileURL(process.argv[2]).href);
 const bridge = Object.create(StudioBridge.prototype);
+const call = (method, args = []) => bridge.handleRequest({ action: 'agent', method, args });
+assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
+
 let getterHits = 0;
 const scene = Object.create({ inherited() { throw Error('must not execute'); } });
 scene.count = 7;
@@ -381,8 +384,15 @@ scene.thrown = () => { throw Object.assign(Error('Bad argument'), { code: 'E_INV
 scene.circular = () => { const x = {}; x.self = x; return x; };
 scene.slow = () => new Promise(() => {});
 Object.defineProperty(scene, 'getter', { get() { getterHits++; return () => {}; } });
-window.agent = { scene, session: { token() { throw Error('secret'); } }, exec: () => ({ ok: true, data: 'isolated-worker' }) };
-const call = (method, args = []) => bridge.handleRequest({ action: 'agent', method, args });
+const reg = new CommandRegistry();
+reg.registerTool({ id: 'scene.tree', public: true, readOnly: true, txMode: 'none', handler: (args) => scene.tree(...args) }, { trustedReadOnly: true });
+reg.registerTool({ id: 'scene.fail', public: true, readOnly: false, txMode: 'none', handler: () => scene.fail() });
+reg.registerTool({ id: 'scene.thrown', public: true, readOnly: false, txMode: 'none', handler: () => scene.thrown() });
+reg.registerTool({ id: 'scene.circular', public: true, readOnly: false, txMode: 'none', handler: () => scene.circular() });
+reg.registerTool({ id: 'scene.slow', public: true, readOnly: false, txMode: 'none', handler: () => scene.slow() });
+reg.registerTool({ id: 'exec', public: true, readOnly: false, txMode: 'none', handler: () => ({ ok: true, data: 'isolated-worker' }) });
+globalThis.window.commandRegistry = reg;
+
 assert.deepEqual(await call('agent.scene.tree', [1]), { ok: true, data: [7, 1] });
 assert.deepEqual(await call('scene.fail'), scene.fail());
 assert.equal((await call('scene.thrown')).error.toolId, 'inner.tool');
@@ -395,23 +405,45 @@ assert.deepEqual(await call('exec'), { ok: true, data: 'isolated-worker' });
 assert.equal((await call('scene.tree', {})).error.code, 'E_INVALID_ARG');
 assert.equal((await call('scene.circular')).ok, false);
 assert.equal((await bridge.handleRequest({ action: 'agent', method: 'scene.slow', timeoutMs: 5 })).error.code, 'E_TIMEOUT');
-delete window.agent;
+delete globalThis.window.commandRegistry;
 assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
 """
         result = subprocess.run([shutil.which('node'), '--input-type=module', '-e', script,
-                                 str(ROOT / 'js/core/studio-bridge.js')], capture_output=True, text=True, timeout=5)
+                                 str(ROOT / 'js/core/studio-bridge.js'),
+                                 str(ROOT / 'js/core/command-registry.js')], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mcp_tool_request_and_contract(self):
         fake = types.ModuleType('mcp.server.mcpserver')
-        fake.MCPServer = lambda name: types.SimpleNamespace(tool=lambda: lambda fn: fn)
+        class FakeMCPServer:
+            def __init__(self, name):
+                self.name = name
+
+            def tool(self):
+                return lambda fn: fn
+
+        fake.MCPServer = FakeMCPServer
         with patch.dict(sys.modules, {'mcp': types.ModuleType('mcp'), 'mcp.server': types.ModuleType('mcp.server'),
                                      'mcp.server.mcpserver': fake}):
             mcp = load_module('agent_test_mcp', 'studio_mcp.py')
         result = {'ok': True, 'data': {'objects': 2}}
+        def assert_agent_call(mock_req, expected_method, expected_args, expected_timeout_ms=20000):
+            self.assertEqual(mock_req.call_count, 1)
+            self.assertEqual(mock_req.call_args.args[0], '/api/agent/call')
+            payload = mock_req.call_args.args[1]
+            self.assertEqual(payload['method'], expected_method)
+            self.assertEqual(payload['args'], expected_args)
+            self.assertEqual(payload['timeoutMs'], expected_timeout_ms)
+            self.assertIsInstance(payload.get('requestId'), str)
+            self.assertTrue(len(payload['requestId']) >= 16)
+            self.assertAlmostEqual(
+                mock_req.call_args.kwargs.get('timeout_s'),
+                min(125.0, (expected_timeout_ms / 1000.0) + 5.0),
+            )
+
         with patch.object(mcp, '_request', return_value=result) as request:
             self.assertEqual(json.loads(mcp.studio_agent_call('scene.tree')), result)
-            request.assert_called_once_with('/api/agent/call', {'method': 'scene.tree', 'args': []})
+            assert_agent_call(request, 'scene.tree', [])
         with patch.object(mcp, '_request', return_value={'success': False, 'error': 'secret'}):
             result = json.loads(mcp.studio_agent_call('scene.tree', [1]))
             self.assertEqual(result['error']['code'], 'E_DISABLED')
@@ -424,7 +456,7 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
         with patch.object(mcp, '_request', return_value={'ok': True, 'data': {'ok': True}}) as request:
             calibrated = json.loads(mcp.studio_material_calibrate({'baseColor': '#f7cfbf', 'metalness': 0.85}, {}))
             self.assertTrue(calibrated['ok'])
-            request.assert_called_once_with('/api/agent/call', {'method': 'material.calibrate', 'args': [{'baseColor': '#f7cfbf', 'metalness': 0.85}, {}]})
+            assert_agent_call(request, 'material.calibrate', [{'baseColor': '#f7cfbf', 'metalness': 0.85}, {}])
         with patch.object(mcp, '_request', return_value={'ok': True, 'data': {}}) as request:
             applied = json.loads(mcp.studio_material_apply('obj_1', 'copper', 'satin'))
             self.assertTrue(applied['ok'])
@@ -436,7 +468,7 @@ assert.equal((await call('scene.tree')).error.code, 'E_DISABLED');
             self.assertEqual(payload['args'][2]['materialName'], 'MAT-copper_satin')
         with patch.object(mcp, '_request', return_value={'ok': True, 'data': {}}) as request:
             json.loads(mcp.studio_material_ingest('obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}))
-            request.assert_called_once_with('/api/agent/call', {'method': 'material.ingest', 'args': ['obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}]})
+            assert_agent_call(request, 'material.ingest', ['obj_1', {'normal': 'tex_1'}, {'normalConvention': 'directx'}], 60000)
         self.assertEqual(json.loads(mcp.studio_material_calibrate([], {}))['error']['code'], 'E_INVALID_ARG')
         self.assertEqual(json.loads(mcp.studio_material_apply('obj_1', 'car_paint'))['error']['code'], 'E_INVALID_ARG')
         self.assertEqual(json.loads(mcp.studio_material_ingest('obj_1', {}))['error']['code'], 'E_INVALID_ARG')

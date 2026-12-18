@@ -8,6 +8,8 @@
  * future Shader Node graphs, and Action/NLA strips.
  */
 
+import { editableMaterial, setEditableMaterial } from './editable-material.js';
+
 export const DATA_BLOCK_KINDS = ['meshes', 'materials', 'images', 'actions', 'curves', 'collections'];
 
 function genBlockId(prefix) {
@@ -22,6 +24,38 @@ function isUserSceneObject(obj) {
   if (obj.userData?.isHelper || obj.userData?.isSystemObject) return false;
   if (obj.isTransformControls || obj.isGridHelper || obj.isCameraHelper) return false;
   return true;
+}
+
+// A material owns direct texture slots and sampler values. Descend only
+// through uniform arrays and plain structs, never arbitrary Three.js graphs.
+export function forEachMaterialTexture(material, visit) {
+  if (!material) return;
+  const seen = new Set();
+  const emit = (texture, slot) => {
+    if (seen.has(texture)) return;
+    seen.add(texture);
+    visit(texture, slot);
+  };
+  for (const slot of Object.keys(material)) {
+    const value = material[slot];
+    if (value?.isTexture) emit(value, slot);
+  }
+  if (!material.uniforms) return;
+  for (const [name, uniform] of Object.entries(material.uniforms)) {
+    const stack = [uniform?.value];
+    while (stack.length) {
+      const value = stack.pop();
+      if (!value || typeof value !== 'object' || seen.has(value)) continue;
+      if (value.isTexture) {
+        emit(value, name);
+        continue;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) continue;
+      seen.add(value);
+      for (const item of Object.values(value)) stack.push(item);
+    }
+  }
 }
 
 export class DataBlockRegistry {
@@ -118,8 +152,9 @@ export class DataBlockRegistry {
   }
 
   ensureMaterialBlocks(mesh) {
-    if (!mesh || !mesh.material) return [];
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const material = mesh && editableMaterial(mesh);
+    if (!material) return [];
+    const mats = Array.isArray(material) ? material : [material];
     const matIds = [];
     for (const mat of mats) {
       if (!mat) continue;
@@ -133,21 +168,17 @@ export class DataBlockRegistry {
       this._matUuidToId.set(mat.uuid, id);
       matIds.push(id);
 
-      // Track textures/images attached to material slots
-      for (const slot of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap']) {
-        const tex = mat[slot];
-        if (tex && tex.isTexture) {
-          const imgUuid = tex.image?.uuid || tex.uuid;
-          const imgId = this._imgUuidToId.get(imgUuid) || `img_${imgUuid}`;
-          const imgRec = this.register('images', imgId, {
-            name: tex.name || tex.image?.name || `${mat.name || 'Tex'}_${slot}`,
-            imageUuid: imgUuid,
-            textureUuid: tex.uuid,
-          });
-          imgRec.users.add(id);
-          this._imgUuidToId.set(imgUuid, imgId);
-        }
-      }
+      forEachMaterialTexture(mat, (tex, slot) => {
+        const imgUuid = tex.image?.uuid || tex.uuid;
+        const imgId = this._imgUuidToId.get(imgUuid) || `img_${imgUuid}`;
+        const imgRec = this.register('images', imgId, {
+          name: tex.name || tex.image?.name || `${mat.name || 'Tex'}_${slot}`,
+          imageUuid: imgUuid,
+          textureUuid: tex.uuid,
+        });
+        imgRec.users.add(id);
+        this._imgUuidToId.set(imgUuid, imgId);
+      });
     }
     if (!mesh.userData) mesh.userData = {};
     mesh.userData.dataBlockIds = {
@@ -165,8 +196,9 @@ export class DataBlockRegistry {
     if (!targetMesh?.isMesh || !sourceMesh?.isMesh || !sourceMesh.geometry) return null;
     const srcBlock = this.ensureMeshBlock(sourceMesh);
     targetMesh.geometry = sourceMesh.geometry;
-    if (linkMaterials && sourceMesh.material) {
-      targetMesh.material = sourceMesh.material;
+    const material = linkMaterials && editableMaterial(sourceMesh);
+    if (material) {
+      setEditableMaterial(targetMesh, material);
     }
     if (!targetMesh.userData) targetMesh.userData = {};
     targetMesh.userData.dataBlockIds = {
@@ -293,6 +325,7 @@ export class DataBlockRegistry {
         if (!node || this._isNodeExcludedByRoot(node, excludeObject) || !isUserSceneObject(node)) return;
         const ud = node.userData || {};
         if (matMatches(node.material) ||
+            matMatches(ud._weightPaintMat) ||
             matMatches(ud._origMaterial) ||
             matMatches(ud.__originalMaterial) ||
             matMatches(ud.__importedMaterial) ||
@@ -318,25 +351,18 @@ export class DataBlockRegistry {
    */
   isTextureShared(texture, excludeMaterial = null, sceneRoot = null, excludeObject = null) {
     if (!texture || !texture.isTexture) return false;
-    const SLOTS = [
-      'map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap',
-      'alphaMap', 'emissiveMap', 'bumpMap', 'specularMap', 'envMap', 'lightMap',
-    ];
     let shared = false;
     const checkMat = (m) => {
       if (!m || m === excludeMaterial || shared) return;
-      for (const s of SLOTS) {
-        if (m[s] === texture) {
-          shared = true;
-          return;
-        }
-      }
+      forEachMaterialTexture(m, candidate => {
+        if (candidate === texture) shared = true;
+      });
     };
     if (sceneRoot && typeof sceneRoot.traverse === 'function') {
       sceneRoot.traverse((node) => {
         if (shared || !node || this._isNodeExcludedByRoot(node, excludeObject) || !isUserSceneObject(node)) return;
         const ud = node.userData || {};
-        for (const holder of [node.material, ud._origMaterial, ud.__originalMaterial, ud.__importedMaterial, ud.__boolOrigMaterial]) {
+        for (const holder of [node.material, ud._weightPaintMat, ud._origMaterial, ud.__originalMaterial, ud.__importedMaterial, ud.__boolOrigMaterial]) {
           if (!holder) continue;
           if (Array.isArray(holder)) holder.forEach(checkMat);
           else checkMat(holder);

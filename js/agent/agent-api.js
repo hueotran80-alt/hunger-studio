@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { AgentError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
 import { AgentUI } from './agent-ui.js';
 import { AgentManifest, SHORTCUTS } from './agent-manifest.js';
@@ -18,17 +19,20 @@ const SLOTS = { baseColor: 'map', normal: 'normalMap', roughness: 'roughnessMap'
 const MAT_SCALARS = ['roughness', 'metalness', 'opacity', 'transparent', 'wireframe', 'side', 'emissiveIntensity', 'specularIntensity', 'clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior', 'sheen', 'sheenRoughness', 'vertexColors', 'flatShading'];
 const MAT_COLORS = ['color', 'emissive', 'sheenColor'];
 
-function uint8ToBase64(bufferOrBytes) {
-  const bytes = bufferOrBytes instanceof Uint8Array
-    ? bufferOrBytes
-    : new Uint8Array(bufferOrBytes || 0);
-  let binaryStr = '';
-  const chunk = 8192;
-  for (let i = 0; i < bytes.byteLength; i += chunk) {
-    const sub = bytes.subarray(i, i + chunk);
-    binaryStr += String.fromCharCode.apply(null, sub);
+async function agentExport(exporter, options) {
+  try {
+    if (!exporter?.exportGLTF) throw new AgentError('E_UNSUPPORTED', 'Exporter is unavailable.');
+    assertExportActive(options);
+    const result = await exporter.exportGLTF(null, { ...options, download: false, quiet: true });
+    assertExportActive(options);
+    if (!result || !(result.blob?.size || result.buffer?.byteLength || result.json?.length)) {
+      throw new Error('Empty export.');
+    }
+    return result;
+  } catch (err) {
+    const { code, message } = exportFailure(err);
+    throw new AgentError(code, message);
   }
-  return btoa(binaryStr);
 }
 
 export async function createAgent(app) {
@@ -68,11 +72,111 @@ export async function createAgent(app) {
     if (app.currentShadingMode === 'material' || app.currentShadingMode === 'rendered') o.material = m;
   };
   ctx.changed = () => { app.engine?.markShadowDirty?.(); app.engine?.requestRender?.(); window.dispatchEvent(new Event('blender:geometryChanged')); sm.emit('hierarchyChanged'); };
-  ctx.mutate = async (label, fn, { deep = false } = {}) => {
-    if (busy) throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
+  if (typeof sm._sceneEpoch !== 'number') sm._sceneEpoch = 1;
+  const abortErrorFromExecCtx = (execCtx, fallbackMsg = 'Operation cancelled or timed out.') => {
+    const sig = execCtx?.signal;
+    const isTimeout = sig?.reason?.code === 'E_TIMEOUT';
+    return new AgentError(
+      isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
+      sig?.reason?.message || fallbackMsg,
+      '',
+      execCtx?.toolId || '',
+    );
+  };
+  const createScopedCtx = (execCtx = null, onCommit = null) => {
+    const trustedExec = execCtx && typeof execCtx === 'object' ? {
+      signal: execCtx.signal || null,
+      sessionToken: execCtx.sessionToken || null,
+      groupId: execCtx.groupId || null,
+      ownerToken: execCtx.ownerToken || null,
+      guard: typeof execCtx.guard === 'function' ? execCtx.guard : null,
+      readOnly: Boolean(execCtx.readOnly),
+      txMode: execCtx.txMode || null,
+      timeoutMs: execCtx.timeoutMs || null,
+      deadlineAtMs: execCtx.deadlineAtMs,
+      requestId: execCtx.requestId || null,
+      confirmed: Boolean(execCtx.confirmed),
+      toolId: execCtx.toolId || '',
+      sceneEpoch: execCtx.sceneEpoch ?? sm._sceneEpoch,
+    } : null;
+    const reqCtx = Object.create(ctx);
+    reqCtx.execCtx = trustedExec;
+    reqCtx.assertActive = () => {
+      if (!trustedExec) return;
+      if (trustedExec.signal?.aborted || trustedExec.guard?.isRevoked?.()) {
+        throw abortErrorFromExecCtx(trustedExec);
+      }
+      if (trustedExec.groupId && tx.stack[0]?.txId !== trustedExec.groupId) {
+        throw new AgentError('E_CANCELLED', 'Explicit transaction ended while request was pending.', '', trustedExec.toolId);
+      }
+      if (trustedExec.sceneEpoch !== undefined && sm._sceneEpoch !== undefined && sm._sceneEpoch !== trustedExec.sceneEpoch) {
+        throw new AgentError('E_CANCELLED', 'Scene was replaced while request was pending.', '', trustedExec.toolId);
+      }
+    };
+    reqCtx.confirm = async (confirmOpts = {}) => {
+      reqCtx.assertActive();
+      const merged = {
+        ...confirmOpts,
+        ...(trustedExec?.signal ? { signal: trustedExec.signal } : {}),
+        ...(trustedExec?.timeoutMs && !confirmOpts.timeoutMs ? { timeoutMs: trustedExec.timeoutMs } : {}),
+      };
+      const approved = await ctx.confirm(merged);
+      reqCtx.assertActive();
+      return approved;
+    };
+    reqCtx.requireConfirm = async (title, message, reqOpts = {}) => {
+      reqCtx.assertActive();
+      if (!reqOpts?.confirm) throw new AgentError('E_NEEDS_CONFIRM', title, 'Pass {confirm:true} to show a user confirmation dialog.');
+      if (!await reqCtx.confirm({ title, message, danger: true })) {
+        reqCtx.assertActive();
+        throw new AgentError('E_PERMISSION', 'User declined the action.');
+      }
+      reqCtx.assertActive();
+    };
+    reqCtx.mutate = async (label, mutFn, mutOpts = {}) => {
+      reqCtx.assertActive();
+      const requestedMode = mutOpts.txMode ?? (trustedExec?.txMode && trustedExec.txMode !== 'dynamic' ? trustedExec.txMode : null);
+      if (trustedExec?.readOnly || requestedMode === 'none') {
+        throw new AgentError('E_PERMISSION', `readOnly context forbids mutating scene ("${label}").`, '', trustedExec?.toolId || label);
+      }
+      return ctx.mutate(label, async (activeTx) => {
+        reqCtx.assertActive();
+        const out = await mutFn(activeTx);
+        reqCtx.assertActive();
+        return out;
+      }, {
+        deep: Boolean(mutOpts.deep),
+        txMode: requestedMode,
+        targetObjects: mutOpts.targetObjects ?? null,
+        readOnly: Boolean(trustedExec?.readOnly),
+        signal: trustedExec ? trustedExec.signal : (mutOpts.signal ?? null),
+        ownerToken: trustedExec ? trustedExec.ownerToken : (mutOpts.ownerToken ?? null),
+        guard: trustedExec ? trustedExec.guard : (mutOpts.guard ?? null),
+        sceneEpoch: trustedExec ? trustedExec.sceneEpoch : (mutOpts.sceneEpoch ?? sm._sceneEpoch),
+        onCommit,
+      });
+    };
+    return Object.freeze(reqCtx);
+  };
+
+  ctx.mutate = async (label, fn, { deep = false, txMode = null, readOnly = false, ownerToken = null, signal = null, guard = null, sceneEpoch = null, targetObjects = null, onCommit = null } = {}) => {
+    if (readOnly === true || txMode === 'none') {
+      throw new AgentError('E_PERMISSION', `readOnly context forbids mutating scene ("${label}").`);
+    }
+    if (signal?.aborted || guard?.isRevoked?.()) {
+      throw abortErrorFromExecCtx({ signal, toolId: label });
+    }
+    const sameOwner = Boolean(ownerToken && tx.activeOwnerToken && ownerToken === tx.activeOwnerToken);
+    if (busy && !sameOwner) throw new AgentError('E_TX_CONFLICT', 'Another agent write is running.', 'Await the previous call before starting another write.');
+    const tookBusy = !busy;
     busy = true;
-    try { return (await tx.run(label, fn, { deep })).result; }
-    finally { busy = false; }
+    try {
+      const root = !tx.current;
+      const outcome = await tx.run(label, fn, { deep, txMode, readOnly, ownerToken, signal, guard, sceneEpoch, targetObjects });
+      if (root && outcome.tx.committed) onCommit?.(outcome.tx.txId);
+      return outcome.result;
+    }
+    finally { if (tookBusy) busy = false; }
   };
   ctx.detach = object => {
     object.traverse(o => { if (o.userData.id && sm.objects.has(o.userData.id)) sm.objects.delete(o.userData.id); });
@@ -114,22 +218,56 @@ export async function createAgent(app) {
       })),
       bounds: bounds.isEmpty() ? null : { min: vec(bounds.min), max: vec(bounds.max), size: vec(bounds.getSize(new THREE.Vector3())) }, bones, morphTargets: o.morphTargetDictionary || null };
   };
-  const wrap = (toolId, fn, { bucket, write = false, deep = false } = {}) => async (...args) => {
-    const start = performance.now();
-    try {
-      if (bucket) {
-        const r = rate.take(bucket);
-        if (!r.allowed) throw new AgentError('E_PERMISSION', `Rate limit ${r.limit}/minute exceeded.`, `Retry in ${Math.ceil(r.retryInMs / 1000)} seconds.`);
+  const toolInvokers = new Map();
+  const wrap = (toolId, fn, { bucket, write = false, deep = false, passReqCtx = false, passReqCtxAt = null, register = true } = {}) => {
+    const runWithExec = async (args, execCtx = null) => {
+      // Only this invocation's nonempty, top-level transaction can certify a write.
+      let committedTxId;
+      const reqCtx = createScopedCtx(execCtx, id => { committedTxId = id; });
+      const start = performance.now();
+      try {
+        reqCtx.assertActive();
+        if (bucket) {
+          const r = rate.take(bucket);
+          if (!r.allowed) throw new AgentError('E_PERMISSION', `Rate limit ${r.limit}/minute exceeded.`, `Retry in ${Math.ceil(r.retryInMs / 1000)} seconds.`);
+        }
+        if (execCtx?.readOnly && write) {
+          throw new AgentError('E_PERMISSION', `readOnly tool "${toolId}" cannot mutate scene state.`, '', toolId);
+        }
+        const root = tx.stack[0];
+        if (root?.sessionToken && root.sessionToken !== execCtx?.sessionToken &&
+            (write || toolId === 'tx.commit' || toolId === 'tx.rollback')) {
+          throw new AgentError('E_TX_CONFLICT', 'Transaction belongs to a different bridge session.');
+        }
+        if (root?.explicit && (!root.sessionToken || root.sessionToken === execCtx?.sessionToken)) tx.touchExplicit();
+        const invokeFn = () => {
+          if (passReqCtx) return fn(reqCtx, ...args);
+          if (Number.isInteger(passReqCtxAt)) {
+            const callArgs = [...args];
+            while (callArgs.length < passReqCtxAt) callArgs.push(undefined);
+            callArgs[passReqCtxAt] = reqCtx;
+            return fn(...callArgs);
+          }
+          return fn(...args);
+        };
+        const result = write
+          ? await reqCtx.mutate(toolId, invokeFn, { deep })
+          : await invokeFn();
+        reqCtx.assertActive();
+        ctx.log.push({ source: 'agent', message: toolId, data: { elapsedMs: Math.round(performance.now() - start) } });
+        const response = ok(result);
+        // Local receipt only. Keep wire JSON and the tool's data schema unchanged.
+        if (committedTxId) Object.defineProperty(response, 'committedTxId', { value: committedTxId });
+        return response;
+      } catch (e) {
+        const error = toolId === 'export.glb' && !(e instanceof AgentError)
+          ? { ...exportFailure(e), hint: '', toolId } : toErrorObject(e, toolId);
+        ctx.log.push({ level: 'error', source: 'agent', message: `${toolId}: ${error.message}` }); ctx.events.emit('error', error);
+        return { ok: false, error };
       }
-      tx.touchExplicit();
-      const result = write ? await ctx.mutate(toolId, () => fn(...args), { deep }) : await fn(...args);
-      ctx.log.push({ source: 'agent', message: toolId, data: { elapsedMs: Math.round(performance.now() - start) } });
-      return ok(result);
-    } catch (e) {
-      const error = toErrorObject(e, toolId);
-      ctx.log.push({ level: 'error', source: 'agent', message: `${toolId}: ${error.message}` }); ctx.events.emit('error', error);
-      return { ok: false, error };
-    }
+    };
+    if (register) toolInvokers.set(toolId, runWithExec);
+    return async (...args) => runWithExec(args, null);
   };
   const namespace = (name, raw, opts = {}) => Object.freeze(Object.fromEntries(Object.entries(raw).map(([key, fn]) => [key, wrap(`${name}.${key}`, fn, opts[key] || {})])));
   const scene = namespace('scene', {
@@ -140,9 +278,13 @@ export async function createAgent(app) {
     select: ids => { assertArg(Array.isArray(ids), 'Selection must be an array of agentIds.'); sm.setSelection(ids.map(ctx.node)); return ids; },
     focus: id => { const o = ctx.node(id); app.engine.focusOnObject(o); return { agentId: id }; },
     rename: (id, name) => { assertArg(typeof name === 'string' && name.trim().length > 0 && name.length <= 200, 'Name must be 1–200 characters.'); const o = ctx.node(id); sm.renameObject(o, uniqueName(o, name.trim())); return describe(o, { compact: true }); },
-    delete: async (id, opts = {}) => { const o = ctx.node(id); await ctx.requireConfirm('Delete object', o.name, opts); return ctx.mutate('Delete object', () => { ctx.detach(o); return { agentId: id, deleted: true }; }); },
-    clear: async (opts = {}) => { await ctx.requireConfirm('Clear scene', 'Delete all user objects in the scene?', opts); return ctx.mutate('Clear scene', () => { const nodes = ctx.scan(); nodes.filter(o => !nodes.includes(o.parent)).forEach(ctx.detach); return { cleared: true }; }); }
-  }, Object.fromEntries(['tree', 'find', 'info', 'select', 'focus', 'rename', 'delete', 'clear'].map(k => [k, { bucket: 'scene', write: k === 'rename' }])));
+    delete: async (reqCtx, id, opts = {}) => { const o = ctx.node(id); await reqCtx.requireConfirm('Delete object', o.name, opts); return reqCtx.mutate('Delete object', () => { ctx.detach(o); return { agentId: id, deleted: true }; }); },
+    clear: async (reqCtx, opts = {}) => { await reqCtx.requireConfirm('Clear scene', 'Delete all user objects in the scene?', opts); return reqCtx.mutate('Clear scene', () => { const nodes = ctx.scan(); nodes.filter(o => !nodes.includes(o.parent)).forEach(ctx.detach); return { cleared: true }; }); }
+  }, Object.fromEntries(['tree', 'find', 'info', 'select', 'focus', 'rename', 'delete', 'clear'].map(k => [k, {
+    bucket: 'scene',
+    write: k === 'rename',
+    passReqCtx: k === 'delete' || k === 'clear',
+  }])));
   const getCameraManager = () => {
     const cm = app.cameraManager || app.engine?.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null);
     if (!cm) throw new AgentError('E_UNSUPPORTED', 'CameraManager is not available.');
@@ -287,14 +429,30 @@ export async function createAgent(app) {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
       const cm = getCameraManager();
       const entry = resolveCameraEntry(cm, id);
-      const targetObj = targetId ? ctx.node(targetId) : null;
-      const framed = cm.frameSelection(entry, targetObj, { ...opts, recordHistory: false });
+      let targetObjs = null;
+      if (targetId !== null && targetId !== undefined) {
+        if (Array.isArray(targetId)) {
+          if (targetId.length > 0) {
+            targetObjs = targetId.map((tid) => {
+              assertArg(typeof tid === 'string' && tid.trim().length > 0, 'targetIds entries must be non-empty agentIds.');
+              return ctx.node(tid);
+            });
+          }
+        } else {
+          assertArg(typeof targetId === 'string' && targetId.trim().length > 0, 'targetId must be a non-empty agentId, array of agentIds, or null.');
+          targetObjs = [ctx.node(targetId)];
+        }
+      }
+      const frameArg = targetObjs ? (targetObjs.length === 1 ? targetObjs[0] : targetObjs) : null;
+      const framed = cm.frameSelection(entry, frameArg, { ...opts, recordHistory: false });
       if (!framed) throw new AgentError('E_NOT_FOUND', 'No frameable target object or selection found.', 'Pass a targetId or select a mesh/group first.');
       ctx.changed();
+      const assignedTargets = targetObjs ? targetObjs.map((o) => ctx.ids.assign(o)) : null;
       return {
         agentId: ctx.ids.assign(entry.group),
         name: entry.group.name,
-        targetId: targetObj ? ctx.ids.assign(targetObj) : null,
+        targetId: assignedTargets ? assignedTargets[0] : null,
+        ...(assignedTargets && assignedTargets.length > 1 ? { targetIds: assignedTargets } : {}),
         position: vec(entry.group.getWorldPosition(new THREE.Vector3())),
         framed: true
       };
@@ -491,7 +649,7 @@ export async function createAgent(app) {
       ctx.changed();
       return { agentId: id, calibration, materials: info(id).materials };
     },
-    ingest: async (id, maps, options = {}) => {
+    ingest: async (reqCtx, id, maps, options = {}) => {
       const object = ctx.mesh(id);
       assertArg(maps && typeof maps === 'object' && !Array.isArray(maps) && Object.keys(maps).length > 0, 'maps must be a non-empty object of textureIds.');
       assertArg(options && typeof options === 'object' && !Array.isArray(options), 'options must be an object.');
@@ -513,6 +671,7 @@ export async function createAgent(app) {
           assertArg(source, `Texture ${textureId} not found.`);
           const texture = await transformIngestTexture(source, slot, options);
           created.push(texture);
+          reqCtx.assertActive();
           prepared[prop] = texture;
         }
         const source = object.userData?.__originalMaterial || object.material;
@@ -575,7 +734,7 @@ export async function createAgent(app) {
       const o = ctx.mesh(id); ctx.setMaterials(o, ctx.materialsOf(o).map(m => { const clone = m.clone(); clone[key] = texture || null; clone.needsUpdate = true; rehydrateShaderGraphIfPresent(clone, m); ctx.materials.assign(clone); return clone; }));
       return { agentId: id, slot, textureId: texture ? ctx.textures.assign(texture) : null };
     }
-  }, Object.fromEntries(['create', 'assign', 'set', 'setMap', 'applySpec', 'ingest'].map(k => [k, { write: true, bucket: 'scene' }])));
+  }, Object.fromEntries(['create', 'assign', 'set', 'setMap', 'applySpec', 'ingest'].map(k => [k, { passReqCtx: k === 'ingest', write: true, bucket: 'scene' }])));
   ctx.screenshot = async ({ width, height, format = 'png', viewportOnly = true } = {}) => {
     if (!viewportOnly) throw new AgentError('E_UNSUPPORTED', 'Full DOM screenshots require the browser tool.', 'Use viewportOnly:true or a browser screenshot.');
     assertArg(['png', 'jpeg', 'webp'].includes(format), 'format must be png, jpeg or webp.');
@@ -604,18 +763,26 @@ export async function createAgent(app) {
   const geometry = createGeometryTools(ctx);
   const uv = namespace('uv', geometry.uv, Object.fromEntries(['unwrap', 'project', 'pack', 'transform'].map(k => [k, { write: true, bucket: 'scene' }])));
   const decal = namespace('decal', geometry.decal, { project: { write: true, bucket: 'scene' } });
-  const assets = namespace('assets', createAssetTools(ctx), Object.fromEntries(['importURL', 'importFiles', 'loadTexture', 'delete'].map(k => [k, { bucket: 'assets' }])));
+  const assets = namespace('assets', createAssetTools(ctx), {
+    importURL: { bucket: 'assets', passReqCtxAt: 2 },
+    importFiles: { bucket: 'assets', passReqCtxAt: 1 },
+    loadTexture: { bucket: 'assets', passReqCtxAt: 2 },
+    delete: { bucket: 'assets', passReqCtxAt: 2 },
+  });
   const animation = createAnimationTools(ctx);
   const anim = namespace('anim', { ...animation, mixer: () => { throw new AgentError('E_PERMISSION', 'Live mixers cannot be serialized through the agent API.', 'Use anim.play, pause, seek, blend and stop.'); } }, { retarget: { write: true, bucket: 'scene' } });
-  const tutorial = namespace('tutorial', createTutorialTools(ctx));
+  const tutorial = namespace('tutorial', createTutorialTools(ctx), { export: { passReqCtxAt: 1 } });
   const uiRaw = Object.fromEntries(['list', 'click', 'setValue', 'openPanel', 'closePanel', 'activePanel', 'waitFor', 'shortcut', 'highlight', 'status'].map(k => [k, ctx.ui[k].bind(ctx.ui)]));
-  const ui = namespace('ui', uiRaw, { click: { write: true }, setValue: { write: true } });
+  const ui = namespace('ui', uiRaw, { click: { passReqCtxAt: 2 }, shortcut: { passReqCtxAt: 2 }, setValue: { write: true } });
   const docs = namespace('docs', { get: id => ctx.manifest.docs.get(id), search: query => ctx.manifest.docs.search(query), all: () => ctx.manifest.docs.all() });
   const txApi = namespace('tx', {
-    begin: label => { if (busy) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.'); return tx.begin(label, { explicit: true, deep: true }).txId; },
+    begin: (reqCtx, label) => {
+      if (busy || tx.open) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.');
+      return tx.begin(label, { explicit: true, deep: true, sessionToken: reqCtx.execCtx?.sessionToken }).txId;
+    },
     commit: id => { if (busy) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.'); return tx.commit(id); },
     rollback: id => { if (busy) throw new AgentError('E_TX_CONFLICT', 'A write is in progress.'); return tx.rollback(id); }, list: () => tx.list()
-  });
+  }, { begin: { passReqCtx: true } });
   const util = namespace('util', {
     hash: value => fnv1a(stableStringify(value)),
     raycast: ({ x, y }) => { assertArg(Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 1 && Math.abs(y) <= 1, 'x,y must be normalized viewport coordinates -1..1.'); const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(x, y), app.engine.camera); return ray.intersectObjects(ctx.scan(), false).map(hit => ({ agentId: ctx.ids.assign(hit.object), point: vec(hit.point), normal: vec(hit.face?.normal), distance: hit.distance, faceIndex: hit.faceIndex })); }
@@ -707,7 +874,7 @@ export async function createAgent(app) {
     }
   }, { jumpTo: { bucket: 'scene' }, clear: { bucket: 'scene' } });
   const render = namespace('render', {
-    pathtrace: async (opts = {}) => {
+    pathtrace: async (reqCtx, opts = {}) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
       const samples = opts.samples ?? 32;
       assertArg(Number.isInteger(samples) && samples >= 1 && samples <= 256, 'samples must be an integer between 1 and 256.');
@@ -717,6 +884,7 @@ export async function createAgent(app) {
       assertArg(['auto', 'webgpu', 'rust'].includes(engine), 'engine must be auto, webgpu, or rust.');
       if (!app.pathTraceRender) {
         const { PathTraceRenderManager } = await import('../render/pathtrace-render.js');
+        reqCtx.assertActive();
         app.pathTraceRender = new PathTraceRenderManager(app);
       }
       const ptr = app.pathTraceRender;
@@ -766,41 +934,30 @@ export async function createAgent(app) {
         fastOrbit: Boolean(app.engine?.viewportGovernor?.enabled)
       };
     }
-  }, { pathtrace: { bucket: 'assets' }, setShading: { bucket: 'scene' }, setLookDev: { bucket: 'scene' } });
+  }, { pathtrace: { passReqCtx: true, bucket: 'assets' }, setShading: { bucket: 'scene' }, setLookDev: { bucket: 'scene' } });
   const exportNs = namespace('export', {
-    glb: async (opts = {}) => {
+    glb: async (opts = {}, reqCtx) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
-      const compression = opts.compression || 'quantize_webp';
-      assertArg(['none', 'quantize', 'quantize_webp'].includes(compression), 'compression must be none, quantize, or quantize_webp.');
-      const webpQuality = opts.webpQuality !== undefined ? opts.webpQuality : 0.85;
-      assertArg(Number.isFinite(webpQuality) && webpQuality >= 0 && webpQuality <= 1, 'webpQuality must be between 0 and 1.');
-      const maxTextureSize = opts.maxTextureSize !== undefined ? opts.maxTextureSize : 1024;
-      assertArg(Number.isInteger(maxTextureSize) && maxTextureSize >= 64 && maxTextureSize <= 4096, 'maxTextureSize must be an integer between 64 and 4096.');
-      if (opts.lossyDataMaps !== undefined) assertArg(typeof opts.lossyDataMaps === 'boolean', 'lossyDataMaps must be a boolean.');
+      const supported = ['compression', 'meshoptLevel', 'webpQuality', 'maxTextureSize', 'lossyDataMaps', 'includeBase64'];
+      if (!reqCtx.execCtx) supported.push('signal', 'deadlineAtMs');
+      assertArg(Object.keys(opts).every(key => supported.includes(key)), 'Unknown GLB export option.');
       if (opts.includeBase64 !== undefined) assertArg(typeof opts.includeBase64 === 'boolean', 'includeBase64 must be a boolean.');
-      if (!app.exporter?.exportGLTF) {
-        throw new AgentError('E_UNSUPPORTED', 'Exporter is not available.');
-      }
-      const res = await app.exporter.exportGLTF(null, {
-        binary: true,
-        download: false,
-        compression,
-        webpQuality,
-        maxTextureSize,
-        lossyDataMaps: Boolean(opts.lossyDataMaps),
-        quiet: true
-      });
-      if (!res) {
-        throw new AgentError('E_NOT_FOUND', 'GLB export produced no output.');
-      }
+      const { signal, deadlineAtMs } = reqCtx.execCtx || opts;
+      const { compression = 'quantize_webp', meshoptLevel = 'medium', webpQuality = 0.85,
+        maxTextureSize = 1024, lossyDataMaps = false } = opts;
+      const options = { binary: true, compression, meshoptLevel, webpQuality, maxTextureSize, lossyDataMaps, signal, deadlineAtMs };
+      validateExportOptions(options);
+      const res = await agentExport(app.exporter, options);
+      reqCtx.assertActive();
+      assertExportActive(options);
       return {
         filename: res.filename || 'blender_export.glb',
         sizeBytes: res.blob?.size || res.buffer?.byteLength || 0,
         compressionStats: res.compressionStats || null,
-        ...(opts.includeBase64 === false ? {} : { base64: uint8ToBase64(res.buffer) })
+        ...(opts.includeBase64 === false ? {} : { base64: exportBase64(res.buffer, options) })
       };
     }
-  }, { glb: { bucket: 'assets' } });
+  }, { glb: { passReqCtxAt: 1, bucket: 'assets' } });
   const physics = namespace('physics', {
     status: () => {
       const sim = app.simulationManager;
@@ -860,7 +1017,7 @@ export async function createAgent(app) {
       ctx.changed();
       return { agentId: ctx.ids.assign(obj), physics: obj.userData.physics };
     },
-    step: async (opts = {}) => {
+    step: async (reqCtx, opts = {}) => {
       assertArg(opts && typeof opts === 'object' && !Array.isArray(opts), 'options must be an object.');
       const frames = opts.frames ?? 30;
       assertArg(Number.isInteger(frames) && frames >= 1 && frames <= 300, 'frames must be an integer between 1 and 300.');
@@ -870,6 +1027,7 @@ export async function createAgent(app) {
       if (typeof sim.ensureInitialized === 'function') await sim.ensureInitialized();
       else if (typeof sim.ensureInit === 'function') await sim.ensureInit();
       else if (typeof sim.init === 'function') await sim.init();
+      reqCtx.assertActive();
       if (typeof sim.stepFrames === 'function') {
         sim.stepFrames(frames);
       } else if (typeof sim.step === 'function') {
@@ -886,7 +1044,7 @@ export async function createAgent(app) {
         bodyCount: sim.bodies?.size || 0
       };
     }
-  }, { configure: { bucket: 'scene' }, setBody: { write: true, bucket: 'scene' }, step: { bucket: 'scene' } });
+  }, { configure: { bucket: 'scene' }, setBody: { write: true, bucket: 'scene' }, step: { passReqCtx: true, bucket: 'scene' } });
   const preferences = namespace('preferences', {
     get: () => app.userPreferences?.getAll?.() || {},
     update: (patch = {}) => {
@@ -902,35 +1060,43 @@ export async function createAgent(app) {
       return { items: mod.mergeCommunityItems([], opts || {}) };
     }
   });
+  // Bind async mesh/image work to the calling request, never to shared mutable state.
   const sculptTools = createSculptTools(ctx);
-  const sculpt = namespace('sculpt', sculptTools.sculpt, {
-    enter: { bucket: 'scene' },
-    exit: { bucket: 'scene' },
-    buildClay: { bucket: 'scene' },
-    buildClayFromBalls: { bucket: 'scene' },
-    fuseMeshes: { bucket: 'scene' },
-    voxelRemesh: { bucket: 'scene' },
-    subdivide: { bucket: 'scene' },
-    smoothMesh: { bucket: 'scene' },
-    removeIslands: { bucket: 'scene' },
-    strokeBatch: { bucket: 'scene' },
-    strokePaths: { bucket: 'scene' },
-    guidedPass: { bucket: 'scene' },
-    shrinkwrap: { bucket: 'scene' }
-  });
-  const paint = namespace('paint', sculptTools.paint, {
-    dirtyVertexColors: { bucket: 'scene' },
-    projectGuideColors: { bucket: 'scene' },
-    curvatureTint: { bucket: 'scene' },
-    strokePaths: { bucket: 'scene' }
-  });
+  const scopedTools = domain => Object.freeze(Object.fromEntries(
+    Object.keys(sculptTools[domain]).map(key => [key, wrap(`${domain}.${key}`,
+      (reqCtx, ...args) => createSculptTools(reqCtx)[domain][key](...args),
+      { passReqCtx: true, bucket: key === 'diagnose' ? null : 'scene' })])
+  ));
+  const sculpt = scopedTools('sculpt');
+  const paint = scopedTools('paint');
   const session = Object.freeze({ id: `session_${crypto.randomUUID()}`, token: crypto.randomUUID(), user: 'local', startedAt: new Date().toISOString(), confirm: wrap('session.confirm', ctx.confirm) });
   const agent = { version: '1.0.0', session, scene, camera, assets, material, uv, decal, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
     history, render, export: exportNs, physics, preferences, community, sculpt, paint,
     undo: wrap('undo', () => { if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.undo(); }), redo: wrap('redo', () => { if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.redo(); }),
-    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube'], decal: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'clearScene', 'setColor', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
+    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube'], decal: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addGroup', 'addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'sampleContour', 'addExtrude', 'addSweep', 'addLathe', 'addSurfaceGrid', 'addLoft', 'sampleCurve3D', 'createCurve3D', 'addInstancedMesh', 'scatterOnCurve', 'scatter', 'boolean', 'applyProceduralPBR', 'exportModel', 'inspectSceneBudget', 'calibratePBR', 'validatePBRMaterial', 'indexGeometry', 'mergeMeshes', 'modifyGeometry', 'clearScene', 'setColor', 'setEmissive', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp', 'EXT_meshopt_compression'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
   };
-  agent.exec = (code, opts = {}) => executeIsolated(code, opts, ctx, tx, wrap, describe, () => busy, value => { busy = value; });
+  const runExec = (code, opts = {}, execCtx = null) =>
+    executeIsolated(code, opts, createScopedCtx(execCtx), tx, wrap, describe, () => busy, value => { busy = value; });
+  agent.exec = (code, opts = {}) => runExec(code, opts, null);
+  toolInvokers.set('exec', (args = [], execCtx = null) => runExec(args[0], args[1] || {}, execCtx));
+  Object.defineProperty(agent, '_invokeWithContext', {
+    value: (toolId, args = [], execCtx = null) => {
+      const invoker = toolInvokers.get(toolId);
+      if (typeof invoker === 'function') {
+        return invoker(Array.isArray(args) ? args : [args], execCtx);
+      }
+      const parts = String(toolId || '').split('.');
+      let owner = agent;
+      for (let i = 0; i < parts.length - 1; i += 1) owner = owner?.[parts[i]];
+      const fn = owner?.[parts[parts.length - 1]];
+      if (typeof fn !== 'function') {
+        throw new AgentError('E_NOT_FOUND', `Agent method '${toolId}' was not found.`, '', toolId);
+      }
+      return Array.isArray(args) ? fn(...args) : fn(args);
+    },
+    enumerable: false,
+  });
+  Object.defineProperty(agent, '_tx', { value: tx, enumerable: false });
   ctx.ui.init();
   for (const key of ['log', 'info', 'warn', 'error', 'debug']) {
     const original = console[key].bind(console);
@@ -973,16 +1139,24 @@ function encodeGeometry(g) { const json = g.toJSON(); const out = json.data ? js
 
 async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setBusy) {
   const logs = [];
-  let worker, timer, ownsBusy = false;
+  let worker, timer, ownsBusy = false, abortOff = null;
+  const signal = ctx?.execCtx?.signal || opts.signal || null;
+  const ownerToken = ctx?.execCtx?.ownerToken || null;
+  const guard = ctx?.execCtx?.guard || null;
+  const sceneEpoch = ctx?.execCtx?.sceneEpoch ?? ctx?.sceneManager?._sceneEpoch;
   const call = wrap('exec', async () => {
+    ctx.assertActive?.();
+    if (signal?.aborted || guard?.isRevoked?.()) throw new AgentError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'exec cancelled before worker start.');
     assertArg(typeof code === 'string' && code.length <= 200000, 'exec code must be a string under 200KB.');
     const timeout = opts.timeout ?? 30000; assertArg(Number.isInteger(timeout) && timeout >= 1 && timeout <= 120000, 'timeout must be 1–120000ms.');
     const nowMs = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
     const deadlineAt = nowMs() + timeout;
-    if (isBusy() || tx.open) throw new AgentError('E_TX_CONFLICT', 'exec requires no pending writes or transactions.', 'Commit or roll back your explicit transaction first.');
+    const sameOwner = Boolean(ownerToken && tx.activeOwnerToken && ownerToken === tx.activeOwnerToken);
+    if ((isBusy() || tx.open) && !sameOwner) throw new AgentError('E_TX_CONFLICT', 'exec requires no pending writes or transactions.', 'Commit or roll back your explicit transaction first.');
     setBusy(true); ownsBusy = true;
     const workerURL = new URL('./agent-exec-worker.js', import.meta.url);
     const policyResponse = await fetch(workerURL);
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'exec cancelled while initializing worker.');
     if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms.`);
     const policy = policyResponse.headers.get('content-security-policy') || '';
     if (!policy.includes("connect-src 'none'") || !policy.includes("worker-src 'none'")) throw new AgentError('E_PERMISSION', 'exec requires the server worker isolation policy.', 'Restart the updated server.py before using exec.');
@@ -1015,6 +1189,15 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
     const response = await new Promise((resolve, reject) => {
       const remMs = Math.max(1, Math.round(deadlineAt - nowMs()));
       worker = new Worker(new URL('./agent-exec-worker.js', import.meta.url), { type: 'module' });
+      const abortRun = () => {
+        try { worker?.terminate(); } catch (_) {}
+        reject(new AgentError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'exec aborted; staged worker result discarded.', 'The live scene was not changed.'));
+      };
+      if (signal) {
+        if (signal.aborted) { abortRun(); return; }
+        signal.addEventListener('abort', abortRun, { once: true });
+        abortOff = () => signal.removeEventListener('abort', abortRun);
+      }
       timer = setTimeout(() => { worker.terminate(); reject(new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms.`, 'The worker was terminated; the live scene was not changed.')); }, remMs);
       worker.onerror = e => reject(new AgentError('E_INVALID_ARG', e.message));
       worker.onmessage = e => {
@@ -1026,11 +1209,12 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       worker.postMessage({ code, nodes, selection: sm.getSelectedObjects().map(o => ctx.ids.assign(o)) });
     });
     worker.terminate(); clearTimeout(timer);
+    if (signal?.aborted) throw new AgentError('E_CANCELLED', 'exec cancelled before committing staged changes.');
     const intervening = tx.snap.diff(initial);
     if (!intervening.empty || intervening.selectionChanged) throw new AgentError('E_TX_CONFLICT', 'The user changed the scene during exec.', 'Retry against the current scene; user edits were preserved.');
     assertArg(Array.isArray(response.nodes) && response.nodes.length <= 5000, 'exec scene exceeds object limit.');
     const uuids = validateExecNodes(response.nodes, before);
-    if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms before commit.`);
+    if (nowMs() >= deadlineAt || signal?.aborted) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms before commit.`);
     for (const n of response.nodes) {
       if (!n.parentUUID) continue;
       assertArg(uuids.has(n.parentUUID), 'Missing parent UUID.');
@@ -1051,9 +1235,11 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       return { value: toPlain(response.value, describe), logs, changes, txId: null, dryRun: true, autoCommit: false };
     }
     if (removed.length) await ctx.requireConfirm('exec deletes scene objects', removed.map(n => n.name).join(', '), opts);
+    ctx.assertActive?.();
+    if (signal?.aborted || guard?.isRevoked?.()) throw new AgentError(signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED', 'exec cancelled after confirmation.');
     const confirmedDiff = tx.snap.diff(initial);
     if (!confirmedDiff.empty || confirmedDiff.selectionChanged) throw new AgentError('E_TX_CONFLICT', 'Scene changed while waiting for confirmation.', 'Retry against the current scene.');
-    const transaction = tx.begin(opts.label || 'Execute script', { deep: true, explicit: opts.autoCommit === false });
+    const transaction = tx.begin(opts.label || 'Execute script', { deep: true, txMode: 'staged', signal, ownerToken, guard, sceneEpoch, sessionToken: ctx.execCtx?.sessionToken, explicit: opts.autoCommit === false });
     try {
       const objects = new Map(liveNodes.map(o => [o.uuid, o]));
       for (const n of response.nodes) {
@@ -1106,6 +1292,7 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
       };
       if (Array.isArray(response.commands) && response.commands.length && typeof window !== 'undefined' && window.studio) {
         for (const cmd of response.commands) {
+          ctx.assertActive?.();
           if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', `exec exceeded ${timeout}ms during host commands.`);
           if (!cmd || !Array.isArray(cmd.args)) continue;
           let cmdRes = null;
@@ -1119,8 +1306,11 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
             cmdRes = { ok: true };
           } else if (cmd.method === 'boolean' && typeof window.studio.boolean === 'function') {
             cmdRes = await window.studio.boolean(cmd.args[0], resolveExecTarget(cmd.args[1]), resolveExecTarget(cmd.args[2]), cmd.args[3]);
-          } else if (cmd.method === 'exportModel' && window.app?.exporter?.exportGLTF) {
-            const exp = await window.app.exporter.exportGLTF(null, { download: false, ...(cmd.args[0] || {}) });
+          } else if (cmd.method === 'exportModel') {
+            const deadlineAtMs = Math.min(ctx.execCtx?.deadlineAtMs ?? Infinity, Date.now() + (deadlineAt - nowMs()));
+            const exp = await agentExport(window.app?.exporter, { ...(cmd.args[0] || {}), signal, deadlineAtMs });
+            ctx.assertActive?.();
+            if (nowMs() >= deadlineAt) throw new AgentError('E_TIMEOUT', 'Export exceeded exec deadline.');
             cmdRes = { ok: true, filename: exp?.filename || 'model.glb', bytes: exp?.blob?.size || exp?.buffer?.byteLength || 0 };
           }
           if (cmd.jobId && cmdRes !== null) jobResults.set(cmd.jobId, cmdRes);
@@ -1139,15 +1329,16 @@ async function executeIsolated(code, opts, ctx, tx, wrap, describe, isBusy, setB
         };
         response.value = rewriteExecTokens(response.value);
       }
+      ctx.assertActive?.();
       ctx.changed();
       const changes = tx.preview(transaction);
       if (opts.dryRun) tx.rollback(transaction.txId);
       else if (opts.autoCommit !== false) tx.commit(transaction.txId);
       return { value: toPlain(response.value, describe), logs, changes, txId: transaction.txId, dryRun: !!opts.dryRun, autoCommit: opts.autoCommit !== false };
     } catch (e) { if (transaction.status === 'open') tx.rollback(transaction.txId); throw e; }
-  });
+  }, { register: false });
   try {
     const result = await call();
     return result.ok ? { ...result, value: result.data.value, logs } : { ...result, value: null, logs };
-  } finally { clearTimeout(timer); worker?.terminate(); if (ownsBusy) setBusy(false); }
+  } finally { abortOff?.(); clearTimeout(timer); worker?.terminate(); if (ownsBusy) setBusy(false); }
 }

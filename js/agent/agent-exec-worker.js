@@ -121,7 +121,7 @@ self.onmessage = async event => {
       }
       return { ok: true, queued: true, jobId, method, __execJobToken: jobId };
     };
-    const studio = Object.freeze({
+    const rawStudio = Object.freeze({
       addGroup: (name = 'Group', opts = {}) => {
         const g = new THREE.Group();
         g.name = typeof name === 'string' ? name : (opts?.name || 'Group');
@@ -302,6 +302,28 @@ self.onmessage = async event => {
       },
       getObject: find
     });
+    const allowedStudioProps = new Set(Object.keys(rawStudio));
+    const safePassProps = new Set(['then', 'toJSON', 'valueOf', 'toString', 'constructor']);
+    const studio = new Proxy(rawStudio, {
+      get(target, prop) {
+        if (typeof prop === 'symbol' || allowedStudioProps.has(prop) || safePassProps.has(prop)) {
+          return Reflect.get(target, prop);
+        }
+        throw Object.assign(
+          new Error(`studio.${String(prop)} is not supported in isolated exec worker. Supported: ${Object.keys(target).join(', ')}.`),
+          { code: 'E_UNSUPPORTED' },
+        );
+      },
+      has(target, prop) {
+        return Reflect.has(target, prop);
+      },
+      ownKeys(target) {
+        return Reflect.ownKeys(target);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
     const agent = Object.freeze({ version: '1.0.0', scene: Object.freeze({
       get: find,
       tree: () => ({ ok: true, data: scene.children.map(describe) }),
@@ -342,5 +364,19 @@ self.onmessage = async event => {
       try { return JSON.parse(JSON.stringify(v)); } catch { return String(v); }
     };
     send({ kind: 'result', nodes: resultNodes, commands, selection, value: plain(value), logs });
-  } catch (e) { send({ kind: 'error', error: { code: e.code || 'E_INVALID_ARG', message: e.message, hint: 'Use the mirrored THREE scene or supported studio primitives inside exec; call other agent APIs outside exec.' }, logs }); }
+  } catch (e) {
+    let code = e?.code || 'E_INVALID_ARG';
+    if (!e?.code && e instanceof ReferenceError && /\b(Modifiers|Physics|window|document|globalThis|[a-z]+Manager)\b/i.test(e.message || '')) {
+      code = 'E_UNSUPPORTED';
+    }
+    send({
+      kind: 'error',
+      error: {
+        code,
+        message: e?.message || String(e),
+        hint: 'Use the mirrored THREE scene or supported studio primitives inside exec; call other agent APIs outside exec.',
+      },
+      logs,
+    });
+  }
 };

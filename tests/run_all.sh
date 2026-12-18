@@ -722,6 +722,35 @@ if command -v node >/dev/null 2>&1; then
   node tests/test_track3_visual_qa.mjs --offline || status=1
   node tests/test_track39_regressions.mjs --offline || status=1
   node tests/test_track392_closeout.mjs --offline || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track4_characterization.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track4_runner_selftest.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track41_catalog.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track41_tx_safety.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track41_do_integration.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track419_safety.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track419_policy_legacy.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track419_mcp_parity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --phase=4.1 || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_camera_anim.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_uv_pbr.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_export.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track42_dsl_rapid.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track429_abc.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track429_c1.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track429_c2.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track429_dg.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track429_dg_material.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track429_h.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --phase=4.2 || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track430_sse_characterization.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track430_chat_isolation.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track430_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_turn_integrity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a2_provider_config.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431a2_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431b_sse_integrity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431b_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else
@@ -737,6 +766,14 @@ if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
   node tests/test_dist_production.mjs --build || status=1
+
+  echo
+  echo "== 68c/68  Track 4.3.1A2 Post-Build dist/, Bundled Worker & Live Chromium UI/BYOK Smoke =="
+  node tests/test_track431a2_dist_worker_smoke.mjs || status=1
+
+  echo
+  echo "== 68b/68  Track 4.1 Real Parity E2E (Python MCP stdio + Miniflare DO + Chrome) =="
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track41_parity_e2e.mjs || status=1
 else
   echo
   echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled (Tier 2 browser & dist deferred)"

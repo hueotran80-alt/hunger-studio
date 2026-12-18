@@ -759,6 +759,11 @@ async function dispatchLiveCommands(commands, context, objects) {
     if (signal && (command.method === 'studio.applyProceduralPBR' || command.method === 'studio.exportModel' || command.method === 'studio.renderVideo')) {
       const optIdx = command.method === 'studio.applyProceduralPBR' ? 1 : 0;
       args[optIdx] = { ...(args[optIdx] && typeof args[optIdx] === 'object' ? args[optIdx] : {}), signal };
+      if (command.method === 'studio.exportModel') {
+        // Stop() aborts the session signal; the live timer owns the deadline.
+        args[optIdx].signal = AbortSignal.any([signal, context.assetSignal]);
+        args[optIdx].deadlineAtMs = context.liveDeadlineAtMs;
+      }
     }
     if (command.method.startsWith('studio.modifiers.')) {
       const mesh = args[2] || sm?.getActiveObject?.();
@@ -1076,6 +1081,9 @@ async function stageAsset(method, args, context) {
         try { root = await loadGLTFAsset(url, options.name || 'Loaded_Human', { signal: context.assetSignal }); break; } catch (error) { lastError = error; }
       }
       if (!root) throw lastError;
+      if (options.x !== undefined || options.y !== undefined || options.z !== undefined) {
+        root.position.set(Number(options.x) || 0, Number(options.y) || 0, Number(options.z) || 0);
+      }
       root.traverse((child) => { if (child.isMesh) { child.castShadow = true; child.receiveShadow = true; } });
       void showSkeleton;
     } else if (method === 'studio.createHumanoidArmature' || method === 'studio.createRiggedMannequin') {
@@ -1265,6 +1273,7 @@ export class CopilotRuntime {
       THREE: this.THREE,
       assetSignal: assetAbort.signal,
       liveSignal: liveAbort.signal,
+      liveDeadlineAtMs: Date.now() + (deadlineAt - nowMs()),
     };
 
     try {
@@ -1448,8 +1457,9 @@ export class CopilotRuntime {
           const livePromise = dispatchLiveCommands(response.commands || [], context, liveObjects);
           const timeoutPromise = new Promise((_, reject) => {
             liveTimer = setTimeout(() => {
-              liveAbort.abort();
-              reject(runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`));
+              const error = runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`);
+              liveAbort.abort(error);
+              reject(error);
             }, remainingMs);
           });
           dispatched = await Promise.race([livePromise, timeoutPromise]);

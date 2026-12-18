@@ -4,6 +4,14 @@
  * for Hunger 3D Studio (Track 0 bridge for Tracks 1-5, External MCP & Add-ons SDK).
  */
 
+import {
+  createRegistryError,
+  assertSafeToolPath,
+  validateToolArgs,
+  enforceDestructivePolicy,
+  runWithReadOnlyGuard,
+} from './registry-policy.js';
+
 function assertNonEmptyId(id, label) {
   const clean = typeof id === 'string' ? id.trim() : '';
   if (!clean) {
@@ -19,13 +27,22 @@ function nowMs() {
 }
 
 export class CommandRegistry {
-  constructor({ historyBus = null } = {}) {
+  constructor({ historyBus = null, sceneManager = null, txManager = null, agent = null } = {}) {
     this.historyBus = historyBus || null;
+    this.sceneManager = sceneManager || null;
+    this.txManager = txManager || null;
+    this.agent = agent || null;
     this._commands = new Map();
     this._tools = new Map();
     this._panels = new Map();
     this._exporters = new Map();
     this._listeners = new Map(); // event -> Set<fn>
+  }
+
+  setRuntime({ sceneManager = undefined, txManager = undefined, agent = undefined } = {}) {
+    if (sceneManager !== undefined) this.sceneManager = sceneManager;
+    if (txManager !== undefined) this.txManager = txManager;
+    if (agent !== undefined) this.agent = agent;
   }
 
   on(event, listener) {
@@ -114,7 +131,7 @@ export class CommandRegistry {
 
   /* -------------------------------- Tools --------------------------------- */
 
-  registerTool(def, { replace = false } = {}) {
+  registerTool(def, { replace = false, trustedReadOnly = false } = {}) {
     if (!def || typeof def !== 'object') throw new Error('[CommandRegistry] Tool definition must be an object.');
     const id = assertNonEmptyId(def.id, 'registerTool');
     if (typeof def.handler !== 'function') {
@@ -126,6 +143,15 @@ export class CommandRegistry {
       category: String(def.category || id.split('.')[0] || 'general'),
       params: Array.isArray(def.params) ? def.params : [],
       readOnly: Boolean(def.readOnly),
+      // Arbitrary closures retain access to ambient globals across await.
+      // Only reviewed adapters may expose queries to external callers.
+      public: Boolean(def.public) && (!def.readOnly || trustedReadOnly === true),
+      destructive: Boolean(def.destructive),
+      requireConfirm: Boolean(def.requireConfirm || def.destructive),
+      txMode: String(def.txMode || (def.readOnly ? 'none' : 'shallow')),
+      externalSideEffect: Boolean(def.externalSideEffect),
+      timeoutMs: Number.isFinite(Number(def.timeoutMs)) ? Number(def.timeoutMs) : 20000,
+      maxTimeoutMs: Number.isFinite(Number(def.maxTimeoutMs)) ? Number(def.maxTimeoutMs) : 120000,
       source: String(def.source || 'core'),
       handler: def.handler,
     };
@@ -136,11 +162,12 @@ export class CommandRegistry {
     return this._tools.get(String(id || '').trim()) || null;
   }
 
-  listTools({ category = '', readOnly = null, source = '' } = {}) {
+  listTools({ category = '', readOnly = null, source = '', publicOnly = false } = {}) {
     const cat = String(category || '').trim().toLowerCase();
     const src = String(source || '').trim().toLowerCase();
     const out = [];
     for (const tool of this._tools.values()) {
+      if (publicOnly && tool.public !== true) continue;
       if (cat && tool.category.toLowerCase() !== cat) continue;
       if (readOnly !== null && tool.readOnly !== Boolean(readOnly)) continue;
       if (src && tool.source.toLowerCase() !== src) continue;
@@ -150,11 +177,47 @@ export class CommandRegistry {
   }
 
   async invokeTool(id, args = [], ctx = undefined) {
-    const tool = this.getTool(id);
-    if (!tool) throw new Error(`[CommandRegistry] Unknown tool "${id}".`);
+    const cleanId = String(id || '').trim();
+    const enforce = Boolean(ctx?.enforcePolicy || ctx?.caller === 'external_mcp' || ctx?.caller === 'bridge');
+    if (enforce) assertSafeToolPath(cleanId);
+
+    const tool = this.getTool(cleanId);
+    if (!tool) {
+      if (enforce) {
+        throw createRegistryError('E_PERMISSION', `Tool "${cleanId}" is not in the public allowlist.`, 'Inspect available public tools via caps.', cleanId);
+      }
+      throw new Error(`[CommandRegistry] Unknown tool "${id}".`);
+    }
+
     const t0 = nowMs();
     try {
-      const result = await tool.handler(args, ctx);
+      let result;
+      if (enforce) {
+        if (tool.public !== true) {
+          throw createRegistryError('E_PERMISSION', `Tool "${tool.id}" is not public (allowlist enforced).`, 'Use a public tool.', tool.id);
+        }
+        validateToolArgs(tool, args);
+        await enforceDestructivePolicy(tool, args, ctx);
+        const root = this.txManager?.stack?.[0];
+        const ownsGroup = root?.explicit && root.sessionToken && root.sessionToken === ctx?.sessionToken;
+        if (!tool.readOnly && root && !(ownsGroup && this.txManager.current === root)
+            && root.ownerToken !== ctx?.ownerToken) {
+          throw createRegistryError('E_TX_CONFLICT', `Cannot run "${tool.id}" while another transaction is active.`, 'Wait for the active write transaction to complete.', tool.id);
+        }
+        const execCtx = {
+          ...(ctx && typeof ctx === 'object' ? ctx : {}),
+          groupId: ownsGroup && !tool.readOnly && !['tx.commit', 'tx.rollback'].includes(tool.id) ? root.txId : null,
+          ownerToken: ownsGroup ? root.ownerToken : ctx?.ownerToken,
+          toolId: tool.id,
+          readOnly: Boolean(tool.readOnly),
+          txMode: tool.txMode,
+          sceneEpoch: ctx?.sceneEpoch ?? this.sceneManager?._sceneEpoch,
+          workerCapabilities: { transferable: true, typedArrays: true },
+        };
+        result = await runWithReadOnlyGuard(tool, this.sceneManager, () => tool.handler(args, execCtx));
+      } else {
+        result = await tool.handler(args, ctx);
+      }
       this._emit('execute', { kind: 'tool', id: tool.id, ok: true, durationMs: nowMs() - t0 });
       return result;
     } catch (error) {

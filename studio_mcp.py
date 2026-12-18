@@ -10,8 +10,18 @@ Web Blender Studio browser application.
 
 import sys
 import os
+import copy
+import inspect
 import json
+import uuid
 import base64
+import struct
+import re
+import tempfile
+import threading
+import time
+from contextvars import ContextVar
+from functools import partial
 import urllib.request
 import urllib.error
 
@@ -39,7 +49,111 @@ DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080"
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
 WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 PBR_CATALOG_PATH = os.path.join(WORKSPACE_ROOT, '.agents', 'skills', 'hunger-surface-pbr', 'references', 'pbr-archetypes.json')
-mcp = MCPServer("hunger-studio")
+MCP_CATALOG_DIR = os.path.join(WORKSPACE_ROOT, "js", "agent", "catalog")
+MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json")
+ALLOWED_TX_MODES = frozenset(("none", "shallow", "deep", "delta", "staged", "external", "dynamic"))
+
+
+def _load_shared_mcp_catalog():
+    entries = []
+    seen = set()
+    for rel in MCP_CATALOG_FILES:
+        file_path = os.path.join(MCP_CATALOG_DIR, rel)
+        with open(file_path, "r", encoding="utf-8") as handle:
+            chunk = json.load(handle)
+        if not isinstance(chunk, list) or not chunk:
+            raise ValueError(f"Invalid MCP catalog chunk: {rel}")
+        for item in chunk:
+            name = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
+            if not name:
+                raise ValueError(f"Catalog entry in {rel} missing tool name.")
+            if name in seen:
+                raise ValueError(f"Duplicate MCP tool name in catalog: {name}")
+            seen.add(name)
+            policy = item.get("policy") or {}
+            if policy.get("txMode") not in ALLOWED_TX_MODES:
+                raise ValueError(f"Tool '{name}' has invalid txMode: {policy.get('txMode')}")
+            timeout = item.get("timeout") or {}
+            def_ms, max_ms = int(timeout.get("defaultMs", 0)), int(timeout.get("maxMs", 0))
+            if def_ms < 1000 or max_ms > 120000 or def_ms > max_ms:
+                raise ValueError(f"Tool '{name}' has invalid timeout bounds ({def_ms}/{max_ms})")
+            entries.append(item)
+    return entries
+
+
+MCP_CATALOG = _load_shared_mcp_catalog()
+MCP_TOOL_MAP = {entry["name"]: entry for entry in MCP_CATALOG}
+_METHOD_TIMEOUT_MAP = {}
+for _entry in MCP_CATALOG:
+    _t = _entry.get("timeout") or {}
+    for _m in (_entry.get("target") or {}).get("methods") or []:
+        _METHOD_TIMEOUT_MAP[_m] = (int(_t.get("defaultMs", 20000)), int(_t.get("maxMs", 120000)))
+
+
+def get_tool_timeout_ms(name_or_method: str, requested_ms=None) -> int:
+    clean = str(name_or_method or "").strip()
+    if clean.startswith("agent."):
+        clean = clean[len("agent."):]
+    contract = MCP_TOOL_MAP.get(clean)
+    if contract:
+        def_ms = int(contract["timeout"]["defaultMs"])
+        max_ms = int(contract["timeout"]["maxMs"])
+    else:
+        def_ms, max_ms = _METHOD_TIMEOUT_MAP.get(clean, (20000, 120000))
+    if requested_ms is None:
+        return def_ms
+    try:
+        val = int(round(float(requested_ms)))
+    except (TypeError, ValueError):
+        return def_ms
+    if val <= 0:
+        return def_ms
+    return max(1000, min(max_ms, val))
+
+
+# AnyIO copies the context into the blocking HTTP worker. Keep transport
+# metadata out of the public tool schema and isolated across concurrent calls.
+_export_context = ContextVar("export_context", default=None)
+
+
+class _StudioMCPServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if name != "studio_export_model":
+            return await super().call_tool(name, arguments, context)
+
+        # Validate the original JSON, before the SDK parses numeric strings and
+        # drops extra fields. Keep the SDK's str success shape for existing clients.
+        from anyio import CancelScope, get_cancelled_exc_class, to_thread
+        from mcp.types import CallToolResult
+        props = MCP_TOOL_MAP[name]["inputSchema"]["properties"]
+        # MCPServer passes params.arguments or {}. Distinguish explicit JSON
+        # null from omission using the SDK's original validated request params.
+        params = getattr(context, "_input_params", None)
+        explicit_null = (params is not None and "arguments" in params.model_fields_set
+                         and params.arguments is None)
+        if explicit_null or not isinstance(arguments, dict) or arguments.keys() - props.keys():
+            text = _ExportFailure("E_INVALID_ARG", "Expected supported export arguments.")
+        else:
+            request_id, stopped = uuid.uuid4().hex, threading.Event()
+            token = _export_context.set((request_id, stopped))
+            try:
+                text = await to_thread.run_sync(partial(studio_export_model, **arguments), abandon_on_cancel=True)
+            except get_cancelled_exc_class():
+                stopped.set()
+                with CancelScope(shield=True):
+                    await to_thread.run_sync(partial(_request, "/api/export/cancel",
+                                                     {"requestId": request_id}, timeout_s=2))
+                raise
+            finally:
+                _export_context.reset(token)
+        failed = isinstance(text, _ExportFailure)
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)], isError=failed,
+            structuredContent=None if failed else {"result": text},
+        )
+
+
+mcp = _StudioMCPServer("hunger-studio")
 
 
 def _get_studio_token() -> str:
@@ -56,22 +170,20 @@ def _get_studio_token() -> str:
     return ""
 
 
-def _resolve_safe_save_path(save_path: str, default_name: str) -> str:
-    exports_dir = os.path.realpath(os.path.join(WORKSPACE_ROOT, "exports"))
+def _resolve_safe_save_path(save_path: str, default_name: str, *, create_parent=True) -> str:
     if not save_path:
-        os.makedirs(exports_dir, exist_ok=True)
-        return os.path.join(exports_dir, os.path.basename(default_name))
+        save_path = os.path.join("exports", os.path.basename(default_name))
     candidate = save_path if os.path.isabs(save_path) else os.path.join(WORKSPACE_ROOT, save_path)
     resolved = os.path.realpath(candidate)
     if resolved != WORKSPACE_ROOT and not resolved.startswith(WORKSPACE_ROOT + os.sep):
         raise ValueError(f"save_path must stay inside workspace root ({WORKSPACE_ROOT})")
     parent = os.path.dirname(resolved)
-    if parent:
+    if parent and create_parent:
         os.makedirs(parent, exist_ok=True)
     return resolved
 
 
-def _request(endpoint: str, data=None, method="GET") -> dict:
+def _request(endpoint: str, data=None, method="GET", timeout_s=120.0) -> dict:
     url = f"{DEFAULT_SERVER_URL}{endpoint}"
     req_headers = {"Content-Type": "application/json", "User-Agent": "HungerMCP/2.0"}
     token = _get_studio_token()
@@ -84,16 +196,24 @@ def _request(endpoint: str, data=None, method="GET") -> dict:
         method = "POST"
 
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    eff_timeout = max(1.0 if endpoint == "/api/export/cancel" else 5.0, min(125.0, float(timeout_s or 120.0)))
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err_text = e.read().decode("utf-8")
+        err_text = e.read().decode("utf-8", errors="replace")
         try:
-            return json.loads(err_text)
+            result = json.loads(err_text)
         except Exception:
-            return {"success": False, "error": f"HTTP {e.code}: {err_text}"}
+            result = {"success": False, "error": f"HTTP {e.code}: {err_text}"}
+        if endpoint == "/api/export" and isinstance(result, dict):
+            result["success"] = False
+            if e.code in (408, 504):
+                result.setdefault("code", "E_TIMEOUT")
+        return result
     except Exception as e:
+        if endpoint == "/api/export" and isinstance(getattr(e, "reason", e), TimeoutError):
+            return {"success": False, "code": "E_TIMEOUT"}
         return {"success": False, "error": f"Connection error: {e}"}
 
 
@@ -138,6 +258,11 @@ def _resolve_archetype(archetype_id, finish, overrides):
     }
     if selected_finish:
         spec["roughness"] = finishes[selected_finish]
+    if ("baseColor" in overrides or "color" in overrides) and "colorLinear" not in overrides:
+        spec.pop("colorLinear", None)
+    elif "colorLinear" in overrides and "baseColor" not in overrides and "color" not in overrides:
+        spec.pop("baseColor", None)
+        spec.pop("color", None)
     spec.update(overrides)
     return spec, selected_finish, entry
 
@@ -227,7 +352,14 @@ def studio_agent_call(method: str, args: list = None) -> str:
     Returns the agent JSON {ok,data} / {ok:false,error} contract unchanged.
     The trusted agent.exec method uses the agent's isolated worker, not legacy DSL eval.
     """
-    res = _request('/api/agent/call', {'method': method, 'args': [] if args is None else args})
+    timeout_ms = get_tool_timeout_ms(method)
+    req_payload = {
+        'method': method,
+        'args': [] if args is None else args,
+        'timeoutMs': timeout_ms,
+        'requestId': uuid.uuid4().hex,
+    }
+    res = _request('/api/agent/call', req_payload, timeout_s=min(125.0, (timeout_ms / 1000.0) + 5.0))
     if not isinstance(res, dict) or not isinstance(res.get('ok'), bool):
         res = {'ok': False, 'error': {
             'code': 'E_DISABLED', 'message': 'Local agent backend is unavailable.',
@@ -266,18 +398,22 @@ def studio_list_agent_tools(query: str = "") -> str:
 @mcp.tool()
 def studio_execute_dsl(code: str) -> str:
     """
-    Execute JavaScript 3D modeling code in the live Web Blender Studio browser viewport.
-    Available globals:
-    - studio: High-level parametric 3D DSL (studio.addCube, studio.addSphere, studio.addCylinder,
-              studio.addCone, studio.addTorus, studio.addPlane, studio.addGroup, studio.addLight,
-              studio.createStaircase, studio.createBuilding, studio.createTree, studio.repeatRadial,
-              studio.repeatGrid, studio.animate, studio.clearScene).
-    - THREE: Full Three.js namespace (math, vectors, materials, custom geometries).
-    - scene: Active THREE.Scene.
-    - sceneManager: Blender-style scene manager for undo/redo, selection, and outliner sync.
-    - Modifiers: Window.Modifiers (Array, Mirror, Bevel, Wireframe, Subdivision).
+    Execute JavaScript 3D modeling code inside the isolated Hunger 3D Studio Web Worker (agent.exec).
+    Unsupported main-thread globals or methods return structured E_UNSUPPORTED errors.
+    Available isolated worker globals:
+    - studio: Supported mirrored/queued DSL (primitives: addGroup, addCube, addSphere, addPlane,
+              addCylinder, addCone, addTorus; CAD & curves: sampleContour, addExtrude, addSweep,
+              addLathe, addSurfaceGrid, addLoft, sampleCurve3D, createCurve3D, indexGeometry,
+              mergeMeshes, modifyGeometry; instancing & budget: addInstancedMesh, scatterOnCurve,
+              scatter, inspectSceneBudget; host-queued: boolean, applyProceduralPBR, exportModel;
+              PBR & utils: calibratePBR, validatePBRMaterial, clearScene, setColor, setEmissive, getObject).
+    - THREE: Mirrored core Three.js module (without THREE_ADDONS loaders/exporters).
+    - scene / $: Mirrored Three.js scene and object lookup helper $(idOrName).
+    - agent.scene: Read/select/rename/delete facade (get, tree, find, rename, delete, select).
+    Note: Browser main-thread objects and DOM/network APIs are unavailable in this worker boundary; inspect live caps via studio_list_agent_tools.
     """
-    res = _request("/api/execute", {"code": code, "timeout": 120})
+    t_ms = get_tool_timeout_ms("studio_execute_dsl")
+    res = _request("/api/execute", {"code": code, "timeout": t_ms / 1000.0, "requestId": uuid.uuid4().hex}, timeout_s=(t_ms / 1000.0) + 5.0)
     if res.get("success"):
         out = f"Successfully executed in Web Blender Studio: {res.get('message', 'OK')}"
         if res.get("result") is not None:
@@ -292,7 +428,8 @@ def studio_generate_3d(prompt: str) -> str:
     from a natural language description (e.g., 'Thiết kế phi thuyền trinh sát không gian có động cơ phản lực').
     Supports multi-turn context (e.g., 'đổi màu cánh sang đỏ', 'thêm 2 tháp canh').
     """
-    res = _request("/api/generate", {"prompt": prompt})
+    t_ms = get_tool_timeout_ms("studio_generate_3d")
+    res = _request("/api/generate", {"prompt": prompt, "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         out = f"AI Copilot Result:\n{res.get('explanation')}\n"
         if res.get("code"):
@@ -307,7 +444,8 @@ def studio_get_scene() -> str:
     Inspect all active 3D meshes, hierarchy, polygon/vertex counts, materials, transforms,
     and active selection in the current Web Blender Studio scene.
     """
-    res = _request("/api/scene")
+    t_ms = get_tool_timeout_ms("studio_get_scene")
+    res = _request(f"/api/scene?timeoutMs={t_ms}&requestId={uuid.uuid4().hex}", timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         scene = res.get("scene", {})
         objs = scene.get("objects", [])
@@ -340,7 +478,8 @@ def studio_capture_viewport(save_path: str = ""):
     Capture a high-resolution screenshot of the current 3D viewport in Web Blender Studio.
     Returns both the rendered PNG image directly to vision and saves it to disk.
     """
-    res = _request("/api/screenshot")
+    t_ms = get_tool_timeout_ms("studio_capture_viewport")
+    res = _request(f"/api/screenshot?timeoutMs={t_ms}&requestId={uuid.uuid4().hex}", timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         data_url = res.get("dataUrl", "")
         b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
@@ -357,6 +496,69 @@ def studio_capture_viewport(save_path: str = ""):
         )
     return f"Screenshot Error: {res.get('error')}"
 
+class _ExportFailure(str):
+    """Direct callers keep a string; MCP never infers failure from text."""
+    def __new__(cls, code, message=None):
+        if not isinstance(code, str) or not re.fullmatch(r"E_[A-Z][A-Z0-9_]{0,47}", code):
+            code = "E_EXPORT"
+        reason = message or f"Model export failed ({code})."
+        return super().__new__(cls, _json_error(code, f"Export Error: {reason}"))
+
+
+def _validate_glb(data, stats):
+    """Check GLB framing and declared lengths before any file is staged."""
+    size = len(data)
+    if size < 24 or size % 4:
+        raise ValueError("Invalid GLB length")
+    if isinstance(stats, dict) and any(stats[k] != size for k in ("compressedBytes", "afterBytes") if k in stats):
+        raise ValueError("GLB size mismatch")
+    magic, version, length, json_size, kind = struct.unpack_from("<4sIII4s", data)
+    if (magic != b"glTF" or version != 2 or length != size or kind != b"JSON"
+            or not json_size or json_size % 4 or json_size > size - 20):
+        raise ValueError("Invalid GLB header")
+    doc = json.loads(data[20:20 + json_size].decode("utf-8"))
+    asset = doc.get("asset") if isinstance(doc, dict) else None
+    if not isinstance(asset, dict) or asset.get("version") != "2.0":
+        raise ValueError("Invalid glTF asset")
+    buffers = doc.get("buffers", [])
+    if not isinstance(buffers, list) or (buffers and not isinstance(buffers[0], dict)):
+        raise ValueError("Invalid glTF buffers")
+    first = buffers[0] if buffers else None
+    required = first.get("byteLength") if first is not None and "uri" not in first else 0
+    if type(required) is not int or required < 0:
+        raise ValueError("Invalid GLB buffer length")
+    binary = False
+    offset = 20 + json_size
+    while offset < size:
+        if size - offset < 8:
+            raise ValueError("Truncated GLB chunk")
+        length, kind = struct.unpack_from("<I4s", data, offset)
+        if length % 4 or length > size - offset - 8 or kind == b"JSON":
+            raise ValueError("Invalid GLB chunk")
+        if kind == b"BIN\x00":
+            if offset != 20 + json_size or not 0 <= length - required <= 3:
+                raise ValueError("Invalid BIN length")
+            binary = True
+        offset += 8 + length
+    if required and not binary:
+        raise ValueError("Missing BIN chunk")
+
+
+def _check_export_active(deadline):
+    # The MCP SDK runs synchronous tools in AnyIO workers. A cancelled
+    # HTTP wait may still finish; it must not publish its response.
+    active = _export_context.get()
+    if active and active[1].is_set():
+        raise InterruptedError("Export cancelled")
+    from anyio.from_thread import check_cancelled
+    try:
+        check_cancelled()
+    except RuntimeError:  # Direct Python API, not an AnyIO worker.
+        pass
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 @mcp.tool()
 def studio_export_model(
     format: str = "glb",
@@ -367,47 +569,61 @@ def studio_export_model(
 ) -> str:
     """
     Export the 3D scene in glTF 2.0 Binary (.glb), glTF (.gltf), Wavefront OBJ (.obj), STL (.stl for 3D printing), Stanford PLY (.ply), or JSON project (.json) format.
-    Supports optional GLB compression (e.g. 'meshopt', 'draco', 'webp') with webp_quality and max_texture_size.
+    Supports optional GLB compression ('none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with webp_quality and max_texture_size.
     If save_path is provided, saves the file to disk.
     """
-    fmt = str(format or "glb").lower()
-    valid_formats = ["glb", "gltf", "obj", "stl", "ply", "json"]
-    if fmt not in valid_formats:
-        fmt = "glb"
+    props = MCP_TOOL_MAP["studio_export_model"]["inputSchema"]["properties"]
+    fmt, comp = format, compression
+    if fmt not in props["format"]["enum"]:
+        return _ExportFailure("E_INVALID_ARG", "Unsupported export format.")
+    if comp not in props["compression"]["enum"] or (fmt != "glb" and comp != "none"):
+        return _ExportFailure("E_INVALID_ARG", "Unsupported compression for this format.")
+    if type(webp_quality) not in (int, float) or not 0 <= webp_quality <= 1:
+        return _ExportFailure("E_INVALID_ARG", "webp_quality must be between 0 and 1.")
+    if (type(max_texture_size) not in (int, float) or not 64 <= max_texture_size <= 4096
+            or int(max_texture_size) != max_texture_size):
+        return _ExportFailure("E_INVALID_ARG", "max_texture_size must be an integer between 64 and 4096.")
+    if not isinstance(save_path, str) or "\0" in save_path:
+        return _ExportFailure("E_INVALID_ARG", "Invalid save_path.")
     try:
-        target_path = _resolve_safe_save_path(save_path, f"model_export.{fmt}")
-    except ValueError as e:
-        return f"Export Error: {e}"
-    comp = str(compression or "none").strip().lower() or "none"
+        target_path = _resolve_safe_save_path(save_path, f"model_export.{fmt}", create_parent=False)
+        if os.path.isdir(target_path):
+            return _ExportFailure("E_INVALID_ARG", "save_path must be a file.")
+    except (ValueError, OSError):
+        return _ExportFailure("E_INVALID_ARG", "Invalid workspace save_path.")
+    t_ms = get_tool_timeout_ms("studio_export_model")
+    deadline = time.monotonic() + t_ms / 1000
     try:
-        quality = max(0.0, min(1.0, float(webp_quality)))
-    except (TypeError, ValueError):
-        quality = 0.85
-    try:
-        max_tex = max(64, int(max_texture_size))
-    except (TypeError, ValueError):
-        max_tex = 1024
-    res = _request("/api/export", {
-        "format": fmt,
-        "compression": comp,
-        "webpQuality": quality,
-        "maxTextureSize": max_tex,
-    })
-    if res.get("success"):
-        content = res.get("content", "")
-        if res.get("isBase64"):
-            data = base64.b64decode(content)
-            with open(target_path, "wb") as f:
-                f.write(data)
-            size_kb = len(data) / 1024
-        else:
-            with open(target_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            size_kb = len(content.encode("utf-8")) / 1024
+        _check_export_active(deadline)
+        active = _export_context.get()
+        res = _request("/api/export", {
+            "format": fmt, "compression": comp, "webpQuality": webp_quality,
+            "maxTextureSize": int(max_texture_size), "timeoutMs": t_ms,
+            "requestId": active[0] if active else uuid.uuid4().hex,
+        }, timeout_s=t_ms / 1000)
+        _check_export_active(deadline)
+        if not isinstance(res, dict):
+            return _ExportFailure("E_EXPORT", "Invalid bridge response.")
+        if res.get("success") is not True or res.get("ok") is False or res.get("error"):
+            error = res.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            return _ExportFailure(code or res.get("code"))
+        content = res.get("content")
+        if (not isinstance(content, str) or not content or res.get("format", fmt) != fmt
+                or res.get("isBase64") is not (fmt == "glb")):
+            return _ExportFailure("E_EXPORT", "Invalid export payload.")
+        if fmt == "glb" and (len(content) % 4 or content.endswith("===")):
+            return _ExportFailure("E_EXPORT", "Invalid export payload.")
+        data = base64.b64decode(content, validate=True) if fmt == "glb" else content.encode("utf-8")
+        if fmt == "glb":
+            _validate_glb(data, res.get("compressionStats"))
+        size_kb = len(data) / 1024
         msg = f"Successfully exported {fmt.upper()} model ({size_kb:.1f} KB) to: {target_path}"
         stats = res.get("compressionStats")
         if isinstance(stats, dict) and stats:
-            orig = stats.get("originalBytes") if stats.get("originalBytes") is not None else stats.get("beforeBytes")
+            orig = stats.get("rawBytes")
+            if orig is None:
+                orig = stats.get("originalBytes") if stats.get("originalBytes") is not None else stats.get("beforeBytes")
             comp_bytes = stats.get("compressedBytes") if stats.get("compressedBytes") is not None else stats.get("afterBytes")
             saved_pct = stats.get("savedPct") if stats.get("savedPct") is not None else stats.get("savingsPct")
             if orig and comp_bytes is not None and saved_pct is None:
@@ -423,25 +639,46 @@ def studio_export_model(
             if orig is not None and comp_bytes is not None:
                 details.append(f"{orig} -> {comp_bytes} B")
             msg += f" ({', '.join(details)})" if details else f" | compressionStats: {json.dumps(stats, ensure_ascii=False)}"
+        # Stage on the same filesystem. Only publish at the final liveness
+        # check, so cancellation or a failed write preserves any previous file.
+        _check_export_active(deadline)
+        parent = os.path.dirname(target_path)
+        os.makedirs(parent, exist_ok=True)
+        _check_export_active(deadline)
+        staged = tempfile.NamedTemporaryFile(dir=parent, delete=False)
+        try:
+            with staged:
+                _check_export_active(deadline)
+                staged.write(data)
+            _check_export_active(deadline)
+            os.replace(staged.name, target_path)
+        finally:
+            if os.path.exists(staged.name):
+                os.unlink(staged.name)
         return msg
-    return f"Export Error: {res.get('error')}"
+    except TimeoutError:
+        return _ExportFailure("E_TIMEOUT", "Export deadline exceeded.")
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return _ExportFailure("E_EXPORT", "Could not decode or save the exported model.")
 
 @mcp.tool()
 def studio_select_object(name: str) -> str:
     """
     Select a specific 3D object by its name or ID in the Web Blender Studio viewport.
     """
-    res = _request("/api/select", {"name": name})
+    t_ms = get_tool_timeout_ms("studio_select_object")
+    res = _request("/api/select", {"name": name, "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=min(125.0, (t_ms / 1000.0) + 5.0))
     if res.get("success"):
         return f"Object '{res.get('selected')}' is now selected in 3D viewport."
     return f"Select Error: {res.get('error')}"
 
 @mcp.tool()
-def studio_clear_scene() -> str:
+def studio_clear_scene(confirm: bool = False) -> str:
     """
     Clear all objects and reset the 3D scene in Web Blender Studio.
     """
-    res = _request("/api/clear", {})
+    t_ms = get_tool_timeout_ms("studio_clear_scene")
+    res = _request("/api/clear", {"confirm": bool(confirm), "timeoutMs": t_ms, "requestId": uuid.uuid4().hex}, timeout_s=(t_ms / 1000.0) + 5.0)
     if res.get("success"):
         return "Web Blender Studio 3D scene has been cleared."
     return f"Clear Error: {res.get('error')}"
@@ -489,10 +726,21 @@ def studio_camera_frame(agent_id: str, target_ids: list = None, options: dict = 
         cid = _validate_agent_id(agent_id, "agent_id")
         if target_ids is not None and not isinstance(target_ids, list):
             raise ValueError("target_ids must be a list of agentIds.")
+        clean_targets = []
+        for idx, tid in enumerate(target_ids or []):
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError(f"target_ids[{idx}] must be a non-empty scene agentId.")
+            clean_targets.append(tid.strip())
         opts = _require_object({} if options is None else options, "options")
     except ValueError as exc:
         return _json_error("E_INVALID_ARG", str(exc))
-    return studio_agent_call("camera.frame", [cid, target_ids if target_ids is not None else [], opts])
+    if not clean_targets:
+        target_arg = None
+    elif len(clean_targets) == 1:
+        target_arg = clean_targets[0]
+    else:
+        target_arg = clean_targets
+    return studio_agent_call("camera.frame", [cid, target_arg, opts])
 
 
 @mcp.tool()
@@ -619,28 +867,33 @@ def studio_animation_control(
 ) -> str:
     """Control timeline or character animation playback ('clips', 'play', 'pause', 'stop', 'seek')."""
     act = str(action or "clips").strip().lower()
-    aid = str(agent_id or "").strip()
+    raw_aid = str(agent_id or "").strip()
+    aid = raw_aid if raw_aid else None
     clip_ref = str(clip or "").strip()
     if act == "clips":
-        return studio_agent_call("anim.clips", [aid] if aid else [])
+        return studio_agent_call("anim.clips", [aid])
     if act == "play":
-        if aid:
-            return studio_agent_call("anim.play", [aid, clip_ref, {"loop": bool(loop)}])
-        args = [clip_ref, {"loop": bool(loop)}] if clip_ref else []
-        return studio_agent_call("anim.play", args)
+        if not clip_ref:
+            return _json_error("E_INVALID_ARG", "clip is required for action='play'.")
+        return studio_agent_call("anim.play", [aid, clip_ref, {"loop": bool(loop)}])
     if act == "pause":
-        return studio_agent_call("anim.pause", [aid] if aid else [])
+        return studio_agent_call("anim.pause", [aid])
     if act == "stop":
-        return studio_agent_call("anim.stop", [aid] if aid else [])
+        return studio_agent_call("anim.stop", [aid])
     if act == "seek":
-        t = float(time)
-        return studio_agent_call("anim.seek", [aid, t] if aid else [t])
+        try:
+            t = float(time)
+        except (TypeError, ValueError):
+            return _json_error("E_INVALID_ARG", "time must be a finite number >= 0.")
+        if not (t >= 0.0) or t != t or t == float("inf"):
+            return _json_error("E_INVALID_ARG", "time must be a finite number >= 0.")
+        return studio_agent_call("anim.seek", [aid, t])
     return _json_error("E_INVALID_ARG", f"Unknown animation action '{action}'. Use clips, play, pause, stop, or seek.")
 
 
 @mcp.tool()
 def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None) -> str:
-    """Inspect, unwrap, project, or pack UVs for a mesh ('smart', 'cube', 'pack', or 'list')."""
+    """Inspect, unwrap, or pack UVs for a mesh ('smart', 'cube', 'pack', or 'list')."""
     try:
         aid = _validate_agent_id(agent_id, "agent_id")
         opts = _require_object({} if options is None else options, "options")
@@ -651,9 +904,7 @@ def studio_uv_unwrap(agent_id: str, method: str = "smart", options: dict = None)
         return studio_agent_call("uv.list", [aid])
     if m == "pack":
         return studio_agent_call("uv.pack", [aid, opts])
-    if m == "cube":
-        return studio_agent_call("uv.project", [aid, opts])
-    unwrap_opts = {"method": m, **opts} if "method" not in opts else opts
+    unwrap_opts = {**opts, "method": m}
     return studio_agent_call("uv.unwrap", [aid, unwrap_opts])
 
 
@@ -782,8 +1033,8 @@ def studio_sculpt_control(
 
 @mcp.tool()
 def studio_paint_control(
+    agent_id: str,
     action: str = "curvature_tint",
-    agent_id: str = "",
     paths: list = None,
     options: dict = None,
 ) -> str:
@@ -821,8 +1072,8 @@ def studio_inspect_visual(
     ref_elevation: float = 4.0,
     shading: str = "shaded",
     include_diagnostics: bool = True,
-    width: int = 0,
-    height: int = 0,
+    width: int | None = None,
+    height: int | None = None,
     save_path: str = "",
 ):
     """
@@ -843,9 +1094,9 @@ def studio_inspect_visual(
             return _json_error("E_INVALID_ARG", str(exc))
     if isinstance(targets, list) and targets:
         opts["targets"] = targets
-    if int(width) > 0:
+    if width is not None and int(width) > 0:
         opts["width"] = int(width)
-    if int(height) > 0:
+    if height is not None and int(height) > 0:
         opts["height"] = int(height)
     if str(ref_image_path or "").strip():
         candidate = ref_image_path if os.path.isabs(ref_image_path) else os.path.join(WORKSPACE_ROOT, ref_image_path)
@@ -902,6 +1153,39 @@ def studio_inspect_visual(
     if b64:
         return _make_image_response(b64, meta)
     return json.dumps(meta, ensure_ascii=False)
+
+def _apply_shared_catalog_schemas() -> None:
+    """Bind shared JSON catalog inputSchemas (plus explicit localOnlyProperties) to FastMCP tools."""
+    tm = getattr(mcp, "_tool_manager", None)
+    if not (tm and hasattr(tm, "get_tool") and hasattr(tm, "list_tools")):
+        return
+    registered_names = [t.name for t in tm.list_tools()]
+    catalog_names = [e["name"] for e in MCP_CATALOG]
+    if set(registered_names) != set(catalog_names) or len(registered_names) != len(catalog_names):
+        raise RuntimeError(
+            f"[studio_mcp] FastMCP tool mismatch vs shared catalog: registered={sorted(registered_names)}, catalog={sorted(catalog_names)}"
+        )
+    for entry in MCP_CATALOG:
+        tool = tm.get_tool(entry["name"])
+        if tool is None:
+            raise RuntimeError(f"[studio_mcp] Missing FastMCP tool '{entry['name']}'.")
+        schema = copy.deepcopy(entry["inputSchema"])
+        props = schema.setdefault("properties", {})
+        local_props = (entry.get("transportExceptions") or {}).get("localOnlyProperties") or {}
+        if isinstance(local_props, dict):
+            for prop_name, prop_schema in local_props.items():
+                props[prop_name] = copy.deepcopy(prop_schema)
+        sig_params = set(inspect.signature(tool.fn).parameters.keys())
+        schema_params = set(props.keys())
+        if sig_params != schema_params:
+            raise RuntimeError(
+                f"[studio_mcp] Parameter drift on '{entry['name']}': signature={sorted(sig_params)} schema={sorted(schema_params)}"
+            )
+        tool.parameters = schema
+
+
+_apply_shared_catalog_schemas()
+
 
 def main():
     mcp.run("stdio")

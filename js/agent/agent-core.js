@@ -4,10 +4,11 @@
  * share the SceneManager undo stack (Ctrl+Z).
  */
 import * as THREE from 'three';
+import { normalizeTxMode } from '../core/mutation-guard.js';
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-  'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
+  'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT', 'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT'
 ]);
 
 export class AgentError extends Error {
@@ -370,13 +371,14 @@ export class SceneSnapshotter {
     return set;
   }
 
-  capture({ deep = false } = {}) {
+  capture({ deep = false, targetObjects = null } = {}) {
     const sm = this.sm;
     const nodes = new Map();
     const mats = new Map();
     const texs = new Map();
     const geos = new Map();
     const deepCopies = deep ? { used: 0, skipped: false } : null;
+    const targetSet = Array.isArray(targetObjects) ? new Set(targetObjects) : (targetObjects instanceof Set ? targetObjects : null);
     this.collectNodes().forEach(o => {
       nodes.set(o, captureNode(o, sm));
       materialsOf(o).forEach(m => {
@@ -385,7 +387,10 @@ export class SceneSnapshotter {
         mats.set(m, cm);
         Object.values(cm.maps).forEach(t => { if (t && !texs.has(t)) texs.set(t, captureTexture(t)); });
       });
-      if (o.geometry?.isBufferGeometry && !geos.has(o.geometry)) geos.set(o.geometry, captureGeometry(o.geometry, deepCopies));
+      if (o.geometry?.isBufferGeometry && !geos.has(o.geometry)) {
+        const useDeep = deepCopies && (!targetSet || targetSet.has(o) || targetSet.has(o.geometry)) ? deepCopies : null;
+        geos.set(o.geometry, captureGeometry(o.geometry, useDeep));
+      }
     });
     return {
       ts: Date.now(),
@@ -682,8 +687,11 @@ export class TxManager {
     this.stack = [];
     this.history = [];
     this.seq = 0;
+    this.epoch = 0;
+    this.activeOwnerToken = null;
     this._installed = false;
     this._idleTimer = null;
+    this._idleTimeoutMs = 120000;
   }
 
   get open() { return this.stack.length > 0; }
@@ -692,6 +700,11 @@ export class TxManager {
   install() {
     if (this._installed) return;
     const sm = this.ctx.sceneManager;
+    sm._sceneEpoch ??= 1;
+    sm.on?.('sceneInvalidated', () => this._discardStale());
+    // A staged editor import must not publish into another owner's capture.
+    const capturing = sm._isCapturingCommands;
+    sm._isCapturingCommands = () => this.open || Boolean(capturing?.());
     this._origExecute = sm.executeCommand.bind(sm);
     this._origUndo = sm.undo.bind(sm);
     this._origRedo = sm.redo.bind(sm);
@@ -725,20 +738,89 @@ export class TxManager {
     this._installed = true;
   }
 
-  begin(label = 'Agent action', { deep = false, explicit = false } = {}) {
+  // A snapshot belongs to one scene. Applying its inverse to a replacement
+  // scene would delete the new objects and resurrect the disposed ones.
+  _discardStale() {
+    const root = this.stack[0];
+    if (!root || root.sceneEpoch === this.ctx.sceneManager._sceneEpoch) return;
+    clearTimeout(this._idleTimer);
+    this._invalidated = new Set(this.stack.map(t => t.txId));
+    for (const tx of this.stack.splice(0)) {
+      tx._abortOff?.();
+      tx.status = 'cancelled';
+      tx.before = null;
+    }
+    this.epoch++;
+    this.activeOwnerToken = null;
+  }
+
+  begin(label = 'Agent action', {
+    deep = false,
+    explicit = false,
+    sessionToken = null,
+    txMode = null,
+    readOnly = false,
+    signal = null,
+    ownerToken = null,
+    guard = null,
+    sceneEpoch = null,
+    targetObjects = null,
+    idleTimeoutMs = null,
+  } = {}) {
+    this._discardStale();
+    if (this.ctx.sceneManager?._placingGLTF) {
+      throw new AgentError('E_TX_CONFLICT', 'A GLTF edit is being applied.', 'Retry after placement finishes.', 'tx.begin');
+    }
+    const resolvedMode = normalizeTxMode(txMode, { deep });
+    if (readOnly === true || resolvedMode === 'none') {
+      throw new AgentError('E_PERMISSION', 'Read-only context forbids write transactions.', '', 'tx.begin');
+    }
+    if (signal?.aborted || guard?.isRevoked?.()) {
+      const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
+      throw new AgentError(code, signal?.reason?.message || 'Cannot begin transaction on an aborted or revoked request.', '', 'tx.begin');
+    }
+    const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;
+    if (sceneEpoch !== null && sceneEpoch !== undefined && curSceneEpoch !== undefined && sceneEpoch !== curSceneEpoch) {
+      throw new AgentError('E_CANCELLED', 'Scene was replaced before transaction start.', '', 'tx.begin');
+    }
+    if (this.activeOwnerToken && ownerToken && this.activeOwnerToken !== ownerToken && this.open) {
+      throw new AgentError('E_TX_CONFLICT', 'Another transaction owner currently holds the scene lock.', 'Wait for the active transaction to finish.', 'tx.begin');
+    }
     if (explicit && this.stack.some(t => t.explicit)) {
       throw new AgentError('E_TX_CONFLICT', `Transaction ${this.stack.find(t => t.explicit).txId} is still open`,
         'Call agent.tx.commit(txId) or agent.tx.rollback(txId) before agent.tx.begin().', 'tx.begin');
     }
+    if (this.stack.length === 0) {
+      this.epoch += 1;
+      this.activeOwnerToken = ownerToken || Symbol(label);
+    }
+    const snapshotDeep = resolvedMode === 'deep' || resolvedMode === 'delta' || Boolean(deep);
     const tx = {
       txId: `tx_${++this.seq}`,
-      label, explicit, deep,
+      label,
+      explicit,
+      sessionToken: explicit ? sessionToken : null,
+      deep: snapshotDeep,
+      txMode: resolvedMode,
+      rollbackable: resolvedMode !== 'external',
+      epoch: this.epoch,
+      sceneEpoch: sceneEpoch ?? curSceneEpoch ?? null,
+      ownerToken: this.activeOwnerToken,
+      guard: guard || null,
+      signal: signal || null,
+      idleTimeoutMs: Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : this._idleTimeoutMs,
       ts: Date.now(),
       ops: [],
-      before: this.snap.capture({ deep }),
+      before: this.snap.capture({ deep: snapshotDeep, targetObjects }),
       nested: this.stack.length > 0,
-      status: 'open'
+      status: 'open',
+      _abortOff: null,
     };
+    if (signal) {
+      const onAbort = () => this.abortBySignal(signal, 'aborted');
+      signal.addEventListener('abort', onAbort, { once: true });
+      tx._abortOff = () => signal.removeEventListener('abort', onAbort);
+    }
     this.stack.push(tx);
     if (explicit) this._touch(tx);
     return tx;
@@ -747,12 +829,21 @@ export class TxManager {
   _touch(tx) {
     clearTimeout(this._idleTimer);
     if (!tx?.explicit) return;
+    const delayMs = tx.idleTimeoutMs || this._idleTimeoutMs || 120000;
     this._idleTimer = setTimeout(() => {
       if (tx.status === 'open') {
-        this.ctx.log?.push({ level: 'warn', source: 'agent', message: `Auto-commit idle transaction ${tx.txId} after 120s` });
-        try { this.commit(tx.txId); } catch (_) { /* ignore */ }
+        this.ctx.log?.push({ level: 'warn', source: 'agent', message: `Auto-rollback idle explicit transaction ${tx.txId} after timeout` });
+        try {
+          if (this.current === tx) {
+            this.rollback(tx.txId);
+          } else {
+            while (this.current && this.stack.includes(tx)) this.rollback(this.current.txId);
+          }
+          this.ctx.events?.emit('tx:expired', { txId: tx.txId, label: tx.label, action: 'rollback' });
+        } catch (_) { /* ignore */ }
       }
-    }, 120000);
+    }, delayMs);
+    if (typeof this._idleTimer.unref === 'function') this._idleTimer.unref();
   }
 
   touchExplicit() {
@@ -761,6 +852,10 @@ export class TxManager {
   }
 
   _find(txId, toolId) {
+    this._discardStale();
+    if (this._invalidated?.has(txId)) {
+      throw new AgentError('E_CANCELLED', 'Scene replaced during transaction.', '', toolId);
+    }
     const tx = txId ? this.stack.find(t => t.txId === txId) : this.current;
     if (!tx) {
       throw new AgentError('E_NOT_FOUND', `Transaction ${txId || '(current)'} is not open`,
@@ -775,6 +870,13 @@ export class TxManager {
 
   commit(txId) {
     const tx = this._find(txId, 'tx.commit');
+    if (tx.signal?.aborted || tx.guard?.isRevoked?.() || tx.epoch !== this.epoch) {
+      const code = tx.signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
+      this.rollback(tx.txId);
+      throw new AgentError(code, tx.signal?.reason?.message || `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
+    }
+    tx._abortOff?.();
+    tx._abortOff = null;
     this.stack.pop();
     const d = this.snap.diff(tx.before);
     const summary = this.snap.summarize(d);
@@ -901,14 +1003,20 @@ export class TxManager {
       };
       this._origExecute(cmd);
     }
-    if (!tx.nested) clearTimeout(this._idleTimer);
+    if (!tx.nested) {
+      clearTimeout(this._idleTimer);
+      this.epoch += 1;
+      this.activeOwnerToken = null;
+    }
     this._record(tx);
     this.ctx.events?.emit('scene:change', { source: 'agent', txId: tx.txId, label: tx.label, changes: summary });
-    return { txId: tx.txId, label: tx.label, committed: !d.empty, changes: summary, deepSkipped: tx.before.deepSkipped };
+    return { txId: tx.txId, label: tx.label, committed: !d.empty, changes: summary, deepSkipped: tx.before.deepSkipped, txMode: tx.txMode, rollbackable: tx.rollbackable };
   }
 
   rollback(txId) {
     const tx = this._find(txId, 'tx.rollback');
+    tx._abortOff?.();
+    tx._abortOff = null;
     this.stack.pop();
     const d = this.snap.diff(tx.before);
     const summary = this.snap.summarize(d);
@@ -918,21 +1026,50 @@ export class TxManager {
     }
     tx.status = 'rolledBack';
     tx.changes = summary;
-    if (!tx.nested) clearTimeout(this._idleTimer);
+    if (!tx.nested) {
+      clearTimeout(this._idleTimer);
+      this.epoch += 1;
+      this.activeOwnerToken = null;
+    }
     this._record(tx);
-    return { txId: tx.txId, label: tx.label, rolledBack: true, reverted: summary, deepSkipped: tx.before.deepSkipped };
+    return { txId: tx.txId, label: tx.label, rolledBack: true, reverted: summary, deepSkipped: tx.before.deepSkipped, txMode: tx.txMode, rollbackable: tx.rollbackable };
+  }
+
+  abortBySignal(signal, _reason = 'aborted') {
+    this._discardStale();
+    if (!signal) return 0;
+    let rolled = 0;
+    while (this.current && (!this.current.signal || this.current.signal === signal)) {
+      if (this.stack.every((t) => t.signal !== signal)) break;
+      this.rollback(this.current.txId);
+      rolled += 1;
+    }
+    return rolled;
   }
 
   /** Diff of the current transaction (or a snapshot) without closing it. */
   preview(tx = this.current) {
-    if (!tx) return null;
+    this._discardStale();
+    if (tx?.status !== 'open') return null;
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 
-  async run(label, fn, { deep = false } = {}) {
-    const tx = this.begin(label, { deep });
+  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null } = {}) {
+    if (signal?.aborted || guard?.isRevoked?.()) {
+      const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
+      throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction start.', '', 'tx.run');
+    }
+    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects });
     try {
       const result = await fn(tx);
+      const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;
+      const sceneChanged = tx.sceneEpoch !== null && tx.sceneEpoch !== undefined
+        && curSceneEpoch !== undefined && tx.sceneEpoch !== curSceneEpoch;
+      if (signal?.aborted || guard?.isRevoked?.() || sceneChanged || tx.status !== 'open') {
+        const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
+        if (tx.status === 'open') this.rollback(tx.txId);
+        throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction commit.', '', 'tx.run');
+      }
       const info = this.commit(tx.txId);
       return { result, tx: info };
     } catch (e) {

@@ -44,13 +44,16 @@ export function linearRgbToHex(rgb) {
 }
 
 function normalizeColorLinear(input, fallback) {
+  const hex = input.baseColor ?? input.color;
   if (Array.isArray(input.colorLinear)) {
     if (input.colorLinear.length < 3 || !input.colorLinear.slice(0, 3).every(v => finite(v) && v >= 0)) {
       throw Object.assign(new Error('colorLinear must contain three non-negative finite numbers.'), { code: 'E_INVALID_ARG' });
     }
-    return input.colorLinear.slice(0, 3);
+    const linear = input.colorLinear.slice(0, 3);
+    if (hex === undefined || hexToLinearRgb(hex).length !== 3) return linear;
+    if (String(hex).toLowerCase() === linearRgbToHex(linear).toLowerCase()) return linear;
+    return hexToLinearRgb(hex);
   }
-  const hex = input.baseColor ?? input.color;
   return hex === undefined ? fallback.slice() : hexToLinearRgb(hex);
 }
 

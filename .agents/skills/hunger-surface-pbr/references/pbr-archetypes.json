@@ -12,7 +12,7 @@
       "label": "Gold",
       "class": "metal",
       "baseColor": "#ffe496",
-      "colorLinear": [1.059, 0.773, 0.307],
+      "colorLinear": [1.0, 0.7758, 0.305],
       "metalness": 1,
       "ior": 1.5,
       "roughnessByFinish": { "polished": 0.15, "satin": 0.25, "weathered": 0.6 },

@@ -701,14 +701,19 @@ export class CameraManager {
   frameSelection(entry, targetRoot = null, options = {}) {
     const sm = this.sceneManager;
     if (!entry || !sm) return false;
-    const explicit = targetRoot?.isObject3D ? targetRoot : (targetRoot ? sm.resolveObject(targetRoot) : null);
-    let roots = explicit ? [explicit] : [];
-    if (!explicit) {
+    const rawList = Array.isArray(targetRoot) ? targetRoot : (targetRoot ? [targetRoot] : []);
+    const hasExplicit = rawList.length > 0;
+    let roots = [];
+    if (hasExplicit) {
+      roots = rawList
+        .map((item) => (item?.isObject3D ? item : (item ? sm.resolveObject(item) : null)))
+        .filter((object) => this._isFrameableRoot(object));
+    } else {
       roots = (sm.getSelectedObjects ? sm.getSelectedObjects() : [sm.getActiveObject()])
         .filter((object) => this._isFrameableRoot(object));
       if (roots.length === 0 && this._isFrameableRoot(this._lastFrameTarget)) roots = [this._lastFrameTarget];
+      roots = roots.filter((object) => this._isFrameableRoot(object));
     }
-    roots = roots.filter((object) => this._isFrameableRoot(object));
     if (roots.length === 0) return false;
 
     const box = new THREE.Box3();

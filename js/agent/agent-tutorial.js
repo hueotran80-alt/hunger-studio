@@ -274,7 +274,8 @@ export function createTutorialTools(ctx) {
       return operation;
     },
 
-    async export({ format = 'markdown', embedScreenshots = true } = {}) {
+    async export({ format = 'markdown', embedScreenshots = true } = {}, reqCtx = ctx) {
+      const activeCtx = reqCtx || ctx;
       assertArg(['markdown', 'html', 'json', 'pdf'].includes(format), 'format must be markdown, html, json or pdf');
       assertArg(typeof embedScreenshots === 'boolean', 'embedScreenshots must be a boolean');
       const session = active();
@@ -294,12 +295,13 @@ export function createTutorialTools(ctx) {
       const mime = types[format];
       const blob = new Blob([content], { type: mime });
       if (blob.size > TEN_MB) {
-        if (typeof ctx.confirm !== 'function') throw new AgentError('E_NEEDS_CONFIRM', 'Exports larger than 10 MB require user confirmation');
-        const approved = await ctx.confirm({
+        if (typeof activeCtx.confirm !== 'function') throw new AgentError('E_NEEDS_CONFIRM', 'Exports larger than 10 MB require user confirmation');
+        const approved = await activeCtx.confirm({
           title: 'Export large tutorial', message: `This export is ${(blob.size / 1024 / 1024).toFixed(1)} MB. Continue?`, danger: false
         });
         if (approved !== true) throw new AgentError('E_PERMISSION', 'The user declined the large tutorial export');
       }
+      activeCtx.assertActive?.();
       stillActive(session);
       const url = URL.createObjectURL(blob);
       revoke();

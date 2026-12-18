@@ -10,6 +10,9 @@
  */
 
 import * as THREE from 'three';
+import { assertExportActive, runExportStage, validateExportOptions } from './export-lifecycle.js';
+import { captureGltfExport } from './gltf-export-snapshot.js';
+import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'three/addons/libs/fflate.module.js';
 import { encodeGeometry, decodeGeometry } from '../core/geometry/geometry-codec.js';
 import { createImageObject, IMAGE_FILE_EXTENSIONS } from '../core/image-objects.js';
@@ -350,64 +353,71 @@ export class StudioExporter {
       ? m.some((entry) => entry?.isMeshMatcapMaterial)
       : Boolean(m?.isMeshMatcapMaterial);
 
-    if (root && typeof root.traverse === 'function') {
-      root.traverse((node) => {
-        if (hideHelpers && node !== root && node.name !== 'Scene_Collection' &&
-            (node.isTransformControls || node.isGridHelper ||
-             (node.userData && (node.userData.isHelper || (node.userData.isSystemObject && !node.children.length))))) {
-          if (node.visible) {
-            node.visible = false;
-            hiddenItems.push(node);
-          }
+    const prepareNode = node => {
+      if (hideHelpers && node !== root && node.name !== 'Scene_Collection' &&
+          (node.isTransformControls || node.isGridHelper ||
+           (node.userData && (node.userData.isHelper || (node.userData.isSystemObject && !node.children.length))))) {
+        if (node.visible) {
+          node.visible = false;
+          hiddenItems.push(node);
         }
-        if (node.isMesh && node.userData?.__originalMaterial && isMatcapMat(node.material)) {
-          swappedMatcapMeshes.push([node, node.material]);
-          node.material = node.userData.__originalMaterial;
+      }
+      if (node.isMesh && node.userData?.__originalMaterial && isMatcapMat(node.material)) {
+        swappedMatcapMeshes.push([node, node.material]);
+        node.material = node.userData.__originalMaterial;
+      }
+      if (node.isMesh && node.userData?.__boolOrigMaterial) {
+        swappedBoolMeshes.push([node, node.material]);
+        node.material = node.userData.__boolOrigMaterial;
+      }
+      const mats = node.material ? (Array.isArray(node.material) ? node.material : [node.material]) : [];
+      for (const m of mats) {
+        if (m?.userData && '__preProceduralMaps' in m.userData) {
+          strippedPreMaps.push([m.userData, m.userData.__preProceduralMaps]);
+          delete m.userData.__preProceduralMaps;
         }
-        if (node.isMesh && node.userData?.__boolOrigMaterial) {
-          swappedBoolMeshes.push([node, node.material]);
-          node.material = node.userData.__boolOrigMaterial;
-        }
-        const mats = node.material ? (Array.isArray(node.material) ? node.material : [node.material]) : [];
-        for (const m of mats) {
-          if (m?.userData && '__preProceduralMaps' in m.userData) {
-            strippedPreMaps.push([m.userData, m.userData.__preProceduralMaps]);
-            delete m.userData.__preProceduralMaps;
-          }
-        }
-      });
-    }
+      }
+    };
 
     const lodMgr = this._engine?.lodManager || (typeof window !== 'undefined' ? window.engine?.lodManager : null);
-    const savedLods = lodMgr?.forceLOD0 ? lodMgr.forceLOD0(root) : [];
     const instSys = this._engine?.instancingSystem || (typeof window !== 'undefined' ? window.instancingSystem : null);
-    instSys?.prepareForExport?.(root, mode);
-    const restoreVrmMaterials = (mode === 'gltf' || mode === 'fbx') ? prepareVRMExportMaterials(root) : null;
-
+    let savedLods, restoreVrmMaterials, preparedInstances = false;
     let restored = false;
-    return () => {
+    const restore = () => {
       if (restored) return;
       restored = true;
       try { restoreVrmMaterials?.(); } catch (_) {}
-      instSys?.restoreAfterExport?.();
-      if (savedLods?.length && lodMgr?.restoreLODs) lodMgr.restoreLODs(savedLods);
+      try { if (preparedInstances) instSys?.restoreAfterExport?.(); } catch (_) {}
+      try { if (savedLods?.length) lodMgr?.restoreLODs?.(savedLods); } catch (_) {}
       for (let i = strippedPreMaps.length - 1; i >= 0; i -= 1) {
         const [ud, prev] = strippedPreMaps[i];
-        ud.__preProceduralMaps = prev;
+        if (!('__preProceduralMaps' in ud)) ud.__preProceduralMaps = prev;
       }
       for (let i = swappedBoolMeshes.length - 1; i >= 0; i -= 1) {
         const [mesh, prevMat] = swappedBoolMeshes[i];
-        mesh.material = prevMat;
+        if (mesh.material === mesh.userData?.__boolOrigMaterial) mesh.material = prevMat;
       }
       for (let i = swappedMatcapMeshes.length - 1; i >= 0; i -= 1) {
         const [mesh, matcapMat] = swappedMatcapMeshes[i];
-        mesh.material = matcapMat;
+        // A late parser must not undo a style switch, material edit or preview toggle.
+        if (mesh.userData?.__originalMaterial && mesh.material === mesh.userData.__originalMaterial) mesh.material = matcapMat;
       }
       for (const item of hiddenItems) item.visible = true;
       if (savedWeightPaint && rigSys?.enableWeightPaintMode) {
         try { rigSys.enableWeightPaintMode(savedWeightPaint.mesh, savedWeightPaint.bone); } catch (_) {}
       }
     };
+    try {
+      root?.traverse?.(prepareNode);
+      savedLods = lodMgr?.forceLOD0?.(root);
+      preparedInstances = true;
+      instSys?.prepareForExport?.(root, mode);
+      if (mode === 'gltf' || mode === 'fbx') restoreVrmMaterials = prepareVRMExportMaterials(root);
+      return restore;
+    } catch (err) {
+      restore();
+      throw err;
+    }
   }
 
   _withExportableScene(root, mode, fn, options = {}) {
@@ -2189,239 +2199,202 @@ export class StudioExporter {
    * @param {Array<THREE.AnimationClip>} [options.animations] - Explicit animations
    * @param {boolean} [options.embedImages=true] - Embed textures
    * @param {boolean} [options.onlyVisible=true] - Export only visible objects
-   * @param {'none'|'quantize'|'quantize_webp'} [options.compression='none'] - Client-side GLB compression mode
-   * @param {number} [options.webpQuality=0.85] - WebP quality (0..1) when compression === 'quantize_webp'
+   * @param {'none'|'quantize'|'quantize_webp'|'meshopt'|'meshopt_webp'} [options.compression='none'] - Client-side GLB compression mode
+   * @param {number} [options.webpQuality=0.85] - WebP quality (0..1) when compression uses WebP
    * @returns {Promise<{blob: Blob, buffer?: ArrayBuffer, json?: string, filename: string, compressionStats?: Object}>}
    */
   async exportGLTF(target = null, options = {}) {
+    assertExportActive(options);
     const binary = options.binary !== false;
-    const defaultExt = binary ? 'glb' : 'gltf';
-    const filename = options.filename || `blender_export.${defaultExt}`;
-    const download = options.download !== false;
-    const embedImages = options.embedImages !== false;
-    const onlyVisible = options.onlyVisible !== false;
-    const quiet = options.quiet === true;
-    const compression = options.compression || 'none';
-    const webpQuality = Number.isFinite(Number(options.webpQuality)) ? Number(options.webpQuality) : 0.85;
+    const format = binary ? 'glb' : 'gltf';
+    validateExportOptions({ ...options, format });
+    const filename = options.filename || `blender_export.${format}`;
+    const { compression = 'none', quiet = false, signal, deadlineAtMs } = options;
+    const { GLTFExporter } = await runExportStage(options, () => this._loadAddon('exporters/GLTFExporter.js'));
+    try {
+      const result = await runExportStage(options, () => this._parseGLTF(new GLTFExporter(), target, options));
+      assertExportActive(options);
+      let buffer = result;
+      let compressionStats;
+      if (compression !== 'none') {
+        const { compressGlbBuffer } = await runExportStage(options, () => import('./glb-compressor.js'));
+        assertExportActive(options);
+        const compressed = await compressGlbBuffer(result, {
+          quantize: true,
+          meshopt: compression === 'meshopt' || compression === 'meshopt_webp',
+          meshoptLevel: options.meshoptLevel,
+          webp: compression === 'quantize_webp' || compression === 'meshopt_webp',
+          webpQuality: options.webpQuality,
+          lossyDataMaps: options.lossyDataMaps,
+          signal, deadlineAtMs,
+        });
+        assertExportActive(options);
+        buffer = compressed.buffer;
+        compressionStats = compressed.stats;
+      }
+      const json = binary ? undefined : (typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+      assertExportActive(options);
+      const blob = new Blob([binary ? buffer : json], { type: binary ? 'model/gltf-binary' : 'model/gltf+json' });
+      assertExportActive(options);
+      if (options.download !== false) this.triggerDownload(blob, filename, options);
+      assertExportActive(options);
+      if (!quiet) {
+        const pctStr = compressionStats?.savingsPct > 0 ? ` · -${compressionStats.savingsPct.toFixed(0)}%` : '';
+        this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB${pctStr})`, 'success');
+      }
+      assertExportActive(options);
+      return { blob, filename, ...(binary ? { buffer } : { json }), ...(compressionStats ? { compressionStats } : {}) };
+    } catch (err) {
+      assertExportActive(options);
+      if (!quiet && err?.name !== 'AbortError' && err?.code !== 'E_BUSY') {
+        this.showToast(`glTF export failed: ${err.message || err}`, 'error');
+      }
+      throw err;
+    }
+  }
 
-    // Load Three.js GLTFExporter
-    const { GLTFExporter } = await this._loadAddon('exporters/GLTFExporter.js');
-    const exporter = new GLTFExporter();
-
+  // The parser owns its detached inputs until the actual callback. Cancellation
+  // settles the caller promptly without rolling back or disposing live edits.
+  _parseGLTF(exporter, target, options) {
     if (this._exportInProgress) {
       throw Object.assign(new Error('Another glTF/GLB export is already in progress.'), { code: 'E_BUSY' });
     }
-    const signal = options.signal || null;
-    if (signal?.aborted) {
-      throw Object.assign(new Error('glTF/GLB export aborted'), { name: 'AbortError' });
-    }
+    const exportTarget = target || this.sceneManager?.rootContainer || this.scene;
     this._exportInProgress = true;
-
-    let exportTarget = target;
-    if (!exportTarget) {
-      exportTarget = this.sceneManager && this.sceneManager.rootContainer ? this.sceneManager.rootContainer : this.scene;
-    }
-
-    const restoreExportState = this._prepareExportState(exportTarget, 'gltf', { hideHelpers: true });
+    let stage;
     let restoreGltfOpt = () => {};
     let restored = false;
     const restoreAll = () => {
       if (restored) return;
       restored = true;
       try { restoreGltfOpt(); } catch (_) {}
-      try { restoreExportState(); } catch (_) {}
+      stage?.dispose();
+      stage = null;
       this._exportInProgress = false;
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
         try { window.dispatchEvent(new CustomEvent('studio:exportSettled')); } catch (_) {}
       }
     };
 
-    let exportableClips = [];
+    let exportableClips;
     try {
+      const restore = this._prepareExportState(exportTarget, 'gltf', { hideHelpers: true });
+      try {
+        assertExportActive(options);
+        exportableClips = this._collectGltfExportClips(exportTarget, options);
+        stage = captureGltfExport(exportTarget, options);
+      } finally { restore(); }
+      assertExportActive(options);
       if (options.optimize !== false) {
-        restoreGltfOpt = this._prepareOptimizedGltfExport(exportTarget, options);
+        restoreGltfOpt = this._prepareOptimizedGltfExport(stage.target, options);
       }
-
-      // Gather animation clips
-      let clips = [];
-      if (options.animations && Array.isArray(options.animations)) {
-        clips = options.animations;
-      } else if (exportTarget.animations && exportTarget.animations.length > 0) {
-        clips = exportTarget.animations;
-      } else {
-        const timeline = this._resolveTimelineEngine();
-        if (timeline) {
-          const extractedClip = this._extractTimelineClip(timeline, exportTarget);
-          if (extractedClip) clips.push(extractedClip);
-        }
-      }
-
-      const knownClips = new Set(clips);
-      const exportNodeNames = new Set();
-      const exportNodePaths = new Set();
-      const collectNodePaths = (node, slashPrefix, dotPrefix) => {
-        const rawName = node.name || '';
-        const sanName = rawName ? THREE.PropertyBinding.sanitizeNodeName(rawName) : '';
-        if (rawName) {
-          exportNodeNames.add(rawName);
-          exportNodeNames.add(sanName);
-        }
-        if (node.uuid) exportNodeNames.add(node.uuid);
-        const curSlash = rawName ? (slashPrefix ? `${slashPrefix}/${rawName}` : rawName) : slashPrefix;
-        const curDot = rawName ? (dotPrefix ? `${dotPrefix}.${rawName}` : rawName) : dotPrefix;
-        const curSanSlash = sanName ? (slashPrefix ? `${slashPrefix}/${sanName}` : sanName) : slashPrefix;
-        if (curSlash) exportNodePaths.add(curSlash);
-        if (curDot) exportNodePaths.add(curDot);
-        if (curSanSlash) exportNodePaths.add(curSanSlash);
-        if (node.animations && node.animations.length > 0) {
-          node.animations.forEach((clip) => {
-            if (!clip || knownClips.has(clip) || !clip.tracks || clip.tracks.length === 0) return;
-            knownClips.add(clip);
-            clips.push(clip);
-          });
-        }
-        const children = node.children || [];
-        for (let i = 0; i < children.length; i++) {
-          collectNodePaths(children[i], curSlash, curDot);
-        }
-      };
-      collectNodePaths(exportTarget, '', '');
-
-      const vrmRoots = collectVRMRoots(exportTarget);
-      if (vrmRoots.length > 0 && clips.length > 0) {
-        clips = clips.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
-      }
-
-      exportableClips = clips
-        .map((clip) => {
-          const tracks = (clip.tracks || []).filter((track) => {
-            if (!track?.times || track.times.length === 0 || !track?.values || track.values.length === 0) {
-              return false;
-            }
-            try {
-              const { nodeName } = THREE.PropertyBinding.parseTrackName(track.name);
-              if (!nodeName) return true;
-              if (exportNodeNames.has(nodeName) || exportNodePaths.has(nodeName)) return true;
-              // Handle leading slash/dot or trailing segment paths in O(1) without O(N) tree walks
-              const trimmed = nodeName.replace(/^[/.]+/, '');
-              if (exportNodeNames.has(trimmed) || exportNodePaths.has(trimmed)) return true;
-              return false;
-            } catch (e) {
-              return false;
-            }
-          });
-          if (tracks.length === 0) {
-            console.warn(`[StudioExporter] Skipped empty clip "${clip.name}" during glTF export`);
-            return null;
-          }
-          if (tracks.length !== clip.tracks.length) {
-            console.warn(
-              `[StudioExporter] Clip "${clip.name}": skipped ${clip.tracks.length - tracks.length} orphaned track(s) outside export scope`
-            );
-            return new THREE.AnimationClip(clip.name, clip.duration, tracks, clip.blendMode);
-          }
-          return clip;
-        })
-        .filter(Boolean);
-    } catch (prepErr) {
+    } catch (err) {
       restoreAll();
-      throw prepErr;
+      throw err;
     }
 
-    const exporterOptions = {
-      binary: binary,
-      embedImages: embedImages,
-      animations: exportableClips,
-      onlyVisible: onlyVisible,
-      truncateDrawRange: true,
-      maxTextureSize: Math.max(64, Math.min(4096, Number(options.maxTextureSize) || 1024)),
-    };
-
     return new Promise((resolve, reject) => {
-      let aborted = false;
-      const onAbort = () => {
-        aborted = true;
-        // Defer restoreAll() & mutex unlock until GLTFExporter.parse() actually settles,
-        // preventing use-after-dispose of temp geometries/textures and overlapping export jobs.
-        reject(Object.assign(new Error('glTF/GLB export aborted'), { name: 'AbortError' }));
+      const finish = (settle, value) => {
+        restoreAll();
+        settle(value);
       };
-      if (signal?.aborted) {
-        restoreAll();
-        return reject(Object.assign(new Error('glTF/GLB export aborted'), { name: 'AbortError' }));
-      }
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-      const clearAbort = () => { if (signal) signal.removeEventListener('abort', onAbort); };
       try {
-        exporter.parse(
-          exportTarget,
-          async (result) => {
-            clearAbort();
-            restoreAll();
-            if (aborted || signal?.aborted) return;
-
-            try {
-              if (binary) {
-                let finalBuf = result;
-                let compressionStats = null;
-                if (compression && compression !== 'none') {
-                  const { compressGlbBuffer } = await import('./glb-compressor.js');
-                  const compressed = await compressGlbBuffer(result, {
-                    quantize: compression === 'quantize' || compression === 'quantize_webp' || compression === 'meshopt' || compression === 'meshopt_webp',
-                    meshopt: compression === 'meshopt' || compression === 'meshopt_webp',
-                    meshoptLevel: options.meshoptLevel || 'medium',
-                    webp: compression === 'quantize_webp' || compression === 'meshopt_webp',
-                    webpQuality,
-                    lossyDataMaps: options.lossyDataMaps === true,
-                  });
-                  if (aborted || signal?.aborted) return;
-                  if (compressed?.buffer) {
-                    finalBuf = compressed.buffer;
-                    compressionStats = compressed.stats || null;
-                  }
-                }
-                const blob = new Blob([finalBuf], { type: 'model/gltf-binary' });
-                if (download) this.triggerDownload(blob, filename);
-                if (!quiet) {
-                  const pctStr = compressionStats?.savingsPct > 0 ? ` · -${compressionStats.savingsPct.toFixed(0)}%` : '';
-                  this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB${pctStr})`, 'success');
-                }
-                if (compressionStats) {
-                  resolve({ blob, buffer: finalBuf, filename, compressionStats });
-                } else {
-                  resolve({ blob, buffer: finalBuf, filename });
-                }
-              } else {
-                const jsonStr = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
-                const blob = new Blob([jsonStr], { type: 'model/gltf+json' });
-                if (download) this.triggerDownload(blob, filename);
-                if (!quiet) this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
-                resolve({ blob, json: jsonStr, filename });
-              }
-            } catch (compErr) {
-              if (aborted || signal?.aborted) return;
-              console.error('[StudioExporter] GLB post-processing failed:', compErr);
-              if (!quiet) this.showToast(`glTF export failed: ${compErr.message || compErr}`, 'error');
-              reject(compErr);
-            } finally {
-              restoreAll();
-            }
-          },
-          (error) => {
-            clearAbort();
-            restoreAll();
-            if (aborted || signal?.aborted) return;
-            console.error('[StudioExporter] glTF export failed:', error);
-            this.showToast(`glTF export failed: ${error.message || error}`, 'error');
-            reject(error);
-          },
-          exporterOptions
-        );
-      } catch (syncErr) {
-        clearAbort();
-        restoreAll();
-        if (!aborted) reject(syncErr);
-      }
+        assertExportActive(options);
+        exporter.parse(stage.target, result => finish(resolve, result), err => finish(reject, err), {
+          binary: options.binary !== false,
+          embedImages: options.embedImages !== false,
+          animations: exportableClips,
+          onlyVisible: options.onlyVisible !== false,
+          truncateDrawRange: true,
+          maxTextureSize: options.maxTextureSize ?? 1024,
+        });
+      } catch (err) { finish(reject, err); }
     });
+  }
+
+  _collectGltfExportClips(exportTarget, options) {
+    // Gather animation clips
+    let clips = [];
+    if (options.animations && Array.isArray(options.animations)) {
+      clips = [...options.animations];
+    } else if (exportTarget.animations && exportTarget.animations.length > 0) {
+      clips = [...exportTarget.animations];
+    } else {
+      const timeline = this._resolveTimelineEngine();
+      if (timeline) {
+        const extractedClip = this._extractTimelineClip(timeline, exportTarget);
+        if (extractedClip) clips.push(extractedClip);
+      }
+    }
+
+    const knownClips = new Set(clips);
+    const exportNodeNames = new Set();
+    const exportNodePaths = new Set();
+    const collectNodePaths = (node, slashPrefix, dotPrefix) => {
+      const rawName = node.name || '';
+      const sanName = rawName ? THREE.PropertyBinding.sanitizeNodeName(rawName) : '';
+      if (rawName) {
+        exportNodeNames.add(rawName);
+        exportNodeNames.add(sanName);
+      }
+      if (node.uuid) exportNodeNames.add(node.uuid);
+      const curSlash = rawName ? (slashPrefix ? `${slashPrefix}/${rawName}` : rawName) : slashPrefix;
+      const curDot = rawName ? (dotPrefix ? `${dotPrefix}.${rawName}` : rawName) : dotPrefix;
+      const curSanSlash = sanName ? (slashPrefix ? `${slashPrefix}/${sanName}` : sanName) : slashPrefix;
+      if (curSlash) exportNodePaths.add(curSlash);
+      if (curDot) exportNodePaths.add(curDot);
+      if (curSanSlash) exportNodePaths.add(curSanSlash);
+      if (node.animations && node.animations.length > 0) {
+        node.animations.forEach((clip) => {
+          if (!clip || knownClips.has(clip) || !clip.tracks || clip.tracks.length === 0) return;
+          knownClips.add(clip);
+          clips.push(clip);
+        });
+      }
+      const children = node.children || [];
+      for (let i = 0; i < children.length; i++) {
+        collectNodePaths(children[i], curSlash, curDot);
+      }
+    };
+    collectNodePaths(exportTarget, '', '');
+
+    const vrmRoots = collectVRMRoots(exportTarget);
+    if (vrmRoots.length > 0 && clips.length > 0) {
+      clips = clips.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
+    }
+
+    return clips
+      .map((clip) => {
+        const tracks = (clip.tracks || []).filter((track) => {
+          if (!track?.times || track.times.length === 0 || !track?.values || track.values.length === 0) {
+            return false;
+          }
+          try {
+            const { nodeName } = THREE.PropertyBinding.parseTrackName(track.name);
+            if (!nodeName) return true;
+            if (exportNodeNames.has(nodeName) || exportNodePaths.has(nodeName)) return true;
+            // Handle leading slash/dot or trailing segment paths in O(1) without O(N) tree walks
+            const trimmed = nodeName.replace(/^[/.]+/, '');
+            if (exportNodeNames.has(trimmed) || exportNodePaths.has(trimmed)) return true;
+            return false;
+          } catch (e) {
+            return false;
+          }
+        });
+        if (tracks.length === 0) {
+          console.warn(`[StudioExporter] Skipped empty clip "${clip.name}" during glTF export`);
+          return null;
+        }
+        if (tracks.length !== clip.tracks.length) {
+          console.warn(
+            `[StudioExporter] Clip "${clip.name}": skipped ${clip.tracks.length - tracks.length} orphaned track(s) outside export scope`
+          );
+          return new THREE.AnimationClip(clip.name, clip.duration, tracks, clip.blendMode);
+        }
+        return clip;
+      })
+      .filter(Boolean)
+      .map(clip => clip.clone());
   }
 
   /**
@@ -2778,7 +2751,9 @@ export class StudioExporter {
         const item = restoreMatSlotOverrides[i];
         item.mat[item.slot] = item.prev;
       }
-      for (const item of restoreMatRefs) item.obj.material = item.material;
+      for (const { obj, material, next } of restoreMatRefs) {
+        if (obj.material === next) obj.material = material;
+      }
       for (const item of restoreMatProps) {
         item.mat.metalnessMap = item.metalnessMap;
         item.mat.roughnessMap = item.roughnessMap;
@@ -2795,7 +2770,9 @@ export class StudioExporter {
         if (prevMime === undefined) delete tex.userData.mimeType;
         else tex.userData.mimeType = prevMime;
       }
-      for (const item of restoreGeoms) item.obj.geometry = item.geometry;
+      for (const { obj, geometry, indexed } of restoreGeoms) {
+        if (obj.geometry === indexed) obj.geometry = geometry;
+      }
       for (const g of tempGeoms) g.dispose();
       for (const t of tempTextures) t.dispose();
     };
@@ -3104,26 +3081,23 @@ export class StudioExporter {
       return targetMat;
     };
 
-    const signal = options.signal || null;
     try {
       exportTarget.traverse((obj) => {
-        if (signal?.aborted) {
-          throw Object.assign(new Error('glTF/GLB export aborted'), { name: 'AbortError' });
-        }
+        assertExportActive(options);
         if (!(obj.isMesh || obj.isInstancedMesh)) return;
         if (obj.material) {
           if (Array.isArray(obj.material)) {
             const orig = obj.material;
             const next = orig.map(touchMaterial);
             if (next.some((m, i) => m !== orig[i])) {
-              restoreMatRefs.push({ obj, material: orig });
+              restoreMatRefs.push({ obj, material: orig, next });
               obj.material = next;
             }
           } else {
             const orig = obj.material;
             const next = touchMaterial(orig);
             if (next !== orig) {
-              restoreMatRefs.push({ obj, material: orig });
+              restoreMatRefs.push({ obj, material: orig, next });
               obj.material = next;
             }
           }
@@ -3145,7 +3119,7 @@ export class StudioExporter {
             if (indexed !== g) tempGeoms.push(indexed);
           }
           if (indexed !== g) {
-            restoreGeoms.push({ obj, geometry: g });
+            restoreGeoms.push({ obj, geometry: g, indexed });
             obj.geometry = indexed;
           }
         }
@@ -3172,35 +3146,27 @@ export class StudioExporter {
       download = true
     } = options;
 
-    const { PLYExporter } = await this._loadAddon('exporters/PLYExporter.js');
-    const exporter = new PLYExporter();
-    const exportTarget = target || (this.sceneManager && this.sceneManager.rootContainer ? this.sceneManager.rootContainer : this.scene);
-    const restoreExportState = this._prepareExportState(exportTarget, 'ply', { hideHelpers: true });
-
-    return new Promise((resolve, reject) => {
+    const { PLYExporter } = await runExportStage(options, () => this._loadAddon('exporters/PLYExporter.js'));
+    const exportTarget = target || this.sceneManager?.rootContainer || this.scene;
+    const result = await runExportStage(options, () => new Promise(resolve => {
+      // Three writes PLY synchronously and only defers delivery of the bytes to
+      // requestAnimationFrame. Invalid topology returns null without a callback.
+      const restore = this._prepareExportState(exportTarget, 'ply', { hideHelpers: true });
       try {
-        exporter.parse(
-          exportTarget,
-          (result) => {
-            restoreExportState();
-            const type = binary ? 'application/octet-stream' : 'text/plain;charset=utf-8';
-            const blob = new Blob([result], { type });
-            if (download) this.triggerDownload(blob, filename);
-            this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
-            resolve({ blob, result, filename });
-          },
-          (err) => {
-            restoreExportState();
-            this.showToast(`PLY export failed: ${err.message || err}`, 'error');
-            reject(err);
-          },
-          { binary }
-        );
-      } catch (err) {
-        restoreExportState();
-        reject(err);
-      }
-    });
+        assertExportActive(options);
+        const data = new PLYExporter().parse(exportTarget, resolve, { binary });
+        if (data === null) throw new Error('PLY exporter rejected the geometry.');
+      } finally { restore(); }
+    }));
+    assertExportActive(options);
+    const type = binary ? 'application/octet-stream' : 'text/plain;charset=utf-8';
+    const blob = new Blob([result], { type });
+    assertExportActive(options);
+    if (download) this.triggerDownload(blob, filename, options);
+    assertExportActive(options);
+    if (!options.quiet) this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
+    assertExportActive(options);
+    return { blob, result, filename };
   }
 
   // =========================================================================
@@ -3331,6 +3297,38 @@ export class StudioExporter {
    * @param {Object} [options]
    */
   async importGLTF(input, options = {}) {
+    try {
+      return await stageGLTF(() => this.sceneManager, options,
+        context => this.prepareGLTF(input, { ...options, ...context }),
+        (data, checks) => {
+          const sm = this.sceneManager;
+          if (!sm?.recordExecutedCommand) return this._integratePreparedObject(data);
+          const model = commitGLTF({
+            sm, model: data.root, keepScene: true, timeline: this._resolveTimelineEngine(),
+          }, checks);
+          // These visual enhancements are not part of the command. Never
+          // report a committed edit as a failed import if a UI hook fails.
+          try {
+            this._activateImportedMaterials(data.hasImportedTextureOrColor);
+            this._finishIntegratedObject(model);
+          } catch (error) {
+            console.warn('[StudioExporter] Imported GLTF; viewport update failed:', error);
+          }
+          return model;
+        });
+    } catch (err) {
+      if (err.name !== 'AbortError' && err.code !== 'E_TIMEOUT') {
+        console.error('[StudioExporter] Failed to load GLTF:', err);
+        this.showToast(`Failed to load GLTF: ${err.message || err}`, 'error');
+      }
+      throw err;
+    }
+  }
+
+  // Never touches live graph, history, timeline, viewport modes or selection.
+  async prepareGLTF(input, options = {}) {
+    const sm = this.sceneManager;
+    options.assertActive?.();
     let url = null;
     let name = options.name || 'Imported_GLTF';
     const isBlobInput = input instanceof File || input instanceof Blob;
@@ -3344,37 +3342,38 @@ export class StudioExporter {
       name = input.split('/').pop() || name;
     }
 
-    const integrateGLTF = (gltf) => {
-      const { root: loadedScene } = finalizeLoadedGLTF(gltf);
-      const vrmExt = gltf?.parser?.json?.extensions?.VRM || gltf?.parser?.json?.extensions?.VRMC_vrm || null;
-      if (loadedScene && vrmExt) {
-        loadedScene.userData = loadedScene.userData || {};
-        loadedScene.userData.isVRM = true;
-        loadedScene.userData.vrmMetadata = loadedScene.userData.vrmMetadata || vrmExt.meta || null;
-      }
-      return this._integrateImportedObject(loadedScene, name, gltf?.animations);
-    };
-
-    try {
-      return await withGLTFLoader(async (loader) => {
-        if (isBufferInput) {
-          const ab = input instanceof Uint8Array
-            ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
-            : input;
-          const gltf = await loader.parseAsync(ab, '');
-          return integrateGLTF(gltf);
-        }
-        const gltf = await loader.loadAsync(url);
-        return integrateGLTF(gltf);
-      }, { dracoDecoderPath: options.dracoDecoderPath });
-    } catch (err) {
-      console.error('[StudioExporter] Failed to load GLTF:', err);
-      this.showToast(`Failed to load GLTF: ${err.message || err}`, 'error');
-      throw err;
-    } finally {
+    const revoke = () => {
       if (isBlobInput && url) {
         URL.revokeObjectURL(url);
+        url = null;
       }
+    };
+    if (isBlobInput) options.signal?.addEventListener('abort', revoke, { once: true });
+    let root;
+    try {
+      const gltf = await withGLTFLoader(loader => {
+        if (!isBufferInput) return loader.loadAsync(url);
+        const ab = input instanceof Uint8Array
+          ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
+          : input;
+        return loader.parseAsync(ab, '');
+      }, { dracoDecoderPath: options.dracoDecoderPath });
+      root = gltf?.scene || gltf?.scenes?.[0];
+      options.assertActive?.();
+      root = finalizeLoadedGLTF(gltf).root;
+      if (!root) throw new Error('Missing scene in GLTF');
+      const vrmExt = gltf.parser?.json?.extensions?.VRM || gltf.parser?.json?.extensions?.VRMC_vrm;
+      if (vrmExt) {
+        root.userData.isVRM = true;
+        root.userData.vrmMetadata = root.userData.vrmMetadata || vrmExt.meta || null;
+      }
+      return this._prepareImportedObject(root, name, gltf.animations);
+    } catch (err) {
+      if (root && !root.parent) sm?.deepDisposeObject?.(root);
+      throw err;
+    } finally {
+      if (isBlobInput) options.signal?.removeEventListener('abort', revoke);
+      revoke();
     }
   }
 
@@ -4382,8 +4381,12 @@ export class StudioExporter {
   }
 
   _integrateImportedObject(loadedObject, name = 'Imported_Model', animations = []) {
-    const sm = this.sceneManager;
     if (!loadedObject) return null;
+    return this._integratePreparedObject(this._prepareImportedObject(loadedObject, name, animations));
+  }
+
+  _prepareImportedObject(loadedObject, name, animations) {
+    const sm = this.sceneManager;
 
     if (!loadedObject.name || loadedObject.name === 'Scene' || loadedObject.name === '') {
       loadedObject.name = sm ? sm.generateUniqueName(name.replace(/\.[^/.]+$/, '')) : name;
@@ -4411,16 +4414,24 @@ export class StudioExporter {
       }
     });
 
+    // GLTFLoader can suffix duplicate bone names: remap tracks before publishing.
+    const usableAnimations = animations?.map(clip => this._remapClipTrackNames(loadedObject, clip)) || [];
+    if (usableAnimations.length) loadedObject.animations = usableAnimations;
+    return { root: loadedObject, hasImportedTextureOrColor, usableAnimations };
+  }
+
+  _activateImportedMaterials(hasImportedTextureOrColor) {
     // If MatCap viewport override was active, switch off MatCap so imported PBR textures display immediately
     if (hasImportedTextureOrColor && typeof window !== 'undefined' && window.matcapStudio?.isMatCapActive) {
       window.matcapStudio.toggleMatCapMode(false);
     }
+  }
 
-    if (animations && animations.length > 0) {
-      // Import lần thứ hai cùng tên model khiến GLTFLoader thêm hậu tố vào tên
-      // xương; đổi tên track cho khớp để mixer vẫn bind được.
-      const usableAnimations = animations.map((clip) => this._remapClipTrackNames(loadedObject, clip));
-      loadedObject.animations = usableAnimations;
+  _integratePreparedObject({ root: loadedObject, hasImportedTextureOrColor, usableAnimations }) {
+    const sm = this.sceneManager;
+    this._activateImportedMaterials(hasImportedTextureOrColor);
+
+    if (usableAnimations.length) {
       const timeline = this._resolveTimelineEngine();
       if (timeline) {
         // Gắn clip đầu tiên để nút Play của timeline phát được ngay sau khi import.
@@ -4440,6 +4451,10 @@ export class StudioExporter {
       this.scene.add(loadedObject);
     }
 
+    return this._finishIntegratedObject(loadedObject);
+  }
+
+  _finishIntegratedObject(loadedObject) {
     this.showToast(`Imported "${loadedObject.name}" successfully!`, 'success');
 
     // Auto-build BVH for O(log V) raycasting & enable Rust WASM Auto-LOD on medium/high-poly static imports
@@ -4537,15 +4552,21 @@ export class StudioExporter {
   /**
    * Programmatically triggers a browser file download
    */
-  triggerDownload(blob, filename) {
-    const url = URL.createObjectURL(blob);
+  triggerDownload(blob, filename, options = {}) {
+    assertExportActive(options);
     const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    const url = URL.createObjectURL(blob);
+    try {
+      link.href = url;
+      link.download = filename;
+      assertExportActive(options);
+      document.body.appendChild(link);
+      assertExportActive(options);
+      link.click();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      if (link.parentNode) link.parentNode.removeChild(link);
+    }
   }
 
   /**

@@ -22,8 +22,9 @@ class RobustnessTests(unittest.TestCase):
         SERVER.STUDIO_TOKEN = ""
         SERVER.bridge_hub.config_file = os.path.join(self.tmp.name, "ai_config.json")
         SERVER.bridge_hub.config.update({
-            "customKey": helpers.FAKE_CUSTOM,
-            "customEndpoint": "https://motapis.com/v1",
+            "openAiKey": helpers.FAKE_OPENAI,
+            "openAiKeys": [helpers.FAKE_OPENAI],
+            "provider": "openai",
         })
         self.httpd, self.thread, self.host = helpers.make_server(
             SERVER, directory=self.tmp.name)

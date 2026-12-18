@@ -1004,7 +1004,8 @@ class WorkerStudio {
       clipName = opts.animation || opts.clipName || 'Walk';
       showSkel = opts.showSkeleton ?? opts.showBones ?? true;
     }
-    if (!opts.keepScene) clearMirror();
+    const keepScene = Boolean(opts.keepScene) || opts.clearScene === false;
+    if (!keepScene) clearMirror();
     const model = await adoptAsset('studio.loadHumanWithAnimation', [clipName, showSkel, opts]);
     queueLive('studio.playCharacterAnimation', [model, clipName]);
     return model;

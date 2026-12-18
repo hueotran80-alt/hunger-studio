@@ -1,7 +1,8 @@
-# Hunger 3D Studio — Host Parity Reference (`RapidStudio` ↔ `Copilot Worker` ↔ `agent.exec`)
+# Hunger 3D Studio — Host Parity Reference (`RapidStudio` ↔ `Copilot Worker` ↔ `agent.exec` / `studio_execute_dsl`)
 
-| Capability | `window.studio` (Main) | `copilot-exec-worker.js` | `agent-exec-worker.js` | Execution Mode |
+| Capability | `window.studio` (Main) | `copilot-exec-worker.js` | `agent-exec-worker.js` (`studio_execute_dsl`) | Execution Mode |
 |---|---|---|---|---|
+| Unsupported main-thread globals (`Modifiers`, `Physics`, `sceneManager`, DOM) | Yes | Rejected (`E_PERMISSION`/`E_UNSUPPORTED`) | Rejected (`E_UNSUPPORTED`) | Worker Sandbox |
 | Primitives (`addCube`, `addSphere`, `addCylinder`, `addCone`, `addTorus`, `addPlane`, `addGroup`) | Yes | Yes | Yes | Mirror / Direct |
 | Parametric CAD (`addExtrude`, `addSweep`, `addLathe`, `addSurfaceGrid`, `addLoft`, `mergeMeshes`) | Yes | Yes | Yes | Pure Geometry |
 | 3D Curves & Instancing (`sampleCurve3D` / `createCurve3D`, `scatterOnCurve`, `scatter`, `addInstancedMesh`) | Yes | Yes | Yes | Pure Geometry + `InstancedMesh` |

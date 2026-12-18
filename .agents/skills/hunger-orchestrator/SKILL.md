@@ -12,9 +12,9 @@ Before writing or running geometry code, identify the active execution target an
 
 | Target | Entry Point | Capabilities & Hard Limits |
 | :--- | :--- | :--- |
-| **Browser Main DSL** | `window.studio.*` / Remote MCP `studio_execute_dsl` | Full `studio.*` CAD, procedural PBR, `createSignTexture` (DOM canvas), `exportModel`, `renderVideo`, `Modifiers`, `simulationManager`, `SceneManager` Undo/Redo. |
+| **Browser Main DSL** | `window.studio.*` (in-browser script/console host) | Full `studio.*` CAD, procedural PBR, `createSignTexture` (DOM canvas), `exportModel`, `renderVideo`, `Modifiers`, `simulationManager`, `SceneManager` Undo/Redo. |
 | **Copilot Worker** | `js/ai/copilot-exec-worker.js` via `CopilotRuntime` | Isolated CSP Worker (`connect-src 'none'`, `worker-src 'none'`), mirrored `THREE` + `studio.*` CAD/Instancing/Budget + allowlisted LIVE commands (`LIVE_COMMAND_META`). **No DOM (`createSignTexture`), no `fetch`, no storage.** |
-| **Agent Exec Worker** | `agent.exec()` / Remote MCP `studio_agent_call` | Isolated CSP Worker with `ALLOWED_NEW_NODE_TYPES` allowlist (`E_UNSUPPORTED` on unsupported types), UUID-keyed queued host commands (`applyProceduralPBR`, `boolean`, `exportModel`), early monotonic deadline. |
+| **Agent Exec Worker** | `agent.exec()` / Remote MCP `studio_execute_dsl` & `studio_agent_call` | Isolated CSP Worker (`caps.features.execStudioMethods`) with `ALLOWED_NEW_NODE_TYPES` allowlist (`E_UNSUPPORTED` on unsupported `studio.*` methods or main-thread globals), UUID-keyed queued host commands (`applyProceduralPBR`, `boolean`, `exportModel`), early monotonic deadline. |
 | **Headless QA / CLI** | `bash tests/run_all.sh`, headless Chromium CDP, headless Blender/Godot | Always prefer headless/CLI execution for verification, builds, and DCC import checks; never launch desktop GUI tools unless explicitly requested. |
 
 ### Mandatory Preflight Rules

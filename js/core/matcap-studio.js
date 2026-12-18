@@ -16,6 +16,7 @@
  */
 
 import * as THREE from 'three';
+import { editableMaterial } from './editable-material.js';
 
 export class MatCapStudio {
   /**
@@ -106,10 +107,15 @@ export class MatCapStudio {
 
     // Hook to sceneManager if provided to automatically apply matcap to newly added objects
     if (this.sceneManager) {
-      this.sceneManager.on('objectAdded', ({ object }) => {
+      this._offAdded = this.sceneManager.on('objectAdded', ({ object }) => {
         if (this.isMatCapActive && object) {
           this.applyMatCap(object, this.currentStyle);
         }
+      });
+      // An undoable delete/replacement must not keep a stale preview across
+      // a toggle while detached. objectAdded reapplies the *current* style.
+      this._offRemoved = this.sceneManager.on('objectRemoved', ({ object }) => {
+        if (object) this.restoreOriginalMaterials(object);
       });
     }
   }
@@ -159,6 +165,7 @@ export class MatCapStudio {
     texture.minFilter = THREE.LinearMipmapLinearFilter;
     texture.generateMipmaps = true;
     texture.needsUpdate = true;
+    texture.isMatCapPreview = true;
 
     this.textureCache.set(key, texture);
     return texture;
@@ -214,6 +221,8 @@ export class MatCapStudio {
     mat.wireframe = wire;
     mat.name = `MatCap_${validStyle}`;
     mat.userData = { ...(mat.userData || {}), isMatCapMaterial: true, matcapStyleId: validStyle };
+    // Unlike userData, this ownership marker is not inherited by clones.
+    mat.isMatCapPreview = true;
 
     this.materialCache.set(key, mat);
     return mat;
@@ -515,10 +524,7 @@ export class MatCapStudio {
 
     root.traverse((node) => {
       if (node.isMesh && !this._isSystemOrHelperNode(node)) {
-        // Backup original material if not already backed up
-        if (!node.userData.__originalMaterial) {
-          node.userData.__originalMaterial = node.material;
-        }
+        node.userData.__originalMaterial = editableMaterial(node);
 
         const srcMats = Array.isArray(node.userData.__originalMaterial)
           ? node.userData.__originalMaterial
@@ -545,7 +551,7 @@ export class MatCapStudio {
 
     root.traverse((node) => {
       if (node.isMesh && !this._isSystemOrHelperNode(node) && node.userData.__originalMaterial) {
-        node.material = node.userData.__originalMaterial;
+        node.material = editableMaterial(node);
         delete node.userData.__originalMaterial;
       }
     });
@@ -668,6 +674,10 @@ export class MatCapStudio {
    * Cleanup and dispose cached textures & materials
    */
   dispose() {
+    this._offAdded?.();
+    this._offRemoved?.();
+    this.isMatCapActive = false;
+    this.restoreOriginalMaterials();
     this.textureCache.forEach(t => t.dispose());
     this.materialCache.forEach(m => m.dispose());
     this.textureCache.clear();

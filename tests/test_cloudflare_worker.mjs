@@ -558,39 +558,47 @@ await test('/api/cloud/ai/chat supports zero-cost BYOK and refunds credits if up
   });
 });
 
-await test('/api/ai/chat supports MOTAPIS_API_KEYS multi-key failover and rejects endpoint override', async () => {
-  const env = { ...BASE_CLOUD_ENV, MOTAPIS_API_KEYS: '["sk-k1","sk-k2"]', MOTAPIS_MODEL: 'gpt-6-astra' };
+await test('/api/ai/chat supports OPENAI_API_KEYS multi-key rotation, rejects legacy motapis and endpoint override', async () => {
+  const env = { ...BASE_CLOUD_ENV, OPENAI_API_KEYS: '["sk-key-1111","sk-key-2222"]', OPENAI_MODEL: 'gpt-4o-mini' };
 
   const cfgRes = await worker.fetch(new Request('https://hunger.example/api/config'), env);
   const cfgText = await cfgRes.text();
-  assert.ok(!cfgText.includes('sk-k1') && !cfgText.includes('sk-k2'));
+  assert.ok(!cfgText.includes('sk-key-1111') && !cfgText.includes('sk-key-2222'));
   const cfgJson = JSON.parse(cfgText);
-  assert.equal(cfgJson.hasCustomKeys, true);
-  assert.equal(cfgJson.customKeysCount, 2);
-  assert.ok(Array.isArray(cfgJson.freeModels?.motapis));
+  assert.equal(cfgJson.openAiConfigured, true);
+  assert.equal(cfgJson.providers?.openai?.serverKeysAvailable, true);
+  assert.equal(cfgJson.providers?.custom?.available, false);
+  assert.equal(cfgJson.providers?.anthropic?.available, false);
+
+  const badLegacy = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: 'motapis', messages: [{ role: 'user', content: 'hi' }] }),
+  }), env);
+  assert.equal(badLegacy.status, 400);
 
   const badEndpoint = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider: 'motapis', endpoint: 'https://evil.example', messages: [{ role: 'user', content: 'hi' }] }),
+    body: JSON.stringify({ provider: 'openai', endpoint: 'https://evil.example', messages: [{ role: 'user', content: 'hi' }] }),
   }), env);
   assert.equal(badEndpoint.status, 400);
 
   const triedAuth = [];
   await withMockFetch(async (_url, init) => {
     triedAuth.push(init.headers.Authorization);
-    if (init.headers.Authorization === 'Bearer sk-k1') {
-      return new Response('rate limited', { status: 429 });
+    if (init.headers.Authorization === 'Bearer sk-key-1111') {
+      return new Response(JSON.stringify({ error: { type: 'rate_limit_exceeded', code: 'rate_limit_exceeded', message: 'rate limited' } }), { status: 429 });
     }
     return new Response(JSON.stringify({ choices: [{ message: { content: 'OK from k2' } }] }), { status: 200 });
   }, async () => {
     const okRes = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider: 'motapis', messages: [{ role: 'user', content: 'hi' }] }),
+      body: JSON.stringify({ provider: 'openai', messages: [{ role: 'user', content: 'hi' }] }),
     }), env);
     assert.equal(okRes.status, 200);
-    assert.deepEqual(triedAuth, ['Bearer sk-k1', 'Bearer sk-k2']);
+    assert.deepEqual(triedAuth, ['Bearer sk-key-1111', 'Bearer sk-key-2222']);
     const data = await okRes.json();
     assert.equal(data.choices[0].message.content, 'OK from k2');
   });
@@ -632,7 +640,7 @@ await test('/mcp JSON-RPC 2.0 and CLI REST bridge route through BRIDGE_HUB Durab
       };
     },
   };
-  const env = { ...BASE_CLOUD_ENV, BRIDGE_HUB: fakeHub, AI_PROVIDER: 'motapis' };
+  const env = { ...BASE_CLOUD_ENV, BRIDGE_HUB: fakeHub, AI_PROVIDER: 'gemini' };
 
   // 1. /api/status reports bridgeEnabled + wsPath + mcpEndpoint + connectedBrowsers
   const stRes = await worker.fetch(new Request('https://hunger.example/api/status?session=hg_demo1'), env);
@@ -1089,7 +1097,7 @@ await test('Track 0 P0 Security: /api/ai/chat auth gate, DO rate-limit, Login/Lo
   const rlEnv = {
     ...BASE_CLOUD_ENV,
     AI_RATE_LIMIT_PER_MIN: '2',
-    GEMINI_API_KEY: 'srv-k',
+    GEMINI_API_KEY: 'srv-gemini-key-01',
     BRIDGE_HUB: { getByName: () => rlHub },
   };
   await withMockFetch(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 }), async () => {
