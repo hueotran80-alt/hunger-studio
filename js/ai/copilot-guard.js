@@ -1,16 +1,6 @@
 /**
- * Copilot Guard — chặn code do AI sinh ra khỏi mọi thứ thuộc "dự án":
- * không đọc/ghi storage, không gọi API backend, không đụng DOM khung app,
- * không điều hướng, không eval/Function/import động.
- *
- * Chỉ cho phép thao tác cảnh 3D qua scope được tiêm vào:
- *   studio, sceneManager, THREE, scene, camera, renderer, OrbitControls.
- *
- * Ba lớp bảo vệ:
- *  1. `scanGeneratedCode()` — quét tĩnh trước khi chạy, trả danh sách vi phạm.
- *  2. `createSandboxScope()` — chạy code trong `with (proxy)`; các global nguy hiểm
- *     bị `has/get` chặn nên `fetch`, `localStorage`, `window.location`… không tồn tại.
- *  3. `this` bị buộc về object rỗng, chặn đường thoát qua global object.
+ * Copilot Guard — quét tĩnh bảo vệ trước khi nạp mã AI vào Worker cách ly:
+ * chặn truy cập backend/storage/DOM khung app/điều hướng/eval/Function/import động.
  */
 
 /** Luật cấm: `raw: true` = quét trên code còn chuỗi (để bắt URL /api/). */
@@ -50,7 +40,7 @@ export const COPILOT_DENY_RULES = [
   { id: 'bridge.escape', label: 'thoát qua bridge nội bộ', re: /\b(?:studioBridge|bridgeHub|bridge_hub)\b/ }
 ];
 
-/** Tên global bị chặn hoàn toàn trong scope của code AI. */
+/** Tên global bị chặn trong Worker thực thi mã AI. */
 export const SANDBOX_DENIED_GLOBALS = Object.freeze([
   'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'WebTransport', 'localStorage', 'sessionStorage',
   'indexedDB', 'caches', 'cookieStore', 'navigator', 'location', 'history', 'globalThis', 'self', 'top',
@@ -59,8 +49,6 @@ export const SANDBOX_DENIED_GLOBALS = Object.freeze([
   'importScripts', 'postMessage', 'open', 'close', 'Reflect', 'Proxy', 'Blob', 'File', 'FileReader',
   'SharedArrayBuffer', 'Atomics', 'showDirectoryPicker', 'showOpenFilePicker', 'showSaveFilePicker'
 ]);
-
-const DENIED = new Set(SANDBOX_DENIED_GLOBALS);
 
 /** Bỏ comment, giữ nguyên chuỗi (dùng cho luật `raw`). */
 export function stripComments(code) {
@@ -99,137 +87,4 @@ export function scanGeneratedCode(code) {
 export function describeViolations(violations = []) {
   const labels = [...new Set(violations.map((v) => v.label))];
   return labels.length ? labels.join(', ') : 'hành vi bị chặn';
-}
-
-/**
- * Scope an toàn cho code AI: `studio`, `THREE`… có thật; global nguy hiểm vắng mặt.
- * Dùng cùng `with (scope)` để mọi truy cập global đều đi qua proxy.
- */
-export function createSandboxScope(ctx = {}) {
-  const realWindow = typeof window !== 'undefined' ? window : null;
-  const realDocument = typeof document !== 'undefined' ? document : null;
-  const safePrint = typeof ctx.print === 'function'
-    ? ctx.print
-    : (...args) => { try { console.log('[Script]', ...args); } catch (_) {} };
-  const resolvedModifiers = ctx.modifiers || (realWindow ? (realWindow.modifiers || realWindow.Modifiers) : null) || null;
-  const resolvedModifiersUpper = ctx.Modifiers || resolvedModifiers || (realWindow ? realWindow.Modifiers : null) || null;
-  const resolvedEditMode = ctx.editMode || (realWindow ? realWindow.editMode : null) || null;
-  const resolvedSculptMode = ctx.sculptMode || (realWindow ? realWindow.sculptMode : null) || null;
-  const resolvedSimManager = ctx.simulationManager || (realWindow ? realWindow.simulationManager : null) || null;
-  const resolvedStemTutor = ctx.stemTutor || (realWindow ? realWindow.stemTutor : null) || null;
-  const resolvedBpy = ctx.bpy || ctx.studio?.bpy || (realWindow ? realWindow.bpy : null) || null;
-  const safeSetViewportMode = typeof ctx.setViewportMode === 'function'
-    ? ctx.setViewportMode
-    : (mode) => {
-        if (!realDocument || !mode) return false;
-        const sel = realDocument.getElementById('viewport-mode');
-        if (sel) {
-          sel.value = mode;
-          sel.dispatchEvent(new Event('change', { bubbles: true }));
-          return true;
-        }
-        return false;
-      };
-  const safeSetEditSelectionMode = typeof ctx.setEditSelectionMode === 'function'
-    ? ctx.setEditSelectionMode
-    : (selMode) => {
-        if (resolvedEditMode && typeof resolvedEditMode.setMode === 'function') {
-          resolvedEditMode.setMode(selMode);
-        }
-        if (realDocument && selMode) {
-          realDocument.getElementById(`btn-mode-${selMode}`)?.click?.();
-        }
-        return Boolean(resolvedEditMode);
-      };
-
-  const windowFacade = Object.freeze({
-    THREE: ctx.THREE || null,
-    scene: ctx.scene || null,
-    studio: ctx.studio || null,
-    sceneManager: ctx.sceneManager || null,
-    camera: ctx.camera || null,
-    renderer: ctx.renderer || null,
-    engine: ctx.engine || (realWindow ? realWindow.engine : null),
-    editMode: resolvedEditMode,
-    modifiers: resolvedModifiers,
-    Modifiers: resolvedModifiersUpper,
-    sculptMode: resolvedSculptMode,
-    simulationManager: resolvedSimManager,
-    stemTutor: resolvedStemTutor,
-    bpy: resolvedBpy,
-    print: safePrint,
-    setViewportMode: safeSetViewportMode,
-    setEditSelectionMode: safeSetEditSelectionMode
-  });
-
-  const documentFacade = Object.freeze({
-    createElement: () => null,
-    createElementNS: () => null,
-    getElementById: () => null,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener: () => {},
-    removeEventListener: () => {}
-  });
-
-  const target = Object.assign(Object.create(null), {
-    studio: ctx.studio || null,
-    sceneManager: ctx.sceneManager || null,
-    THREE: ctx.THREE || null,
-    scene: ctx.scene || null,
-    camera: ctx.camera || null,
-    renderer: ctx.renderer || null,
-    OrbitControls: ctx.OrbitControls || null,
-    engine: ctx.engine || (realWindow ? realWindow.engine : null),
-    editMode: resolvedEditMode,
-    modifiers: resolvedModifiers,
-    Modifiers: resolvedModifiersUpper,
-    sculptMode: resolvedSculptMode,
-    simulationManager: resolvedSimManager,
-    stemTutor: resolvedStemTutor,
-    bpy: resolvedBpy,
-    print: safePrint,
-    setViewportMode: safeSetViewportMode,
-    setEditSelectionMode: safeSetEditSelectionMode,
-    window: windowFacade,
-    document: documentFacade,
-    alert: () => {},
-    prompt: () => null,
-    confirm: () => false,
-    console
-  });
-
-  return new Proxy(target, {
-    has(store, key) {
-      if (typeof key !== 'string') return false;
-      if (key === '__proto__' || key === 'constructor') return true;
-      if (DENIED.has(key)) return true; // chặn: has=true, get=undefined
-      return key in store;
-    },
-    get(store, key) {
-      if (typeof key !== 'string') return undefined;
-      if (key === '__proto__' || key === 'constructor') return undefined;
-      if (DENIED.has(key)) return undefined;
-      return store[key];
-    },
-    set(store, key, value) {
-      if (typeof key === 'string' && key !== '__proto__' && key !== 'constructor' && !DENIED.has(key)) {
-        store[key] = value;
-      }
-      return true;
-    }
-  });
-}
-
-/**
- * Bọc code AI để chạy trong scope an toàn. `this` được buộc về object rỗng
- * (không phải global object) nên `this.fetch` cũng không dùng được.
- */
-export function wrapInSandbox(code) {
-  return `with (__copilotScope) {\n  return (async () => {\n${code}\n  })();\n}`;
-}
-
-/** Tạo hàm thực thi đã sandbox từ constructor AsyncFunction. */
-export function compileSandboxed(AsyncFunction, code) {
-  return new AsyncFunction('__copilotScope', wrapInSandbox(code));
 }

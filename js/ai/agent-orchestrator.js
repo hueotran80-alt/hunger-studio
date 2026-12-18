@@ -8,6 +8,13 @@
 import { resolveCopilotExecutionPolicy } from './execution-policy.js';
 import { createRegistryToolExecutor } from './registry-tool-executor.js';
 import { buildAgentTurnTrace } from './agent-observation.js';
+import {
+  installToolCalling,
+  uninstallToolCalling,
+  createConfirmedDestructiveHandler,
+} from './agent-tool-bridge.js';
+
+export { createConfirmedDestructiveHandler, uninstallToolCalling };
 
 function getSceneManager(commandRegistry, agent) {
   return commandRegistry?.sceneManager || agent?._tx?.sm || null;
@@ -179,4 +186,15 @@ export function createAgentOrchestrator({
       });
     },
   });
+}
+
+/**
+ * Canonical production entry point for installing the CommandRegistry-routed
+ * In-App AI Agent onto an AICopilot instance. Fails closed without CommandRegistry.
+ */
+export async function installAgentOrchestrator(copilot, options = {}) {
+  if (!options?.commandRegistry || typeof options.commandRegistry.invokeTool !== 'function') {
+    throw new Error('installAgentOrchestrator: commandRegistry.invokeTool is required.');
+  }
+  return installToolCalling(copilot, { ...options, orchestratorFactory: createAgentOrchestrator });
 }

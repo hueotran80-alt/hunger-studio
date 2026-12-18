@@ -136,10 +136,10 @@ export function createTrack433Probes(deps = {}) {
         assert.ok(host.commandRegistry.getTool('object.create')?.public, 'object.create must be public on CommandRegistry');
         assert.ok(host.commandRegistry.getTool('object.transform')?.public, 'object.transform must be public on CommandRegistry');
 
-        // Verify js/app.js passes commandRegistry into installToolCalling (no silent bypass in production boot)
+        // Verify js/app.js passes commandRegistry into installAgentOrchestrator (no silent bypass in production boot)
         const appSrc = fs.readFileSync(path.join(ROOT, 'js/app.js'), 'utf8');
-        const installCallMatch = appSrc.match(/installToolCalling\([\s\S]{0,400}?commandRegistry\s*:\s*this\.commandRegistry/);
-        assert.ok(installCallMatch, 'js/app.js must pass commandRegistry: this.commandRegistry into installToolCalling');
+        const installCallMatch = appSrc.match(/(?:installAgentOrchestrator|installToolCalling)\([\s\S]{0,400}?commandRegistry\s*:\s*this\.commandRegistry/);
+        assert.ok(installCallMatch, 'js/app.js must pass commandRegistry: this.commandRegistry into installAgentOrchestrator');
 
         const registryExecEvents = [];
         const offExec = host.commandRegistry.on('execute', (ev) => {

@@ -26,7 +26,7 @@ const LIVE_COMMANDS = new Set([
   'studio.setStudioBackdrop', 'studio.setAtmosphericFog', 'studio.setSkyDome', 'studio.setTurntable',
   'studio.applyProceduralPBR', 'studio.exportModel', 'studio.setColor', 'studio.setEmissive', 'studio.setupSunLight', 'studio.setRenderQuality', 'studio.enterEditMode',
   'studio.exitEditMode', 'studio.setEditSelectionMode', 'studio.selectFace', 'studio.selectEdge',
-  'studio.tutor.command', 'studio.extrude', 'studio.inset', 'studio.subdivide', 'studio.bevel',
+  'studio.extrude', 'studio.inset', 'studio.subdivide', 'studio.bevel',
   'studio.deleteSelection', 'studio.insertKeyframe', 'studio.deleteKeyframe', 'studio.playAnimation',
   'studio.pauseAnimation', 'studio.seekFrame', 'studio.insertBoneKeyframe', 'studio.insertAllBonesKeyframe',
   'studio.applyMotionPreset', 'studio.setFPS', 'studio.playCharacterAnimation', 'studio.showSkeletonHelper',
@@ -40,9 +40,7 @@ const LIVE_COMMANDS = new Set([
   'editMode.selectFace', 'editMode.selectEdge', 'editMode.extrude', 'editMode.inset', 'editMode.subdivide',
   'editMode.bevel', 'editMode.deleteSelection', 'Modifiers.applyModifier', 'Modifiers.applyBoolean',
   'Modifiers.updateModifier', 'Modifiers.removeModifier', 'simulationManager.setConfig',
-  'simulationManager.ensureInit', 'studio.tutor.pointAt', 'studio.tutor.speak', 'studio.tutor.setRate',
-  'studio.tutor.guideSteps', 'studio.tutor.stop', 'studio.tutor.ask', 'studio.tutor.startLesson',
-  'studio.tutor.nextStep', 'studio.tutor.grade', 'studio.tutor.demo', 'setViewportMode',
+  'simulationManager.ensureInit', 'setViewportMode',
   'setEditSelectionMode', 'sculptMode.enter', 'sculptMode.exit'
 ]);
 
@@ -581,6 +579,9 @@ function rewritePendingTokens(value, pendingModifiers) {
 }
 
 function resolveLiveCommand(method, context) {
+  if (!LIVE_COMMANDS.has(method)) {
+    throw runtimeError('E_PERMISSION', `Live command is not allowed: ${method}`);
+  }
   const roots = {
     studio: context.studio,
     editMode: context.editMode,
@@ -1207,7 +1208,6 @@ export class CopilotRuntime {
     this.modifiers = options.modifiers;
     this.simulationManager = options.simulationManager;
     this.sculptMode = options.sculptMode;
-    this.stemTutor = options.stemTutor;
     this.setViewportMode = options.setViewportMode;
     this.setEditSelectionMode = options.setEditSelectionMode;
     this.activeSession = null;
@@ -1329,7 +1329,6 @@ export class CopilotRuntime {
         modifiers: this.modifiers,
         simulationManager: this.simulationManager,
         sculptMode: this.sculptMode,
-        stemTutor: this.stemTutor,
         setViewportMode: this.setViewportMode,
         setEditSelectionMode: this.setEditSelectionMode,
         THREE: this.THREE,

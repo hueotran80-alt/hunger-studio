@@ -234,21 +234,6 @@ export function createTutorialTools(ctx) {
         if (highlight !== undefined) {
           if (typeof ctx.ui?.highlight !== 'function') throw new AgentError('E_UNSUPPORTED', 'UI highlighting is unavailable');
           await ctx.ui.highlight(highlight);
-          ctx.app?.stemTutor?.moveToTarget?.(highlight, {
-            openBubble: true,
-            title: session.title,
-            stepBadge: `Step ${session.steps.length + 1}`,
-            speechText: text,
-            speak: true
-          });
-        } else if (ctx.app?.stemTutor) {
-          ctx.app.stemTutor.setBubbleOpen(true);
-          ctx.app.stemTutor.setBubbleContent({
-            title: session.title,
-            stepBadge: `Step ${session.steps.length + 1}`,
-            text
-          });
-          ctx.app.stemTutor.speak(text);
         }
         let dataURL = null;
         if (screenshot) {

@@ -181,9 +181,9 @@ export const COPILOT_SKILLS = Object.freeze([
       /\b(huong dan|day toi|day em|tung buoc|bai hoc|cham diem|giao vien|giai thich cach|chi toi|chi minh|lam mau)\b/,
     ],
     prompt: [
-      '[SKILL: 1-on-1 Interactive AI Tutor]',
-      '- When the user asks to learn step-by-step or wants UI coaching, call `await studio.tutor.guideSteps([{title, speech, pointAt, viewportMode, editSelectionMode, openPanel, demoCode}, ...], {speak:true, autoAdvance:true})` so the floating Tutor avatar flies to each UI control and explains aloud.',
-      '- For STEM curriculum commands, use `studio.tutor.startLesson(lessonId)`, `studio.tutor.demo()`, or `studio.tutor.grade()`.',
+      '[SKILL: Step-by-Step Studio Walkthrough]',
+      '- When the user asks to learn step-by-step, break the workflow into concise numbered instructions referencing actual Studio panels, shortcuts, and structured Agent tools (`object.create`, `object.transform`, `material.set`, `camera.frame`, `undo`).',
+      '- Keep explanations grounded in real Hunger 3D Studio controls without referencing removed legacy tutor APIs.',
     ].join('\n'),
   }),
 ]);

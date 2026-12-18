@@ -1210,14 +1210,6 @@ export class RapidStudio {
     return false;
   }
 
-  executeCommand(cmd = {}) {
-    const t = typeof window !== 'undefined' ? window.stemTutor : null;
-    if (cmd && typeof cmd === 'object' && t && typeof t.executeAICommand === 'function') {
-      return t.executeAICommand(cmd);
-    }
-    return false;
-  }
-
   /**
    * Add a Box / Cube mesh
    */
@@ -4072,84 +4064,6 @@ export class RapidStudio {
   }
 
 
-
-  // ==========================================
-  // 1-ON-1 AI TUTOR & UI POINTER CONTROL API (studio.tutor.*)
-  // Allows user's AI Model (Gemini / OpenAI / Custom / Copilot / DSL)
-  // to directly fly the Tutor pointer icon, speak Vietnamese instructions,
-  // switch viewport modes, open panels, and grade 3D modeling tasks!
-  // ==========================================
-  get tutor() {
-    const getInstance = () => (typeof window !== 'undefined' ? (window.stemTutor || window.app?.stemTutor) : null);
-    return {
-      pointAt(selector, speechText = '', opts = {}) {
-        const t = getInstance();
-        if (!t) return null;
-        return t.moveToTarget(selector, {
-          openBubble: true,
-          speechText: speechText || opts.speechText || '',
-          title: opts.title,
-          stepBadge: opts.stepBadge || 'AI 1:1',
-          speak: opts.speak !== false && !!speechText
-        });
-      },
-      speak(text, opts = {}) {
-        const t = getInstance();
-        return t ? t.speak(text, opts) : null;
-      },
-      setRate(rate = 1.2) {
-        const t = getInstance();
-        return t ? t.setVoiceRate(rate) : rate;
-      },
-      command(cmd = {}) {
-        const t = getInstance();
-        if (!t) return null;
-        const normalized = (cmd && Array.isArray(cmd.steps) && cmd.steps.length > 1 && cmd.autoAdvance === false && !cmd.forcePause)
-          ? { ...cmd, autoAdvance: true }
-          : cmd;
-        return t.executeAICommand(normalized);
-      },
-      guideSteps(steps = [], opts = {}) {
-        const t = getInstance();
-        if (!t) return null;
-        const list = Array.isArray(steps) ? steps : [];
-        const normalizedOpts = (opts && typeof opts === 'object') ? { ...opts } : {};
-        if (list.length > 1 && !normalizedOpts.forcePause) {
-          normalizedOpts.autoAdvance = true;
-        }
-        if (normalizedOpts.speak === undefined) {
-          normalizedOpts.speak = true;
-        }
-        return t.guideSteps(list, normalizedOpts);
-      },
-      stop() {
-        const t = getInstance();
-        if (!t) return false;
-        t.stopWalkthrough?.({ stopVoice: true });
-        return true;
-      },
-      ask(question, opts = {}) {
-        const t = getInstance();
-        return t ? t.askAICoach(question, opts) : null;
-      },
-      startLesson(lessonIdOrNumber, opts = {}) {
-        const t = getInstance();
-        return t ? t.startLesson(lessonIdOrNumber, opts) : null;
-      },
-      nextStep(opts = {}) {
-        const t = getInstance();
-        return t ? t.nextStep(opts) : null;
-      },
-      grade(opts = {}) {
-        const t = getInstance();
-        return t ? t.gradeCurrentLesson(opts) : null;
-      },
-      demo(opts = {}) {
-        const t = getInstance();
-        return t ? t.runLessonDemo(opts) : null;
-      }
-    };
-  }
 
   // ==========================================
   // BLENDER BPY COMPATIBILITY LAYER
