@@ -62,7 +62,8 @@ export function createBridgeStreamTransport(copilot, options = {}) {
 
   return async function bridgeStreamTransport(messages, provider, turnPlan = null, stepOpts = null) {
     const streamHooks = stepOpts?.streamHooks || null;
-    const parentSignal = stepOpts?.signal || copilot._activeAbortController?.signal || null;
+    const stepTurn = stepOpts?.turn || turnPlan?.turn || null;
+    const parentSignal = stepOpts?.signal || stepTurn?.signal || turnPlan?.signal || copilot._activeAbortController?.signal || null;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     if (parentSignal?.aborted && controller) controller.abort();
     const onParentAbort = () => controller?.abort();
@@ -127,6 +128,13 @@ export function createBridgeStreamTransport(copilot, options = {}) {
       url = executed.url;
       activeSecrets = executed.activeSecrets;
       const resp = executed.resp;
+      if (parentSignal?.aborted || (stepTurn && !stepTurn.isActive())) {
+        try { resp?.body?.cancel?.().catch?.(() => {}); } catch (_) {}
+        const abortErr = new Error('Đã dừng yêu cầu AI theo thao tác của bạn.');
+        abortErr.name = 'AbortError';
+        abortErr.code = 'E_ABORTED';
+        throw abortErr;
+      }
 
       if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
         throw Object.assign(
@@ -206,7 +214,8 @@ export function createBridgeStreamTransport(copilot, options = {}) {
       return validated.text;
     } catch (err) {
       if (err && err.name === 'AbortError') {
-        if (copilot._userAborted || parentSignal?.aborted) {
+        const userAborted = parentSignal ? parentSignal.aborted : Boolean(stepTurn ? !stepTurn.isActive() : copilot._userAborted);
+        if (userAborted) {
           throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), {
             code: 'E_ABORTED', category: 'aborted', retryableSafe: false,
           });

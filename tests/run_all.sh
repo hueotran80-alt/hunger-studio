@@ -753,6 +753,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track431b_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track431c_anthropic_bridged_sse.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track431c_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431d_turn_epoch.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track431d_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else

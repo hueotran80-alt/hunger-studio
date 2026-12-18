@@ -4,7 +4,7 @@
  * share the SceneManager undo stack (Ctrl+Z).
  */
 import * as THREE from 'three';
-import { normalizeTxMode } from '../core/mutation-guard.js';
+import { normalizeTxMode, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSync } from '../core/mutation-guard.js';
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
@@ -747,6 +747,8 @@ export class TxManager {
     this._invalidated = new Set(this.stack.map(t => t.txId));
     for (const tx of this.stack.splice(0)) {
       tx._abortOff?.();
+      tx._ownedLease?.release?.();
+      tx._ownedLease = null;
       tx.status = 'cancelled';
       tx.before = null;
     }
@@ -771,6 +773,13 @@ export class TxManager {
     if (this.ctx.sceneManager?._placingGLTF) {
       throw new AgentError('E_TX_CONFLICT', 'A GLTF edit is being applied.', 'Retry after placement finishes.', 'tx.begin');
     }
+    const smRef = this.ctx.sceneManager;
+    const activeSceneLease = getActiveSceneWriteLease(smRef);
+    const foreignSceneLease = Boolean(activeSceneLease && (!ownerToken || activeSceneLease.ownerToken !== ownerToken));
+    const openBatchOnScene = Array.isArray(smRef?._batchStack) && smRef._batchStack.length > 0;
+    if (foreignSceneLease || openBatchOnScene) {
+      throw new AgentError('E_TX_CONFLICT', 'Another scene transaction or batch currently holds the SceneManager.', 'Retry after the active scene transaction finishes.', 'tx.begin');
+    }
     const resolvedMode = normalizeTxMode(txMode, { deep });
     if (readOnly === true || resolvedMode === 'none') {
       throw new AgentError('E_PERMISSION', 'Read-only context forbids write transactions.', '', 'tx.begin');
@@ -790,11 +799,27 @@ export class TxManager {
       throw new AgentError('E_TX_CONFLICT', `Transaction ${this.stack.find(t => t.explicit).txId} is still open`,
         'Call agent.tx.commit(txId) or agent.tx.rollback(txId) before agent.tx.begin().', 'tx.begin');
     }
+    let ownedLease = null;
+    let txRef = null;
     if (this.stack.length === 0) {
       this.epoch += 1;
       this.activeOwnerToken = ownerToken || Symbol(label);
+      const acquired = tryAcquireSceneWriteLeaseSync(smRef, {
+        kind: 'agent',
+        label,
+        ownerToken: this.activeOwnerToken,
+        isUnwinding: () => Boolean(txRef?.signal?.aborted || txRef?.guard?.isRevoked?.() || (txRef && txRef.status !== 'open')),
+      });
+      if (acquired.acquired) ownedLease = acquired.lease;
     }
     const snapshotDeep = resolvedMode === 'deep' || resolvedMode === 'delta' || Boolean(deep);
+    let beforeSnap;
+    try {
+      beforeSnap = this.snap.capture({ deep: snapshotDeep, targetObjects });
+    } catch (snapErr) {
+      ownedLease?.release?.();
+      throw snapErr;
+    }
     const tx = {
       txId: `tx_${++this.seq}`,
       label,
@@ -811,11 +836,13 @@ export class TxManager {
       idleTimeoutMs: Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : this._idleTimeoutMs,
       ts: Date.now(),
       ops: [],
-      before: this.snap.capture({ deep: snapshotDeep, targetObjects }),
+      before: beforeSnap,
       nested: this.stack.length > 0,
       status: 'open',
       _abortOff: null,
+      _ownedLease: ownedLease,
     };
+    txRef = tx;
     if (signal) {
       const onAbort = () => this.abortBySignal(signal, 'aborted');
       signal.addEventListener('abort', onAbort, { once: true });
@@ -1007,6 +1034,8 @@ export class TxManager {
       clearTimeout(this._idleTimer);
       this.epoch += 1;
       this.activeOwnerToken = null;
+      tx._ownedLease?.release?.();
+      tx._ownedLease = null;
     }
     this._record(tx);
     this.ctx.events?.emit('scene:change', { source: 'agent', txId: tx.txId, label: tx.label, changes: summary });
@@ -1030,6 +1059,8 @@ export class TxManager {
       clearTimeout(this._idleTimer);
       this.epoch += 1;
       this.activeOwnerToken = null;
+      tx._ownedLease?.release?.();
+      tx._ownedLease = null;
     }
     this._record(tx);
     return { txId: tx.txId, label: tx.label, rolledBack: true, reverted: summary, deepSkipped: tx.before.deepSkipped, txMode: tx.txMode, rollbackable: tx.rollbackable };

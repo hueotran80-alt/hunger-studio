@@ -139,7 +139,11 @@ export async function executeAuthorizedAiFetch({
   acceptHeader = '',
   body,
 }) {
-  if (copilot?._userAborted || signal?.aborted) {
+  const isTurnAborted = () => Boolean(
+    signal?.aborted
+    || (turnPlan?.turn ? !turnPlan.turn.isActive() : copilot?._userAborted)
+  );
+  if (isTurnAborted()) {
     throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', category: 'aborted', retryableSafe: false });
   }
   const useCloudRoute = Boolean(turnPlan.useCloudRoute);
@@ -156,7 +160,7 @@ export async function executeAuthorizedAiFetch({
     await cloudClient._ensureFresh();
   }
   // === FINAL SYNCHRONOUS BARRIER + IMMEDIATE fetch() DISPATCH (ZERO MICROTASK GAP) ===
-  if (copilot?._userAborted || signal?.aborted) {
+  if (isTurnAborted()) {
     throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', category: 'aborted', retryableSafe: false });
   }
   const postUrl = resolveTrustedAiApiUrl({

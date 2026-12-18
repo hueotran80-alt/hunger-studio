@@ -71,9 +71,9 @@ export function createTrack430ChatConcProbes(deps = {}) {
             const pA = copilot.sendPrompt('Prompt_A');
             try {
               await withBoundedTimeout(aArrived.promise, 1000, 'CHAT-CONC-01a request A never arrived');
+              expectBlocked(await withBoundedTimeout(copilot.sendPrompt('B_early'), 1000, 'B_early hung'));
               copilot.stopGeneration();
 
-              expectBlocked(await withBoundedTimeout(copilot.sendPrompt('B_early'), 1000, 'B_early hung'));
               releaseLate.resolve();
               await settleAndAssertClean([pA], {
                 timeoutMs: 1000,
@@ -110,12 +110,7 @@ export function createTrack430ChatConcProbes(deps = {}) {
       suite: 'chat',
       category: 'concurrency_lifecycle',
       classification: 'preventive',
-      expectRed: true,
-      expectedFailureMatch: strictExpectedMatch(
-        'CHAT-CONC-01b',
-        'non_cooperative_transport_blocks_stop',
-        (d) => d.transportBoundary === 'globalThis.fetch' && d.syntheticNonCoop === true && d.bRejected === true,
-      ),
+      expectRed: false,
       async run() {
         const aFetchEntered = createBarrier();
         const releaseA = createBarrier();
@@ -146,7 +141,7 @@ export function createTrack430ChatConcProbes(deps = {}) {
               await withBoundedTimeout(aFetchEntered.promise, 1000, 'A never reached fetch boundary');
               copilot.stopGeneration();
               assert.equal(signalA?.aborted, true);
-              assert.equal(copilot.isGenerating, true);
+              assert.equal(copilot.isGenerating, false);
               const resB = await withBoundedTimeout(copilot.sendPrompt('B_while_stuck'), 500, 'B_while_stuck hung');
               if (!resB.ok) {
                 expectBlocked(resB);
@@ -196,178 +191,176 @@ export function createTrack430ChatConcProbes(deps = {}) {
       suite: 'chat',
       category: 'preventive',
       classification: 'preventive',
-      expectRed: true,
-      expectedFailureMatch: strictExpectedMatch(
-        'CHAT-CONC-02',
-        'preventive_ab_overlap_blocked',
-        (d) => d.bAcceptedWhileASettling === false,
-      ),
+      expectRed: false,
       async run() {
-        const aFetchEntered = createBarrier();
-        const aRelease = createBarrier();
-        const bEntered = createBarrier();
-        const bHold = createBarrier();
-        const srv = await startSseLoopbackServer(async (_req, res) => {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ choices: [{ message: { content: 'Fallback' } }] }));
-        });
-        const copilot = createDomlessCopilot({ CopilotClass });
-        const botMessages = [];
-        copilot._addBotMessage = (msg) => botMessages.push(msg);
-
-        let signalA = null;
-        let signalB = null;
-        let pA = null;
-        let pB = null;
-
-        try {
-          await withLoopbackFetch(srv.baseUrl, async () => {
-            const innerFetch = globalThis.fetch;
-            let reqIdx = 0;
-            globalThis.fetch = async (url, init) => {
-              if (String(url).startsWith('/') || String(url).startsWith(srv.baseUrl)) {
-                reqIdx += 1;
-                if (reqIdx === 1) {
-                  signalA = init?.signal || null;
-                  aFetchEntered.resolve();
-                  const textA = conc02SettlePhase === 'after_b' ? 'A_LATE_AFTER_B' : 'A_LATE_DURING_B';
-                  await withBoundedTimeout(aRelease.promise, 1500, 'CHAT-CONC-02 aRelease timed out');
-                  return new Response(JSON.stringify({ choices: [{ message: { content: textA } }] }), {
-                    status: 200,
-                    headers: { 'content-type': 'application/json' },
-                  });
-                }
-                if (reqIdx === 2) {
-                  signalB = init?.signal || null;
-                  bEntered.resolve();
-                  await withBoundedTimeout(bHold.promise, 1500, 'CHAT-CONC-02 bHold timed out');
-                  if (signalB?.aborted) {
-                    throw new DOMException('The operation was aborted', 'AbortError');
-                  }
-                  return new Response(JSON.stringify({ choices: [{ message: { content: 'Response_B' } }] }), {
-                    status: 200,
-                    headers: { 'content-type': 'application/json' },
-                  });
-                }
-              }
-              return innerFetch(url, init);
-            };
-
-            try {
-              pA = copilot.sendPrompt('Prompt_A');
-              await withBoundedTimeout(aFetchEntered.promise, 1000, 'Prompt_A never entered fetch');
-              copilot.stopGeneration();
-              assert.equal(signalA?.aborted, true, 'Stop must abort signalA');
-
-              pB = copilot.sendPrompt('Prompt_B');
-              const earlyB = await withBoundedTimeout(Promise.race([
-                pB.then(value => ({ value })),
-                bEntered.promise.then(() => null),
-              ]), 1000, 'B neither dispatched nor rejected');
-              if (earlyB) {
-                expectBlocked(earlyB.value);
-                assert.equal(reqIdx, 1);
-                aRelease.resolve();
-                await settleAndAssertClean([pA], {
-                  timeoutMs: 1000,
-                  validateFulfilled: expectAbort,
-                });
-                assert.equal(copilot.isGenerating, false);
-                throw createCharacterizedFailure({
-                  probeId: 'CHAT-CONC-02',
-                  kind: 'preventive_ab_overlap_blocked',
-                  message: 'preventive: public API blocks overlapping B before A finishes unwinding',
-                  actual: { bAcceptedWhileASettling: false, error: earlyB.value.error },
-                  expected: { bAcceptedWhileASettling: true },
-                  details: { bAcceptedWhileASettling: false },
-                });
-              }
-
-              await withBoundedTimeout(bEntered.promise, 1000, 'Prompt_B never entered fetch');
-              assert.equal(copilot.isGenerating, true);
-              assert.equal(signalB?.aborted, false);
-              assert.ok(signalB && signalB !== signalA, 'B must own a fresh AbortSignal distinct from signalA');
-              assert.equal(Array.isArray(copilot.conversationContext?.turns), true);
-
-              if (conc02SettlePhase === 'during_b') {
-                // M18 path: A settles WHILE B is active; gather ALL evidence before asserting.
-                aRelease.resolve();
-                await settleAndAssertClean([pA], {
-                  timeoutMs: 1000,
-                  validateFulfilled: validateLateA,
-                });
-                const evDuringB = {
-                  isGeneratingAfterASettle: copilot.isGenerating,
-                  signalBAbortedBeforeStop: signalB.aborted,
-                  contaminatedBotMsgs: botMessages.filter((m) => String(m).includes('A_LATE_')),
-                  contaminatedTurns: structuredClone(copilot.conversationContext.turns)
-                    .filter((t) => t.role === 'assistant' && String(t.text).includes('A_LATE_')),
-                };
-                copilot.stopGeneration();
-                evDuringB.signalBAbortedOnStop = Boolean(signalB?.aborted);
-                bHold.resolve();
-                await settleAndAssertClean([pB], {
-                  timeoutMs: 1000,
-                  validateFulfilled: expectAbort,
-                });
-
-                assert.equal(evDuringB.isGeneratingAfterASettle, true,
-                  `M18: A finally reset isGenerating while B active (${JSON.stringify(evDuringB)})`);
-                assert.equal(evDuringB.signalBAbortedBeforeStop, false,
-                  `M18: A prematurely aborted B while B active (${JSON.stringify(evDuringB)})`);
-                assert.equal(evDuringB.contaminatedBotMsgs.length, 0,
-                  `M18: A contaminated botMessages while B active (${JSON.stringify(evDuringB)})`);
-                assert.equal(evDuringB.contaminatedTurns.length, 0,
-                  `M18: A contaminated conversationContext.turns (${JSON.stringify(evDuringB)})`);
-                assert.equal(evDuringB.signalBAbortedOnStop, true,
-                  `M18: Stop after A settle did not abort signalB (${JSON.stringify(evDuringB)})`);
-              } else {
-                // M19 path: B settles FIRST, then A settles late via non-cooperative JSON response.
-                bHold.resolve();
-                await settleAndAssertClean([pB], {
-                  timeoutMs: 1000,
-                  validateFulfilled: (_, v) => {
-                    assert.equal(v?.ok, true, `Expected Response_B ok=true, got ${JSON.stringify(v)}`);
-                    assert.equal(v?.explanation, 'Response_B');
-                  },
-                });
-                assert.equal(copilot.isGenerating, false);
-                assert.ok(
-                  copilot.conversationContext.turns.some((t) => t.role === 'assistant' && t.text === 'Response_B'),
-                  'Positive evidence missing: Response_B not recorded in conversationContext.turns before late A',
-                );
-                assert.deepEqual(botMessages, ['Response_B']);
-                const turnsAfterB = structuredClone(copilot.conversationContext.turns);
-                const botMsgsAfterB = structuredClone(botMessages);
-
-                aRelease.resolve();
-                await settleAndAssertClean([pA], {
-                  timeoutMs: 1000,
-                  validateFulfilled: validateLateA,
-                });
-                const lateSnapshot = {
-                  isGeneratingAfterLateA: copilot.isGenerating,
-                  botMsgsAfterLateA: structuredClone(botMessages),
-                  turnsAfterLateA: structuredClone(copilot.conversationContext.turns),
-                };
-                assert.equal(lateSnapshot.isGeneratingAfterLateA, false);
-                assert.deepEqual(
-                  [lateSnapshot.botMsgsAfterLateA, lateSnapshot.turnsAfterLateA],
-                  [botMsgsAfterB, turnsAfterB],
-                  `M19: late A mutated UI/history ${JSON.stringify(lateSnapshot)}`,
-                );
-              }
-            } finally {
-              globalThis.fetch = innerFetch;
-            }
+        const phases = deps.conc02SettlePhase ? [deps.conc02SettlePhase] : ['during_b', 'after_b'];
+        for (const settlePhase of phases) {
+          const aFetchEntered = createBarrier();
+          const aRelease = createBarrier();
+          const bEntered = createBarrier();
+          const bHold = createBarrier();
+          const srv = await startSseLoopbackServer(async (_req, res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ choices: [{ message: { content: 'Fallback' } }] }));
           });
-        } finally {
-          bHold.resolve();
-          aRelease.resolve();
+          const copilot = createDomlessCopilot({ CopilotClass });
+          const botMessages = [];
+          copilot._addBotMessage = (msg) => botMessages.push(msg);
+
+          let signalA = null;
+          let signalB = null;
+          let pA = null;
+          let pB = null;
+
           try {
-            await settleAndAssertClean([pA, pB].filter(Boolean));
+            await withLoopbackFetch(srv.baseUrl, async () => {
+              const innerFetch = globalThis.fetch;
+              let reqIdx = 0;
+              globalThis.fetch = async (url, init) => {
+                if (String(url).startsWith('/') || String(url).startsWith(srv.baseUrl)) {
+                  reqIdx += 1;
+                  if (reqIdx === 1) {
+                    signalA = init?.signal || null;
+                    aFetchEntered.resolve();
+                    const textA = settlePhase === 'after_b' ? 'A_LATE_AFTER_B' : 'A_LATE_DURING_B';
+                    await withBoundedTimeout(aRelease.promise, 1500, 'CHAT-CONC-02 aRelease timed out');
+                    return new Response(JSON.stringify({ choices: [{ message: { content: textA } }] }), {
+                      status: 200,
+                      headers: { 'content-type': 'application/json' },
+                    });
+                  }
+                  if (reqIdx === 2) {
+                    signalB = init?.signal || null;
+                    bEntered.resolve();
+                    await withBoundedTimeout(bHold.promise, 1500, 'CHAT-CONC-02 bHold timed out');
+                    if (signalB?.aborted) {
+                      throw new DOMException('The operation was aborted', 'AbortError');
+                    }
+                    return new Response(JSON.stringify({ choices: [{ message: { content: 'Response_B' } }] }), {
+                      status: 200,
+                      headers: { 'content-type': 'application/json' },
+                    });
+                  }
+                }
+                return innerFetch(url, init);
+              };
+
+              try {
+                pA = copilot.sendPrompt('Prompt_A');
+                await withBoundedTimeout(aFetchEntered.promise, 1000, 'Prompt_A never entered fetch');
+                copilot.stopGeneration();
+                assert.equal(signalA?.aborted, true, 'Stop must abort signalA');
+
+                pB = copilot.sendPrompt('Prompt_B');
+                const earlyB = await withBoundedTimeout(Promise.race([
+                  pB.then(value => ({ value })),
+                  bEntered.promise.then(() => null),
+                ]), 1000, 'B neither dispatched nor rejected');
+                if (earlyB) {
+                  expectBlocked(earlyB.value);
+                  assert.equal(reqIdx, 1);
+                  aRelease.resolve();
+                  await settleAndAssertClean([pA], {
+                    timeoutMs: 1000,
+                    validateFulfilled: expectAbort,
+                  });
+                  assert.equal(copilot.isGenerating, false);
+                  throw createCharacterizedFailure({
+                    probeId: 'CHAT-CONC-02',
+                    kind: 'preventive_ab_overlap_blocked',
+                    message: 'preventive: public API blocks overlapping B before A finishes unwinding',
+                    actual: { bAcceptedWhileASettling: false, error: earlyB.value.error },
+                    expected: { bAcceptedWhileASettling: true },
+                    details: { bAcceptedWhileASettling: false },
+                  });
+                }
+
+                await withBoundedTimeout(bEntered.promise, 1000, 'Prompt_B never entered fetch');
+                assert.equal(copilot.isGenerating, true);
+                assert.equal(signalB?.aborted, false);
+                assert.ok(signalB && signalB !== signalA, 'B must own a fresh AbortSignal distinct from signalA');
+                assert.equal(Array.isArray(copilot.conversationContext?.turns), true);
+
+                if (settlePhase === 'during_b') {
+                  // M18 path: A settles WHILE B is active; gather ALL evidence before asserting.
+                  aRelease.resolve();
+                  await settleAndAssertClean([pA], {
+                    timeoutMs: 1000,
+                    validateFulfilled: validateLateA,
+                  });
+                  const evDuringB = {
+                    isGeneratingAfterASettle: copilot.isGenerating,
+                    signalBAbortedBeforeStop: signalB.aborted,
+                    contaminatedBotMsgs: botMessages.filter((m) => String(m).includes('A_LATE_')),
+                    contaminatedTurns: structuredClone(copilot.conversationContext.turns)
+                      .filter((t) => t.role === 'assistant' && String(t.text).includes('A_LATE_')),
+                  };
+                  copilot.stopGeneration();
+                  evDuringB.signalBAbortedOnStop = Boolean(signalB?.aborted);
+                  bHold.resolve();
+                  await settleAndAssertClean([pB], {
+                    timeoutMs: 1000,
+                    validateFulfilled: expectAbort,
+                  });
+
+                  assert.equal(evDuringB.isGeneratingAfterASettle, true,
+                    `M18: A finally reset isGenerating while B active (${JSON.stringify(evDuringB)})`);
+                  assert.equal(evDuringB.signalBAbortedBeforeStop, false,
+                    `M18: A prematurely aborted B while B active (${JSON.stringify(evDuringB)})`);
+                  assert.equal(evDuringB.contaminatedBotMsgs.length, 0,
+                    `M18: A contaminated botMessages while B active (${JSON.stringify(evDuringB)})`);
+                  assert.equal(evDuringB.contaminatedTurns.length, 0,
+                    `M18: A contaminated conversationContext.turns (${JSON.stringify(evDuringB)})`);
+                  assert.equal(evDuringB.signalBAbortedOnStop, true,
+                    `M18: Stop after A settle did not abort signalB (${JSON.stringify(evDuringB)})`);
+                } else {
+                  // M19 path: B settles FIRST, then A settles late via non-cooperative JSON response.
+                  bHold.resolve();
+                  await settleAndAssertClean([pB], {
+                    timeoutMs: 1000,
+                    validateFulfilled: (_, v) => {
+                      assert.equal(v?.ok, true, `Expected Response_B ok=true, got ${JSON.stringify(v)}`);
+                      assert.equal(v?.explanation, 'Response_B');
+                    },
+                  });
+                  assert.equal(copilot.isGenerating, false);
+                  assert.ok(
+                    copilot.conversationContext.turns.some((t) => t.role === 'assistant' && t.text === 'Response_B'),
+                    'Positive evidence missing: Response_B not recorded in conversationContext.turns before late A',
+                  );
+                  assert.deepEqual(botMessages, ['Response_B']);
+                  const turnsAfterB = structuredClone(copilot.conversationContext.turns);
+                  const botMsgsAfterB = structuredClone(botMessages);
+
+                  aRelease.resolve();
+                  await settleAndAssertClean([pA], {
+                    timeoutMs: 1000,
+                    validateFulfilled: validateLateA,
+                  });
+                  const lateSnapshot = {
+                    isGeneratingAfterLateA: copilot.isGenerating,
+                    botMsgsAfterLateA: structuredClone(botMessages),
+                    turnsAfterLateA: structuredClone(copilot.conversationContext.turns),
+                  };
+                  assert.equal(lateSnapshot.isGeneratingAfterLateA, false);
+                  assert.deepEqual(
+                    [lateSnapshot.botMsgsAfterLateA, lateSnapshot.turnsAfterLateA],
+                    [botMsgsAfterB, turnsAfterB],
+                    `M19: late A mutated UI/history ${JSON.stringify(lateSnapshot)}`,
+                  );
+                }
+              } finally {
+                globalThis.fetch = innerFetch;
+              }
+            });
           } finally {
-            await srv.close();
+            bHold.resolve();
+            aRelease.resolve();
+            try {
+              await settleAndAssertClean([pA, pB].filter(Boolean));
+            } finally {
+              await srv.close();
+            }
           }
         }
       },

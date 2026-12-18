@@ -7,6 +7,7 @@ import { prefabLibrary } from '../scripting/prefab-library.js';
 import { RigSystem } from '../animation/rig-system.js';
 import { createImageObject } from '../core/image-objects.js';
 import { AddObjectCommand, RemoveObjectCommand, CompositeCommand } from '../core/scene-manager.js';
+import { acquireSceneWriteLease } from '../core/mutation-guard.js';
 import {
   sceneLoaderDocument,
   serializeScene,
@@ -741,9 +742,16 @@ async function dispatchLiveCommands(commands, context, objects) {
   let mutatedSelection = false;
   const signal = context.liveSignal || null;
   const sm = context.sceneManager;
+  const liveAbortErr = () => {
+    const cancelled = Boolean(context.session?.stopped || signal?.reason?.code === 'E_CANCELLED');
+    return runtimeError(
+      cancelled ? 'E_CANCELLED' : 'E_TIMEOUT',
+      cancelled ? 'Copilot execution was stopped.' : 'Copilot live commands exceeded execution deadline.',
+    );
+  };
   for (const command of commands) {
-    if (signal?.aborted) {
-      throw runtimeError('E_TIMEOUT', 'Copilot live commands exceeded execution deadline.');
+    if (signal?.aborted || context.session?.stopped) {
+      throw liveAbortErr();
     }
     if (!LIVE_COMMANDS.has(command?.method) || !Array.isArray(command.args) || command.args.length > 64) {
       throw runtimeError('E_PERMISSION', 'Worker returned a non-allowlisted live command.');
@@ -791,8 +799,8 @@ async function dispatchLiveCommands(commands, context, objects) {
     context._allowLiveExecuteCommand = Boolean(meta.mutatesScene || meta.mutatesEditMode);
     try {
       const result = await method(...args);
-      if (signal?.aborted) {
-        throw runtimeError('E_TIMEOUT', 'Copilot live commands exceeded execution deadline.');
+      if (signal?.aborted || context.session?.stopped) {
+        throw liveAbortErr();
       }
       // Verify per-command selection/camera isolation strictly via explicit command metadata (no regex guessing)
       const cmdPostSelection = JSON.stringify(sm.getSelectedObjects?.().map((o) => o.uuid) || []);
@@ -815,6 +823,10 @@ async function dispatchLiveCommands(commands, context, objects) {
       }
       results.push(result);
     } finally {
+      if (context.isTxOwner && !context.isTxOwner()) {
+        context._allowLiveExecuteCommand = prevAllowCmd;
+        continue;
+      }
       context._allowLiveExecuteCommand = true;
       try {
         // Track any newly added top-level/child objects (e.g. addCamera, scatter, batchToInstances) so rollback removes them cleanly!
@@ -1205,89 +1217,144 @@ export class CopilotRuntime {
     const session = this.activeSession;
     this.activeSession = null;
     if (!session) return;
+    const cancelErr = runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
     session.stopped = true;
-    session.abort?.abort();
+    session.sceneLease?.markUnwinding?.();
+    session.abort?.abort(cancelErr);
+    session.liveAbort?.abort(cancelErr);
     session.worker?.terminate();
-    session.cancel?.(runtimeError('E_CANCELLED', 'Copilot execution was stopped.'));
+    session.cancel?.(cancelErr);
   }
 
-  async execute(code, { timeout = 30000, onLog } = {}) {
+  async execute(code, { timeout = 30000, onLog, signal = null } = {}) {
     if (!this.sceneManager?.rootContainer) throw runtimeError('E_INVALID_ARG', 'SceneManager is not available.');
     if (typeof code !== 'string' || !code.trim()) throw runtimeError('E_INVALID_ARG', 'Copilot code must be a non-empty string.');
     if (code.length > MAX_CODE_BYTES) throw runtimeError('E_LIMIT', 'Copilot code exceeds the 200 KB safety limit.');
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120000) throw runtimeError('E_INVALID_ARG', 'timeout must be 1–120000 ms.');
+    if (signal?.aborted) throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
     // Start absolute monotonic deadline at entry BEFORE CSP fetch / scene serialization
     const nowMs = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
     const deadlineAt = nowMs() + timeout;
     this.stop();
 
-    const workerURL = new URL('./copilot-exec-worker.js', import.meta.url);
-    const policyResponse = await fetch(workerURL.href, { credentials: 'same-origin' });
-    if (nowMs() >= deadlineAt) throw runtimeError('E_TIMEOUT', `Copilot exceeded ${timeout} ms absolute deadline.`);
-    if (!policyResponse.ok) {
-      if (policyResponse.status === 404) {
-        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-          try { window.dispatchEvent(new CustomEvent('studio:staleBundle', { detail: { url: workerURL.href, status: 404 } })); } catch (_) {}
-        }
-        throw runtimeError('E_STALE_BUNDLE', 'Studio vừa cập nhật phiên bản mới trên máy chủ. Hãy tải lại trang (Reload) để dùng AI Copilot.');
-      }
-      throw runtimeError('E_PERMISSION', 'Copilot Worker is unavailable.');
-    }
-    const policy = policyResponse.headers.get('content-security-policy') || '';
-    if (!WORKER_CSP_MARKERS.every((marker) => policy.includes(marker))) {
-      throw runtimeError('E_PERMISSION', 'Copilot requires the isolated Worker CSP. Restart the updated server.py.');
-    }
-
-    const sm = this.sceneManager;
-    const beforePayload = serializeScene(sm.rootContainer);
-    if (scenePayloadSize(beforePayload) > 24 * 1024 * 1024) throw runtimeError('E_LIMIT', 'Scene snapshot exceeds 24 MB.');
-    const beforeHash = payloadHash(beforePayload);
-    const beforeSelection = sm.getSelectedObjects?.().map((object) => object.uuid) || [];
-    const beforeSelectedObjs = sm.getSelectedObjects?.() ? [...sm.getSelectedObjects()] : [];
-    const beforeCamera = cameraSnapshot(this.camera, this.engine);
-    const beforeObjects = new Set(collectSceneObjects(sm.rootContainer).values());
-    const assets = new Map();
-    const logs = [];
-    let assetSequence = 0;
-    let worker;
-    let timer;
-    let latestAnimation = null;
-    let animationReady = false;
-    let transaction = null;
-    let session;
     const assetAbort = new AbortController();
     const liveAbort = new AbortController();
-
-    const context = {
-      studio: this.studio,
-      sceneManager: sm,
-      camera: this.camera,
-      engine: this.engine,
-      editMode: this.editMode,
-      modifiers: this.modifiers,
-      simulationManager: this.simulationManager,
-      sculptMode: this.sculptMode,
-      stemTutor: this.stemTutor,
-      setViewportMode: this.setViewportMode,
-      setEditSelectionMode: this.setEditSelectionMode,
-      THREE: this.THREE,
-      assetSignal: assetAbort.signal,
-      liveSignal: liveAbort.signal,
-      liveDeadlineAtMs: Date.now() + (deadlineAt - nowMs()),
+    const session = { worker: null, stopped: false, abort: assetAbort, liveAbort, cancel: null, sceneLease: null };
+    this.activeSession = session;
+    const onExternalAbort = () => {
+      if (this.activeSession === session) this.stop();
+      else {
+        const cancelErr = runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+        session.stopped = true;
+        session.sceneLease?.markUnwinding?.();
+        assetAbort.abort(cancelErr);
+        liveAbort.abort(cancelErr);
+        session.worker?.terminate();
+        session.cancel?.(cancelErr);
+      }
     };
+    signal?.addEventListener?.('abort', onExternalAbort, { once: true });
+
+    const sm = this.sceneManager;
+    let sceneLease = null;
+    let worker;
+    let timer;
+    let transaction = null;
+    const assets = new Map();
+    let beforeSelection = [];
+    let beforeSelectedObjs = [];
+    let beforeCamera = null;
+    let txOwnerActive = false;
 
     try {
+      const workerURL = new URL('./copilot-exec-worker.js', import.meta.url);
+      let policyResponse;
+      try {
+        policyResponse = await fetch(workerURL.href, { credentials: 'same-origin', signal: signal || assetAbort.signal });
+      } catch (fetchErr) {
+        if (session.stopped || signal?.aborted || fetchErr?.name === 'AbortError') {
+          throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+        }
+        throw fetchErr;
+      }
+      if (session.stopped || signal?.aborted) throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+      if (nowMs() >= deadlineAt) throw runtimeError('E_TIMEOUT', `Copilot exceeded ${timeout} ms absolute deadline.`);
+      if (!policyResponse.ok) {
+        if (policyResponse.status === 404) {
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            try { window.dispatchEvent(new CustomEvent('studio:staleBundle', { detail: { url: workerURL.href, status: 404 } })); } catch (_) {}
+          }
+          throw runtimeError('E_STALE_BUNDLE', 'Studio vừa cập nhật phiên bản mới trên máy chủ. Hãy tải lại trang (Reload) để dùng AI Copilot.');
+        }
+        throw runtimeError('E_PERMISSION', 'Copilot Worker is unavailable.');
+      }
+      const policy = policyResponse.headers.get('content-security-policy') || '';
+      if (!WORKER_CSP_MARKERS.every((marker) => policy.includes(marker))) {
+        throw runtimeError('E_PERMISSION', 'Copilot requires the isolated Worker CSP. Restart the updated server.py.');
+      }
+
+      const waitBudgetMs = Math.max(1, Math.round(deadlineAt - nowMs()));
+      sceneLease = await acquireSceneWriteLease(sm, {
+        kind: 'runtime',
+        label: 'CopilotRuntime',
+        signal: signal || assetAbort.signal,
+        waitUnwindingMs: waitBudgetMs,
+        isUnwinding: () => Boolean(session.stopped || signal?.aborted || liveAbort.signal.aborted),
+        onStop: onExternalAbort,
+      });
+      session.sceneLease = sceneLease.lease;
+      if (session.stopped || signal?.aborted) throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+      if ((Array.isArray(sm._batchStack) && sm._batchStack.length > 0) || sm._isCapturingCommands?.()) {
+        throw runtimeError('E_TX_CONFLICT', 'Another scene transaction or batch currently holds the SceneManager.');
+      }
+
+      const beforePayload = serializeScene(sm.rootContainer);
+      if (scenePayloadSize(beforePayload) > 24 * 1024 * 1024) throw runtimeError('E_LIMIT', 'Scene snapshot exceeds 24 MB.');
+      const beforeHash = payloadHash(beforePayload);
+      beforeSelection = sm.getSelectedObjects?.().map((object) => object.uuid) || [];
+      beforeSelectedObjs = sm.getSelectedObjects?.() ? [...sm.getSelectedObjects()] : [];
+      beforeCamera = cameraSnapshot(this.camera, this.engine);
+      const beforeObjects = new Set(collectSceneObjects(sm.rootContainer).values());
+      const logs = [];
+      let assetSequence = 0;
+      let latestAnimation = null;
+      let animationReady = false;
+
+      const context = {
+        studio: this.studio,
+        sceneManager: sm,
+        camera: this.camera,
+        engine: this.engine,
+        editMode: this.editMode,
+        modifiers: this.modifiers,
+        simulationManager: this.simulationManager,
+        sculptMode: this.sculptMode,
+        stemTutor: this.stemTutor,
+        setViewportMode: this.setViewportMode,
+        setEditSelectionMode: this.setEditSelectionMode,
+        THREE: this.THREE,
+        assetSignal: assetAbort.signal,
+        liveSignal: liveAbort.signal,
+        liveDeadlineAtMs: Date.now() + (deadlineAt - nowMs()),
+        session,
+        isTxOwner: () => txOwnerActive,
+      };
+
       const response = await new Promise((resolve, reject) => {
+        if (session.stopped || signal?.aborted) {
+          reject(runtimeError('E_CANCELLED', 'Copilot execution was stopped.'));
+          return;
+        }
         worker = new Worker(new URL('./copilot-exec-worker.js', import.meta.url), { type: 'module' });
-        session = { worker, stopped: false, abort: assetAbort, cancel: null };
-        this.activeSession = session;
-        session.cancel = () => reject(runtimeError('E_CANCELLED', 'Copilot execution was stopped.'));
+        session.worker = worker;
+        session.cancel = (err) => reject(err || runtimeError('E_CANCELLED', 'Copilot execution was stopped.'));
         const workerBudgetMs = Math.max(1, Math.round(deadlineAt - nowMs()));
         timer = setTimeout(() => {
-          assetAbort.abort();
-          liveAbort.abort();
+          const timeoutErr = runtimeError('E_TIMEOUT', `Copilot exceeded ${timeout} ms; the live scene was not changed.`);
+          assetAbort.abort(timeoutErr);
+          liveAbort.abort(timeoutErr);
           worker.terminate();
-          reject(runtimeError('E_TIMEOUT', `Copilot exceeded ${timeout} ms; the live scene was not changed.`));
+          reject(timeoutErr);
         }, workerBudgetMs);
         worker.onerror = (event) => reject(runtimeError('E_EXECUTION', event.message || 'Copilot Worker failed.'));
         worker.onmessage = async (event) => {
@@ -1333,6 +1400,9 @@ export class CopilotRuntime {
       timer = null;
       session.cancel = null;
       worker.onmessage = null;
+      if (session.stopped || signal?.aborted || liveAbort.signal.aborted) {
+        throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+      }
       const payload = validateScenePayload(response.payload);
       const beforeFlat = flattenPayload(beforePayload);
       const afterFlat = flattenPayload(payload);
@@ -1372,8 +1442,12 @@ export class CopilotRuntime {
       let commandResults = [];
       let responseValue = response.value;
 
-      sm.beginBatch('AI Copilot Generation');
+      if (session.stopped || signal?.aborted || liveAbort.signal.aborted) {
+        throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+      }
+      const ownedBatch = sm.beginBatch('AI Copilot Generation');
       let batchOpen = true;
+      txOwnerActive = true;
       try {
         for (const uuid of changedTexture) {
           const texture = liveTextures.get(uuid);
@@ -1436,27 +1510,35 @@ export class CopilotRuntime {
         }
 
         const remainingMs = Math.round(deadlineAt - nowMs());
+        if (session.stopped || signal?.aborted || liveAbort.signal.reason?.code === 'E_CANCELLED') {
+          throw runtimeError('E_CANCELLED', 'Copilot execution was stopped before live dispatch.');
+        }
         if (remainingMs <= 0 || liveAbort.signal.aborted) {
-          liveAbort.abort();
-          throw runtimeError('E_TIMEOUT', `Copilot exceeded ${timeout} ms absolute deadline before live dispatch.`);
+          const timeoutErr = runtimeError('E_TIMEOUT', `Copilot exceeded ${timeout} ms absolute deadline before live dispatch.`);
+          liveAbort.abort(timeoutErr);
+          throw timeoutErr;
         }
         let liveConflict = false;
         const origExecuteCommand = typeof sm.executeCommand === 'function' ? sm.executeCommand : null;
+        let wrappedExecuteCommand = null;
         if (origExecuteCommand) {
-          sm.executeCommand = (...args) => {
+          wrappedExecuteCommand = (...args) => {
             if (context._allowLiveExecuteCommand) {
               return origExecuteCommand.apply(sm, args);
             }
             liveConflict = true;
             throw runtimeError('E_TX_CONFLICT', 'External scene mutation detected during AI transaction.');
           };
+          sm.executeCommand = wrappedExecuteCommand;
         }
         let liveTimer = null;
         let dispatched;
         try {
           const livePromise = dispatchLiveCommands(response.commands || [], context, liveObjects);
+          livePromise.catch(() => {});
           const timeoutPromise = new Promise((_, reject) => {
             liveTimer = setTimeout(() => {
+              txOwnerActive = false;
               const error = runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`);
               liveAbort.abort(error);
               reject(error);
@@ -1465,19 +1547,36 @@ export class CopilotRuntime {
           dispatched = await Promise.race([livePromise, timeoutPromise]);
         } finally {
           if (liveTimer) clearTimeout(liveTimer);
-          if (origExecuteCommand) sm.executeCommand = origExecuteCommand;
+          if (origExecuteCommand && sm.executeCommand === wrappedExecuteCommand) {
+            sm.executeCommand = origExecuteCommand;
+          }
         }
-        if (liveConflict || liveAbort.signal.aborted) {
-          throw runtimeError(liveAbort.signal.aborted ? 'E_TIMEOUT' : 'E_TX_CONFLICT', 'Transaction conflicted or timed out during Copilot live commands; rolled back cleanly.');
+        const preCommitAborted = Boolean(session.stopped || signal?.aborted || liveAbort.signal.aborted);
+        if (liveConflict || preCommitAborted) {
+          const cancelled = Boolean(session.stopped || signal?.aborted || liveAbort.signal.reason?.code === 'E_CANCELLED');
+          throw runtimeError(
+            cancelled ? 'E_CANCELLED' : (liveAbort.signal.aborted ? 'E_TIMEOUT' : 'E_TX_CONFLICT'),
+            cancelled
+              ? 'Copilot execution was stopped before commit; rolled back cleanly.'
+              : 'Transaction conflicted or timed out during Copilot live commands; rolled back cleanly.',
+          );
         }
         commandResults = dispatched.results;
         responseValue = rewritePendingTokens(response.value, dispatched.pendingModifiers);
         var liveMutatedSelection = Boolean(dispatched.mutatedSelection);
+        const batchStack = sm._batchStack;
+        if (!Array.isArray(batchStack) || batchStack.at(-1) !== ownedBatch) {
+          throw runtimeError('E_TX_CONFLICT', 'Foreign scene batch detected on top of SceneManager batch stack before commit.');
+        }
         transaction = sm.endBatch();
         batchOpen = false;
+        txOwnerActive = false;
       } catch (error) {
         if (batchOpen) {
-          const batch = sm._batchStack?.pop();
+          txOwnerActive = false;
+          const stack = sm._batchStack;
+          const batchIdx = Array.isArray(stack) ? stack.lastIndexOf(ownedBatch) : -1;
+          const batch = batchIdx >= 0 ? stack.splice(batchIdx, 1)[0] : null;
           const commands = batch?.commands || [];
           if (commands.length) {
             const rollback = commands.length === 1 ? commands[0] : new CompositeCommand(commands, 'AI Copilot Generation');
@@ -1573,8 +1672,9 @@ export class CopilotRuntime {
       }
       clearTimeout(timer);
       assetAbort.abort();
+      liveAbort.abort();
       worker?.terminate();
-      if (this.activeSession?.worker === worker) this.activeSession = null;
+      if (this.activeSession === session) this.activeSession = null;
       for (const asset of assets.values()) {
         asset.root.traverse((object) => {
           object.geometry?.dispose?.();
@@ -1583,6 +1683,9 @@ export class CopilotRuntime {
         });
       }
       throw error;
+    } finally {
+      signal?.removeEventListener?.('abort', onExternalAbort);
+      sceneLease?.release?.();
     }
   }
 }
