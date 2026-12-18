@@ -33,7 +33,23 @@ import {
   filterCatalogForExecutionPolicy,
 } from './execution-policy.js';
 import { serializeToolObservation, buildAgentTurnTrace } from './agent-observation.js';
-import { createAgentOrchestrator } from './agent-orchestrator.js';
+import {
+  loadToolDefinitions,
+  introspectAgentTools,
+  buildToolCatalog,
+  buildToolProtocolPrompt,
+  extractToolCall,
+  extractToolCalls,
+} from './tool-call-parser.js';
+
+export {
+  loadToolDefinitions,
+  introspectAgentTools,
+  buildToolCatalog,
+  buildToolProtocolPrompt,
+  extractToolCall,
+  extractToolCalls,
+};
 
 export const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete']);
 export const TOOL_RESULT_PREFIX = 'TOOL_RESULT';
@@ -42,239 +58,6 @@ const MAX_TOOL_RESULT_CHARS = 8000;
 
 function serializeToolResult(result) {
   return serializeToolObservation(result, { maxChars: MAX_TOOL_RESULT_CHARS });
-}
-
-/* -------------------------------------------------------------------------- */
-/* Catalog                                                                    */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Nạp định nghĩa tool thật (chỉ dùng trong trình duyệt / bundler).
- * Nếu manifest không import được (ví dụ chạy từ bản `dist/` chỉ có bundle),
- * fallback sang introspection façade `window.agent` — vẫn gọi được tool, chỉ
- * mất mô tả tham số chi tiết.
- */
-export async function loadToolDefinitions(options = {}) {
-  try {
-    const mod = await import('../agent/agent-manifest.js');
-    if (Array.isArray(mod.API_TOOL_DEFS) && mod.API_TOOL_DEFS.length) return mod.API_TOOL_DEFS;
-  } catch (_) {}
-  const scope = typeof window !== 'undefined' ? window : globalThis;
-  return introspectAgentTools(options.agent || scope.agent || null);
-}
-
-/** Sinh catalog tối thiểu từ chính façade agent (không cần manifest). */
-export function introspectAgentTools(agent) {
-  const defs = [];
-  if (!agent || typeof agent !== 'object') return defs;
-  for (const [namespace, value] of Object.entries(agent)) {
-    if (!value || typeof value !== 'object') continue;
-    for (const [name, fn] of Object.entries(value)) {
-      if (typeof fn !== 'function') continue;
-      defs.push({
-        id: `${namespace}.${name}`,
-        description: `Agent tool ${namespace}.${name}`,
-        argsSchema: { prefixItems: [], minItems: 0 },
-        agentCallable: true
-      });
-    }
-  }
-  return defs;
-}
-
-/**
- * @param {object[]} definitions  API_TOOL_DEFS
- * @param {object} [options]
- * @param {string[]} [options.allow]   chỉ những tool này (whitelist)
- * @param {string[]} [options.exclude] tool cần bỏ
- * @param {boolean} [options.allowExec=false]
- * @param {number} [options.maxCatalogChars=12000]
- * @returns {{ids: string[], defs: Map<string, object>, text: string, excluded: string[]}}
- */
-export function buildToolCatalog(definitions = [], options = {}) {
-  const allow = Array.isArray(options.allow) && options.allow.length ? new Set(options.allow) : null;
-  const excluded = new Set(options.exclude || []);
-  if (!options.allowExec) excluded.add('exec');
-
-  const defs = new Map();
-  const excludedIds = [];
-  const domainGroups = new Map([
-    ['scene', []],
-    ['geometry', []],
-    ['material', []],
-    ['animation', []],
-    ['export', []],
-    ['observe', []],
-    ['other', []],
-  ]);
-
-  const classifyDomain = (id) => {
-    const s = String(id).toLowerCase();
-    if (/^(scene\.|object\.|select|transform|group|parent|clear|undo|redo)/.test(s)) return 'scene';
-    if (/^(geom|mesh|cad|loft|curve|mod|bevel|subdiv|boolean|sculpt|edit)/.test(s)) return 'geometry';
-    if (/^(mat|pbr|tex|light|env|sky|render|post|camera)/.test(s)) return 'material';
-    if (/^(anim|rig|mocap|pose|timeline|keyframe|phys)/.test(s)) return 'animation';
-    if (/^(export|import|load|save|share|embed|cloud|glb|gltf)/.test(s)) return 'export';
-    if (/^(inspect|budget|obs|shot|screen|ui\.|view|get|list|search|status|info)/.test(s)) return 'observe';
-    return 'other';
-  };
-
-  for (const def of definitions) {
-    if (!def || !def.id) continue;
-    if (def.agentCallable === false || def.browserOnly) continue;
-    if (excluded.has(def.id)) {
-      excludedIds.push(def.id);
-      continue;
-    }
-    if (allow && !allow.has(def.id)) continue;
-
-    defs.set(def.id, def);
-    const args = def.argsSchema && Array.isArray(def.argsSchema.prefixItems)
-      ? def.argsSchema.prefixItems
-      : [];
-    const signature = args
-      .map((schema, index) => `${index}:${shortType(schema)}${args.length && index >= requiredCount(def) ? '?' : ''}`)
-      .join(', ');
-    const description = String(def.description || '').replace(/\s+/g, ' ').slice(0, 72);
-    const line = `- ${def.id}(${signature}) — ${description}${def.requiresConfirm ? ' [DESTRUCTIVE: confirm]' : ''}`;
-    domainGroups.get(classifyDomain(def.id)).push(line);
-  }
-
-  const maxChars = Number.isFinite(options.maxCatalogChars) ? options.maxCatalogChars : 12000;
-  const sections = [];
-  let charBudget = 0;
-  for (const [domain, groupLines] of domainGroups) {
-    if (!groupLines.length) continue;
-    const header = `## ${domain}`;
-    if (charBudget + header.length + 2 > maxChars) break;
-    const kept = [header];
-    charBudget += header.length + 1;
-    for (const line of groupLines) {
-      if (charBudget + line.length + 1 > maxChars - 2) {
-        kept.push('…');
-        charBudget = maxChars;
-        break;
-      }
-      kept.push(line);
-      charBudget += line.length + 1;
-    }
-    sections.push(kept.join('\n'));
-    if (charBudget >= maxChars) break;
-  }
-  const text = sections.join('\n');
-
-  return { ids: [...defs.keys()], defs, text, excluded: excludedIds };
-}
-
-function requiredCount(def) {
-  const min = def?.argsSchema?.minItems;
-  return Number.isFinite(min) ? min : 0;
-}
-
-function shortType(schema) {
-  if (!schema) return 'any';
-  if (schema.const) return JSON.stringify(schema.const);
-  if (Array.isArray(schema.enum)) return schema.enum.slice(0, 4).map(String).join('|');
-  if (schema.type === 'array') return 'array';
-  if (schema.type === 'object') return 'object';
-  if (Array.isArray(schema.anyOf)) return 'any';
-  return schema.type || 'any';
-}
-
-/* -------------------------------------------------------------------------- */
-/* Parsing                                                                    */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Trích tool call đầu tiên khỏi câu trả lời của model.
- * Hỗ trợ: ```json {...}```, JSON trần, {tool_calls:[...]}, {name, arguments}.
- * Trả null nếu đây là câu trả lời cuối (không có tool call).
- */
-export function extractToolCall(text) {
-  const calls = extractToolCalls(text);
-  return Array.isArray(calls) && calls.length ? calls[0] : null;
-}
-
-/**
- * Trích toàn bộ danh sách tool call hợp lệ từ một lượt phản hồi hoàn chỉnh.
- * Hỗ trợ single JSON tool call và batch `{"tool_calls":[...]}`.
- * Trả null nếu là câu trả lời cuối; trả `{ error }` nếu batch hỏng một phần.
- */
-export function extractToolCalls(text) {
-  const raw = stripThinkingTags(text);
-  if (!raw) return null;
-
-  const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((match) => match[1]);
-  const candidates = [...fenced, raw];
-
-  for (const candidate of candidates) {
-    const parsed = parseJsonWithToolCalls(candidate);
-    if (parsed) return parsed;
-    const embedded = findBalancedJson(candidate);
-    if (embedded) {
-      const nested = parseJsonWithToolCalls(embedded);
-      if (nested) return nested;
-    }
-  }
-  return null;
-}
-
-function parseJsonWithToolCalls(candidate) {
-  const trimmed = String(candidate || '').trim();
-  if (!trimmed.startsWith('{')) {
-    const start = trimmed.indexOf('{');
-    if (start === -1) return null;
-    const balanced = findBalancedJson(trimmed.slice(start));
-    if (!balanced) return null;
-    return parseJsonWithToolCalls(balanced);
-  }
-  let value;
-  try {
-    value = JSON.parse(trimmed);
-  } catch (_) {
-    const balanced = findBalancedJson(trimmed);
-    if (!balanced || balanced === trimmed) return null;
-    return parseJsonWithToolCalls(balanced);
-  }
-  return normalizeToolCallList(value);
-}
-
-function normalizeToolCallList(value) {
-  if (!value || typeof value !== 'object') return null;
-
-  if (Array.isArray(value.tool_calls) && value.tool_calls.length) {
-    const list = [];
-    for (const entry of value.tool_calls) {
-      const call = normalizeSingleToolCall(entry);
-      if (!call) return { error: 'E_TOOL_BATCH_INVALID', message: 'Batch tool_calls chứa phần tử không hợp lệ.' };
-      list.push(call);
-    }
-    return list;
-  }
-
-  const single = normalizeSingleToolCall(value);
-  return single ? [single] : null;
-}
-
-function normalizeSingleToolCall(value) {
-  if (!value || typeof value !== 'object') return null;
-  const tool = value.tool || value.toolId || value.method || (typeof value.name === 'string' && !value.final ? value.name : null);
-  if (!tool || typeof tool !== 'string') return null;
-
-  let args = value.args ?? value.arguments ?? [];
-  if (typeof args === 'string') {
-    try {
-      args = JSON.parse(args);
-    } catch (_) {
-      return null;
-    }
-  }
-  if (!Array.isArray(args)) args = [args];
-  const out = { tool, args };
-  if (value.id !== undefined && value.id !== null && String(value.id).trim() !== '') {
-    out.id = String(value.id).trim();
-  }
-  return out;
 }
 
 const UTF8_ENCODER = new TextEncoder();
@@ -395,33 +178,6 @@ function createUiToolJsonFilter(emitText) {
   };
 
   return { push, finish };
-}
-
-/** Tìm object JSON cân bằng đầu tiên (tôn trọng chuỗi escape). */
-function findBalancedJson(text) {
-  const source = String(text || '');
-  const start = source.indexOf('{');
-  if (start === -1) return null;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < source.length; i += 1) {
-    const char = source[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === '{') depth += 1;
-    else if (char === '}') {
-      depth -= 1;
-      if (depth === 0) return source.slice(start, i + 1);
-    }
-  }
-  return null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -621,28 +377,6 @@ export function createConfirmedDestructiveHandler({ sceneManager, studio, aiCopi
 /* -------------------------------------------------------------------------- */
 /* Loop                                                                       */
 /* -------------------------------------------------------------------------- */
-
-export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
-  const lines = [
-    '',
-    '=== 3. AGENT TOOL PROTOCOL (JSON tools — ONLY when needed) ===',
-    '- Visible scene objects are already in LIVE SCENE DIGEST. Answer scene summary questions directly from it (use scene.tree / scene.info ONLY if agentId, bones, or material/UV details are needed).',
-  ];
-  if (catalog?.readOnly) {
-    lines.push('- [READ-ONLY MODE] autoRunCode is disabled: ONLY read-only inspection tools are allowed; scene writes, deletions, exports, and code execution are forbidden.');
-  } else if (catalog?.defs instanceof Map && catalog.defs.has('object.create')) {
-    lines.push('- Prefer structured JSON tools (`object.create`, `object.transform`, `material.set`, `scene.rename`, `camera.frame`, `undo`) for standard scene edits. Use a ```javascript``` block ONLY when complex procedural geometry is required. NEVER claim scene changes without a tool call or code block.');
-  } else {
-    lines.push('- To CREATE, EDIT, or CLEAR objects (`studio.addCube`, `studio.clearScene()`), prefer replying with ONE ```javascript``` block instead of JSON tools. NEVER say "Đã thêm/xoá" without a ```javascript``` block or JSON tool call.');
-  }
-  lines.push(
-    '- When a tool call IS needed, output ONLY ONE ```json``` block (`maxSteps=' + maxSteps + '`), e.g.: ```json\n{"tool":"scene.tree","args":[{"compact":true}]}\n```',
-    '',
-    'Available tools:',
-    catalog.text || '(none)',
-  );
-  return lines.join('\n');
-}
 
 /**
  * Vòng lặp model ↔ tool. `chat(messages)` trả về text thô của model.
@@ -857,18 +591,22 @@ export async function installToolCalling(copilot, options = {}) {
     exclude: [...(options.exclude || []), 'exec']
   });
   const commandRegistry = options.commandRegistry || null;
-  const orchestrator = (!options.executor && commandRegistry && typeof commandRegistry.invokeTool === 'function')
-    ? createAgentOrchestrator({
-        copilot,
-        commandRegistry,
-        agent,
-        defs: catalog.defs,
-        timeoutMs: options.timeoutMs,
-        maxArgBytes: options.maxArgBytes,
-        approve: options.approve,
-        onConfirmedDestructive: options.onConfirmedDestructive,
-      })
-    : null;
+  let orchestrator = null;
+  if (!options.executor && commandRegistry && typeof commandRegistry.invokeTool === 'function') {
+    const orchestratorFactory = typeof options.orchestratorFactory === 'function'
+      ? options.orchestratorFactory
+      : (await import('./agent-orchestrator.js')).createAgentOrchestrator;
+    orchestrator = orchestratorFactory({
+      copilot,
+      commandRegistry,
+      agent,
+      defs: catalog.defs,
+      timeoutMs: options.timeoutMs,
+      maxArgBytes: options.maxArgBytes,
+      approve: options.approve,
+      onConfirmedDestructive: options.onConfirmedDestructive,
+    });
+  }
   const executor = options.executor || orchestrator?.executor || createAgentExecutor(agent, { ...options, defs: catalog.defs });
   const maxSteps = Number.isFinite(options.maxSteps) ? options.maxSteps : 6;
   const transport = typeof options.transport === 'function' ? options.transport : createBridgeStreamTransport(copilot, options);

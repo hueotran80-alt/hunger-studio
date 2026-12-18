@@ -552,7 +552,7 @@ class BlenderApp {
         { WorkspaceAreaManager },
         { PathTraceRenderManager },
         { createAgent },
-        { installToolCalling, createConfirmedDestructiveHandler },
+        { installAgentOrchestrator, createConfirmedDestructiveHandler },
       ] = await Promise.all([
         import('./ui/inspector.js'),
         import('./core/edit-mode.js'),
@@ -574,7 +574,7 @@ class BlenderApp {
         import('./ui/workspace-areas.js'),
         import('./render/pathtrace-render.js'),
         import('./agent/agent-api.js'),
-        import('./ai/agent-tool-bridge.js'),
+        import('./ai/agent-orchestrator.js'),
       ]);
 
       try {
@@ -744,7 +744,7 @@ class BlenderApp {
           await this._syncAgentToolsToRegistry(window.agent);
         }
         if (window.agent && this.aiCopilot) {
-          await installToolCalling(this.aiCopilot, {
+          await installAgentOrchestrator(this.aiCopilot, {
             agent: window.agent,
             commandRegistry: this.commandRegistry,
             maxSteps: 5,
@@ -2606,10 +2606,13 @@ class BlenderApp {
         e.preventDefault();
         if (this.aiCopilot) this.aiCopilot.toggle();
       }
-      // Alt + Shift + V: Toggle voice wake listening
+      // Alt + Shift + V: Toggle Push-To-Talk voice input
       else if (key === 'v' && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        getSharedVoiceCoordinator().toggleWakeMode();
+        if (this.aiCopilot) {
+          this.aiCopilot._toggleSpeechRecognition();
+          if (this.aiCopilot.isListening) this.aiCopilot.show();
+        }
       }
     });
   }

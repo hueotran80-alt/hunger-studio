@@ -275,12 +275,11 @@ export function createTrack431a1FallbackResetProbes(deps = {}) {
             await withLoopbackFetch(srv.baseUrl, async () => {
               await withBoundedTimeout(copilot.sendPrompt('SeedTurn'), 2000);
               const snap1 = structuredClone(copilot.conversationContext.turns);
-              const res2 = await withBoundedTimeout(copilot.sendPrompt('Hướng dẫn tạo khối'), 2000);
-              assert.equal(res2.ok, true);
-              assert.equal(res2.fallback, 'stem-local');
-              assert.equal(res2.executed, false);
+              const res2 = await withBoundedTimeout(copilot.sendPrompt('Hướng dẫn cách dùng UV Unwrap'), 2000);
+              assert.equal(res2.ok, false, `${mode}: dead stem-local fallback must NOT succeed even if window.stemTutor exists`);
+              assert.notEqual(res2.fallback, 'stem-local', `${mode}: stem-local fallback must be removed`);
               assert.deepEqual(copilot.conversationContext.turns, snap1,
-                `${mode}: stem-local must not mutate 3D turns`);
+                `${mode}: failed instructional turn must not mutate 3D turns`);
 
               await withBoundedTimeout(copilot.sendPrompt('Câu hỏi tiếp theo'), 2000);
               assert.equal(srv.requests.length, 3);

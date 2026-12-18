@@ -1332,7 +1332,7 @@ export class AICopilot {
         <div class="copilot-actions">
           <button class="copilot-btn-icon" id="copilot-btn-undo" title="Hoàn tác thao tác 3D vừa dựng (Ctrl+Z)">↩</button>
           <button class="copilot-btn-icon" id="copilot-btn-clear-chat" title="Làm mới khung chat (giữ nguyên cảnh 3D)">🧹</button>
-          <button class="copilot-btn-icon" id="copilot-btn-wake" title="Lệnh gọi tự khởi động (Alt+Shift+V): nói 'Copilot ơi...' hoặc 'Thầy ơi...'">🎧</button>
+          <button class="copilot-btn-icon" id="copilot-btn-wake" title="Bật/tắt Push-To-Talk Voice (Alt+Shift+V)">🎧</button>
           <button class="copilot-btn-icon" id="copilot-btn-settings" title="AI Model &amp; Behavior Settings">⚙️</button>
           <button class="copilot-btn-icon" id="copilot-btn-minimize" title="Minimize">_</button>
           <button class="copilot-btn-icon" id="copilot-btn-close" title="Close">✕</button>
@@ -1471,12 +1471,6 @@ export class AICopilot {
           </label>
         </div>
         <div class="settings-row">
-          <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
-            <input type="checkbox" id="settings-wake-listen" />
-            🎧 Lệnh gọi tự khởi động ("Copilot ơi..." / "Thầy ơi...")
-          </label>
-        </div>
-        <div class="settings-row">
           <label class="settings-label">Tốc độ hiệu ứng dựng hình</label>
           <select class="settings-select" id="settings-construction-speed">
             <option value="200">Chậm (Chi tiết)</option>
@@ -1606,13 +1600,10 @@ export class AICopilot {
     if (this.wakeBtn) {
       this.wakeBtn.addEventListener('click', () => {
         const coord = this._getVoiceCoordinator();
-        const enabled = coord.toggleWakeMode();
+        const active = coord.togglePtt();
         this._syncVoiceUI();
-        if (enabled) {
+        if (active) {
           this.show();
-          this._addBotMessage('🎧 Đã bật **Lệnh gọi tự khởi động**! Bạn có thể nói *"Copilot ơi, tạo ngôi nhà"* hoặc *"Thầy ơi, hướng dẫn làm bàn"* bất kỳ lúc nào.');
-        } else {
-          this._addBotMessage('🔇 Đã tắt chế độ chờ lệnh gọi tự động.');
         }
       });
     }
@@ -1811,10 +1802,10 @@ export class AICopilot {
 
   toggleVisibility(visible) {
     this.isVisible = visible !== undefined ? visible : !this.isVisible;
-    this.panel.classList.toggle('hidden', !this.isVisible);
-    this.fabBtn.style.display = this.isVisible ? 'none' : 'flex';
-    if (this.isVisible && typeof window !== 'undefined') {
-      this._getVoiceCoordinator().maybeAutoStartOnAssistantOpen?.(window);
+    this.panel?.classList?.toggle?.('hidden', !this.isVisible);
+    if (this.fabBtn?.style) this.fabBtn.style.display = this.isVisible ? 'none' : 'flex';
+    if (!this.isVisible) {
+      this.voiceCoordinator?.stopPtt?.();
     }
   }
 
@@ -1836,15 +1827,31 @@ export class AICopilot {
       onCopilotWakeOnly: () => {
         this.show();
         this._addBotMessage('👋 **Copilot đây!** Bạn muốn mình dựng mô hình gì hoặc sửa gì trong cảnh 3D?');
-        const tutor = typeof window !== 'undefined' ? window.stemTutor : null;
-        tutor?.speak?.('Copilot đang nghe, bạn muốn dựng mô hình gì nào?');
+      },
+      onCopilotCommand: async (decision) => {
+        const cmd = decision?.command;
+        if (this.textarea) this.textarea.value = '';
+        if (cmd === 'open_copilot') {
+          this.show();
+        } else if (cmd === 'close_copilot') {
+          this.hide();
+        } else if (cmd === 'stop_generation') {
+          this.stopGeneration();
+        } else if (cmd === 'undo_last') {
+          const res = await this.undoLastAgentTurn();
+          if (res?.ok) {
+            this._addBotMessage(`↩️ Đã hoàn tác ${res.undoneSteps} bước của lượt AI gần nhất.`);
+          } else if (res?.code === 'E_PERMISSION') {
+            this._addBotMessage('🔒 Đang ở chế độ chỉ đọc (`autoRunCode` tắt), không thể hoàn tác cảnh qua giọng nói.');
+          }
+        }
       },
       onCopilotQuery: async (decision) => {
         const prompt = String(decision?.query || '').trim();
         if (!prompt) return;
         this.show();
         this.isMinimized = false;
-        this.panel?.classList.remove('minimized');
+        this.panel?.classList?.remove?.('minimized');
         this._voicePromptActive = true;
         try {
           await this.sendPrompt(prompt);
@@ -1865,44 +1872,39 @@ export class AICopilot {
       });
     }
     this._syncVoiceUI(coord.getSnapshot());
-    if (typeof window !== 'undefined' && coord.wakeEnabled) {
-      coord.armAutoStartOnGesture(window);
-    }
     return coord.session;
   }
 
   _syncVoiceUI(snap = this._getVoiceCoordinator().getSnapshot()) {
     const directCopilot = snap.mode === 'copilot' && snap.isActive;
-    const wakeListening = snap.mode === 'wake' && snap.isActive;
-    const wakeArmed = Boolean(snap.wakeEnabled && snap.autoWakePendingGesture && !snap.isActive);
     this.isListening = directCopilot;
 
     if (this.micBtn) {
       this.micBtn.classList.toggle('listening', directCopilot);
       this.micBtn.title = directCopilot
-        ? 'Đang nghe lệnh Copilot (tự gửi sau khi ngưng nói) — Bấm để tắt'
-        : 'Ra lệnh bằng giọng nói (tự gửi khi ngưng nói)';
+        ? 'Đang nghe Push-To-Talk — Bấm để dừng'
+        : 'Nhấn để nói lệnh AI Copilot (Push-To-Talk)';
     }
     if (this.textarea) {
       if (!this._originalPlaceholder) {
         this._originalPlaceholder = this.textarea.placeholder;
       }
       this.textarea.placeholder = directCopilot
-        ? '🎙️ Đang nghe... nói yêu cầu 3D của bạn (sẽ tự gửi)!'
+        ? '🎙️ Đang nghe Push-To-Talk... nói yêu cầu 3D của bạn!'
         : this._originalPlaceholder;
     }
     if (this.wakeBtn) {
-      this.wakeBtn.style.color = wakeListening ? '#1dd1a1' : (wakeArmed ? '#54a0ff' : '');
-      this.wakeBtn.title = wakeListening
-        ? 'Đang chờ lệnh gọi "Copilot ơi" / "Thầy ơi" (Alt+Shift+V để tắt)'
-        : (wakeArmed ? 'Sẵn sàng tự bật nghe khi bạn chạm chuột/phím' : 'Bật Lệnh gọi tự khởi động (Alt+Shift+V)');
+      this.wakeBtn.style.color = directCopilot ? '#1dd1a1' : '';
+      this.wakeBtn.title = directCopilot
+        ? 'Đang nghe Push-To-Talk (Alt+Shift+V để tắt)'
+        : 'Bật/tắt Push-To-Talk Voice (Alt+Shift+V)';
     }
   }
 
   _toggleSpeechRecognition() {
     const coord = this._getVoiceCoordinator();
     coord.setLang(this.settings.voiceLang || 'vi-VN');
-    const started = coord.toggleDirectMode('copilot');
+    const started = coord.togglePtt();
     this._syncVoiceUI();
     if (!started && coord.session?.state === 'error') {
       this._addBotMessage('⚠️ Trình duyệt không hỗ trợ Web Speech API hoặc chưa cấp quyền micro. Hãy dùng Google Chrome / Microsoft Edge.');
@@ -1910,10 +1912,7 @@ export class AICopilot {
   }
 
   _stopSpeechRecognition() {
-    const coord = this._getVoiceCoordinator();
-    if (coord.mode === 'copilot') {
-      coord.stopAll({ persistWakeOff: false });
-    }
+    this.voiceCoordinator?.stopPtt?.();
     this._syncVoiceUI();
   }
 
@@ -1997,7 +1996,6 @@ export class AICopilot {
     const chkAutoRun = this.panel.querySelector('#settings-autorun');
     const chkVision = this.panel.querySelector('#settings-visual-critique');
     const chkHumanMode = this.panel.querySelector('#settings-human-mode');
-    const chkWakeListen = this.panel.querySelector('#settings-wake-listen');
     const chkFailover = this.panel.querySelector('#settings-allow-failover');
     const selSpeed = this.panel.querySelector('#settings-construction-speed');
     const inpByok = this.panel.querySelector('#settings-byok-key');
@@ -2013,7 +2011,6 @@ export class AICopilot {
     if (chkAutoRun) chkAutoRun.checked = this.settings.autoRunCode !== false;
     if (chkVision) chkVision.checked = this.settings.visualCritique !== false;
     if (chkHumanMode) chkHumanMode.checked = this.settings.humanConstructionMode !== false;
-    if (chkWakeListen) chkWakeListen.checked = Boolean(this._getVoiceCoordinator?.()?.wakeEnabled);
     if (chkFailover) chkFailover.checked = this.settings.allowAutoFailover === true;
     if (selSpeed) selSpeed.value = String(this.settings.constructionSpeed || 130);
     // NEVER prefill raw BYOK secret back into the modal input.
@@ -2072,7 +2069,6 @@ export class AICopilot {
     const chkAutoRun = this.panel.querySelector('#settings-autorun');
     const chkVision = this.panel.querySelector('#settings-visual-critique');
     const chkHumanMode = this.panel.querySelector('#settings-human-mode');
-    const chkWakeListen = this.panel.querySelector('#settings-wake-listen');
     const chkFailover = this.panel.querySelector('#settings-allow-failover');
     const selSpeed = this.panel.querySelector('#settings-construction-speed');
 
@@ -2092,15 +2088,6 @@ export class AICopilot {
     if (chkAutoRun) this.settings.autoRunCode = chkAutoRun.checked;
     if (chkVision) this.settings.visualCritique = chkVision.checked;
     if (chkHumanMode) this.settings.humanConstructionMode = chkHumanMode.checked;
-    if (chkWakeListen && typeof this._getVoiceCoordinator === 'function') {
-      const coord = this._getVoiceCoordinator();
-      if (chkWakeListen.checked && coord.mode !== 'wake') {
-        coord.startWakeMode({ persist: true, silentError: false });
-      } else if (!chkWakeListen.checked && coord.wakeEnabled) {
-        coord.stopAll({ persistWakeOff: true });
-      }
-      this._syncVoiceUI?.();
-    }
     if (selSpeed) this.settings.constructionSpeed = parseInt(selSpeed.value, 10) || 130;
 
     this._normalizeProviderAndModels();
@@ -2657,44 +2644,9 @@ export class AICopilot {
       return { ok: true, explanation: `Pinned skills: ${active.join(', ')}`, code: null };
     }
 
-    // 1. Kiểm tra lệnh gọi tự khởi động / điều hướng trợ lý qua chữ gõ ("Thầy ơi...", "Copilot ơi...", "tự chạy"...)
+    // 1. Nếu người dùng gõ câu lệnh tiền tố Copilot ("Copilot ơi") không kèm nội dung
     if (currentImages.length === 0) {
       const wakeDecision = routeVoiceUtterance(promptText, { requireWakeWord: true });
-      const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
-      if (wakeDecision.target === 'command' && tutorInst?._handleVoiceCommand) {
-        try {
-          await tutorInst._handleVoiceCommand(wakeDecision);
-          if (turn.isActive()) {
-            this._addBotMessage(`⚡ Đã thực thi lệnh điều khiển: **${wakeDecision.query || wakeDecision.command}**.`);
-          }
-          return turn.isActive()
-            ? { ok: true, explanation: wakeDecision.command, code: null }
-            : buildAbortedReturn();
-        } finally {
-          this._turnController.finishTurn(turn);
-        }
-      }
-      if (wakeDecision.target === 'stem') {
-        if (wakeDecision.wakeOnly && tutorInst?._onStemWakeOnly) {
-          tutorInst._onStemWakeOnly();
-          this._addBotMessage('🎓 Đã triệu hồi **Giáo viên AI 1-1**!');
-          this._turnController.finishTurn(turn);
-          return { ok: true, explanation: 'Đã mở Giáo viên AI 1-1', code: null };
-        }
-        if (tutorInst?.askAICoach && wakeDecision.query) {
-          try {
-            const coachRes = await tutorInst.askAICoach(wakeDecision.query, { speak: true });
-            if (turn.isActive()) {
-              this._addBotMessage(`🎓 Đã chuyển câu hỏi sang **Giáo viên AI 1-1** (${coachRes?.stepsCount || 1} bước tương tác).`);
-            }
-            return turn.isActive()
-              ? { ok: true, explanation: 'Đã mở hướng dẫn STEM 1-1', code: null, routedTo: 'stem' }
-              : buildAbortedReturn();
-          } finally {
-            this._turnController.finishTurn(turn);
-          }
-        }
-      }
       if (wakeDecision.target === 'copilot' && wakeDecision.wakeOnly) {
         this._addBotMessage('👋 **Copilot đây!** Hãy gõ hoặc nói yêu cầu dựng hình 3D của bạn.');
         this._turnController.finishTurn(turn);
@@ -2937,24 +2889,6 @@ export class AICopilot {
           return buildAbortedReturn();
         }
 
-        // Bảo đảm nếu người dùng hỏi "hướng dẫn / từng bước" mà AI trả code dựng khối mà quên gọi studio.tutor.guideSteps -> tự chạy walkthrough
-        const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
-        let launchedTutorWalkthrough = /studio\.tutor\.(?:guideSteps|command)/i.test(finalCode);
-        if (
-          tutorInst &&
-          !launchedTutorWalkthrough &&
-          /(hướng\s+dẫn|chỉ\s+(?:tôi|mình)|dạy\s+(?:tôi|mình)|từng\s+bước)/i.test(effectivePrompt)
-        ) {
-          const parsedFromExp = finalExplanation ? tutorInst._parseAICoachResponse?.(finalExplanation) : null;
-          if (parsedFromExp && Array.isArray(parsedFromExp.steps) && parsedFromExp.steps.length > 1) {
-            tutorInst.executeAICommand(parsedFromExp, { speak: true, autoAdvance: true, sourceBadge: 'Copilot 1:1' });
-            launchedTutorWalkthrough = true;
-          } else if (typeof tutorInst.askAICoach === 'function') {
-            tutorInst.askAICoach(effectivePrompt, { speak: true, autoAdvance: true });
-            launchedTutorWalkthrough = true;
-          }
-        }
-
         const step4Msg = executed
           ? '🎨 <b>Step 4/4</b>: Hoàn tất lưới, vật liệu PBR & đồng bộ Outliner!'
           : (executionStatus === 'not_executed'
@@ -2970,18 +2904,6 @@ export class AICopilot {
         this._hideThinking();
 
         this._addBotMessage(finalExplanation, finalCode);
-
-        // Nếu lệnh đến từ giọng nói và không có tutor walkthrough đang nói -> đọc tóm tắt ngắn
-        if (
-          this._voicePromptActive &&
-          !launchedTutorWalkthrough &&
-          tutorInst &&
-          !tutorInst.isAutoWalking &&
-          !tutorInst.guidedSequence?.length
-        ) {
-          const shortVoice = finalExplanation.replace(/```[\s\S]*?```/g, '').trim().slice(0, 160);
-          if (shortVoice) tutorInst.speak(shortVoice);
-        }
 
         if (executionStatus === 'not_executed' || executionStatus === 'executed' || executionStatus === 'repaired') {
           commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
@@ -3007,13 +2929,6 @@ export class AICopilot {
           return buildAbortedReturn();
         }
         this._hideThinking();
-        const tutorInst = typeof window !== 'undefined' ? window.stemTutor : null;
-        if (tutorInst && /(hướng\s+dẫn|chỉ\s+(?:tôi|mình)|dạy\s+(?:tôi|mình)|từng\s+bước)/i.test(effectivePrompt)) {
-          const parsedPlan = tutorInst._parseAICoachResponse?.(result.explanation);
-          if (parsedPlan) {
-            tutorInst.executeAICommand(parsedPlan, { speak: true, autoAdvance: true, sourceBadge: 'Copilot 1:1' });
-          }
-        }
         this._addBotMessage(result.explanation);
         commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
           text: result.explanation,
@@ -3064,27 +2979,7 @@ export class AICopilot {
         && err?.code !== 'E_NETWORK'
         && err?.code !== 'E_TIMEOUT';
 
-      // Fallback 1: Nếu là câu hỏi hướng dẫn -> tự động kích hoạt Giáo viên AI Nội bộ đa bước (không bao giờ chết ở 502)
-      const tutorInst = allowLocalFallback && typeof window !== 'undefined' ? window.stemTutor : null;
-      if (tutorInst && /(hướng\s+dẫn|chỉ\s+(?:tôi|mình)|dạy\s+(?:tôi|mình)|từng\s+bước|cách\s+làm)/i.test(effectivePrompt)) {
-        try {
-          const localCoach = tutorInst._buildSmartLocalModelingCoachPlan?.(effectivePrompt, { meshCount: 0, totalVertices: 0, activeMode: 'object' });
-          if (localCoach) {
-            await tutorInst.executeAICommand(localCoach, { speak: true, autoAdvance: true, sourceBadge: 'AI Coach Dự phòng' });
-            if (!turn.isActive()) {
-              if (turn.isCurrent()) this._hideThinking();
-              return buildAbortedReturn();
-            }
-            this._hideThinking();
-            this._addBotMessage(
-              `⚡ Cloud AI tạm bận (${err.message || 'timeout'}), mình đã tự kích hoạt **Giáo viên AI 1-1 Nội bộ** để hướng dẫn đầy đủ ${localCoach.steps?.length || 1} bước ngay trên màn hình!`
-            );
-            return { ok: true, fallback: 'stem-local', explanation: localCoach.title, code: null, executed: false, executionStatus: 'not_executed' };
-          }
-        } catch (_) {}
-      }
-
-      // Fallback 2: Nếu là yêu cầu dựng hình 3D (chỉ ở managed mode) -> chạy bộ dựng hình Procedural nội bộ
+      // Fallback: Nếu là yêu cầu dựng hình 3D (chỉ ở managed mode) -> chạy bộ dựng hình Procedural nội bộ
       const localPlan = allowLocalFallback ? this._buildLocalProceduralFallback(effectivePrompt) : null;
       if (localPlan && localPlan.code) {
         const allowLocalCodeExecution = turnPlan?.execPolicy
@@ -3398,6 +3293,7 @@ export class AICopilot {
   }
 
   stopGeneration() {
+    this.voiceCoordinator?.stopPtt?.();
     const prev = this._turnController.detachActive();
     const capturedAbort = this._activeAbortController;
     const capturedPlan = this._activeTurnPlan;
@@ -3810,8 +3706,13 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         modifiers: win?.modifiers || win?.Modifiers || null,
         simulationManager: win?.simulationManager || null,
         sculptMode: win?.sculptMode || null,
-        stemTutor: win?.stemTutor || null,
-        setViewportMode: (mode) => win?.stemTutor?._switchModeSafely?.(mode) || false,
+        setViewportMode: (mode) => {
+          const sel = typeof document !== 'undefined' ? document.getElementById('viewport-mode') : null;
+          if (!sel || !mode) return false;
+          sel.value = mode;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        },
         setEditSelectionMode: (mode) => win?.editMode?.setMode?.(mode) || false,
       });
       this._copilotRuntime = runtime;
@@ -3983,7 +3884,6 @@ Global \`studio\` & \`THREE\` inside isolated Worker (NO import/export, NO DOM/f
 - Edit Mode & Modifiers: studio.enterEditMode(mesh), studio.setEditSelectionMode('vertex'|'edge'|'face'), studio.selectFace(i), studio.selectEdge(i), extrude(d), inset(o), subdivide(), bevel(w), deleteSelection(), exitEditMode();
   studio.modifiers.add(type,params,mesh) / window.Modifiers.applyModifier(mesh, type, params) ['bevel','subdivision','solidify','displace','smooth','array','mirror','wireframe','decimate','screw','remesh','weld'], window.Modifiers.applyBoolean(a,b,'union'|'subtract'|'intersect').
 - Physics & Video: window.simulationManager?.setConfig(mesh,{body:'dynamic'|'fixed'|'kinematic',collider:'auto'|'box'|'sphere'|'cylinder'|'capsule'|'convex',mass,friction,restitution}), await studio.renderVideo({fps,durationSec,width,height,preset}).
-- 1-1 Tutor UI: await studio.tutor.guideSteps([{title,speech,pointAt,viewportMode,editSelectionMode,openPanel,demoCode},...],{speak:true,autoAdvance:true}) when user asks "hướng dẫn/dạy/từng bước".
 - THREE helpers: THREE.CatmullRomCurve3, TubeGeometry, LatheGeometry, Shape+ExtrudeGeometry. Always use studio.add*(...) (or scene.add inside code block) so objects sync to Scene/Outliner.
 
 === 4. ACTIVE SPECIALIST SKILLS ===

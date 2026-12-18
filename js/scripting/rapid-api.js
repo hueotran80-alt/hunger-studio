@@ -1210,14 +1210,6 @@ export class RapidStudio {
     return false;
   }
 
-  executeCommand(cmd = {}) {
-    const t = typeof window !== 'undefined' ? window.stemTutor : null;
-    if (cmd && typeof cmd === 'object' && t && typeof t.executeAICommand === 'function') {
-      return t.executeAICommand(cmd);
-    }
-    return false;
-  }
-
   /**
    * Add a Box / Cube mesh
    */
@@ -3888,33 +3880,60 @@ export class RapidStudio {
           if (e.data && e.data.size > 0) chunks.push(e.data);
         };
         let started = false;
+        let recorderError = null;
         recorder.onstart = () => { started = true; };
         const donePromise = new Promise((resolve, reject) => {
-          recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
+          recorder.onerror = (e) => {
+            recorderError = e.error || new Error('MediaRecorder error');
+            reject(recorderError);
+          };
           recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
         });
         donePromise.catch(() => {}); // May reject during startup, before the final await.
         recorder.start(100);
-        // Some browsers defer onstart until the first captured frame. Request it
-        // before advancing the scene clock. Repaint pixels without replaying onFrame.
-        const primeDeadline = performance.now() + 3000;
+        // Some browsers defer onstart until the first captured frame. Force a real
+        // backing-store pixel write BEFORE requestFrame() (without replaying onFrame
+        // or reading back glCanvas) and pump a compositor frame while engine is stopped.
+        const primeDeadline = performance.now() + 10000;
         const repaint = () => {
-          videoTrack?.requestFrame?.();
-          compCtx.save();
-          compCtx.globalCompositeOperation = 'copy';
-          compCtx.drawImage(compCanvas, 0, 0);
-          compCtx.restore();
+          try {
+            const snap = compCtx.getImageData(0, 0, width, height);
+            compCtx.putImageData(snap, 0, 0);
+          } catch (_) {
+            compCtx.save();
+            compCtx.globalCompositeOperation = 'copy';
+            compCtx.drawImage(compCanvas, 0, 0);
+            compCtx.restore();
+          }
+          try { videoTrack?.requestFrame?.(); } catch (_) {}
         };
+        const waitPrimeTick = () => new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const timer = setTimeout(finish, 24);
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              clearTimeout(timer);
+              finish();
+            });
+          }
+        });
         let nextPrime = 0;
         while (!started && recorder.state === 'recording') {
           checkAbort();
+          if (recorderError) throw recorderError;
           if (performance.now() >= primeDeadline) throw new Error('MediaRecorder failed to start capture');
           if (performance.now() >= nextPrime) {
             repaint();
-            nextPrime = performance.now() + 250;
+            nextPrime = performance.now() + 150;
           }
-          await new Promise((resolve) => setTimeout(resolve, 16));
+          await waitPrimeTick();
         }
+        if (recorderError) throw recorderError;
         const frameIntervalMs = Math.max(16, Math.round(1000 / safeFps));
         for (let i = 0; i < totalFrames; i++) {
           checkAbort();
@@ -3926,7 +3945,7 @@ export class RapidStudio {
           frameCount += 1;
           await new Promise((r) => setTimeout(r, frameIntervalMs));
         }
-        const flushDeadline = performance.now() + 2000;
+        const flushDeadline = performance.now() + 5000;
         while (chunks.length === 0 && recorder.state === 'recording' && performance.now() < flushDeadline && !signal?.aborted) {
           repaint();
           await new Promise((r) => setTimeout(r, 60));
@@ -4072,84 +4091,6 @@ export class RapidStudio {
   }
 
 
-
-  // ==========================================
-  // 1-ON-1 AI TUTOR & UI POINTER CONTROL API (studio.tutor.*)
-  // Allows user's AI Model (Gemini / OpenAI / Custom / Copilot / DSL)
-  // to directly fly the Tutor pointer icon, speak Vietnamese instructions,
-  // switch viewport modes, open panels, and grade 3D modeling tasks!
-  // ==========================================
-  get tutor() {
-    const getInstance = () => (typeof window !== 'undefined' ? (window.stemTutor || window.app?.stemTutor) : null);
-    return {
-      pointAt(selector, speechText = '', opts = {}) {
-        const t = getInstance();
-        if (!t) return null;
-        return t.moveToTarget(selector, {
-          openBubble: true,
-          speechText: speechText || opts.speechText || '',
-          title: opts.title,
-          stepBadge: opts.stepBadge || 'AI 1:1',
-          speak: opts.speak !== false && !!speechText
-        });
-      },
-      speak(text, opts = {}) {
-        const t = getInstance();
-        return t ? t.speak(text, opts) : null;
-      },
-      setRate(rate = 1.2) {
-        const t = getInstance();
-        return t ? t.setVoiceRate(rate) : rate;
-      },
-      command(cmd = {}) {
-        const t = getInstance();
-        if (!t) return null;
-        const normalized = (cmd && Array.isArray(cmd.steps) && cmd.steps.length > 1 && cmd.autoAdvance === false && !cmd.forcePause)
-          ? { ...cmd, autoAdvance: true }
-          : cmd;
-        return t.executeAICommand(normalized);
-      },
-      guideSteps(steps = [], opts = {}) {
-        const t = getInstance();
-        if (!t) return null;
-        const list = Array.isArray(steps) ? steps : [];
-        const normalizedOpts = (opts && typeof opts === 'object') ? { ...opts } : {};
-        if (list.length > 1 && !normalizedOpts.forcePause) {
-          normalizedOpts.autoAdvance = true;
-        }
-        if (normalizedOpts.speak === undefined) {
-          normalizedOpts.speak = true;
-        }
-        return t.guideSteps(list, normalizedOpts);
-      },
-      stop() {
-        const t = getInstance();
-        if (!t) return false;
-        t.stopWalkthrough?.({ stopVoice: true });
-        return true;
-      },
-      ask(question, opts = {}) {
-        const t = getInstance();
-        return t ? t.askAICoach(question, opts) : null;
-      },
-      startLesson(lessonIdOrNumber, opts = {}) {
-        const t = getInstance();
-        return t ? t.startLesson(lessonIdOrNumber, opts) : null;
-      },
-      nextStep(opts = {}) {
-        const t = getInstance();
-        return t ? t.nextStep(opts) : null;
-      },
-      grade(opts = {}) {
-        const t = getInstance();
-        return t ? t.gradeCurrentLesson(opts) : null;
-      },
-      demo(opts = {}) {
-        const t = getInstance();
-        return t ? t.runLessonDemo(opts) : null;
-      }
-    };
-  }
 
   // ==========================================
   // BLENDER BPY COMPATIBILITY LAYER

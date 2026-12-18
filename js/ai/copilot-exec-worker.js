@@ -330,7 +330,6 @@ class WorkerStudio {
   get scene() { return sceneFacade; }
   get camera() { return cameraMirror; }
   get engine() { return engineFacade; }
-  get tutor() { return tutorFacade; }
   get bpy() { return this._createBpy(); }
 
   init() { return this; }
@@ -1039,7 +1038,6 @@ class WorkerStudio {
   setEditSelectionMode(mode) { queueLive('studio.setEditSelectionMode', [mode]); editModeFacade.mode = mode; return true; }
   selectFace(index = 0) { return queueLive('studio.selectFace', [index], false); }
   selectEdge(index = 0) { return queueLive('studio.selectEdge', [index], false); }
-  executeCommand(command = {}) { return queueLive('studio.tutor.command', [command], false); }
   extrude(distance = 0.5) { return queueLive('studio.extrude', [distance]); }
   inset(offset = 0.25) { return queueLive('studio.inset', [offset]); }
   subdivide() { return queueLive('studio.subdivide', []); }
@@ -1201,7 +1199,6 @@ let sceneManagerFacade;
 let editModeFacade;
 let modifiersFacade;
 let simulationManagerFacade;
-let tutorFacade;
 let windowFacade;
 let documentFacade;
 let printFacade;
@@ -1286,20 +1283,6 @@ function buildFacades(initial) {
     setConfig(object, partial = {}) { queueLive('simulationManager.setConfig', [object, partial]); return partial; },
     ensureInit() { return queueLiveAsync('simulationManager.ensureInit', []); }
   });
-  tutorFacade = Object.freeze({
-    pointAt(selector, speechText = '', opts = {}) { return queueLive('studio.tutor.pointAt', [selector, speechText, opts], null); },
-    speak(text, opts = {}) { return queueLive('studio.tutor.speak', [text, opts], null); },
-    setRate(rate = 1.2) { return queueLive('studio.tutor.setRate', [rate], rate); },
-    command(cmd = {}) { return queueLiveAsync('studio.tutor.command', [cmd]); },
-    guideSteps(steps = [], opts = {}) { return queueLiveAsync('studio.tutor.guideSteps', [steps, opts]); },
-    stop() { return queueLive('studio.tutor.stop', [], false); },
-    ask(question, opts = {}) { return queueLiveAsync('studio.tutor.ask', [question, opts]); },
-    startLesson(lessonIdOrNumber, opts = {}) { return queueLiveAsync('studio.tutor.startLesson', [lessonIdOrNumber, opts]); },
-    nextStep(opts = {}) { return queueLiveAsync('studio.tutor.nextStep', [opts]); },
-    grade(opts = {}) { return queueLiveAsync('studio.tutor.grade', [opts]); },
-    demo(opts = {}) { return queueLiveAsync('studio.tutor.demo', [opts]); },
-    _switchModeSafely(mode) { return queueLive('setViewportMode', [mode], false); }
-  });
   printFacade = (...args) => log.log(...args);
   setViewportModeFacade = (mode) => queueLive('setViewportMode', [mode], false);
   setEditSelectionModeFacade = (mode) => queueLive('setEditSelectionMode', [mode], false);
@@ -1317,7 +1300,6 @@ function buildFacades(initial) {
     Modifiers: modifiersFacade,
     sculptMode: Object.freeze({ isActive: false, enter: () => queueLive('sculptMode.enter', []), exit: () => queueLive('sculptMode.exit', []) }),
     simulationManager: simulationManagerFacade,
-    stemTutor: tutorFacade,
     bpy: studio.bpy,
     print: printFacade,
     setViewportMode: setViewportModeFacade,
@@ -1395,14 +1377,14 @@ self.onmessage = async (event) => {
     const parameters = [
       'THREE', 'scene', 'studio', 'sceneManager', 'camera', 'renderer', 'OrbitControls',
       'window', 'document', 'engine', 'editMode', 'modifiers', 'Modifiers', 'sculptMode',
-      'simulationManager', 'stemTutor', 'bpy', 'print', 'setViewportMode', 'setEditSelectionMode',
+      'simulationManager', 'bpy', 'print', 'setViewportMode', 'setEditSelectionMode',
       'extrude', 'inset', 'subdivide', 'bevel', 'deleteSelection'
     ];
     const values = [
       THREE, sceneFacade, studio, sceneManagerFacade, cameraMirror, rendererFacade,
       function OrbitControls() { return controlsMirror; }, windowFacade, documentFacade,
       engineFacade, editModeFacade, modifiersFacade, modifiersFacade,
-      windowFacade.sculptMode, simulationManagerFacade, tutorFacade, studio.bpy,
+      windowFacade.sculptMode, simulationManagerFacade, studio.bpy,
       printFacade, setViewportModeFacade, setEditSelectionModeFacade,
       studio.extrude.bind(studio), studio.inset.bind(studio), studio.subdivide.bind(studio),
       studio.bevel.bind(studio), studio.deleteSelection.bind(studio)

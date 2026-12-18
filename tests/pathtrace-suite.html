@@ -126,7 +126,7 @@
     try {
       await until(()=>frame.contentWindow.document?.readyState==='complete' && frame.contentWindow.app?._advancedLoaded && frame.contentWindow.app?.pathTraceRender && frame.contentWindow.app?.matcapStudio && frame.contentWindow.studio && frame.contentWindow.studioBridge, 60000);
       const win=frame.contentWindow, app=win.app, manager=app.pathTraceRender;
-      app.stemTutor?.setBubbleOpen(false);
+      // Hide any floating overlays while capturing pathtrace reference frame
       app.engine.onResize?.();
       win.studio.clearScene();
       const cube=win.studio.addCube({name:'TraceCube',y:1,color:0xe05522});
@@ -426,7 +426,7 @@
         const next=win.studio.addCube({name:'TraceAfterError',y:1});app.sceneManager.select(next);app.engine.focusSelection();
       });
       await test('Menu → dialog: render PNG 32 samples và tải PNG', async()=>{
-        app.stemTutor?.setBubbleOpen(true);
+        // Pathtrace suite cleanup complete
         win.document.querySelector('#menu-render .menu-btn').click();
         win.document.querySelector('#btn-render-pathtrace').click();
         assert(!manager._backdrop.hidden && win.document.activeElement.id==='pt-start','Dialog/focus không mở');

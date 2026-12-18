@@ -536,19 +536,15 @@ await test('resolveLiveCommand binds `this` to direct parent object for nested c
     tag: 'MOD_OWNER',
     add(type) { return `${this.tag}:${type}`; },
   };
-  const tutorObj = {
-    tag: 'TUTOR_OWNER',
-    pointAt(sel) { return `${this.tag}:${sel}`; },
-  };
   const studioObj = {
     tag: 'STUDIO_ROOT',
     modifiers: modifiersObj,
-    tutor: tutorObj,
+    tutor: { pointAt: () => 'FORBIDDEN' },
     setShadingMode(mode) { return `${this.tag}:${mode}`; },
   };
   const ctx = { studio: studioObj };
   assert.equal(resolveLiveCommand('studio.modifiers.add', ctx)('bevel'), 'MOD_OWNER:bevel');
-  assert.equal(resolveLiveCommand('studio.tutor.pointAt', ctx)('#btn'), 'TUTOR_OWNER:#btn');
+  assert.throws(() => resolveLiveCommand('studio.tutor.pointAt', ctx), (e) => e?.code === 'E_PERMISSION', 'Removed studio.tutor.* command must be rejected');
   assert.equal(resolveLiveCommand('studio.setShadingMode', ctx)('solid'), 'STUDIO_ROOT:solid');
 });
 
