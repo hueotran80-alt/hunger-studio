@@ -91,6 +91,7 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
       STUDIO_BRIDGE_TOKEN: bindings.secret(),
       GEMINI_API_KEY: bindings.secret(),
       OPENAI_API_KEY: bindings.secret(),
+      ANTHROPIC_API_KEY: bindings.secret(),
       // Bind SENTRY_DSN & TELEMETRY_ADMIN_TOKEN in both staging and production so
       // deploys always preserve Sentry forwarding and fail-closed telemetry admin auth.
       SENTRY_DSN: bindings.secret(),
@@ -102,6 +103,7 @@ export default defineConfig(({ mode } = {} as { mode?: string }) => {
       AI_PROVIDER: bindings.text('gemini'),
       GEMINI_MODEL: bindings.text('gemini-3.5-flash-lite'),
       OPENAI_MODEL: bindings.text('gpt-4o-mini'),
+      ANTHROPIC_MODEL: bindings.text('claude-sonnet-4-6'),
       CUSTOM_API_ENDPOINT: bindings.text(''),
       CUSTOM_API_BOUND_ENDPOINT: bindings.text(''),
       CUSTOM_MODEL: bindings.text(''),

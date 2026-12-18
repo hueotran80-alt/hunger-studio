@@ -8,15 +8,31 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **18/12/2026 — Nghiệm thu lại Track 4.3.1C trên nhánh riêng từ `0c1fede`**. Đã đóng `AUD-HYG-01` sau [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4 tại `5ca8b01` trên [Draft PR #19](https://github.com/hueotran80-alt/hunger-studio/pull/19). Docker build sạch và runtime 17/17 PASS trên GitHub. Test video 3.9.2 chạy SwiftShader trên Linux và GPU thật ở local. Đã chặn dấu kết thúc có khoảng trắng, ẩn JSON tool dạng `name` và JSON vượt 64 KiB trong bản xem trước, xử lý khóa xuyên block trước khi lọc từng trường, cô lập callback cấu hình của ANT-12. Kiểm tra độc lập 42 điểm cắt × 5 dạng phản hồi × Local/Edge giảm từ 64 sai khác xuống 0/420.
+>
+> `REQUIRE_NO_SKIPS=1 npm run test:fast` PASS, 257/257 mutation (48 + 41 + 78 + 32 + 58), 16/16 probe C, 32/32 lượt theo chế độ. Chạy riêng `npm run test:track3:gpu` PASS, `npm run test:browser` 14/14 (206 checks), `test_track41_parity_e2e.mjs` 7/7, `npm run test:dist` 11/11, `test_track431a2_dist_worker_smoke.mjs` 3/3, Worker 19/19 và Python security 36/36 PASS. `docker build` dùng cache dependency và `verify_docker_runtime.mjs --skip-build` trên image mới PASS 17/17. Build không cache lỗi tải websockets qua pip. Chưa gọi API trả phí. PR riêng của C lấy nhánh `feat/track4-external-mcp` làm base.
+
+> **18/12/2026 — Lượt đầu 4.3.1C chưa đạt nghiệm thu** trên diff cục bộ từ `0c1fede`. Bộ C đạt 12/12 probe và phát hiện 38/38 mutation. Kiểm tra bổ sung bằng upstream giả và `sendPrompt` phát hiện khóa giả lọt qua khi ghép block, SSE nhiều dòng và JSON. Phản hồi Anthropic thiếu metadata hoặc có `stop_reason="stop"` vẫn chạy tool. Batch có thể thực thi một phần khi lệnh sau quá 6 tham số, bỏ qua ID trùng và đếm sai byte UTF-8. JSON tool trần lọt vào callback UI. Cần bổ sung regression và mutation trước khi tích hợp. CI nền chưa kiểm chứng diff này.
+
 > **Tích hợp ngày 17/12/2026** — [PR #18](https://github.com/hueotran80-alt/hunger-studio/pull/18) đã ghép vào nhánh #16 bằng `84201ba`. Cây mã trùng `a980f8f` đã qua [CI 4/4](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50022837096), gồm WebM, 206 kiểm tra trình duyệt và 11 kiểm tra dist. Giữ #16 ở Draft. Chưa merge vào main hay triển khai.
 > **Bản sửa PR #16 ngày 17/12/2026** — Giữ Draft. Đã tách sửa Director WebM, danh mục runtime/R2 và kiểm tra CI trước triển khai từ `cd02ae6`. Kết quả phía dưới ngày 14/12 là lịch sử. Cần kiểm định lại trên SHA tích hợp và giải quyết các điều kiện phân phối ở [quy trình phát hành](docs/RELEASE_AND_GIT_WORKFLOW.md).
 > `node tests/test_release_boundaries.mjs`, `node tests/test_cloudflare_worker.mjs`, `npm run build:cdn`, Docker runtime 17/17 và `actionlint` PASS local. Trên bản ghép thử với `68acc39`, 15/15 thay đổi cố ý làm hỏng điều kiện phát hành đã bị test phát hiện. Test WebM phát hiện thêm trường hợp bỏ chờ MediaRecorder.
 > `REQUIRE_NO_SKIPS=1 STUDIO_TRACK3_GPU=1 bash tests/run_all.sh` PASS ngày 17/12/2026 trên nền #16, exit 0, không skip. Trên bản ghép #17, chỉ chạy lại các nhóm Worker, phát hành, Director 3.9.2 và đồng bộ tài liệu. Cả hai lượt WebM có 4/3 frame ở ca trì hoãn 420 ms, báo đúng chế độ dự phòng. CI kiểm tra cả PR nhắm vào nhánh tính năng để tách bản sửa khỏi diff tích lũy. Chưa triển khai.
 
 
-- **Ngày cập nhật:** `17/12/2026`
+- **Ngày cập nhật:** `18/12/2026`
 - **Phiên bản:** `v0.9.0-beta.2`
-- **Giai đoạn hiện hành:** **Track 4.3.1B (SSE Framing, Error & Completion Integrity — đã triển khai từ `48c0782`, đã review độc lập và được duyệt đưa lên PR #17)** trên `feat/track4-external-mcp` (giữ nguyên `AUD-AGT-08/10/11/13/14` & `AUD-HYG-01` `[ ]` PARTIAL chờ Anthropic native ở `4.3.1C`).
+- **Giai đoạn hiện hành:** Track 4.3.1C đã nghiệm thu trên Draft PR #19, base là nhánh của #17. Chưa merge.
+- **Track 4.3.1C Checkpoint (`18/12/2026` — Draft PR #19):**
+  - `Last Verified SHA` — `5ca8b0153875a8fe92e2d4f206b290562717bd4d`.
+  - `Last Green CI` — [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4.
+  - `Pending Integration` — Diff Track `4.3.1C` trên nhánh riêng `feat/track431c-anthropic-bridged-sse`: `js/ai/{anthropic-adapter,sse-anthropic-events,bridge-stream-transport}.js` (3 module mới `<= 230L`), `js/ai/{ai-provider-catalog.json,provider-config.js,ai-request-policy.js,secret-stream-redactor.js,sse-stream-parser.js,agent-tool-bridge.js,ai-copilot.js}`, `server.py`, `cloudflare/{cloud-bff.js,worker.js}`, `cloudflare.config.ts`, bộ regression/mutation `4.3.1C` (`16` IDs / `32` modes, `15` groups / `55` mutations + `10` CLI + `7` self-checks), đăng ký `tests/run_all.sh`, nâng cấp `tests/test_track431a2_dist_worker_smoke.mjs` (Anthropic Worker + cross-event redaction + Chromium UI/BYOK/SSE/Logout), và di trú hợp đồng `4.3.0.1` (`SSE-PRV-05a/b/e`, `CHAT-SSE-02`), `RED-09b/d/e`, `PRV-CFG-19/20`, `M-A2-14a/03b/04b`.
+  - `Legacy Retirement` — Đã gỡ hàm `defaultTransport` cũ khỏi `js/ai/agent-tool-bridge.js` (thay bằng `js/ai/bridge-stream-transport.js`); giữ nguyên ma trận `AgentToolBridge`/`copilot-runtime`/`copilot-exec-worker`/`stemTutor`/`studio_generate_3d` tại `docs/track4/ARCHITECTURE_AND_ROADMAP.md`.
+  - `Deferred Scope` — Turn-Epoch abort/concurrency (`CHAT-CONC-01b/02`) ở `4.3.1D`, cap-scoped `readOnly` (`CHAT-ISO-02`) & `studio_generate_3d` `E_DISABLED` (`4.3.2`), Agent Vertical Slice + native tool calling (`4.3.3`), Legacy consolidation + Basic PTT (`4.3.4`), `4.4`–`4.6.1`, `4.7`–`4.13`, `Track 5–6`.
+  - `Activation Condition` — Giữ nhánh riêng cho C. Chỉ đóng `AUD-HYG-01` sau khi nghiệm thu và CI 4/4 PASS trên SHA mới.
+  - `Next Exact Action` — Giữ #19 ở Draft, chờ review trước khi tích hợp.
+  - **Sửa sau review độc lập Codex (`18/12/2026` — đóng 2 P0 + 2 P1):** (1) **P0 Redaction (`secret-stream-redactor.js` 499L, `server.py`, `cloud-bff.js`):** gom kênh text Anthropic toàn stream (`ant:text`) xuyên `content_block_start.text`, `text_delta` và nhiều block kế tiếp/xen `thinking`, đệm sự kiện `data:` nhiều dòng (thêm `re.DOTALL` trên Python) trong khi giữ xả tức thì `[DONE]` đơn dòng bảo toàn `M-B-02g/h`, và che xuyên `content[]` text blocks trong `_redact_json_value`/`redactJsonValue` trước lẫn sau chuẩn hóa JSON; (2) **P0 Strict Anthropic Completion (`anthropic-adapter.js`, `sse-anthropic-events.js`, `server.py`, `RED-09e`):** yêu cầu `type === 'message'` + `stop_reason` hợp lệ, chỉ ánh xạ `end_turn`/`stop_sequence` sang hoàn tất, từ chối `stop` kiểu OpenAI (`invalid_stop_reason`) và envelope thiếu; (3) **P1 Shared Batch/Executor Validation (`agent-tool-bridge.js`):** dùng chung `validateToolCallStatic` (tối đa `6` args, đo kích thước UTF-8 byte thật), từ chối trùng `id` trong batch trước lệnh 1 nhưng không suy diễn lặp theo `args` khi thiếu `id`; (4) **P1 UI Tool-JSON Filter (`agent-tool-bridge.js`):** thêm `createUiToolJsonFilter` chặn JSON tool trần hoặc xen văn bản chia nhỏ qua delta mà vẫn giữ nguyên prose/final/JSON thường.
+  - **Kết quả Neon trước lượt nghiệm thu cuối (`18/12/2026`):** `review.mjs` **100% PASS** (exit `0`, từ RED fail trên `blocks`/`start`/`multi`/`splitJSON`/`missing`/`invalidJSON`/`invalidSSE`/`bare`/`duplicate`/`badArity`/`utf8`); `ANT-13..16` RED `4 FAIL` → **`16/16 PASS`, `32/32` modes** (`unit=3, raw=6, bridged=8, local_py=7, edge_cf=7, ui=1`); toàn bộ **5 mutation gates (254/254 mutations KILLED):** `4.3.1C` (`15g/55m + 10 CLI + 7 self`, `104s`), `4.3.1B` (`9g/32m + 10 CLI + 6 self`, `59s`), `4.3.1A2` (`31g/78m + 10 CLI + 7 self`, `325s`), `4.3.1A1` (`14g/41m + 11 CLI + 4 self`, `22s`), `4.3.0.1` (`20g/48m + 10 CLI`, `14s`); `4.3.0.1` **`32 PASS / 3 EXPECTED_RED`** (`24/0` SSE, `8/3` Chat); legacy **`29 PASS / 5 EXPECTED_RED`**; Worker `19/19`, Python `61/61` + `16/16`, Bridge `25/25`, Wave3 `19/19`, WaveC `4/4`, `npm run test:dist` `11/11`, `test_track431a2_dist_worker_smoke.mjs` `3/3` (`0 pageErrors`). *(Lưu ý: `npm run test:browser` 14/14, `test_track41_parity_e2e.mjs` 7/7 và `REQUIRE_NO_SKIPS=1 npm run test:fast` đã PASS ngay trước đợt vá hẹp này nhưng chưa chạy lại toàn bộ vòng sau đợt vá cuối; `docker info` cục bộ vẫn `BLOCKED`.)*
 - **Track 4.3.1B Checkpoint (`17/12/2026` — bàn giao PR #17):**
   - `Last Verified SHA` — `48c07821c17378c6bcc6400588ec278e1c7d8080` (baseline A2 trước khi bàn giao B).
   - `Last Green CI` — [Actions #49967969008](https://github.com/hueotran80-alt/hunger-studio/actions/runs/49967969008) PASS 4/4 tại `48c0782` (mốc trước B).
@@ -79,15 +95,16 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 18/12/2026 — Đóng `AUD-HYG-01` sau nghiệm thu C trên #19. P1 mở giảm một, tổng số đã đóng tăng một.
 > 17/12/2026 — Tích hợp #18 vào #16 giữ nguyên bộ đếm của nhánh. Điều kiện phân phối và kiểm định tích hợp được theo dõi tại §0.
 
 
 Bàn giao 4.3.1B lên PR #17 ngày 17/12/2026 giữ nguyên bộ đếm. `AUD-HYG-01` vẫn PARTIAL đến 4.3.1C. Đối chiếu ngày 16/12/2026 cho Track 4.2.9H. Bổ sung kiểm chứng cho các mục đã đóng ở 4.2, giữ nguyên bộ đếm.
 - `AUDIT_TOTAL`: 87
 - `AUDIT_OPEN_P0`: 4
-- `AUDIT_OPEN_P1`: 16
+- `AUDIT_OPEN_P1`: 15
 - `AUDIT_OPEN_P2`: 7
-- `AUDIT_CLOSED`: 60
+- `AUDIT_CLOSED`: 61
 - `AUDIT_DISPOSITION_FIX`: 58
 - `AUDIT_DISPOSITION_REPLACE`: 21
 - `AUDIT_DISPOSITION_REMOVE`: 8
@@ -205,7 +222,7 @@ Bàn giao 4.3.1B lên PR #17 ngày 17/12/2026 giữ nguyên bộ đếm. `AUD-HY
 
 | ID | Mức | Chiến lược | Trạng thái | Vị trí (`file:line`) | Mô tả lỗi & Bằng chứng | Cách kiểm chứng / Đích thay thế |
 | --- | --- | --- | --- | --- | --- | --- |
-| `AUD-HYG-01` | P1 | FIX | [ ] | `js/ai/ai-provider-catalog.json`, `js/ai/provider-config.js`, `cloudflare.config.ts`, `cloudflare/cloud-bff.js`, `js/ai/ai-copilot.js`, `server.py` | **PARTIAL (`4.3.1A2`, `17/12/2026`):** Đã gỡ hoàn toàn reverse-proxy `motapis.com` & model không xác minh (`gpt-6-astra`, `claude-sonnet-5-5`, `deepseek-v4-flash`), thống nhất 1 nguồn catalog (`gemini` gồm `gemini-4-hydrogen` đã đối chiếu tài liệu chính thức OpenAI-compat ngày `17/12/2026`, `openai`, `custom` admin-only không BYOK). Còn mở chờ adapter **Anthropic native (`/v1/messages`)** ở `4.3.1C` (`anthropic` hiện bị chặn fail-closed `400 E_INVALID_ARG` qua `RED-09e`) | Đóng `[x]` sau khi hoàn tất Anthropic native ở `4.3.1C` (`RED-09e` xanh) và đạt CI 4/4 |
+| `AUD-HYG-01` | P1 | FIX | [x] | `js/ai/ai-provider-catalog.json`, `js/ai/provider-config.js`, `cloudflare.config.ts`, `cloudflare/cloud-bff.js`, `js/ai/ai-copilot.js`, `server.py` | Đã gỡ proxy cũ và model chưa xác minh, dùng chung catalog, tích hợp Anthropic native `/v1/messages` trên Local và Edge. Kiểm tra BYOK, JSON và SSE qua raw và bridge. | 18/12/2026 — `node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=baseline` PASS `RED-09e`, `REQUIRE_NO_SKIPS=1 npm run test:fast` PASS, [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4 tại `5ca8b01` |
 | `AUD-HYG-02` | P1 | FIX | [ ] | `PRIVACY.md:38`, `TERMS.md:39` (`scripts/test_user_journeys.py` & `studio-catalog.json` đã sửa) | Đã gỡ path `/Users/trantuan` trong `test_user_journeys.py` & rebuild `studio-catalog.json` (`11/12/2026`); còn email cá nhân trong `PRIVACY.md`/`TERMS.md` | Đổi sang email support/doanh nghiệp chính thức khi chốt domain support |
 | `AUD-HYG-03` | P1 | REMOVE | [x] | `assets/characters/`, `assets/environments/`, `models/`, `tests/*-suite.html` | ~504 MB GLB cá nhân/non-CC0 & `pose_landmarker_heavy.task` trong repo; test trỏ `Michelle.glb`/`Soldier.glb` | Đã đổi 100% fixture test sang `Mannequin_CC0.glb`/`Bot_CC0.glb`/`CesiumMan.glb`, xóa ~504 MB non-CC0 & rebuild `studio-catalog.json` (`11/12/2026`, `test_dist_production.mjs` 9/9 & `test_wave3_fixes.mjs` 19/19 PASS) |
 | `AUD-HYG-04` | P1 | REMOVE | [ ] | `js/education/` (đã xóa), `cloud/` (đã xóa), `hunyuan3d_engine.py` (đã xóa), `mocap_engine.py` (đã xóa), 379 unused exports | STEM Education (~8.000L) & backend Python trùng (~11.800L) đã xóa sạch (`11/12/2026`); còn dọn 379 unused JS exports | Tiếp tục xóa unused JS exports theo từng Track 1–5; đo lại LOC & bundle |

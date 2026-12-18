@@ -226,7 +226,7 @@ export async function executeAuthorizedAiFetch({
  * 429 explicit non-quota rate_limit). Bare 503, 502 Bad Gateway, 500, 504,
  * plain-text 429, and quota errors ALL fail closed.
  */
-export function classifyUpstreamHttpError(status, bodyText = '') {
+export function classifyUpstreamHttpError(status, bodyText = '', provider = '') {
   let parsed = null;
   try { parsed = JSON.parse(String(bodyText || '')); } catch (_) {}
   const hasErrObj = Boolean(parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object');
@@ -238,6 +238,7 @@ export function classifyUpstreamHttpError(status, bodyText = '') {
   const rawLower = String(bodyText || '').toLowerCase();
   const fields = [errType, errCode, errStatus].filter(Boolean);
   const statusStr = String(status);
+  const prov = String(provider || '').trim().toLowerCase();
 
   const isQuota = fields.some((f) => QUOTA_ERROR_CODES.has(f))
     || /insufficient_quota|quota|billing|credit|payment|plan limit/.test(errMsg || rawLower);
@@ -267,6 +268,7 @@ export function classifyUpstreamHttpError(status, bodyText = '') {
     const isStructuredRateLimit = hasErrObj && noConflict429 && (
       TRANSIENT_429_CODES.has(errType)
       || TRANSIENT_429_CODES.has(errCode)
+      || (prov === 'anthropic' && errType === 'rate_limit_error' && !errCode && !errStatus)
       || (errStatus === 'resource_exhausted' && /rate|rpm|tpm|limit|too many/.test(errMsg))
     );
     if (isStructuredRateLimit) {
@@ -293,6 +295,21 @@ export function classifyUpstreamHttpError(status, bodyText = '') {
       || TRANSIENT_503_CODES.has(errStatus)
     );
     if (isStructured503) {
+      return { status, outStatus: 502, code: 'E_PROVIDER_TRANSIENT', category: 'upstream_transient', canRotateKey: true, retryableSafe: true };
+    }
+    return { status, outStatus: 502, code: 'E_UPSTREAM_UNCERTAIN', category: 'upstream_uncertain', canRotateKey: false, retryableSafe: false };
+  }
+  if (status === 529 && prov === 'anthropic') {
+    if (isQuota) {
+      return { status, outStatus: 502, code: 'E_PROVIDER_QUOTA', category: 'provider_quota', canRotateKey: false, retryableSafe: false };
+    }
+    if (isAuth) {
+      return { status, outStatus: 502, code: 'E_PROVIDER_AUTH', category: 'auth', canRotateKey: false, retryableSafe: false };
+    }
+    if (isValidation) {
+      return { status, outStatus: 502, code: 'E_UPSTREAM_UNCERTAIN', category: 'upstream_uncertain', canRotateKey: false, retryableSafe: false };
+    }
+    if (hasErrObj && errType === 'overloaded_error' && !errCode && !errStatus) {
       return { status, outStatus: 502, code: 'E_PROVIDER_TRANSIENT', category: 'upstream_transient', canRotateKey: true, retryableSafe: true };
     }
     return { status, outStatus: 502, code: 'E_UPSTREAM_UNCERTAIN', category: 'upstream_uncertain', canRotateKey: false, retryableSafe: false };

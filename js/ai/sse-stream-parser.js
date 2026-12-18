@@ -13,6 +13,10 @@ import {
   utf8ByteLength,
   createSseFrameDecoder,
 } from './sse-frame-decoder.js';
+import {
+  isAnthropicEventPayload,
+  createAnthropicEventProcessor,
+} from './sse-anthropic-events.js';
 
 export const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
@@ -217,64 +221,36 @@ function normalizeChunkSource(streamOrReader, signal) {
 }
 
 function makeStreamError(message, code = 'E_STREAM_ERROR') {
-  return Object.assign(new Error(message), {
-    code,
-    category: 'upstream_stream_error',
-    retryableSafe: false,
-  });
+  return Object.assign(new Error(message), { code, category: 'upstream_stream_error', retryableSafe: false });
 }
 
 function extractEventError(rawData) {
   const text = String(rawData || '').trim();
-  if (text) {
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === 'object') {
-        const errField = parsed.error;
-        if (typeof errField === 'string' && errField.trim()) {
-          return makeStreamError(errField.trim(), parsed.code || 'E_STREAM_ERROR');
-        }
-        if (errField && typeof errField === 'object') {
-          const msg = errField.message || parsed.message || 'AI stream error';
-          const code = typeof errField.code === 'string' && errField.code ? errField.code : 'E_STREAM_ERROR';
-          return makeStreamError(msg, code);
-        }
-        if (typeof parsed.message === 'string' && parsed.message.trim()) {
-          return makeStreamError(parsed.message.trim(), parsed.code || 'E_STREAM_ERROR');
-        }
+  if (!text) return makeStreamError('AI stream error', 'E_STREAM_ERROR');
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      const errField = parsed.error;
+      if (typeof errField === 'string' && errField.trim()) return makeStreamError(errField.trim(), parsed.code || 'E_STREAM_ERROR');
+      if (errField && typeof errField === 'object') {
+        return makeStreamError(
+          errField.message || parsed.message || 'AI stream error',
+          typeof errField.code === 'string' && errField.code ? errField.code : 'E_STREAM_ERROR',
+        );
       }
-    } catch (_) {
-      // Non-JSON error event payload uses the raw text directly.
+      if (typeof parsed.message === 'string' && parsed.message.trim()) return makeStreamError(parsed.message.trim(), parsed.code || 'E_STREAM_ERROR');
     }
-    return makeStreamError(text, 'E_STREAM_ERROR');
-  }
-  return makeStreamError('AI stream error', 'E_STREAM_ERROR');
+  } catch (_) {}
+  return makeStreamError(text, 'E_STREAM_ERROR');
 }
 
-/**
- * Parse an OpenAI-compatible Server-Sent Events stream (`data: {...}\n\n`).
- *
- * Enforces WHATWG framing, strict JSON rejection, error precedence before
- * `[DONE]` and even when `choices` is present, explicit completion tracking,
- * byte-accurate limits, and zero post-abort token emission.
- */
 export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
   const {
-    onTextDelta,
-    onThinkingState,
-    onCodeProgress,
-    onModel,
-    onEvent,
-    signal,
-    maxLineBytes = DEFAULT_MAX_LINE_BYTES,
-    maxEventBytes = DEFAULT_MAX_EVENT_BYTES,
-    maxStreamBytes = DEFAULT_MAX_STREAM_BYTES,
-    maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+    onTextDelta, onThinkingState, onCodeProgress, onModel, onEvent, signal, protocol = 'auto',
+    maxLineBytes = DEFAULT_MAX_LINE_BYTES, maxEventBytes = DEFAULT_MAX_EVENT_BYTES,
+    maxStreamBytes = DEFAULT_MAX_STREAM_BYTES, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   } = handlers || {};
-
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
+  if (signal?.aborted) throw createAbortError();
 
   const source = normalizeChunkSource(streamOrReader, signal);
   const filter = createThinkingStreamFilter();
@@ -288,11 +264,59 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
   let invalidFinishReason = null;
   let finishConflict = false;
   let lastCodeLineCount = 0;
+  let activeProtocol = protocol === 'openai' || protocol === 'anthropic' ? protocol : null;
 
   const isEventAborted = () => Boolean(signal?.aborted);
   const assertNotAbortedInEvent = () => {
     if (isEventAborted()) throw createAbortError();
   };
+
+  const emitModel = (nextModel) => {
+    if (nextModel && nextModel !== model) {
+      model = nextModel;
+      onModel?.(model);
+      assertNotAbortedInEvent();
+    }
+  };
+
+  const applyTextToFilter = (textChunk) => {
+    if (rawOutputBytes > maxOutputBytes) {
+      throw Object.assign(
+        makeStreamError(`SSE output exceeded maximum ${maxOutputBytes} byte limit.`, 'E_SSE_OUTPUT_TOO_LARGE'),
+        { name: 'MaxBufferError' },
+      );
+    }
+    rawText += textChunk;
+    const filtered = filter.push(textChunk);
+    if (filtered.delta) cleanText += filtered.delta;
+    onThinkingState?.(filtered.inThink);
+    assertNotAbortedInEvent();
+    const codeAdvanced = filtered.codeLineCount > lastCodeLineCount;
+    lastCodeLineCount = Math.max(lastCodeLineCount, filtered.codeLineCount);
+    if (filtered.inCodeFence) {
+      if (filtered.explanationDelta) onTextDelta?.(filtered.explanationDelta);
+      assertNotAbortedInEvent();
+      onCodeProgress?.(filtered.codeLineCount);
+    } else {
+      if (codeAdvanced) onCodeProgress?.(filtered.codeLineCount);
+      assertNotAbortedInEvent();
+      if (filtered.explanationDelta) onTextDelta?.(filtered.explanationDelta);
+    }
+    assertNotAbortedInEvent();
+  };
+
+  const emitText = (textChunk) => {
+    rawOutputBytes += utf8ByteLength(textChunk);
+    applyTextToFilter(textChunk);
+  };
+
+  const anthropicProcessor = createAnthropicEventProcessor({
+    makeStreamError,
+    emitText,
+    onThinkingState,
+    onModel: emitModel,
+    assertNotAbortedInEvent,
+  });
 
   const handleEvent = (evt) => {
     assertNotAbortedInEvent();
@@ -301,7 +325,7 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
     onEvent?.(evt);
     assertNotAbortedInEvent();
 
-    // 1. event: error ALWAYS wins — even before [DONE] marker or empty payload.
+    // 1. event: error ALWAYS wins — even before [DONE]/message_stop or empty payload.
     if (evt.event === 'error') {
       throw extractEventError(evt.data);
     }
@@ -309,8 +333,12 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
     // 2. Standalone empty `data:` event produces 0 deltas and 0 errors.
     if (evt.data === '') return;
 
-    // 3. Dispatched `[DONE]` marker stops further reads; prior invalid finish_reason still wins.
+    // 3. Dispatched `[DONE]` marker is OpenAI-only; forbidden under locked Anthropic protocol.
     if (evt.data.trim() === '[DONE]') {
+      if (activeProtocol === 'anthropic') {
+        throw makeStreamError('OpenAI [DONE] marker is forbidden in Anthropic SSE stream.', 'E_SSE_PROTOCOL_MISMATCH');
+      }
+      activeProtocol = 'openai';
       sawDone = true;
       return;
     }
@@ -337,19 +365,32 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
       throw makeStreamError(msg, errCode);
     }
 
+    // 6. Protocol dispatch & strict lock (never mix OpenAI and Anthropic frames in one stream).
+    const looksAnthropic = isAnthropicEventPayload(evt, parsed);
+    if (activeProtocol === null) {
+      if (looksAnthropic) activeProtocol = 'anthropic';
+      else if ('choices' in parsed) activeProtocol = 'openai';
+    }
+    if (activeProtocol === 'anthropic') {
+      const out = anthropicProcessor.processEvent(evt, parsed);
+      if (out?.sawDone) sawDone = true;
+      return;
+    }
+    if (looksAnthropic) {
+      throw makeStreamError('Anthropic SSE event received in OpenAI stream.', 'E_SSE_PROTOCOL_MISMATCH');
+    }
+
     if (typeof parsed.model === 'string' && parsed.model.trim()) {
-      const nextModel = parsed.model.trim();
-      if (nextModel !== model) {
-        model = nextModel;
-        onModel?.(model);
-        assertNotAbortedInEvent();
-      }
+      emitModel(parsed.model.trim());
     }
 
     const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
     const rawFinish = choice?.finish_reason;
     if (seenFinishReason !== null && choice?.delta?.content) {
       throw makeStreamError('Unexpected content after finish_reason.', 'E_SSE_AFTER_FINISH');
+    }
+    if (rawFinish === 'tool_calls') {
+      throw makeStreamError('Native OpenAI tool_calls protocol is not supported in this release.', 'E_UNSUPPORTED_TOOL_PROTOCOL');
     }
     if (rawFinish != null) {
       const fr = typeof rawFinish === 'string' && rawFinish.trim() ? rawFinish : 'invalid';
@@ -364,6 +405,9 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
 
     const delta = choice?.delta;
     if (!delta || typeof delta !== 'object') return;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      throw makeStreamError('Native OpenAI tool_calls protocol is not supported in this release.', 'E_UNSUPPORTED_TOOL_PROTOCOL');
+    }
 
     const reasoning = typeof delta.reasoning_content === 'string'
       ? delta.reasoning_content
@@ -375,29 +419,7 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
 
     if (typeof delta.content === 'string' && delta.content.length > 0) {
       rawOutputBytes += utf8ByteLength(delta.content);
-      if (rawOutputBytes > maxOutputBytes) {
-        throw Object.assign(
-          makeStreamError(`SSE output exceeded maximum ${maxOutputBytes} byte limit.`, 'E_SSE_OUTPUT_TOO_LARGE'),
-          { name: 'MaxBufferError' },
-        );
-      }
-      rawText += delta.content;
-      const filtered = filter.push(delta.content);
-      if (filtered.delta) cleanText += filtered.delta;
-      onThinkingState?.(filtered.inThink);
-      assertNotAbortedInEvent();
-      const codeAdvanced = filtered.codeLineCount > lastCodeLineCount;
-      lastCodeLineCount = Math.max(lastCodeLineCount, filtered.codeLineCount);
-      if (filtered.inCodeFence) {
-        if (filtered.explanationDelta) onTextDelta?.(filtered.explanationDelta);
-        assertNotAbortedInEvent();
-        onCodeProgress?.(filtered.codeLineCount);
-      } else {
-        if (codeAdvanced) onCodeProgress?.(filtered.codeLineCount);
-        assertNotAbortedInEvent();
-        if (filtered.explanationDelta) onTextDelta?.(filtered.explanationDelta);
-      }
-      assertNotAbortedInEvent();
+      applyTextToFilter(delta.content);
     }
   };
 
@@ -411,31 +433,21 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
 
   try {
     for await (const chunk of source) {
-      if (signal?.aborted) {
-        source.cancel();
-        throw createAbortError();
-      }
+      if (signal?.aborted) { source.cancel(); throw createAbortError(); }
       frameDecoder.pushChunk(chunk);
-      if (signal?.aborted) {
-        source.cancel();
-        throw createAbortError();
-      }
+      if (signal?.aborted) { source.cancel(); throw createAbortError(); }
       if (sawDone) break;
     }
-
-    if (signal?.aborted) {
-      throw createAbortError();
-    }
-
+    if (signal?.aborted) throw createAbortError();
     const { hadPendingData } = sawDone ? { hadPendingData: false } : frameDecoder.finish();
-
     const flushed = filter.flush();
     if (flushed.delta) cleanText += flushed.delta;
-    if (flushed.explanationDelta && !signal?.aborted) {
-      onTextDelta?.(flushed.explanationDelta);
-    }
+    if (flushed.explanationDelta && !signal?.aborted) onTextDelta?.(flushed.explanationDelta);
     if (signal?.aborted) throw createAbortError();
 
+    if (activeProtocol === 'anthropic') {
+      return { rawText, cleanText, model, ...anthropicProcessor.getCompletion(hadPendingData) };
+    }
     const hasBadFinish = Boolean(invalidFinishReason || finishConflict);
     const hasCleanDone = sawDone && !hasBadFinish;
     const hasCleanStopAtEof = !sawDone && seenFinishReason === 'stop' && !hasBadFinish && !hadPendingData;
@@ -443,31 +455,13 @@ export async function parseOpenAiSseStream(streamOrReader, handlers = {}) {
     const truncated = Boolean(hasBadFinish || !completed);
     const completionReason = hasBadFinish
       ? (finishConflict ? 'finish_reason_conflict' : `finish_reason_${invalidFinishReason}`)
-      : (hasCleanDone
-          ? 'done'
-          : (hasCleanStopAtEof
-              ? 'finish_reason_stop'
-              : (hadPendingData ? 'eof_unterminated_event' : 'eof_missing_completion')));
-
-    return {
-      rawText,
-      cleanText,
-      model,
-      completed,
-      finishReason: invalidFinishReason || seenFinishReason,
-      completionReason,
-      truncated,
-    };
+      : (hasCleanDone ? 'done' : (hasCleanStopAtEof ? 'finish_reason_stop' : (hadPendingData ? 'eof_unterminated_event' : 'eof_missing_completion')));
+    return { rawText, cleanText, model, completed, finishReason: invalidFinishReason || seenFinishReason, completionReason, truncated };
   } catch (err) {
     source.cancel();
-    if (signal?.aborted || err?.name === 'AbortError') {
-      throw createAbortError();
-    }
+    if (signal?.aborted || err?.name === 'AbortError') throw createAbortError();
     throw err;
   }
 }
 
-export default {
-  createThinkingStreamFilter,
-  parseOpenAiSseStream,
-};
+export default { createThinkingStreamFilter, parseOpenAiSseStream };

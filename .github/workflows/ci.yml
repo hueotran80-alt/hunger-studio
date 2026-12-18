@@ -116,7 +116,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
-          REQUIRE_HARDWARE_GPU=1 node tests/test_track392_closeout.mjs
+          REQUIRE_NO_SKIPS=1 node tests/test_track392_closeout.mjs --swiftshader
           npm run test:browser
           npm run test:dist
           node tests/test_track431a2_dist_worker_smoke.mjs

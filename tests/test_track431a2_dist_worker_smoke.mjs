@@ -71,7 +71,8 @@ try {
   assert.equal(cfgText.includes('sk-bundled-sentinel-123456'), false, 'Bundled worker leaked secret in /api/config');
   const cfgJson = JSON.parse(cfgText);
   assert.equal(cfgJson.providers?.motapis, undefined);
-  assert.equal(cfgJson.providers?.anthropic?.available, false);
+  assert.equal(cfgJson.providers?.anthropic?.available, true);
+  assert.equal(cfgJson.providers?.anthropic?.serverKeysAvailable, false);
   assert.equal(cfgJson.providers?.openai?.available, true);
   const badResp = await bundled.fetch(new Request('https://hunger.example/api/ai/chat', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -91,8 +92,50 @@ try {
     assert.equal(redResp.status, 200);
     const redTxt = await redResp.text();
     assert.equal(redTxt.includes('sk-bundled-sentinel-123456'), false, 'Bundled worker leaked secret in 200 JSON');
+
+    // Verify bundled Worker native Anthropic /v1/messages + cross-event SSE secret redaction
+    const antSentinel = 'sk-ant-api03-BundledSmokeKey987654';
+    const envAnt = { ...env, ANTHROPIC_API_KEY: antSentinel };
+    const antCfg = await (await bundled.fetch(new Request('https://hunger.example/api/config'), envAnt)).json();
+    assert.equal(antCfg.providers?.anthropic?.available, true);
+    assert.equal(antCfg.providers?.anthropic?.serverKeysAvailable, true);
+    let antCall = null;
+    globalThis.fetch = async (u, init) => {
+      antCall = { url: String(u), headers: init?.headers || {}, body: JSON.parse(String(init?.body || '{}')) };
+      const enc = new TextEncoder();
+      const s = new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(enc.encode('event: message_start\ndata: {"type":"message_start","message":{"id":"m_smoke","model":"claude-sonnet-4-6"}}\n\n'));
+          ctrl.enqueue(enc.encode('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'));
+          ctrl.enqueue(enc.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Key: ' + antSentinel.slice(0, 7) } })}\n\n`));
+          ctrl.enqueue(enc.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: antSentinel.slice(7) + ' ok' } })}\n\n`));
+          ctrl.enqueue(enc.encode('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'));
+          ctrl.enqueue(enc.encode('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'));
+          ctrl.enqueue(enc.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+          ctrl.close();
+        },
+      });
+      return new Response(s, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+    };
+    const antResp = await bundled.fetch(new Request('https://hunger.example/api/ai/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'anthropic', model: 'claude-sonnet-4-6', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    }), envAnt);
+    assert.equal(antResp.status, 200);
+    const antRaw = await antResp.text();
+    assert.equal(antCall?.url, 'https://api.anthropic.com/v1/messages');
+    assert.equal(antCall?.headers['x-api-key'], antSentinel);
+    assert.equal(antCall?.headers['anthropic-version'], '2023-06-01');
+    assert.equal(antCall?.headers.Authorization, undefined);
+    assert.equal(antRaw.includes(antSentinel), false, 'Bundled worker leaked Anthropic secret in raw SSE');
+    assert.equal(antRaw.includes('BundledSmokeKey987654'), false, 'Bundled worker leaked Anthropic secret tail in raw SSE');
+    const decodedAnt = antRaw.split('\n').filter((l) => l.startsWith('data:')).map((l) => {
+      try { return JSON.parse(l.slice(5))?.delta?.text || ''; } catch (_) { return ''; }
+    }).join('');
+    assert.equal(decodedAnt.includes('BundledSmokeKey987654'), false, 'Bundled worker leaked Anthropic secret after cross-event join');
+    assert.ok(decodedAnt.includes('[REDACTED]'), 'Bundled worker must redact split Anthropic secret');
   } finally { globalThis.fetch = origFetch; }
-  console.log('ok   2. Bundled Cloudflare Worker (esbuild) config, deny & 200 redaction PASS');
+  console.log('ok   2. Bundled Cloudflare Worker (esbuild) config, deny, Anthropic SSE & cross-event redaction PASS');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
@@ -111,6 +154,8 @@ try {
   assert.equal(cfg.providers?.motapis, undefined);
   assert.equal(cfg.providers?.gemini?.available, true);
   assert.equal(cfg.providers?.openai?.available, true);
+  assert.equal(cfg.providers?.anthropic?.available, true);
+  assert.equal(cfg.providers?.anthropic?.serverKeysAvailable, false);
 
   browser = await launchCdpBrowser({ webgpu: false, prefix: 'wbs-a2-dist-smoke-' });
   await browser.navigate(`http://127.0.0.1:${port}/?studio=1`, 1500);
@@ -164,6 +209,50 @@ try {
     const ssKeysAfterLogout = Object.keys(sessionStorage).filter(k => k.startsWith('wbs_ai_byok_'));
     const byokAfterLogout = copilot._getByokKey('openai');
 
+    // Anthropic UI selection, session BYOK, live native Anthropic SSE streaming & logout revocation
+    const antSentinel = 'sk-ant-smoke-' + Math.random().toString(36).slice(2, 12);
+    copilot.openSettings();
+    const selAntModel = document.getElementById('settings-anthropic-model');
+    const grpAntModel = document.getElementById('group-anthropic-model');
+    selProv.value = 'anthropic';
+    selProv.dispatchEvent(new Event('change'));
+    const antGroupVisible = grpAntModel ? (grpAntModel.style.display !== 'none') : false;
+    selAntModel.value = 'claude-haiku-4-5-20251001';
+    inpByok.value = antSentinel;
+    btnSave.click();
+    const rawLsAnt = localStorage.getItem('blender_ai_copilot_settings') || '';
+    const lsAntParsed = JSON.parse(rawLsAnt);
+    const lsAntLeaked = rawLsAnt.includes(antSentinel);
+    const antByokSaved = copilot._getByokKey('anthropic') === antSentinel;
+
+    let antReqMeta = null;
+    const origFetchAnt = window.fetch;
+    window.fetch = function(u, init) {
+      if (String(u).includes('/api/ai/chat') || String(u).includes('/api/cloud/ai/chat')) {
+        antReqMeta = { body: JSON.parse(String(init?.body || '{}')), hasKey: Boolean(init?.headers?.['X-AI-Provider-Key']) };
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(enc.encode('event: message_start\\ndata: {"type":"message_start","message":{"id":"m_ui","model":"claude-haiku-4-5-20251001"}}\\n\\n'));
+            ctrl.enqueue(enc.encode('event: content_block_start\\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\\n\\n'));
+            ctrl.enqueue(enc.encode('event: content_block_delta\\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Anthropic UI SSE OK"}}\\n\\n'));
+            ctrl.enqueue(enc.encode('event: content_block_stop\\ndata: {"type":"content_block_stop","index":0}\\n\\n'));
+            ctrl.enqueue(enc.encode('event: message_delta\\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\\n\\n'));
+            ctrl.enqueue(enc.encode('event: message_stop\\ndata: {"type":"message_stop"}\\n\\n'));
+            ctrl.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } }));
+      }
+      return origFetchAnt.apply(this, arguments);
+    };
+    let antChatRes;
+    try { antChatRes = await copilot.sendPrompt('Giải thích ngắn về PBR'); }
+    finally { window.fetch = origFetchAnt; }
+    if (window.cloudClient && typeof window.cloudClient.logout === 'function') await window.cloudClient.logout();
+    else copilot.invalidateByokSession();
+    const antByokAfterLogout = copilot._getByokKey('anthropic');
+
     copilot.settings.provider = 'gemini';
     copilot.settings.geminiModel = 'gemma-4-31b-it';
     let aiFetchCount = 0;
@@ -184,6 +273,8 @@ try {
       provValues, defaultFailover, savedProvider: lsParsed.provider, savedOpenAiModel: lsParsed.openAiModel,
       lsContainsSentinel, ssKeysAfterSaveCount: ssKeysAfterSave.length, prefillAfterReopen, draftAfterSwitch,
       customDisabled, byokHiddenForCustom, ssKeysAfterLogoutCount: ssKeysAfterLogout.length, byokAfterLogout,
+      antGroupVisible, savedAntProvider: lsAntParsed.provider, savedAntModel: lsAntParsed.anthropicModel,
+      lsAntLeaked, antByokSaved, antReqMeta, antChatOk: antChatRes?.ok, antChatExpl: antChatRes?.explanation, antByokAfterLogout,
       visionOk: visionRes?.ok, visionFetchCount: aiFetchCount,
     };
   })()`);
@@ -191,6 +282,7 @@ try {
   assert.equal(res.provValues.some((p) => p.v === 'motapis'), false);
   assert.equal(res.provValues.find((p) => p.v === 'gemini')?.disabled, false);
   assert.equal(res.provValues.find((p) => p.v === 'openai')?.disabled, false);
+  assert.equal(res.provValues.find((p) => p.v === 'anthropic')?.disabled, false);
   assert.equal(res.defaultFailover, false);
   assert.equal(res.savedProvider, 'openai');
   assert.equal(res.savedOpenAiModel, 'gpt-4.1-mini');
@@ -202,6 +294,18 @@ try {
   assert.equal(res.byokHiddenForCustom, true);
   assert.equal(res.ssKeysAfterLogoutCount, 0);
   assert.equal(res.byokAfterLogout, '');
+  assert.equal(res.antGroupVisible, true);
+  assert.equal(res.savedAntProvider, 'anthropic');
+  assert.equal(res.savedAntModel, 'claude-haiku-4-5-20251001');
+  assert.equal(res.lsAntLeaked, false);
+  assert.equal(res.antByokSaved, true);
+  assert.equal(res.antReqMeta?.body?.provider, 'anthropic');
+  assert.equal(res.antReqMeta?.body?.model, 'claude-haiku-4-5-20251001');
+  assert.equal(res.antReqMeta?.body?.stream, true);
+  assert.equal(res.antReqMeta?.hasKey, true);
+  assert.equal(res.antChatOk, true);
+  assert.equal(res.antChatExpl, 'Anthropic UI SSE OK');
+  assert.equal(res.antByokAfterLogout, '');
   assert.equal(res.visionOk, false);
   assert.equal(res.visionFetchCount, 0);
   assert.equal(browser.pageErrors.length, 0, `pageErrors: ${browser.pageErrors.join('; ')}`);

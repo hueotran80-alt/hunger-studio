@@ -416,7 +416,10 @@ MAX_MODEL_ID_LEN = 128
 AI_PROVIDER_ENDPOINTS = {
     'openai': AI_PROVIDER_CATALOG['providers']['openai']['endpoint'],
     'gemini': AI_PROVIDER_CATALOG['providers']['gemini']['endpoint'],
+    'anthropic': AI_PROVIDER_CATALOG['providers']['anthropic']['endpoint'],
 }
+ANTHROPIC_API_VERSION = '2023-06-01'
+_ANTHROPIC_BASE64_IMAGE_RE = re.compile(r"^data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
 AI_FORBIDDEN_HOSTS = frozenset((
     '169.254.169.254', 'metadata.google.internal', 'metadata.goog', '100.100.100.200',
     'localhost', '127.0.0.1', '0.0.0.0', '::1',
@@ -505,7 +508,7 @@ _TRANSIENT_503_CODES = {
 }
 _ALLOWED_503_WRAPPER_TYPES = _TRANSIENT_503_CODES | {"server_error", "api_error"}
 _MAX_SSE_JSON_LINE_CHARS = 65536
-_SSE_DATA_LINE_RE = re.compile(r"^(data:[ \t]*)(.*)$")
+_SSE_DATA_LINE_RE = re.compile(r"^(data:[ \t]*)(.*)$", re.DOTALL)
 _JSON_ESCAPE_SCAN_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|/)")
 _MALFORMED_REDACTED_ENVELOPE = '{"error":{"code":"E_UPSTREAM_REDACTED","message":"[REDACTED]"}}'
 
@@ -530,6 +533,30 @@ def _redact_secrets(text, secrets=()):
     return out
 
 
+def _redact_content_text_blocks(blocks, secret_list, state=None):
+    carry = ""
+    last_blk = None
+    for blk in blocks:
+        if not isinstance(blk, dict) or blk.get("type") != "text" or not isinstance(blk.get("text"), str):
+            continue
+        last_blk = blk
+        combined = carry + blk["text"]
+        exact = _replace_exact_known_secrets(combined, secret_list)
+        hold = _compute_channel_tail_hold(exact, secret_list)
+        emit_end = max(0, len(exact) - hold)
+        emit = _redact_secrets(exact[:emit_end], secret_list) if emit_end > 0 else ""
+        carry = exact[emit_end:]
+        if emit != blk["text"]:
+            blk["text"] = emit
+            if state is not None:
+                state["changed"] = True
+    if carry and last_blk is not None:
+        safe = _redact_secrets(carry, secret_list)
+        last_blk["text"] += safe
+        if safe != carry and state is not None:
+            state["changed"] = True
+
+
 def _redact_json_value_tracked(value, secrets, state):
     if isinstance(value, str):
         safe = _redact_secrets(value, secrets)
@@ -541,6 +568,10 @@ def _redact_json_value_tracked(value, secrets, state):
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
+            # Match across original blocks before masking individual prefixes.
+            if k == "content" and isinstance(v, list) and len(v) > 1:
+                v = [dict(b) if isinstance(b, dict) and b.get("type") == "text" else b for b in v]
+                _redact_content_text_blocks(v, _normalize_secret_list(secrets), state)
             k_str = str(k)
             safe_k = _redact_secrets(k_str, secrets)
             if safe_k != k_str:
@@ -556,6 +587,8 @@ def _redact_json_value(value, secrets=()):
     if isinstance(value, list):
         return [_redact_json_value(item, secrets) for item in value]
     if isinstance(value, dict):
+        if isinstance(value.get("content"), list) and len(value["content"]) > 1:
+            return _redact_json_value_tracked(value, secrets, {"changed": False})
         return {_redact_secrets(str(k), secrets): _redact_json_value(v, secrets) for k, v in value.items()}
     return value
 
@@ -567,19 +600,222 @@ def _decode_json_escapes_for_scan(raw):
     return _JSON_ESCAPE_SCAN_RE.sub(_repl, str(raw or ""))
 
 
-def _redact_sse_data_line(line, secret_list):
+_CHANNEL_TAIL_PATTERN_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_-])(Bearer\s+[A-Za-z0-9._-]*|sk-[A-Za-z0-9._-]*|AIza[0-9A-Za-z_-]*|Bear(?:er)?|sk|AIz?)$",
+    re.IGNORECASE,
+)
+_MAX_REDACTOR_CHANNELS = 64
+
+
+def _replace_exact_known_secrets(text, secret_list):
+    out = str(text or "")
+    if not secret_list:
+        return out
+    for clean in sorted(secret_list, key=len, reverse=True):
+        if clean in out:
+            out = out.replace(clean, "[REDACTED]")
+    return out
+
+
+def _compute_channel_tail_hold(raw_text, secret_list):
+    hold = 0
+    for secret in secret_list:
+        max_check = min(len(raw_text), len(secret) - 1)
+        for length in range(max_check, hold, -1):
+            if raw_text.endswith(secret[:length]):
+                hold = length
+                break
+    m = _CHANNEL_TAIL_PATTERN_RE.search(raw_text)
+    if m and len(m.group(1)) > hold:
+        hold = len(m.group(1))
+    return hold
+
+
+class _SseChannelCarryRedactor:
+    def __init__(self, secret_list):
+        self.secret_list = secret_list
+        self.channels = {}
+        self.max_ant_idx = -1
+        self.open_ant_text_idx = None
+
+    def _process_delta(self, key, meta, raw_delta):
+        st = self.channels.get(key)
+        if st is None:
+            if len(self.channels) >= _MAX_REDACTOR_CHANNELS:
+                return True, "", False
+            st = {**meta, "carry": ""}
+            self.channels[key] = st
+        combined_delta = st["carry"] + raw_delta
+        if len(combined_delta) > _MAX_SSE_JSON_LINE_CHARS:
+            st["carry"] = ""
+            return True, "", False
+        exact = _replace_exact_known_secrets(combined_delta, self.secret_list)
+        hold = _compute_channel_tail_hold(exact, self.secret_list)
+        if hold >= 4096:
+            st["carry"] = ""
+            return True, "", False
+        emit_end = max(0, len(exact) - hold)
+        emit = _redact_secrets(exact[:emit_end], self.secret_list) if emit_end > 0 else ""
+        st["carry"] = exact[emit_end:]
+        return False, emit, (emit != raw_delta)
+
+    def _format_flushed(self, st, text):
+        if not text:
+            return ""
+        if st["proto"] == "anthropic_text":
+            if self.open_ant_text_idx is not None:
+                payload = json.dumps({"type": "content_block_delta", "index": self.open_ant_text_idx, "delta": {"type": "text_delta", "text": text}}, ensure_ascii=False, separators=(",", ":"))
+                return f"event: content_block_delta\ndata: {payload}\n\n"
+            self.max_ant_idx += 1
+            idx = self.max_ant_idx
+            p1 = json.dumps({"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": text}}, ensure_ascii=False, separators=(",", ":"))
+            p2 = json.dumps({"type": "content_block_stop", "index": idx}, ensure_ascii=False, separators=(",", ":"))
+            return f"event: content_block_start\ndata: {p1}\n\nevent: content_block_stop\ndata: {p2}\n\n"
+        if st["proto"] == "anthropic":
+            field = st["field"]
+            delta_obj = (
+                {"type": "text_delta", "text": text} if field == "text"
+                else ({"type": "thinking_delta", "thinking": text} if field == "thinking"
+                      else {"type": "input_json_delta", "partial_json": text})
+            )
+            payload = json.dumps({"type": "content_block_delta", "index": st["index"], "delta": delta_obj}, ensure_ascii=False, separators=(",", ":"))
+            return f"event: content_block_delta\ndata: {payload}\n\n"
+        if st["proto"] == "openai_tool":
+            payload = json.dumps({"choices": [{"index": st["index"], "delta": {"tool_calls": [{"index": st["tool_index"], "function": {"arguments": text}}]}}]}, ensure_ascii=False, separators=(",", ":"))
+            return f"data: {payload}\n\n"
+        payload = json.dumps({"choices": [{"index": st["index"], "delta": {st["field"]: text}}]}, ensure_ascii=False, separators=(",", ":"))
+        return f"data: {payload}\n\n"
+
+    def flush_matching(self, predicate=None):
+        parts = []
+        for st in self.channels.values():
+            if not st["carry"]:
+                continue
+            if predicate is not None and not predicate(st):
+                continue
+            safe = _redact_secrets(st["carry"], self.secret_list)
+            st["carry"] = ""
+            parts.append(self._format_flushed(st, safe))
+        return "".join(parts)
+
+    def apply_to_parsed(self, parsed, redacted, state):
+        if not isinstance(parsed, dict):
+            return "", False
+        ev_type = parsed.get("type")
+        if ev_type == "content_block_start" and isinstance(parsed.get("content_block"), dict):
+            idx = parsed.get("index") if isinstance(parsed.get("index"), int) else 0
+            if idx > self.max_ant_idx:
+                self.max_ant_idx = idx
+            blk = parsed["content_block"]
+            rblk = redacted.get("content_block") if isinstance(redacted, dict) else None
+            if blk.get("type") == "text":
+                self.open_ant_text_idx = idx
+                if isinstance(blk.get("text"), str) and blk["text"] and isinstance(rblk, dict):
+                    ov, emit, changed = self._process_delta("ant:text", {"proto": "anthropic_text"}, blk["text"])
+                    if ov:
+                        return "", True
+                    rblk["text"] = emit
+                    if changed:
+                        state["changed"] = True
+            return "", False
+        if ev_type == "content_block_delta" and isinstance(parsed.get("delta"), dict):
+            idx = parsed.get("index") if isinstance(parsed.get("index"), int) else 0
+            if idx > self.max_ant_idx:
+                self.max_ant_idx = idx
+            delta = parsed["delta"]
+            dt = delta.get("type")
+            field = "text" if dt == "text_delta" else ("thinking" if dt == "thinking_delta" else ("partial_json" if dt == "input_json_delta" else None))
+            if field and isinstance(delta.get(field), str):
+                key = "ant:text" if field == "text" else f"ant:{field}:{idx}"
+                meta = {"proto": "anthropic_text"} if field == "text" else {"proto": "anthropic", "index": idx, "field": field}
+                ov, emit, changed = self._process_delta(key, meta, delta[field])
+                if ov:
+                    return "", True
+                redacted["delta"][field] = emit
+                if changed:
+                    state["changed"] = True
+            return "", False
+        if ev_type == "content_block_stop":
+            idx = parsed.get("index") if isinstance(parsed.get("index"), int) else 0
+            if idx > self.max_ant_idx:
+                self.max_ant_idx = idx
+            if self.open_ant_text_idx == idx:
+                self.open_ant_text_idx = None
+            return self.flush_matching(lambda st: st["proto"] == "anthropic" and st["index"] == idx), False
+        if ev_type in ("message_delta", "message_stop", "error") or parsed.get("error"):
+            return self.flush_matching(None), False
+
+        choices = parsed.get("choices")
+        if isinstance(choices, list):
+            pre_parts = []
+            r_choices = redacted.get("choices") if isinstance(redacted, dict) else None
+            for i, ch in enumerate(choices):
+                if not isinstance(ch, dict):
+                    continue
+                rch = r_choices[i] if isinstance(r_choices, list) and i < len(r_choices) and isinstance(r_choices[i], dict) else None
+                idx = ch.get("index") if isinstance(ch.get("index"), int) else i
+                delta = ch.get("delta")
+                rdelta = rch.get("delta") if isinstance(rch, dict) else None
+                if isinstance(delta, dict) and isinstance(rdelta, dict):
+                    for field in ("content", "reasoning_content", "thinking"):
+                        if isinstance(delta.get(field), str):
+                            ov, emit, changed = self._process_delta(f"oai:{field}:{idx}", {"proto": "openai", "index": idx, "field": field}, delta[field])
+                            if ov:
+                                return "", True
+                            rdelta[field] = emit
+                            if changed:
+                                state["changed"] = True
+                    tcs = delta.get("tool_calls")
+                    rtcs = rdelta.get("tool_calls")
+                    if isinstance(tcs, list) and isinstance(rtcs, list):
+                        for j, tc in enumerate(tcs):
+                            if not isinstance(tc, dict) or j >= len(rtcs) or not isinstance(rtcs[j], dict):
+                                continue
+                            fn = tc.get("function")
+                            rfn = rtcs[j].get("function")
+                            t_idx = tc.get("index") if isinstance(tc.get("index"), int) else j
+                            if isinstance(fn, dict) and isinstance(rfn, dict) and isinstance(fn.get("arguments"), str):
+                                ov, emit, changed = self._process_delta(
+                                    f"oai:tool:{idx}:{t_idx}",
+                                    {"proto": "openai_tool", "index": idx, "tool_index": t_idx},
+                                    fn["arguments"],
+                                )
+                                if ov:
+                                    return "", True
+                                rfn["arguments"] = emit
+                                if changed:
+                                    state["changed"] = True
+                if ch.get("finish_reason") is not None:
+                    pre_parts.append(self.flush_matching(lambda st, _i=idx: st["proto"] in ("openai", "openai_tool") and st["index"] == _i))
+            return "".join(pre_parts), False
+        return "", False
+
+
+def _redact_sse_data_line(line, secret_list, channel_redactor=None, out_meta=None):
     match = _SSE_DATA_LINE_RE.match(line)
     if not match:
         return _redact_secrets(line, secret_list)
     prefix, payload = match.group(1), match.group(2)
     trimmed = payload.strip()
-    if not trimmed or trimmed == "[DONE]":
+    if not trimmed:
+        return line
+    if trimmed == "[DONE]":
+        if out_meta is not None and channel_redactor is not None:
+            out_meta["pre_flush"] = channel_redactor.flush_matching(None)
         return line
     if trimmed[0] in '{["':
         try:
             parsed = json.loads(payload)
             state = {"changed": False}
             redacted = _redact_json_value_tracked(parsed, secret_list, state)
+            if channel_redactor is not None:
+                pre_flush, ov = channel_redactor.apply_to_parsed(parsed, redacted, state)
+                if ov:
+                    if out_meta is not None:
+                        out_meta["overflowed"] = True
+                    return ""
+                if out_meta is not None and pre_flush:
+                    out_meta["pre_flush"] = pre_flush
             if state["changed"]:
                 return prefix + json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
             return _redact_secrets(line, secret_list)
@@ -626,17 +862,62 @@ def _find_next_sse_eol(text):
 
 def _iter_redacted_sse_chunks(resp, secrets=()):
     secret_list = _normalize_secret_list(secrets)
+    channel_redactor = _SseChannelCarryRedactor(secret_list)
     decoder = codecs.getincrementaldecoder("utf-8-sig")("replace")
     carry = ""
+    pending_event_line = ""
+    pending_data_lines = []
+    pending_data_chars = 0
     discarding_data = skip_lf = pending_done = raw_line_open = False
     read_chunk = getattr(resp, "read1", None) or resp.readline
 
     def overflow():
-        nonlocal pending_done
+        nonlocal pending_done, pending_event_line, pending_data_lines, pending_data_chars
         # A synthetic blank line must never complete an unterminated [DONE].
         lead = "event: error\n\n" if pending_done else "\r\n"
         pending_done = False
+        pending_event_line = ""
+        pending_data_lines = []
+        pending_data_chars = 0
         return f"{lead}{_OVERSIZED_DATA}\n\n".encode("utf-8")
+
+    def flush_pending_data(dispatch, blank_eol):
+        nonlocal pending_done, pending_event_line, pending_data_lines, pending_data_chars
+        out_chunks = []
+        if not pending_data_lines:
+            if dispatch and pending_event_line:
+                out_chunks.append(pending_event_line.encode("utf-8"))
+                pending_event_line = ""
+            if dispatch and blank_eol:
+                if not raw_line_open:
+                    pending_done = False
+                out_chunks.append(blank_eol.encode("utf-8"))
+            return out_chunks
+        first_prefix = pending_data_lines[0][0]
+        last_eol = pending_data_lines[-1][2]
+        joined = first_prefix + "\n".join(item[1] for item in pending_data_lines)
+        pending_data_lines = []
+        pending_data_chars = 0
+        meta = {"pre_flush": "", "overflowed": False}
+        safe = _redact_sse_data_line(joined, secret_list, channel_redactor, meta)
+        if meta["overflowed"]:
+            return [overflow()]
+        if meta["pre_flush"]:
+            out_chunks.append(meta["pre_flush"].encode("utf-8"))
+        if pending_event_line:
+            out_chunks.append(pending_event_line.encode("utf-8"))
+            pending_event_line = ""
+        if not dispatch and safe.startswith("data:") and ("[DONE]" in safe or '"message_stop"' in safe):
+            pending_done = True
+        if "\n" in safe and safe.startswith(first_prefix):
+            parts = safe[len(first_prefix):].split("\n")
+            out_chunks.append("".join(f"{first_prefix}{p}{last_eol}" for p in parts).encode("utf-8"))
+        else:
+            out_chunks.append((safe + last_eol).encode("utf-8"))
+        if dispatch and blank_eol:
+            pending_done = False
+            out_chunks.append(blank_eol.encode("utf-8"))
+        return out_chunks
 
     while True:
         try:
@@ -662,13 +943,37 @@ def _iter_redacted_sse_chunks(resp, secrets=()):
             if not discarding_data:
                 if line.startswith("data:") and len(line) > _MAX_SSE_JSON_LINE_CHARS:
                     yield overflow()
+                elif line.startswith("data:"):
+                    if pending_data_chars + len(line) > _MAX_SSE_JSON_LINE_CHARS:
+                        yield overflow()
+                    else:
+                        m = _SSE_DATA_LINE_RE.match(line)
+                        if not pending_data_lines and m.group(2).strip() == "[DONE]":
+                            pre = channel_redactor.flush_matching(None)
+                            if pre:
+                                yield pre.encode("utf-8")
+                            if pending_event_line:
+                                yield pending_event_line.encode("utf-8")
+                                pending_event_line = ""
+                            pending_done = True
+                            yield (line + eol).encode("utf-8")
+                        else:
+                            pending_data_lines.append((m.group(1), m.group(2), eol))
+                            pending_data_chars += len(line)
+                            if '"message_stop"' in m.group(2):
+                                pending_done = True
+                elif line == "":
+                    for c in flush_pending_data(True, eol):
+                        yield c
+                elif line.startswith("event:"):
+                    if pending_data_lines:
+                        for c in flush_pending_data(False, ""):
+                            yield c
+                    if pending_event_line:
+                        yield pending_event_line.encode("utf-8")
+                    pending_event_line = _redact_secrets(line, secret_list) + eol
                 else:
-                    safe = _redact_sse_data_line(line, secret_list)
-                    if not line and not raw_line_open:
-                        pending_done = False
-                    if safe.startswith("data:") and "[DONE]" in safe:
-                        pending_done = True
-                    yield (safe + eol).encode("utf-8")
+                    yield (_redact_secrets(line, secret_list) + eol).encode("utf-8")
             raw_line_open = False
             discarding_data = False
             eol_match = _find_next_sse_eol(combined)
@@ -677,7 +982,7 @@ def _iter_redacted_sse_chunks(resp, secrets=()):
             continue
         if discarding_data:
             continue
-        if combined.startswith("data:") or "data:".startswith(combined):
+        if combined.startswith("data:") or "data:".startswith(combined) or combined.startswith("event:") or "event:".startswith(combined):
             if len(combined) > _MAX_SSE_JSON_LINE_CHARS:
                 yield overflow()
                 discarding_data = True
@@ -685,6 +990,9 @@ def _iter_redacted_sse_chunks(resp, secrets=()):
             else:
                 carry = combined
             continue
+        if pending_event_line:
+            yield pending_event_line.encode("utf-8")
+            pending_event_line = ""
         hold = _compute_stream_tail_hold(combined, secret_list)
         emit_end = max(0, len(combined) - hold)
         if emit_end > 0:
@@ -694,14 +1002,28 @@ def _iter_redacted_sse_chunks(resp, secrets=()):
             yield safe_prefix.encode("utf-8")
         carry = combined[emit_end:]
     tail = carry + decoder.decode(b"", final=True)
-    if tail and not discarding_data:
-        if tail.startswith("data:") and len(tail) > _MAX_SSE_JSON_LINE_CHARS:
+    if tail and not discarding_data and tail.startswith("data:"):
+        if len(tail) > _MAX_SSE_JSON_LINE_CHARS or pending_data_chars + len(tail) > _MAX_SSE_JSON_LINE_CHARS:
             yield overflow()
+            discarding_data = True
         else:
-            yield _redact_sse_data_line(tail, secret_list).encode("utf-8")
+            m = _SSE_DATA_LINE_RE.match(tail)
+            pending_data_lines.append((m.group(1), m.group(2), ""))
+            pending_data_chars += len(tail)
+    if pending_data_lines:
+        for c in flush_pending_data(False, ""):
+            yield c
+    remaining = channel_redactor.flush_matching(None)
+    if remaining:
+        yield remaining.encode("utf-8")
+    if pending_event_line:
+        yield pending_event_line.encode("utf-8")
+        pending_event_line = ""
+    if tail and not discarding_data and not tail.startswith("data:"):
+        yield _redact_secrets(tail, secret_list).encode("utf-8")
 
 
-def _classify_upstream_http_error(status, body_text=""):
+def _classify_upstream_http_error(status, body_text="", provider=""):
     parsed = None
     try:
         parsed = json.loads(str(body_text or ""))
@@ -717,6 +1039,7 @@ def _classify_upstream_http_error(status, body_text=""):
     raw_lower = str(body_text or "").lower()
     fields = [f for f in (err_type, err_code, err_status) if f]
     status_str = str(status)
+    prov = str(provider or "").strip().lower()
 
     is_quota = (
         any(f in _QUOTA_ERROR_CODES for f in fields)
@@ -747,6 +1070,7 @@ def _classify_upstream_http_error(status, body_text=""):
         is_structured_rate = has_err_obj and no_conflict_429 and (
             err_type in _TRANSIENT_429_CODES
             or err_code in _TRANSIENT_429_CODES
+            or (prov == "anthropic" and err_type == "rate_limit_error" and not err_code and not err_status)
             or (err_status == "resource_exhausted" and any(w in err_msg for w in ("rate", "rpm", "tpm", "limit", "too many")))
         )
         if is_structured_rate:
@@ -770,6 +1094,16 @@ def _classify_upstream_http_error(status, body_text=""):
             or err_status in _TRANSIENT_503_CODES
         )
         if is_structured_503:
+            return {"status": status, "out_status": 502, "code": "E_PROVIDER_TRANSIENT", "category": "upstream_transient", "can_rotate": True, "retryable_safe": True}
+        return {"status": status, "out_status": 502, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+    if status == 529 and prov == "anthropic":
+        if is_quota:
+            return {"status": status, "out_status": 502, "code": "E_PROVIDER_QUOTA", "category": "provider_quota", "can_rotate": False, "retryable_safe": False}
+        if is_auth:
+            return {"status": status, "out_status": 502, "code": "E_PROVIDER_AUTH", "category": "auth", "can_rotate": False, "retryable_safe": False}
+        if is_validation:
+            return {"status": status, "out_status": 502, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
+        if has_err_obj and err_type == "overloaded_error" and not err_code and not err_status:
             return {"status": status, "out_status": 502, "code": "E_PROVIDER_TRANSIENT", "category": "upstream_transient", "can_rotate": True, "retryable_safe": True}
         return {"status": status, "out_status": 502, "code": "E_UPSTREAM_UNCERTAIN", "category": "upstream_uncertain", "can_rotate": False, "retryable_safe": False}
     if status >= 500:
@@ -886,10 +1220,11 @@ class StudioBridgeHub:
         env_custom_vision = _parse_model_list(os.environ.get("CUSTOM_VISION_MODELS", "")) if env_custom_ep else []
         env_gemini_keys = _parse_key_pool(os.environ.get("GEMINI_API_KEYS", ""), os.environ.get("GEMINI_API_KEY", ""))
         env_openai_keys = _parse_key_pool(os.environ.get("OPENAI_API_KEYS", ""), os.environ.get("OPENAI_API_KEY", ""))
+        env_anthropic_keys = _parse_key_pool(os.environ.get("ANTHROPIC_API_KEYS", ""), os.environ.get("ANTHROPIC_API_KEY", ""))
         raw_env_provider = str(os.environ.get("AI_PROVIDER", "")).strip().lower()
-        default_provider = raw_env_provider if raw_env_provider in ("gemini", "openai") else (
+        default_provider = raw_env_provider if raw_env_provider in ("gemini", "openai", "anthropic") else (
             "custom" if (raw_env_provider == "custom" and env_custom_ep and env_custom_keys and env_custom_models) else (
-                "gemini" if env_gemini_keys else ("openai" if env_openai_keys else ("custom" if (env_custom_ep and env_custom_keys and env_custom_models) else "gemini"))
+                "gemini" if env_gemini_keys else ("openai" if env_openai_keys else ("anthropic" if env_anthropic_keys else ("custom" if (env_custom_ep and env_custom_keys and env_custom_models) else "gemini")))
             )
         )
         self.config = {
@@ -899,6 +1234,9 @@ class StudioBridgeHub:
             "openAiKey": env_openai_keys[0] if env_openai_keys else "",
             "openAiKeys": env_openai_keys,
             "openAiModel": os.environ.get("OPENAI_MODEL", AI_PROVIDER_CATALOG["providers"]["openai"]["defaultModel"]),
+            "anthropicKey": env_anthropic_keys[0] if env_anthropic_keys else "",
+            "anthropicKeys": env_anthropic_keys,
+            "anthropicModel": os.environ.get("ANTHROPIC_MODEL", AI_PROVIDER_CATALOG["providers"]["anthropic"]["defaultModel"]),
             "customEndpoint": env_custom_ep or "",
             "customBoundEndpoint": env_custom_ep if env_custom_keys else "",
             "customApiKeys": env_custom_keys,
@@ -910,8 +1248,8 @@ class StudioBridgeHub:
         self._deprioritized_keys = set()
         self._reload_config_if_changed(force=True)
         cur_p = str(self.config.get("provider") or "").strip().lower()
-        if cur_p not in ("gemini", "openai", "custom"):
-            self.config["provider"] = "gemini" if self.get_provider_keys("gemini") else ("openai" if self.get_provider_keys("openai") else "gemini")
+        if cur_p not in ("gemini", "openai", "anthropic", "custom"):
+            self.config["provider"] = "gemini" if self.get_provider_keys("gemini") else ("openai" if self.get_provider_keys("openai") else ("anthropic" if self.get_provider_keys("anthropic") else "gemini"))
 
     def _reload_config_if_changed(self, force=False):
         with self._config_lock:
@@ -933,7 +1271,7 @@ class StudioBridgeHub:
                         sanitized.pop("customEndpoint", None)
                         sanitized.pop("customBoundEndpoint", None)
                         sanitized.pop("customApiKeys", None)
-                    if str(sanitized.get("provider") or "").strip().lower() not in ("gemini", "openai", "custom"):
+                    if str(sanitized.get("provider") or "").strip().lower() not in ("gemini", "openai", "anthropic", "custom"):
                         sanitized.pop("provider", None)
                     # Env vars take precedence over ai_config.json for server-managed credentials/endpoints.
                     if os.environ.get("CUSTOM_API_ENDPOINT"):
@@ -945,6 +1283,9 @@ class StudioBridgeHub:
                     if os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY"):
                         sanitized.pop("geminiKey", None)
                         sanitized.pop("geminiKeys", None)
+                    if os.environ.get("ANTHROPIC_API_KEYS") or os.environ.get("ANTHROPIC_API_KEY"):
+                        sanitized.pop("anthropicKey", None)
+                        sanitized.pop("anthropicKeys", None)
                     self.config.update(sanitized)
                 self._config_file_stat = sig
             except Exception as e:
@@ -1042,6 +1383,8 @@ class StudioBridgeHub:
                 return _parse_key_pool(self.config.get("geminiKeys"), self.config.get("geminiKey"))
             if p == "openai":
                 return _parse_key_pool(self.config.get("openAiKeys"), self.config.get("openAiKey"))
+            if p == "anthropic":
+                return _parse_key_pool(self.config.get("anthropicKeys"), self.config.get("anthropicKey"))
             if p == "custom":
                 ep = _validate_custom_endpoint_url(self.config.get("customEndpoint"))
                 bound = _validate_custom_endpoint_url(self.config.get("customBoundEndpoint"))
@@ -1603,20 +1946,26 @@ def public_config(cfg=None):
     custom = _resolve_custom_runtime_config(cfg)
     gemini_keys = _parse_key_pool(cfg.get("geminiKeys"), cfg.get("geminiKey"))
     openai_keys = _parse_key_pool(cfg.get("openAiKeys"), cfg.get("openAiKey"))
+    anthropic_keys = _parse_key_pool(cfg.get("anthropicKeys"), cfg.get("anthropicKey"))
     gemini_entry = AI_PROVIDER_CATALOG["providers"]["gemini"]
     openai_entry = AI_PROVIDER_CATALOG["providers"]["openai"]
+    anthropic_entry = AI_PROVIDER_CATALOG["providers"]["anthropic"]
     gemini_ids = {m["id"] for m in gemini_entry["models"]}
     openai_ids = {m["id"] for m in openai_entry["models"]}
+    anthropic_ids = {m["id"] for m in anthropic_entry["models"]}
     gemini_model = cfg.get("geminiModel") if cfg.get("geminiModel") in gemini_ids else gemini_entry["defaultModel"]
     openai_model = cfg.get("openAiModel") if cfg.get("openAiModel") in openai_ids else openai_entry["defaultModel"]
+    anthropic_model = cfg.get("anthropicModel") if cfg.get("anthropicModel") in anthropic_ids else anthropic_entry["defaultModel"]
 
     raw_p = str(cfg.get("provider") or "").strip().lower()
-    if raw_p in ("gemini", "openai") or (raw_p == "custom" and custom["available"]):
+    if raw_p in ("gemini", "openai", "anthropic") or (raw_p == "custom" and custom["available"]):
         provider = raw_p
     elif gemini_keys:
         provider = "gemini"
     elif openai_keys:
         provider = "openai"
+    elif anthropic_keys:
+        provider = "anthropic"
     elif custom["available"]:
         provider = "custom"
     else:
@@ -1626,9 +1975,11 @@ def public_config(cfg=None):
         "provider": provider,
         "geminiModel": gemini_model,
         "openAiModel": openai_model,
+        "anthropicModel": anthropic_model,
         "customModel": custom["defaultModel"],
         "geminiConfigured": bool(gemini_keys),
         "openAiConfigured": bool(openai_keys),
+        "anthropicConfigured": bool(anthropic_keys),
         "customConfigured": custom["available"],
         "providers": {
             "gemini": {
@@ -1656,12 +2007,12 @@ def public_config(cfg=None):
                 "models": custom["models"],
             },
             "anthropic": {
-                "displayName": AI_PROVIDER_CATALOG["providers"]["anthropic"]["displayName"],
-                "available": False,
-                "byokAllowed": False,
-                "serverKeysAvailable": False,
-                "defaultModel": "",
-                "models": [],
+                "displayName": anthropic_entry["displayName"],
+                "available": bool(anthropic_entry.get("available")),
+                "byokAllowed": bool(anthropic_entry.get("byokAllowed")),
+                "serverKeysAvailable": bool(anthropic_keys),
+                "defaultModel": anthropic_model,
+                "models": anthropic_entry["models"],
             },
         },
     }
@@ -1675,13 +2026,15 @@ def _ai_endpoint_for(provider):
         return AI_PROVIDER_ENDPOINTS["openai"], bridge_hub.get_provider_keys("openai"), pub["openAiModel"]
     if provider == "gemini":
         return AI_PROVIDER_ENDPOINTS["gemini"], bridge_hub.get_provider_keys("gemini"), pub["geminiModel"]
+    if provider == "anthropic":
+        return AI_PROVIDER_ENDPOINTS["anthropic"], bridge_hub.get_provider_keys("anthropic"), pub["anthropicModel"]
     if provider == "custom":
         custom = _resolve_custom_runtime_config(cfg)
         return custom["endpoint"] or "", custom["keys"], custom["defaultModel"]
     return "", [], ""
 
 
-def _validated_ai_url(base):
+def _validated_ai_url(base, provider=""):
     try:
         parsed = urlsplit(base if "://" in base else "https://" + base)
     except ValueError:
@@ -1694,10 +2047,124 @@ def _validated_ai_url(base):
     if _is_forbidden_ai_host(host):
         raise AgentRequestError('E_PERMISSION', 'Configured AI endpoint host is not allowed.', 403)
     path = parsed.path.rstrip('/')
-    if not path.endswith('/chat/completions'):
+    if provider == "anthropic":
+        if not path.endswith('/v1/messages'):
+            path += '/v1/messages'
+    elif not path.endswith('/chat/completions'):
         path += '/chat/completions'
     port = f":{parsed.port}" if parsed.port else ""
     return f"https://{host}{port}{path}"
+
+
+def _build_anthropic_messages_payload(model, messages, temperature, max_tokens, stream=False):
+    system_parts = []
+    out_messages = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "system":
+            if isinstance(content, str):
+                if content.strip():
+                    system_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        if part["text"].strip():
+                            system_parts.append(part["text"])
+                    else:
+                        raise AgentRequestError('E_INVALID_ARG', 'Anthropic system prompt only accepts text parts.', 400)
+            else:
+                raise AgentRequestError('E_INVALID_ARG', 'Invalid Anthropic system prompt.', 400)
+            continue
+        if role not in ("user", "assistant"):
+            raise AgentRequestError('E_INVALID_ARG', f"Unsupported Anthropic role '{role}'.", 400)
+        blocks = []
+        if isinstance(content, str):
+            blocks.append({"type": "text", "text": content})
+        elif isinstance(content, list) and content:
+            for part in content:
+                if not isinstance(part, dict):
+                    raise AgentRequestError('E_INVALID_ARG', 'Invalid Anthropic content block.', 400)
+                if part.get("type") == "text":
+                    if not isinstance(part.get("text"), str):
+                        raise AgentRequestError('E_INVALID_ARG', 'Anthropic text block must be string.', 400)
+                    blocks.append({"type": "text", "text": part["text"]})
+                elif part.get("type") == "image_url" or part.get("image_url"):
+                    img = part.get("image_url")
+                    raw_url = img if isinstance(img, str) else (img.get("url") if isinstance(img, dict) else "")
+                    m = _ANTHROPIC_BASE64_IMAGE_RE.match(str(raw_url or "").strip())
+                    if not m:
+                        raise AgentRequestError('E_INVALID_ARG', 'Anthropic only accepts base64 data URI images (png/jpeg/gif/webp); remote URLs are rejected.', 400)
+                    clean_b64 = re.sub(r"\s+", "", m.group(2))
+                    if not clean_b64 or len(clean_b64) % 4 == 1:
+                        raise AgentRequestError('E_INVALID_ARG', 'Invalid base64 image payload for Anthropic.', 400)
+                    blocks.append({"type": "image", "source": {"type": "base64", "media_type": m.group(1).lower(), "data": clean_b64}})
+                else:
+                    raise AgentRequestError('E_INVALID_ARG', f"Unsupported Anthropic content type '{part.get('type')}'.", 400)
+        else:
+            raise AgentRequestError('E_INVALID_ARG', 'Invalid Anthropic message content.', 400)
+        if out_messages and out_messages[-1]["role"] == role:
+            out_messages[-1]["content"].extend(blocks)
+        else:
+            out_messages.append({"role": role, "content": blocks})
+    if not out_messages or out_messages[0]["role"] != "user":
+        raise AgentRequestError('E_INVALID_ARG', 'Anthropic messages must start with a user message.', 400)
+    payload = {
+        "model": model,
+        "messages": out_messages,
+        "temperature": max(0.0, min(1.0, float(temperature))),
+        "max_tokens": max(256, min(16384, int(max_tokens))),
+    }
+    if system_parts:
+        payload["system"] = "\n\n".join(system_parts)
+    if stream:
+        payload["stream"] = True
+    return payload
+
+
+def _normalize_anthropic_json_response(raw_obj, fallback_model=""):
+    if not isinstance(raw_obj, dict):
+        return False, 502, {"success": False, "error": {"code": "E_UPSTREAM_INVALID", "message": "Invalid Anthropic JSON response.", "category": "upstream_stream_error", "retryableSafe": False}}
+    if raw_obj.get("type") == "error" or raw_obj.get("error"):
+        err = raw_obj.get("error")
+        msg = err.get("message") if isinstance(err, dict) else str(err or "Anthropic error")
+        return False, 502, {"success": False, "error": {"code": "E_STREAM_ERROR", "message": msg or "Anthropic error", "category": "upstream_stream_error", "retryableSafe": False}}
+    if raw_obj.get("type") != "message":
+        return False, 502, {"success": False, "error": {"code": "E_UPSTREAM_INVALID", "message": "Anthropic response missing valid type='message' envelope.", "category": "upstream_stream_error", "retryableSafe": False}}
+    content = raw_obj.get("content")
+    if not isinstance(content, list):
+        return False, 502, {"success": False, "error": {"code": "E_UPSTREAM_INVALID", "message": "Anthropic response missing content array.", "category": "upstream_stream_error", "retryableSafe": False}}
+    has_tool_use = raw_obj.get("stop_reason") == "tool_use" or any(
+        isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use") for b in content
+    )
+    if has_tool_use:
+        return False, 502, {"success": False, "error": {"code": "E_UNSUPPORTED_TOOL_PROTOCOL", "message": "Native Anthropic tool_use is not supported.", "category": "upstream_stream_error", "retryableSafe": False}}
+    raw_stop = raw_obj.get("stop_reason")
+    if not isinstance(raw_stop, str) or not raw_stop.strip():
+        return False, 502, {"success": False, "error": {"code": "E_STREAM_INCOMPLETE", "message": "Anthropic response missing valid stop_reason.", "category": "upstream_stream_error", "retryableSafe": False}}
+    text_parts = [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+    if raw_stop in ("end_turn", "stop_sequence"):
+        finish_reason = "stop"
+    elif raw_stop == "max_tokens":
+        finish_reason = "length"
+    elif raw_stop == "refusal":
+        finish_reason = "content_filter"
+    else:
+        stripped = raw_stop.strip()
+        finish_reason = "invalid_stop_reason" if stripped == "stop" else stripped
+    out = {
+        "id": raw_obj.get("id"),
+        "object": "chat.completion",
+        "model": raw_obj.get("model") or fallback_model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "".join(text_parts)},
+            "finish_reason": finish_reason,
+        }],
+    }
+    if raw_obj.get("usage") is not None:
+        out["usage"] = raw_obj.get("usage")
+    return True, 200, out
 
 
 def _validate_messages(messages):
@@ -3409,8 +3876,8 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         # REST API: Update Config (customEndpoint & bound customApiKeys are strictly locked to server env/admin file)
         if path == '/api/config':
-            secret_fields = {"geminiKey", "openAiKey"}
-            for k in ["geminiKey", "geminiModel", "openAiKey", "openAiModel", "customModel", "provider"]:
+            secret_fields = {"geminiKey", "openAiKey", "anthropicKey"}
+            for k in ["geminiKey", "geminiModel", "openAiKey", "openAiModel", "anthropicKey", "anthropicModel", "customModel", "provider"]:
                 if k in body:
                     value = str(body[k]).strip()
                     if k in secret_fields and not value:
@@ -3420,9 +3887,11 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                         bridge_hub.config["geminiKeys"] = _parse_key_pool(value)
                     elif k == "openAiKey":
                         bridge_hub.config["openAiKeys"] = _parse_key_pool(value)
+                    elif k == "anthropicKey":
+                        bridge_hub.config["anthropicKeys"] = _parse_key_pool(value)
             provider = str(bridge_hub.config.get("provider") or "").strip().lower()
-            if provider not in ("gemini", "openai", "custom") or (provider == "custom" and not _resolve_custom_runtime_config()["available"]):
-                bridge_hub.config["provider"] = "gemini" if bridge_hub.get_provider_keys("gemini") else ("openai" if bridge_hub.get_provider_keys("openai") else "gemini")
+            if provider not in ("gemini", "openai", "anthropic", "custom") or (provider == "custom" and not _resolve_custom_runtime_config()["available"]):
+                bridge_hub.config["provider"] = "gemini" if bridge_hub.get_provider_keys("gemini") else ("openai" if bridge_hub.get_provider_keys("openai") else ("anthropic" if bridge_hub.get_provider_keys("anthropic") else "gemini"))
             bridge_hub.save_config()
             return self._send_json(200, {"success": True, "config": public_config()})
 
@@ -3462,10 +3931,10 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         if not isinstance(raw_provider, str):
             raise AgentRequestError('E_INVALID_PROVIDER', 'Unknown AI provider.', 400)
         provider = raw_provider.strip().lower()
-        if provider == "anthropic":
-            raise AgentRequestError('E_PROVIDER_UNSUPPORTED', 'Anthropic provider is not supported in this release.', 400)
-        if provider not in ("openai", "gemini", "custom"):
+        if provider not in ("openai", "gemini", "anthropic", "custom"):
             raise AgentRequestError('E_INVALID_PROVIDER', 'Unknown AI provider.', 400)
+        if provider == "anthropic" and not AI_PROVIDER_CATALOG["providers"]["anthropic"].get("available"):
+            raise AgentRequestError('E_PROVIDER_UNSUPPORTED', 'Anthropic provider is not supported in this release.', 400)
 
         header_present = bool(byok_header_present) if byok_header_present is not None else bool(str(byok_key or ""))
         byok_clean = str(byok_key or "").strip()
@@ -3524,9 +3993,22 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             raise AgentRequestError('E_CAPABILITY_UNSUPPORTED', f"Model '{model}' does not support image inputs.", 400)
 
         temperature = self._num(body, "temperature", 0.35, 0.0, 2.0)
+        if provider == "anthropic":
+            temperature = min(1.0, temperature)
         max_limit = min(16384, int(model_spec.get("maxOutputTokens") or 16384))
         max_tokens = int(self._num(body, "max_tokens", min(12288, max_limit), 256, max_limit))
         want_stream = bool(body.get("stream"))
+        req_body = (
+            _build_anthropic_messages_payload(model, messages, temperature, max_tokens, stream=want_stream)
+            if provider == "anthropic"
+            else {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                **({"stream": True} if want_stream else {}),
+            }
+        )
 
         keys = [byok_clean] if auth_mode == "byok" else _parse_key_pool(raw_keys)
         if not keys:
@@ -3540,15 +4022,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 },
             }
 
-        endpoint = _validated_ai_url(base)
-        req_body = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if want_stream:
-            req_body["stream"] = True
+        endpoint = _validated_ai_url(base, provider=provider)
         payload = json.dumps(req_body).encode('utf-8')
 
         if not _AI_CHAT_SEMAPHORE.acquire(timeout=0.5):
@@ -3582,7 +4056,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
         req_timeout = 95 if len(ordered_keys) > 1 else 135
         all_secrets = list(keys) + ([byok_key] if byok_key else [])
-        for _p in ("openai", "gemini", "custom"):
+        for _p in ("openai", "gemini", "anthropic", "custom"):
             all_secrets.extend(bridge_hub.get_provider_keys(_p))
         last_outcome = None
         is_redirect = False
@@ -3591,11 +4065,19 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             for idx, key in enumerate(ordered_keys):
                 key_label = "BYOK" if auth_mode == "byok" else f"key #{idx + 1}"
                 _safe_log(f"[AI Proxy] {provider} {key_label} -> {endpoint} (model {model})")
-                req_headers = {
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {key}",
-                    "User-Agent": "WebBlenderStudio/2.0",
-                }
+                if provider == "anthropic":
+                    req_headers = {
+                        "Content-Type": "application/json",
+                        "x-api-key": key,
+                        "anthropic-version": ANTHROPIC_API_VERSION,
+                        "User-Agent": "WebBlenderStudio/2.0",
+                    }
+                else:
+                    req_headers = {
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {key}",
+                        "User-Agent": "WebBlenderStudio/2.0",
+                    }
                 if want_stream:
                     req_headers["Accept"] = "text/event-stream, application/json"
                 req = urllib.request.Request(endpoint, data=payload, headers=req_headers)
@@ -3626,6 +4108,10 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
 
                         raw_resp_text = resp.read().decode('utf-8', errors='replace')
                         resp_data = _redact_json_value(json.loads(raw_resp_text), all_secrets)
+                        if provider == "anthropic":
+                            norm_ok, norm_status, resp_data = _normalize_anthropic_json_response(resp_data, model)
+                            if not norm_ok:
+                                return False, norm_status, resp_data
                     if auth_mode == "managed":
                         deprioritized.discard(key)
                         cooldowns.pop(key, None)
@@ -3641,7 +4127,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                         last_outcome = {"status": err.code, "out_status": 502, "code": "E_UPSTREAM_REDIRECT", "category": "upstream_redirect", "can_rotate": False, "retryable_safe": False}
                         _safe_log(f"[AI Proxy] {key_label} blocked redirect HTTP {err.code}")
                         break
-                    classified = _classify_upstream_http_error(err.code, detail)
+                    classified = _classify_upstream_http_error(err.code, detail, provider=provider)
                     last_outcome = classified
                     if auth_mode == "managed" and classified["can_rotate"]:
                         if err.code == 429:

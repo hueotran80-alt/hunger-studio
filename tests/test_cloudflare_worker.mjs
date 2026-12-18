@@ -568,7 +568,8 @@ await test('/api/ai/chat supports OPENAI_API_KEYS multi-key rotation, rejects le
   assert.equal(cfgJson.openAiConfigured, true);
   assert.equal(cfgJson.providers?.openai?.serverKeysAvailable, true);
   assert.equal(cfgJson.providers?.custom?.available, false);
-  assert.equal(cfgJson.providers?.anthropic?.available, false);
+  assert.equal(cfgJson.providers?.anthropic?.available, true);
+  assert.equal(cfgJson.providers?.anthropic?.byokAllowed, true);
 
   const badLegacy = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
     method: 'POST',

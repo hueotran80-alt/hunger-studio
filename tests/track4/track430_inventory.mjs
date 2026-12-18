@@ -18,11 +18,11 @@ export const EXPECTED_TRACK430_SSE_INVENTORY = Object.freeze([
   { id: 'SSE-PRV-02', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
   { id: 'SSE-PRV-03', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
   { id: 'SSE-PRV-04', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'runtime', expectRed: false },
-  { id: 'SSE-PRV-05a', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: true },
-  { id: 'SSE-PRV-05b', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: true },
+  { id: 'SSE-PRV-05a', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
+  { id: 'SSE-PRV-05b', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
   { id: 'SSE-PRV-05c', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
   { id: 'SSE-PRV-05d', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
-  { id: 'SSE-PRV-05e', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: true },
+  { id: 'SSE-PRV-05e', phase: '4.3.0', suite: 'sse', category: 'provider_contract', classification: 'characterization-only', expectRed: false },
   { id: 'SSE-PRV-06', phase: '4.3.0', suite: 'sse', category: 'abort_lifecycle', classification: 'characterization-only', expectRed: false },
 
   { id: 'SSE-ABT-01a', phase: '4.3.0', suite: 'sse', category: 'abort_lifecycle', classification: 'runtime', expectRed: false },
@@ -34,7 +34,7 @@ export const EXPECTED_TRACK430_SSE_INVENTORY = Object.freeze([
 
 export const EXPECTED_TRACK430_CHAT_INVENTORY = Object.freeze([
   { id: 'CHAT-SSE-01', phase: '4.3.0', suite: 'chat', category: 'sse_positive_control', classification: 'runtime', expectRed: false },
-  { id: 'CHAT-SSE-02', phase: '4.3.0', suite: 'chat', category: 'integration_bug', classification: 'characterization-only', expectRed: true },
+  { id: 'CHAT-SSE-02', phase: '4.3.0', suite: 'chat', category: 'integration_bug', classification: 'characterization-only', expectRed: false },
   { id: 'CHAT-ISO-01', phase: '4.3.0', suite: 'chat', category: 'chat_isolation', classification: 'runtime', expectRed: false },
   { id: 'CHAT-ISO-02', phase: '4.3.0', suite: 'chat', category: 'chat_isolation', classification: 'runtime', expectRed: true },
   { id: 'CHAT-MCP-01', phase: '4.3.0', suite: 'chat', category: 'mcp_isolation', classification: 'runtime', expectRed: false },

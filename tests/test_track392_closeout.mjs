@@ -88,7 +88,14 @@ const srv = await startStaticTestServer({
   },
 });
 
-const browser = await launchCdpBrowser({ chromeBin, prefix: 'wbs-392-', webgpu: false });
+// Use the same explicit software GL path as the browser and parity suites on hosted Linux.
+const softwareGpu = process.argv.includes('--swiftshader');
+const browser = await launchCdpBrowser({
+  chromeBin, prefix: 'wbs-392-', webgpu: false,
+  extraArgs: softwareGpu
+    ? ['--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--ignore-gpu-blocklist']
+    : [],
+});
 try {
   await browser.navigate(`${srv.baseUrl}/index.html`, 1500);
   await browser.evalAsync(`(async () => {

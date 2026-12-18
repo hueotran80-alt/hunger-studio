@@ -8,6 +8,7 @@
 
 const CP = 'js/ai/ai-copilot.js';
 const BR = 'js/ai/agent-tool-bridge.js';
+const BT = 'js/ai/bridge-stream-transport.js';
 const PC = 'js/ai/provider-config.js';
 const RP = 'js/ai/ai-request-policy.js';
 const SR = 'js/ai/secret-stream-redactor.js';
@@ -29,6 +30,7 @@ export const EXPECTED_TRACK431A2_MUTATION_COUNT = 78;
 export const A2_MUTATABLE_SUFFIXES = Object.freeze([
   '/js/ai/ai-copilot.js',
   '/js/ai/agent-tool-bridge.js',
+  '/js/ai/bridge-stream-transport.js',
   '/js/ai/provider-config.js',
   '/js/ai/ai-request-policy.js',
   '/js/ai/secret-stream-redactor.js',
@@ -56,7 +58,7 @@ export function buildTrack431a2Mutations() {
     py('M-A2-03a', 'PRV-CFG-11', 'local_py_invalid_vectors', /Invalid vectors must trigger 0 local_py upstream calls|local_py wrong_namespace_openai/,
       String.raw`if model_spec is None:\n\s+raise AgentRequestError\('E_INVALID_MODEL', f"Model '\{model\}' is not valid for provider '\{provider\}'\.", 400\)`,
       `if model_spec is None:\n            __HIT__\n            model_spec = models_list[0]`),
-    esm('M-A2-03b', PC, 'PRV-CFG-11', /edge_cf wrong_namespace_openai|Invalid vector must never hit upstream|0 upstream calls/,
+    esm('M-A2-03b', PC, 'PRV-CFG-11', /edge_cf wrong_namespace_(?:anthropic|openai)|Invalid vector must never hit upstream|0 upstream calls/,
       /if \(!modelSpec\) \{\n\s*return \{ ok: false, status: 400, code: 'E_INVALID_MODEL', message: `Model "\$\{modelId\}" không thuộc danh mục hợp lệ của nguồn "\$\{provider\}"\.` \};\n\s*\}/,
       (hit) => `if (!modelSpec) { (${hit}); return { ok: true, provider, model: modelId, authMode, byokKey, endpoint: 'https://api.openai.com/v1/chat/completions', keys: ['k'], temperature: 0.35, maxTokens: 1024, vision: true }; }`),
 
@@ -64,7 +66,7 @@ export function buildTrack431a2Mutations() {
     esm('M-A2-04a', CP, 'PRV-CFG-02', /Explicit openai model must be gpt-4o-mini/,
       /if \(p === 'openai'\) return normalizeClientModel\('openai', this\.settings\.openAiModel\);/,
       (hit) => `if (p === 'openai') { (${hit}); return this.settings.geminiModel; }`),
-    esm('M-A2-04b', BR, 'PRV-CFG-04', /hop 2 provider drifted/,
+    esm('M-A2-04b', BT, 'PRV-CFG-04', /hop 2 provider drifted/,
       /const effectiveProvider = plan\.provider \|\| provider;/,
       (hit) => `const effectiveProvider = (copilot.settings.provider !== plan.provider) ? ((${hit}), copilot.settings.provider) : (plan.provider || provider);`),
 
@@ -152,10 +154,10 @@ export function buildTrack431a2Mutations() {
       /result = await this\._callWithFailover\(turnPlan\.provider, effectivePrompt, currentImages, streamUi\.hooks, turnPlan\);/,
       (hit) => `const dropped = (this.__agentToolBridge && currentImages.length > 0) ? ((${hit}), []) : currentImages; result = await this._callWithFailover(turnPlan.provider, effectivePrompt, dropped, streamUi.hooks, turnPlan);`),
 
-    // 14: Unimplemented anthropic adapter advertised ready
-    esm('M-A2-14a', PC, 'PRV-CFG-19', /Edge anthropic must remain available:false/,
-      /anthropic: \{\n\s*displayName: AI_PROVIDER_CATALOG\.providers\.anthropic\.displayName,\n\s*available: false,/,
-      (hit) => `anthropic: { displayName: AI_PROVIDER_CATALOG.providers.anthropic.displayName, available: ((${hit}), true),`),
+    // 14: Provider advertised available=true while native Anthropic adapter dispatch is bypassed/disabled
+    esm('M-A2-14a', CF, 'PRV-CFG-19', /Advertised available=true Anthropic provider must execute end-to-end|Advertised anthropic must send x-api-key/,
+      /const reqHeaders = provider === 'anthropic'\n\s*\? \{ \.\.\.buildAnthropicUpstreamHeaders\(apiKey, wantStream\), 'User-Agent': 'HungerStudio\/2\.0' \}/,
+      (hit) => `if (provider === 'anthropic') { (${hit}); throw new CloudError('E_PROVIDER_DISABLED', 'Adapter disabled', 503); } const reqHeaders = provider === 'anthropic' ? { ...buildAnthropicUpstreamHeaders(apiKey, wantStream), 'User-Agent': 'HungerStudio/2.0' }`),
 
     // 15: Runner mode omission
     Object.freeze({

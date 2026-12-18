@@ -11,6 +11,7 @@ import {
   classifyUpstreamHttpError,
   parseClientErrorMetadata,
 } from './ai-request-policy.js';
+import { buildAnthropicMessagesPayload } from './anthropic-adapter.js';
 
 export {
   AI_PROVIDER_CATALOG,
@@ -27,12 +28,13 @@ export const MAX_MANAGED_KEY_ATTEMPTS = 3;
 export const MAX_MODEL_ID_LEN = 128;
 
 export const SETTINGS_SECRET_FIELDS = Object.freeze([
-  'geminiKey', 'openAiKey', 'customKey', 'customEndpoint',
+  'geminiKey', 'openAiKey', 'anthropicKey', 'customKey', 'customEndpoint',
 ]);
 
 export const LEGACY_STORAGE_KEYS = Object.freeze([
   'wbs_ai_byok_key', 'custom_key', 'gemini_api_key', 'copilot_gemini_key',
-  'openai_api_key', 'copilot_openai_key', 'motapis_api_key', 'motapis_key', 'custom_api_key',
+  'openai_api_key', 'copilot_openai_key', 'anthropic_api_key', 'copilot_anthropic_key', 'claude_api_key',
+  'motapis_api_key', 'motapis_key', 'custom_api_key',
 ]);
 
 const FORBIDDEN_HOST_RE = /^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|::1|169\.254\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|.*\.internal|.*\.local|motapis\.com|.*\.motapis\.com)$/i;
@@ -154,21 +156,27 @@ export function buildPublicProviderConfig(env = {}) {
   const custom = resolveCustomRuntimeConfig(env);
   const geminiKeys = parseKeyPool(env.GEMINI_API_KEYS, env.GEMINI_API_KEY);
   const openAiKeys = parseKeyPool(env.OPENAI_API_KEYS, env.OPENAI_API_KEY);
+  const anthropicKeys = parseKeyPool(env.ANTHROPIC_API_KEYS, env.ANTHROPIC_API_KEY);
 
   const geminiEntry = AI_PROVIDER_CATALOG.providers.gemini;
   const openAiEntry = AI_PROVIDER_CATALOG.providers.openai;
+  const anthropicEntry = AI_PROVIDER_CATALOG.providers.anthropic;
   const geminiDefault = geminiEntry.models.some((m) => m.id === env.GEMINI_MODEL)
     ? env.GEMINI_MODEL : geminiEntry.defaultModel;
   const openAiDefault = openAiEntry.models.some((m) => m.id === env.OPENAI_MODEL)
     ? env.OPENAI_MODEL : openAiEntry.defaultModel;
+  const anthropicDefault = anthropicEntry.models.some((m) => m.id === env.ANTHROPIC_MODEL)
+    ? env.ANTHROPIC_MODEL : anthropicEntry.defaultModel;
 
   const rawDefault = String(env.AI_PROVIDER || '').trim().toLowerCase();
   let defaultProvider = AI_PROVIDER_CATALOG.defaultProvider;
-  if (rawDefault === 'openai' || rawDefault === 'gemini' || (rawDefault === 'custom' && custom.available)) {
+  if (rawDefault === 'openai' || rawDefault === 'gemini' || rawDefault === 'anthropic' || (rawDefault === 'custom' && custom.available)) {
     defaultProvider = rawDefault;
   } else if (!geminiKeys.length && openAiKeys.length) {
     defaultProvider = 'openai';
-  } else if (!geminiKeys.length && !openAiKeys.length && custom.available) {
+  } else if (!geminiKeys.length && !openAiKeys.length && anthropicKeys.length) {
+    defaultProvider = 'anthropic';
+  } else if (!geminiKeys.length && !openAiKeys.length && !anthropicKeys.length && custom.available) {
     defaultProvider = 'custom';
   }
 
@@ -176,9 +184,11 @@ export function buildPublicProviderConfig(env = {}) {
     provider: defaultProvider,
     geminiModel: geminiDefault,
     openAiModel: openAiDefault,
+    anthropicModel: anthropicDefault,
     customModel: custom.defaultModel,
     geminiConfigured: geminiKeys.length > 0,
     openAiConfigured: openAiKeys.length > 0,
+    anthropicConfigured: anthropicKeys.length > 0,
     customConfigured: custom.available,
     providers: {
       gemini: {
@@ -206,12 +216,12 @@ export function buildPublicProviderConfig(env = {}) {
         models: custom.models,
       },
       anthropic: {
-        displayName: AI_PROVIDER_CATALOG.providers.anthropic.displayName,
-        available: false,
-        byokAllowed: false,
-        serverKeysAvailable: false,
-        defaultModel: '',
-        models: [],
+        displayName: anthropicEntry.displayName,
+        available: anthropicEntry.available === true,
+        byokAllowed: anthropicEntry.byokAllowed === true,
+        serverKeysAvailable: anthropicKeys.length > 0,
+        defaultModel: anthropicDefault,
+        models: anthropicEntry.models,
       },
     },
   };
@@ -233,11 +243,11 @@ export function validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, 
     return { ok: false, status: 400, code: 'E_INVALID_PROVIDER', message: 'Nguồn AI không hợp lệ.' };
   }
   const provider = rawProvider.trim().toLowerCase();
-  if (provider === 'anthropic') {
-    return { ok: false, status: 400, code: 'E_INVALID_ARG', message: 'Nguồn AI không hợp lệ.' };
-  }
-  if (!['gemini', 'openai', 'custom'].includes(provider)) {
+  if (!['gemini', 'openai', 'anthropic', 'custom'].includes(provider)) {
     return { ok: false, status: 400, code: 'E_INVALID_PROVIDER', message: 'Nguồn AI không hợp lệ.' };
+  }
+  if (provider === 'anthropic' && AI_PROVIDER_CATALOG.providers.anthropic?.available !== true) {
+    return { ok: false, status: 400, code: 'E_INVALID_ARG', message: 'Nguồn AI không hợp lệ.' };
   }
 
   const customCfg = provider === 'custom' ? resolveCustomRuntimeConfig(env) : null;
@@ -278,7 +288,9 @@ export function validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, 
   if (body.model === undefined || body.model === null || body.model === '') {
     modelId = provider === 'gemini'
       ? publicCfg.geminiModel
-      : (provider === 'openai' ? publicCfg.openAiModel : customCfg.defaultModel);
+      : (provider === 'openai'
+          ? publicCfg.openAiModel
+          : (provider === 'anthropic' ? publicCfg.anthropicModel : customCfg.defaultModel));
   } else if (typeof body.model !== 'string') {
     return { ok: false, status: 400, code: 'E_INVALID_MODEL', message: 'Tên model phải là chuỗi hợp lệ.' };
   } else {
@@ -298,20 +310,40 @@ export function validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, 
     return { ok: false, status: 400, code: 'E_CAPABILITY_UNSUPPORTED', message: `Model "${modelId}" không hỗ trợ đầu vào hình ảnh.` };
   }
 
+  const maxTemp = provider === 'anthropic' ? 1 : 2;
   const temperature = typeof body.temperature === 'number' && Number.isFinite(body.temperature)
-    ? Math.max(0, Math.min(2, body.temperature))
+    ? Math.max(0, Math.min(maxTemp, body.temperature))
     : 0.35;
   const maxLimit = Math.min(16384, Number(modelSpec.maxOutputTokens) || 16384);
   const maxTokens = typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
     ? Math.max(256, Math.min(maxLimit, Math.round(body.max_tokens)))
     : Math.min(12288, maxLimit);
 
+  let anthropicPayload = null;
+  if (provider === 'anthropic' && Array.isArray(body.messages)) {
+    const built = buildAnthropicMessagesPayload({
+      model: modelId,
+      messages: body.messages,
+      temperature,
+      maxTokens,
+      stream: body.stream === true,
+    });
+    if (!built.ok) return built;
+    anthropicPayload = built.payload;
+  }
+
   const endpoint = provider === 'custom'
     ? customCfg.endpoint
-    : `${providerEntry.endpoint.replace(/\/+$/, '')}/chat/completions`;
+    : (provider === 'anthropic'
+        ? providerEntry.endpoint.replace(/\/+$/, '')
+        : `${providerEntry.endpoint.replace(/\/+$/, '')}/chat/completions`);
   const managedKeys = provider === 'gemini'
     ? parseKeyPool(env.GEMINI_API_KEYS, env.GEMINI_API_KEY)
-    : (provider === 'openai' ? parseKeyPool(env.OPENAI_API_KEYS, env.OPENAI_API_KEY) : customCfg.keys);
+    : (provider === 'openai'
+        ? parseKeyPool(env.OPENAI_API_KEYS, env.OPENAI_API_KEY)
+        : (provider === 'anthropic'
+            ? parseKeyPool(env.ANTHROPIC_API_KEYS, env.ANTHROPIC_API_KEY)
+            : customCfg.keys));
   const keys = authMode === 'byok' ? [byokKey] : managedKeys.slice(0, MAX_MANAGED_KEY_ATTEMPTS);
 
   return {
@@ -325,12 +357,13 @@ export function validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, 
     temperature,
     maxTokens,
     vision: modelSpec.vision,
+    anthropicPayload,
   };
 }
 
 export function normalizeClientProvider(rawProvider, serverCapabilities = null) {
   const p = String(rawProvider || '').trim().toLowerCase();
-  if (p === 'gemini' || p === 'openai') return p;
+  if (p === 'gemini' || p === 'openai' || p === 'anthropic') return p;
   if (p === 'custom' && serverCapabilities?.custom) return 'custom';
   return AI_PROVIDER_CATALOG.defaultProvider;
 }

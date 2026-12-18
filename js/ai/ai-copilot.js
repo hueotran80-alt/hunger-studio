@@ -60,6 +60,7 @@ import {
   resolveCopilotSkillId,
 } from './copilot-skills.js';
 import { parseOpenAiSseStream } from './sse-stream-parser.js';
+import { validateNonStreamJsonResponse } from './bridge-stream-transport.js';
 import {
   createPendingUserTurn,
   commitCompletedTurn,
@@ -122,9 +123,10 @@ export class AICopilot {
 
     // Settings (persisted as UI preferences in localStorage — keys never stored client-side)
     this.settings = {
-      provider: AI_PROVIDER_CATALOG.defaultProvider, // 'gemini' | 'openai' | 'custom'
+      provider: AI_PROVIDER_CATALOG.defaultProvider, // 'gemini' | 'openai' | 'anthropic' | 'custom'
       geminiModel: AI_PROVIDER_CATALOG.providers.gemini.defaultModel,
       openAiModel: AI_PROVIDER_CATALOG.providers.openai.defaultModel,
+      anthropicModel: AI_PROVIDER_CATALOG.providers.anthropic.defaultModel,
       customModel: '',
       allowAutoFailover: false,
       voiceLang: 'vi-VN',
@@ -135,7 +137,7 @@ export class AICopilot {
     };
 
     // Server-side provider availability state (never key material itself)
-    this.serverCapabilities = { gemini: false, openai: false, custom: false };
+    this.serverCapabilities = { gemini: false, openai: false, anthropic: false, custom: false };
     this._serverCustomModels = [];
     this._userSelectionVersion = 0;
     this._hasPersistedProvider = false;
@@ -173,6 +175,7 @@ export class AICopilot {
     this.settings.provider = normalizeClientProvider(this.settings.provider, this.serverCapabilities);
     this.settings.geminiModel = normalizeClientModel('gemini', this.settings.geminiModel);
     this.settings.openAiModel = normalizeClientModel('openai', this.settings.openAiModel);
+    this.settings.anthropicModel = normalizeClientModel('anthropic', this.settings.anthropicModel);
     this.settings.customModel = normalizeClientModel('custom', this.settings.customModel, this._serverCustomModels);
     this.settings.allowAutoFailover = this.settings.allowAutoFailover === true;
   }
@@ -197,6 +200,7 @@ export class AICopilot {
     };
     populateSelect('#settings-gemini-model', getProviderModels('gemini'));
     populateSelect('#settings-openai-model', getProviderModels('openai'));
+    populateSelect('#settings-anthropic-model', getProviderModels('anthropic'));
     populateSelect('#settings-custom-model', this._serverCustomModels);
     const selProvider = this.panel.querySelector('#settings-provider');
     if (selProvider && Array.isArray(selProvider.options)) {
@@ -218,6 +222,7 @@ export class AICopilot {
     this.serverCapabilities = {
       gemini: Boolean(providers ? providers.gemini?.serverKeysAvailable : cfg.geminiConfigured),
       openai: Boolean(providers ? providers.openai?.serverKeysAvailable : cfg.openAiConfigured),
+      anthropic: Boolean(providers ? providers.anthropic?.serverKeysAvailable : cfg.anthropicConfigured),
       custom: Boolean(providers ? providers.custom?.available : cfg.customConfigured),
     };
     this._serverCustomModels = Array.isArray(providers?.custom?.models) ? providers.custom.models : [];
@@ -229,6 +234,7 @@ export class AICopilot {
     if (!userLocked || customLost) {
       if (cfg.geminiModel) this.settings.geminiModel = cfg.geminiModel;
       if (cfg.openAiModel) this.settings.openAiModel = cfg.openAiModel;
+      if (cfg.anthropicModel) this.settings.anthropicModel = cfg.anthropicModel;
       if (cfg.customModel) this.settings.customModel = cfg.customModel;
       if (cfg.provider && cfg.provider !== 'offline') {
         this.settings.provider = normalizeClientProvider(cfg.provider, this.serverCapabilities);
@@ -255,7 +261,7 @@ export class AICopilot {
                   hadSecretsOrLegacy = true;
                 }
               }
-              if (typeof saved.provider === 'string' && ['gemini', 'openai', 'custom'].includes(saved.provider.trim().toLowerCase())) {
+              if (typeof saved.provider === 'string' && ['gemini', 'openai', 'anthropic', 'custom'].includes(saved.provider.trim().toLowerCase())) {
                 this._hasPersistedProvider = true;
               } else if ('provider' in saved) {
                 hadSecretsOrLegacy = true;
@@ -1382,6 +1388,7 @@ export class AICopilot {
           <select class="settings-select" id="settings-provider">
             <option value="gemini">✨ Google Gemini (Nhanh &amp; Multimodal)</option>
             <option value="openai">🤖 OpenAI (GPT-4o / GPT-4.1)</option>
+            <option value="anthropic">🧠 Anthropic Claude (Sonnet 4.6 / Haiku 4.5 / Opus 4.6)</option>
             <option value="custom" hidden disabled>🏢 Custom (Server OpenAI-Compatible)</option>
           </select>
         </div>
@@ -1410,6 +1417,18 @@ export class AICopilot {
             <option value="gpt-4o-mini" selected style="color: #fff;">gpt-4o-mini (Khuyên dùng — Nhanh &amp; Vision)</option>
             <option value="gpt-4.1-mini" style="color: #fff;">gpt-4.1-mini (1M Context &amp; Vision)</option>
             <option value="gpt-4.1" style="color: #fff;">gpt-4.1 (Coding &amp; Vision)</option>
+          </select>
+        </div>
+
+        <div class="settings-row" id="group-anthropic-model" style="display: none;">
+          <label class="settings-label" style="font-weight: 600; color: #d97757; display: flex; justify-content: space-between;">
+            <span>🧠 Chọn Model Anthropic Claude</span>
+            <span style="font-size: 11px; color: #888;">(Messages API)</span>
+          </label>
+          <select class="settings-input" id="settings-anthropic-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
+            <option value="claude-sonnet-4-6" selected style="color: #fff;">claude-sonnet-4-6 (Khuyên dùng — Cân bằng &amp; Vision)</option>
+            <option value="claude-haiku-4-5-20251001" style="color: #fff;">claude-haiku-4-5-20251001 (Nhanh &amp; Vision)</option>
+            <option value="claude-opus-4-6" style="color: #fff;">claude-opus-4-6 (Suy luận sâu &amp; Vision)</option>
           </select>
         </div>
 
@@ -1925,6 +1944,8 @@ export class AICopilot {
       this.badge.textContent = `✨ Gemini: ${model}`;
     } else if (p === 'openai') {
       this.badge.textContent = `🤖 OpenAI: ${model}`;
+    } else if (p === 'anthropic') {
+      this.badge.textContent = `🧠 Claude: ${model}`;
     } else {
       this.badge.textContent = `🏢 Custom: ${model || 'Server'}`;
     }
@@ -1966,6 +1987,7 @@ export class AICopilot {
     const selProvider = this.panel.querySelector('#settings-provider');
     const selGeminiModel = this.panel.querySelector('#settings-gemini-model');
     const selOpenAiModel = this.panel.querySelector('#settings-openai-model');
+    const selAnthropicModel = this.panel.querySelector('#settings-anthropic-model');
     const selCustomModel = this.panel.querySelector('#settings-custom-model');
     const selVoiceLang = this.panel.querySelector('#settings-voice-lang');
     const chkAutoRun = this.panel.querySelector('#settings-autorun');
@@ -1981,6 +2003,7 @@ export class AICopilot {
     if (selProvider) selProvider.value = this.settings.provider || 'gemini';
     if (selGeminiModel) selGeminiModel.value = this.settings.geminiModel;
     if (selOpenAiModel) selOpenAiModel.value = this.settings.openAiModel;
+    if (selAnthropicModel) selAnthropicModel.value = this.settings.anthropicModel;
     if (selCustomModel) selCustomModel.value = this.settings.customModel;
     if (selVoiceLang) selVoiceLang.value = this.settings.voiceLang || 'vi-VN';
     if (chkAutoRun) chkAutoRun.checked = this.settings.autoRunCode !== false;
@@ -1994,7 +2017,7 @@ export class AICopilot {
 
     const refreshByokUi = (provider) => {
       const grpByok = this.panel.querySelector('#group-byok-key');
-      const allowed = provider === 'gemini' || provider === 'openai';
+      const allowed = provider === 'gemini' || provider === 'openai' || provider === 'anthropic';
       if (grpByok) grpByok.style.display = allowed ? 'flex' : 'none';
       if (inpByok) {
         inpByok.disabled = !allowed;
@@ -2014,9 +2037,11 @@ export class AICopilot {
       const p = selProvider?.value || 'gemini';
       const groupGemini = this.panel.querySelector('#group-gemini-model');
       const groupOpenAi = this.panel.querySelector('#group-openai-model');
+      const groupAnthropic = this.panel.querySelector('#group-anthropic-model');
       const groupCustom = this.panel.querySelector('#group-custom-model');
       if (groupGemini) groupGemini.style.display = p === 'gemini' ? 'flex' : 'none';
       if (groupOpenAi) groupOpenAi.style.display = p === 'openai' ? 'flex' : 'none';
+      if (groupAnthropic) groupAnthropic.style.display = p === 'anthropic' ? 'flex' : 'none';
       if (groupCustom) groupCustom.style.display = p === 'custom' ? 'flex' : 'none';
       refreshByokUi(p);
     };
@@ -2037,6 +2062,7 @@ export class AICopilot {
     const selProvider = this.panel.querySelector('#settings-provider');
     const selGeminiModel = this.panel.querySelector('#settings-gemini-model');
     const selOpenAiModel = this.panel.querySelector('#settings-openai-model');
+    const selAnthropicModel = this.panel.querySelector('#settings-anthropic-model');
     const selCustomModel = this.panel.querySelector('#settings-custom-model');
     const selVoiceLang = this.panel.querySelector('#settings-voice-lang');
     const chkAutoRun = this.panel.querySelector('#settings-autorun');
@@ -2052,6 +2078,7 @@ export class AICopilot {
     if (selProvider) this.settings.provider = selProvider.value || 'gemini';
     if (selGeminiModel && selGeminiModel.value) this.settings.geminiModel = selGeminiModel.value;
     if (selOpenAiModel && selOpenAiModel.value) this.settings.openAiModel = selOpenAiModel.value;
+    if (selAnthropicModel && selAnthropicModel.value) this.settings.anthropicModel = selAnthropicModel.value;
     if (selCustomModel && selCustomModel.value) this.settings.customModel = selCustomModel.value;
     if (chkFailover) this.settings.allowAutoFailover = Boolean(chkFailover.checked);
     if (selVoiceLang && selVoiceLang.value) {
@@ -2076,7 +2103,7 @@ export class AICopilot {
     const inpByok = this.panel.querySelector('#settings-byok-key');
     if (inpByok) {
       const typed = String(inpByok.value || '').trim();
-      if (typed && (this.settings.provider === 'gemini' || this.settings.provider === 'openai')) {
+      if (typed && (this.settings.provider === 'gemini' || this.settings.provider === 'openai' || this.settings.provider === 'anthropic')) {
         this._setByokKey(this.settings.provider, typed);
       }
       inpByok.value = '';
@@ -2900,7 +2927,7 @@ export class AICopilot {
       const allowLocalFallback = turnPlan?.authMode === 'managed'
         && !turnPlan?.toolDispatched
         && !turnPlan?.streamStarted
-        && !['validation', 'auth', 'upstream_redirect', 'upstream_uncertain', 'upstream_stream_error', 'provider_quota', 'aborted'].includes(err?.category)
+        && !['validation', 'auth', 'upstream_redirect', 'upstream_uncertain', 'upstream_stream_error', 'provider_quota', 'aborted', 'tool_loop_limit'].includes(err?.category)
         && !String(err?.code || '').startsWith('E_BYOK')
         && err?.code !== 'E_AUTH_SESSION_CHANGED'
         && err?.code !== 'E_UNTRUSTED_DESTINATION'
@@ -3738,6 +3765,7 @@ ${skillsSection}
     const p = normalizeClientProvider(provider, this.serverCapabilities);
     if (p === 'gemini') return normalizeClientModel('gemini', this.settings.geminiModel);
     if (p === 'openai') return normalizeClientModel('openai', this.settings.openAiModel);
+    if (p === 'anthropic') return normalizeClientModel('anthropic', this.settings.anthropicModel);
     return normalizeClientModel('custom', this.settings.customModel, this._serverCustomModels);
   }
 
@@ -3766,7 +3794,7 @@ ${skillsSection}
 
   _getByokKey(provider = null) {
     const p = String(provider || this.settings.provider || '').trim().toLowerCase();
-    if (p !== 'gemini' && p !== 'openai') return '';
+    if (p !== 'gemini' && p !== 'openai' && p !== 'anthropic') return '';
     const scope = this._getByokScope();
     const provVer = this._byokProviderVersions?.[p] || 0;
     const cached = this._byokMemCache?.get(p);
@@ -3805,11 +3833,11 @@ ${skillsSection}
 
   _setByokKey(provider, value) {
     const p = String(provider || '').trim().toLowerCase();
-    if (p !== 'gemini' && p !== 'openai') return;
+    if (p !== 'gemini' && p !== 'openai' && p !== 'anthropic') return;
     const clean = String(value || '').trim();
     const scope = this._getByokScope();
     if (!this._byokMemCache) this._byokMemCache = new Map();
-    if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0 };
+    if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0, anthropic: 0 };
     this._byokProviderVersions[p] = (this._byokProviderVersions[p] || 0) + 1;
     const provVer = this._byokProviderVersions[p];
     if (this._activeTurnPlan?.authMode === 'byok' && this._activeTurnPlan.provider === p) {
@@ -3840,9 +3868,10 @@ ${skillsSection}
 
   invalidateByokSession() {
     this._byokEpoch = (this._byokEpoch || 0) + 1;
-    if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0 };
+    if (!this._byokProviderVersions) this._byokProviderVersions = { gemini: 0, openai: 0, anthropic: 0 };
     this._byokProviderVersions.gemini = (this._byokProviderVersions.gemini || 0) + 1;
     this._byokProviderVersions.openai = (this._byokProviderVersions.openai || 0) + 1;
+    this._byokProviderVersions.anthropic = (this._byokProviderVersions.anthropic || 0) + 1;
     this._byokMemCache?.clear?.();
     try {
       if (typeof sessionStorage !== 'undefined') {
@@ -3881,7 +3910,7 @@ ${skillsSection}
       cloudClient: useCloudRoute ? cloudClient : null,
       location: typeof window !== 'undefined' ? window.location : null,
     });
-    const byokAllowed = provider === 'gemini' || provider === 'openai';
+    const byokAllowed = provider === 'gemini' || provider === 'openai' || provider === 'anthropic';
     const hasByok = byokAllowed && Boolean(this._getByokKey(provider));
     const authMode = hasByok ? 'byok' : 'managed';
     const scope = this._getByokScope();
@@ -4020,8 +4049,10 @@ ${skillsSection}
               },
             }))
           : resp.body;
+        const lockedProtocol = effectiveProvider === 'anthropic' ? 'anthropic' : 'openai';
         const streamed = await parseOpenAiSseStream(byteTrackingBody, {
           signal: controller ? controller.signal : parentSignal || undefined,
+          protocol: lockedProtocol,
           onTextDelta: (delta) => {
             if (delta) turnPlan.streamStarted = true;
             streamHooks?.onTextDelta?.(delta);
@@ -4066,16 +4097,10 @@ ${skillsSection}
       }
 
       const data = await resp.json();
-      const text = data?.choices?.[0]?.message?.content;
-      if (!text) {
-        throw Object.assign(
-          new Error('Model AI trả về nội dung rỗng. Hãy thử lại hoặc chọn model khác.'),
-          { code: 'E_EMPTY_RESPONSE', retryableSafe: false },
-        );
-      }
+      const validated = validateNonStreamJsonResponse(data);
       return {
-        ...this._parseLLMResponse(text),
-        _usedModel: data?.model || usedModel,
+        ...this._parseLLMResponse(validated.text),
+        _usedModel: validated.model || usedModel,
         _usedProvider: effectiveProvider,
       };
     } catch (err) {

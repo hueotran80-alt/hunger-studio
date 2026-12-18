@@ -30,6 +30,7 @@ export const AI_SKILLS_PROBES = [
   defineProbe({
     id: 'RED-09b',
     phase: '4.3',
+    expectRed: false,
     expectedFailureMatch: /SSE streaming|stream: true|streamHooks/,
     run: () => withDomStubs(async () => {
       const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
@@ -98,20 +99,33 @@ export const AI_SKILLS_PROBES = [
         catalog.providers?.gemini?.models?.some((m) => m.id === 'gemini-4-hydrogen'),
         'Official gemini-4-hydrogen belongs strictly in gemini catalog',
       );
-      assert.equal(catalog.providers?.anthropic?.available, false, 'Anthropic remains unavailable until 4.3.1C');
+      assert.equal(catalog.providers?.anthropic?.available, true, 'Anthropic native adapter is active in 4.3.1C');
+      assert.equal(catalog.providers?.anthropic?.endpoint, 'https://api.anthropic.com/v1/messages');
+      assert.ok(
+        catalog.providers?.anthropic?.models?.some((m) => m.id === 'claude-sonnet-4-6'),
+        'Anthropic catalog must expose verified claude-sonnet-4-6',
+      );
     },
   }),
 
   defineProbe({
     id: 'RED-09e',
     phase: '4.3',
+    expectRed: false,
     expectedFailureMatch: /HTTP 400|Nguồn AI không hợp lệ|api\.anthropic\.com/,
     async run() {
       const prevFetch = globalThis.fetch;
       const calls = [];
       globalThis.fetch = async (url, init) => {
         calls.push({ url: String(url), init });
-        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'hello' }] }), {
+        return new Response(JSON.stringify({
+          id: 'msg_9e',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'hello' }],
+          stop_reason: 'end_turn',
+        }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -125,6 +139,10 @@ export const AI_SKILLS_PROBES = [
         const res = await handleCloudBff(req, {}, new URL(req.url));
         assert.equal(res.status, 200, `handleCloudBff anthropic returned HTTP ${res.status}: ${await res.text()}`);
         assert.ok(calls.some((c) => c.url.includes('api.anthropic.com/v1/messages')), 'Anthropic provider must call api.anthropic.com/v1/messages');
+        const antHdrs = Object.fromEntries(Object.entries(calls[0]?.init?.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
+        assert.equal(antHdrs['x-api-key'], 'sk-ant-test');
+        assert.equal(antHdrs['anthropic-version'], '2023-06-01');
+        assert.equal(antHdrs.authorization, undefined);
       } finally {
         globalThis.fetch = prevFetch;
       }

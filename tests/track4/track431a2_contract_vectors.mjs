@@ -53,7 +53,7 @@ export const TINY_PNG_DATA_URL =
 
 export const SHARED_INVALID_VECTORS = Object.freeze([
   { name: 'legacy_motapis', body: { provider: 'motapis', messages: [{ role: 'user', content: 'hi' }] }, status: 400 },
-  { name: 'deferred_anthropic', body: { provider: 'anthropic', messages: [{ role: 'user', content: 'hi' }] }, status: 400 },
+  { name: 'wrong_namespace_anthropic', body: { provider: 'anthropic', model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] }, status: 400 },
   { name: 'unknown_provider', body: { provider: 'unknown_vendor', messages: [{ role: 'user', content: 'hi' }] }, status: 400 },
   { name: 'wrong_namespace_openai', body: { provider: 'openai', model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] }, status: 400 },
   { name: 'wrong_namespace_gemini', body: { provider: 'gemini', model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] }, status: 400 },

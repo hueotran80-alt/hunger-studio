@@ -79,7 +79,8 @@ class ConfigRedactionTests(ApiTestBase):
         self.assertTrue(data["openAiConfigured"])
         self.assertTrue(data["customConfigured"])
         self.assertNotIn("customApiKeys", data)
-        self.assertEqual(data["providers"]["anthropic"]["available"], False)
+        self.assertEqual(data["providers"]["anthropic"]["available"], True)
+        self.assertEqual(data["providers"]["anthropic"]["byokAllowed"], True)
 
     def test_post_config_never_returns_secrets(self):
         status, _, data = self.call("POST", "/api/config", {"geminiModel": "gemini-test-2"})

@@ -185,7 +185,8 @@ export function createTrack431a2BackendPolicyProbes(deps = {}) {
         assert.notEqual(cfg.provider, 'motapis');
         assert.equal(cfg.providers?.custom?.available, false, 'Legacy custom must remain unavailable');
         assert.equal(cfg.providers?.openai?.serverKeysAvailable, true);
-        assert.equal(cfg.providers?.anthropic?.available, false, 'Anthropic must remain available:false');
+        assert.equal(cfg.providers?.anthropic?.available, true, 'Anthropic native adapter must advertise available:true');
+        assert.equal(cfg.providers?.anthropic?.serverKeysAvailable, false, 'Anthropic serverKeysAvailable must be false without managed key');
         assert.equal(pyRes.results[1].status, 503);
         assert.equal(pyRes.results[3].status, 503);
         assert.equal(pyRes.upstreamCalls.length, 0);
@@ -219,8 +220,32 @@ export function createTrack431a2BackendPolicyProbes(deps = {}) {
         assert.notEqual(edgeCfg.provider, 'motapis');
         assert.equal(edgeCfg.providers?.custom?.available, false, 'Edge legacy custom must remain unavailable');
         assert.equal(edgeCfg.providers?.openai?.serverKeysAvailable, true);
-        assert.equal(edgeCfg.providers?.anthropic?.available, false, 'Edge anthropic must remain available:false');
-        deps.recordMode?.('PRV-CFG-19', 'edge_cf', { evidence: cfgResp.status === 200 });
+        assert.equal(edgeCfg.providers?.anthropic?.available, true, 'Edge anthropic native adapter must advertise available:true');
+        assert.equal(edgeCfg.providers?.anthropic?.serverKeysAvailable, false, 'Edge anthropic serverKeysAvailable must be false without managed key');
+        // Verify advertised available=true Anthropic provider genuinely dispatches through native /v1/messages adapter (locks M-A2-14a).
+        const byokAnt = 'sk-ant-api03-PrvCfg19LiveAdapterCheck';
+        let antDispatchCalls = 0;
+        await withEdgeMockFetch(async (url, init) => {
+          const hdrs = Object.fromEntries(Object.entries(init?.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
+          assert.equal(String(url), 'https://api.anthropic.com/v1/messages', 'Advertised anthropic must dispatch to /v1/messages');
+          assert.equal(hdrs['x-api-key'], byokAnt, 'Advertised anthropic must send x-api-key');
+          assert.equal(hdrs['anthropic-version'], '2023-06-01', 'Advertised anthropic must send anthropic-version');
+          return new Response(JSON.stringify({
+            id: 'msg_cfg19', type: 'message', role: 'assistant', model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'AnthropicReady' }], stop_reason: 'end_turn',
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }, async (calls) => {
+          const antResp = await worker.fetch(new Request('https://hunger.example/api/ai/chat', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AI-Provider-Key': byokAnt },
+            body: JSON.stringify({ provider: 'anthropic', authMode: 'byok', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+          }), env);
+          assert.equal(antResp.status, 200, 'Advertised available=true Anthropic provider must execute end-to-end');
+          const antData = await antResp.json();
+          assert.equal(antData.choices?.[0]?.message?.content, 'AnthropicReady');
+          antDispatchCalls = calls.length;
+        });
+        assert.equal(antDispatchCalls, 1, 'Advertised available=true Anthropic provider must perform 1 native adapter dispatch');
+        deps.recordMode?.('PRV-CFG-19', 'edge_cf', { evidence: cfgResp.status === 200 && antDispatchCalls === 1 });
       },
     }),
     defineProbe({
@@ -238,7 +263,8 @@ export function createTrack431a2BackendPolicyProbes(deps = {}) {
         assert.equal(catalog.providers.openai.defaultModel, 'gpt-4o-mini');
         assert.equal(catalog.providers.custom.available, false);
         assert.equal(catalog.providers.custom.byokAllowed, false);
-        assert.equal(catalog.providers.anthropic.available, false);
+        assert.equal(catalog.providers.anthropic.available, true);
+        assert.equal(catalog.providers.anthropic.endpoint, 'https://api.anthropic.com/v1/messages');
         assert.equal(catalog.providers.motapis, undefined, 'Catalog must not contain motapis');
         for (const p of Object.values(catalog.providers)) {
           for (const m of p.models || []) {

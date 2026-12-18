@@ -25,12 +25,7 @@
  */
 
 import { stripThinkingTags } from './scene-digest.js';
-import {
-  executeAuthorizedAiFetch,
-  parseClientErrorMetadata,
-  redactSecrets,
-  resolveTrustedAiApiUrl,
-} from './provider-config.js';
+import { createBridgeStreamTransport } from './bridge-stream-transport.js';
 
 export const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete']);
 export const TOOL_RESULT_PREFIX = 'TOOL_RESULT';
@@ -212,6 +207,16 @@ function shortType(schema) {
  * Trả null nếu đây là câu trả lời cuối (không có tool call).
  */
 export function extractToolCall(text) {
+  const calls = extractToolCalls(text);
+  return Array.isArray(calls) && calls.length ? calls[0] : null;
+}
+
+/**
+ * Trích toàn bộ danh sách tool call hợp lệ từ một lượt phản hồi hoàn chỉnh.
+ * Hỗ trợ single JSON tool call và batch `{"tool_calls":[...]}`.
+ * Trả null nếu là câu trả lời cuối; trả `{ error }` nếu batch hỏng một phần.
+ */
+export function extractToolCalls(text) {
   const raw = stripThinkingTags(text);
   if (!raw) return null;
 
@@ -219,25 +224,25 @@ export function extractToolCall(text) {
   const candidates = [...fenced, raw];
 
   for (const candidate of candidates) {
-    const parsed = parseJsonWithTool(candidate);
+    const parsed = parseJsonWithToolCalls(candidate);
     if (parsed) return parsed;
     const embedded = findBalancedJson(candidate);
     if (embedded) {
-      const nested = parseJsonWithTool(embedded);
+      const nested = parseJsonWithToolCalls(embedded);
       if (nested) return nested;
     }
   }
   return null;
 }
 
-function parseJsonWithTool(candidate) {
+function parseJsonWithToolCalls(candidate) {
   const trimmed = String(candidate || '').trim();
   if (!trimmed.startsWith('{')) {
     const start = trimmed.indexOf('{');
     if (start === -1) return null;
     const balanced = findBalancedJson(trimmed.slice(start));
     if (!balanced) return null;
-    return parseJsonWithTool(balanced);
+    return parseJsonWithToolCalls(balanced);
   }
   let value;
   try {
@@ -245,22 +250,30 @@ function parseJsonWithTool(candidate) {
   } catch (_) {
     const balanced = findBalancedJson(trimmed);
     if (!balanced || balanced === trimmed) return null;
-    return parseJsonWithTool(balanced);
+    return parseJsonWithToolCalls(balanced);
   }
-  return normalizeToolCall(value);
+  return normalizeToolCallList(value);
 }
 
-function normalizeToolCall(value) {
+function normalizeToolCallList(value) {
   if (!value || typeof value !== 'object') return null;
 
   if (Array.isArray(value.tool_calls) && value.tool_calls.length) {
+    const list = [];
     for (const entry of value.tool_calls) {
-      const call = normalizeToolCall(entry);
-      if (call) return call;
+      const call = normalizeSingleToolCall(entry);
+      if (!call) return { error: 'E_TOOL_BATCH_INVALID', message: 'Batch tool_calls chứa phần tử không hợp lệ.' };
+      list.push(call);
     }
-    return null;
+    return list;
   }
 
+  const single = normalizeSingleToolCall(value);
+  return single ? [single] : null;
+}
+
+function normalizeSingleToolCall(value) {
+  if (!value || typeof value !== 'object') return null;
   const tool = value.tool || value.toolId || value.method || (typeof value.name === 'string' && !value.final ? value.name : null);
   if (!tool || typeof tool !== 'string') return null;
 
@@ -269,11 +282,135 @@ function normalizeToolCall(value) {
     try {
       args = JSON.parse(args);
     } catch (_) {
-      args = [];
+      return null;
     }
   }
   if (!Array.isArray(args)) args = [args];
-  return { tool, args };
+  const out = { tool, args };
+  if (value.id !== undefined && value.id !== null && String(value.id).trim() !== '') {
+    out.id = String(value.id).trim();
+  }
+  return out;
+}
+
+const UTF8_ENCODER = new TextEncoder();
+const MAX_TOOL_ARGS = 6;
+const MAX_UI_JSON_HOLD_CHARS = 65536;
+
+function utf8ByteLength(str) {
+  return UTF8_ENCODER.encode(String(str ?? '')).length;
+}
+
+function validateToolCallStatic(call, defs, { maxArgBytes = DEFAULT_MAX_ARGS_BYTES, maxArgs = MAX_TOOL_ARGS, resolve = null } = {}) {
+  const toolId = String(call?.tool || '');
+  const def = defs instanceof Map ? defs.get(toolId) : null;
+  if (!toolId || (defs instanceof Map && defs.size > 0 && !def)) {
+    return { code: 'E_UNKNOWN_TOOL', message: `Tool '${toolId}' không có trong catalog.` };
+  }
+  if (def && (def.agentCallable === false || def.browserOnly)) {
+    return { code: 'E_UNSUPPORTED', message: `Tool '${toolId}' không gọi được từ agent.` };
+  }
+  if (resolve && !resolve(toolId)) {
+    return { code: 'E_NOT_IMPLEMENTED', message: `Agent chưa cung cấp '${toolId}'.` };
+  }
+  if (call?.args !== undefined && !Array.isArray(call.args)) {
+    return { code: 'E_INVALID_ARG', message: `Tham số của '${toolId}' phải là mảng.` };
+  }
+  const callArgs = Array.isArray(call?.args) ? call.args : [];
+  if (callArgs.length > maxArgs) {
+    return { code: 'E_INVALID_ARG', message: `Quá nhiều tham số (tối đa ${maxArgs}).` };
+  }
+  let serialized = '';
+  try {
+    serialized = JSON.stringify(callArgs);
+  } catch (_) {
+    return { code: 'E_INVALID_ARG', message: 'args không serialize được.' };
+  }
+  if (utf8ByteLength(serialized) > maxArgBytes) {
+    return { code: 'E_INVALID_ARG', message: 'args quá lớn.' };
+  }
+  return null;
+}
+
+function isToolJsonObject(candidate) {
+  try {
+    const parsed = JSON.parse(candidate);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    if (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0) return true;
+    if (typeof parsed.tool === 'string' || typeof parsed.toolId === 'string' || typeof parsed.method === 'string') return true;
+    if (typeof parsed.name === 'string' && !parsed.final) return true;
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+function createUiToolJsonFilter(emitText) {
+  let inJson = false;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let buf = '';
+  let oversized = false;
+  const looksLikeToolKey = (s) => /"(?:tool|tool_calls|toolId|method)"\s*:/.test(s);
+
+  const push = (delta) => {
+    const text = String(delta || '');
+    if (!text) return;
+    let plain = '';
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (!inJson) {
+        if (ch === '{') {
+          if (plain) { emitText(plain); plain = ''; }
+          inJson = true;
+          depth = 1;
+          inStr = false;
+          esc = false;
+          buf = '{';
+        } else {
+          plain += ch;
+        }
+      } else {
+        // A tool key may appear last. Keep scanning structure without retaining
+        // or displaying an oversized candidate in the transient preview.
+        if (!oversized && buf.length >= MAX_UI_JSON_HOLD_CHARS) {
+          oversized = true;
+          buf = '';
+        }
+        if (!oversized) buf += ch;
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+        } else if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            inJson = false;
+            if (!oversized && !isToolJsonObject(buf)) emitText(buf);
+            oversized = false;
+            buf = '';
+          }
+        }
+
+      }
+    }
+    if (plain) emitText(plain);
+  };
+
+  const finish = (suppressPending = false) => {
+    if (inJson && buf) {
+      if (!suppressPending && !looksLikeToolKey(buf)) emitText(buf);
+      inJson = false;
+      buf = '';
+    }
+  };
+
+  return { push, finish };
 }
 
 /** Tìm object JSON cân bằng đầu tiên (tôn trọng chuỗi escape). */
@@ -330,28 +467,14 @@ export function createAgentExecutor(agent, options = {}) {
     return typeof fn === 'function' ? fn : null;
   };
 
+  const validateStatic = (call) => validateToolCallStatic(call, defs, { maxArgBytes, resolve });
+
   const execute = async ({ tool, args } = {}) => {
     const toolId = String(tool || '');
     const def = defs.get(toolId);
-    if (defs.size > 0 && !def) {
-      return fail(toolId, 'E_UNKNOWN_TOOL', `Tool '${toolId}' không có trong catalog.`);
-    }
-    if (def && (def.agentCallable === false || def.browserOnly)) {
-      return fail(toolId, 'E_UNSUPPORTED', `Tool '${toolId}' không gọi được từ agent.`);
-    }
-
-    const fn = resolve(toolId);
-    if (!fn) return fail(toolId, 'E_NOT_IMPLEMENTED', `Agent chưa cung cấp '${toolId}'.`);
-
     const callArgs = Array.isArray(args) ? args : [];
-    if (callArgs.length > 6) return fail(toolId, 'E_INVALID_ARG', 'Quá nhiều tham số (tối đa 6).');
-    let serialized = '';
-    try {
-      serialized = JSON.stringify(callArgs);
-    } catch (_) {
-      return fail(toolId, 'E_INVALID_ARG', 'args không serialize được.');
-    }
-    if (serialized.length > maxArgBytes) return fail(toolId, 'E_INVALID_ARG', 'args quá lớn.');
+    const staticErr = validateStatic({ tool: toolId, args: callArgs });
+    if (staticErr) return fail(toolId, staticErr.code, staticErr.message);
 
     const destructive = Boolean(def && def.requiresConfirm) || DESTRUCTIVE_TOOLS.includes(toolId);
     if (destructive) {
@@ -367,6 +490,7 @@ export function createAgentExecutor(agent, options = {}) {
       if (!approved) return fail(toolId, 'E_CONFIRM_REQUIRED', `Người dùng chưa xác nhận '${toolId}'.`);
     }
 
+    const fn = resolve(toolId);
     let timer = null;
     try {
       const timeout = new Promise((_, reject) => {
@@ -400,7 +524,7 @@ export function createAgentExecutor(agent, options = {}) {
     }
   };
 
-  return { execute };
+  return { execute, validateStatic };
 }
 
 function fail(tool, code, message) {
@@ -428,6 +552,30 @@ export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
  * Vòng lặp model ↔ tool. `chat(messages)` trả về text thô của model.
  * @returns {Promise<{text:string, steps:number, toolCalls:object[], observations:object[], error?:string}>}
  */
+function validateToolCallBatch(calls, defs, maxArgBytes = DEFAULT_MAX_ARGS_BYTES, validateStatic = null) {
+  const seenIds = new Set();
+  for (const call of calls) {
+    const toolId = String(call?.tool || '');
+    if (typeof call?.id === 'string' && call.id.trim()) {
+      const normId = call.id.trim();
+      if (seenIds.has(normId)) {
+        return { code: 'E_DUPLICATE_TOOL_ID', message: `Trùng lặp tool call id "${normId}" trong batch.` };
+      }
+      seenIds.add(normId);
+    }
+    if (!toolId || (toolId === 'exec' && !(defs instanceof Map && defs.has('exec')))) {
+      return { code: 'E_TOOL_BATCH_INVALID', message: `Công cụ "${toolId}" không thuộc danh sách được phép trong batch.` };
+    }
+    const staticErr = typeof validateStatic === 'function'
+      ? validateStatic(call)
+      : validateToolCallStatic(call, defs, { maxArgBytes });
+    if (staticErr) {
+      return { code: staticErr.code === 'E_UNKNOWN_TOOL' ? 'E_TOOL_BATCH_INVALID' : staticErr.code, message: staticErr.message };
+    }
+  }
+  return null;
+}
+
 export async function runToolLoop({
   chat,
   messages = [],
@@ -435,7 +583,10 @@ export async function runToolLoop({
   executor,
   maxSteps = 6,
   onEvent,
-  signal = null
+  signal = null,
+  streamHooks = null,
+  strictBatchValidation = false,
+  maxArgBytes = DEFAULT_MAX_ARGS_BYTES,
 }) {
   if (typeof chat !== 'function') throw new Error('runToolLoop: chat() là bắt buộc.');
   if (!executor || typeof executor.execute !== 'function') throw new Error('runToolLoop: executor là bắt buộc.');
@@ -460,29 +611,68 @@ export async function runToolLoop({
   const observations = [];
   let text = '';
   let step = 0;
+  let emittedPriorText = false;
 
   while (step < maxSteps) {
     assertNotAborted();
     step += 1;
-    text = String((await chat(history)) || '');
+    let stepEmittedText = false;
+    const emitStepText = (chunk) => {
+      if (!chunk) return;
+      if (emittedPriorText && !stepEmittedText) {
+        streamHooks.onTextDelta?.('\n');
+      }
+      stepEmittedText = true;
+      streamHooks.onTextDelta?.(chunk);
+    };
+    const uiFilter = streamHooks ? createUiToolJsonFilter(emitStepText) : null;
+    const stepStreamHooks = streamHooks
+      ? {
+          ...streamHooks,
+          onTextDelta: (delta) => { uiFilter.push(delta); },
+        }
+      : null;
+
+    text = String((await chat(history, { step, streamHooks: stepStreamHooks, signal })) || '');
     assertNotAborted();
     emit(onEvent, { type: 'model', step, text });
 
-    const call = extractToolCall(text);
-    if (!call) {
+    const extracted = extractToolCalls(text);
+    uiFilter?.finish(Boolean(extracted));
+    if (stepEmittedText) emittedPriorText = true;
+    if (!extracted) {
       return { text, steps: step, toolCalls, observations };
+    }
+    if (!Array.isArray(extracted) && extracted.error) {
+      throw Object.assign(new Error(extracted.message || 'Tool call payload không hợp lệ.'), {
+        code: extracted.error, category: 'validation', retryableSafe: false,
+      });
+    }
+    const calls = extracted;
+    if (strictBatchValidation && calls.length > 1) {
+      const batchErr = validateToolCallBatch(calls, catalog?.defs, maxArgBytes, executor.validateStatic);
+      if (batchErr) {
+        throw Object.assign(new Error(batchErr.message), {
+          code: batchErr.code, category: 'validation', retryableSafe: false,
+        });
+      }
     }
 
     history.push({ role: 'assistant', content: text });
-    const result = await executor.execute(call);
-    assertNotAborted();
-    toolCalls.push(call);
-    observations.push(result);
-    emit(onEvent, { type: 'tool', step, call, result });
+    const roundResultLines = [];
+    for (const call of calls) {
+      assertNotAborted();
+      const result = await executor.execute(call);
+      assertNotAborted();
+      toolCalls.push(call);
+      observations.push(result);
+      emit(onEvent, { type: 'tool', step, call, result });
+      roundResultLines.push(`${TOOL_RESULT_PREFIX} ${serializeToolResult(result)}`);
+    }
 
     history.push({
       role: 'user',
-      content: `${TOOL_RESULT_PREFIX} ${serializeToolResult(result)}`
+      content: roundResultLines.join('\n'),
     });
   }
 
@@ -538,12 +728,12 @@ export async function installToolCalling(copilot, options = {}) {
   });
   const executor = options.executor || createAgentExecutor(agent, { ...options, defs: catalog.defs });
   const maxSteps = Number.isFinite(options.maxSteps) ? options.maxSteps : 6;
-  const transport = typeof options.transport === 'function' ? options.transport : defaultTransport(copilot);
+  const transport = typeof options.transport === 'function' ? options.transport : createBridgeStreamTransport(copilot, options);
 
   // Giữ đúng tham chiếu gốc (không bind) để uninstall phục hồi y nguyên.
   const original = copilot._callProxyAPI;
 
-  const patched = async function toolCallingProxy(provider, userPrompt, images = [], _streamHooks = null, callOpts = null) {
+  const patched = async function toolCallingProxy(provider, userPrompt, images = [], streamHooks = null, callOpts = null) {
     const turnPlan = callOpts?.turnPlan || copilot._activeTurnPlan || null;
     const lockedProvider = turnPlan?.provider || provider;
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
@@ -558,17 +748,30 @@ export async function installToolCalling(copilot, options = {}) {
     };
 
     const loop = await runToolLoop({
-      chat: (messages) => transport(messages, lockedProvider, turnPlan),
+      chat: (messages, stepOpts) => transport(messages, lockedProvider, turnPlan, stepOpts),
       messages: baseMessages,
       catalog,
       executor: guardedExecutor,
       maxSteps,
       onEvent: options.onEvent,
-      signal
+      signal,
+      streamHooks,
+      strictBatchValidation: true,
+      maxArgBytes: Number.isFinite(options.maxArgBytes) ? options.maxArgBytes : DEFAULT_MAX_ARGS_BYTES,
     });
 
     if (loop.error === 'E_MAX_STEPS') {
-      console.warn('[AgentToolBridge] đạt giới hạn số bước, trả lời phần đã có.');
+      throw Object.assign(
+        new Error('Vòng lặp công cụ AI đã chạm giới hạn số bước tối đa mà chưa có câu trả lời hoàn chỉnh.'),
+        {
+          code: 'E_MAX_STEPS',
+          category: 'tool_loop_limit',
+          retryableSafe: false,
+          toolCalls: loop.toolCalls,
+          observations: loop.observations,
+          partialSideEffects: loop.observations.some((obs) => obs.ok === true && obs.committedTxId),
+        },
+      );
     }
     const parsed = typeof copilot._parseLLMResponse === 'function'
       ? copilot._parseLLMResponse(loop.text)
@@ -606,115 +809,11 @@ export function uninstallToolCalling(copilot) {
   return true;
 }
 
-function defaultTransport(copilot) {
-  return async (messages, provider, turnPlan = null) => {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const parentSignal = copilot._activeAbortController?.signal || null;
-    if (parentSignal?.aborted && controller) controller.abort();
-    const onParentAbort = () => controller?.abort();
-    parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
-    const timer = controller ? setTimeout(() => controller.abort(), 150000) : null;
-    const cloudClient = (typeof window !== 'undefined' && (window.app?.cloud || window.cloudClient)) || null;
-    const loc = typeof window !== 'undefined' ? window.location : null;
-    let plan = turnPlan;
-    if (!plan) {
-      if (typeof copilot._createTurnExecutionPlan === 'function') {
-        try {
-          plan = copilot._createTurnExecutionPlan([], provider);
-        } catch (planErr) {
-          if (timer) clearTimeout(timer);
-          parentSignal?.removeEventListener?.('abort', onParentAbort);
-          throw planErr;
-        }
-      } else {
-        const useCloudRoute = Boolean(cloudClient?.isSignedIn?.());
-        const apiPath = useCloudRoute ? '/api/cloud/ai/chat' : '/api/ai/chat';
-        const effectiveModel = typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(provider) : undefined;
-        const byokKey = typeof copilot._getByokKey === 'function' ? copilot._getByokKey(provider) : '';
-        plan = {
-          provider,
-          model: effectiveModel,
-          authMode: byokKey ? 'byok' : 'managed',
-          useCloudRoute,
-          apiPath,
-          expectedAccountId: (useCloudRoute && cloudClient?.session?.user?.id) ? String(cloudClient.session.user.id) : 'anon',
-          expectedSessionVersion: typeof cloudClient?.sessionVersion === 'number' ? cloudClient.sessionVersion : 0,
-          trustedUrl: resolveTrustedAiApiUrl({ path: apiPath, cloudClient: useCloudRoute ? cloudClient : null, location: loc }),
-          credentialRef: byokKey ? { readKey: () => (typeof copilot._getByokKey === 'function' ? copilot._getByokKey(provider) || null : null) } : null,
-        };
-      }
-    }
-    const effectiveProvider = plan.provider || provider;
-    const effectiveModel = plan.model
-      || (typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(effectiveProvider) : undefined);
-    const authMode = plan.authMode || 'managed';
-    let resp;
-    let url = plan.trustedUrl || '';
-    let activeSecrets = [];
-    try {
-      const bodyJson = JSON.stringify({
-        provider: effectiveProvider,
-        model: effectiveModel,
-        authMode,
-        messages,
-        temperature: 0.35,
-        max_tokens: 12288,
-      });
-      const executed = await executeAuthorizedAiFetch({
-        turnPlan: plan,
-        copilot,
-        cloudClient,
-        location: loc,
-        signal: controller ? controller.signal : parentSignal,
-        body: bodyJson,
-      });
-      url = executed.url;
-      activeSecrets = executed.activeSecrets;
-      resp = executed.resp;
-    } catch (err) {
-      if (err && err.name === 'AbortError') {
-        if (copilot._userAborted || parentSignal?.aborted) {
-          throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', category: 'aborted', retryableSafe: false });
-        }
-        throw Object.assign(new Error('AI không phản hồi sau 60 giây. Hãy thử lại hoặc chọn model khác.'), { code: 'E_TIMEOUT', category: 'upstream_uncertain', retryableSafe: false });
-      }
-      if (err && (err.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(String(err.message || '')))) {
-        throw Object.assign(
-          new Error(`Không kết nối được backend AI (${url}). Hãy kiểm tra server.py đang chạy trên cổng 8080 và tải lại trang.`),
-          { code: 'E_NETWORK', category: 'upstream_uncertain', retryableSafe: false },
-        );
-      }
-      throw err;
-    } finally {
-      if (timer) clearTimeout(timer);
-      parentSignal?.removeEventListener?.('abort', onParentAbort);
-    }
-    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
-      throw Object.assign(
-        new Error('Đích máy chủ AI trả về chuyển hướng không được phép.'),
-        { code: 'E_UPSTREAM_REDIRECT', status: resp.status, category: 'upstream_redirect', retryableSafe: false },
-      );
-    }
-    if (!resp.ok) {
-      const error = await resp.json().catch(() => ({}));
-      const errObj = error?.error && typeof error.error === 'object' ? error.error : {};
-      const rawMsg = errObj.message || (typeof error?.error === 'string' ? error.error : '') || `Dịch vụ AI tạm gián đoạn (HTTP ${resp.status}).`;
-      const hint = errObj.hint ? ` ${errObj.hint}` : '';
-      const cleanMsg = redactSecrets(`${rawMsg}${hint}`, activeSecrets);
-      const meta = parseClientErrorMetadata(resp.status, errObj);
-      throw Object.assign(new Error(cleanMsg), meta);
-    }
-    const data = await resp.json();
-    const text = data?.choices?.[0]?.message?.content;
-    if (!text) throw Object.assign(new Error('Model AI trả về nội dung rỗng.'), { code: 'E_EMPTY_RESPONSE', retryableSafe: false });
-    return text;
-  };
-}
-
 if (typeof window !== 'undefined') {
   window.AgentToolBridge = {
     buildToolCatalog,
     extractToolCall,
+    extractToolCalls,
     createAgentExecutor,
     runToolLoop,
     installToolCalling,
