@@ -644,7 +644,9 @@ pub(crate) fn solve_two_bone_mid_joint(root: Vec3, end_eff: Vec3, len_u: f32, le
     let min_reach = (len_u - len_l).abs().max(1e-4).min(max_reach * 0.999);
     let mut dist = to_end.len();
     if dist < 1e-6 {
-        return root.add(pole_hint.normalized().mul(len_u));
+        let p_dir = pole_hint.sub(root);
+        let dir = if p_dir.len_sq() > 1e-8 { p_dir.normalized() } else { Vec3::Y };
+        return root.add(dir.mul(len_u));
     }
     let dir = to_end.mul(1.0 / dist);
     dist = dist.clamp(min_reach, max_reach);

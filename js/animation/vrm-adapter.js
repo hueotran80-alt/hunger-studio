@@ -341,3 +341,167 @@ export function bakeVRMNormalizedToRawTrack(vrm, clip) {
   for (const tr of passthroughTracks) bakedTracks.push(tr);
   return new THREE.AnimationClip(clip.name, clip.duration, bakedTracks, clip.blendMode);
 }
+
+function resolveVRMInstance(root) {
+  if (!root) return null;
+  if (root.springBoneManager || root.humanoid) return root;
+  if (root.userData?.vrm) return root.userData.vrm;
+  const found = collectVRMRoots(root);
+  return found.length > 0 ? found[0].vrm : null;
+}
+
+function serializeSpringBoneSettings(settings) {
+  const s = settings || {};
+  const gd = s.gravityDir;
+  const gx = Number.isFinite(gd?.x) ? gd.x : (Array.isArray(gd) && Number.isFinite(gd[0]) ? gd[0] : 0);
+  const gy = Number.isFinite(gd?.y) ? gd.y : (Array.isArray(gd) && Number.isFinite(gd[1]) ? gd[1] : -1);
+  const gz = Number.isFinite(gd?.z) ? gd.z : (Array.isArray(gd) && Number.isFinite(gd[2]) ? gd[2] : 0);
+  return {
+    stiffness: Number.isFinite(s.stiffness) ? s.stiffness : 1,
+    dragForce: Number.isFinite(s.dragForce) ? s.dragForce : 0.4,
+    gravityPower: Number.isFinite(s.gravityPower) ? s.gravityPower : 0,
+    gravityDir: [gx, gy, gz],
+    hitRadius: Number.isFinite(s.hitRadius) ? s.hitRadius : 0.02,
+  };
+}
+
+function getSpringBoneJointList(vrm) {
+  const raw = vrm?.springBoneManager?.joints;
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw : Array.from(raw);
+}
+
+export function inspectVRMSpringBones(root) {
+  const vrm = resolveVRMInstance(root);
+  if (!vrm) {
+    return { hasVRM: false, vrmVersion: null, count: 0, joints: [] };
+  }
+  const joints = getSpringBoneJointList(vrm);
+  return {
+    hasVRM: true,
+    vrmVersion: root?.userData?.vrmVersion ?? vrm.meta?.metaVersion ?? null,
+    count: joints.length,
+    joints: joints.map((j, index) => ({
+      index,
+      boneName: j?.bone?.name || `spring_${index}`,
+      childName: j?.child?.name || null,
+      settings: serializeSpringBoneSettings(j?.settings),
+    })),
+  };
+}
+
+export function updateVRMSpringBone(root, jointIndexOrName, patch = {}) {
+  const vrm = resolveVRMInstance(root);
+  if (!vrm || !vrm.springBoneManager) {
+    throw new Error('Target object does not contain a VRM SpringBoneManager.');
+  }
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('SpringBone patch must be a plain object.');
+  }
+  const joints = getSpringBoneJointList(vrm);
+  if (joints.length === 0) {
+    throw new Error('VRM has no SpringBone joints.');
+  }
+  let targetIdx = -1;
+  if (typeof jointIndexOrName === 'number' && Number.isInteger(jointIndexOrName)) {
+    if (jointIndexOrName >= 0 && jointIndexOrName < joints.length) targetIdx = jointIndexOrName;
+  } else if (typeof jointIndexOrName === 'string' && jointIndexOrName.trim()) {
+    const want = jointIndexOrName.trim().toLowerCase();
+    targetIdx = joints.findIndex((j, i) => String(j?.bone?.name || `spring_${i}`).toLowerCase() === want);
+  }
+  if (targetIdx < 0) {
+    throw new Error(`SpringBone joint "${jointIndexOrName}" was not found.`);
+  }
+
+  const joint = joints[targetIdx];
+  const s = joint.settings || (joint.settings = {});
+  const before = serializeSpringBoneSettings(s);
+
+  const checkNum = (val, label, lo, hi) => {
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < lo || val > hi) {
+      throw new Error(`${label} must be a finite number in [${lo}, ${hi}].`);
+    }
+    return val;
+  };
+  let nextDir = null;
+  if (patch.gravityDir !== undefined) {
+    const raw = patch.gravityDir;
+    const arr = Array.isArray(raw) && raw.length === 3
+      ? raw
+      : (raw && typeof raw === 'object' ? [raw.x, raw.y, raw.z] : null);
+    if (!arr || !arr.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      throw new Error('gravityDir must be a 3-number finite vector.');
+    }
+    const len = Math.hypot(arr[0], arr[1], arr[2]);
+    if (!(len > 1e-6)) throw new Error('gravityDir must be a non-zero vector.');
+    nextDir = [arr[0] / len, arr[1] / len, arr[2] / len];
+  }
+  const nextStiffness = patch.stiffness !== undefined ? checkNum(patch.stiffness, 'stiffness', 0, 10) : undefined;
+  const nextDrag = patch.dragForce !== undefined ? checkNum(patch.dragForce, 'dragForce', 0, 1) : undefined;
+  const nextGravPow = patch.gravityPower !== undefined ? checkNum(patch.gravityPower, 'gravityPower', 0, 10) : undefined;
+  const nextRadius = patch.hitRadius !== undefined ? checkNum(patch.hitRadius, 'hitRadius', 0, 10) : undefined;
+  if (
+    nextStiffness === undefined && nextDrag === undefined
+    && nextGravPow === undefined && nextRadius === undefined && nextDir === null
+  ) {
+    throw new Error('SpringBone patch must specify at least one setting (stiffness, dragForce, gravityPower, gravityDir, hitRadius).');
+  }
+
+  if (nextStiffness !== undefined) s.stiffness = nextStiffness;
+  if (nextDrag !== undefined) s.dragForce = nextDrag;
+  if (nextGravPow !== undefined) s.gravityPower = nextGravPow;
+  if (nextRadius !== undefined) s.hitRadius = nextRadius;
+  if (nextDir !== null) {
+    if (s.gravityDir?.set) s.gravityDir.set(nextDir[0], nextDir[1], nextDir[2]);
+    else s.gravityDir = new THREE.Vector3(nextDir[0], nextDir[1], nextDir[2]);
+  }
+  if (patch.reset !== false) {
+    vrm.springBoneManager.reset?.();
+  }
+  return {
+    index: targetIdx,
+    boneName: joint?.bone?.name || `spring_${targetIdx}`,
+    before,
+    after: serializeSpringBoneSettings(s),
+  };
+}
+
+export function resetVRMSpringBones(root) {
+  const vrm = resolveVRMInstance(root);
+  if (!vrm || !vrm.springBoneManager) {
+    return { hasVRM: Boolean(vrm), reset: false, count: 0 };
+  }
+  const joints = getSpringBoneJointList(vrm);
+  vrm.springBoneManager.reset?.();
+  return { hasVRM: true, reset: true, count: joints.length };
+}
+
+export function captureVRMSpringBoneSnapshot(root) {
+  const vrm = resolveVRMInstance(root);
+  if (!vrm?.springBoneManager?.joints) return null;
+  const joints = getSpringBoneJointList(vrm);
+  return JSON.stringify(joints.map((j) => serializeSpringBoneSettings(j?.settings)));
+}
+
+export function restoreVRMSpringBoneSnapshot(root, snapJson) {
+  const vrm = resolveVRMInstance(root);
+  if (!vrm?.springBoneManager?.joints || !snapJson) return false;
+  const list = JSON.parse(snapJson);
+  const joints = getSpringBoneJointList(vrm);
+  const count = Math.min(joints.length, Array.isArray(list) ? list.length : 0);
+  for (let i = 0; i < count; i += 1) {
+    const s = joints[i]?.settings;
+    const saved = list[i];
+    if (!s || !saved) continue;
+    s.stiffness = saved.stiffness;
+    s.dragForce = saved.dragForce;
+    s.gravityPower = saved.gravityPower;
+    s.hitRadius = saved.hitRadius;
+    if (Array.isArray(saved.gravityDir) && saved.gravityDir.length === 3) {
+      if (s.gravityDir?.set) s.gravityDir.set(saved.gravityDir[0], saved.gravityDir[1], saved.gravityDir[2]);
+      else s.gravityDir = new THREE.Vector3(saved.gravityDir[0], saved.gravityDir[1], saved.gravityDir[2]);
+    }
+  }
+  vrm.springBoneManager.reset?.();
+  return true;
+}

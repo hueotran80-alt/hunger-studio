@@ -5424,6 +5424,21 @@ export class RigSystem {
     return key;
   }
 
+  deleteCustomPose(poseKey) {
+    if (typeof poseKey !== 'string' || !poseKey.trim()) return false;
+    const key = poseKey.trim();
+    if (!this.customPoses || !Object.prototype.hasOwnProperty.call(this.customPoses, key)) {
+      return false;
+    }
+    const removed = this.customPoses[key];
+    delete this.customPoses[key];
+    this._persistCustomPoses();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('blender:custom-pose-removed', { detail: { key, removed } }));
+    }
+    return true;
+  }
+
   _loadCustomPoses() {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {

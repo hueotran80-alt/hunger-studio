@@ -150,7 +150,7 @@ try {
   });
   const pyMcp = new StdioMcpClient(mcpProc);
 
-  await test('Python MCP stdio <-> Edge Miniflare DO: exact 38 tools schema parity', async () => {
+  await test('Python MCP stdio <-> Edge Miniflare DO: exact 39 tools schema parity', async () => {
     const pyInit = await pyMcp.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -168,7 +168,7 @@ try {
 
     const pyNames = pyToolsRes.result.tools.map((t) => t.name).sort();
     const edgeNames = edgeToolsRes.result.tools.map((t) => t.name).sort();
-    assert.equal(pyNames.length, 38);
+    assert.equal(pyNames.length, 39);
     assert.deepEqual(pyNames, edgeNames);
   });
 
