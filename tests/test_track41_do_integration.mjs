@@ -174,12 +174,12 @@ if (isEntry) {
     const seenReqs = [];
     let client = await connectBrowserBridgeSocket({ wsBaseUrl: env.wsBaseUrl, onReq: (r) => seenReqs.push(r) });
     try {
-      await test('Real workerd DO + WS: initialize & tools/list serve exact 34 shared tools', async () => {
+      await test('Real workerd DO + WS: initialize & tools/list serve exact 37 shared tools', async () => {
         const init = await mcpRpc(env.baseUrl, 'initialize', {});
         assert.equal(init.status, 200);
         assert.equal(init.json.result.serverInfo.name, 'hunger-3d-studio');
         const list = await mcpRpc(env.baseUrl, 'tools/list', {});
-        assert.equal(list.json.result.tools.length, 34);
+        assert.equal(list.json.result.tools.length, 37);
         assert.deepEqual(list.json.result.tools.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
       });
 

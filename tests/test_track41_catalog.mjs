@@ -28,7 +28,7 @@ async function test(name, fn) {
   }
 }
 
-await test('Catalog JSON chunks stay <= 500 lines and contain exact 34 valid unique tools', () => {
+await test('Catalog JSON chunks stay <= 500 lines and contain exact 37 valid unique tools', () => {
   const dir = path.join(ROOT, 'js/agent/catalog');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
   assert.deepEqual(files, ['agent-policies.json', 'core.json', 'material-render.json', 'modeling-sculpt-anim.json']);
@@ -36,9 +36,9 @@ await test('Catalog JSON chunks stay <= 500 lines and contain exact 34 valid uni
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
     assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
   }
-  assert.equal(MCP_CATALOG.length, 34);
-  assert.equal(MCP_TOOL_MAP.size, 34);
-  assert.equal(MCP_TOOLS.length, 34);
+  assert.equal(MCP_CATALOG.length, 37);
+  assert.equal(MCP_TOOL_MAP.size, 37);
+  assert.equal(MCP_TOOLS.length, 37);
   assert.deepEqual(MCP_TOOLS.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
   assert.deepEqual(toMcpToolDefinitions().map((t) => t.name), MCP_CATALOG.map((t) => t.name));
 });
@@ -89,6 +89,14 @@ await test('Mapped agent methods in catalog exist in AgentManifest and resolve c
   assert.equal(getPolicyByAgentMethod('modifier.add')?.readOnly, false);
   assert.equal(getPolicyByAgentMethod('cad.inspect')?.readOnly, true);
   assert.equal(getPolicyByAgentMethod('cad.fillet')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('shader.listNodeTypes')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('shader.inspect')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('shader.create')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('paintLayer.status')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('paintLayer.list')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('paintLayer.stroke')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('bake.listModes')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('bake.map')?.readOnly, false);
 });
 
 await test('Negative controls: duplicate ID, bad txMode, timeout > 120000, missing target throw', () => {

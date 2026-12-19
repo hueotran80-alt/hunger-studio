@@ -5,6 +5,16 @@
  */
 
 import * as THREE from 'three';
+import {
+  isSharedRenderKernelReady,
+  compositePaintLayerInWasm,
+  strokePaintCapsuleInWasm,
+  heightToNormalInWasm,
+} from '../render/rust-render-bridge.js';
+
+export const PAINT_BLEND_MODES = Object.freeze([
+  'normal', 'multiply', 'add', 'screen', 'overlay', 'darken', 'lighten', 'subtract',
+]);
 
 export const PAINT_SLOTS = {
   baseColor: {
@@ -71,7 +81,7 @@ export class PixelSurface {
       const c = document.createElement('canvas');
       c.width = this.width;
       c.height = this.height;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
+      const ctx = typeof c?.getContext === 'function' ? c.getContext('2d', { willReadFrequently: true }) : null;
       if (ctx) {
         this.canvas = c;
         this._ctx = ctx;
@@ -195,10 +205,14 @@ export class PaintLayer {
     this.name = name;
     this.visible = options.visible !== false;
     this.opacity = Number.isFinite(options.opacity) ? Math.max(0, Math.min(1, options.opacity)) : 1.0;
-    this.blendMode = options.blendMode || 'normal'; // 'normal' | 'multiply' | 'add'
+    this.blendMode = PAINT_BLEND_MODES.includes(options.blendMode) ? options.blendMode : 'normal';
     this.surface = new PixelSurface(width, height, options.fillRgba || null);
     if (options.bytes) {
       this.surface.setBytes(options.bytes);
+    }
+    this.mask = null;
+    if (options.mask && options.mask.length === this.surface.width * this.surface.height) {
+      this.mask = new Uint8ClampedArray(options.mask);
     }
   }
 
@@ -224,8 +238,119 @@ export class PaintLayer {
       width: this.width,
       height: this.height,
       bytes: new Uint8ClampedArray(this.data),
+      mask: this.mask ? new Uint8ClampedArray(this.mask) : null,
     };
   }
+}
+
+function jsBlendChannel(b, s, mode) {
+  switch (mode) {
+    case 'multiply': return (b * s) / 255;
+    case 'add': return Math.min(255, b + s);
+    case 'screen': return 255 - ((255 - b) * (255 - s)) / 255;
+    case 'overlay': {
+      const bn = b / 255;
+      const sn = s / 255;
+      const r = bn < 0.5 ? 2 * bn * sn : 1 - 2 * (1 - bn) * (1 - sn);
+      return r * 255;
+    }
+    case 'darken': return Math.min(b, s);
+    case 'lighten': return Math.max(b, s);
+    case 'subtract': return Math.max(0, b - s);
+    default: return s;
+  }
+}
+
+function jsStrokeCapsule(dst, width, height, { x0, y0, x1, y1, radius, hardness = 0.5, rgba = [255, 255, 255, 255], opacity = 1.0, erase = false }) {
+  if (!Number.isFinite(radius) || radius <= 0 || !Number.isFinite(opacity) || opacity <= 0) return 0;
+  const r = rgba[0] | 0, g = rgba[1] | 0, b = rgba[2] | 0, a = (rgba[3] ?? 255) | 0;
+  if (!erase && a === 0) return 0;
+  const minX = Math.max(0, Math.min(width - 1, Math.floor(Math.min(x0, x1) - radius)));
+  const maxX = Math.max(0, Math.min(width - 1, Math.ceil(Math.max(x0, x1) + radius)));
+  const minY = Math.max(0, Math.min(height - 1, Math.floor(Math.min(y0, y1) - radius)));
+  const maxY = Math.max(0, Math.min(height - 1, Math.ceil(Math.max(y0, y1) + radius)));
+  const rSq = radius * radius;
+  const invR = 1 / radius;
+  const h = Math.max(0, Math.min(0.98, hardness));
+  const vx = x1 - x0, vy = y1 - y0;
+  const lenSq = vx * vx + vy * vy;
+  const saScale = (a / 255) * opacity;
+  let touched = 0;
+  for (let y = minY; y <= maxY; y++) {
+    const py = y + 0.5;
+    const rowOff = y * width;
+    for (let x = minX; x <= maxX; x++) {
+      const px = x + 0.5;
+      let d2;
+      if (lenSq <= 1e-12) {
+        const dx = px - x0, dy = py - y0;
+        d2 = dx * dx + dy * dy;
+      } else {
+        const t = Math.max(0, Math.min(1, ((px - x0) * vx + (py - y0) * vy) / lenSq));
+        const dx = px - (x0 + vx * t), dy = py - (y0 + vy * t);
+        d2 = dx * dx + dy * dy;
+      }
+      if (d2 > rSq) continue;
+      const distNorm = Math.min(1, Math.sqrt(d2) * invR);
+      let fall = 1;
+      if (distNorm > h) {
+        const k = (distNorm - h) / (1 - h);
+        const s = 1 - k;
+        fall = s * s * (3 - 2 * s);
+      }
+      if (fall <= 1e-6) continue;
+      const i = (rowOff + x) * 4;
+      if (erase) {
+        dst[i + 3] = clampU8(dst[i + 3] * (1 - Math.min(1, opacity * fall)));
+      } else {
+        const alpha = Math.min(1, saScale * fall);
+        const da = dst[i + 3] / 255;
+        const outA = alpha + da * (1 - alpha);
+        if (outA > 1e-6) {
+          const invOut = 1 / outA;
+          const wDst = da * (1 - alpha);
+          dst[i] = clampU8((r * alpha + dst[i] * wDst) * invOut);
+          dst[i + 1] = clampU8((g * alpha + dst[i + 1] * wDst) * invOut);
+          dst[i + 2] = clampU8((b * alpha + dst[i + 2] * wDst) * invOut);
+          dst[i + 3] = clampU8(outA * 255);
+        }
+      }
+      touched += 1;
+    }
+  }
+  return touched;
+}
+
+function jsHeightToNormal(heightRgba, width, height, strength = 2.0, invertY = false) {
+  const out = new Uint8ClampedArray(width * height * 4);
+  const sampleH = (x, y) => {
+    const i = (y * width + x) * 4;
+    return (0.299 * heightRgba[i] + 0.587 * heightRgba[i + 1] + 0.114 * heightRgba[i + 2]) / 255;
+  };
+  const scale = strength / 16;
+  const ySign = invertY ? -1 : 1;
+  for (let y = 0; y < height; y++) {
+    const ym = Math.max(0, y - 1);
+    const yp = Math.min(height - 1, y + 1);
+    for (let x = 0; x < width; x++) {
+      const xm = Math.max(0, x - 1);
+      const xp = Math.min(width - 1, x + 1);
+      const tl = sampleH(xm, ym), tc = sampleH(x, ym), tr = sampleH(xp, ym);
+      const ml = sampleH(xm, y), mr = sampleH(xp, y);
+      const bl = sampleH(xm, yp), bc = sampleH(x, yp), br = sampleH(xp, yp);
+      const dx = (3 * tr + 10 * mr + 3 * br) - (3 * tl + 10 * ml + 3 * bl);
+      const dyDown = (3 * bl + 10 * bc + 3 * br) - (3 * tl + 10 * tc + 3 * tr);
+      const nx = -dx * scale;
+      const ny = dyDown * scale * ySign;
+      const invLen = 1 / Math.hypot(nx, ny, 1);
+      const o = (y * width + x) * 4;
+      out[o] = clampU8((nx * invLen * 0.5 + 0.5) * 255);
+      out[o + 1] = clampU8((ny * invLen * 0.5 + 0.5) * 255);
+      out[o + 2] = clampU8((invLen * 0.5 + 0.5) * 255);
+      out[o + 3] = 255;
+    }
+  }
+  return out;
 }
 
 const STACK_BY_MATERIAL = new WeakMap();
@@ -236,6 +361,7 @@ export class PaintLayerStack {
     this.dataBlockRegistry = options.dataBlockRegistry || null;
     this.blobStore = options.blobStore || null;
     this.slots = new Map();
+    this.revision = 0;
     if (material && typeof material === 'object') {
       STACK_BY_MATERIAL.set(material, this);
     }
@@ -287,15 +413,20 @@ export class PaintLayerStack {
     let texture = existingTex;
     if (!texture || (!texture.isCanvasTexture && !texture.isDataTexture)) {
       texture = this._createTextureFromSurface(composite, spec.srgb);
-    } else {
-      // Replace backing image cleanly if surface canvas exists
-      if (composite.canvas) {
-        texture = this._createTextureFromSurface(composite, spec.srgb);
-      } else {
-        texture.image = { data: composite.data, width: w, height: h };
+    } else if (composite.canvas) {
+      if (texture.isCanvasTexture && texture.image?.width === w && texture.image?.height === h) {
+        texture.image = composite.canvas;
         texture.flipY = true;
         texture.needsUpdate = true;
+      } else {
+        texture = this._createTextureFromSurface(composite, spec.srgb);
       }
+    } else if (texture.isDataTexture && texture.image?.width === w && texture.image?.height === h) {
+      texture.image = { data: composite.data, width: w, height: h };
+      texture.flipY = true;
+      texture.needsUpdate = true;
+    } else {
+      texture = this._createTextureFromSurface(composite, spec.srgb);
     }
 
     slot = {
@@ -313,7 +444,7 @@ export class PaintLayerStack {
       this.material[spec.mapKey] = texture;
       this.material.needsUpdate = true;
     }
-    this.compositeSlot(spec.key);
+    this.compositeSlot(spec.key, { forceJs: Boolean(opts.forceJs) });
     this._registerImageDataBlock(spec.key, slot);
     return slot;
   }
@@ -352,16 +483,110 @@ export class PaintLayerStack {
     return slot.layers.find((l) => l.id === slot.activeLayerId) || slot.layers[slot.layers.length - 1];
   }
 
-  addLayer(slotKey = 'baseColor', name = null, fillRgba = [0, 0, 0, 0]) {
-    const slot = this.ensureSlot(slotKey);
-    const layer = new PaintLayer(name || `Layer ${slot.layers.length + 1}`, slot.width, slot.height, { fillRgba });
+  addLayer(slotKey = 'baseColor', name = null, fillRgba = [0, 0, 0, 0], options = {}) {
+    const forceJs = Boolean(options.forceJs);
+    const slot = this.ensureSlot(slotKey, 1024, 1024, { forceJs });
+    const layer = new PaintLayer(name || `Layer ${slot.layers.length + 1}`, slot.width, slot.height, {
+      ...options,
+      fillRgba,
+    });
     slot.layers.push(layer);
     slot.activeLayerId = layer.id;
-    this.compositeSlot(slotKey);
+    this.compositeSlot(slotKey, { forceJs });
     return layer;
   }
 
-  removeLayer(slotKey, layerId) {
+  updateLayer(slotKey, layerId, patch = {}, opts = {}) {
+    const slot = this.slots.get(slotKey);
+    if (!slot) return null;
+    const layer = slot.layers.find((l) => l.id === layerId);
+    if (!layer) return null;
+    if (patch.name !== undefined) layer.name = String(patch.name);
+    if (patch.visible !== undefined) layer.visible = Boolean(patch.visible);
+    if (patch.opacity !== undefined && Number.isFinite(Number(patch.opacity))) {
+      layer.opacity = Math.max(0, Math.min(1, Number(patch.opacity)));
+    }
+    if (patch.blendMode !== undefined && PAINT_BLEND_MODES.includes(patch.blendMode)) {
+      layer.blendMode = patch.blendMode;
+    }
+    if (patch.mask !== undefined) {
+      if (patch.mask === null) layer.mask = null;
+      else if (patch.mask.length === layer.width * layer.height) layer.mask = new Uint8ClampedArray(patch.mask);
+    }
+    this.compositeSlot(slotKey, opts);
+    return layer;
+  }
+
+  reorderLayer(slotKey, layerId, toIndex, opts = {}) {
+    const slot = this.slots.get(slotKey);
+    if (!slot) return false;
+    const fromIdx = slot.layers.findIndex((l) => l.id === layerId);
+    if (fromIdx === -1) return false;
+    const clampedTo = Math.max(0, Math.min(slot.layers.length - 1, toIndex | 0));
+    if (fromIdx === clampedTo) return true;
+    const [moved] = slot.layers.splice(fromIdx, 1);
+    slot.layers.splice(clampedTo, 0, moved);
+    this.compositeSlot(slotKey, opts);
+    return true;
+  }
+
+  strokeLayer(slotKey, layerId, strokeOpts = {}) {
+    const slot = this.slots.get(slotKey);
+    if (!slot) return null;
+    const layer = layerId ? slot.layers.find((l) => l.id === layerId) : this.getActiveLayer(slotKey);
+    if (!layer) return null;
+    const forceJs = Boolean(strokeOpts.forceJs);
+    let touched = null;
+    let accelBackend = 'js';
+    if (!forceJs && isSharedRenderKernelReady()) {
+      const wasmTouched = strokePaintCapsuleInWasm(layer.data, layer.width, layer.height, strokeOpts);
+      if (wasmTouched !== null) {
+        touched = wasmTouched;
+        accelBackend = 'rust-wasm';
+      }
+    }
+    if (touched === null) {
+      touched = jsStrokeCapsule(layer.data, layer.width, layer.height, strokeOpts);
+      accelBackend = 'js';
+    }
+    layer.surface.syncToCanvas();
+    if (strokeOpts.recomposite !== false) {
+      this.compositeSlot(slotKey, { forceJs });
+    }
+    return { layerId: layer.id, touched, accelBackend, compositeBackend: slot.lastAccelBackend };
+  }
+
+  heightToNormalSlot(sourceSlotKey = 'bump', targetSlotKey = 'normal', { strength = 2.0, invertY = false, layerName = 'Normal from Height', forceJs = false } = {}) {
+    const srcSlot = this.slots.get(sourceSlotKey);
+    if (!srcSlot) return null;
+    this.compositeSlot(sourceSlotKey, { forceJs });
+    const srcData = srcSlot.composite.data;
+    let normalBytes = null;
+    let accelBackend = 'js';
+    if (!forceJs && isSharedRenderKernelReady()) {
+      const wasmNorm = heightToNormalInWasm(srcData, srcSlot.width, srcSlot.height, strength, invertY);
+      if (wasmNorm) {
+        normalBytes = wasmNorm;
+        accelBackend = 'rust-wasm';
+      }
+    }
+    if (!normalBytes) {
+      normalBytes = jsHeightToNormal(srcData, srcSlot.width, srcSlot.height, strength, invertY);
+      accelBackend = 'js';
+    }
+    this.applyRawRgbaToSlot(targetSlotKey, normalBytes, srcSlot.width, srcSlot.height, layerName, { forceJs });
+    return {
+      sourceSlot: sourceSlotKey,
+      targetSlot: targetSlotKey,
+      width: srcSlot.width,
+      height: srcSlot.height,
+      strength,
+      invertY: Boolean(invertY),
+      accelBackend,
+    };
+  }
+
+  removeLayer(slotKey, layerId, opts = {}) {
     const slot = this.slots.get(slotKey);
     if (!slot || slot.layers.length <= 1) return false;
     const idx = slot.layers.findIndex((l) => l.id === layerId);
@@ -370,7 +595,7 @@ export class PaintLayerStack {
     if (slot.activeLayerId === layerId) {
       slot.activeLayerId = slot.layers[Math.max(0, idx - 1)].id;
     }
-    this.compositeSlot(slotKey);
+    this.compositeSlot(slotKey, opts);
     return true;
   }
 
@@ -388,12 +613,25 @@ export class PaintLayerStack {
   restoreSlotSnapshot(slotKey, snap) {
     if (!snap) return;
     const slot = this.ensureSlot(slotKey, snap.width, snap.height);
+    if (slot.width !== snap.width || slot.height !== snap.height) {
+      const spec = PAINT_SLOTS[slotKey] || PAINT_SLOTS.baseColor;
+      slot.width = snap.width;
+      slot.height = snap.height;
+      slot.composite = new PixelSurface(snap.width, snap.height, spec.defaultRgba);
+      const tex = this._createTextureFromSurface(slot.composite, slot.srgb);
+      slot.texture = tex;
+      if (this.material) {
+        this.material[spec.mapKey] = tex;
+        this.material.needsUpdate = true;
+      }
+    }
     slot.layers = snap.layers.map((s) => new PaintLayer(s.name, s.width, s.height, {
       id: s.id,
       visible: s.visible,
       opacity: s.opacity,
       blendMode: s.blendMode,
       bytes: s.bytes,
+      mask: s.mask || null,
     }));
     slot.activeLayerId = snap.activeLayerId;
     this.compositeSlot(slotKey);
@@ -401,8 +639,9 @@ export class PaintLayerStack {
 
   /**
    * Composites visible layers in the slot into `slot.composite` and flags `slot.texture.needsUpdate = true`.
+   * Automatically accelerates via Rust WASM (`rk_paint_composite_layer`) when initialized and `!forceJs`.
    */
-  compositeSlot(slotKey = 'baseColor') {
+  compositeSlot(slotKey = 'baseColor', { forceJs = false } = {}) {
     const slot = this.slots.get(slotKey);
     if (!slot) return null;
     const out = slot.composite.data;
@@ -418,36 +657,48 @@ export class PaintLayerStack {
       out[i + 3] = da;
     }
 
+    let wasmLayers = 0;
+    let jsLayers = 0;
+
     for (const layer of slot.layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
       const src = layer.data;
       const op = layer.opacity;
       const mode = layer.blendMode;
-      for (let i = 0; i < nPix * 4; i += 4) {
-        const sa = (src[i + 3] / 255) * op;
+      const mask = layer.mask && layer.mask.length === nPix ? layer.mask : null;
+
+      if (!forceJs && isSharedRenderKernelReady()) {
+        const ok = compositePaintLayerInWasm(out, src, mask, nPix, op, mode);
+        if (ok) {
+          wasmLayers += 1;
+          continue;
+        }
+      }
+
+      jsLayers += 1;
+      for (let p = 0; p < nPix; p++) {
+        const i = p * 4;
+        const srcA = src[i + 3];
+        if (srcA === 0) continue;
+        const maskFactor = mask ? (mask[p] / 255) : 1;
+        if (maskFactor <= 0) continue;
+        const sa = (srcA / 255) * maskFactor * op;
         if (sa <= 0) continue;
-        const sr = src[i];
-        const sg = src[i + 1];
-        const sb = src[i + 2];
         const br = out[i];
         const bg = out[i + 1];
         const bb = out[i + 2];
-        let rr = sr, rg = sg, rb = sb;
-        if (mode === 'multiply') {
-          rr = (br * sr) / 255;
-          rg = (bg * sg) / 255;
-          rb = (bb * sb) / 255;
-        } else if (mode === 'add') {
-          rr = Math.min(255, br + sr);
-          rg = Math.min(255, bg + sg);
-          rb = Math.min(255, bb + sb);
-        }
+        const rr = jsBlendChannel(br, src[i], mode);
+        const rg = jsBlendChannel(bg, src[i + 1], mode);
+        const rb = jsBlendChannel(bb, src[i + 2], mode);
         out[i] = clampU8(br + (rr - br) * sa);
         out[i + 1] = clampU8(bg + (rg - bg) * sa);
         out[i + 2] = clampU8(bb + (rb - bb) * sa);
         out[i + 3] = 255;
       }
     }
+
+    slot.lastAccelBackend = wasmLayers > 0 && jsLayers === 0 ? 'rust-wasm' : (wasmLayers > 0 ? 'mixed' : 'js');
+    this.revision += 1;
 
     slot.composite.syncToCanvas();
     if (slot.texture) {
@@ -462,22 +713,19 @@ export class PaintLayerStack {
   /**
    * Captures baked or painted RGBA8 buffer into an active/new layer on `slotKey`.
    */
-  applyRawRgbaToSlot(slotKey, rgba, width, height, layerName = 'Baked Map') {
-    const slot = this.ensureSlot(slotKey, width, height);
+  applyRawRgbaToSlot(slotKey, rgba, width, height, layerName = 'Baked Map', opts = {}) {
+    const slot = this.ensureSlot(slotKey, width, height, opts);
     if (slot.width !== width || slot.height !== height) {
-      // Resize slot backing cleanly to match bake target resolution
+      // Resize slot backing cleanly to match bake target resolution without eagerly disposing prior texture (Undo-safe)
       slot.width = width;
       slot.height = height;
       slot.composite = new PixelSurface(width, height, PAINT_SLOTS[slotKey]?.defaultRgba);
       const tex = this._createTextureFromSurface(slot.composite, slot.srgb);
+      slot.texture = tex;
       if (this.material) {
         const spec = PAINT_SLOTS[slotKey] || PAINT_SLOTS.baseColor;
-        slot.texture?.dispose?.();
-        slot.texture = tex;
         this.material[spec.mapKey] = tex;
         this.material.needsUpdate = true;
-      } else {
-        slot.texture = tex;
       }
       slot.layers = [];
     }
@@ -490,7 +738,7 @@ export class PaintLayerStack {
       slot.layers.push(layer);
       slot.activeLayerId = layer.id;
     }
-    this.compositeSlot(slotKey);
+    this.compositeSlot(slotKey, opts);
     this._registerImageDataBlock(slotKey, slot);
     return slot;
   }
@@ -500,7 +748,10 @@ export class PaintLayerStack {
     for (const [key, slot] of this.slots.entries()) {
       resolved.set(key, slot.layers.map((layer) => {
         const bytes = new Uint8Array(layer.data.buffer, layer.data.byteOffset, layer.data.byteLength);
-        return { b64: bytesToB64(bytes) };
+        const mask = layer.mask
+          ? { b64: bytesToB64(new Uint8Array(layer.mask.buffer, layer.mask.byteOffset, layer.mask.byteLength)) }
+          : null;
+        return { pixels: { b64: bytesToB64(bytes) }, mask };
       }));
     }
     return encodeSlotsWithResolvedPayloads(this.slots, resolved);
@@ -514,7 +765,16 @@ export class PaintLayerStack {
       for (const layer of slot.layers) {
         const bytes = new Uint8Array(layer.data.buffer, layer.data.byteOffset, layer.data.byteLength);
         const res = await putBlobFn(bytes, { mime: 'application/octet-stream', kind: `paint_${key}` });
-        payloads.push({ __blobRef: typeof res === 'string' ? res : res.ref, byteLength: bytes.byteLength });
+        let maskPayload = null;
+        if (layer.mask) {
+          const mBytes = new Uint8Array(layer.mask.buffer, layer.mask.byteOffset, layer.mask.byteLength);
+          const mRes = await putBlobFn(mBytes, { mime: 'application/octet-stream', kind: `paint_${key}_mask` });
+          maskPayload = { __blobRef: typeof mRes === 'string' ? mRes : mRes.ref, byteLength: mBytes.byteLength };
+        }
+        payloads.push({
+          pixels: { __blobRef: typeof res === 'string' ? res : res.ref, byteLength: bytes.byteLength },
+          mask: maskPayload,
+        });
       }
       resolved.set(key, payloads);
     }
@@ -523,19 +783,22 @@ export class PaintLayerStack {
 
   static fromJSONSync(material, data, options = {}) {
     const decoded = new Map();
+    const decodedMasks = new Map();
     if (data && typeof data === 'object') {
       for (const [slotKey, slotData] of Object.entries(data)) {
         if (!slotData || !Array.isArray(slotData.layers)) continue;
         slotData.layers.forEach((l, idx) => {
           if (l.pixels?.b64) decoded.set(`${slotKey}:${idx}`, b64ToBytes(l.pixels.b64));
+          if (l.mask?.b64) decodedMasks.set(`${slotKey}:${idx}`, b64ToBytes(l.mask.b64));
         });
       }
     }
-    return buildStackFromDecodedSlots(material, data, decoded, options);
+    return buildStackFromDecodedSlots(material, data, decoded, decodedMasks, options);
   }
 
   static async fromJSON(material, data, getBlobFn = null, options = {}) {
     const decoded = new Map();
+    const decodedMasks = new Map();
     if (data && typeof data === 'object') {
       for (const [slotKey, slotData] of Object.entries(data)) {
         if (!slotData || !Array.isArray(slotData.layers)) continue;
@@ -547,10 +810,16 @@ export class PaintLayerStack {
           } else if (l.pixels?.b64) {
             decoded.set(`${slotKey}:${idx}`, b64ToBytes(l.pixels.b64));
           }
+          if (l.mask?.__blobRef && typeof getBlobFn === 'function') {
+            const rawMask = await getBlobFn(l.mask.__blobRef);
+            if (rawMask) decodedMasks.set(`${slotKey}:${idx}`, new Uint8ClampedArray(rawMask.buffer, rawMask.byteOffset, rawMask.byteLength));
+          } else if (l.mask?.b64) {
+            decodedMasks.set(`${slotKey}:${idx}`, b64ToBytes(l.mask.b64));
+          }
         }
       }
     }
-    return buildStackFromDecodedSlots(material, data, decoded, options);
+    return buildStackFromDecodedSlots(material, data, decoded, decodedMasks, options);
   }
 }
 
@@ -584,22 +853,28 @@ function encodeSlotsWithResolvedPayloads(slots, resolvedPayloads) {
       width: slot.width,
       height: slot.height,
       activeLayerId: slot.activeLayerId,
-      layers: slot.layers.map((layer, idx) => ({
-        id: layer.id,
-        name: layer.name,
-        visible: layer.visible,
-        opacity: layer.opacity,
-        blendMode: layer.blendMode,
-        width: layer.width,
-        height: layer.height,
-        pixels: payloads[idx],
-      })),
+      layers: slot.layers.map((layer, idx) => {
+        const entry = payloads[idx];
+        const pixels = entry && 'pixels' in entry ? entry.pixels : entry;
+        const mask = entry && 'mask' in entry ? entry.mask : null;
+        return {
+          id: layer.id,
+          name: layer.name,
+          visible: layer.visible,
+          opacity: layer.opacity,
+          blendMode: layer.blendMode,
+          width: layer.width,
+          height: layer.height,
+          pixels,
+          ...(mask ? { mask } : {}),
+        };
+      }),
     };
   }
   return serializedSlots;
 }
 
-function buildStackFromDecodedSlots(material, data, decodedBytesByLayer, options = {}) {
+function buildStackFromDecodedSlots(material, data, decodedBytesByLayer, decodedMasksByLayer = null, options = {}) {
   const stack = new PaintLayerStack(material, options);
   if (!data || typeof data !== 'object') return stack;
   for (const [slotKey, slotData] of Object.entries(data)) {
@@ -614,6 +889,7 @@ function buildStackFromDecodedSlots(material, data, decodedBytesByLayer, options
       opacity: l.opacity,
       blendMode: l.blendMode,
       bytes: decodedBytesByLayer.get(`${slotKey}:${idx}`) || null,
+      mask: decodedMasksByLayer?.get(`${slotKey}:${idx}`) || null,
     }));
     const texture = stack._createTextureFromSurface(composite, spec.srgb);
     stack.slots.set(slotKey, {

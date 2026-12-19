@@ -8,7 +8,7 @@
  *       `/api/scene`, `/api/screenshot`, `/api/export`, `/api/select`, `/api/clear`
  *  2. Remote Streamable HTTP MCP server (`POST /mcp` JSON-RPC 2.0):
  *     - `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
- *     - Exposes all 28 Hunger 3D Studio MCP tools directly over HTTPS!
+ *     - Exposes all 37 Hunger 3D Studio MCP tools directly over HTTPS!
  */
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
@@ -1280,6 +1280,150 @@ export async function handleMcpEndpoint(request, env, url, worker) {
           method: 'decal.project',
           args: [{ ...opts, meshAgentId: aid, textureId: tid, position: args.position, normal: args.normal, size: args.size }],
         };
+        break;
+      }
+      case 'studio_shader_graph': {
+        const act = String(args.action || 'inspect').trim().toLowerCase();
+        if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+          throw new Error('options must be a JSON object.');
+        }
+        if (args.props !== undefined && args.props !== null && !isPlainObject(args.props)) {
+          throw new Error('props must be a JSON object.');
+        }
+        const opts = args.options || {};
+        const pObj = args.props || {};
+        const requireStrictInt = (val, label, lo, hi) => {
+          if (typeof val !== 'number' || !Number.isInteger(val)) throw new Error(`${label} must be an integer.`);
+          if (lo !== undefined && val < lo) throw new Error(`${label} must be >= ${lo}.`);
+          if (hi !== undefined && val > hi) throw new Error(`${label} must be <= ${hi}.`);
+        };
+        if (act === 'list_node_types') {
+          commandPayload = { action: 'agent', method: 'shader.listNodeTypes', args: [] };
+        } else {
+          const aid = requireAgentIdArg(args.agent_id, 'agent_id');
+          if (opts.slotIndex !== undefined && opts.slotIndex !== null) requireStrictInt(opts.slotIndex, 'options.slotIndex', 0);
+          if (opts.resolution !== undefined && opts.resolution !== null) requireStrictInt(opts.resolution, 'options.resolution', 16, 2048);
+          const simpleMap = {
+            inspect: 'shader.inspect',
+            create: 'shader.create',
+            compile: 'shader.compile',
+            clear: 'shader.clear',
+            bake_textures: 'shader.bakeTextures',
+          };
+          if (simpleMap[act]) {
+            commandPayload = { action: 'agent', method: simpleMap[act], args: [aid, opts] };
+          } else if (act === 'add_node') {
+            const nt = String(args.node_type || '').trim();
+            if (!nt) throw new Error('node_type is required for add_node.');
+            const merged = Object.keys(pObj).length ? { ...opts, props: pObj } : { ...opts };
+            commandPayload = { action: 'agent', method: 'shader.addNode', args: [aid, nt, merged] };
+          } else if (act === 'remove_node') {
+            const nid = String(args.node_id || '').trim();
+            if (!nid) throw new Error('node_id is required for remove_node.');
+            commandPayload = { action: 'agent', method: 'shader.removeNode', args: [aid, nid, opts] };
+          } else if (act === 'update_node') {
+            const nid = String(args.node_id || '').trim();
+            if (!nid) throw new Error('node_id is required for update_node.');
+            commandPayload = { action: 'agent', method: 'shader.updateNode', args: [aid, nid, pObj, opts] };
+          } else if (act === 'connect') {
+            const fn = String(args.from_node || '').trim();
+            const fs = String(args.from_socket || '').trim();
+            const tn = String(args.to_node || '').trim();
+            const ts = String(args.to_socket || '').trim();
+            if (!fn || !fs || !tn || !ts) throw new Error('from_node, from_socket, to_node, and to_socket are required for connect.');
+            commandPayload = { action: 'agent', method: 'shader.connect', args: [aid, fn, fs, tn, ts, opts] };
+          } else if (act === 'disconnect') {
+            const tn = String(args.to_node || '').trim();
+            const ts = String(args.to_socket || '').trim();
+            if (!tn || !ts) throw new Error('to_node and to_socket are required for disconnect.');
+            commandPayload = { action: 'agent', method: 'shader.disconnect', args: [aid, tn, ts, opts] };
+          } else {
+            throw new Error(`Unknown shader graph action '${args.action}'.`);
+          }
+        }
+        break;
+      }
+      case 'studio_paint_layers': {
+        const act = String(args.action || 'status').trim().toLowerCase();
+        const aid = requireAgentIdArg(args.agent_id, 'agent_id');
+        if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+          throw new Error('options must be a JSON object.');
+        }
+        const opts = args.options || {};
+        const methodMap = {
+          status: 'paintLayer.status',
+          list: 'paintLayer.list',
+          ensure_slot: 'paintLayer.ensureSlot',
+          add_layer: 'paintLayer.addLayer',
+          remove_layer: 'paintLayer.removeLayer',
+          update_layer: 'paintLayer.updateLayer',
+          reorder_layer: 'paintLayer.reorderLayer',
+          fill: 'paintLayer.fill',
+          stroke: 'paintLayer.stroke',
+          height_to_normal: 'paintLayer.heightToNormal',
+          composite: 'paintLayer.composite',
+        };
+        const method = methodMap[act];
+        if (!method) throw new Error(`Unknown paint layer action '${args.action}'.`);
+        const payload = { ...opts };
+        const slotStr = args.slot === undefined ? 'baseColor' : String(args.slot ?? '').trim();
+        if (slotStr && !('slot' in payload) && act !== 'status' && act !== 'height_to_normal') {
+          payload.slot = slotStr;
+        }
+        const layerStr = String(args.layer_id || '').trim();
+        if (layerStr && !('layerId' in payload)) payload.layerId = layerStr;
+        const requireStrictInt = (val, label, lo, hi) => {
+          if (typeof val !== 'number' || !Number.isInteger(val)) throw new Error(`${label} must be an integer.`);
+          if (lo !== undefined && val < lo) throw new Error(`${label} must be >= ${lo}.`);
+          if (hi !== undefined && val > hi) throw new Error(`${label} must be <= ${hi}.`);
+        };
+        if (payload.slotIndex !== undefined && payload.slotIndex !== null) requireStrictInt(payload.slotIndex, 'options.slotIndex', 0);
+        if (payload.toIndex !== undefined && payload.toIndex !== null) requireStrictInt(payload.toIndex, 'options.toIndex', 0);
+        if (payload.width !== undefined && payload.width !== null) requireStrictInt(payload.width, 'options.width', 16, 2048);
+        if (payload.height !== undefined && payload.height !== null) requireStrictInt(payload.height, 'options.height', 16, 2048);
+        if ((act === 'remove_layer' || act === 'reorder_layer') && !String(payload.layerId || '').trim()) {
+          throw new Error(`layer_id is required for paint layer action '${act}'.`);
+        }
+        if (act === 'reorder_layer' && !('toIndex' in payload)) {
+          throw new Error('options.toIndex is required for reorder_layer.');
+        }
+        commandPayload = { action: 'agent', method, args: [aid, payload] };
+        break;
+      }
+      case 'studio_texture_bake': {
+        const act = String(args.action || 'map').trim().toLowerCase();
+        if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+          throw new Error('options must be a JSON object.');
+        }
+        const opts = args.options || {};
+        const requireStrictInt = (val, label, lo, hi) => {
+          if (typeof val !== 'number' || !Number.isInteger(val)) throw new Error(`${label} must be an integer.`);
+          if (lo !== undefined && val < lo) throw new Error(`${label} must be >= ${lo}.`);
+          if (hi !== undefined && val > hi) throw new Error(`${label} must be <= ${hi}.`);
+        };
+        if (act === 'list_modes') {
+          commandPayload = { action: 'agent', method: 'bake.listModes', args: [] };
+        } else {
+          const aid = requireAgentIdArg(args.agent_id, 'agent_id');
+          const payload = { ...opts, agentId: aid };
+          if (payload.slotIndex !== undefined && payload.slotIndex !== null) requireStrictInt(payload.slotIndex, 'options.slotIndex', 0);
+          for (const [k, lo, hi] of [['width', 16, 2048], ['height', 16, 2048], ['samples', 1, 512], ['margin', 0, 64], ['uvChannel', 0, 3]]) {
+            if (payload[k] !== undefined && payload[k] !== null) requireStrictInt(payload[k], `options.${k}`, lo, hi);
+          }
+          if (act === 'map') {
+            payload.mode = String(args.mode || payload.mode || 'ao').trim();
+            commandPayload = { action: 'agent', method: 'bake.map', args: [payload] };
+          } else if (act === 'batch') {
+            const mList = args.modes !== undefined && args.modes !== null ? args.modes : payload.modes;
+            if (!Array.isArray(mList) || mList.length === 0) {
+              throw new Error('modes must be a non-empty list for action=batch.');
+            }
+            payload.modes = mList;
+            commandPayload = { action: 'agent', method: 'bake.batch', args: [payload] };
+          } else {
+            throw new Error(`Unknown bake action '${args.action}'.`);
+          }
+        }
         break;
       }
       default:

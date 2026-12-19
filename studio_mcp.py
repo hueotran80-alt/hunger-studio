@@ -1361,6 +1361,174 @@ def studio_decal_project(
     }
     return studio_agent_call("decal.project", [payload])
 
+
+_SHADER_SIMPLE_ACTIONS = {
+    "inspect": "shader.inspect",
+    "create": "shader.create",
+    "compile": "shader.compile",
+    "clear": "shader.clear",
+    "bake_textures": "shader.bakeTextures",
+}
+
+_PAINT_LAYER_ACTIONS = {
+    "status": "paintLayer.status",
+    "list": "paintLayer.list",
+    "ensure_slot": "paintLayer.ensureSlot",
+    "add_layer": "paintLayer.addLayer",
+    "remove_layer": "paintLayer.removeLayer",
+    "update_layer": "paintLayer.updateLayer",
+    "reorder_layer": "paintLayer.reorderLayer",
+    "fill": "paintLayer.fill",
+    "stroke": "paintLayer.stroke",
+    "height_to_normal": "paintLayer.heightToNormal",
+    "composite": "paintLayer.composite",
+}
+
+
+def _validate_strict_int(value, label: str, min_val=None, max_val=None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be an integer.")
+    if min_val is not None and value < min_val:
+        raise ValueError(f"{label} must be >= {min_val}.")
+    if max_val is not None and value > max_val:
+        raise ValueError(f"{label} must be <= {max_val}.")
+    return value
+
+
+@mcp.tool()
+def studio_shader_graph(
+    action: str = "inspect",
+    agent_id: str = "",
+    node_type: str = "",
+    node_id: str = "",
+    from_node: str = "",
+    from_socket: str = "",
+    to_node: str = "",
+    to_socket: str = "",
+    props: dict = None,
+    options: dict = None,
+) -> str:
+    """Inspect, build, connect, compile (TSL), clear, or Rust-bake 14-node ShaderGraphs."""
+    act = str(action or "inspect").strip().lower()
+    try:
+        opts = _require_object({} if options is None else options, "options")
+        p_obj = _require_object({} if props is None else props, "props")
+        if act == "list_node_types":
+            return studio_agent_call("shader.listNodeTypes", [])
+        aid = _validate_agent_id(agent_id, "agent_id")
+        if "slotIndex" in opts and opts["slotIndex"] is not None:
+            _validate_strict_int(opts["slotIndex"], "options.slotIndex", 0)
+        if "resolution" in opts and opts["resolution"] is not None:
+            _validate_strict_int(opts["resolution"], "options.resolution", 16, 2048)
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+
+    if act in _SHADER_SIMPLE_ACTIONS:
+        return studio_agent_call(_SHADER_SIMPLE_ACTIONS[act], [aid, opts])
+    if act == "add_node":
+        nt = str(node_type or "").strip()
+        if not nt:
+            return _json_error("E_INVALID_ARG", "node_type is required for add_node.")
+        merged = {**opts, **({"props": p_obj} if p_obj else {})}
+        return studio_agent_call("shader.addNode", [aid, nt, merged])
+    if act == "remove_node":
+        nid = str(node_id or "").strip()
+        if not nid:
+            return _json_error("E_INVALID_ARG", "node_id is required for remove_node.")
+        return studio_agent_call("shader.removeNode", [aid, nid, opts])
+    if act == "update_node":
+        nid = str(node_id or "").strip()
+        if not nid:
+            return _json_error("E_INVALID_ARG", "node_id is required for update_node.")
+        return studio_agent_call("shader.updateNode", [aid, nid, p_obj, opts])
+    if act == "connect":
+        fn = str(from_node or "").strip()
+        fs = str(from_socket or "").strip()
+        tn = str(to_node or "").strip()
+        ts = str(to_socket or "").strip()
+        if not fn or not fs or not tn or not ts:
+            return _json_error("E_INVALID_ARG", "from_node, from_socket, to_node, and to_socket are required for connect.")
+        return studio_agent_call("shader.connect", [aid, fn, fs, tn, ts, opts])
+    if act == "disconnect":
+        tn = str(to_node or "").strip()
+        ts = str(to_socket or "").strip()
+        if not tn or not ts:
+            return _json_error("E_INVALID_ARG", "to_node and to_socket are required for disconnect.")
+        return studio_agent_call("shader.disconnect", [aid, tn, ts, opts])
+    return _json_error("E_INVALID_ARG", f"Unknown shader graph action '{action}'.")
+
+
+@mcp.tool()
+def studio_paint_layers(
+    agent_id: str,
+    action: str = "status",
+    slot: str = "baseColor",
+    layer_id: str = "",
+    options: dict = None,
+) -> str:
+    """Manage multi-channel PBR PaintLayerStack with Rust WASM compositing, strokes, and height-to-normal."""
+    act = str(action or "status").strip().lower()
+    try:
+        aid = _validate_agent_id(agent_id, "agent_id")
+        opts = _require_object({} if options is None else options, "options")
+        method = _PAINT_LAYER_ACTIONS.get(act)
+        if not method:
+            raise ValueError(f"Unknown paint layer action '{action}'.")
+        payload = dict(opts)
+        if slot and "slot" not in payload and act not in ("status", "height_to_normal"):
+            payload["slot"] = str(slot).strip()
+        if str(layer_id or "").strip() and "layerId" not in payload:
+            payload["layerId"] = str(layer_id).strip()
+        if "slotIndex" in payload and payload["slotIndex"] is not None:
+            _validate_strict_int(payload["slotIndex"], "options.slotIndex", 0)
+        if "toIndex" in payload and payload["toIndex"] is not None:
+            _validate_strict_int(payload["toIndex"], "options.toIndex", 0)
+        if "width" in payload and payload["width"] is not None:
+            _validate_strict_int(payload["width"], "options.width", 16, 2048)
+        if "height" in payload and payload["height"] is not None:
+            _validate_strict_int(payload["height"], "options.height", 16, 2048)
+        if act in ("remove_layer", "reorder_layer") and not str(payload.get("layerId") or "").strip():
+            raise ValueError(f"layer_id is required for paint layer action '{act}'.")
+        if act == "reorder_layer" and "toIndex" not in payload:
+            raise ValueError("options.toIndex is required for reorder_layer.")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call(method, [aid, payload])
+
+
+@mcp.tool()
+def studio_texture_bake(
+    action: str = "map",
+    agent_id: str = "",
+    mode: str = "",
+    modes: list = None,
+    options: dict = None,
+) -> str:
+    """Bake mesh PBR maps (ao, normal, worldNormal, position, curvature, combined, thickness, cavity) via Rust BVH."""
+    act = str(action or "map").strip().lower()
+    try:
+        opts = _require_object({} if options is None else options, "options")
+        if act == "list_modes":
+            return studio_agent_call("bake.listModes", [])
+        aid = _validate_agent_id(agent_id, "agent_id")
+        payload = {**opts, "agentId": aid}
+        for int_key, lo, hi in (("slotIndex", 0, None), ("width", 16, 2048), ("height", 16, 2048), ("samples", 1, 512), ("margin", 0, 64), ("uvChannel", 0, 3)):
+            if int_key in payload and payload[int_key] is not None:
+                _validate_strict_int(payload[int_key], f"options.{int_key}", lo, hi)
+        if act == "map":
+            m = str(mode or payload.get("mode") or "ao").strip()
+            payload["mode"] = m
+            return studio_agent_call("bake.map", [payload])
+        if act == "batch":
+            m_list = modes if modes is not None else payload.get("modes")
+            if not isinstance(m_list, list) or len(m_list) == 0:
+                raise ValueError("modes must be a non-empty list for action=batch.")
+            payload["modes"] = m_list
+            return studio_agent_call("bake.batch", [payload])
+        raise ValueError(f"Unknown bake action '{action}'.")
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+
 def _apply_shared_catalog_schemas() -> None:
     """Bind shared JSON catalog inputSchemas (plus explicit localOnlyProperties) to FastMCP tools."""
     tm = getattr(mcp, "_tool_manager", None)

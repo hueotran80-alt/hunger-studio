@@ -14,6 +14,7 @@ pub mod env;
 pub mod light_bvh;
 pub mod math;
 pub mod node_vm;
+pub mod paint_ops;
 pub mod post;
 pub mod scene_abi;
 pub mod tangents;
@@ -3534,6 +3535,163 @@ pub unsafe extern "C" fn rk_bake_dilate(rgba: *mut u8, cov: *mut u8, width: usiz
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rk_paint_composite_layer(
+    dst: *mut u8,
+    src: *const u8,
+    mask: *const u8,
+    n_pixels: usize,
+    opacity: f32,
+    blend_mode: u32,
+) -> i32 {
+    if dst.is_null() || src.is_null() || n_pixels == 0 {
+        return -1;
+    }
+    let Some(byte_len) = n_pixels.checked_mul(4) else {
+        return -2;
+    };
+    let d_addr = dst as usize;
+    let s_addr = src as usize;
+    if d_addr < s_addr.saturating_add(byte_len) && s_addr < d_addr.saturating_add(byte_len) {
+        return -3; // Reject overlapping dst/src aliasing UB
+    }
+    let dst_s = std::slice::from_raw_parts_mut(dst, byte_len);
+    let src_s = std::slice::from_raw_parts(src, byte_len);
+    let mask_opt = if mask.is_null() {
+        None
+    } else {
+        Some(std::slice::from_raw_parts(mask, n_pixels))
+    };
+    paint_ops::composite_layer(dst_s, src_s, mask_opt, n_pixels, opacity, blend_mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rk_paint_stroke_capsule(
+    dst: *mut u8,
+    width: usize,
+    height: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    hardness: f32,
+    rgba_packed: u32,
+    opacity: f32,
+    erase: u32,
+) -> i32 {
+    if dst.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let Some(byte_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return -2;
+    };
+    let dst_s = std::slice::from_raw_parts_mut(dst, byte_len);
+    let r = (rgba_packed & 0xFF) as u8;
+    let g = ((rgba_packed >> 8) & 0xFF) as u8;
+    let b = ((rgba_packed >> 16) & 0xFF) as u8;
+    let a = ((rgba_packed >> 24) & 0xFF) as u8;
+    paint_ops::stroke_capsule(dst_s, width, height, x0, y0, x1, y1, radius, hardness, r, g, b, a, opacity, erase != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rk_paint_height_to_normal(
+    height_rgba: *const u8,
+    out_normal_rgba: *mut u8,
+    width: usize,
+    height: usize,
+    strength: f32,
+    invert_y: u32,
+) -> i32 {
+    if height_rgba.is_null() || out_normal_rgba.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let Some(byte_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return -2;
+    };
+    let h_s = std::slice::from_raw_parts(height_rgba, byte_len);
+    let n_s = std::slice::from_raw_parts_mut(out_normal_rgba, byte_len);
+    paint_ops::height_to_normal(h_s, n_s, width, height, strength, invert_y != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rk_eval_shader_grid(
+    ops: *const u32,
+    n_ops: usize,
+    consts: *const f32,
+    n_consts: usize,
+    width: usize,
+    height: usize,
+    y0: usize,
+    y1: usize,
+    base_rgba: *mut u8,
+    rough_rgba: *mut u8,
+    metal_rgba: *mut u8,
+    emit_f32: *mut f32,
+    normal_rgba: *mut u8,
+    meta_out: *mut u32,
+) -> i32 {
+    if ops.is_null()
+        || n_ops < node_vm::INSTR_STRIDE
+        || (n_ops % node_vm::INSTR_STRIDE) != 0
+        || base_rgba.is_null()
+        || rough_rgba.is_null()
+        || metal_rgba.is_null()
+        || emit_f32.is_null()
+        || normal_rgba.is_null()
+        || meta_out.is_null()
+        || width == 0
+        || height == 0
+        || y0 >= height
+        || y1 <= y0
+    {
+        return -1;
+    }
+    let y_end = y1.min(height);
+    let rows = y_end - y0;
+    let Some(n_pix) = rows.checked_mul(width) else {
+        return -2;
+    };
+    let Some(n_bytes) = n_pix.checked_mul(4) else {
+        return -2;
+    };
+    let Some(n_emit) = n_pix.checked_mul(3) else {
+        return -2;
+    };
+    let prog = node_vm::ShaderProgram {
+        ops: std::slice::from_raw_parts(ops, n_ops).to_vec(),
+        consts: if consts.is_null() || n_consts == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(consts, n_consts).to_vec()
+        },
+    };
+    let empty_tex = TexStore::default();
+    let tex_ref = match scene() {
+        Some(sc) => &sc.textures,
+        None => &empty_tex,
+    };
+    let mut meta = [0u32; 4];
+    let rc = node_vm::eval_shader_grid(
+        &prog,
+        width,
+        height,
+        y0,
+        y_end,
+        std::slice::from_raw_parts_mut(base_rgba, n_bytes),
+        std::slice::from_raw_parts_mut(rough_rgba, n_bytes),
+        std::slice::from_raw_parts_mut(metal_rgba, n_bytes),
+        std::slice::from_raw_parts_mut(emit_f32, n_emit),
+        std::slice::from_raw_parts_mut(normal_rgba, n_bytes),
+        &mut meta,
+        tex_ref,
+    );
+    if rc == 0 {
+        std::slice::from_raw_parts_mut(meta_out, 4).copy_from_slice(&meta);
+    }
+    rc
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rk_set_shader_graph(
     mat_idx: usize,
     ops: *const u32,
@@ -5479,5 +5637,174 @@ mod tests {
         let (_m, ns, _, _, _) = sc.eval_material_hit_inst(-1, 0, &attr, 0.25, 0.25, v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 1.0, 0.0));
         // Since nx = +1 * 0.0 = 0, ns.x MUST be 0; ny = +1 * -1.0 = -1 -> ns.z != 0 with opposite sign to +1!
         assert!(ns.x.abs() < 1e-4 && ns.z > 0.1, "normalScale (0, -1) applied wrongly: ns={:?}", ns);
+    }
+
+    #[test]
+    fn track45b_paint_composite_all_8_modes_and_mask() {
+        let base_pix = [100u8, 150, 200, 255];
+        let src_pix = [200u8, 100, 50, 255];
+        // Normal full opacity -> exact src
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_NORMAL), 0);
+        assert_eq!(dst, [200, 100, 50, 255]);
+        // Multiply: (100*200/255)=78, (150*100/255)=59, (200*50/255)=39
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_MULTIPLY), 0);
+        assert_eq!(dst, [78, 59, 39, 255]);
+        // Add: [255, 250, 250, 255]
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_ADD), 0);
+        assert_eq!(dst, [255, 250, 250, 255]);
+        // Screen, Overlay, Darken, Lighten, Subtract
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_DARKEN), 0);
+        assert_eq!(dst, [100, 100, 50, 255]);
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_LIGHTEN), 0);
+        assert_eq!(dst, [200, 150, 200, 255]);
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_SUBTRACT), 0);
+        assert_eq!(dst, [0, 50, 150, 255]);
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_SCREEN), 0);
+        assert!(dst[0] > 200 && dst[1] > 180 && dst[2] > 200);
+        let mut dst = base_pix;
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src_pix, None, 1, 1.0, paint_ops::BLEND_OVERLAY), 0);
+        assert!(dst[0] > 140 && dst[2] > 100);
+        // Mask=0 leaves dst completely untouched; Mask=255 applies full
+        let mut dst = [100u8, 150, 200, 255, 100, 150, 200, 255];
+        let src2 = [200u8, 100, 50, 255, 200, 100, 50, 255];
+        let mask2 = [0u8, 255];
+        assert_eq!(paint_ops::composite_layer(&mut dst, &src2, Some(&mask2), 2, 1.0, paint_ops::BLEND_NORMAL), 0);
+        assert_eq!(&dst[0..4], &[100, 150, 200, 255]);
+        assert_eq!(&dst[4..8], &[200, 100, 50, 255]);
+        // Negative controls: bad opacity, NaN, invalid blend mode
+        assert!(paint_ops::composite_layer(&mut dst, &src2, None, 2, f32::NAN, 0) < 0);
+        assert!(paint_ops::composite_layer(&mut dst, &src2, None, 2, 1.5, 0) < 0);
+        assert!(paint_ops::composite_layer(&mut dst, &src2, None, 2, 1.0, 99) < 0);
+    }
+
+    #[test]
+    fn track45b_paint_stroke_capsule_and_erase() {
+        let mut buf = vec![0u8; 32 * 32 * 4];
+        let touched = paint_ops::stroke_capsule(&mut buf, 32, 32, 8.0, 16.0, 24.0, 16.0, 4.0, 0.8, 255, 64, 32, 255, 1.0, false);
+        assert!(touched > 40, "Expected capsule to paint >40 px, got {}", touched);
+        let mid = (16 * 32 + 16) * 4;
+        assert_eq!(&buf[mid..mid + 4], &[255, 64, 32, 255]);
+        assert_eq!(buf[0], 0);
+        // Erase center
+        let erased = paint_ops::stroke_capsule(&mut buf, 32, 32, 16.0, 16.0, 16.0, 16.0, 2.0, 0.9, 0, 0, 0, 255, 1.0, true);
+        assert!(erased > 0);
+        assert_eq!(buf[mid + 3], 0);
+        // Negative controls + extreme finite float overflow safety (no NaN propagation)
+        assert!(paint_ops::stroke_capsule(&mut buf, 32, 32, f32::NAN, 0.0, 1.0, 1.0, 2.0, 0.5, 255, 0, 0, 255, 1.0, false) < 0);
+        assert!(paint_ops::stroke_capsule(&mut buf, 32, 32, 0.0, 0.0, 1.0, 1.0, -1.0, 0.5, 255, 0, 0, 255, 1.0, false) < 0);
+        let mut ext_buf = vec![255u8; 8 * 8 * 4];
+        let ext_touched = paint_ops::stroke_capsule(&mut ext_buf, 8, 8, -1e38, 0.0, 1e38, 0.0, 2.0, 0.5, 0, 0, 0, 255, 1.0, true);
+        assert!(ext_touched >= 0);
+        assert_eq!(ext_buf[(7 * 8 + 7) * 4 + 3], 255, "Extreme far endpoints must not NaN-erase distant pixels");
+    }
+
+    #[test]
+    fn track45b_height_to_normal_flat_and_ramp() {
+        // Flat surface -> neutral [128, 128, 255, 255]
+        let flat = vec![128u8; 16 * 16 * 4];
+        let mut out = vec![0u8; 16 * 16 * 4];
+        assert_eq!(paint_ops::height_to_normal(&flat, &mut out, 16, 16, 4.0, false), 0);
+        let c = (8 * 16 + 8) * 4;
+        assert_eq!(&out[c..c + 4], &[128, 128, 255, 255]);
+        // X-ramp increasing rightward -> dh/dx > 0 -> nx < 0 (< 128)
+        let mut ramp = vec![255u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = (x * 16) as u8;
+                let i = (y * 16 + x) * 4;
+                ramp[i] = v; ramp[i + 1] = v; ramp[i + 2] = v; ramp[i + 3] = 255;
+            }
+        }
+        assert_eq!(paint_ops::height_to_normal(&ramp, &mut out, 16, 16, 6.0, false), 0);
+        assert!(out[c] < 110, "Expected rightward-rising ramp to tilt normal -X (<110), got {}", out[c]);
+        // Negative controls + extreme finite strength stability
+        assert!(paint_ops::height_to_normal(&ramp, &mut out, 16, 16, f32::NAN, false) < 0);
+        assert!(paint_ops::height_to_normal(&ramp, &mut out, 16, 16, -2.0, false) < 0);
+        assert_eq!(paint_ops::height_to_normal(&ramp, &mut out, 16, 16, 1e30, false), 0);
+        assert!(out[c + 2] >= 127, "Extreme finite strength must never NaN-corrupt normal Z: {:?}", &out[c..c + 4]);
+    }
+
+    #[test]
+    fn track45b_eval_shader_grid_and_thickness_cavity_bake() {
+        // ShaderGraph bytecode: Noise2D -> ColorRamp -> BaseColor + constant roughness 0.25 + emissive
+        let prog = node_vm::ShaderProgram {
+            ops: vec![
+                // r0 = Noise2D(scale=4, detail=3, rough=0.5, seed=42)
+                node_vm::OP_NOISE, 0, node_vm::NO_REG, node_vm::NO_REG, node_vm::NO_REG, 0, 0, 0,
+                // SET_OUT base = r0
+                node_vm::OP_SET_OUT, 0, 0, node_vm::NO_REG, node_vm::NO_REG, 0, 0, 0,
+                // SET_OUT rough = const[4] (0.25)
+                node_vm::OP_SET_OUT, 0, node_vm::NO_REG, node_vm::NO_REG, node_vm::NO_REG, 0, 4, 2,
+                // SET_OUT emit = const[5..9] (1.0, 0.5, 0.0, 1.0) * const[9] (2.0)
+                node_vm::OP_SET_OUT, 0, node_vm::NO_REG, node_vm::NO_REG, node_vm::NO_REG, 0, 5, 3,
+            ],
+            consts: vec![4.0, 3.0, 0.5, 42.0, 0.25, 1.0, 0.5, 0.0, 1.0, 2.0],
+        };
+        let w = 16usize;
+        let h = 16usize;
+        let mut base = vec![0u8; w * h * 4];
+        let mut rough = vec![0u8; w * h * 4];
+        let mut metal = vec![0u8; w * h * 4];
+        let mut emit = vec![0.0f32; w * h * 3];
+        let mut norm = vec![0u8; w * h * 4];
+        let mut meta = [0u32; 4];
+        let rc = node_vm::eval_shader_grid(&prog, w, h, 0, h, &mut base, &mut rough, &mut metal, &mut emit, &mut norm, &mut meta, &TexStore::default());
+        assert_eq!(rc, 0);
+        assert_eq!(meta[1], 1, "Expected has_emissive=1");
+        assert!((f32::from_bits(meta[3]) - 2.0).abs() < 1e-4, "Expected max_emit=2.0");
+        assert_eq!(rough[0], 64, "Expected roughness 0.25 -> byte 64");
+        // Variation across noise grid
+        let distinct: std::collections::HashSet<u8> = base.chunks_exact(4).map(|c| c[0]).collect();
+        assert!(distinct.len() > 8, "Expected procedural noise variation across grid");
+
+        // Thickness & Cavity bake on two parallel walls separated by 0.5 along Z
+        let tris = vec![
+            TriGeom { p0: v3(0.0, 0.0, 0.5), e1: v3(1.0, 0.0, 0.0), e2: v3(0.0, 1.0, 0.0) },
+            TriGeom { p0: v3(1.0, 1.0, 0.5), e1: v3(-1.0, 0.0, 0.0), e2: v3(0.0, -1.0, 0.0) },
+            // Back wall at z=0.0 facing -Z
+            TriGeom { p0: v3(0.0, 0.0, 0.0), e1: v3(0.0, 1.0, 0.0), e2: v3(1.0, 0.0, 0.0) },
+            TriGeom { p0: v3(1.0, 1.0, 0.0), e1: v3(0.0, -1.0, 0.0), e2: v3(-1.0, 0.0, 0.0) },
+        ];
+        let mk_attr = |n: V3| TriAttr {
+            n0: n, n1: n, n2: n,
+            uv0: [0.0, 0.0], uv1: [1.0, 0.0], uv2: [0.0, 1.0],
+            tangent: v3(1.0, 0.0, 0.0), b_sign: 1.0, mat: 0, area: 0.5,
+        };
+        let attrs = vec![
+            mk_attr(v3(0.0, 0.0, 1.0)), mk_attr(v3(0.0, 0.0, 1.0)),
+            mk_attr(v3(0.0, 0.0, -1.0)), mk_attr(v3(0.0, 0.0, -1.0)),
+        ];
+        let sc = Scene::new(tris, attrs, vec![Material::default()], vec![]);
+        let tgt_pos = [
+            0.0, 0.0, 0.5,  1.0, 0.0, 0.5,  0.0, 1.0, 0.5,
+            1.0, 1.0, 0.5,  0.0, 1.0, 0.5,  1.0, 0.0, 0.5,
+        ];
+        let tgt_nrm = [
+            0.0, 0.0, 1.0,  0.0, 0.0, 1.0,  0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0,  0.0, 0.0, 1.0,  0.0, 0.0, 1.0,
+        ];
+        let tgt_uv = [
+            0.0, 0.0,  1.0, 0.0,  0.0, 1.0,
+            1.0, 1.0,  0.0, 1.0,  1.0, 0.0,
+        ];
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        let mut cov = vec![0u8; 8 * 8];
+        bake::bake_rows(&sc, &tgt_pos, &tgt_nrm, &tgt_uv, 2, 8, 8, 0, 8, &mut rgba, &mut cov, bake::BAKE_THICKNESS, 16, 2.0, 0.0, v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.5));
+        let center = (4 * 8 + 4) * 4;
+        assert_eq!(cov[4 * 8 + 4], 1);
+        // Distance to back wall is ~0.5..0.8 vs max_dist=2.0 -> thickness byte clearly in (35, 200) (not 0 or 255)
+        assert!(rgba[center] > 35 && rgba[center] < 200, "Expected intermediate thickness for 0.5-thick slab, got {}", rgba[center]);
+
+        // Cavity on flat wall -> ~neutral 128
+        rgba.fill(0); cov.fill(0);
+        bake::bake_rows(&sc, &tgt_pos, &tgt_nrm, &tgt_uv, 2, 8, 8, 0, 8, &mut rgba, &mut cov, bake::BAKE_CAVITY, 8, 0.05, 0.0, v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.5));
+        assert!((rgba[center] as i32 - 128).abs() <= 4, "Expected flat cavity ~128, got {}", rgba[center]);
     }
 }

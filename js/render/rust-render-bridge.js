@@ -16,7 +16,17 @@ export function encodeTonemapMode(tonemap = 'agx', look = 'base') {
   const lk = AGX_LOOK[look] ?? 0;
   return base | (lk << 8);
 }
-export const BAKE_MODE = { ao: 0, normal: 1, worldNormal: 2, position: 3, curvature: 4, combined: 5 };
+export const BAKE_MODE = { ao: 0, normal: 1, worldNormal: 2, position: 3, curvature: 4, combined: 5, thickness: 6, cavity: 7 };
+export const PAINT_BLEND_MODE = {
+  normal: 0,
+  multiply: 1,
+  add: 2,
+  screen: 3,
+  overlay: 4,
+  darken: 5,
+  lighten: 6,
+  subtract: 7,
+};
 export const AOV_STRIDE = 8;
 
 /**
@@ -831,6 +841,139 @@ export class RenderKernel {
     }
   }
 
+  /** Composites RGBA8 `src` over `dst` in-place via Rust WASM (`paint_ops::composite_layer`). */
+  paintCompositeLayer(dst, src, mask, nPixels, opacity = 1.0, blendMode = 'normal') {
+    if (typeof this.x.rk_paint_composite_layer !== 'function') return false;
+    const modeCode = typeof blendMode === 'number' ? blendMode : (PAINT_BLEND_MODE[blendMode] ?? -1);
+    if (modeCode < 0 || !Number.isFinite(opacity) || opacity < 0 || opacity > 1 || nPixels <= 0) return false;
+    const byteLen = nPixels * 4;
+    if (!dst || !src || dst.byteLength < byteLen || src.byteLength < byteLen) return false;
+    if (mask && mask.byteLength < nPixels) return false;
+    let dPtr = 0;
+    let sPtr = 0;
+    let mPtr = 0;
+    try {
+      dPtr = this._put(dst.byteLength === byteLen ? dst : new Uint8Array(dst.buffer, dst.byteOffset, byteLen));
+      sPtr = this._put(src.byteLength === byteLen ? src : new Uint8Array(src.buffer, src.byteOffset, byteLen));
+      mPtr = mask ? this._put(mask.byteLength === nPixels ? mask : new Uint8Array(mask.buffer, mask.byteOffset, nPixels)) : 0;
+      if (!dPtr || !sPtr || (mask && !mPtr)) return false;
+      const rc = this.x.rk_paint_composite_layer(dPtr, sPtr, mPtr, nPixels, opacity, modeCode);
+      if (rc !== 0) return false;
+      dst.set(new Uint8Array(this.x.memory.buffer, dPtr, byteLen));
+      return true;
+    } finally {
+      if (mPtr) this.x.rk_free(mPtr, nPixels);
+      if (sPtr) this.x.rk_free(sPtr, byteLen);
+      if (dPtr) this.x.rk_free(dPtr, byteLen);
+    }
+  }
+
+  /** Rasterizes an anti-aliased capsule brush stroke directly onto `dst` RGBA8 via Rust WASM. */
+  paintStrokeCapsule(dst, width, height, { x0, y0, x1, y1, radius, hardness = 0.5, rgba = [255, 255, 255, 255], opacity = 1.0, erase = false } = {}) {
+    if (typeof this.x.rk_paint_stroke_capsule !== 'function') return null;
+    const byteLen = width * height * 4;
+    if (!dst || width <= 0 || height <= 0 || dst.byteLength < byteLen) return null;
+    const r = Math.max(0, Math.min(255, rgba[0] | 0));
+    const g = Math.max(0, Math.min(255, rgba[1] | 0));
+    const b = Math.max(0, Math.min(255, rgba[2] | 0));
+    const a = Math.max(0, Math.min(255, (rgba[3] ?? 255) | 0));
+    const packed = ((a & 0xff) << 24) | ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff);
+    let dPtr = 0;
+    try {
+      dPtr = this._put(dst.byteLength === byteLen ? dst : new Uint8Array(dst.buffer, dst.byteOffset, byteLen));
+      if (!dPtr) return null;
+      const touched = this.x.rk_paint_stroke_capsule(dPtr, width, height, x0, y0, x1, y1, radius, hardness, packed >>> 0, opacity, erase ? 1 : 0);
+      if (touched < 0) return null;
+      dst.set(new Uint8Array(this.x.memory.buffer, dPtr, byteLen));
+      return touched;
+    } finally {
+      if (dPtr) this.x.rk_free(dPtr, byteLen);
+    }
+  }
+
+  /** Converts grayscale/RGBA8 height buffer to tangent-space Normal Map RGBA8 via Rust Scharr 3x3. */
+  paintHeightToNormal(heightRgba, width, height, strength = 2.0, invertY = false) {
+    if (typeof this.x.rk_paint_height_to_normal !== 'function') return null;
+    const byteLen = width * height * 4;
+    if (!heightRgba || width <= 0 || height <= 0 || heightRgba.byteLength < byteLen || !Number.isFinite(strength) || strength < 0) return null;
+    let hPtr = 0;
+    let oPtr = 0;
+    try {
+      hPtr = this._put(heightRgba.byteLength === byteLen ? heightRgba : new Uint8Array(heightRgba.buffer, heightRgba.byteOffset, byteLen));
+      oPtr = this.x.rk_alloc(byteLen);
+      if (!hPtr || !oPtr) return null;
+      const rc = this.x.rk_paint_height_to_normal(hPtr, oPtr, width, height, strength, invertY ? 1 : 0);
+      if (rc !== 0) return null;
+      return new Uint8ClampedArray(this.x.memory.buffer, oPtr, byteLen).slice();
+    } finally {
+      if (oPtr) this.x.rk_free(oPtr, byteLen);
+      if (hPtr) this.x.rk_free(hPtr, byteLen);
+    }
+  }
+
+  /** Evaluates compiled ShaderGraph bytecode across UV grid rows [y0, y1) inside Rust `node_vm`. */
+  evalShaderGridRows(ops, consts, width, height, y0, y1) {
+    if (typeof this.x.rk_eval_shader_grid !== 'function') return null;
+    const yEnd = Math.min(height, y1);
+    const rows = yEnd - y0;
+    if (rows <= 0 || width <= 0 || height <= 0 || !ops || ops.length < 8) return null;
+    const nPix = rows * width;
+    const nBytes = nPix * 4;
+    const nEmitBytes = nPix * 3 * 4;
+    const opsArr = ops instanceof Uint32Array ? ops : new Uint32Array(ops);
+    const constsArr = consts instanceof Float32Array ? consts : new Float32Array(consts || []);
+    let opsPtr = 0;
+    let constsPtr = 0;
+    let basePtr = 0;
+    let roughPtr = 0;
+    let metalPtr = 0;
+    let emitPtr = 0;
+    let normPtr = 0;
+    let metaPtr = 0;
+    try {
+      opsPtr = this._put(opsArr);
+      constsPtr = constsArr.length ? this._put(constsArr) : 0;
+      basePtr = this.x.rk_alloc(nBytes);
+      roughPtr = this.x.rk_alloc(nBytes);
+      metalPtr = this.x.rk_alloc(nBytes);
+      emitPtr = this.x.rk_alloc(nEmitBytes);
+      normPtr = this.x.rk_alloc(nBytes);
+      metaPtr = this.x.rk_alloc(16);
+      if (!opsPtr || (constsArr.length && !constsPtr) || !basePtr || !roughPtr || !metalPtr || !emitPtr || !normPtr || !metaPtr) return null;
+      const rc = this.x.rk_eval_shader_grid(
+        opsPtr, opsArr.length, constsPtr, constsArr.length,
+        width, height, y0, yEnd,
+        basePtr, roughPtr, metalPtr, emitPtr, normPtr, metaPtr,
+      );
+      if (rc !== 0) return null;
+      const mem = this.x.memory.buffer;
+      const metaU32 = new Uint32Array(mem, metaPtr, 4);
+      const maxEmitView = new Float32Array(new Uint32Array([metaU32[3]]).buffer);
+      return {
+        y0,
+        y1: yEnd,
+        baseRgba: new Uint8Array(mem, basePtr, nBytes).slice(),
+        roughRgba: new Uint8Array(mem, roughPtr, nBytes).slice(),
+        metalRgba: new Uint8Array(mem, metalPtr, nBytes).slice(),
+        emitF32: new Float32Array(mem, emitPtr, nPix * 3).slice(),
+        normalRgba: new Uint8Array(mem, normPtr, nBytes).slice(),
+        hasAlpha: metaU32[0] !== 0,
+        hasEmissive: metaU32[1] !== 0,
+        hasNormal: metaU32[2] !== 0,
+        maxEmit: maxEmitView[0] || 0,
+      };
+    } finally {
+      if (metaPtr) this.x.rk_free(metaPtr, 16);
+      if (normPtr) this.x.rk_free(normPtr, nBytes);
+      if (emitPtr) this.x.rk_free(emitPtr, nEmitBytes);
+      if (metalPtr) this.x.rk_free(metalPtr, nBytes);
+      if (roughPtr) this.x.rk_free(roughPtr, nBytes);
+      if (basePtr) this.x.rk_free(basePtr, nBytes);
+      if (constsPtr) this.x.rk_free(constsPtr, constsArr.byteLength);
+      if (opsPtr) this.x.rk_free(opsPtr, opsArr.byteLength);
+    }
+  }
+
   // ─── Stage 2 Zero-Copy Unified Scene ABI ───
 
   get hasSceneAbi() {
@@ -1563,4 +1706,49 @@ export async function renderRust(packed, opts = {}) {
     ownedPool?.dispose();
     ownedKernel?.dispose();
   }
+}
+
+// ─── Shared Stateless RenderKernel Singleton (Paint Ops & Shader Node VM Grid) ───
+
+let _sharedRenderKernel = null;
+let _sharedRenderKernelPromise = null;
+
+export async function initSharedRenderKernel(wasmSource = null) {
+  if (_sharedRenderKernel) return _sharedRenderKernel;
+  if (!_sharedRenderKernelPromise) {
+    _sharedRenderKernelPromise = RenderKernel.create(wasmSource)
+      .then((k) => {
+        _sharedRenderKernel = k;
+        return k;
+      })
+      .catch((err) => {
+        _sharedRenderKernelPromise = null;
+        throw err;
+      });
+  }
+  return _sharedRenderKernelPromise;
+}
+
+export function isSharedRenderKernelReady() {
+  return Boolean(_sharedRenderKernel);
+}
+
+export function compositePaintLayerInWasm(dst, src, mask, nPixels, opacity = 1.0, blendMode = 'normal') {
+  if (!_sharedRenderKernel) return false;
+  return _sharedRenderKernel.paintCompositeLayer(dst, src, mask, nPixels, opacity, blendMode);
+}
+
+export function strokePaintCapsuleInWasm(dst, width, height, opts) {
+  if (!_sharedRenderKernel) return null;
+  return _sharedRenderKernel.paintStrokeCapsule(dst, width, height, opts);
+}
+
+export function heightToNormalInWasm(heightRgba, width, height, strength = 2.0, invertY = false) {
+  if (!_sharedRenderKernel) return null;
+  return _sharedRenderKernel.paintHeightToNormal(heightRgba, width, height, strength, invertY);
+}
+
+export function evalShaderGridRowsInWasm(ops, consts, width, height, y0, y1) {
+  if (!_sharedRenderKernel) return null;
+  return _sharedRenderKernel.evalShaderGridRows(ops, consts, width, height, y0, y1);
 }
