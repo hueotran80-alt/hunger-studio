@@ -45,12 +45,14 @@ except ImportError:
             super().__init__(**kwargs)
             self.__dict__.update(kwargs)
 
+from mcp_motion_tools import build_timeline_dispatch, build_physics_dispatch
+
 DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
 WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 PBR_CATALOG_PATH = os.path.join(WORKSPACE_ROOT, '.agents', 'skills', 'hunger-surface-pbr', 'references', 'pbr-archetypes.json')
 MCP_CATALOG_DIR = os.path.join(WORKSPACE_ROOT, "js", "agent", "catalog")
-MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json")
+MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json", "timeline-rig-physics.json")
 ALLOWED_TX_MODES = frozenset(("none", "shallow", "deep", "delta", "staged", "external", "dynamic"))
 
 
@@ -928,28 +930,34 @@ def studio_physics_control(
     action: str = "status",
     agent_id: str = "",
     config: dict = None,
-    frames: int = 30,
-    bake: bool = False,
+    frames: int = None,
+    bake: bool = None,
+    options: dict = None,
 ) -> str:
-    """Inspect, configure, bind rigid bodies, or step/bake Rapier physics ('status', 'configure', 'set_body', 'step')."""
-    act = str(action or "status").strip().lower()
+    """Control Rapier WASM rigid-body physics, honest revolute/fixed joints, play/pause/stop/reset, stepping, and baking."""
     try:
-        cfg = _require_object({} if config is None else config, "config")
+        method, args = build_physics_dispatch(
+            action, agent_id, config, frames, bake, options, _require_object, _validate_agent_id
+        )
     except ValueError as exc:
         return _json_error("E_INVALID_ARG", str(exc))
-    if act == "status":
-        return studio_agent_call("physics.status", [])
-    if act == "configure":
-        return studio_agent_call("physics.configure", [cfg])
-    if act == "set_body":
-        try:
-            aid = _validate_agent_id(agent_id, "agent_id")
-        except ValueError as exc:
-            return _json_error("E_INVALID_ARG", str(exc))
-        return studio_agent_call("physics.setBody", [aid, cfg])
-    if act == "step":
-        return studio_agent_call("physics.step", [{"frames": int(frames), "bake": bool(bake)}])
-    return _json_error("E_INVALID_ARG", f"Unknown physics action '{action}'. Use status, configure, set_body, or step.")
+    return studio_agent_call(method, args)
+
+
+@mcp.tool()
+def studio_timeline_control(
+    action: str = "status",
+    agent_id: str = "",
+    options: dict = None,
+) -> str:
+    """Control Timeline playback, Keyframe CRUD, F-Curves (Rust WASM eval/RDP), Actions, NLA, and sandboxed Drivers."""
+    try:
+        method, args = build_timeline_dispatch(
+            action, agent_id, options, _require_object, _validate_agent_id
+        )
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call(method, args)
 
 
 @mcp.tool()

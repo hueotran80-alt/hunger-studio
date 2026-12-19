@@ -67,25 +67,6 @@
     "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_UNSUPPORTED", "E_TIMEOUT", "E_CANCELLED"] }
   },
   {
-    "name": "studio_physics_control",
-    "domain": "physics",
-    "description": "Inspect, configure, bind rigid bodies, or step/bake Rapier physics (status, configure, set_body, step).",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "action": { "type": "string", "enum": ["status", "configure", "set_body", "step"], "default": "status" },
-        "agent_id": { "type": "string", "description": "Target object agentId for set_body", "default": "" },
-        "config": { "type": "object", "description": "Physics world or rigid body configuration", "default": {} },
-        "frames": { "type": "integer", "description": "Number of simulation frames to step", "default": 30 },
-        "bake": { "type": "boolean", "description": "Bake stepped simulation to timeline keyframes", "default": false }
-      }
-    },
-    "target": { "kind": "agent", "methods": ["physics.status", "physics.configure", "physics.setBody", "physics.step"], "readOnlyMethods": ["physics.status"] },
-    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
-    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
-    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_TIMEOUT", "E_CANCELLED"] }
-  },
-  {
     "name": "studio_sculpt_control",
     "domain": "sculpt",
     "description": "Run Sculpt Mode 2.0 & Rust WASM operations (enter, exit, build_clay, fuse_meshes, voxel_remesh, subdivide, smooth_mesh, remove_islands, diagnose, stroke_batch, stroke_paths, guided_pass, shrinkwrap).",

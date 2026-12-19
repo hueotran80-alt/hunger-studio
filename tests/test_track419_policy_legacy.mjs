@@ -76,7 +76,7 @@ await test('4.1.9E #5a: 100% of API_TOOL_DEFS have explicit catalog policy (0 un
     const agent = await createAgent(app);
     const docs = (await agent.docs.all()).data || [];
     const apiDocs = docs.filter((d) => !d.kind || d.kind === 'api');
-    assert.equal(apiDocs.length, 179, `Expected 179 API_TOOL_DEFS, got ${apiDocs.length}`);
+    assert.equal(apiDocs.length, 200, `Expected 200 API_TOOL_DEFS, got ${apiDocs.length}`);
 
     const missing = apiDocs.filter((d) => !getPolicyByAgentMethod(d.toolId || d.id)).map((d) => d.toolId || d.id);
     assert.deepEqual(missing, [], `Uncataloged API methods lacking explicit policy (${missing.length}): ${missing.slice(0, 10).join(', ')}`);

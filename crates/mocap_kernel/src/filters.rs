@@ -641,7 +641,7 @@ pub fn compute_root_trajectory_compensated_aspect(
 pub(crate) fn solve_two_bone_mid_joint(root: Vec3, end_eff: Vec3, len_u: f32, len_l: f32, pole_hint: Vec3) -> Vec3 {
     let to_end = end_eff.sub(root);
     let max_reach = (len_u + len_l) * 0.996;
-    let min_reach = (len_u - len_l).abs().max(0.02);
+    let min_reach = (len_u - len_l).abs().max(1e-4).min(max_reach * 0.999);
     let mut dist = to_end.len();
     if dist < 1e-6 {
         return root.add(pole_hint.normalized().mul(len_u));

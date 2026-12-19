@@ -13,7 +13,8 @@ export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
   'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT',
-  'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP'
+  'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP',
+  'E_TIMELINE_OP', 'E_RIG_OP', 'E_PHYSICS_OP'
 ]);
 
 export class AgentError extends Error {
@@ -339,6 +340,8 @@ function captureNode(o, sm) {
     baseGeometry: o.userData?.baseGeometry || null,
     stackRevision: typeof o.userData?.stackRevision === 'number' ? o.userData.stackRevision : null,
     cadMeta: o.userData?.cadMeta ? JSON.stringify(o.userData.cadMeta) : null,
+    physics: o.userData?.physics ? JSON.stringify(o.userData.physics) : null,
+    joints: Array.isArray(o.userData?.joints) ? JSON.stringify(o.userData.joints) : null,
     extra: null
   };
   if (o.isLight) {
@@ -364,7 +367,8 @@ function nodeEqual(a, b) {
     a.origMaterial === b.origMaterial && a.geometry === b.geometry && a.locked === b.locked &&
     sameArr(a.morph, b.morph) && sameArr(a.shadow, b.shadow) && a.registered === b.registered &&
     a.tags === b.tags && a.modifierStack === b.modifierStack && a.baseGeometry === b.baseGeometry &&
-    a.stackRevision === b.stackRevision && a.cadMeta === b.cadMeta && JSON.stringify(a.extra) === JSON.stringify(b.extra);
+    a.stackRevision === b.stackRevision && a.cadMeta === b.cadMeta &&
+    a.physics === b.physics && a.joints === b.joints && JSON.stringify(a.extra) === JSON.stringify(b.extra);
 }
 
 function materialEqual(a, b) {
@@ -408,7 +412,7 @@ export class SceneSnapshotter {
     return set;
   }
 
-  capture({ deep = false, targetObjects = null } = {}) {
+  capture({ deep = false, targetObjects = null, captureTimeline = false } = {}) {
     const sm = this.sm;
     const nodes = new Map();
     const mats = new Map();
@@ -430,6 +434,15 @@ export class SceneSnapshotter {
         geos.set(o.geometry, captureGeometry(o.geometry, useDeep));
       }
     });
+    const tl = captureTimeline ? this._getTimeline() : null;
+    const timeline = tl ? this._captureTimeline(tl) : null;
+    const sim = this.ctx.app?.simulationManager;
+    const physicsWorld = sim ? JSON.stringify({
+      gravity: sim.gravity ? { x: sim.gravity.x, y: sim.gravity.y, z: sim.gravity.z } : { x: 0, y: -9.81, z: 0 },
+      groundEnabled: Boolean(sim.groundEnabled),
+      groundY: Number.isFinite(sim.groundY) ? sim.groundY : 0,
+      debugEnabled: Boolean(sim.debugEnabled),
+    }) : null;
     return {
       ts: Date.now(),
       nodes, mats, texs, geos,
@@ -437,14 +450,80 @@ export class SceneSnapshotter {
       selection: sm.getSelectedObjects(),
       active: sm.activeObject,
       deep,
-      deepSkipped: !!deepCopies?.skipped
+      deepSkipped: !!deepCopies?.skipped,
+      captureTimeline: Boolean(captureTimeline),
+      timeline,
+      physicsWorld,
     };
+  }
+
+  _getTimeline() {
+    return this.ctx.app?.timelineEngine || this.sm?.timelineEngine || null;
+  }
+
+  _captureTimeline(tl) {
+    if (!tl) return null;
+    const tracks = typeof tl.exportTracks === 'function' ? tl.exportTracks() : [];
+    const animData = typeof tl.exportAnimationData === 'function' ? tl.exportAnimationData() : null;
+    const meta = {
+      currentFrame: tl.currentFrame ?? 0,
+      startFrame: tl.startFrame ?? 0,
+      endFrame: tl.endFrame ?? 120,
+      fps: tl.fps ?? 30,
+      loop: Boolean(tl.loop),
+      autoKeyframe: Boolean(tl.autoKeyframe),
+      defaultInterpolation: tl.defaultInterpolation || 'smooth',
+    };
+    return JSON.stringify({ tracks, animData, meta });
+  }
+
+  _restoreTimeline(tl, jsonStr) {
+    if (!tl || !jsonStr) return;
+    const parsed = JSON.parse(jsonStr);
+    const byId = new Map();
+    const byName = new Map();
+    this.collectNodes().forEach((o) => {
+      if (o.userData?.id) byId.set(o.userData.id, o);
+      if (o.uuid) byId.set(o.uuid, o);
+      if (o.name && !byName.has(o.name)) byName.set(o.name, o);
+    });
+    const resolve = (id, name) => byId.get(id) || (name ? byName.get(name) : null) || null;
+    if (typeof tl.clearAllKeyframes === 'function') tl.clearAllKeyframes();
+    if (parsed.meta) {
+      if (Number.isFinite(parsed.meta.fps)) tl.fps = parsed.meta.fps;
+      if (Number.isFinite(parsed.meta.startFrame)) tl.startFrame = parsed.meta.startFrame;
+      if (Number.isFinite(parsed.meta.endFrame)) tl.endFrame = parsed.meta.endFrame;
+      if (typeof parsed.meta.loop === 'boolean') tl.loop = parsed.meta.loop;
+      if (typeof parsed.meta.autoKeyframe === 'boolean') {
+        if (typeof tl.setAutoKeyframe === 'function') tl.setAutoKeyframe(parsed.meta.autoKeyframe);
+        else tl.autoKeyframe = parsed.meta.autoKeyframe;
+      }
+      if (parsed.meta.defaultInterpolation) tl.defaultInterpolation = parsed.meta.defaultInterpolation;
+      if (Number.isFinite(parsed.meta.currentFrame)) tl.currentFrame = parsed.meta.currentFrame;
+    }
+    if (Array.isArray(parsed.tracks) && typeof tl.restoreTracks === 'function') {
+      tl.restoreTracks(parsed.tracks, resolve);
+    }
+    if (parsed.animData && typeof tl.restoreAnimationData === 'function') {
+      tl.restoreAnimationData(parsed.animData, resolve);
+    } else if (typeof tl.evaluate === 'function') {
+      tl.evaluate(tl.currentFrame);
+    }
   }
 
   /** Diff of two snapshots; `after` may be omitted to compare against the live scene. */
   diff(before, after = null, { forRollback = false } = {}) {
-    const now = after || this.capture({ deep: false });
-    const d = { nodes: [], mats: [], texs: [], geos: [], registry: [], selB: before.selection, actB: before.active, selA: now.selection, actA: now.active };
+    const now = after || this.capture({ deep: false, captureTimeline: Boolean(before.captureTimeline) });
+    const d = {
+      nodes: [], mats: [], texs: [], geos: [], registry: [],
+      selB: before.selection, actB: before.active, selA: now.selection, actA: now.active,
+      timeline: (before.captureTimeline && before.timeline !== now.timeline)
+        ? { b: before.timeline, a: now.timeline }
+        : null,
+      physicsWorld: (before.physicsWorld && now.physicsWorld && before.physicsWorld !== now.physicsWorld)
+        ? { b: before.physicsWorld, a: now.physicsWorld }
+        : null,
+    };
 
     new Set([...before.nodes.keys(), ...now.nodes.keys()]).forEach(o => {
       const b = before.nodes.get(o) || null;
@@ -496,7 +575,7 @@ export class SceneSnapshotter {
     });
 
     const selChanged = before.active !== now.active || !sameArr(before.selection, now.selection);
-    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length;
+    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.physicsWorld;
     d.selectionChanged = selChanged;
     return d;
   }
@@ -595,6 +674,10 @@ export class SceneSnapshotter {
         else delete o.userData.stackRevision;
         if (t.cadMeta !== null && t.cadMeta !== undefined) o.userData.cadMeta = JSON.parse(t.cadMeta);
         else delete o.userData.cadMeta;
+        if (t.physics !== null && t.physics !== undefined) o.userData.physics = JSON.parse(t.physics);
+        else delete o.userData.physics;
+        if (t.joints !== null && t.joints !== undefined) o.userData.joints = JSON.parse(t.joints);
+        else delete o.userData.joints;
       }
       if (t.geometry && o.geometry !== t.geometry) o.geometry = t.geometry;
       if (t.morph && o.morphTargetInfluences) t.morph.forEach((v, i) => { o.morphTargetInfluences[i] = v; });
@@ -698,7 +781,58 @@ export class SceneSnapshotter {
       else { const o = r[other]; sm.objects.delete(r.id); if (o) removedReg.push(o); }
     });
 
-    // 7. Selection.
+    // 7. Timeline & Physics sync on Undo/Redo.
+    if (d.timeline) {
+      const tl = this._getTimeline();
+      if (tl && d.timeline[side]) this._restoreTimeline(tl, d.timeline[side]);
+    }
+    const sim = this.ctx.app?.simulationManager;
+    if (sim && d.physicsWorld && d.physicsWorld[side]) {
+      const pw = JSON.parse(d.physicsWorld[side]);
+      if (pw.gravity) {
+        if (typeof sim.setGravity === 'function') sim.setGravity(pw.gravity.x, pw.gravity.y, pw.gravity.z);
+        else sim.gravity = { ...pw.gravity };
+      }
+      if (typeof sim.setGroundEnabled === 'function') sim.setGroundEnabled(Boolean(pw.groundEnabled), pw.groundY ?? 0);
+      else { sim.groundEnabled = Boolean(pw.groundEnabled); sim.groundY = pw.groundY ?? 0; }
+      if (typeof sim.setDebugEnabled === 'function') sim.setDebugEnabled(Boolean(pw.debugEnabled));
+    }
+    if (sim?.world) {
+      const physicsConfigChanged = d.nodes.some((e) => (e.b?.physics ?? null) !== (e.a?.physics ?? null) || (e.b?.joints ?? null) !== (e.a?.joints ?? null));
+      if (physicsConfigChanged) {
+        for (const e of d.nodes) {
+          const t = e[side];
+          if (!t) {
+            if (sim.bodies?.has?.(e.obj)) sim.removeObject(e.obj, false);
+            continue;
+          }
+          if (t.physics) {
+            const cfg = JSON.parse(t.physics);
+            if (cfg.enabled !== false) sim.addObject(e.obj, cfg);
+            else if (sim.bodies?.has?.(e.obj)) sim.removeObject(e.obj, false);
+          } else if (sim.bodies?.has?.(e.obj)) {
+            sim.removeObject(e.obj, false);
+          }
+        }
+        sim._relinkJoints?.();
+      } else if (sim.bodies?.size > 0) {
+        let syncedAny = false;
+        for (const e of d.nodes) {
+          const entry = sim.bodies.get(e.obj);
+          if (entry && e[side] && (!e[other] || !sameArr(e[side].p, e[other].p) || !sameArr(e[side].q, e[other].q))) {
+            e.obj.updateWorldMatrix?.(true, false);
+            sim._syncBodyFromObject?.(entry);
+            syncedAny = true;
+          }
+        }
+        if (syncedAny) {
+          sim._initial = null;
+          sim._hasStepped = false;
+        }
+      }
+    }
+
+    // 8. Selection.
     const sel = (side === 'b' ? d.selB : d.selA).filter(o => o.parent);
     const act = side === 'b' ? d.actB : d.actA;
     sm.selectedObjects.clear();
@@ -849,6 +983,7 @@ export class TxManager {
     guard = null,
     sceneEpoch = null,
     targetObjects = null,
+    captureTimeline = false,
     idleTimeoutMs = null,
   } = {}) {
     this._discardStale();
@@ -899,7 +1034,7 @@ export class TxManager {
     const snapshotDeep = resolvedMode === 'deep' || resolvedMode === 'delta' || Boolean(deep);
     let beforeSnap;
     try {
-      beforeSnap = this.snap.capture({ deep: snapshotDeep, targetObjects });
+      beforeSnap = this.snap.capture({ deep: snapshotDeep, targetObjects, captureTimeline: Boolean(captureTimeline || explicit) });
     } catch (snapErr) {
       if (this.stack.length === 0) {
         this.activeOwnerToken = null;
@@ -1195,12 +1330,12 @@ export class TxManager {
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 
-  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null } = {}) {
+  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null, captureTimeline = false } = {}) {
     if (signal?.aborted || guard?.isRevoked?.()) {
       const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
       throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction start.', '', 'tx.run');
     }
-    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects });
+    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects, captureTimeline });
     try {
       const result = await fn(tx);
       const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;

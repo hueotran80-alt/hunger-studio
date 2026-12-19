@@ -1,12 +1,14 @@
 //! Web Blender Studio — Pure-Rust WASM Mocap Kernel
 //! Fast, deterministic joint post-processing + Foot-Lock IK + 20-bone Pole-Vector Humanoid Retargeting.
 
+pub mod curve_ops;
 pub mod filters;
 pub mod fullbody_ik;
 pub mod kinematic_opt;
 pub mod math;
 pub mod retarget;
 pub mod temporal;
+pub mod weight_ops;
 
 use math::{Quat, Vec3};
 use retarget::{N_BONES, N_CORE_BONES, RetargetConfig};
@@ -986,6 +988,210 @@ pub extern "C" fn mk_retarget_humanoid_v2(
         out_quats,
         out_hips_pos,
     );
+    0
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn mk_eval_fcurve_batch(
+    frames_ptr: *const f32,
+    values_ptr: *const f32,
+    interp_ptr: *const u8,
+    handles_ptr: *const f32,
+    n_keys: usize,
+    handles_len: usize,
+    query_ptr: *const f32,
+    out_ptr: *mut f32,
+    n_queries: usize,
+    extrap_mode: u32,
+) -> i32 {
+    if n_keys == 0
+        || n_queries == 0
+        || n_keys > 2_000_000
+        || n_queries > 2_000_000
+        || handles_len > 8_000_000
+        || frames_ptr.is_null()
+        || values_ptr.is_null()
+        || query_ptr.is_null()
+        || out_ptr.is_null()
+    {
+        return -1;
+    }
+    let frames = unsafe { std::slice::from_raw_parts(frames_ptr, n_keys) };
+    let values = unsafe { std::slice::from_raw_parts(values_ptr, n_keys) };
+    let interps = if interp_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(interp_ptr, n_keys) }
+    };
+    let handles = if handles_ptr.is_null() || handles_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(handles_ptr, handles_len) }
+    };
+    let queries = unsafe { std::slice::from_raw_parts(query_ptr, n_queries) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, n_queries) };
+    curve_ops::eval_fcurve_batch(frames, values, interps, handles, queries, out, extrap_mode) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn mk_simplify_fcurve_rdp(
+    frames_ptr: *const f32,
+    values_ptr: *const f32,
+    n_keys: usize,
+    tolerance: f32,
+    out_keep_mask_ptr: *mut u8,
+) -> i32 {
+    if n_keys == 0
+        || n_keys > 2_000_000
+        || frames_ptr.is_null()
+        || values_ptr.is_null()
+        || out_keep_mask_ptr.is_null()
+        || !tolerance.is_finite()
+        || tolerance < 0.0
+    {
+        return -1;
+    }
+    let frames = unsafe { std::slice::from_raw_parts(frames_ptr, n_keys) };
+    let values = unsafe { std::slice::from_raw_parts(values_ptr, n_keys) };
+    let mask = unsafe { std::slice::from_raw_parts_mut(out_keep_mask_ptr, n_keys) };
+    curve_ops::simplify_fcurve_rdp(frames, values, tolerance, mask) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn mk_weight_normalize_clean(
+    indices_ptr: *mut u16,
+    weights_ptr: *mut f32,
+    n_verts: usize,
+    max_bone_idx: u32,
+    min_threshold: f32,
+) -> i32 {
+    let needed = match n_verts.checked_mul(4) {
+        Some(v) if v > 0 && n_verts <= 2_000_000 => v,
+        _ => return -1,
+    };
+    if indices_ptr.is_null()
+        || weights_ptr.is_null()
+        || max_bone_idx == 0
+        || max_bone_idx > (u16::MAX as u32)
+        || !min_threshold.is_finite()
+        || min_threshold < 0.0
+    {
+        return -1;
+    }
+    let indices = unsafe { std::slice::from_raw_parts_mut(indices_ptr, needed) };
+    let weights = unsafe { std::slice::from_raw_parts_mut(weights_ptr, needed) };
+    weight_ops::weight_normalize_clean(indices, weights, n_verts, max_bone_idx as u16, min_threshold)
+        as i32
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn mk_weight_smooth_laplacian(
+    indices_ptr: *mut u16,
+    weights_ptr: *mut f32,
+    n_verts: usize,
+    adj_offsets_ptr: *const u32,
+    adj_neighbors_ptr: *const u32,
+    adj_neighbors_len: usize,
+    max_bone_idx: u32,
+    iterations: u32,
+    factor: f32,
+    mask_ptr: *const u8,
+) -> i32 {
+    let needed = match n_verts.checked_mul(4) {
+        Some(v) if v > 0 && n_verts <= 2_000_000 => v,
+        _ => return -1,
+    };
+    if indices_ptr.is_null()
+        || weights_ptr.is_null()
+        || adj_offsets_ptr.is_null()
+        || adj_neighbors_len > 20_000_000
+        || (adj_neighbors_len > 0 && adj_neighbors_ptr.is_null())
+        || max_bone_idx == 0
+        || max_bone_idx > (u16::MAX as u32)
+        || iterations > 64
+        || !factor.is_finite()
+        || factor < 0.0
+        || factor > 1.0
+    {
+        return -1;
+    }
+    let indices = unsafe { std::slice::from_raw_parts_mut(indices_ptr, needed) };
+    let weights = unsafe { std::slice::from_raw_parts_mut(weights_ptr, needed) };
+    let offsets = unsafe { std::slice::from_raw_parts(adj_offsets_ptr, n_verts + 1) };
+    let neighbors = if adj_neighbors_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(adj_neighbors_ptr, adj_neighbors_len) }
+    };
+    let mask = if mask_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(mask_ptr, n_verts) })
+    };
+    weight_ops::weight_smooth_laplacian(
+        indices,
+        weights,
+        n_verts,
+        offsets,
+        neighbors,
+        max_bone_idx as u16,
+        iterations,
+        factor,
+        mask,
+    ) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn mk_solve_two_bone_ik(in_params: *const f32, out_mid_end: *mut f32) -> i32 {
+    if in_params.is_null() || out_mid_end.is_null() {
+        return -1;
+    }
+    let p = unsafe { std::slice::from_raw_parts(in_params, 11) };
+    if p.iter().any(|v| !v.is_finite()) {
+        return -1;
+    }
+    let len_u = p[9];
+    let len_l = p[10];
+    if len_u <= 1e-5 || len_l <= 1e-5 {
+        return -1;
+    }
+    let root = Vec3::new(p[0], p[1], p[2]);
+    let target = Vec3::new(p[3], p[4], p[5]);
+    let pole = Vec3::new(p[6], p[7], p[8]);
+    let mid = filters::solve_two_bone_mid_joint(root, target, len_u, len_l, pole);
+    let to_end = target.sub(root);
+    let dist = to_end.len();
+    let max_reach = (len_u + len_l) * 0.996;
+    let min_reach = (len_u - len_l).abs().max(1e-4).min(max_reach * 0.999);
+    let clamped_target = if dist < 1e-6 {
+        mid.add(mid.sub(root).normalized().mul(len_l))
+    } else {
+        root.add(to_end.mul(dist.clamp(min_reach, max_reach) / dist))
+    };
+    let mid_to_end = clamped_target.sub(mid);
+    let end = if mid_to_end.len() > 1e-6 {
+        mid.add(mid_to_end.normalized().mul(len_l))
+    } else {
+        clamped_target
+    };
+    if !mid.x.is_finite()
+        || !mid.y.is_finite()
+        || !mid.z.is_finite()
+        || !end.x.is_finite()
+        || !end.y.is_finite()
+        || !end.z.is_finite()
+    {
+        return -1;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out_mid_end, 6) };
+    out[0] = mid.x;
+    out[1] = mid.y;
+    out[2] = mid.z;
+    out[3] = end.x;
+    out[4] = end.y;
+    out[5] = end.z;
     0
 }
 
@@ -2234,5 +2440,138 @@ mod tests {
             "Occluded frame should get med_scale=2.0, got {}",
             cam_params[3][2]
         );
+    }
+
+    #[test]
+    fn track45c_fcurve_batch_eval_linear_bezier_cyclic() {
+        let frames = [0.0f32, 10.0, 20.0];
+        let values = [0.0f32, 10.0, 0.0];
+        let interp = [
+            curve_ops::INTERP_LINEAR,
+            curve_ops::INTERP_BEZIER,
+            curve_ops::INTERP_LINEAR,
+        ];
+        // Bezier handles for key 1->2: flat tangents [in_dx, in_dy, out_dx, out_dy]
+        let handles = [
+            -3.0f32, 0.0, 3.0, 0.0,
+            -3.0, 0.0, 3.3333, 0.0,
+            -3.3333, 0.0, 3.0, 0.0,
+        ];
+        let queries = [-5.0f32, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0];
+        let mut out = [0.0f32; 7];
+        let cnt = curve_ops::eval_fcurve_batch(
+            &frames, &values, &interp, &handles, &queries, &mut out, curve_ops::EXTRAP_CONSTANT,
+        );
+        assert_eq!(cnt, 7);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[2] - 5.0).abs() < 1e-5);
+        assert!((out[3] - 10.0).abs() < 1e-5);
+        // Symmetric Bezier midpoint with horizontal handles must equal 5.0
+        assert!((out[4] - 5.0).abs() < 1e-3, "bezier mid={}", out[4]);
+        assert!((out[6] - 0.0).abs() < 1e-5);
+
+        // Cyclic extrapolation: frame 25 wraps to frame 5 -> value 5.0
+        let mut cyc = [0.0f32; 1];
+        curve_ops::eval_fcurve_batch(
+            &frames, &values, &interp, &handles, &[25.0], &mut cyc, curve_ops::EXTRAP_CYCLIC,
+        );
+        assert!((cyc[0] - 5.0).abs() < 1e-4, "cyclic(25)={}", cyc[0]);
+    }
+
+    #[test]
+    fn track45c_fcurve_simplify_rdp_preserves_tolerance() {
+        let n = 200usize;
+        let mut frames = Vec::with_capacity(n);
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            let f = i as f32;
+            frames.push(f);
+            values.push((f * 0.08).sin() * 2.0);
+        }
+        let mut keep = vec![0u8; n];
+        let kept = curve_ops::simplify_fcurve_rdp(&frames, &values, 0.02, &mut keep);
+        assert!(kept < 80 && kept >= 8, "Expected strong compression from 200 keys, got kept={kept}");
+        assert_eq!(keep[0], 1);
+        assert_eq!(keep[n - 1], 1);
+        // Linear ramp of 200 keys compresses to exact 2 endpoints
+        let lin_vals: Vec<f32> = (0..n).map(|i| i as f32 * 0.5 + 1.0).collect();
+        let mut lin_keep = vec![0u8; n];
+        assert_eq!(curve_ops::simplify_fcurve_rdp(&frames, &lin_vals, 1e-4, &mut lin_keep), 2);
+        // Verify simplified linear curve stays within tolerance at every original frame
+        let kept_f: Vec<f32> = (0..n).filter(|&i| keep[i] != 0).map(|i| frames[i]).collect();
+        let kept_v: Vec<f32> = (0..n).filter(|&i| keep[i] != 0).map(|i| values[i]).collect();
+        let kept_m = vec![curve_ops::INTERP_LINEAR; kept_f.len()];
+        let mut eval = vec![0.0f32; n];
+        curve_ops::eval_fcurve_batch(&kept_f, &kept_v, &kept_m, &[], &frames, &mut eval, curve_ops::EXTRAP_CONSTANT);
+        for i in 0..n {
+            assert!((eval[i] - values[i]).abs() <= 0.0205, "RDP error exceeded at {i}: {}", (eval[i] - values[i]).abs());
+        }
+    }
+
+    #[test]
+    fn track45c_weight_normalize_clean_dedup_oob_nan() {
+        let mut idx = [2u16, 2, 99, 1, 0, 1, 2, 3];
+        let mut wts = [0.3f32, 0.5, 0.9, 0.005, f32::NAN, -1.0, 0.0, 0.0];
+        let changed = weight_ops::weight_normalize_clean(&mut idx, &mut wts, 2, 10, 0.01);
+        assert_eq!(changed, 2);
+        // Vertex 0: bone 2 merged to 0.8, bone 99 OOB dropped, bone 1 (<0.01) dropped -> bone 2 = 1.0
+        assert_eq!(idx[0], 2);
+        assert!((wts[0] - 1.0).abs() < 1e-6);
+        assert_eq!(wts[1], 0.0);
+        // Vertex 1: all invalid -> fallback bone 0 = 1.0 (no NaN)
+        assert_eq!(idx[4], 0);
+        assert!((wts[4] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn track45c_weight_smooth_laplacian_preserves_unity_and_mask() {
+        // 3 vertices in a line: 0 -- 1 -- 2
+        let mut idx = [0u16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let mut wts = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let offsets = [0u32, 1, 3, 4];
+        let neighbors = [1u32, 0, 2, 1];
+        let mask = [0u8, 1, 0]; // lock endpoints 0 and 2, smooth center 1
+        let changed = weight_ops::weight_smooth_laplacian(
+            &mut idx, &mut wts, 3, &offsets, &neighbors, 4, 1, 0.5, Some(&mask),
+        );
+        assert_eq!(changed, 1);
+        // Vertex 0 untouched
+        assert_eq!(idx[0], 0);
+        assert!((wts[0] - 1.0).abs() < 1e-6);
+        // Vertex 1 blended 50% bone 1 + 50% bone 0
+        let sum1: f32 = wts[4..8].iter().sum();
+        assert!((sum1 - 1.0).abs() < 1e-5, "sum1={sum1}");
+        assert!((wts[4] - 0.5).abs() < 1e-5 && (wts[5] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn track45c_two_bone_ik_ffi_lengths_and_collinear_guard() {
+        let params = [
+            0.0f32, 0.0, 0.0, // root
+            1.0, 0.0, 0.0,    // target
+            0.5, 1.0, 0.0,    // pole (+Y)
+            0.7, 0.7,         // len_u, len_l
+        ];
+        let mut out = [0.0f32; 6];
+        let rc = mk_solve_two_bone_ik(params.as_ptr(), out.as_mut_ptr());
+        assert_eq!(rc, 0);
+        let mid = Vec3::new(out[0], out[1], out[2]);
+        let end = Vec3::new(out[3], out[4], out[5]);
+        assert!((mid.len() - 0.7).abs() < 1e-4, "upper len={}", mid.len());
+        assert!((end.sub(mid).len() - 0.7).abs() < 1e-4, "lower len={}", end.sub(mid).len());
+        assert!(mid.y > 0.3, "mid joint must bend toward +Y pole, got y={}", mid.y);
+        assert!(end.sub(Vec3::new(1.0, 0.0, 0.0)).len() < 1e-3);
+
+        // Small finger-scale bones (0.008, 0.008) and highly asymmetric bones (1.0, 0.001) must never trap
+        let finger = [0.0f32, 0.0, 0.0, 0.012, 0.0, 0.0, 0.006, 0.01, 0.0, 0.008, 0.008];
+        assert_eq!(mk_solve_two_bone_ik(finger.as_ptr(), out.as_mut_ptr()), 0);
+        assert!(out.iter().all(|v| v.is_finite()));
+        let asym = [0.0f32, 0.0, 0.0, 0.5, 0.0, 0.0, 0.25, 1.0, 0.0, 1.0, 0.001];
+        assert_eq!(mk_solve_two_bone_ik(asym.as_ptr(), out.as_mut_ptr()), 0);
+        assert!(out.iter().all(|v| v.is_finite()));
+
+        // NaN input rejected cleanly
+        let bad = [f32::NAN; 11];
+        assert_eq!(mk_solve_two_bone_ik(bad.as_ptr(), out.as_mut_ptr()), -1);
     }
 }

@@ -8,10 +8,11 @@
  *       `/api/scene`, `/api/screenshot`, `/api/export`, `/api/select`, `/api/clear`
  *  2. Remote Streamable HTTP MCP server (`POST /mcp` JSON-RPC 2.0):
  *     - `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
- *     - Exposes all 37 Hunger 3D Studio MCP tools directly over HTTPS!
+ *     - Exposes all 38 Hunger 3D Studio MCP tools directly over HTTPS!
  */
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
+import { buildMotionMcpCommand } from './mcp-motion-dispatch.js';
 import { buildStudioGenerateDisabledPayload } from '../js/ai/execution-policy.js';
 import { glbByteLength } from './glb-payload.js';
 import { assertExportActive, runExportStage, validateExportOptions } from '../js/exporters/export-lifecycle.js';
@@ -1016,25 +1017,9 @@ export async function handleMcpEndpoint(request, env, url, worker) {
         }
         break;
       }
-      case 'studio_physics_control': {
-        const act = String(args.action || 'status').trim().toLowerCase();
-        if (args.config !== undefined && args.config !== null && !isPlainObject(args.config)) {
-          throw new Error('config must be a JSON object.');
-        }
-        const cfg = args.config || {};
-        if (act === 'status') {
-          commandPayload = { action: 'agent', method: 'physics.status', args: [] };
-        } else if (act === 'configure') {
-          commandPayload = { action: 'agent', method: 'physics.configure', args: [cfg] };
-        } else if (act === 'set_body') {
-          const aid = requireAgentIdArg(args.agent_id, 'agent_id');
-          commandPayload = { action: 'agent', method: 'physics.setBody', args: [aid, cfg] };
-        } else if (act === 'step') {
-          const frames = Number.isFinite(Number(args.frames)) ? Math.round(Number(args.frames)) : 30;
-          commandPayload = { action: 'agent', method: 'physics.step', args: [{ frames, bake: Boolean(args.bake) }] };
-        } else {
-          throw new Error(`Unknown physics action '${args.action}'. Use status, configure, set_body, or step.`);
-        }
+      case 'studio_physics_control':
+      case 'studio_timeline_control': {
+        commandPayload = buildMotionMcpCommand(toolName, args, { requireAgentIdArg });
         break;
       }
       case 'studio_preferences': {

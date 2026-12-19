@@ -6,6 +6,7 @@
 import coreCatalog from './catalog/core.json' with { type: 'json' };
 import materialRenderCatalog from './catalog/material-render.json' with { type: 'json' };
 import modelingSculptAnimCatalog from './catalog/modeling-sculpt-anim.json' with { type: 'json' };
+import timelineRigPhysicsCatalog from './catalog/timeline-rig-physics.json' with { type: 'json' };
 import agentPoliciesCatalog from './catalog/agent-policies.json' with { type: 'json' };
 
 export const ALLOWED_TX_MODES = Object.freeze(['none', 'shallow', 'deep', 'delta', 'staged', 'external', 'dynamic']);
@@ -55,6 +56,7 @@ const ALL_RAW_ENTRIES = [
   ...coreCatalog,
   ...materialRenderCatalog,
   ...modelingSculptAnimCatalog,
+  ...timelineRigPhysicsCatalog,
 ];
 validateCatalogEntries(ALL_RAW_ENTRIES);
 

@@ -332,8 +332,13 @@ export class SimulationManager {
     config.linearDamping = Math.max(0, config.linearDamping);
     config.angularDamping = Math.max(0, config.angularDamping);
     object.userData.physics = config;
-    if (this.world) this.addObject(object, config);
-    else this.ensureInit().catch(() => {});
+    if (config.enabled === false) {
+      if (this.world) this.removeObject(object, false);
+    } else if (this.world) {
+      this.addObject(object, config);
+    } else {
+      this.ensureInit().catch(() => {});
+    }
     return config;
   }
 
@@ -611,12 +616,16 @@ export class SimulationManager {
       && !object.userData.isHelper && !object.userData.isCameraPart;
   }
 
-  createJoint(owner, target, { type = 'revolute', axis = 'z' } = {}) {
+  createJoint(owner, target, { type = 'revolute', axis = 'z', recordHistory = true } = {}) {
     if (!this.world || !this.canJoint(owner) || !this.canJoint(target) || owner === target) return null;
     if (this.getJoints(owner).some((s) => s?.targetUuid === target.uuid)
       || this.getJoints(target).some((s) => s?.targetUuid === owner.uuid)) return null;
-    if (!PHYSICS_JOINT_TYPES.includes(type)) type = 'revolute';
-    if (!PHYSICS_JOINT_AXES.includes(axis)) axis = 'z';
+    if (!PHYSICS_JOINT_TYPES.includes(type)) {
+      throw new Error(`Unsupported joint type "${type}". Supported: ${PHYSICS_JOINT_TYPES.join(', ')}.`);
+    }
+    if (!PHYSICS_JOINT_AXES.includes(axis)) {
+      throw new Error(`Unsupported joint axis "${axis}". Supported: ${PHYSICS_JOINT_AXES.join(', ')}.`);
+    }
     const addedBodies = [owner, target].filter((object) => !this.bodies.has(object));
     const previousConfigs = addedBodies.map((object) => object.userData.physics);
     this.pause();
@@ -648,7 +657,7 @@ export class SimulationManager {
     if (!Array.isArray(owner.userData.joints)) owner.userData.joints = [];
     owner.userData.joints.push(spec);
     this._relinkJoints();
-    this.sceneManager?.executeCommand?.({
+    if (recordHistory) this.sceneManager?.executeCommand?.({
       description: `Create ${type} joint`,
       execute: () => {
         this.pause();
@@ -918,20 +927,46 @@ export class SimulationManager {
     this._raf = null;
   }
 
+  /**
+   * Stops playback cleanly and restores bodies to their pre-simulation rest transforms.
+   */
+  stop() {
+    this.pause();
+    if (this._initial) {
+      this._restoreInitial();
+      this._initial = null;
+    }
+    this._hasStepped = false;
+    if (this.world) {
+      this._rebuildBodies();
+      this._syncAll();
+    }
+    this._emit('stopped', { bodyCount: this.bodies.size });
+    return true;
+  }
+
   reset() {
     this.pause();
     this._restoreInitial();
     this._initial = null;
     this._hasStepped = false;
-    this._rebuildBodies();
-    this._syncAll();
+    if (this.world) {
+      this._rebuildBodies();
+      this._syncAll();
+    }
   }
 
   /**
    * Simulates `frames` frames at `fps`, recording position/rotation keyframes
    * with quaternion sign continuity, then restores the original scene state.
+   * Honors `signal` (`AbortSignal`): aborting mid-bake leaves timeline 100% untouched.
    */
-  bake({ fps = 30, frames = 60, startFrame = 0 } = {}) {
+  bake({ fps = 30, frames = 60, startFrame = 0, signal = null } = {}) {
+    if (signal?.aborted) {
+      const err = new Error('Physics bake aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
     if (!this.world || !this.timelineEngine || this.bodies.size === 0) return null;
     const timeline = this.timelineEngine;
     const finiteFps = Number.isFinite(fps) ? fps : 30;
@@ -946,77 +981,106 @@ export class SimulationManager {
     let accumulator = 0;
     const prevQuats = new Map();
     const prevEulers = new Map();
+    const stagedKeys = [];
 
-    for (let frame = 0; frame <= totalFrames; frame += 1) {
-      // Snapshot dynamic bodies before evaluating timeline so existing keyframes cannot clobber simulation state
-      const dynamicSnapshot = [];
-      for (const entry of this.bodies.values()) {
-        if (entry.config.body === 'dynamic') {
-          const { object } = entry;
-          dynamicSnapshot.push({
+    try {
+      for (let frame = 0; frame <= totalFrames; frame += 1) {
+        if (signal?.aborted) {
+          const err = new Error('Physics bake aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
+        // Snapshot dynamic bodies before evaluating timeline so existing keyframes cannot clobber simulation state
+        const dynamicSnapshot = [];
+        for (const entry of this.bodies.values()) {
+          if (entry.config.body === 'dynamic') {
+            const { object } = entry;
+            dynamicSnapshot.push({
+              object,
+              position: object.position.clone(),
+              quaternion: object.quaternion.clone(),
+              rotation: object.rotation.clone(),
+              scale: object.scale.clone(),
+            });
+          }
+        }
+
+        timeline.evaluate?.(baseFrame + frame);
+
+        for (const snap of dynamicSnapshot) {
+          snap.object.position.copy(snap.position);
+          snap.object.quaternion.copy(snap.quaternion);
+          snap.object.rotation.copy(snap.rotation);
+          snap.object.scale.copy(snap.scale);
+          snap.object.updateMatrixWorld(true);
+        }
+
+        for (const entry of this.bodies.values()) {
+          if (entry.config.body === 'kinematic') {
+            const { object, body } = entry;
+            object.updateWorldMatrix(true, false);
+            object.getWorldPosition(_worldPos);
+            object.getWorldQuaternion(_worldQuat);
+            if (frame === 0) {
+              body.setTranslation?.({ x: _worldPos.x, y: _worldPos.y, z: _worldPos.z }, true);
+              body.setRotation?.({ x: _worldQuat.x, y: _worldQuat.y, z: _worldQuat.z, w: _worldQuat.w }, true);
+            }
+            body.setNextKinematicTranslation({ x: _worldPos.x, y: _worldPos.y, z: _worldPos.z });
+            body.setNextKinematicRotation({ x: _worldQuat.x, y: _worldQuat.y, z: _worldQuat.z, w: _worldQuat.w });
+          }
+        }
+
+        if (frame > 0) {
+          accumulator += stepDt;
+          while (accumulator >= this.fixedDt - 1e-9) {
+            this._stepWorldOnce();
+            accumulator -= this.fixedDt;
+          }
+          this._syncAll();
+        }
+        for (const { object } of this.bodies.values()) {
+          // Align quaternion hemisphere and unwrap Euler angles across ±π spins
+          const prev = prevQuats.get(object);
+          if (prev && prev.dot(object.quaternion) < 0) {
+            object.quaternion.set(-object.quaternion.x, -object.quaternion.y, -object.quaternion.z, -object.quaternion.w);
+          }
+          prevQuats.set(object, object.quaternion.clone());
+
+          const order = object.rotation.order || 'XYZ';
+          _tmpEuler.setFromQuaternion(object.quaternion, order);
+          const unwrapped = unwrapEulerWithDoubleCover(_tmpEuler, prevEulers.get(object), order);
+          prevEulers.set(object, unwrapped);
+          object.rotation.set(unwrapped.x, unwrapped.y, unwrapped.z, order);
+          stagedKeys.push({
             object,
-            position: object.position.clone(),
-            quaternion: object.quaternion.clone(),
-            rotation: object.rotation.clone(),
-            scale: object.scale.clone(),
+            frame: baseFrame + frame,
+            pos: object.position.clone(),
+            rot: object.rotation.clone(),
+            quat: object.quaternion.clone(),
           });
         }
       }
 
-      timeline.evaluate?.(baseFrame + frame);
-
-      for (const snap of dynamicSnapshot) {
-        snap.object.position.copy(snap.position);
-        snap.object.quaternion.copy(snap.quaternion);
-        snap.object.rotation.copy(snap.rotation);
-        snap.object.scale.copy(snap.scale);
-        snap.object.updateMatrixWorld(true);
+      if (signal?.aborted) {
+        const err = new Error('Physics bake aborted');
+        err.name = 'AbortError';
+        throw err;
       }
 
-      for (const entry of this.bodies.values()) {
-        if (entry.config.body === 'kinematic') {
-          const { object, body } = entry;
-          object.updateWorldMatrix(true, false);
-          object.getWorldPosition(_worldPos);
-          object.getWorldQuaternion(_worldQuat);
-          if (frame === 0) {
-            body.setTranslation?.({ x: _worldPos.x, y: _worldPos.y, z: _worldPos.z }, true);
-            body.setRotation?.({ x: _worldQuat.x, y: _worldQuat.y, z: _worldQuat.z, w: _worldQuat.w }, true);
-          }
-          body.setNextKinematicTranslation({ x: _worldPos.x, y: _worldPos.y, z: _worldPos.z });
-          body.setNextKinematicRotation({ x: _worldQuat.x, y: _worldQuat.y, z: _worldQuat.z, w: _worldQuat.w });
-        }
+      // Commit staged keyframes atomically only after full simulation completes without abort
+      // Copy quaternion BEFORE Euler rotation so unwrapped multi-spin Euler angles are preserved!
+      for (const k of stagedKeys) {
+        k.object.position.copy(k.pos);
+        k.object.quaternion.copy(k.quat);
+        k.object.rotation.copy(k.rot);
+        timeline.insertKeyframe(k.object, k.frame, ['position', 'rotation']);
       }
-
-      if (frame > 0) {
-        accumulator += stepDt;
-        while (accumulator >= this.fixedDt - 1e-9) {
-          this._stepWorldOnce();
-          accumulator -= this.fixedDt;
-        }
-        this._syncAll();
-      }
-      for (const { object } of this.bodies.values()) {
-        // Align quaternion hemisphere and unwrap Euler angles across ±π spins
-        const prev = prevQuats.get(object);
-        if (prev && prev.dot(object.quaternion) < 0) {
-          object.quaternion.set(-object.quaternion.x, -object.quaternion.y, -object.quaternion.z, -object.quaternion.w);
-        }
-        prevQuats.set(object, object.quaternion.clone());
-
-        const order = object.rotation.order || 'XYZ';
-        _tmpEuler.setFromQuaternion(object.quaternion, order);
-        const unwrapped = unwrapEulerWithDoubleCover(_tmpEuler, prevEulers.get(object), order);
-        prevEulers.set(object, unwrapped);
-        object.rotation.set(unwrapped.x, unwrapped.y, unwrapped.z, order);
-        timeline.insertKeyframe(object, baseFrame + frame, ['position', 'rotation']);
-      }
+    } finally {
+      this._restoreInitial();
+      this._initial = null;
+      this._hasStepped = false;
+      this._rebuildBodies();
     }
-
-    this._restoreInitial();
-    this._initial = null;
-    this._hasStepped = false;
-    this._rebuildBodies();
     if (typeof timeline.seekToFrame === 'function') timeline.seekToFrame(baseFrame);
     return { frames: totalFrames + 1, objects: this.bodies.size };
   }
