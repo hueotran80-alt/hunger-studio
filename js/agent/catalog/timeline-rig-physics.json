@@ -1,0 +1,174 @@
+[
+  {
+    "name": "studio_timeline_control",
+    "domain": "timeline",
+    "description": "Control Timeline playback, Keyframe CRUD, F-Curves (with Rust WASM batch eval & RDP simplification), Actions, NLA Tracks/Strips, and sandboxed Drivers.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "list_keyframes",
+            "get_curve",
+            "eval_curve",
+            "list_actions",
+            "list_nla",
+            "list_drivers",
+            "set_playback",
+            "insert_keyframe",
+            "delete_keyframe",
+            "update_fcurve",
+            "simplify_curve",
+            "manage_nla",
+            "manage_driver"
+          ],
+          "default": "status",
+          "description": "Timeline operation to execute."
+        },
+        "agent_id": {
+          "type": "string",
+          "default": "",
+          "description": "Target object agentId (required for object keyframes/curves/NLA)."
+        },
+        "options": {
+          "type": "object",
+          "description": "Action-specific parameters (frame, channel, value, interpolation, extrapolation, tolerance, op, trackId, stripId, expression, etc.)."
+        }
+      }
+    },
+    "policy": {
+      "public": true,
+      "readOnly": false,
+      "destructive": false,
+      "requireConfirm": false,
+      "txMode": "dynamic",
+      "externalSideEffect": false
+    },
+    "timeout": {
+      "defaultMs": 20000,
+      "maxMs": 60000
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "timeline.status",
+        "timeline.listKeyframes",
+        "timeline.getCurve",
+        "timeline.evalCurve",
+        "timeline.listActions",
+        "timeline.listNla",
+        "timeline.listDrivers",
+        "timeline.setPlayback",
+        "timeline.insertKeyframe",
+        "timeline.deleteKeyframe",
+        "timeline.updateFCurve",
+        "timeline.simplifyCurve",
+        "timeline.manageNla",
+        "timeline.manageDriver"
+      ],
+      "readOnlyMethods": [
+        "timeline.status",
+        "timeline.listKeyframes",
+        "timeline.getCurve",
+        "timeline.evalCurve",
+        "timeline.listActions",
+        "timeline.listNla",
+        "timeline.listDrivers"
+      ]
+    },
+    "resultContract": {
+      "contentKind": "json",
+      "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_TIMELINE_OP", "E_TIMEOUT", "E_CANCELLED"]
+    }
+  },
+  {
+    "name": "studio_physics_control",
+    "domain": "physics",
+    "description": "Control Rapier WASM rigid-body physics, honest revolute/fixed joints with motors & limits, play/pause/stop/reset, stepping, and abortable timeline baking.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "configure",
+            "set_body",
+            "remove_body",
+            "list_joints",
+            "create_joint",
+            "update_joint",
+            "remove_joint",
+            "control",
+            "step",
+            "bake"
+          ],
+          "default": "status",
+          "description": "Physics operation to execute."
+        },
+        "agent_id": {
+          "type": "string",
+          "default": "",
+          "description": "Target rigid-body or joint owner agentId."
+        },
+        "config": {
+          "type": "object",
+          "default": {},
+          "description": "Physics world, rigid-body, or joint configuration patch."
+        },
+        "frames": {
+          "type": "integer",
+          "default": 30,
+          "description": "Number of simulation frames to step or bake."
+        },
+        "bake": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bake stepped simulation to timeline keyframes."
+        },
+        "options": {
+          "type": "object",
+          "description": "Action-specific parameters (gravity, groundPlane, body, collider, mass, targetId, type, axis, config, op, frames, fps, startFrame)."
+        }
+      }
+    },
+    "policy": {
+      "public": true,
+      "readOnly": false,
+      "destructive": false,
+      "requireConfirm": false,
+      "txMode": "dynamic",
+      "externalSideEffect": false
+    },
+    "timeout": {
+      "defaultMs": 60000,
+      "maxMs": 120000
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "physics.status",
+        "physics.configure",
+        "physics.setBody",
+        "physics.removeBody",
+        "physics.listJoints",
+        "physics.createJoint",
+        "physics.updateJoint",
+        "physics.removeJoint",
+        "physics.control",
+        "physics.step",
+        "physics.bake"
+      ],
+      "readOnlyMethods": [
+        "physics.status",
+        "physics.listJoints"
+      ]
+    },
+    "resultContract": {
+      "contentKind": "json",
+      "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_PHYSICS_OP", "E_TIMEOUT", "E_CANCELLED"]
+    }
+  }
+]

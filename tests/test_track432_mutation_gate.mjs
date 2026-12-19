@@ -114,6 +114,9 @@ async function runPyMutation(spec) {
   assert.notEqual(mutated, src, `${spec.id}: mutation produced identical file`);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hunger-432-py-'));
   fs.symlinkSync(path.join(ROOT, 'js'), path.join(tmpDir, 'js'));
+  if (fs.existsSync(path.join(ROOT, 'mcp_motion_tools.py'))) {
+    fs.symlinkSync(path.join(ROOT, 'mcp_motion_tools.py'), path.join(tmpDir, 'mcp_motion_tools.py'));
+  }
   const tmpFile = path.join(tmpDir, path.basename(spec.targetFile));
   fs.writeFileSync(tmpFile, mutated, 'utf8');
   try {

@@ -1066,3 +1066,232 @@ export function retargetHumanoidWasm({
     wasmExports.mk_free(outPMem.ptr, outPMem.bytes);
   }
 }
+
+export const FCURVE_INTERP_CODE = Object.freeze({
+  linear: 0,
+  step: 1,
+  constant: 1,
+  smooth: 2,
+  bezier: 3,
+  easeIn: 4,
+  easein: 4,
+  easeOut: 5,
+  easeout: 5,
+  easeInOut: 6,
+  easeinout: 6,
+});
+
+export const FCURVE_EXTRAP_CODE = Object.freeze({
+  constant: 0,
+  linear: 1,
+  cycle: 2,
+  cyclic: 2,
+});
+
+function allocZeroed(bytes) {
+  const safe = Math.max(16, bytes);
+  const ptr = wasmExports.mk_alloc(safe);
+  if (!ptr) return { ptr: 0, bytes: 0 };
+  new Uint8Array(wasmExports.memory.buffer, ptr, safe).fill(0);
+  return { ptr, bytes: safe };
+}
+
+function freeSlot(slot) {
+  if (slot && slot.ptr) wasmExports.mk_free(slot.ptr, slot.bytes);
+}
+
+/**
+ * Batch-evaluates an F-Curve across `queryFrames` inside Rust WASM (`mk_eval_fcurve_batch`).
+ * Returns Float32Array on success, or null if kernel is unavailable/invalid.
+ */
+export function evalFCurveBatchInWasm(frames, values, interpModes, handles, queryFrames, extrapMode = 'constant') {
+  if (!wasmExports || typeof wasmExports.mk_eval_fcurve_batch !== 'function') return null;
+  const nk = frames?.length || 0;
+  const nq = queryFrames?.length || 0;
+  if (nk === 0 || nq === 0 || !values || values.length < nk) return null;
+
+  const fArr = frames instanceof Float32Array ? frames : Float32Array.from(frames);
+  const vArr = values instanceof Float32Array ? values : Float32Array.from(values);
+  if (interpModes instanceof Uint8Array && interpModes.length < nk) return null;
+  const mArr = interpModes instanceof Uint8Array
+    ? interpModes
+    : Uint8Array.from({ length: nk }, (_, i) => {
+        const m = interpModes?.[i];
+        return typeof m === 'number' ? m : (FCURVE_INTERP_CODE[m] ?? FCURVE_INTERP_CODE[String(m || '').toLowerCase()] ?? 0);
+      });
+  const hArr = handles && handles.length > 0
+    ? (handles instanceof Float32Array ? handles : Float32Array.from(handles))
+    : null;
+  const qArr = queryFrames instanceof Float32Array ? queryFrames : Float32Array.from(queryFrames);
+  const exCode = typeof extrapMode === 'number' ? extrapMode : (FCURVE_EXTRAP_CODE[extrapMode] ?? 0);
+
+  let fSlot = null, vSlot = null, mSlot = null, hSlot = null, qSlot = null, oSlot = null;
+  try {
+    fSlot = allocZeroed(nk * 4);
+    vSlot = allocZeroed(nk * 4);
+    mSlot = allocZeroed(nk);
+    hSlot = hArr ? allocZeroed(hArr.length * 4) : null;
+    qSlot = allocZeroed(nq * 4);
+    oSlot = allocZeroed(nq * 4);
+    if (!fSlot.ptr || !vSlot.ptr || !mSlot.ptr || (hArr && !hSlot?.ptr) || !qSlot.ptr || !oSlot.ptr) return null;
+
+    new Float32Array(wasmExports.memory.buffer, fSlot.ptr, nk).set(fArr.subarray(0, nk));
+    new Float32Array(wasmExports.memory.buffer, vSlot.ptr, nk).set(vArr.subarray(0, nk));
+    new Uint8Array(wasmExports.memory.buffer, mSlot.ptr, nk).set(mArr.subarray(0, nk));
+    if (hArr && hSlot) new Float32Array(wasmExports.memory.buffer, hSlot.ptr, hArr.length).set(hArr);
+    new Float32Array(wasmExports.memory.buffer, qSlot.ptr, nq).set(qArr.subarray(0, nq));
+
+    const rc = wasmExports.mk_eval_fcurve_batch(
+      fSlot.ptr, vSlot.ptr, mSlot.ptr, hSlot ? hSlot.ptr : 0,
+      nk, hArr ? hArr.length : 0, qSlot.ptr, oSlot.ptr, nq, exCode,
+    );
+    if (rc < 0) return null;
+    return new Float32Array(wasmExports.memory.buffer, oSlot.ptr, nq).slice();
+  } finally {
+    freeSlot(oSlot); freeSlot(qSlot); freeSlot(hSlot); freeSlot(mSlot); freeSlot(vSlot); freeSlot(fSlot);
+  }
+}
+
+/**
+ * Decimates an F-Curve using iterative Ramer-Douglas-Peucker in Rust WASM (`mk_simplify_fcurve_rdp`).
+ * Returns `{ keptCount, keepMask: Uint8Array }` or null when unavailable.
+ */
+export function simplifyFCurveRdpInWasm(frames, values, tolerance = 0.01) {
+  if (!wasmExports || typeof wasmExports.mk_simplify_fcurve_rdp !== 'function') return null;
+  const nk = frames?.length || 0;
+  if (nk === 0 || !values || values.length < nk || !Number.isFinite(tolerance) || tolerance < 0) return null;
+  const fArr = frames instanceof Float32Array ? frames : Float32Array.from(frames);
+  const vArr = values instanceof Float32Array ? values : Float32Array.from(values);
+
+  let fSlot = null, vSlot = null, oSlot = null;
+  try {
+    fSlot = allocZeroed(nk * 4);
+    vSlot = allocZeroed(nk * 4);
+    oSlot = allocZeroed(nk);
+    if (!fSlot.ptr || !vSlot.ptr || !oSlot.ptr) return null;
+    new Float32Array(wasmExports.memory.buffer, fSlot.ptr, nk).set(fArr.subarray(0, nk));
+    new Float32Array(wasmExports.memory.buffer, vSlot.ptr, nk).set(vArr.subarray(0, nk));
+    const keptCount = wasmExports.mk_simplify_fcurve_rdp(fSlot.ptr, vSlot.ptr, nk, tolerance, oSlot.ptr);
+    if (keptCount < 0) return null;
+    return {
+      keptCount,
+      keepMask: new Uint8Array(wasmExports.memory.buffer, oSlot.ptr, nk).slice(),
+    };
+  } finally {
+    freeSlot(oSlot); freeSlot(vSlot); freeSlot(fSlot);
+  }
+}
+
+/**
+ * Cleans, deduplicates, and renormalizes top-4 vertex skin weights in-place via Rust WASM.
+ * Returns `{ modifiedVerts, indices: Uint16Array, weights: Float32Array }` or null.
+ */
+export function normalizeSkinWeightsInWasm(indicesU16, weightsF32, nVerts, maxBoneIdx, minThreshold = 1e-4) {
+  if (!wasmExports || typeof wasmExports.mk_weight_normalize_clean !== 'function') return null;
+  const needed = nVerts * 4;
+  if (!(nVerts > 0) || !(maxBoneIdx > 0) || !indicesU16 || !weightsF32 || indicesU16.length < needed || weightsF32.length < needed) return null;
+  const iArr = indicesU16 instanceof Uint16Array ? indicesU16 : Uint16Array.from(indicesU16);
+  const wArr = weightsF32 instanceof Float32Array ? weightsF32 : Float32Array.from(weightsF32);
+
+  let iSlot = null, wSlot = null;
+  try {
+    iSlot = allocZeroed(needed * 2);
+    wSlot = allocZeroed(needed * 4);
+    if (!iSlot.ptr || !wSlot.ptr) return null;
+    new Uint16Array(wasmExports.memory.buffer, iSlot.ptr, needed).set(iArr.subarray(0, needed));
+    new Float32Array(wasmExports.memory.buffer, wSlot.ptr, needed).set(wArr.subarray(0, needed));
+    const modifiedVerts = wasmExports.mk_weight_normalize_clean(iSlot.ptr, wSlot.ptr, nVerts, maxBoneIdx, minThreshold);
+    if (modifiedVerts < 0) return null;
+    return {
+      modifiedVerts,
+      indices: new Uint16Array(wasmExports.memory.buffer, iSlot.ptr, needed).slice(),
+      weights: new Float32Array(wasmExports.memory.buffer, wSlot.ptr, needed).slice(),
+    };
+  } finally {
+    freeSlot(wSlot); freeSlot(iSlot);
+  }
+}
+
+/**
+ * Multi-iteration Laplacian skin weight smoothing over CSR vertex adjacency via Rust WASM.
+ * Returns `{ modifiedVerts, indices: Uint16Array, weights: Float32Array }` or null.
+ */
+export function smoothSkinWeightsInWasm(
+  indicesU16, weightsF32, nVerts, adjOffsetsU32, adjNeighborsU32, maxBoneIdx, iterations = 2, factor = 0.5, maskU8 = null,
+) {
+  if (!wasmExports || typeof wasmExports.mk_weight_smooth_laplacian !== 'function') return null;
+  const needed = nVerts * 4;
+  if (
+    !(nVerts > 0) || !(maxBoneIdx > 0)
+    || !indicesU16 || indicesU16.length < needed
+    || !weightsF32 || weightsF32.length < needed
+    || !adjOffsetsU32 || adjOffsetsU32.length < nVerts + 1
+    || (maskU8 != null && maskU8.length < nVerts)
+  ) return null;
+  const iArr = indicesU16 instanceof Uint16Array ? indicesU16 : Uint16Array.from(indicesU16);
+  const wArr = weightsF32 instanceof Float32Array ? weightsF32 : Float32Array.from(weightsF32);
+  const offArr = adjOffsetsU32 instanceof Uint32Array ? adjOffsetsU32 : Uint32Array.from(adjOffsetsU32);
+  const nbArr = adjNeighborsU32 instanceof Uint32Array ? adjNeighborsU32 : Uint32Array.from(adjNeighborsU32 || []);
+  const mArr = maskU8 ? (maskU8 instanceof Uint8Array ? maskU8 : Uint8Array.from(maskU8)) : null;
+
+  let iSlot = null, wSlot = null, offSlot = null, nbSlot = null, mSlot = null;
+  try {
+    iSlot = allocZeroed(needed * 2);
+    wSlot = allocZeroed(needed * 4);
+    offSlot = allocZeroed((nVerts + 1) * 4);
+    nbSlot = nbArr.length > 0 ? allocZeroed(nbArr.length * 4) : null;
+    mSlot = mArr ? allocZeroed(nVerts) : null;
+    if (!iSlot.ptr || !wSlot.ptr || !offSlot.ptr || (nbArr.length > 0 && !nbSlot?.ptr) || (mArr && !mSlot?.ptr)) return null;
+
+    new Uint16Array(wasmExports.memory.buffer, iSlot.ptr, needed).set(iArr.subarray(0, needed));
+    new Float32Array(wasmExports.memory.buffer, wSlot.ptr, needed).set(wArr.subarray(0, needed));
+    new Uint32Array(wasmExports.memory.buffer, offSlot.ptr, nVerts + 1).set(offArr.subarray(0, nVerts + 1));
+    if (nbSlot) new Uint32Array(wasmExports.memory.buffer, nbSlot.ptr, nbArr.length).set(nbArr);
+    if (mSlot && mArr) new Uint8Array(wasmExports.memory.buffer, mSlot.ptr, nVerts).set(mArr.subarray(0, nVerts));
+
+    const modifiedVerts = wasmExports.mk_weight_smooth_laplacian(
+      iSlot.ptr, wSlot.ptr, nVerts,
+      offSlot.ptr, nbSlot ? nbSlot.ptr : 0, nbArr.length,
+      maxBoneIdx, iterations | 0, factor, mSlot ? mSlot.ptr : 0,
+    );
+    if (modifiedVerts < 0) return null;
+    return {
+      modifiedVerts,
+      indices: new Uint16Array(wasmExports.memory.buffer, iSlot.ptr, needed).slice(),
+      weights: new Float32Array(wasmExports.memory.buffer, wSlot.ptr, needed).slice(),
+    };
+  } finally {
+    freeSlot(mSlot); freeSlot(nbSlot); freeSlot(offSlot); freeSlot(wSlot); freeSlot(iSlot);
+  }
+}
+
+/**
+ * Analytical pole-vector Two-Bone IK solver via Rust WASM (`mk_solve_two_bone_ik`).
+ * Returns `{ mid: [x,y,z], end: [x,y,z] }` or null when unavailable/invalid.
+ */
+export function solveTwoBoneIkInWasm(root, target, pole, lenUpper, lenLower) {
+  if (!wasmExports || typeof wasmExports.mk_solve_two_bone_ik !== 'function') return null;
+  if (!Array.isArray(root) || !Array.isArray(target) || !Array.isArray(pole)) return null;
+  const params = new Float32Array([
+    root[0], root[1], root[2],
+    target[0], target[1], target[2],
+    pole[0], pole[1], pole[2],
+    lenUpper, lenLower,
+  ]);
+  let inSlot = null, outSlot = null;
+  try {
+    inSlot = allocZeroed(11 * 4);
+    outSlot = allocZeroed(6 * 4);
+    if (!inSlot.ptr || !outSlot.ptr) return null;
+    new Float32Array(wasmExports.memory.buffer, inSlot.ptr, 11).set(params);
+    const rc = wasmExports.mk_solve_two_bone_ik(inSlot.ptr, outSlot.ptr);
+    if (rc !== 0) return null;
+    const out = new Float32Array(wasmExports.memory.buffer, outSlot.ptr, 6);
+    return {
+      mid: [out[0], out[1], out[2]],
+      end: [out[3], out[4], out[5]],
+    };
+  } finally {
+    freeSlot(outSlot); freeSlot(inSlot);
+  }
+}

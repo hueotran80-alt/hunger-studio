@@ -349,7 +349,7 @@ await test('jointed simulation is deterministic across runs', async () => {
   a.forEach((value, index) => assert.ok(Math.abs(value - b[index]) < 1e-9, `index ${index}: ${value} vs ${b[index]}`));
 });
 
-await test('createJoint rejects invalid pairs and clamps options', async () => {
+await test('createJoint rejects invalid pairs and unsupported type/axis honestly', async () => {
   const { sim, root } = makeJointManager();
   await sim.init();
   const cube = makeCube(5);
@@ -359,7 +359,9 @@ await test('createJoint rejects invalid pairs and clamps options', async () => {
   assert.ok(!cube.userData.joints, 'rejected call left a spec behind');
   const other = makeCube(5); other.position.set(3, 5, 0);
   root.add(other);
-  const spec = sim.createJoint(cube, other, { type: 'spring', axis: 'w' });
+  assert.throws(() => sim.createJoint(cube, other, { type: 'spring' }), /Unsupported joint type/i);
+  assert.throws(() => sim.createJoint(cube, other, { type: 'revolute', axis: 'w' }), /Unsupported joint axis/i);
+  const spec = sim.createJoint(cube, other);
   assert.equal(spec.type, 'revolute');
   assert.deepEqual(spec.axis, [0, 0, 1]);
   assert.ok(cube.userData.physics && other.userData.physics, 'valid pair auto-adds bodies');
