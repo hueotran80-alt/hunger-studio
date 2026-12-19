@@ -1166,7 +1166,9 @@ pub extern "C" fn mk_solve_two_bone_ik(in_params: *const f32, out_mid_end: *mut 
     let max_reach = (len_u + len_l) * 0.996;
     let min_reach = (len_u - len_l).abs().max(1e-4).min(max_reach * 0.999);
     let clamped_target = if dist < 1e-6 {
-        mid.add(mid.sub(root).normalized().mul(len_l))
+        let p_dir = pole.sub(root);
+        let fallback_dir = if p_dir.len_sq() > 1e-8 { p_dir.normalized() } else { Vec3::Y };
+        root.add(fallback_dir.mul(min_reach))
     } else {
         root.add(to_end.mul(dist.clamp(min_reach, max_reach) / dist))
     };

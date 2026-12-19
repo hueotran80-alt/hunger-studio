@@ -19,6 +19,26 @@ const TIMELINE_OBJECT_METHODS = Object.freeze({
 
 const PHYSICS_JOINT_TYPES = Object.freeze(['revolute', 'fixed']);
 
+const RIG_OBJECT_METHODS = Object.freeze({
+  inspect_weights: 'rig.inspectWeights',
+  set_bone_pose: 'rig.setBonePose',
+  apply_pose: 'rig.applyPose',
+  reset_pose: 'rig.resetPose',
+  mirror_pose: 'rig.mirrorPose',
+  save_custom_pose: 'rig.saveCustomPose',
+  setup_ik: 'rig.setupIK',
+  solve_two_bone_ik: 'rig.solveTwoBoneIK',
+  normalize_weights: 'rig.normalizeWeights',
+  smooth_weights: 'rig.smoothWeights',
+  update_spring_bone: 'rig.updateSpringBone',
+});
+
+const RIG_ID_ONLY_METHODS = Object.freeze({
+  list_bones: 'rig.listBones',
+  inspect_spring_bones: 'rig.inspectSpringBones',
+  reset_spring_bones: 'rig.resetSpringBones',
+});
+
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
@@ -144,6 +164,40 @@ export function buildMotionMcpCommand(toolName, args, { requireAgentIdArg }) {
       return { action: 'agent', method: act === 'update_joint' ? 'physics.updateJoint' : 'physics.removeJoint', args: [payload] };
     }
     throw new Error(`Unknown physics action '${args.action}'.`);
+  }
+
+  if (toolName === 'studio_rig_control') {
+    const act = String(args.action || 'status').trim().toLowerCase();
+    if (args.options !== undefined && args.options !== null && !isPlainObject(args.options)) {
+      throw new Error('options must be a JSON object.');
+    }
+    const opts = args.options ? { ...args.options } : {};
+    if (opts.iterations !== undefined && opts.iterations !== null) requireStrictInt(opts.iterations, 'options.iterations', 1, 32);
+    if (opts.sampleCount !== undefined && opts.sampleCount !== null) requireStrictInt(opts.sampleCount, 'options.sampleCount', 0, 64);
+    if (opts.jointIndex !== undefined && opts.jointIndex !== null) requireStrictInt(opts.jointIndex, 'options.jointIndex', 0, 10000);
+    if (opts.factor !== undefined && opts.factor !== null) requireFiniteNum(opts.factor, 'options.factor', 0, 1);
+    if (opts.blend !== undefined && opts.blend !== null) requireFiniteNum(opts.blend, 'options.blend', 0, 1);
+    if (opts.ikBlend !== undefined && opts.ikBlend !== null) requireFiniteNum(opts.ikBlend, 'options.ikBlend', 0, 1);
+    if (opts.minThreshold !== undefined && opts.minThreshold !== null) requireFiniteNum(opts.minThreshold, 'options.minThreshold', 0, 0.5);
+
+    if (act === 'status') return { action: 'agent', method: 'rig.status', args: [] };
+    if (act === 'list_poses') return { action: 'agent', method: 'rig.listPoses', args: [] };
+    if (act === 'delete_custom_pose') {
+      if (!String(opts.poseKey || opts.key || '').trim()) throw new Error('options.poseKey is required for delete_custom_pose.');
+      return { action: 'agent', method: 'rig.deleteCustomPose', args: [opts] };
+    }
+    if (act === 'set_ik_blend') {
+      if (opts.blend === undefined || opts.blend === null) throw new Error('options.blend is required for set_ik_blend.');
+      return { action: 'agent', method: 'rig.setIKBlend', args: [opts] };
+    }
+    if (RIG_ID_ONLY_METHODS[act]) {
+      const aid = requireAgentIdArg(args.agent_id, 'agent_id');
+      return { action: 'agent', method: RIG_ID_ONLY_METHODS[act], args: [aid] };
+    }
+    const objMethod = RIG_OBJECT_METHODS[act];
+    if (!objMethod) throw new Error(`Unknown rig action '${args.action}'.`);
+    const aid = requireAgentIdArg(args.agent_id, 'agent_id');
+    return { action: 'agent', method: objMethod, args: [aid, opts] };
   }
 
   return null;

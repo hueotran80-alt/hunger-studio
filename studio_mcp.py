@@ -45,7 +45,7 @@ except ImportError:
             super().__init__(**kwargs)
             self.__dict__.update(kwargs)
 
-from mcp_motion_tools import build_timeline_dispatch, build_physics_dispatch
+from mcp_motion_tools import build_timeline_dispatch, build_physics_dispatch, build_rig_dispatch
 
 DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
@@ -953,6 +953,22 @@ def studio_timeline_control(
     """Control Timeline playback, Keyframe CRUD, F-Curves (Rust WASM eval/RDP), Actions, NLA, and sandboxed Drivers."""
     try:
         method, args = build_timeline_dispatch(
+            action, agent_id, options, _require_object, _validate_agent_id
+        )
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call(method, args)
+
+
+@mcp.tool()
+def studio_rig_control(
+    action: str = "status",
+    agent_id: str = "",
+    options: dict = None,
+) -> str:
+    """Control character Rigging, Poses, Rust WASM Two-Bone IK, Rust WASM Skin Weight normalize/smooth, and VRM SpringBones."""
+    try:
+        method, args = build_rig_dispatch(
             action, agent_id, options, _require_object, _validate_agent_id
         )
     except ValueError as exc:

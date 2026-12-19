@@ -28,7 +28,7 @@ async function test(name, fn) {
   }
 }
 
-await test('Catalog JSON chunks stay <= 500 lines and contain exact 38 valid unique tools', () => {
+await test('Catalog JSON chunks stay <= 500 lines and contain exact 39 valid unique tools', () => {
   const dir = path.join(ROOT, 'js/agent/catalog');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
   assert.deepEqual(files, ['agent-policies.json', 'core.json', 'material-render.json', 'modeling-sculpt-anim.json', 'timeline-rig-physics.json']);
@@ -36,9 +36,9 @@ await test('Catalog JSON chunks stay <= 500 lines and contain exact 38 valid uni
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
     assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
   }
-  assert.equal(MCP_CATALOG.length, 38);
-  assert.equal(MCP_TOOL_MAP.size, 38);
-  assert.equal(MCP_TOOLS.length, 38);
+  assert.equal(MCP_CATALOG.length, 39);
+  assert.equal(MCP_TOOL_MAP.size, 39);
+  assert.equal(MCP_TOOLS.length, 39);
   assert.deepEqual(MCP_TOOLS.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
   assert.deepEqual(toMcpToolDefinitions().map((t) => t.name), MCP_CATALOG.map((t) => t.name));
 });
@@ -95,6 +95,11 @@ await test('Mapped agent methods in catalog exist in AgentManifest and resolve c
   assert.equal(getPolicyByAgentMethod('physics.listJoints')?.readOnly, true);
   assert.equal(getPolicyByAgentMethod('physics.createJoint')?.readOnly, false);
   assert.equal(getPolicyByAgentMethod('physics.bake')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('rig.status')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('rig.inspectWeights')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('rig.inspectSpringBones')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('rig.solveTwoBoneIK')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('rig.updateSpringBone')?.readOnly, false);
   assert.equal(getPolicyByAgentMethod('cad.fillet')?.readOnly, false);
   assert.equal(getPolicyByAgentMethod('shader.listNodeTypes')?.readOnly, true);
   assert.equal(getPolicyByAgentMethod('shader.inspect')?.readOnly, true);

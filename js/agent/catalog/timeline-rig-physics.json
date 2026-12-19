@@ -170,5 +170,95 @@
       "contentKind": "json",
       "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_PHYSICS_OP", "E_TIMEOUT", "E_CANCELLED"]
     }
+  },
+  {
+    "name": "studio_rig_control",
+    "domain": "rig",
+    "description": "Control character Rigging, Bone poses, Pose Library (save/delete custom poses), Rust WASM Two-Bone IK, Rust WASM Skin Weight normalize/Laplacian smooth, and VRM SpringBone physics.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "list_bones",
+            "list_poses",
+            "inspect_weights",
+            "inspect_spring_bones",
+            "set_bone_pose",
+            "apply_pose",
+            "reset_pose",
+            "mirror_pose",
+            "save_custom_pose",
+            "delete_custom_pose",
+            "setup_ik",
+            "solve_two_bone_ik",
+            "set_ik_blend",
+            "normalize_weights",
+            "smooth_weights",
+            "update_spring_bone",
+            "reset_spring_bones"
+          ],
+          "default": "status",
+          "description": "Rig / IK / Skin Weight / VRM SpringBone operation to execute."
+        },
+        "agent_id": {
+          "type": "string",
+          "default": "",
+          "description": "Target character, armature, SkinnedMesh, or VRM root agentId."
+        },
+        "options": {
+          "type": "object",
+          "description": "Action-specific parameters (boneName, rotation, rotationDeg, quaternion, position, poseKey, name, direction, chainKey, upperBone, midBone, endBone, target, pole, ikBlend, blend, iterations, factor, minThreshold, lockedVertices, jointIndex, patch)."
+        }
+      }
+    },
+    "policy": {
+      "public": true,
+      "readOnly": false,
+      "destructive": false,
+      "requireConfirm": false,
+      "txMode": "dynamic",
+      "externalSideEffect": false
+    },
+    "timeout": {
+      "defaultMs": 30000,
+      "maxMs": 90000
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "rig.status",
+        "rig.listBones",
+        "rig.listPoses",
+        "rig.inspectWeights",
+        "rig.inspectSpringBones",
+        "rig.setBonePose",
+        "rig.applyPose",
+        "rig.resetPose",
+        "rig.mirrorPose",
+        "rig.saveCustomPose",
+        "rig.deleteCustomPose",
+        "rig.setupIK",
+        "rig.solveTwoBoneIK",
+        "rig.setIKBlend",
+        "rig.normalizeWeights",
+        "rig.smoothWeights",
+        "rig.updateSpringBone",
+        "rig.resetSpringBones"
+      ],
+      "readOnlyMethods": [
+        "rig.status",
+        "rig.listBones",
+        "rig.listPoses",
+        "rig.inspectWeights",
+        "rig.inspectSpringBones"
+      ]
+    },
+    "resultContract": {
+      "contentKind": "json",
+      "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_RIG_OP", "E_TIMEOUT", "E_CANCELLED"]
+    }
   }
 ]

@@ -322,6 +322,44 @@ function captureGeometry(g, deepCopies) {
   return entry;
 }
 
+function captureVrmSpringSnap(o) {
+  const raw = o?.userData?.vrm?.springBoneManager?.joints;
+  if (!raw) return null;
+  const joints = Array.isArray(raw) ? raw : Array.from(raw);
+  return JSON.stringify(joints.map((j) => {
+    const s = j?.settings || {};
+    const gd = s.gravityDir;
+    return {
+      stiffness: Number.isFinite(s.stiffness) ? s.stiffness : 1,
+      dragForce: Number.isFinite(s.dragForce) ? s.dragForce : 0.4,
+      gravityPower: Number.isFinite(s.gravityPower) ? s.gravityPower : 0,
+      hitRadius: Number.isFinite(s.hitRadius) ? s.hitRadius : 0.02,
+      gravityDir: [gd?.x ?? 0, gd?.y ?? -1, gd?.z ?? 0],
+    };
+  }));
+}
+
+function restoreVrmSpringSnap(o, snapJson) {
+  const sbm = o?.userData?.vrm?.springBoneManager;
+  if (!sbm?.joints || !snapJson) return;
+  const list = JSON.parse(snapJson);
+  const joints = Array.isArray(sbm.joints) ? sbm.joints : Array.from(sbm.joints);
+  for (let i = 0; i < Math.min(joints.length, list.length); i += 1) {
+    const s = joints[i]?.settings;
+    const saved = list[i];
+    if (!s || !saved) continue;
+    s.stiffness = saved.stiffness;
+    s.dragForce = saved.dragForce;
+    s.gravityPower = saved.gravityPower;
+    s.hitRadius = saved.hitRadius;
+    if (Array.isArray(saved.gravityDir) && saved.gravityDir.length === 3) {
+      if (s.gravityDir?.set) s.gravityDir.set(saved.gravityDir[0], saved.gravityDir[1], saved.gravityDir[2]);
+      else s.gravityDir = new THREE.Vector3(saved.gravityDir[0], saved.gravityDir[1], saved.gravityDir[2]);
+    }
+  }
+  sbm.reset?.();
+}
+
 function captureNode(o, sm) {
   const e = {
     parent: o.parent || null,
@@ -342,6 +380,7 @@ function captureNode(o, sm) {
     cadMeta: o.userData?.cadMeta ? JSON.stringify(o.userData.cadMeta) : null,
     physics: o.userData?.physics ? JSON.stringify(o.userData.physics) : null,
     joints: Array.isArray(o.userData?.joints) ? JSON.stringify(o.userData.joints) : null,
+    vrmSpringBones: o.userData?.vrm?.springBoneManager?.joints ? captureVrmSpringSnap(o) : null,
     extra: null
   };
   if (o.isLight) {
@@ -368,7 +407,7 @@ function nodeEqual(a, b) {
     sameArr(a.morph, b.morph) && sameArr(a.shadow, b.shadow) && a.registered === b.registered &&
     a.tags === b.tags && a.modifierStack === b.modifierStack && a.baseGeometry === b.baseGeometry &&
     a.stackRevision === b.stackRevision && a.cadMeta === b.cadMeta &&
-    a.physics === b.physics && a.joints === b.joints && JSON.stringify(a.extra) === JSON.stringify(b.extra);
+    a.physics === b.physics && a.joints === b.joints && a.vrmSpringBones === b.vrmSpringBones && JSON.stringify(a.extra) === JSON.stringify(b.extra);
 }
 
 function materialEqual(a, b) {
@@ -443,6 +482,14 @@ export class SceneSnapshotter {
       groundY: Number.isFinite(sim.groundY) ? sim.groundY : 0,
       debugEnabled: Boolean(sim.debugEnabled),
     }) : null;
+    const rigSys = this.ctx.app?.rigSystem;
+    const rigState = rigSys ? JSON.stringify({
+      customPoses: rigSys.customPoses || {},
+      isIKEnabled: Boolean(rigSys.isIKEnabled),
+      chainBlends: rigSys.chainBlends instanceof Map ? [...rigSys.chainBlends.entries()] : [],
+      hasIKChains: Boolean(rigSys.ikChains?.size > 0),
+      ikTargetUuid: rigSys.ikHandlesGroup?.userData?.targetRoot?.uuid || null,
+    }) : null;
     return {
       ts: Date.now(),
       nodes, mats, texs, geos,
@@ -454,6 +501,7 @@ export class SceneSnapshotter {
       captureTimeline: Boolean(captureTimeline),
       timeline,
       physicsWorld,
+      rigState,
     };
   }
 
@@ -523,6 +571,9 @@ export class SceneSnapshotter {
       physicsWorld: (before.physicsWorld && now.physicsWorld && before.physicsWorld !== now.physicsWorld)
         ? { b: before.physicsWorld, a: now.physicsWorld }
         : null,
+      rigState: (before.rigState && now.rigState && before.rigState !== now.rigState)
+        ? { b: before.rigState, a: now.rigState }
+        : null,
     };
 
     new Set([...before.nodes.keys(), ...now.nodes.keys()]).forEach(o => {
@@ -575,7 +626,7 @@ export class SceneSnapshotter {
     });
 
     const selChanged = before.active !== now.active || !sameArr(before.selection, now.selection);
-    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.physicsWorld;
+    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.physicsWorld && !d.rigState;
     d.selectionChanged = selChanged;
     return d;
   }
@@ -678,6 +729,9 @@ export class SceneSnapshotter {
         else delete o.userData.physics;
         if (t.joints !== null && t.joints !== undefined) o.userData.joints = JSON.parse(t.joints);
         else delete o.userData.joints;
+        if (t.vrmSpringBones && t.vrmSpringBones !== e[other]?.vrmSpringBones) {
+          restoreVrmSpringSnap(o, t.vrmSpringBones);
+        }
       }
       if (t.geometry && o.geometry !== t.geometry) o.geometry = t.geometry;
       if (t.morph && o.morphTargetInfluences) t.morph.forEach((v, i) => { o.morphTargetInfluences[i] = v; });
@@ -781,10 +835,52 @@ export class SceneSnapshotter {
       else { const o = r[other]; sm.objects.delete(r.id); if (o) removedReg.push(o); }
     });
 
-    // 7. Timeline & Physics sync on Undo/Redo.
+    // 7. Timeline, Rig & Physics sync on Undo/Redo.
     if (d.timeline) {
       const tl = this._getTimeline();
       if (tl && d.timeline[side]) this._restoreTimeline(tl, d.timeline[side]);
+    }
+    const rigSys = this.ctx.app?.rigSystem;
+    if (d.nodes.some((e) => e.obj?.isBone)) {
+      sm.rootContainer?.updateMatrixWorld?.(true);
+      rigSys?.updateSkeletonHelper?.();
+    }
+    if (rigSys && d.rigState && d.rigState[side]) {
+      const rs = JSON.parse(d.rigState[side]);
+      rigSys.customPoses = rs.customPoses && typeof rs.customPoses === 'object' ? rs.customPoses : {};
+      rigSys._persistCustomPoses?.();
+      const curTargetUuid = rigSys.ikHandlesGroup?.userData?.targetRoot?.uuid || null;
+      if (!rs.hasIKChains && (rigSys.ikChains?.size > 0 || rigSys.ikHandlesGroup)) {
+        if (rigSys.ikHandlesGroup) {
+          rigSys.ikHandlesGroup.parent?.remove(rigSys.ikHandlesGroup);
+          rigSys.ikHandlesGroup.traverse?.((node) => {
+            node.geometry?.dispose?.();
+            if (Array.isArray(node.material)) node.material.forEach((m) => m?.dispose?.());
+            else node.material?.dispose?.();
+          });
+          rigSys.ikHandlesGroup = null;
+        }
+        rigSys.ikChains?.clear?.();
+        rigSys.activeIKHandle = null;
+      } else if (rs.hasIKChains && (rigSys.ikChains?.size === 0 || curTargetUuid !== rs.ikTargetUuid)) {
+        let targetObj = null;
+        if (rs.ikTargetUuid) {
+          for (const node of this.collectNodes()) {
+            if (node.uuid === rs.ikTargetUuid) { targetObj = node; break; }
+          }
+        }
+        if (targetObj && typeof rigSys.setupTwoBoneIK === 'function') {
+          rigSys.setupTwoBoneIK(targetObj);
+        }
+      }
+      if (rigSys.chainBlends instanceof Map && Array.isArray(rs.chainBlends)) {
+        rigSys.chainBlends.clear();
+        for (const [k, v] of rs.chainBlends) rigSys.chainBlends.set(k, v);
+      }
+      if (typeof rs.isIKEnabled === 'boolean' && rigSys.isIKEnabled !== rs.isIKEnabled) {
+        rigSys.isIKEnabled = rs.isIKEnabled;
+        rigSys._syncHelperVisibility?.();
+      }
     }
     const sim = this.ctx.app?.simulationManager;
     if (sim && d.physicsWorld && d.physicsWorld[side]) {

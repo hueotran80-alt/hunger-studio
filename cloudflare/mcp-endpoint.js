@@ -8,7 +8,7 @@
  *       `/api/scene`, `/api/screenshot`, `/api/export`, `/api/select`, `/api/clear`
  *  2. Remote Streamable HTTP MCP server (`POST /mcp` JSON-RPC 2.0):
  *     - `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
- *     - Exposes all 38 Hunger 3D Studio MCP tools directly over HTTPS!
+ *     - Exposes all 39 Hunger 3D Studio MCP tools directly over HTTPS!
  */
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
@@ -1018,7 +1018,8 @@ export async function handleMcpEndpoint(request, env, url, worker) {
         break;
       }
       case 'studio_physics_control':
-      case 'studio_timeline_control': {
+      case 'studio_timeline_control':
+      case 'studio_rig_control': {
         commandPayload = buildMotionMcpCommand(toolName, args, { requireAgentIdArg });
         break;
       }
