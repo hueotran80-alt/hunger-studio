@@ -792,3 +792,143 @@ pub fn eval_graph(
         textures,
     )
 }
+
+#[inline]
+fn lin_to_srgb_byte(c: f32) -> u8 {
+    let cl = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+    let s = if cl <= 0.0031308 {
+        cl * 12.92
+    } else {
+        1.055 * cl.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn unit_to_byte(c: f32) -> u8 {
+    let cl = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+    (cl * 255.0 + 0.5) as u8
+}
+
+/// Evaluates compiled ShaderGraph bytecode across UV grid rows `[y0, y1)` of a `width x height` map.
+/// Writes 5 PBR map strips (`base_rgba`, `rough_rgba`, `metal_rgba`, `emit_f32`, `normal_rgba`)
+/// and fills `meta_out = [has_alpha_u32, has_emissive_u32, has_normal_u32, max_emit_bits_u32]`.
+/// Returns 0 on success, negative on invalid arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_shader_grid(
+    prog: &ShaderProgram,
+    width: usize,
+    height: usize,
+    y0: usize,
+    y1: usize,
+    base_rgba: &mut [u8],
+    rough_rgba: &mut [u8],
+    metal_rgba: &mut [u8],
+    emit_f32: &mut [f32],
+    normal_rgba: &mut [u8],
+    meta_out: &mut [u32; 4],
+    textures: &TexStore,
+) -> i32 {
+    if prog.is_empty() || width == 0 || height == 0 || width > 4096 || height > 4096 || y0 >= height || y1 <= y0 {
+        return -1;
+    }
+    let y_end = y1.min(height);
+    let rows = y_end - y0;
+    let Some(n_pix) = rows.checked_mul(width) else {
+        return -2;
+    };
+    let Some(n_bytes) = n_pix.checked_mul(4) else {
+        return -2;
+    };
+    let Some(n_emit) = n_pix.checked_mul(3) else {
+        return -2;
+    };
+    if base_rgba.len() < n_bytes
+        || rough_rgba.len() < n_bytes
+        || metal_rgba.len() < n_bytes
+        || normal_rgba.len() < n_bytes
+        || emit_f32.len() < n_emit
+    {
+        return -2;
+    }
+
+    let inv_w = 1.0_f32 / width as f32;
+    let inv_h = 1.0_f32 / height as f32;
+    let ns = v3(0.0, 0.0, 1.0);
+    let t1 = v3(1.0, 0.0, 0.0);
+    let t2 = v3(0.0, 1.0, 0.0);
+    let view_dir = v3(0.0, 0.0, 1.0);
+
+    let mut has_alpha = 0u32;
+    let mut has_emissive = 0u32;
+    let mut has_normal = 0u32;
+    let mut max_emit = 0.0_f32;
+
+    for gy in y0..y_end {
+        let v = (gy as f32 + 0.5) * inv_h;
+        let row_local = (gy - y0) * width;
+        for gx in 0..width {
+            let u = (gx as f32 + 0.5) * inv_w;
+            let ev = match eval_graph(prog, u, v, u, v, ns, t1, t2, view_dir, textures) {
+                Some(o) => o,
+                None => return -3,
+            };
+            let pix = row_local + gx;
+            let off4 = pix * 4;
+            let off3 = pix * 3;
+
+            let alpha = if ev.has_opacity { ev.opacity.clamp(0.0, 1.0) } else { 1.0 };
+            if alpha < 0.995 {
+                has_alpha = 1;
+            }
+            base_rgba[off4] = lin_to_srgb_byte(ev.base.x);
+            base_rgba[off4 + 1] = lin_to_srgb_byte(ev.base.y);
+            base_rgba[off4 + 2] = lin_to_srgb_byte(ev.base.z);
+            base_rgba[off4 + 3] = unit_to_byte(alpha);
+
+            let rb = unit_to_byte(ev.rough);
+            rough_rgba[off4] = rb;
+            rough_rgba[off4 + 1] = rb;
+            rough_rgba[off4 + 2] = rb;
+            rough_rgba[off4 + 3] = 255;
+
+            let mb = unit_to_byte(ev.metal);
+            metal_rgba[off4] = mb;
+            metal_rgba[off4 + 1] = mb;
+            metal_rgba[off4 + 2] = mb;
+            metal_rgba[off4 + 3] = 255;
+
+            let er = if ev.emit.x.is_finite() { ev.emit.x.max(0.0) } else { 0.0 };
+            let eg = if ev.emit.y.is_finite() { ev.emit.y.max(0.0) } else { 0.0 };
+            let eb = if ev.emit.z.is_finite() { ev.emit.z.max(0.0) } else { 0.0 };
+            if er > 0.001 || eg > 0.001 || eb > 0.001 {
+                has_emissive = 1;
+                if er > max_emit { max_emit = er; }
+                if eg > max_emit { max_emit = eg; }
+                if eb > max_emit { max_emit = eb; }
+            }
+            emit_f32[off3] = er;
+            emit_f32[off3 + 1] = eg;
+            emit_f32[off3 + 2] = eb;
+
+            if ev.has_normal {
+                has_normal = 1;
+                normal_rgba[off4] = unit_to_byte(ev.normal.x * 0.5 + 0.5);
+                normal_rgba[off4 + 1] = unit_to_byte(ev.normal.y * 0.5 + 0.5);
+                normal_rgba[off4 + 2] = unit_to_byte(ev.normal.z * 0.5 + 0.5);
+                normal_rgba[off4 + 3] = 255;
+            } else {
+                normal_rgba[off4] = 128;
+                normal_rgba[off4 + 1] = 128;
+                normal_rgba[off4 + 2] = 255;
+                normal_rgba[off4 + 3] = 255;
+            }
+        }
+    }
+
+    meta_out[0] = has_alpha;
+    meta_out[1] = has_emissive;
+    meta_out[2] = has_normal;
+    meta_out[3] = max_emit.to_bits();
+    0
+}

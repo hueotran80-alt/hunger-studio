@@ -5,12 +5,15 @@
  */
 import * as THREE from 'three';
 import { normalizeTxMode, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSync } from '../core/mutation-guard.js';
+import { ShaderGraph, getShaderGraphForMaterial } from '../core/shader-graph.js';
+import { applyShaderGraphToMaterial, clearShaderGraphFromMaterial } from '../core/shader-compiler-three.js';
+import { getPaintLayerStack, ensurePaintLayerStack } from '../core/paint-layers.js';
 
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
   'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT',
-  'E_CAD_OP', 'E_MODIFIER_OP'
+  'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP'
 ]);
 
 export class AgentError extends Error {
@@ -248,14 +251,38 @@ function materialsOf(node) {
   return out;
 }
 
-function captureMaterial(m) {
+function capturePaintStack(m, deepCopies) {
+  const stack = getPaintLayerStack(m);
+  if (!stack || stack.slots.size === 0) return null;
+  if (!deepCopies) return null;
+  const slots = new Map();
+  for (const [slotKey, slot] of stack.slots.entries()) {
+    let slotBytes = 0;
+    for (const l of slot.layers) {
+      slotBytes += l.data.byteLength + (l.mask ? l.mask.byteLength : 0);
+    }
+    if (deepCopies.used + slotBytes > DEEP_BUDGET) {
+      throw new AgentError('E_TOO_LARGE', 'Paint layer snapshot exceeds the atomic snapshot budget.', 'Reduce texture resolution or layer count; no write has been applied.');
+    }
+    deepCopies.used += slotBytes;
+    slots.set(slotKey, stack.snapshotSlot(slotKey));
+  }
+  return { revision: stack.revision || 0, slots };
+}
+
+function captureMaterial(m, deepCopies = null) {
   const vals = {};
   COLOR_PROPS.forEach(p => { if (m[p]?.isColor) vals[p] = m[p].getHex(); });
   SCALAR_PROPS.forEach(p => { if (p in m && typeof m[p] !== 'object') vals[p] = m[p]; });
   if (m.normalScale?.isVector2) vals.normalScale = [m.normalScale.x, m.normalScale.y];
   const maps = {};
   MAP_SLOTS.forEach(s => { if (s in m) maps[s] = m[s] || null; });
-  return { vals, maps, key: JSON.stringify(vals) };
+  const sg = getShaderGraphForMaterial(m);
+  const shaderGraph = sg ? JSON.stringify(sg.toJSON()) : null;
+  const pStack = getPaintLayerStack(m);
+  const paintStackRev = pStack && pStack.slots.size > 0 ? (pStack.revision || 0) : -1;
+  const paintStack = deepCopies ? capturePaintStack(m, deepCopies) : null;
+  return { vals, maps, key: JSON.stringify(vals), shaderGraph, paintStackRev, paintStack };
 }
 
 function captureTexture(t) {
@@ -342,6 +369,8 @@ function nodeEqual(a, b) {
 
 function materialEqual(a, b) {
   if (a.key !== b.key) return false;
+  if ((a.shaderGraph ?? null) !== (b.shaderGraph ?? null)) return false;
+  if ((a.paintStackRev ?? -1) !== (b.paintStackRev ?? -1)) return false;
   for (const s of new Set([...Object.keys(a.maps), ...Object.keys(b.maps)])) {
     if ((a.maps[s] || null) !== (b.maps[s] || null)) return false;
   }
@@ -391,7 +420,8 @@ export class SceneSnapshotter {
       nodes.set(o, captureNode(o, sm));
       materialsOf(o).forEach(m => {
         if (mats.has(m)) return;
-        const cm = captureMaterial(m);
+        const useMatDeep = deepCopies && (!targetSet || targetSet.has(o) || targetSet.has(m)) ? deepCopies : null;
+        const cm = captureMaterial(m, useMatDeep);
         mats.set(m, cm);
         Object.values(cm.maps).forEach(t => { if (t && !texs.has(t)) texs.set(t, captureTexture(t)); });
       });
@@ -412,7 +442,7 @@ export class SceneSnapshotter {
   }
 
   /** Diff of two snapshots; `after` may be omitted to compare against the live scene. */
-  diff(before, after = null) {
+  diff(before, after = null, { forRollback = false } = {}) {
     const now = after || this.capture({ deep: false });
     const d = { nodes: [], mats: [], texs: [], geos: [], registry: [], selB: before.selection, actB: before.active, selA: now.selection, actA: now.active };
 
@@ -424,8 +454,12 @@ export class SceneSnapshotter {
     });
 
     // Materials: compare those present in both; new materials are carried by node refs.
+    const afterMatBudget = before.deep && !forRollback ? { used: 0 } : null;
     before.mats.forEach((b, m) => {
-      const a = now.mats.get(m) || captureMaterial(m);
+      let a = now.mats.get(m) || captureMaterial(m);
+      if (afterMatBudget && (a.paintStackRev !== b.paintStackRev)) {
+        a = { ...a, paintStack: capturePaintStack(m, afterMatBudget) };
+      }
       if (!materialEqual(a, b)) d.mats.push({ m, b, a });
     });
     before.texs.forEach((b, t) => {
@@ -579,6 +613,7 @@ export class SceneSnapshotter {
     // 4. Materials / textures.
     d.mats.forEach(e => {
       const t = e[side];
+      const o = e[other];
       const m = e.m;
       Object.entries(t.vals).forEach(([k, v]) => {
         if (COLOR_PROPS.includes(k) && m[k]?.isColor) m[k].setHex(v);
@@ -586,6 +621,33 @@ export class SceneSnapshotter {
         else m[k] = v;
       });
       Object.entries(t.maps).forEach(([s, tex]) => { m[s] = tex; });
+      if ((t.shaderGraph ?? null) !== (o.shaderGraph ?? null)) {
+        if (t.shaderGraph) {
+          applyShaderGraphToMaterial(m, ShaderGraph.fromJSON(JSON.parse(t.shaderGraph)), { forceRecompile: true });
+        } else {
+          clearShaderGraphFromMaterial(m);
+        }
+      }
+      if ((t.paintStackRev ?? -1) !== (o.paintStackRev ?? -1)) {
+        if (t.paintStack) {
+          const stack = ensurePaintLayerStack(m);
+          for (const existingSlotKey of [...stack.slots.keys()]) {
+            if (!t.paintStack.slots.has(existingSlotKey)) {
+              stack.slots.delete(existingSlotKey);
+            }
+          }
+          for (const [slotKey, snap] of t.paintStack.slots.entries()) {
+            stack.restoreSlotSnapshot(slotKey, snap);
+          }
+          stack.revision = t.paintStack.revision;
+        } else if ((t.paintStackRev ?? -1) < 0) {
+          const stack = getPaintLayerStack(m);
+          if (stack) {
+            stack.slots.clear();
+            stack.revision = 0;
+          }
+        }
+      }
       m.needsUpdate = true;
     });
     d.texs.forEach(e => {
@@ -839,6 +901,9 @@ export class TxManager {
     try {
       beforeSnap = this.snap.capture({ deep: snapshotDeep, targetObjects });
     } catch (snapErr) {
+      if (this.stack.length === 0) {
+        this.activeOwnerToken = null;
+      }
       ownedLease?.release?.();
       throw snapErr;
     }
@@ -924,10 +989,10 @@ export class TxManager {
       this.rollback(tx.txId);
       throw new AgentError(code, tx.signal?.reason?.message || `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
     }
+    const d = this.snap.diff(tx.before);
     tx._abortOff?.();
     tx._abortOff = null;
     this.stack.pop();
-    const d = this.snap.diff(tx.before);
     const summary = this.snap.summarize(d);
     tx.status = 'committed';
     tx.changes = summary;
@@ -936,15 +1001,22 @@ export class TxManager {
       const sm = this.ctx.sceneManager;
       const oldMatSet = new Set();
       const newMatSet = new Set();
+      const oldTexSet = new Set();
+      const newTexSet = new Set();
       const diffTexSet = new Set();
       const collectMatHolder = (holder, target) => {
         if (!holder) return;
         if (Array.isArray(holder)) holder.forEach(m => { if (m?.isMaterial) target.add(m); });
         else if (holder.isMaterial) target.add(holder);
       };
-      const collectMatTex = (m) => {
+      const collectMatTex = (m, targetSet) => {
         if (!m || !sm?._forEachMaterialTexture) return;
-        sm._forEachMaterialTexture(m, t => { if (t?.isTexture) diffTexSet.add(t); });
+        sm._forEachMaterialTexture(m, t => {
+          if (t?.isTexture) {
+            diffTexSet.add(t);
+            targetSet?.add(t);
+          }
+        });
       };
       d.nodes.forEach(({ b, a }) => {
         if (b) { collectMatHolder(b.material, oldMatSet); collectMatHolder(b.origMaterial, oldMatSet); }
@@ -953,13 +1025,15 @@ export class TxManager {
       d.mats.forEach(({ m, b, a }) => {
         oldMatSet.add(m);
         newMatSet.add(m);
-        Object.values(b.maps || {}).forEach(t => { if (t?.isTexture) diffTexSet.add(t); });
-        Object.values(a.maps || {}).forEach(t => { if (t?.isTexture) diffTexSet.add(t); });
+        Object.values(b.maps || {}).forEach(t => { if (t?.isTexture) { diffTexSet.add(t); oldTexSet.add(t); } });
+        Object.values(a.maps || {}).forEach(t => { if (t?.isTexture) { diffTexSet.add(t); newTexSet.add(t); } });
       });
-      oldMatSet.forEach(collectMatTex);
-      newMatSet.forEach(collectMatTex);
+      oldMatSet.forEach(m => collectMatTex(m, oldTexSet));
+      newMatSet.forEach(m => collectMatTex(m, newTexSet));
       const oldMaterials = [...oldMatSet];
       const newMaterials = [...newMatSet];
+      const oldTextures = [...oldTexSet];
+      const newTextures = [...newTexSet];
       const diffTextures = [...diffTexSet];
       const estimateBytes = () => {
         let bytes = 0;
@@ -982,6 +1056,18 @@ export class TxManager {
           bytes += 2048; // material shader/uniform struct baseline
           const sgJson = m.userData?.shaderGraphJson;
           if (typeof sgJson === 'string') bytes += sgJson.length * 2;
+        }
+        for (const e of d.mats) {
+          for (const side of ['b', 'a']) {
+            const ps = e[side]?.paintStack;
+            if (ps?.slots) {
+              for (const snap of ps.slots.values()) {
+                for (const l of snap?.layers || []) {
+                  bytes += (l?.bytes?.byteLength || 0) + (l?.mask?.byteLength || 0);
+                }
+              }
+            }
+          }
         }
         for (const e of d.geos) {
           for (const side of ['b', 'a']) {
@@ -1020,6 +1106,8 @@ export class TxManager {
         bytes: cmdBytes,
         oldMaterials,
         newMaterials,
+        oldTextures,
+        newTextures,
         execute: () => this.snap.apply(d, 'a'),
         undo: () => this.snap.apply(d, 'b'),
         dataSize: () => cmdBytes,
@@ -1069,7 +1157,7 @@ export class TxManager {
     tx._abortOff?.();
     tx._abortOff = null;
     this.stack.pop();
-    const d = this.snap.diff(tx.before);
+    const d = this.snap.diff(tx.before, null, { forRollback: true });
     const summary = this.snap.summarize(d);
     if (!d.empty || d.selectionChanged) {
       const { detached } = this.snap.apply(d, 'b');

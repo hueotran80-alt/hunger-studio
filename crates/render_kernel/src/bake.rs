@@ -10,6 +10,8 @@ pub const BAKE_NORMAL_WORLD: u32 = 2;
 pub const BAKE_POSITION: u32 = 3;
 pub const BAKE_CURVATURE: u32 = 4;
 pub const BAKE_COMBINED: u32 = 5;
+pub const BAKE_THICKNESS: u32 = 6;
+pub const BAKE_CAVITY: u32 = 7;
 
 #[inline]
 fn clamp_u8(x: f32) -> u8 {
@@ -258,6 +260,56 @@ pub fn bake_rows(
                                 }
                                 let c_norm = if valid > 0.0 { 0.5 + (curv / valid) * 1.25 } else { 0.5 };
                                 let v = clamp_u8(c_norm);
+                                [v, v, v, 255]
+                            }
+                            BAKE_THICKNESS => {
+                                // Inverted-normal cosine-hemisphere raycast inside the mesh volume
+                                let inv_n = -eval_n;
+                                let (eb1, eb2) = basis(inv_n);
+                                let origin = eval_p + inv_n * (scene.eps * 4.0).max(1e-4);
+                                let mut dist_sum = 0.0f32;
+                                for s in 0..spp {
+                                    let mut rng = Sampler::new(gx as u32, gy as u32, s, 0x7F4A_7C15);
+                                    let (u1, u2) = rng.f2();
+                                    let dir = cosine_hemisphere(eb1, eb2, inv_n, u1, u2);
+                                    if let Some(hit) = scene.bvh.intersect(origin, dir, ao_dist) {
+                                        dist_sum += (hit.t / ao_dist).clamp(0.0, 1.0);
+                                    } else {
+                                        dist_sum += 1.0;
+                                    }
+                                }
+                                let thickness = (dist_sum / spp as f32).clamp(0.0, 1.0);
+                                let v = clamp_u8(thickness);
+                                [v, v, v, 255]
+                            }
+                            BAKE_CAVITY => {
+                                // Multi-ring micro-cavity (concavity/convexity contrast around neutral 0.5)
+                                let (eb1, eb2) = basis(eval_n);
+                                let mut accum = 0.0f32;
+                                let mut valid = 0.0f32;
+                                let ring_n = 8;
+                                for &scale_r in &[0.5f32, 1.5f32] {
+                                    let r = probe_r * scale_r;
+                                    for k in 0..ring_n {
+                                        let ang = (k as f32) * (2.0 * PI / ring_n as f32);
+                                        let offset_dir = (eb1 * ang.cos() + eb2 * ang.sin()).norm();
+                                        let ro = eval_p + eval_n * (r * 1.5) + offset_dir * r;
+                                        if let Some(hit) = scene.bvh.intersect(ro, -eval_n, r * 3.0) {
+                                            let ha = &scene.bvh.attrs[hit.tri as usize];
+                                            let hw0 = 1.0 - hit.u - hit.v;
+                                            let mut hn = ha.n0 * hw0 + ha.n1 * hit.u + ha.n2 * hit.v;
+                                            if hn.dot(hn) > 1e-8 {
+                                                hn = hn.norm();
+                                                let height_delta = (hit.t - r * 1.5) / r.max(1e-5);
+                                                let norm_div = (hn - eval_n).dot(offset_dir);
+                                                accum += norm_div * 0.7 + height_delta * 0.3;
+                                                valid += 1.0;
+                                            }
+                                        }
+                                    }
+                                }
+                                let cav = if valid > 0.0 { (0.5 + (accum / valid) * 1.5).clamp(0.0, 1.0) } else { 0.5 };
+                                let v = clamp_u8(cav);
                                 [v, v, v, 255]
                             }
                             _ => {

@@ -8,6 +8,8 @@ import { createAssetTools } from './agent-assets.js';
 import { createUvDecalTools } from './agent-uv-decal.js';
 import { createCadTools } from './agent-cad.js';
 import { createEditAndModifierTools } from './agent-edit.js';
+import { createShaderTools } from './agent-shader.js';
+import { createPaintAndBakeTools } from './agent-paint-bake.js';
 import { createAnimationTools } from './agent-animation.js';
 import { createTutorialTools } from './agent-tutorial.js';
 import { createSculptTools } from './agent-sculpt-tools.js';
@@ -831,6 +833,17 @@ export async function createAgent(app) {
   const cad = namespace('cad', cadRaw, Object.fromEntries(
     Object.keys(cadRaw).map(k => [k, { passReqCtx: true, bucket: (k === 'status' || k === 'inspect' || k === 'exportStep') ? null : 'scene' }])
   ));
+  const shaderRaw = createShaderTools(ctx);
+  const shader = namespace('shader', shaderRaw, Object.fromEntries(
+    Object.keys(shaderRaw).map(k => [k, { passReqCtx: true, bucket: (k === 'listNodeTypes' || k === 'inspect') ? null : 'scene' }])
+  ));
+  const paintBakeRaw = createPaintAndBakeTools(ctx);
+  const paintLayer = namespace('paintLayer', paintBakeRaw.paintLayer, Object.fromEntries(
+    Object.keys(paintBakeRaw.paintLayer).map(k => [k, { passReqCtx: true, bucket: (k === 'status' || k === 'list') ? null : 'scene' }])
+  ));
+  const bake = namespace('bake', paintBakeRaw.bake, Object.fromEntries(
+    Object.keys(paintBakeRaw.bake).map(k => [k, { passReqCtx: true, bucket: k === 'listModes' ? null : 'scene' }])
+  ));
   const assets = namespace('assets', createAssetTools(ctx), {
     importURL: { bucket: 'assets', passReqCtxAt: 2 },
     importFiles: { bucket: 'assets', passReqCtxAt: 1 },
@@ -1139,11 +1152,11 @@ export async function createAgent(app) {
   const paint = scopedTools('paint');
   const object = createObjectTools(ctx, { wrap, describe, uniqueName, vec });
   const session = Object.freeze({ id: `session_${crypto.randomUUID()}`, token: crypto.randomUUID(), user: 'local', startedAt: new Date().toISOString(), confirm: wrap('session.confirm', ctx.confirm) });
-  const agent = { version: '1.0.0', session, scene, object, camera, assets, material, uv, decal, edit, modifier, cad, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
+  const agent = { version: '1.0.0', session, scene, object, camera, assets, material, shader, paintLayer, bake, uv, decal, edit, modifier, cad, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
     history, render, export: exportNs, physics, preferences, community, sculpt, paint,
     undo: wrap('undo', (reqCtx) => { if (reqCtx?.execCtx?.readOnly) throw new AgentError('E_PERMISSION', 'readOnly context forbids undo.', '', 'undo'); if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.undo(); }, { passReqCtx: true }),
     redo: wrap('redo', (reqCtx) => { if (reqCtx?.execCtx?.readOnly) throw new AgentError('E_PERMISSION', 'readOnly context forbids redo.', '', 'redo'); if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.redo(); }, { passReqCtx: true }),
-    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube', 'xatlas', 'lscm', 'conformal'], uvDiagnose: true, decal: true, edit: true, modifier: true, cad: true, rustMeshKernel: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addGroup', 'addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'sampleContour', 'addExtrude', 'addSweep', 'addLathe', 'addSurfaceGrid', 'addLoft', 'sampleCurve3D', 'createCurve3D', 'addInstancedMesh', 'scatterOnCurve', 'scatter', 'boolean', 'applyProceduralPBR', 'exportModel', 'inspectSceneBudget', 'calibratePBR', 'validatePBRMaterial', 'indexGeometry', 'mergeMeshes', 'modifyGeometry', 'clearScene', 'setColor', 'setEmissive', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp', 'EXT_meshopt_compression'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
+    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube', 'xatlas', 'lscm', 'conformal'], uvDiagnose: true, decal: true, edit: true, modifier: true, cad: true, shaderGraph: true, paintLayers: true, textureBake: ['ao', 'normal', 'worldNormal', 'position', 'curvature', 'combined', 'thickness', 'cavity'], rustMeshKernel: true, rustRenderKernel: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addGroup', 'addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'sampleContour', 'addExtrude', 'addSweep', 'addLathe', 'addSurfaceGrid', 'addLoft', 'sampleCurve3D', 'createCurve3D', 'addInstancedMesh', 'scatterOnCurve', 'scatter', 'boolean', 'applyProceduralPBR', 'exportModel', 'inspectSceneBudget', 'calibratePBR', 'validatePBRMaterial', 'indexGeometry', 'mergeMeshes', 'modifyGeometry', 'clearScene', 'setColor', 'setEmissive', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp', 'EXT_meshopt_compression'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
   };
   const runExec = (code, opts = {}, execCtx = null) =>
     executeIsolated(code, opts, createScopedCtx(execCtx), tx, wrap, describe, () => busy, value => { busy = value; });

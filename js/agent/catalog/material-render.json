@@ -200,5 +200,105 @@
     "policy": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "external", "externalSideEffect": true },
     "timeout": { "defaultMs": 90000, "maxMs": 120000 },
     "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_TIMEOUT", "E_CANCELLED"] }
+  },
+  {
+    "name": "studio_shader_graph",
+    "domain": "material",
+    "description": "Inspect, build, connect, compile (TSL), clear, or Rust-bake procedural 14-node ShaderGraphs on a mesh material.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list_node_types", "inspect", "create", "add_node", "remove_node", "update_node", "connect", "disconnect", "compile", "clear", "bake_textures"],
+          "description": "ShaderGraph operation to perform",
+          "default": "inspect"
+        },
+        "agent_id": { "type": "string", "description": "Target mesh agentId (required except list_node_types)", "default": "" },
+        "node_type": { "type": "string", "description": "Node type for add_node (e.g. NoiseTexture, ColorRamp, Bump)", "default": "" },
+        "node_id": { "type": "string", "description": "Node ID for remove_node/update_node", "default": "" },
+        "from_node": { "type": "string", "description": "Source node ID for connect", "default": "" },
+        "from_socket": { "type": "string", "description": "Source output socket for connect", "default": "" },
+        "to_node": { "type": "string", "description": "Target node ID for connect/disconnect", "default": "" },
+        "to_socket": { "type": "string", "description": "Target input socket for connect/disconnect", "default": "" },
+        "props": { "type": "object", "description": "Node properties for add_node/update_node", "default": {} },
+        "options": { "type": "object", "description": "Extra options (slotIndex, graph, resolution, applyToMaterial, forceJs, forceRecompile)", "default": {} }
+      }
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "shader.listNodeTypes", "shader.inspect", "shader.create", "shader.addNode",
+        "shader.removeNode", "shader.updateNode", "shader.connect", "shader.disconnect",
+        "shader.compile", "shader.clear", "shader.bakeTextures"
+      ]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false },
+    "timeout": { "defaultMs": 30000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_SHADER_OP", "E_CANCELLED", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_paint_layers",
+    "domain": "material",
+    "description": "Manage multi-channel PBR PaintLayerStack (8 blend modes, Rust WASM compositing, UV capsule brush strokes, and Scharr height-to-normal).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["status", "list", "ensure_slot", "add_layer", "remove_layer", "update_layer", "reorder_layer", "fill", "stroke", "height_to_normal", "composite"],
+          "description": "PaintLayerStack action to execute",
+          "default": "status"
+        },
+        "agent_id": { "type": "string", "description": "Target mesh agentId" },
+        "slot": { "type": "string", "enum": ["baseColor", "roughness", "metalness", "bump", "ao", "normal"], "description": "PBR texture slot", "default": "baseColor" },
+        "layer_id": { "type": "string", "description": "Optional target layer ID or name", "default": "" },
+        "options": { "type": "object", "description": "Action options (width, height, name, color, alpha, opacity, blendMode, visible, toIndex, points, radius, hardness, erase, sourceSlot, targetSlot, strength, invertY, slotIndex, forceJs)", "default": {} }
+      },
+      "required": ["agent_id"]
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "paintLayer.status", "paintLayer.list", "paintLayer.ensureSlot", "paintLayer.addLayer",
+        "paintLayer.removeLayer", "paintLayer.updateLayer", "paintLayer.reorderLayer",
+        "paintLayer.fill", "paintLayer.stroke", "paintLayer.heightToNormal", "paintLayer.composite"
+      ]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 30000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_TOO_LARGE", "E_CANCELLED", "E_TIMEOUT"] }
+  },
+  {
+    "name": "studio_texture_bake",
+    "domain": "render",
+    "description": "Bake mesh PBR texture maps (ao, normal, worldNormal, position, curvature, combined, thickness, cavity) via Rust BVH WASM with high-to-low cage and UV dilation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list_modes", "map", "batch"],
+          "description": "Bake action (list_modes, map, or batch)",
+          "default": "map"
+        },
+        "agent_id": { "type": "string", "description": "Target low-poly mesh agentId (required for map/batch)", "default": "" },
+        "mode": {
+          "type": "string",
+          "enum": ["ao", "normal", "worldNormal", "position", "curvature", "combined", "thickness", "cavity"],
+          "description": "Single map mode for action=map",
+          "default": "ao"
+        },
+        "modes": { "type": "array", "items": { "type": "string" }, "description": "List of modes for action=batch", "default": [] },
+        "options": { "type": "object", "description": "Bake options (highPolyId, width, height, samples, maxDist, cageOffset, margin, uvChannel, applyToMaterial, targetSlot, slotIndex, layerName)", "default": {} }
+      }
+    },
+    "target": {
+      "kind": "agent",
+      "methods": ["bake.listModes", "bake.map", "bake.batch"]
+    },
+    "policy": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false },
+    "timeout": { "defaultMs": 60000, "maxMs": 120000 },
+    "resultContract": { "contentKind": "json", "errorCodes": ["E_INVALID_ARG", "E_NOT_FOUND", "E_PERMISSION", "E_BAKE_OP", "E_CANCELLED", "E_TIMEOUT"] }
   }
 ]

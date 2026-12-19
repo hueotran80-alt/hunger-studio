@@ -5,6 +5,11 @@
  */
 
 import * as THREE from 'three';
+import {
+  initSharedRenderKernel,
+  isSharedRenderKernelReady,
+  evalShaderGridRowsInWasm,
+} from '../render/rust-render-bridge.js';
 
 export const INSTR_STRIDE = 8;
 export const NO_REG = 255;
@@ -1252,5 +1257,131 @@ export function bakeShaderGraphTextures(THREE, material, graph, { res = 128 } = 
   const normalMap = hasNormal ? mkTex(normData, false) : null;
   if (normalMap) textures.push(normalMap);
 
-  return { map, roughnessMap, metalnessMap, emissiveMap, normalMap, emissiveIntensity, hasAlpha, hasEmissive, hasNormal, textures };
+  return { map, roughnessMap, metalnessMap, emissiveMap, normalMap, emissiveIntensity, hasAlpha, hasEmissive, hasNormal, textures, accelBackend: 'js' };
+}
+
+function makeAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error('Shader bake aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Rust-first async ShaderGraph PBR texture baker (up to 2048x2048) with AbortSignal support
+ * and automatic JS fallback for graphs with external ImageTexture nodes.
+ * Reports `accelBackend: 'rust-wasm' | 'js'` strictly from the solver that executed.
+ */
+export async function bakeShaderGraphTexturesAsync(THREE_NS, material, graph, { res = 256, forceJs = false, signal = null } = {}) {
+  if (!THREE_NS || !graph) return null;
+  if (signal?.aborted) throw makeAbortError(signal);
+
+  const size = Math.max(16, Math.min(2048, res | 0));
+  let hasImageTexNode = false;
+  for (const node of graph.nodes.values()) {
+    if (node.type === 'ImageTexture') {
+      hasImageTexNode = true;
+      break;
+    }
+  }
+
+  if (!forceJs && !hasImageTexNode) {
+    await initSharedRenderKernel().catch(() => {});
+    if (signal?.aborted) throw makeAbortError(signal);
+  }
+
+  if (!forceJs && !hasImageTexNode && isSharedRenderKernelReady()) {
+    const prog = graph.compileToBytecode(() => -1);
+    const baseData = new Uint8Array(size * size * 4);
+    const roughData = new Uint8Array(size * size * 4);
+    const metalData = new Uint8Array(size * size * 4);
+    const emitData = new Uint8Array(size * size * 4);
+    const normData = new Uint8Array(size * size * 4);
+    const emitFloat = new Float32Array(size * size * 3);
+    let hasAlpha = false;
+    let hasEmissive = false;
+    let hasNormal = false;
+    let maxEmit = 0;
+
+    const chunkRows = Math.max(16, Math.min(64, size));
+    let wasmOk = true;
+    for (let y0 = 0; y0 < size; y0 += chunkRows) {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const y1 = Math.min(size, y0 + chunkRows);
+      const strip = evalShaderGridRowsInWasm(prog.ops, prog.consts, size, size, y0, y1);
+      if (!strip) {
+        wasmOk = false;
+        break;
+      }
+      baseData.set(strip.baseRgba, y0 * size * 4);
+      roughData.set(strip.roughRgba, y0 * size * 4);
+      metalData.set(strip.metalRgba, y0 * size * 4);
+      emitFloat.set(strip.emitF32, y0 * size * 3);
+      normData.set(strip.normalRgba, y0 * size * 4);
+      if (strip.hasAlpha) hasAlpha = true;
+      if (strip.hasEmissive) hasEmissive = true;
+      if (strip.hasNormal) hasNormal = true;
+      if (strip.maxEmit > maxEmit) maxEmit = strip.maxEmit;
+    }
+
+    if (wasmOk) {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const linToSrgbByte = (c) => {
+        const cl = Math.max(0, Math.min(1, c));
+        const s = cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+        return Math.round(Math.max(0, Math.min(1, s)) * 255);
+      };
+      const emissiveIntensity = hasEmissive && maxEmit > 1.0 ? maxEmit : 1.0;
+      if (hasEmissive) {
+        const invEmit = 1.0 / emissiveIntensity;
+        for (let i = 0; i < size * size; i++) {
+          const off = i * 4;
+          const off3 = i * 3;
+          emitData[off] = linToSrgbByte(emitFloat[off3] * invEmit);
+          emitData[off + 1] = linToSrgbByte(emitFloat[off3 + 1] * invEmit);
+          emitData[off + 2] = linToSrgbByte(emitFloat[off3 + 2] * invEmit);
+          emitData[off + 3] = 255;
+        }
+      }
+      const mkTex = (data, isSrgb) => {
+        const t = new THREE_NS.DataTexture(data, size, size, THREE_NS.RGBAFormat);
+        t.colorSpace = isSrgb ? THREE_NS.SRGBColorSpace : THREE_NS.NoColorSpace;
+        t.wrapS = THREE_NS.RepeatWrapping;
+        t.wrapT = THREE_NS.RepeatWrapping;
+        t.flipY = false;
+        t.needsUpdate = true;
+        return t;
+      };
+      const textures = [];
+      const map = mkTex(baseData, true); textures.push(map);
+      const roughnessMap = mkTex(roughData, false); textures.push(roughnessMap);
+      const metalnessMap = mkTex(metalData, false); textures.push(metalnessMap);
+      const emissiveMap = hasEmissive ? mkTex(emitData, true) : null;
+      if (emissiveMap) textures.push(emissiveMap);
+      const normalMap = hasNormal ? mkTex(normData, false) : null;
+      if (normalMap) textures.push(normalMap);
+      return {
+        map,
+        roughnessMap,
+        metalnessMap,
+        emissiveMap,
+        normalMap,
+        emissiveIntensity,
+        hasAlpha,
+        hasEmissive,
+        hasNormal,
+        textures,
+        resolution: size,
+        accelBackend: 'rust-wasm',
+      };
+    }
+  }
+
+  if (signal?.aborted) throw makeAbortError(signal);
+  const jsRes = bakeShaderGraphTextures(THREE_NS, material, graph, { res: Math.min(512, size) });
+  if (signal?.aborted) {
+    jsRes?.textures?.forEach((t) => t?.dispose?.());
+    throw makeAbortError(signal);
+  }
+  return jsRes ? { ...jsRes, resolution: Math.min(512, size), accelBackend: 'js' } : null;
 }
