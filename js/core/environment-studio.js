@@ -1408,10 +1408,13 @@ export class EnvironmentStudio {
    * @param {boolean} enabled
    * @param {Object} [params] { color, near, far }
    */
-  enableFog(enabled, params = {}) {
+  enableFog(enabled, params = {}, { restoreRange = false } = {}) {
     this.fogEnabled = !!enabled;
     const normalized = { ...params };
-    normalizeFogDensity(normalized);
+    // Density is a UI shortcut. A snapshot already contains the exact clipping planes.
+    if (!restoreRange || !Number.isFinite(normalized.near) || !Number.isFinite(normalized.far)) {
+      normalizeFogDensity(normalized);
+    }
     Object.assign(this.fogParams, normalized);
     if (!Number.isFinite(this.fogParams.density)) this.fogParams.density = fogDensityFromFar(this.fogParams.far);
 

@@ -22,6 +22,7 @@
   "lod.disableAutoLOD": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "lod.enableAutoLOD": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 45000, "maxMs": 120000 },
   "lod.setDetail": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 45000, "maxMs": 120000 },
+  "lookdev.apply": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 45000, "maxMs": 120000 },
   "material.assign": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "material.create": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "shallow", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "material.listMaps": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
@@ -62,5 +63,7 @@
   "util.hash": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "util.raycast": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
   "uv.selectRegion": { "public": true, "readOnly": true, "destructive": false, "requireConfirm": false, "txMode": "none", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
-  "uv.transform": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 30000, "maxMs": 120000 }
+  "uv.transform": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "deep", "externalSideEffect": false, "defaultMs": 30000, "maxMs": 120000 },
+  "video.discard": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "external", "externalSideEffect": false, "defaultMs": 20000, "maxMs": 60000 },
+  "video.render": { "public": true, "readOnly": false, "destructive": false, "requireConfirm": false, "txMode": "external", "externalSideEffect": true, "defaultMs": 120000, "maxMs": 120000 }
 }

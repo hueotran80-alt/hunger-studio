@@ -13,7 +13,7 @@ export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
   'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT', 'E_HISTORY_DRIFT',
-  'E_DIAG_OP', 'E_LOD_OP', 'E_COLLECTION_OP',
+  'E_VIDEO_OP', 'E_LOOKDEV_OP', 'E_DIAG_OP', 'E_LOD_OP', 'E_COLLECTION_OP',
   'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP',
   'E_TIMELINE_OP', 'E_RIG_OP', 'E_PHYSICS_OP'
 ]);
@@ -242,8 +242,10 @@ const LIGHT_PROPS = ['intensity', 'distance', 'angle', 'penumbra', 'decay', 'cas
 const CAMERA_PROPS = ['fov', 'near', 'far', 'zoom'];
 const DEEP_BUDGET = 20_000_000;
 
-const isHelperNode = (o) =>
-  o.userData?.isSystemObject || o.userData?.isHelper || /Helper$/.test(o.type || '') || o.isTransformControls;
+const isHelperNode = (o) => {
+  if (o.userData?.lookdevOwned && o.userData?.lookdevRole === 'target') return false;
+  return Boolean(o.userData?.isSystemObject || o.userData?.isHelper || /Helper$/.test(o.type || '') || o.isTransformControls);
+};
 
 function materialsOf(node) {
   const out = [];
@@ -514,12 +516,12 @@ export class SceneSnapshotter {
   get sm() { return this.ctx.sceneManager; }
 
   /** Agent-visible scope: rootContainer subtree + registered objects + non-system scene children. */
-  collectNodes() {
+  collectNodes({ snapshot = false } = {}) {
     const sm = this.sm;
     const set = new Set();
     const visit = (o) => {
       if (set.has(o)) return;
-      if (o !== sm.rootContainer && isHelperNode(o)) return;
+      if (o !== sm.rootContainer && (isHelperNode(o) || (!snapshot && o.userData?.isHelper))) return;
       set.add(o);
       o.children.forEach(visit);
     };
@@ -531,7 +533,7 @@ export class SceneSnapshotter {
     return set;
   }
 
-  capture({ deep = false, targetObjects = null, captureTimeline = false, captureCollections = false, captureAutoLOD = false } = {}) {
+  capture({ deep = false, targetObjects = null, captureTimeline = false, captureCollections = false, captureAutoLOD = false, captureLookDev = false } = {}) {
     const sm = this.sm;
     const nodes = new Map();
     const mats = new Map();
@@ -539,7 +541,7 @@ export class SceneSnapshotter {
     const geos = new Map();
     const deepCopies = deep ? { used: 0, skipped: false } : null;
     const targetSet = Array.isArray(targetObjects) ? new Set(targetObjects) : (targetObjects instanceof Set ? targetObjects : null);
-    const collected = this.collectNodes();
+    const collected = this.collectNodes({ snapshot: true });
     collected.forEach(o => {
       nodes.set(o, captureNode(o, sm));
       materialsOf(o).forEach(m => {
@@ -559,6 +561,8 @@ export class SceneSnapshotter {
     const cm = captureCollections ? sm.collectionManager : null;
     const collections = cm?.toJSON ? JSON.stringify(cm.toJSON()) : null;
     const autoLOD = captureAutoLOD ? captureAutoLODState(collected, this.ctx.engine?.lodManager) : null;
+    const lookDevRt = captureLookDev ? this._getLookDevRuntime() : null;
+    const lookDev = lookDevRt?._captureEnvironmentState ? JSON.stringify(lookDevRt._captureEnvironmentState()) : null;
     const sim = this.ctx.app?.simulationManager;
     const physicsWorld = sim ? JSON.stringify({
       gravity: sim.gravity ? { x: sim.gravity.x, y: sim.gravity.y, z: sim.gravity.z } : { x: 0, y: -9.81, z: 0 },
@@ -588,6 +592,8 @@ export class SceneSnapshotter {
       collections,
       captureAutoLOD: Boolean(captureAutoLOD),
       autoLOD,
+      captureLookDev: Boolean(captureLookDev),
+      lookDev,
       physicsWorld,
       rigState,
     };
@@ -595,6 +601,11 @@ export class SceneSnapshotter {
 
   _getTimeline() {
     return this.ctx.app?.timelineEngine || this.sm?.timelineEngine || null;
+  }
+
+  _getLookDevRuntime() {
+    const studio = this.ctx.app?.studio || (typeof window !== 'undefined' ? window.studio : null);
+    return studio?._getLookDevRuntime?.() || this.ctx.app?.lookDevRuntime || null;
   }
 
   _captureTimeline(tl) {
@@ -654,6 +665,7 @@ export class SceneSnapshotter {
       captureTimeline: Boolean(before.captureTimeline),
       captureCollections: Boolean(before.captureCollections),
       captureAutoLOD: Boolean(before.captureAutoLOD),
+      captureLookDev: Boolean(before.captureLookDev),
     });
     const autoLOD = [];
     if (before.captureAutoLOD && before.autoLOD && now.autoLOD) {
@@ -671,6 +683,9 @@ export class SceneSnapshotter {
         : null,
       collections: (before.captureCollections && before.collections !== now.collections)
         ? { b: before.collections, a: now.collections }
+        : null,
+      lookDev: (before.captureLookDev && before.lookDev !== now.lookDev)
+        ? { b: before.lookDev, a: now.lookDev }
         : null,
       physicsWorld: (before.physicsWorld && now.physicsWorld && before.physicsWorld !== now.physicsWorld)
         ? { b: before.physicsWorld, a: now.physicsWorld }
@@ -730,7 +745,7 @@ export class SceneSnapshotter {
     });
 
     const selChanged = before.active !== now.active || !sameArr(before.selection, now.selection);
-    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.collections && !d.autoLOD.length && !d.physicsWorld && !d.rigState;
+    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.collections && !d.autoLOD.length && !d.lookDev && !d.physicsWorld && !d.rigState;
     d.selectionChanged = selChanged;
     return d;
   }
@@ -1071,6 +1086,10 @@ export class SceneSnapshotter {
     addedReg.forEach(o => sm.emit('objectAdded', { object: o, parent: o.parent }));
     sm.emit('hierarchyChanged');
     sm.emit('selectionChanged', { selected: sm.getSelectedObjects(), active: sm.activeObject });
+    // Camera registration reapplies optics and can reset depth of field. Restore the final pass settings last.
+    if (d.lookDev && d.lookDev[side]) {
+      this._getLookDevRuntime()?._applyEnvironmentState?.(JSON.parse(d.lookDev[side]));
+    }
     if (typeof window !== 'undefined') {
       window.outliner?.render?.();
       const em = window.editMode;
@@ -1212,6 +1231,7 @@ export class TxManager {
     captureTimeline = false,
     captureCollections = false,
     captureAutoLOD = false,
+    captureLookDev = false,
     idleTimeoutMs = null,
   } = {}) {
     this._discardStale();
@@ -1262,8 +1282,9 @@ export class TxManager {
     const snapshotDeep = resolvedMode === 'deep' || resolvedMode === 'delta' || Boolean(deep);
     const wantCollections = Boolean(captureCollections || explicit);
     const wantAutoLOD = Boolean(captureAutoLOD || explicit);
+    const wantLookDev = Boolean(captureLookDev || explicit);
     if (this.stack.length > 0) {
-      // Backfill enclosing open transactions before a nested write mutates collections or Auto-LOD.
+      // Backfill enclosing open transactions before a nested write mutates collections, Auto-LOD, or Look-Dev.
       for (const ancestor of this.stack) {
         if (wantCollections && !ancestor.before.captureCollections) {
           const cm = smRef?.collectionManager;
@@ -1273,6 +1294,11 @@ export class TxManager {
         if (wantAutoLOD && !ancestor.before.captureAutoLOD) {
           ancestor.before.captureAutoLOD = true;
           ancestor.before.autoLOD = captureAutoLODState(this.snap.collectNodes(), this.ctx.engine?.lodManager);
+        }
+        if (wantLookDev && !ancestor.before.captureLookDev) {
+          const ld = this.snap._getLookDevRuntime();
+          ancestor.before.captureLookDev = true;
+          ancestor.before.lookDev = ld?._captureEnvironmentState ? JSON.stringify(ld._captureEnvironmentState()) : null;
         }
       }
     }
@@ -1284,6 +1310,7 @@ export class TxManager {
         captureTimeline: Boolean(captureTimeline || explicit),
         captureCollections: wantCollections,
         captureAutoLOD: wantAutoLOD,
+        captureLookDev: wantLookDev,
       });
     } catch (snapErr) {
       if (this.stack.length === 0) {
@@ -1617,12 +1644,12 @@ export class TxManager {
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 
-  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null, captureTimeline = false, captureCollections = false, captureAutoLOD = false } = {}) {
+  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null, captureTimeline = false, captureCollections = false, captureAutoLOD = false, captureLookDev = false } = {}) {
     if (signal?.aborted || guard?.isRevoked?.()) {
       const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
       throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction start.', '', 'tx.run');
     }
-    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects, captureTimeline, captureCollections, captureAutoLOD });
+    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects, captureTimeline, captureCollections, captureAutoLOD, captureLookDev });
     try {
       const result = await fn(tx);
       const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;

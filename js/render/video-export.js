@@ -20,8 +20,65 @@ import {
   rgbaToYuv420pBt709,
 } from './video-kernel-bridge.js';
 
+const DEFAULT_VIDEO_LOCK_KEY = Object.freeze({ __wbsVideoLock: 'default' });
+const _videoExportLocks = new WeakMap();
+
+export function resolveVideoExportLockKey({ engineInstance = null, renderer = null, scene = null } = {}) {
+  const winEngine = typeof window !== 'undefined' ? (window.engine || window.studioEngine || null) : null;
+  return engineInstance || winEngine || renderer || scene || DEFAULT_VIDEO_LOCK_KEY;
+}
+
+export function getVideoExportLockState(target = null) {
+  const key = (target && typeof target === 'object' && ('engineInstance' in target || 'renderer' in target || 'scene' in target))
+    ? resolveVideoExportLockKey(target)
+    : (target && typeof target === 'object' ? target : resolveVideoExportLockKey());
+  const active = _videoExportLocks.get(key) || null;
+  return active
+    ? { locked: true, owner: active.owner, label: active.label, startedAt: active.startedAt }
+    : { locked: false, owner: null, label: null, startedAt: null };
+}
+
+export function acquireVideoExportLock(target, owner = 'unknown', label = 'Video render') {
+  const key = (target && typeof target === 'object' && ('engineInstance' in target || 'renderer' in target || 'scene' in target))
+    ? resolveVideoExportLockKey(target)
+    : (target && typeof target === 'object' ? target : resolveVideoExportLockKey());
+  const existing = _videoExportLocks.get(key);
+  if (existing) {
+    const err = new Error(`Video export lock is already held by ${existing.owner} (${existing.label}).`);
+    err.code = 'E_BUSY';
+    err.activeOwner = existing.owner;
+    err.startedAt = existing.startedAt;
+    throw err;
+  }
+  const token = Symbol(`video-lock:${owner}`);
+  _videoExportLocks.set(key, { token, owner, label, startedAt: Date.now() });
+  let released = false;
+  return Object.freeze({
+    key,
+    token,
+    owner,
+    release() {
+      if (released) return;
+      released = true;
+      if (_videoExportLocks.get(key)?.token === token) {
+        _videoExportLocks.delete(key);
+      }
+    },
+  });
+}
+
+export function createVideoAbortError(signal, fallbackMsg = 'Video render cancelled by user') {
+  const code = (signal?.reason?.code === 'E_TIMEOUT' || signal?.reason?.name === 'TimeoutError') ? 'E_TIMEOUT' : 'E_CANCELLED';
+  const msg = signal?.reason?.message || (code === 'E_TIMEOUT' ? 'Video render timed out' : fallbackMsg);
+  // Plain Error avoids TypeError on Chromium's read-only DOMException.code getter.
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  err.code = code;
+  return err;
+}
+
 function checkVideoAbort(signal) {
-  if (signal?.aborted) throw new DOMException('Video render cancelled by user', 'AbortError');
+  if (signal?.aborted) throw createVideoAbortError(signal);
 }
 
 export function formatTimecode(frame, fps = 30) {
@@ -172,187 +229,224 @@ export class VideoExportManager {
    */
   async renderVideo(options = {}) {
     if (this.isExporting) {
-      throw new Error('A video render job is already running');
+      const busyErr = new Error('A video render job is already running');
+      busyErr.code = 'E_BUSY';
+      throw busyErr;
     }
 
-    const { width, height, startFrame, endFrame, frameStep, totalFrames, format: requestedFormat } =
-      this.validateBudget(options);
-    const fps = Math.max(1, Math.min(120, Math.round(Number(options.fps) || (this.timeline?.fps || 30))));
-    const bitrate = Math.max(500_000, Math.min(40_000_000, Math.round(Number(options.bitrate) || 6_000_000)));
     const signal = options.signal || null;
-    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
-    const onFramePreview = typeof options.onFramePreview === 'function' ? options.onFramePreview : null;
-    const renderCamera = options.camera || this.camera;
-    const engineInst = options.engineInstance || this.engineInstance || null;
-    const simManager = options.simulationManager || null;
-    const stepPhysics = Boolean(
-      options.stepPhysics &&
-      simManager &&
-      (typeof simManager.stepFrames === 'function' || typeof simManager.step === 'function')
-    );
-    if (stepPhysics && !simManager.ready && typeof simManager.ensureInit === 'function') {
-      await simManager.ensureInit();
-    }
-
-    // Hero frames option: e.g. [0] or { frames: [0], samples: 16 }
-    const heroConfig = options.heroFrames;
-    const heroFramesSet = new Set(
-      Array.isArray(heroConfig)
-        ? heroConfig
-        : (Array.isArray(heroConfig?.frames) ? heroConfig.frames : [])
-    );
-    const heroSamples = Math.min(
-      typeof heroConfig?.samples === 'number' ? heroConfig.samples : 16,
-      32
-    );
-    let pathtraceManager = null;
-
-    // engine:'webgpu' → Unified WebGPU Compute Wavefront + Rust BVH (falls back to 'rust' if WebGPU unavailable).
-    // engine:'rust'   → Rust CPU Path Tracer (cached worker pool + SharedArrayBuffer parallel denoise + O(N) BVH refit).
-    let engineKind = options.engine === 'webgpu' ? 'webgpu' : (options.engine === 'rust' ? 'rust' : 'raster');
-    const isCycles = engineKind === 'rust' || engineKind === 'webgpu';
-    const rustOpts = isCycles
-      ? {
-          samples: Math.max(1, Math.min(256, Math.round(Number(options.rustSamples) || 16))),
-          maxBounces: Math.max(1, Math.min(12, Math.round(options.rustMaxBounces ?? 5))),
-          denoise: options.rustDenoise !== false,
-          adaptiveThreshold: options.rustAdaptive ?? 0.015,
-          fixedSeed: options.rustFixedSeed !== false,
-          temporalReproject: options.rustTemporal !== false,
-          temporalBlend: options.rustTemporalBlend ?? 0.7,
-          shutter: Math.max(0, Math.min(1, Number(options.rustShutter ?? options.motionBlurShutter ?? 0) || 0)),
-          exposure: Number.isFinite(options.exposure) ? options.exposure : (this.renderer?.toneMappingExposure || 1),
-          tonemap: options.tonemap || options.rustTonemap || 'agx',
-          tonemapLook: options.rustTonemapLook || options.tonemapLook || 'base',
-          threads: options.rustThreads || 0,
-          upscale: options.upscale || 'off',
-          renderScale: options.renderScale ?? null,
-          upscaleSharpness: options.upscaleSharpness ?? 0.35,
-        }
-      : null;
-    const colorGrade = options.colorGrade || null;
-    const metadataBurnIn = options.metadataBurnIn || false;
-    const metadataPosition = (typeof metadataBurnIn === 'object' && metadataBurnIn?.position) || 'bottom';
-    const cameraLabel = options.cameraName || renderCamera?.parent?.name || renderCamera?.name || 'Viewport';
-    let rustCache = null;
-    let webgpuTracer = null;
-
-    // Aborting before anything is allocated must still surface as AbortError.
     checkVideoAbort(signal);
 
-    // Resolve 'auto' format based on browser WebCodecs capabilities
-    let resolvedFormat = requestedFormat;
-    if (resolvedFormat === 'auto') {
-      const caps = await VideoEncoderClient.probeCapabilities(width, height, fps);
-      resolvedFormat = caps.mp4 ? 'mp4' : (caps.webm ? 'webm' : 'png-sequence');
+    const engineInst = options.engineInstance || this.engineInstance || null;
+    const lockKey = resolveVideoExportLockKey({ engineInstance: engineInst, renderer: this.renderer, scene: this.scene });
+    let ownedLock = null;
+    if (options._lockToken !== undefined) {
+      if (_videoExportLocks.get(lockKey)?.token !== options._lockToken) {
+        const busyErr = new Error('Video export lock token is invalid or no longer held.');
+        busyErr.code = 'E_BUSY';
+        throw busyErr;
+      }
+    } else {
+      ownedLock = acquireVideoExportLock({ engineInstance: lockKey }, options._lockOwner || 'video-export', options._lockLabel || 'Video render');
     }
-
-    const previewOnly = Boolean(options.previewOnly);
-    const isPngSequence = resolvedFormat === 'png-sequence';
-    const needEncoder = !isPngSequence && !previewOnly;
-    const transparent = Boolean(options.transparent && resolvedFormat !== 'mp4');
-    const filename = buildExportFilename(options.filename, resolvedFormat, width, height);
 
     this.isExporting = true;
+    try {
+      return await this._renderLocked(options, signal, engineInst);
+    } finally {
+      this.isExporting = false;
+      ownedLock?.release();
+    }
+  }
 
-    // Lazy WebGL FrameSource allocation: avoid ~150 MB 4K RenderTarget + RGBA pixelBuffer
-    // allocations during WebGPU/Rust renders unless Raster capture is actually executed.
-    let frameSource = null;
-    const ensureFrameSource = async () => {
-      if (!frameSource) {
-        frameSource = new FrameSource({
-          renderer: this.renderer,
-          scene: this.scene,
-          camera: renderCamera,
-          rasterRenderer: this.rasterRenderer,
-          width,
-          height,
-          transparent,
-          postProcess: options.postProcess !== undefined ? options.postProcess : this.postProcess,
-          preset: options.postPreset !== undefined ? options.postPreset : this.postPreset,
-        });
-        await frameSource.init();
-      }
-      return frameSource;
-    };
-
-    let encoder = null;
-    let preparedAudio = null;
-    const toAudioEncoderOpts = (audio) => (audio ? {
-      codec: audio.codec,
-      webcodecsCodec: audio.webcodecsCodec,
-      numberOfChannels: audio.numberOfChannels,
-      sampleRate: audio.sampleRate,
-      bitrate: audio.bitrate,
-    } : null);
-    const includeAudio = needEncoder && options.includeAudio !== false;
-    const audioSource = includeAudio ? (options.audioSource || options.audioBuffer || null) : null;
-    const audioStartSec = Number.isFinite(options.audioStartSec)
-      ? Math.max(0, options.audioStartSec)
-      : (startFrame / fps);
-    const clipDurationSec = totalFrames / fps;
-
+  async _renderLocked(options, signal, engineInst) {
+    const renderCamera = options.camera || this.camera;
     const origFrame = this.timeline ? this.timeline.currentFrame : 0;
-    const origPlaying = this.timeline ? this.timeline.isPlaying : false;
+    const origPlaying = Boolean(this.timeline?.isPlaying);
     const origTimelineStart = this.timeline ? this.timeline.startFrame : undefined;
     const origTimelineEnd = this.timeline ? this.timeline.endFrame : undefined;
-    if (this.timeline && origPlaying) {
-      this.timeline.pause();
-    }
-    if (this.timeline) {
-      if (startFrame < this.timeline.startFrame) {
-        this.timeline.startFrame = startFrame;
-      }
-      if (endFrame > this.timeline.endFrame) {
-        this.timeline.endFrame = endFrame;
-      }
-    }
-
-    const hasPrevToneExposure = this.renderer && typeof this.renderer.toneMappingExposure === 'number';
+    const hasPrevToneExposure = Boolean(this.renderer && typeof this.renderer.toneMappingExposure === 'number');
     const prevToneMappingExposure = hasPrevToneExposure ? this.renderer.toneMappingExposure : null;
-    if (!isCycles && hasPrevToneExposure && Number.isFinite(options.exposure)) {
-      this.renderer.toneMappingExposure = Math.max(0, Number(options.exposure));
-    }
-
-    // Pause viewport rAF loop, settle ViewportGovernor to LOD0 & lock it before frame 0
     const prevEngineRunning = Boolean(engineInst?.isRunning);
     const prevOverrideSize = engineInst ? engineInst._renderOverrideSize : null;
     const prevControlsEnabled = engineInst?.controls ? engineInst.controls.enabled : null;
     const prevSuppressRender = engineInst ? Boolean(engineInst._suppressRender) : false;
     const prevGovEnabled = engineInst?.viewportGovernor ? Boolean(engineInst.viewportGovernor.enabled) : null;
-    if (engineInst) {
-      if (prevEngineRunning && typeof engineInst.stop === 'function') {
-        engineInst.stop();
-      }
-      engineInst._suppressRender = true;
-      if (engineInst.viewportGovernor) {
-        engineInst.viewportGovernor.settleNow?.(false);
-        engineInst.viewportGovernor.enabled = false;
-        engineInst.viewportGovernor.isNavigating = false;
-        engineInst.viewportGovernor.lowFpsProtection = false;
-      }
-      engineInst._renderOverrideSize = { width, height };
-      if (engineInst.controls) engineInst.controls.enabled = false;
-      engineInst.lodManager?.update?.(renderCamera, 1.0);
-      engineInst.instancingSystem?.update?.(renderCamera, 1.0, 0);
-    }
+    const prevGovNavigating = engineInst?.viewportGovernor ? Boolean(engineInst.viewportGovernor.isNavigating) : null;
+    const prevGovLowFps = engineInst?.viewportGovernor ? Boolean(engineInst.viewportGovernor.lowFpsProtection) : null;
+    const prevCamAspect = renderCamera?.isPerspectiveCamera ? renderCamera.aspect : undefined;
+    const prevCamLeft = renderCamera?.isOrthographicCamera ? renderCamera.left : undefined;
+    const prevCamRight = renderCamera?.isOrthographicCamera ? renderCamera.right : undefined;
+    const prevRendererSize = (this.renderer && typeof this.renderer.getSize === 'function')
+      ? (() => { const v = { x: 0, y: 0, set(x, y) { this.x = x; this.y = y; return this; } }; this.renderer.getSize(v); return { width: v.x, height: v.y }; })()
+      : null;
+    const prevPixelRatio = (this.renderer && typeof this.renderer.getPixelRatio === 'function')
+      ? this.renderer.getPixelRatio()
+      : null;
 
-    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const pngArchive = (isPngSequence && !previewOnly) ? {} : null;
-    let zeroCopyFrames = 0;
-    const zeroCopyRequested = options.zeroCopy === true;
-    const allowUntaggedZeroCopy = options.allowUntaggedZeroCopy === true;
-    const requireBt709I420 = !isPngSequence && !previewOnly && !transparent && !allowUntaggedZeroCopy && typeof VideoFrame !== 'undefined';
-    const zeroCopyBypassReason = (zeroCopyRequested && requireBt709I420) ? 'bt709-color-contract' : null;
-    let fallbackReason = null;
-    let rustYuvBuffer = null;
+    let frameSource = null;
+    let encoder = null;
+    let preparedAudio = null;
+    let pathtraceManager = null;
+    let rustCache = null;
+    let webgpuTracer = null;
+    let stepPhysics = false;
+    let simManager = null;
+    let didMutateSharedState = false;
 
-    return await runWithRenderSubdiv(this.scene, async () => {
-      try {
+    try {
+      const { width, height, startFrame, endFrame, frameStep, totalFrames, format: requestedFormat } =
+        this.validateBudget(options);
+      const fps = Math.max(1, Math.min(120, Math.round(Number(options.fps) || (this.timeline?.fps || 30))));
+      const bitrate = Math.max(500_000, Math.min(40_000_000, Math.round(Number(options.bitrate) || 6_000_000)));
+      const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+      const onFramePreview = typeof options.onFramePreview === 'function' ? options.onFramePreview : null;
+      simManager = options.simulationManager || null;
+      stepPhysics = Boolean(
+        options.stepPhysics &&
+        simManager &&
+        (typeof simManager.stepFrames === 'function' || typeof simManager.step === 'function')
+      );
+      if (stepPhysics && !simManager.ready && typeof simManager.ensureInit === 'function') {
+        await simManager.ensureInit();
+        checkVideoAbort(signal);
+      }
+
+      // Hero frames option: e.g. [0] or { frames: [0], samples: 16 }
+      const heroConfig = options.heroFrames;
+      const heroFramesSet = new Set(
+        Array.isArray(heroConfig)
+          ? heroConfig
+          : (Array.isArray(heroConfig?.frames) ? heroConfig.frames : [])
+      );
+      const heroSamples = Math.min(
+        typeof heroConfig?.samples === 'number' ? heroConfig.samples : 16,
+        32
+      );
+
+      let engineKind = options.engine === 'webgpu' ? 'webgpu' : (options.engine === 'rust' ? 'rust' : 'raster');
+      const isCycles = engineKind === 'rust' || engineKind === 'webgpu';
+      const rustOpts = isCycles
+        ? {
+            samples: Math.max(1, Math.min(256, Math.round(Number(options.rustSamples) || 16))),
+            maxBounces: Math.max(1, Math.min(12, Math.round(options.rustMaxBounces ?? 5))),
+            denoise: options.rustDenoise !== false,
+            adaptiveThreshold: options.rustAdaptive ?? 0.015,
+            fixedSeed: options.rustFixedSeed !== false,
+            temporalReproject: options.rustTemporal !== false,
+            temporalBlend: options.rustTemporalBlend ?? 0.7,
+            shutter: Math.max(0, Math.min(1, Number(options.rustShutter ?? options.motionBlurShutter ?? 0) || 0)),
+            exposure: Number.isFinite(options.exposure) ? options.exposure : (this.renderer?.toneMappingExposure || 1),
+            tonemap: options.tonemap || options.rustTonemap || 'agx',
+            tonemapLook: options.rustTonemapLook || options.tonemapLook || 'base',
+            threads: options.rustThreads || 0,
+            upscale: options.upscale || 'off',
+            renderScale: options.renderScale ?? null,
+            upscaleSharpness: options.upscaleSharpness ?? 0.35,
+          }
+        : null;
+      const colorGrade = options.colorGrade || null;
+      const metadataBurnIn = options.metadataBurnIn || false;
+      const metadataPosition = (typeof metadataBurnIn === 'object' && metadataBurnIn?.position) || 'bottom';
+      const cameraLabel = options.cameraName || renderCamera?.parent?.name || renderCamera?.name || 'Viewport';
+
+      checkVideoAbort(signal);
+
+      let resolvedFormat = requestedFormat;
+      if (resolvedFormat === 'auto') {
+        const caps = await VideoEncoderClient.probeCapabilities(width, height, fps);
+        checkVideoAbort(signal);
+        resolvedFormat = caps.mp4 ? 'mp4' : (caps.webm ? 'webm' : 'png-sequence');
+      }
+
+      const previewOnly = Boolean(options.previewOnly);
+      const isPngSequence = resolvedFormat === 'png-sequence';
+      const needEncoder = !isPngSequence && !previewOnly;
+      const transparent = Boolean(options.transparent && resolvedFormat !== 'mp4');
+
+      const ensureFrameSource = async () => {
+        if (!frameSource) {
+          frameSource = new FrameSource({
+            renderer: this.renderer,
+            scene: this.scene,
+            camera: renderCamera,
+            rasterRenderer: this.rasterRenderer,
+            width,
+            height,
+            transparent,
+            postProcess: options.postProcess !== undefined ? options.postProcess : this.postProcess,
+            preset: options.postPreset !== undefined ? options.postPreset : this.postPreset,
+          });
+          await frameSource.init();
+          checkVideoAbort(signal);
+        }
+        return frameSource;
+      };
+
+      const toAudioEncoderOpts = (audio) => (audio ? {
+        codec: audio.codec,
+        webcodecsCodec: audio.webcodecsCodec,
+        numberOfChannels: audio.numberOfChannels,
+        sampleRate: audio.sampleRate,
+        bitrate: audio.bitrate,
+      } : null);
+      const includeAudio = needEncoder && options.includeAudio !== false;
+      const audioSource = includeAudio ? (options.audioSource || options.audioBuffer || null) : null;
+      const audioStartSec = Number.isFinite(options.audioStartSec)
+        ? Math.max(0, options.audioStartSec)
+        : (startFrame / fps);
+      const clipDurationSec = totalFrames / fps;
+
+      didMutateSharedState = true;
+      if (this.timeline && origPlaying) {
+        this.timeline.pause();
+      }
+      if (this.timeline) {
+        if (startFrame < this.timeline.startFrame) {
+          this.timeline.startFrame = startFrame;
+        }
+        if (endFrame > this.timeline.endFrame) {
+          this.timeline.endFrame = endFrame;
+        }
+      }
+
+      if (!isCycles && hasPrevToneExposure && Number.isFinite(options.exposure)) {
+        this.renderer.toneMappingExposure = Math.max(0, Number(options.exposure));
+      }
+
+      if (engineInst) {
+        if (prevEngineRunning && typeof engineInst.stop === 'function') {
+          engineInst.stop();
+        }
+        engineInst._suppressRender = true;
+        if (engineInst.viewportGovernor) {
+          engineInst.viewportGovernor.settleNow?.(false);
+          engineInst.viewportGovernor.enabled = false;
+          engineInst.viewportGovernor.isNavigating = false;
+          engineInst.viewportGovernor.lowFpsProtection = false;
+        }
+        engineInst._renderOverrideSize = { width, height };
+        if (engineInst.controls) engineInst.controls.enabled = false;
+        engineInst.lodManager?.update?.(renderCamera, 1.0);
+        engineInst.instancingSystem?.update?.(renderCamera, 1.0, 0);
+      }
+
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const pngArchive = (isPngSequence && !previewOnly) ? {} : null;
+      let zeroCopyFrames = 0;
+      const zeroCopyRequested = options.zeroCopy === true;
+      const allowUntaggedZeroCopy = options.allowUntaggedZeroCopy === true;
+      const requireBt709I420 = !isPngSequence && !previewOnly && !transparent && !allowUntaggedZeroCopy && typeof VideoFrame !== 'undefined';
+      const zeroCopyBypassReason = (zeroCopyRequested && requireBt709I420) ? 'bt709-color-contract' : null;
+      let fallbackReason = null;
+      let rustYuvBuffer = null;
+
+      return await runWithRenderSubdiv(this.scene, async () => {
         if (!isCycles) {
           await ensureFrameSource();
         } else {
           await initVideoKernel();
+          checkVideoAbort(signal);
         }
 
         const prepareAudioForCodec = async (codec) => {
@@ -374,6 +468,7 @@ export class VideoExportManager {
 
         if (audioSource && needEncoder) {
           preparedAudio = await prepareAudioForCodec(resolvedFormat === 'webm' ? 'opus' : 'aac');
+          checkVideoAbort(signal);
         }
 
         if (needEncoder) {
@@ -388,13 +483,16 @@ export class VideoExportManager {
             audio: toAudioEncoderOpts(preparedAudio),
           });
           await encoder.init();
+          checkVideoAbort(signal);
 
           // If MP4 failed to configure (e.g. open-source Chromium without H.264) and caller allowed fallback
           if (!encoder.canEncode() && options.allowWebmFallback && resolvedFormat === 'mp4' && requestedVideoCodec === 'auto') {
+            fallbackReason = 'mp4-encoder-unsupported';
             encoder.dispose();
             resolvedFormat = 'webm';
             if (audioSource) {
               preparedAudio = await prepareAudioForCodec('opus');
+              checkVideoAbort(signal);
             }
             encoder = new VideoEncoderClient({
               width,
@@ -406,6 +504,7 @@ export class VideoExportManager {
               audio: toAudioEncoderOpts(preparedAudio),
             });
             await encoder.init();
+            checkVideoAbort(signal);
           }
 
           if (!encoder.canEncode()) {
@@ -423,8 +522,10 @@ export class VideoExportManager {
           try {
             if (typeof simManager.init === 'function') await simManager.init();
             else if (typeof simManager.ensureReady === 'function') await simManager.ensureReady();
+            checkVideoAbort(signal);
             if (typeof simManager.reset === 'function') simManager.reset();
           } catch (err) {
+            if (err?.name === 'AbortError') throw err;
             console.warn('[VideoExport] Physics init warning:', err?.message || err);
           }
         }
@@ -472,6 +573,7 @@ export class VideoExportManager {
             });
           }
 
+          checkVideoAbort(signal);
           const timestampUs = Math.round((i * 1_000_000) / fps);
           const engineTag = engineKind === 'webgpu'
             ? `WEBGPU CYCLES ${rustOpts.samples}SPP`
@@ -755,6 +857,7 @@ export class VideoExportManager {
             }
           }
 
+          checkVideoAbort(signal);
           if (onProgress) {
             const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
             const fpsRate = elapsedMs > 0 ? ((i + 1) * 1000) / elapsedMs : 0;
@@ -818,6 +921,10 @@ export class VideoExportManager {
           }
           checkVideoAbort(signal);
           blob = await encoder.finalize({ requireFrames: true });
+          checkVideoAbort(signal);
+          if (encoder.encodedChunkCount !== totalFrames) {
+            throw new Error(`Encoded ${encoder.encodedChunkCount} of ${totalFrames} frames`);
+          }
           hasAudio = encoder.hasAudio();
           videoCodec = encoder.activeVideoCodec;
           audioCodec = hasAudio ? encoder.activeAudioCodec : null;
@@ -837,6 +944,7 @@ export class VideoExportManager {
         return {
           blob,
           filename: finalFilename,
+          frameExact: !previewOnly && (isPngSequence || encoder.encodedChunkCount === totalFrames),
           format: resolvedFormat,
           mimeType,
           duration,
@@ -867,51 +975,71 @@ export class VideoExportManager {
           avgFps: renderMs > 0 ? (totalFrames * 1000) / renderMs : 0,
           bytes: blob?.size || 0,
         };
-      } finally {
-        this.isExporting = false;
-        this._transferCanvas = null;
-        webgpuTracer?.dispose();
-        pathtraceManager?.dispose?.();
-        rustCache?.pool?.dispose();
-        frameSource?.dispose();
-        encoder?.dispose();
+      });
+    } finally {
+      this._transferCanvas = null;
+      try { webgpuTracer?.dispose(); } catch (_) {}
+      try { pathtraceManager?.dispose?.(); } catch (_) {}
+      try { rustCache?.pool?.dispose(); } catch (_) {}
+      try { frameSource?.dispose(); } catch (_) {}
+      try { encoder?.dispose(); } catch (_) {}
 
-        if (stepPhysics && typeof simManager.reset === 'function') {
+      if (didMutateSharedState) {
+        if (stepPhysics && typeof simManager?.reset === 'function') {
           try { simManager.reset(); } catch (_) {}
         }
-
-        // Restore timeline state
         if (this.timeline) {
-          if (origTimelineStart !== undefined) this.timeline.startFrame = origTimelineStart;
-          if (origTimelineEnd !== undefined) this.timeline.endFrame = origTimelineEnd;
-          this.timeline.seekToFrame(origFrame, true);
+          try {
+            if (origTimelineStart !== undefined) this.timeline.startFrame = origTimelineStart;
+            if (origTimelineEnd !== undefined) this.timeline.endFrame = origTimelineEnd;
+            this.timeline.seekToFrame(origFrame, true);
+            if (origPlaying && typeof this.timeline.play === 'function') this.timeline.play();
+          } catch (_) {}
         }
-
         if (hasPrevToneExposure && prevToneMappingExposure !== null) {
-          this.renderer.toneMappingExposure = prevToneMappingExposure;
+          try { this.renderer.toneMappingExposure = prevToneMappingExposure; } catch (_) {}
         }
-
-        // Restore engine rAF loop & viewport controls
+        if (renderCamera) {
+          try {
+            if (prevCamAspect !== undefined) renderCamera.aspect = prevCamAspect;
+            if (prevCamLeft !== undefined) renderCamera.left = prevCamLeft;
+            if (prevCamRight !== undefined) renderCamera.right = prevCamRight;
+            renderCamera.updateProjectionMatrix?.();
+          } catch (_) {}
+        }
+        if (this.renderer && prevRendererSize && typeof this.renderer.setSize === 'function') {
+          try {
+            if (prevPixelRatio !== null && typeof this.renderer.setPixelRatio === 'function') {
+              this.renderer.setPixelRatio(prevPixelRatio);
+            }
+            this.renderer.setSize(prevRendererSize.width, prevRendererSize.height, false);
+          } catch (_) {}
+        }
         if (engineInst) {
-          engineInst._suppressRender = prevSuppressRender;
-          if (engineInst.viewportGovernor && prevGovEnabled !== null) {
-            engineInst.viewportGovernor.enabled = prevGovEnabled;
-          }
-          engineInst._renderOverrideSize = prevOverrideSize;
-          if (engineInst.controls && prevControlsEnabled !== null) {
-            engineInst.controls.enabled = prevControlsEnabled;
-          }
-          if (typeof engineInst.onResize === 'function') {
-            engineInst.onResize();
-          }
-          if (prevEngineRunning && typeof engineInst.start === 'function') {
-            engineInst.start();
-          } else if (typeof engineInst.requestRender === 'function') {
-            engineInst.requestRender();
-          }
+          try { engineInst._suppressRender = prevSuppressRender; } catch (_) {}
+          try {
+            if (engineInst.viewportGovernor) {
+              if (prevGovEnabled !== null) engineInst.viewportGovernor.enabled = prevGovEnabled;
+              if (prevGovNavigating !== null) engineInst.viewportGovernor.isNavigating = prevGovNavigating;
+              if (prevGovLowFps !== null) engineInst.viewportGovernor.lowFpsProtection = prevGovLowFps;
+            }
+          } catch (_) {}
+          try { engineInst._renderOverrideSize = prevOverrideSize; } catch (_) {}
+          try {
+            if (engineInst.controls && prevControlsEnabled !== null) {
+              engineInst.controls.enabled = prevControlsEnabled;
+            }
+          } catch (_) {}
+          try {
+            if (typeof engineInst.onResize === 'function') engineInst.onResize();
+          } catch (_) {}
+          try {
+            if (prevEngineRunning && typeof engineInst.start === 'function') engineInst.start();
+            else if (typeof engineInst.requestRender === 'function') engineInst.requestRender();
+          } catch (_) {}
         }
       }
-    });
+    }
   }
 
   _rgbaToBt709I420VideoFrame(rgba, width, height, timestampUs, durationUs, reusableBuf = null) {

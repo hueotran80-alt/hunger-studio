@@ -668,7 +668,7 @@ await test('/mcp JSON-RPC 2.0 and CLI REST bridge route through BRIDGE_HUB Durab
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
   }), env);
   const listJson = await listRes.json();
-  assert.equal(listJson.result.tools.length, 40);
+  assert.equal(listJson.result.tools.length, 41);
 
   // 3. MCP tools/call with valid Bearer token
   const sceneRes = await worker.fetch(new Request('https://hunger.example/mcp?session=hg_demo1', {

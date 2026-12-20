@@ -2676,13 +2676,81 @@ export class MocapUI {
     return this._renderVideoDeterministic(engine, clip, options);
   }
 
+  // Both encoders own the viewport until asynchronous recording and cleanup finish.
+  async _withClipViewport(engine, pipeline, format, run) {
+    const { acquireVideoExportLock } = await import('../render/video-export.js');
+    let lock;
+    try {
+      lock = acquireVideoExportLock({ engineInstance: engine }, 'mocap-ui', 'Mocap clip render');
+    } catch (err) {
+      if (err.code !== 'E_BUSY') throw err;
+      this.lastRenderDiagnostics = {
+        pipeline, status: 'busy', code: err.code, ok: false, cancelled: false,
+        stage: 'lock', format, totalBytes: 0, error: err.message,
+      };
+      this._log('⚠️ ' + err.message, '#e67e22');
+      return false;
+    }
+    try {
+      const { renderer, camera, controls, viewportGovernor } = engine;
+      const size = renderer.getSize(new THREE.Vector2());
+      const ratio = renderer.getPixelRatio();
+      const override = engine._renderOverrideSize;
+      const { aspect, left, right } = camera;
+      const running = engine.isRunning;
+      const enabled = controls?.enabled;
+      const governorEnabled = viewportGovernor?.enabled;
+      const playing = this.retargeter.isPlaying;
+      const time = this.retargeter.action?.time || 0;
+      const button = document.getElementById('btn-mocap-render');
+      this._isRendering = true;
+      try {
+        this._stopSyncLoop();
+        if (running) engine.stop?.();
+        if (viewportGovernor) viewportGovernor.enabled = false;
+        if (controls) controls.enabled = false;
+        this.retargeter.pause();
+        this.videoElement?.pause();
+        return await run(lock);
+      } finally {
+        this._isRendering = false;
+        engine._renderOverrideSize = override;
+        if (viewportGovernor) viewportGovernor.enabled = governorEnabled;
+        if (controls) controls.enabled = enabled;
+        if (camera.isOrthographicCamera) Object.assign(camera, { left, right });
+        else camera.aspect = aspect;
+        if (button) {
+          button.disabled = false;
+          button.textContent = 'Render Full 3D Clip';
+          button.style.opacity = '1';
+        }
+        // A failing restore must not prevent the remaining resources from being restored.
+        const failures = [];
+        for (const restore of [
+          () => renderer.setPixelRatio(ratio),
+          () => renderer.setSize(size.x, size.y, false),
+          () => engine.rasterRenderer?.setSize?.(size.x, size.y, ratio),
+          () => camera.updateProjectionMatrix(),
+          () => this.retargeter.setLoopRepeat(),
+          () => this.retargeter.seek(time),
+          () => playing ? this.retargeter.play() : this.retargeter.pause(),
+          () => running ? engine.start?.() : engine.requestRender?.(),
+        ]) {
+          try { restore(); } catch (err) { failures.push(err); }
+        }
+        if (failures.length) throw new AggregateError(failures, 'Mocap viewport restore failed');
+      }
+    } finally {
+      lock.release();
+    }
+  }
   async _renderVideoDeterministic(engine, clip, options = {}) {
     const renderer = engine?.renderer;
     const camera = engine?.camera;
     const canvas = renderer?.domElement;
     if (!engine?.scene || !renderer || !camera || !canvas) return false;
 
-    const { VideoExportManager, VIDEO_BUDGET } = await import('../render/video-export.js');
+    const { VideoExportManager, VIDEO_BUDGET, createVideoAbortError } = await import('../render/video-export.js');
 
     const requestedFormat = String(options.format || document.getElementById('mocap-render-format')?.value || 'auto');
     const requestedCodec = options.videoCodec ?? (
@@ -2756,17 +2824,7 @@ export class MocapUI {
       return false;
     }
 
-    this._isRendering = true;
-    this._stopSyncLoop();
-    const prevEngineRunning = Boolean(engine.isRunning);
-    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
-    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
-    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
-    const prevPaused = !this.retargeter.isPlaying;
-    this.retargeter.pause();
-    const prevTime = this.retargeter.action?.time || 0;
-    if (this.videoElement) this.videoElement.pause();
-
+    return this._withClipViewport(engine, 'webcodecs-deterministic', requestedFormat, async (lockHandle) => {
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
     const statusEl = document.getElementById('mocap-render-status');
@@ -2783,38 +2841,6 @@ export class MocapUI {
       statusEl.textContent = `Deterministic ${initialLabel} render: 0/${totalFrames} frames...`;
       statusEl.style.color = '#e67e22';
     }
-
-    const prevPixelRatio = renderer.getPixelRatio();
-    const prevW = canvas.clientWidth || Math.round(canvas.width / prevPixelRatio) || 1280;
-    const prevH = canvas.clientHeight || Math.round(canvas.height / prevPixelRatio) || 720;
-    const prevAspect = camera.aspect;
-    const prevLeft = camera.left;
-    const prevRight = camera.right;
-    const prevControlsEnabled = engine.controls ? engine.controls.enabled : true;
-    if (engine.controls) engine.controls.enabled = false;
-
-    const restoreViewport = () => {
-      engine._renderOverrideSize = null;
-      if (engine.viewportGovernor && prevGovEnabled !== null) {
-        engine.viewportGovernor.enabled = prevGovEnabled;
-      }
-      if (engine.controls) engine.controls.enabled = prevControlsEnabled;
-      renderer.setPixelRatio(prevPixelRatio);
-      renderer.setSize(prevW, prevH, false);
-      if (engine.rasterRenderer?.setSize) {
-        engine.rasterRenderer.setSize(prevW, prevH, prevPixelRatio);
-      }
-      if (camera.isOrthographicCamera) {
-        camera.left = prevLeft;
-        camera.right = prevRight;
-      } else {
-        camera.aspect = prevAspect;
-      }
-      camera.updateProjectionMatrix();
-      engine.onResize?.();
-      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
-      else engine.requestRender?.();
-    };
 
     try {
       engine._renderOverrideSize = { width: outW, height: outH };
@@ -2880,6 +2906,7 @@ export class MocapUI {
 
       const audioSource = this._getAudioSource(options);
       const result = await exporter.renderVideo({
+        _lockToken: lockHandle.token,
         format: exportFormat,
         videoCodec: requestedCodec,
         allowWebmFallback,
@@ -2912,7 +2939,7 @@ export class MocapUI {
       const resolvedFormat = result?.format === 'webm' ? 'webm' : 'mp4';
       const resolvedLabel = resolvedFormat.toUpperCase();
       if (options.signal?.aborted) {
-        throw new DOMException('Video render cancelled by user', 'AbortError');
+        throw createVideoAbortError(options.signal);
       }
       if (!result || !result.blob || result.blob.size < 1024) {
         throw new Error(`Produced empty ${resolvedLabel} output`);
@@ -3017,19 +3044,8 @@ export class MocapUI {
         this._log(`❌ Deterministic ${initialLabel} render error: ${err?.message || err}`, '#e74c3c');
       }
       return false;
-    } finally {
-      restoreViewport();
-      this.retargeter.setLoopRepeat();
-      this.retargeter.seek(prevTime);
-      if (prevPaused) this.retargeter.pause();
-      else this.retargeter.play();
-      this._isRendering = false;
-      if (renderBtn) {
-        renderBtn.disabled = false;
-        renderBtn.textContent = 'Render Full 3D Clip';
-        renderBtn.style.opacity = '1';
-      }
     }
+    });
   }
 
   async renderVideo(options = {}) {
@@ -3196,15 +3212,7 @@ export class MocapUI {
       return Promise.resolve(false);
     }
 
-    this._isRendering = true;
-    this._stopSyncLoop();
-    const prevEngineRunning = Boolean(engine.isRunning);
-    const prevGovEnabled = engine.viewportGovernor ? Boolean(engine.viewportGovernor.enabled) : null;
-    if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
-    if (engine.viewportGovernor) engine.viewportGovernor.enabled = false;
-    const prevPaused = !this.retargeter.isPlaying;
-    const prevTime = this.retargeter.action?.time || 0;
-
+    return this._withClipViewport(engine, 'mediarecorder-live', formatVal, async () => {
     const renderBtn = document.getElementById('btn-mocap-render');
     const progressEl = document.getElementById('mocap-render-progress');
     const statusEl = document.getElementById('mocap-render-status');
@@ -3222,19 +3230,10 @@ export class MocapUI {
       statusEl.style.color = '#e67e22';
     }
 
-    if (this.videoElement) this.videoElement.pause();
     this._log(`🎬 Starting render ${clip.duration.toFixed(2)}s (${formatLabel})...`, '#e67e22');
 
     const resVal = document.getElementById('mocap-render-res')?.value || '1280x720';
     const fps = Math.max(12, parseInt(document.getElementById('mocap-render-fps')?.value || '30', 10) || 30);
-    const prevPixelRatio = renderer.getPixelRatio();
-    const prevW = canvas.clientWidth || Math.round(canvas.width / prevPixelRatio);
-    const prevH = canvas.clientHeight || Math.round(canvas.height / prevPixelRatio);
-    const prevAspect = camera.aspect;
-    const prevLeft = camera.left;
-    const prevRight = camera.right;
-    const prevControlsEnabled = engine.controls.enabled;
-    engine.controls.enabled = false;
     let outW = canvas.width;
     let outH = canvas.height;
 
@@ -3289,30 +3288,6 @@ export class MocapUI {
       }
     }
 
-    const restoreViewport = () => {
-      engine._renderOverrideSize = null;
-      if (engine.viewportGovernor && prevGovEnabled !== null) {
-        engine.viewportGovernor.enabled = prevGovEnabled;
-      }
-      engine.controls.enabled = prevControlsEnabled;
-      if (resVal !== 'viewport') {
-        renderer.setPixelRatio(prevPixelRatio);
-        renderer.setSize(prevW, prevH, false);
-        if (engine.rasterRenderer?.setSize) {
-          engine.rasterRenderer.setSize(prevW, prevH, prevPixelRatio);
-        }
-        if (camera.isOrthographicCamera) {
-          camera.left = prevLeft;
-          camera.right = prevRight;
-        } else {
-          camera.aspect = prevAspect;
-        }
-        camera.updateProjectionMatrix();
-      }
-      engine.onResize?.();
-      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
-      else engine.requestRender?.();
-    };
 
     const chunks = [];
     let totalChunkBytes = 0;
@@ -3335,19 +3310,12 @@ export class MocapUI {
     } catch (e) {
       await audioController?.stop?.();
       stream?.getTracks().forEach((track) => track.stop());
-      this._isRendering = false;
-      restoreViewport();
       this.lastRenderDiagnostics = {
         ok: false, stage: 'setup', mimeType, formatVal, outW, outH, fps,
         clipDuration: clip.duration, renderedFrames: 0, chunksCount: 0, totalBytes: 0,
         liveAudioAvailable, audioSkippedReason,
         error: String(e?.message || e),
       };
-      if (renderBtn) {
-        renderBtn.disabled = false;
-        renderBtn.textContent = 'Render Full 3D Clip';
-        renderBtn.style.opacity = '1';
-      }
       this._log(`❌ Failed to create capture stream: ${e.message}`, '#e74c3c');
       return Promise.resolve(false);
     }
@@ -3377,20 +3345,8 @@ export class MocapUI {
         if (options.signal && onSignalAbort) {
           try { options.signal.removeEventListener('abort', onSignalAbort); } catch (_) {}
         }
-        restoreViewport();
-        this.retargeter.setLoopRepeat();
-        this.retargeter.seek(prevTime);
-        if (prevPaused) this.retargeter.pause();
-        else this.retargeter.play();
-        this._isRendering = false;
-        audioController?.stop?.();
-        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) { /* ignore */ }
-
-        if (renderBtn) {
-          renderBtn.disabled = false;
-          renderBtn.textContent = 'Render Full 3D Clip';
-          renderBtn.style.opacity = '1';
-        }
+        try { audioController?.stop?.(); } catch (_) {}
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
 
         const isCancelled = Boolean(options.signal?.aborted || error?.name === 'AbortError');
         const actualType = recorder.mimeType || mimeType || '';
@@ -3609,6 +3565,7 @@ export class MocapUI {
       };
 
       pumpFrames();
+    });
     });
   }
 

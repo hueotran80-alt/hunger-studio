@@ -3695,8 +3695,9 @@ export class RapidStudio {
     allowMediaRecorderFallback = true,
     requireFrameExact = false,
   } = {}) {
+    const { acquireVideoExportLock, createVideoAbortError } = await import('../render/video-export.js');
     const checkAbort = () => {
-      if (signal?.aborted) throw new DOMException('Director WebM recording cancelled', 'AbortError');
+      if (signal?.aborted) throw createVideoAbortError(signal, 'Director WebM recording cancelled');
     };
     checkAbort();
     const engine = (typeof window !== 'undefined') ? (window.engine || window.studioEngine) : null;
@@ -3704,6 +3705,15 @@ export class RapidStudio {
       throw new Error('3D Engine renderer/camera not initialized');
     }
 
+    const lockHandle = acquireVideoExportLock(
+      { engineInstance: engine, renderer: engine.renderer, scene: engine.scene },
+      'director-webm',
+      'Director WebM recording',
+    );
+    let blob = null;
+    let frameCount = 0;
+    let directorMeta = null;
+    try {
     // Engine construction publishes the renderer before its backend is ready.
     // Wait before changing camera, controls or canvas state, even for fallback.
     if (engine._rendererReady === false) {
@@ -3711,7 +3721,7 @@ export class RapidStudio {
       try {
         const pending = [engine.rendererReadyPromise];
         if (signal) pending.push(new Promise((_, reject) => {
-          cancelled = () => reject(new DOMException('Director WebM recording cancelled', 'AbortError'));
+          cancelled = () => reject(createVideoAbortError(signal, 'Director WebM recording cancelled'));
           signal.addEventListener('abort', cancelled, { once: true });
         }));
         await Promise.race(pending);
@@ -3739,9 +3749,6 @@ export class RapidStudio {
     let stream = null;
     let recorder = null;
     let encoder = null;
-    let blob = null;
-    let frameCount = 0;
-    let directorMeta = null;
 
     try {
       if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
@@ -3998,20 +4005,27 @@ export class RapidStudio {
       try { encoder?.dispose(); } catch (_) {}
       try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (_) {}
       try { stream?.getTracks().forEach((track) => track.stop()); } catch (_) {}
-      if (engine.viewportGovernor && prevGovEnabled !== null) engine.viewportGovernor.enabled = prevGovEnabled;
-      if (engine.controls) engine.controls.enabled = prevControlsEnabled;
-      engine.renderer.setPixelRatio(prevRatio);
-      engine.renderer.setSize(prevW, prevH, false);
-      rasterRenderer?.setSize?.(prevW, prevH, prevRatio);
-      if (camera.isOrthographicCamera) {
-        camera.left = prevLeft;
-        camera.right = prevRight;
-      } else {
-        camera.aspect = prevAspect;
-      }
-      camera.updateProjectionMatrix();
-      if (prevEngineRunning && typeof engine.start === 'function') engine.start();
-      else engine.requestRender?.();
+      try { if (engine.viewportGovernor && prevGovEnabled !== null) engine.viewportGovernor.enabled = prevGovEnabled; } catch (_) {}
+      try { if (engine.controls) engine.controls.enabled = prevControlsEnabled; } catch (_) {}
+      try { engine.renderer.setPixelRatio(prevRatio); } catch (_) {}
+      try { engine.renderer.setSize(prevW, prevH, false); } catch (_) {}
+      try { rasterRenderer?.setSize?.(prevW, prevH, prevRatio); } catch (_) {}
+      try {
+        if (camera.isOrthographicCamera) {
+          camera.left = prevLeft;
+          camera.right = prevRight;
+        } else {
+          camera.aspect = prevAspect;
+        }
+        camera.updateProjectionMatrix();
+      } catch (_) {}
+      try {
+        if (prevEngineRunning && typeof engine.start === 'function') engine.start();
+        else engine.requestRender?.();
+      } catch (_) {}
+    }
+    } finally {
+      lockHandle.release();
     }
 
     // Upload to /api/agent/upload so CLI/MCP immediately has the file on disk
@@ -4019,7 +4033,7 @@ export class RapidStudio {
     const reader = new FileReader();
     const abortRead = () => reader.abort();
     const dataUrl = await new Promise((resolve, reject) => {
-      reader.onabort = () => reject(new DOMException('Director WebM recording cancelled', 'AbortError'));
+      reader.onabort = () => reject(createVideoAbortError(signal, 'Director WebM recording cancelled'));
       signal?.addEventListener('abort', abortRead, { once: true });
       reader.onload = () => resolve(String(reader.result));
       reader.onerror = () => reject(reader.error);
