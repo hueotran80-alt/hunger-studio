@@ -204,11 +204,29 @@ export class LODManager {
     this.defaultDistances = [0, 14, 34];
   }
 
+  _releaseTier(geometry, node) {
+    const sm = this.engine?.sceneManager;
+    if (!geometry || sm?._isGeometryLiveInHistory?.(geometry)) return;
+    if (!dataBlockRegistry.isGeometryShared(geometry, sm?.scene || this.engine?.scene, node)) geometry.dispose?.();
+  }
+
   async ensureKernel() {
     if (!isMeshKernelReady()) {
       await initMeshKernel();
     }
     return isMeshKernelReady();
+  }
+
+  _checkAbort(options) {
+    if (options?.signal?.aborted) {
+      const reason = options.signal.reason;
+      if (reason instanceof Error) throw reason;
+      const err = new Error(reason?.message || 'LOD operation cancelled.');
+      err.name = 'AbortError';
+      err.code = reason?.code || 'E_CANCELLED';
+      throw err;
+    }
+    options?.assertActive?.();
   }
 
   /**
@@ -219,7 +237,11 @@ export class LODManager {
    */
   async setMeshDetailLevel(targetObject, detailFactor = 1.0, options = {}) {
     if (!targetObject?.isObject3D) return null;
-    await this.ensureKernel();
+    this._checkAbort(options);
+    if (!options.skipEnsureKernel) {
+      await this.ensureKernel();
+      this._checkAbort(options);
+    }
 
     const meshes = [];
     if (targetObject.isMesh && targetObject.geometry) {
@@ -235,65 +257,82 @@ export class LODManager {
 
     const factor = Number.isFinite(detailFactor) ? detailFactor : 1.0;
     const root = this.engine?.sceneManager?.rootContainer || this.engine?.scene || null;
+    const disposeReplaced = options.disposeReplaced !== false;
+    const staged = [];
+    const createdTemp = [];
     let totalBaseTris = 0;
     let totalCurTris = 0;
 
-    for (const mesh of meshes) {
-      if (!mesh.userData.baseGeometry) {
-        mesh.userData.baseGeometry = mesh.geometry.clone();
-      }
-      const base = mesh.userData.baseGeometry;
+    try {
+      for (const mesh of meshes) {
+        this._checkAbort(options);
+        const createdBase = !mesh.userData.baseGeometry;
+        const base = mesh.userData.baseGeometry || mesh.geometry.clone();
+        if (createdBase) createdTemp.push(base);
 
-      let nextGeom;
-      if (Math.abs(factor - 1.0) < 0.01) {
-        nextGeom = base.clone();
-      } else if (factor < 1.0) {
-        const ratio = Math.max(0.03, Math.min(0.99, factor));
-        nextGeom = simplifyBufferGeometry(base, ratio, options);
-      } else {
-        const levels = Math.min(2, Math.max(1, Math.round(factor - 1.0)));
-        if (base.attributes?.uv) {
-          nextGeom = subdivideCatmullClark(base, {
-            levels,
-            subdivisionType: options.smooth === false ? 'simple' : 'catmull-clark',
-            uvSmooth: true,
-          });
+        let nextGeom;
+        if (Math.abs(factor - 1.0) < 0.01) {
+          nextGeom = base.clone();
+        } else if (factor < 1.0) {
+          const ratio = Math.max(0.03, Math.min(0.99, factor));
+          nextGeom = simplifyBufferGeometry(base, ratio, options);
         } else {
-          let current = base.clone();
-          for (let lv = 0; lv < levels; lv++) {
-            if (isMeshKernelReady()) {
-              const idx = current.index ? current.index.array : null;
-              const sub = subdivideMesh(current.attributes.position.array, idx, options.smooth !== false);
-              if (sub && sub.indices.length >= 3) {
-                const g = new THREE.BufferGeometry();
-                g.setAttribute('position', new THREE.BufferAttribute(sub.vertices, 3));
-                g.setAttribute('normal', new THREE.BufferAttribute(sub.normals, 3));
-                g.setIndex(new THREE.BufferAttribute(sub.indices, 1));
-                g.computeBoundingBox();
-                g.computeBoundingSphere();
-                current.dispose();
-                current = g;
+          const levels = Math.min(2, Math.max(1, Math.round(factor - 1.0)));
+          if (base.attributes?.uv) {
+            nextGeom = subdivideCatmullClark(base, {
+              levels,
+              subdivisionType: options.smooth === false ? 'simple' : 'catmull-clark',
+              uvSmooth: true,
+            });
+          } else {
+            let current = base.clone();
+            for (let lv = 0; lv < levels; lv++) {
+              if (isMeshKernelReady()) {
+                const idx = current.index ? current.index.array : null;
+                const sub = subdivideMesh(current.attributes.position.array, idx, options.smooth !== false);
+                if (sub && sub.indices.length >= 3) {
+                  const g = new THREE.BufferGeometry();
+                  g.setAttribute('position', new THREE.BufferAttribute(sub.vertices, 3));
+                  g.setAttribute('normal', new THREE.BufferAttribute(sub.normals, 3));
+                  g.setIndex(new THREE.BufferAttribute(sub.indices, 1));
+                  g.computeBoundingBox();
+                  g.computeBoundingSphere();
+                  current.dispose();
+                  current = g;
+                }
               }
             }
+            nextGeom = current;
           }
-          nextGeom = current;
         }
+        createdTemp.push(nextGeom);
+        staged.push({ mesh, base, nextGeom });
+        totalBaseTris += countGeometryTriangles(base);
+        totalCurTris += countGeometryTriangles(nextGeom);
       }
+      this._checkAbort(options);
+    } catch (err) {
+      for (const g of createdTemp) {
+        try { g?.dispose?.(); } catch (_) { /* ignore */ }
+      }
+      throw err;
+    }
 
+    for (const { mesh, base, nextGeom } of staged) {
       const oldGeom = mesh.geometry;
+      if (!mesh.userData.baseGeometry) mesh.userData.baseGeometry = base;
       mesh.geometry = nextGeom;
       mesh.userData.meshDetailFactor = factor;
       if (
+        disposeReplaced &&
         oldGeom &&
         oldGeom !== base &&
         oldGeom !== nextGeom &&
+        !mesh.userData._autoLodGeoms?.includes(oldGeom) &&
         !dataBlockRegistry.isGeometryShared(oldGeom, root, mesh)
       ) {
         oldGeom.dispose?.();
       }
-
-      totalBaseTris += countGeometryTriangles(base);
-      totalCurTris += countGeometryTriangles(nextGeom);
     }
 
     targetObject.userData.meshDetailFactor = factor;
@@ -313,7 +352,11 @@ export class LODManager {
    */
   async enableAutoLOD(targetObject, options = {}) {
     if (!targetObject?.isObject3D) return null;
-    await this.ensureKernel();
+    this._checkAbort(options);
+    if (!options.skipEnsureKernel) {
+      await this.ensureKernel();
+      this._checkAbort(options);
+    }
 
     const ratios = Array.isArray(options.ratios) && options.ratios.length === 3
       ? options.ratios
@@ -321,44 +364,66 @@ export class LODManager {
     const distances = Array.isArray(options.distances) && options.distances.length === 3
       ? options.distances
       : this.defaultDistances;
+    const disposeReplaced = options.disposeReplaced !== false;
 
+    const staged = [];
+    const createdTemp = [];
     let lod0Tris = 0;
     let lod1Tris = 0;
     let lod2Tris = 0;
-    let meshParts = 0;
 
-    targetObject.traverse((node) => {
-      if (!node.isMesh || !node.geometry || node.userData?.isHelper || node.userData?.isSystemObject) return;
-      const base = node.userData.baseGeometry || node.geometry.clone();
-      node.userData.baseGeometry = base;
+    try {
+      const nodes = [];
+      targetObject.traverse((node) => {
+        if (node.isMesh && node.geometry && !node.userData?.isHelper && !node.userData?.isSystemObject) {
+          nodes.push(node);
+        }
+      });
+      for (const node of nodes) {
+        this._checkAbort(options);
+        const createdBase = !node.userData.baseGeometry;
+        const base = node.userData.baseGeometry || node.geometry.clone();
+        if (createdBase) createdTemp.push(base);
+        const g1 = simplifyBufferGeometry(base, ratios[1], { lockBorders: true });
+        createdTemp.push(g1);
+        const g2 = simplifyBufferGeometry(base, ratios[2], { lockBorders: false });
+        createdTemp.push(g2);
+        staged.push({ node, base, g0: base, g1, g2 });
+        lod0Tris += countGeometryTriangles(base);
+        lod1Tris += countGeometryTriangles(g1);
+        lod2Tris += countGeometryTriangles(g2);
+      }
+      this._checkAbort(options);
+    } catch (err) {
+      for (const g of createdTemp) {
+        try { g?.dispose?.(); } catch (_) { /* ignore */ }
+      }
+      throw err;
+    }
 
-      // Dispose previous Auto-LOD tiers if re-configuring
-      if (Array.isArray(node.userData._autoLodGeoms)) {
+    const meshParts = staged.length;
+    if (meshParts === 0) return null;
+
+    for (const { node, base, g0, g1, g2 } of staged) {
+      if (!node.userData.baseGeometry) node.userData.baseGeometry = base;
+      // Only eagerly dispose previous Auto-LOD tiers when caller opts into immediate disposal.
+      if (disposeReplaced && Array.isArray(node.userData._autoLodGeoms)) {
         for (let i = 1; i < node.userData._autoLodGeoms.length; i++) {
           const g = node.userData._autoLodGeoms[i];
-          if (g && g !== base && g !== node.geometry) g.dispose?.();
+          if (g && g !== base) this._releaseTier(g, node);
         }
       }
-
-      const g0 = base;
-      const g1 = simplifyBufferGeometry(base, ratios[1], { lockBorders: true });
-      const g2 = simplifyBufferGeometry(base, ratios[2], { lockBorders: false });
-
       node.userData._autoLodGeoms = [g0, g1, g2];
       node.userData._autoLodTier = 0;
       if (node.userData._origCastShadow === undefined) {
         node.userData._origCastShadow = Boolean(node.castShadow);
       }
       node.geometry = g0;
+      if (node.userData._origCastShadow !== undefined) node.castShadow = node.userData._origCastShadow;
+      delete node.userData.meshDetailFactor;
+    }
 
-      lod0Tris += countGeometryTriangles(g0);
-      lod1Tris += countGeometryTriangles(g1);
-      lod2Tris += countGeometryTriangles(g2);
-      meshParts += 1;
-    });
-
-    if (meshParts === 0) return null;
-
+    delete targetObject.userData.meshDetailFactor;
     targetObject.userData.autoLOD = {
       enabled: true,
       ratios: [...ratios],
@@ -409,14 +474,18 @@ export class LODManager {
     }
   }
 
-  disableAutoLOD(targetObject) {
+  disableAutoLOD(targetObject, options = {}) {
     if (!targetObject?.isObject3D) return;
+    this._checkAbort(options);
+    const disposeReplaced = options.disposeReplaced !== false;
     targetObject.traverse((node) => {
       if (!node.isMesh || !Array.isArray(node.userData?._autoLodGeoms)) return;
       const [g0, g1, g2] = node.userData._autoLodGeoms;
       node.geometry = g0;
-      if (g1 && g1 !== g0) g1.dispose?.();
-      if (g2 && g2 !== g0) g2.dispose?.();
+      if (disposeReplaced) {
+        if (g1 !== g0) this._releaseTier(g1, node);
+        if (g2 !== g0 && g2 !== g1) this._releaseTier(g2, node);
+      }
       delete node.userData._autoLodGeoms;
       delete node.userData._autoLodTier;
       if (node.userData._origCastShadow !== undefined) {

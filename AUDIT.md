@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **20/12/2026 — Track 4.5D-1, nghiệm thu local trên `feat/track45d1-diag-lod-col` từ `6fafb6b`.** Sửa ánh xạ weld WASM về đỉnh nguồn, bảo toàn seam, bỏ qua biên không thể vá an toàn, đồng bộ Collection và LOD khi hoàn tác. Đã kiểm tra 234 API và 40 MCP tool. Chạy `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track45d1_diag_lod_col.mjs` PASS 5/5, `tests/test_track45d1_mutation_gate.mjs` PASS 8/8 và `tests/test_track41_parity_e2e.mjs --swiftshader` PASS 7/7. `npm run test:dist` PASS 11/11. Chưa commit, chưa chạy CI từ xa. D-2 và D-3 chưa triển khai.
+
 > **20/12/2026 — [PR #29](https://github.com/hueotran80-alt/hunger-studio/pull/29) đã merge vào main tại `1938691`.** [CI PR 4/4 PASS](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50590053688), gồm Chromium với OCCT thật. Tách fixture và các probe khỏi file test 849 dòng, giữ nguyên nội dung INT-01 đến INT-05. Chạy lại bằng `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_agent_execution_integrity.mjs` PASS 5/5 và `tests/test_agent_execution_integrity_mutation_gate.mjs` PASS 6/6.
 
 > **20/12/2026 — Agent execution integrity, sửa sau review trên nền `3867cd0`.** Kiểm tra txId ngay tại TxManager.undo trước khi sửa lịch sử. Handler lồng nhau truyền execCtx tường minh. Chặn redirect ảnh, thu hồi Blob URL, xác minh phản hồi hình học của OCCT theo request ID. Ba test integrity đã nối vào regression và browser runner. Local PASS integrity 5/5, mutation 6/6, Chromium, TX safety 5/5, 4.1.9 và các suite 4.3.1D đến 4.5A. Đối chứng Chromium bỏ gửi Worker thất bại đúng nguyên nhân. Xem CI trên PR và main để xác nhận tích hợp.
@@ -131,6 +133,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 20/12/2026 — Nghiệm thu local 4.5D-1 giữ nguyên bộ đếm. Chưa đóng hạng mục bao quát các subtrack còn lại.
+
 > 20/12/2026 — Agent execution integrity đã merge tại `1938691`. Tách test giữ nguyên bộ đếm và phạm vi kiểm tra.
 
 > Review diff Agent Execution Integrity giữ nguyên bộ đếm, chờ sửa các phát hiện tại §0.

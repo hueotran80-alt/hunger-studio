@@ -13,6 +13,7 @@ export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
   'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT', 'E_HISTORY_DRIFT',
+  'E_DIAG_OP', 'E_LOD_OP', 'E_COLLECTION_OP',
   'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP',
   'E_TIMELINE_OP', 'E_RIG_OP', 'E_PHYSICS_OP'
 ]);
@@ -426,6 +427,85 @@ function arraysContentEqual(a, b) {
   return true;
 }
 
+function captureAutoLODEntry(o, lodManager) {
+  const ud = o?.userData || {};
+  const hasAutoLOD = Object.prototype.hasOwnProperty.call(ud, 'autoLOD');
+  const hasLodGeoms = Array.isArray(ud._autoLodGeoms);
+  const hasLodTier = Object.prototype.hasOwnProperty.call(ud, '_autoLodTier');
+  const hasOrigCastShadow = Object.prototype.hasOwnProperty.call(ud, '_origCastShadow');
+  const hasMeshDetailFactor = Object.prototype.hasOwnProperty.call(ud, 'meshDetailFactor');
+  const managed = Boolean(lodManager?.managedRoots?.has?.(o));
+  if (!hasAutoLOD && !hasLodGeoms && !hasLodTier && !hasOrigCastShadow && !hasMeshDetailFactor && !managed) {
+    return null;
+  }
+  return {
+    managed,
+    hasAutoLOD,
+    autoLODJson: hasAutoLOD && ud.autoLOD !== undefined ? JSON.stringify(ud.autoLOD) : null,
+    lodGeoms: hasLodGeoms ? [...ud._autoLodGeoms] : null,
+    hasLodTier,
+    lodTier: hasLodTier ? ud._autoLodTier : undefined,
+    hasOrigCastShadow,
+    origCastShadow: hasOrigCastShadow ? ud._origCastShadow : undefined,
+    hasMeshDetailFactor,
+    meshDetailFactor: hasMeshDetailFactor ? ud.meshDetailFactor : undefined,
+    geom: o.geometry || null,
+    baseGeometry: ud.baseGeometry || null,
+  };
+}
+
+function emptyAutoLODEntry(nodeSnap = null) {
+  return {
+    managed: false,
+    hasAutoLOD: false,
+    autoLODJson: null,
+    lodGeoms: null,
+    hasLodTier: false,
+    lodTier: undefined,
+    hasOrigCastShadow: false,
+    origCastShadow: undefined,
+    hasMeshDetailFactor: false,
+    meshDetailFactor: undefined,
+    geom: nodeSnap?.geometry || null,
+    baseGeometry: nodeSnap?.baseGeometry || null,
+  };
+}
+
+function captureAutoLODState(nodes, lodManager) {
+  const map = new Map();
+  for (const o of nodes) {
+    const entry = captureAutoLODEntry(o, lodManager);
+    if (entry) map.set(o, entry);
+  }
+  return map;
+}
+
+function autoLODEntryEqual(a, b) {
+  return a.managed === b.managed
+    && a.hasAutoLOD === b.hasAutoLOD
+    && a.autoLODJson === b.autoLODJson
+    && sameArr(a.lodGeoms, b.lodGeoms)
+    && a.hasLodTier === b.hasLodTier
+    && a.lodTier === b.lodTier
+    && a.hasOrigCastShadow === b.hasOrigCastShadow
+    && a.origCastShadow === b.origCastShadow
+    && a.hasMeshDetailFactor === b.hasMeshDetailFactor
+    && a.meshDetailFactor === b.meshDetailFactor
+    && a.geom === b.geom
+    && a.baseGeometry === b.baseGeometry;
+}
+
+function collectAutoLODGeometries(entry, targetSet) {
+  if (!entry || !targetSet) return;
+  if (entry.geom?.isBufferGeometry) targetSet.add(entry.geom);
+  if (entry.baseGeometry?.isBufferGeometry) targetSet.add(entry.baseGeometry);
+  if (Array.isArray(entry.lodGeoms)) {
+    for (const g of entry.lodGeoms) {
+      if (g?.isBufferGeometry) targetSet.add(g);
+    }
+  }
+}
+
 export class SceneSnapshotter {
   constructor(ctx) {
     this.ctx = ctx;
@@ -451,7 +531,7 @@ export class SceneSnapshotter {
     return set;
   }
 
-  capture({ deep = false, targetObjects = null, captureTimeline = false } = {}) {
+  capture({ deep = false, targetObjects = null, captureTimeline = false, captureCollections = false, captureAutoLOD = false } = {}) {
     const sm = this.sm;
     const nodes = new Map();
     const mats = new Map();
@@ -459,7 +539,8 @@ export class SceneSnapshotter {
     const geos = new Map();
     const deepCopies = deep ? { used: 0, skipped: false } : null;
     const targetSet = Array.isArray(targetObjects) ? new Set(targetObjects) : (targetObjects instanceof Set ? targetObjects : null);
-    this.collectNodes().forEach(o => {
+    const collected = this.collectNodes();
+    collected.forEach(o => {
       nodes.set(o, captureNode(o, sm));
       materialsOf(o).forEach(m => {
         if (mats.has(m)) return;
@@ -475,6 +556,9 @@ export class SceneSnapshotter {
     });
     const tl = captureTimeline ? this._getTimeline() : null;
     const timeline = tl ? this._captureTimeline(tl) : null;
+    const cm = captureCollections ? sm.collectionManager : null;
+    const collections = cm?.toJSON ? JSON.stringify(cm.toJSON()) : null;
+    const autoLOD = captureAutoLOD ? captureAutoLODState(collected, this.ctx.engine?.lodManager) : null;
     const sim = this.ctx.app?.simulationManager;
     const physicsWorld = sim ? JSON.stringify({
       gravity: sim.gravity ? { x: sim.gravity.x, y: sim.gravity.y, z: sim.gravity.z } : { x: 0, y: -9.81, z: 0 },
@@ -500,6 +584,10 @@ export class SceneSnapshotter {
       deepSkipped: !!deepCopies?.skipped,
       captureTimeline: Boolean(captureTimeline),
       timeline,
+      captureCollections: Boolean(captureCollections),
+      collections,
+      captureAutoLOD: Boolean(captureAutoLOD),
+      autoLOD,
       physicsWorld,
       rigState,
     };
@@ -561,12 +649,28 @@ export class SceneSnapshotter {
 
   /** Diff of two snapshots; `after` may be omitted to compare against the live scene. */
   diff(before, after = null, { forRollback = false } = {}) {
-    const now = after || this.capture({ deep: false, captureTimeline: Boolean(before.captureTimeline) });
+    const now = after || this.capture({
+      deep: false,
+      captureTimeline: Boolean(before.captureTimeline),
+      captureCollections: Boolean(before.captureCollections),
+      captureAutoLOD: Boolean(before.captureAutoLOD),
+    });
+    const autoLOD = [];
+    if (before.captureAutoLOD && before.autoLOD && now.autoLOD) {
+      new Set([...before.autoLOD.keys(), ...now.autoLOD.keys()]).forEach((obj) => {
+        const b = before.autoLOD.get(obj) || emptyAutoLODEntry(before.nodes.get(obj));
+        const a = now.autoLOD.get(obj) || emptyAutoLODEntry(now.nodes.get(obj));
+        if (!autoLODEntryEqual(a, b)) autoLOD.push({ obj, b, a });
+      });
+    }
     const d = {
-      nodes: [], mats: [], texs: [], geos: [], registry: [],
+      nodes: [], mats: [], texs: [], geos: [], registry: [], autoLOD,
       selB: before.selection, actB: before.active, selA: now.selection, actA: now.active,
       timeline: (before.captureTimeline && before.timeline !== now.timeline)
         ? { b: before.timeline, a: now.timeline }
+        : null,
+      collections: (before.captureCollections && before.collections !== now.collections)
+        ? { b: before.collections, a: now.collections }
         : null,
       physicsWorld: (before.physicsWorld && now.physicsWorld && before.physicsWorld !== now.physicsWorld)
         ? { b: before.physicsWorld, a: now.physicsWorld }
@@ -626,7 +730,7 @@ export class SceneSnapshotter {
     });
 
     const selChanged = before.active !== now.active || !sameArr(before.selection, now.selection);
-    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.physicsWorld && !d.rigState;
+    d.empty = !d.nodes.length && !d.mats.length && !d.texs.length && !d.geos.length && !d.registry.length && !d.timeline && !d.collections && !d.autoLOD.length && !d.physicsWorld && !d.rigState;
     d.selectionChanged = selChanged;
     return d;
   }
@@ -835,7 +939,34 @@ export class SceneSnapshotter {
       else { const o = r[other]; sm.objects.delete(r.id); if (o) removedReg.push(o); }
     });
 
-    // 7. Timeline, Rig & Physics sync on Undo/Redo.
+    // 7. Timeline, Auto-LOD, Collections, Rig & Physics sync on Undo/Redo.
+    if (d.autoLOD?.length) {
+      const lodMgr = engine?.lodManager || null;
+      d.autoLOD.forEach(({ obj, [side]: t }) => {
+        if (!obj || !t) return;
+        obj.userData = obj.userData || {};
+        if (t.hasAutoLOD && t.autoLODJson !== null) obj.userData.autoLOD = JSON.parse(t.autoLODJson);
+        else delete obj.userData.autoLOD;
+        if (Array.isArray(t.lodGeoms)) obj.userData._autoLodGeoms = [...t.lodGeoms];
+        else delete obj.userData._autoLodGeoms;
+        if (t.hasLodTier) obj.userData._autoLodTier = t.lodTier;
+        else delete obj.userData._autoLodTier;
+        if (t.hasOrigCastShadow) obj.userData._origCastShadow = t.origCastShadow;
+        else delete obj.userData._origCastShadow;
+        if (t.hasMeshDetailFactor) obj.userData.meshDetailFactor = t.meshDetailFactor;
+        else delete obj.userData.meshDetailFactor;
+        if (t.baseGeometry) obj.userData.baseGeometry = t.baseGeometry;
+        else delete obj.userData.baseGeometry;
+        if (t.geom && obj.geometry !== t.geom) obj.geometry = t.geom;
+        if (lodMgr?.managedRoots) {
+          if (t.managed) lodMgr.managedRoots.add(obj);
+          else lodMgr.managedRoots.delete(obj);
+        }
+      });
+    }
+    if (d.collections && sm.collectionManager?.fromJSON && d.collections[side]) {
+      sm.collectionManager.fromJSON(JSON.parse(d.collections[side]), { silent: true });
+    }
     if (d.timeline) {
       const tl = this._getTimeline();
       if (tl && d.timeline[side]) this._restoreTimeline(tl, d.timeline[side]);
@@ -953,13 +1084,12 @@ export class SceneSnapshotter {
   }
 
   /** Releases GPU resources of nodes that only existed on one discarded side. */
-  disposeOrphans(nodes, keepSnapshot) {
+  disposeOrphans(nodes, keepSnapshot, candidateGeos) {
     const sm = this.sm;
-    const keepGeo = new Set(keepSnapshot.geos.keys());
     const keepMat = new Set(keepSnapshot.mats.keys());
     const keepTex = new Set(keepSnapshot.texs.keys());
     nodes.forEach(o => o.traverse(c => {
-      if (c.geometry && !keepGeo.has(c.geometry)) c.geometry.dispose?.();
+      if (c.geometry?.isBufferGeometry) candidateGeos.add(c.geometry);
       materialsOf(c).forEach(m => {
         if (!keepMat.has(m)) {
           if (typeof sm?.disposeMaterial === 'function') sm.disposeMaterial(m);
@@ -1080,6 +1210,8 @@ export class TxManager {
     sceneEpoch = null,
     targetObjects = null,
     captureTimeline = false,
+    captureCollections = false,
+    captureAutoLOD = false,
     idleTimeoutMs = null,
   } = {}) {
     this._discardStale();
@@ -1128,9 +1260,31 @@ export class TxManager {
       if (acquired.acquired) ownedLease = acquired.lease;
     }
     const snapshotDeep = resolvedMode === 'deep' || resolvedMode === 'delta' || Boolean(deep);
+    const wantCollections = Boolean(captureCollections || explicit);
+    const wantAutoLOD = Boolean(captureAutoLOD || explicit);
+    if (this.stack.length > 0) {
+      // Backfill enclosing open transactions before a nested write mutates collections or Auto-LOD.
+      for (const ancestor of this.stack) {
+        if (wantCollections && !ancestor.before.captureCollections) {
+          const cm = smRef?.collectionManager;
+          ancestor.before.captureCollections = true;
+          ancestor.before.collections = cm?.toJSON ? JSON.stringify(cm.toJSON()) : null;
+        }
+        if (wantAutoLOD && !ancestor.before.captureAutoLOD) {
+          ancestor.before.captureAutoLOD = true;
+          ancestor.before.autoLOD = captureAutoLODState(this.snap.collectNodes(), this.ctx.engine?.lodManager);
+        }
+      }
+    }
     let beforeSnap;
     try {
-      beforeSnap = this.snap.capture({ deep: snapshotDeep, targetObjects, captureTimeline: Boolean(captureTimeline || explicit) });
+      beforeSnap = this.snap.capture({
+        deep: snapshotDeep,
+        targetObjects,
+        captureTimeline: Boolean(captureTimeline || explicit),
+        captureCollections: wantCollections,
+        captureAutoLOD: wantAutoLOD,
+      });
     } catch (snapErr) {
       if (this.stack.length === 0) {
         this.activeOwnerToken = null;
@@ -1235,6 +1389,8 @@ export class TxManager {
       const oldTexSet = new Set();
       const newTexSet = new Set();
       const diffTexSet = new Set();
+      const oldGeoSet = new Set();
+      const newGeoSet = new Set();
       const collectMatHolder = (holder, target) => {
         if (!holder) return;
         if (Array.isArray(holder)) holder.forEach(m => { if (m?.isMaterial) target.add(m); });
@@ -1250,8 +1406,22 @@ export class TxManager {
         });
       };
       d.nodes.forEach(({ b, a }) => {
-        if (b) { collectMatHolder(b.material, oldMatSet); collectMatHolder(b.origMaterial, oldMatSet); }
-        if (a) { collectMatHolder(a.material, newMatSet); collectMatHolder(a.origMaterial, newMatSet); }
+        if (b) {
+          collectMatHolder(b.material, oldMatSet);
+          collectMatHolder(b.origMaterial, oldMatSet);
+          if (b.geometry?.isBufferGeometry) oldGeoSet.add(b.geometry);
+          if (b.baseGeometry?.isBufferGeometry) oldGeoSet.add(b.baseGeometry);
+        }
+        if (a) {
+          collectMatHolder(a.material, newMatSet);
+          collectMatHolder(a.origMaterial, newMatSet);
+          if (a.geometry?.isBufferGeometry) newGeoSet.add(a.geometry);
+          if (a.baseGeometry?.isBufferGeometry) newGeoSet.add(a.baseGeometry);
+        }
+      });
+      (d.autoLOD || []).forEach(({ b, a }) => {
+        collectAutoLODGeometries(b, oldGeoSet);
+        collectAutoLODGeometries(a, newGeoSet);
       });
       d.mats.forEach(({ m, b, a }) => {
         oldMatSet.add(m);
@@ -1266,6 +1436,8 @@ export class TxManager {
       const oldTextures = [...oldTexSet];
       const newTextures = [...newTexSet];
       const diffTextures = [...diffTexSet];
+      const oldGeometries = [...oldGeoSet];
+      const newGeometries = [...newGeoSet];
       const estimateBytes = () => {
         let bytes = 0;
         const countedGeos = new Set();
@@ -1339,6 +1511,8 @@ export class TxManager {
         newMaterials,
         oldTextures,
         newTextures,
+        oldGeometries,
+        newGeometries,
         execute: () => this.snap.apply(d, 'a'),
         undo: () => this.snap.apply(d, 'b'),
         dataSize: () => cmdBytes,
@@ -1391,8 +1565,25 @@ export class TxManager {
     const d = this.snap.diff(tx.before, null, { forRollback: true });
     const summary = this.snap.summarize(d);
     if (!d.empty || d.selectionChanged) {
+      const candidateGeos = new Set();
+      for (const e of (d.autoLOD || [])) collectAutoLODGeometries(e.a, candidateGeos);
+      for (const e of (d.nodes || [])) {
+        if (e.a?.geometry?.isBufferGeometry) candidateGeos.add(e.a.geometry);
+        if (e.a?.baseGeometry?.isBufferGeometry) candidateGeos.add(e.a.baseGeometry);
+      }
       const { detached } = this.snap.apply(d, 'b');
-      this.snap.disposeOrphans(detached, tx.before);
+      this.snap.disposeOrphans(detached, tx.before, candidateGeos);
+      const sm = this.ctx.sceneManager;
+      const keepBeforeGeos = new Set(tx.before.geos.keys());
+      for (const entry of (tx.before.autoLOD?.values?.() || [])) collectAutoLODGeometries(entry, keepBeforeGeos);
+      for (const entry of (tx.before.nodes?.values?.() || [])) {
+        if (entry.baseGeometry?.isBufferGeometry) keepBeforeGeos.add(entry.baseGeometry);
+      }
+      for (const g of candidateGeos) {
+        if (!keepBeforeGeos.has(g) && !sm?._isGeometryLive?.(g)) {
+          try { g.dispose?.(); } catch (_) { /* ignore */ }
+        }
+      }
     }
     tx.status = 'rolledBack';
     tx.changes = summary;
@@ -1426,12 +1617,12 @@ export class TxManager {
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 
-  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null, captureTimeline = false } = {}) {
+  async run(label, fn, { deep = false, txMode = null, readOnly = false, signal = null, ownerToken = null, guard = null, sceneEpoch = null, targetObjects = null, captureTimeline = false, captureCollections = false, captureAutoLOD = false } = {}) {
     if (signal?.aborted || guard?.isRevoked?.()) {
       const code = signal?.reason?.code === 'E_TIMEOUT' ? 'E_TIMEOUT' : 'E_CANCELLED';
       throw new AgentError(code, signal?.reason?.message || 'Operation cancelled before transaction start.', '', 'tx.run');
     }
-    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects, captureTimeline });
+    const tx = this.begin(label, { deep, txMode, readOnly, signal, ownerToken, guard, sceneEpoch, targetObjects, captureTimeline, captureCollections, captureAutoLOD });
     try {
       const result = await fn(tx);
       const curSceneEpoch = this.ctx.sceneManager?._sceneEpoch;

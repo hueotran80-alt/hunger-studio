@@ -20,6 +20,7 @@ export class CollectionManager {
   }
 
   reset() {
+    for (const id of this.collections.keys()) dataBlockRegistry.removeCollection(id);
     this.collections.clear();
     this.viewLayers.clear();
     this.collections.set(this.rootId, {
@@ -83,6 +84,7 @@ export class CollectionManager {
     }
     parent.childIds = parent.childIds.filter((x) => x !== collectionId);
     this.collections.delete(collectionId);
+    dataBlockRegistry.removeCollection(collectionId);
     for (const vl of this.viewLayers.values()) {
       vl.excludedCollectionIds.delete(collectionId);
       vl.holdoutCollectionIds.delete(collectionId);
@@ -257,8 +259,9 @@ export class CollectionManager {
     const allObjs = typeof sm.getAllObjects === 'function' ? sm.getAllObjects() : [];
     for (const obj of allObjs) {
       if (!obj || obj.userData?.isHelper || obj.userData?.isSystemObject) continue;
-      if (obj.userData?.__localViewHidden) continue; // Local View (/) overrides
       const cid = this.getObjectCollectionId(obj);
+      obj.userData.collectionId = cid;
+      if (obj.userData.__localViewHidden) continue; // Local View (/) overrides
       const colVisible = this.isCollectionEffectivelyVisible(cid);
       const selfHidden = obj.userData?.visible === false;
       obj.visible = colVisible && !selfHidden;
@@ -289,11 +292,11 @@ export class CollectionManager {
 
   _syncDataBlocks() {
     for (const col of this.collections.values()) {
-      dataBlockRegistry.register('collections', col.id, {
+      const record = dataBlockRegistry.register('collections', col.id, {
         name: col.name,
         parentId: col.parentId,
-        users: new Set(col.objectUuids),
       });
+      record.users = new Set(col.objectUuids);
     }
   }
 
@@ -321,8 +324,9 @@ export class CollectionManager {
     };
   }
 
-  fromJSON(data) {
+  fromJSON(data, { silent = false } = {}) {
     if (!data || !Array.isArray(data.collections)) return;
+    for (const id of this.collections.keys()) dataBlockRegistry.removeCollection(id);
     this.collections.clear();
     for (const c of data.collections) {
       this.collections.set(c.id, {
@@ -353,6 +357,7 @@ export class CollectionManager {
     this.activeCollectionId = data.activeCollectionId || this.rootId;
     this.activeViewLayerId = data.activeViewLayerId || Array.from(this.viewLayers.keys())[0];
     this._syncDataBlocks();
-    this._commitVisibilityChange();
+    if (silent) this.applyEffectiveVisibility();
+    else this._commitVisibilityChange();
   }
 }

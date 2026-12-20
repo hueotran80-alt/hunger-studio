@@ -150,7 +150,7 @@ try {
   });
   const pyMcp = new StdioMcpClient(mcpProc);
 
-  await test('Python MCP stdio <-> Edge Miniflare DO: exact 39 tools schema parity', async () => {
+  await test('Python MCP stdio <-> Edge Miniflare DO: exact 40 tools schema parity', async () => {
     const pyInit = await pyMcp.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -168,7 +168,7 @@ try {
 
     const pyNames = pyToolsRes.result.tools.map((t) => t.name).sort();
     const edgeNames = edgeToolsRes.result.tools.map((t) => t.name).sort();
-    assert.equal(pyNames.length, 39);
+    assert.equal(pyNames.length, 40);
     assert.deepEqual(pyNames, edgeNames);
   });
 
@@ -179,6 +179,28 @@ try {
     assert.notEqual(dsl.result.isError, true, `DSL failed: ${JSON.stringify(dsl)}`);
     assert.match(dsl.result.content[0].text, /Successfully executed/i, `DSL execution failed: ${dsl.result.content[0].text}`);
 
+    const diag = async args => {
+      const reply = await pyMcp.callTool('studio_diag_control', args);
+      const res = JSON.parse(reply.result.content[0].text);
+      assert.equal(res.ok, true, JSON.stringify(res.error));
+      return res.data;
+    };
+    const report = await diag({action:'diag_scene'});
+    const box = report.topMeshes.find(obj => obj.name === 'ParityBox');
+    assert.ok(box?.agentId);
+    const repaired = await diag({action:'diag_repair_mesh', agent_id:box.agentId, options:{fillSmallHoles:true}});
+    assert.equal(repaired.filledHoles, 0);
+    assert.equal(repaired.after.tris, 12);
+    const created = await diag({action:'collection_create', name:'ParityCollection'});
+    assert.ok(created.collectionId);
+    const status = await diag({action:'lod_enable', agent_id:box.agentId});
+    assert.equal(status.managed, true);
+    await diag({action:'lod_disable', agent_id:box.agentId});
+    for (let i = 0; i < 4; i++) {
+      const undo = await pyMcp.callTool('studio_history_jump', {action:'undo'});
+      assert.equal(JSON.parse(undo.result.content[0].text).ok, true);
+    }
+    assert.equal((await diag({action:'collection_tree'})).collections.some(c => c.id === created.collectionId), false);
     const camRes = await pyMcp.callTool('studio_camera_create', { options: { name: 'ParityCam' } });
     const camJson = JSON.parse(camRes.result.content[0].text);
     assert.equal(camJson.ok, true);

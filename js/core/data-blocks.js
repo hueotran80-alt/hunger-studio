@@ -111,6 +111,10 @@ export class DataBlockRegistry {
     return record;
   }
 
+  removeCollection(id) {
+    return this._store('collections').delete(id);
+  }
+
   get(kind, id) {
     if (!id) return null;
     return this._store(kind).get(id) || null;
@@ -295,7 +299,8 @@ export class DataBlockRegistry {
     if (sceneRoot && typeof sceneRoot.traverse === 'function') {
       sceneRoot.traverse((node) => {
         if (!node || this._isNodeExcludedByRoot(node, excludeObject) || !isUserSceneObject(node)) return;
-        if (node.geometry === geometry || node.userData?.baseGeometry === geometry) {
+        if (node.geometry === geometry || node.userData?.baseGeometry === geometry ||
+            (Array.isArray(node.userData?._autoLodGeoms) && node.userData._autoLodGeoms.includes(geometry))) {
           refs += 1;
         }
       });

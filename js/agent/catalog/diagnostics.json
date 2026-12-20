@@ -1,0 +1,120 @@
+[
+  {
+    "name": "studio_diag_control",
+    "domain": "diagnostics",
+    "description": "Inspect scene budget/mesh topology, run non-destructive Gap #4a mesh repair (preserving attributes, morphs, groups, UV seams), manage Rust WASM Auto-LOD & Detail, and control Nested Collections & View Layers with atomic Undo/Redo.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "diag_budget",
+            "diag_mesh",
+            "diag_scene",
+            "diag_repair_mesh",
+            "lod_status",
+            "lod_enable",
+            "lod_set_detail",
+            "lod_disable",
+            "collection_tree",
+            "collection_create",
+            "collection_rename",
+            "collection_remove",
+            "collection_move_object",
+            "collection_set_flags",
+            "collection_create_view_layer",
+            "collection_set_active_view_layer"
+          ],
+          "default": "diag_budget",
+          "description": "Diagnostics, repair, LOD, or Collection/ViewLayer operation."
+        },
+        "agent_id": {
+          "type": "string",
+          "default": "",
+          "description": "Target object agentId (required for diag_mesh, diag_repair_mesh, lod_enable, lod_set_detail, lod_disable, collection_move_object; optional for lod_status)."
+        },
+        "collection_id": {
+          "type": "string",
+          "default": "",
+          "description": "Target collection id (or parentId for collection_create)."
+        },
+        "view_layer_id": {
+          "type": "string",
+          "default": "",
+          "description": "Target view layer id for collection_set_active_view_layer."
+        },
+        "name": {
+          "type": "string",
+          "default": "",
+          "description": "Name for collection_create, collection_rename, or collection_create_view_layer."
+        },
+        "factor": {
+          "type": "number",
+          "minimum": 0.05, "maximum": 1,
+          "description": "Mesh detail factor for lod_set_detail (0.05..1.0; <1 simplify, 1 restore)."
+        },
+        "options": {
+          "type": "object",
+          "default": {},
+          "description": "Action-specific options or collection flags patch."
+        }
+      }
+    },
+    "policy": {
+      "public": true,
+      "readOnly": false,
+      "destructive": false,
+      "requireConfirm": false,
+      "txMode": "dynamic",
+      "externalSideEffect": false
+    },
+    "timeout": {
+      "defaultMs": 45000,
+      "maxMs": 120000
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "diag.budget",
+        "diag.mesh",
+        "diag.scene",
+        "diag.repairMesh",
+        "lod.status",
+        "lod.enableAutoLOD",
+        "lod.setDetail",
+        "lod.disableAutoLOD",
+        "collection.tree",
+        "collection.create",
+        "collection.rename",
+        "collection.remove",
+        "collection.moveObject",
+        "collection.setFlags",
+        "collection.createViewLayer",
+        "collection.setActiveViewLayer"
+      ],
+      "readOnlyMethods": [
+        "diag.budget",
+        "diag.mesh",
+        "diag.scene",
+        "lod.status",
+        "collection.tree"
+      ]
+    },
+    "resultContract": {
+      "contentKind": "json",
+      "errorCodes": [
+        "E_INVALID_ARG",
+        "E_NOT_FOUND",
+        "E_PERMISSION",
+        "E_UNSUPPORTED",
+        "E_TX_CONFLICT",
+        "E_DIAG_OP",
+        "E_LOD_OP",
+        "E_COLLECTION_OP",
+        "E_TIMEOUT",
+        "E_CANCELLED"
+      ]
+    }
+  }
+]

@@ -46,13 +46,14 @@ except ImportError:
             self.__dict__.update(kwargs)
 
 from mcp_motion_tools import build_timeline_dispatch, build_physics_dispatch, build_rig_dispatch
+from mcp_diag_tools import build_diag_dispatch
 
 DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
 WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 PBR_CATALOG_PATH = os.path.join(WORKSPACE_ROOT, '.agents', 'skills', 'hunger-surface-pbr', 'references', 'pbr-archetypes.json')
 MCP_CATALOG_DIR = os.path.join(WORKSPACE_ROOT, "js", "agent", "catalog")
-MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json", "timeline-rig-physics.json")
+MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json", "timeline-rig-physics.json", "diagnostics.json")
 ALLOWED_TX_MODES = frozenset(("none", "shallow", "deep", "delta", "staged", "external", "dynamic"))
 
 
@@ -970,6 +971,27 @@ def studio_rig_control(
     try:
         method, args = build_rig_dispatch(
             action, agent_id, options, _require_object, _validate_agent_id
+        )
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call(method, args)
+
+
+@mcp.tool()
+def studio_diag_control(
+    action: str = "diag_budget",
+    agent_id: str = "",
+    collection_id: str = "",
+    view_layer_id: str = "",
+    name: str = "",
+    factor: float = None,
+    options: dict = None,
+) -> str:
+    """Inspect scene budget/topology, run Gap #4a mesh repair, manage Auto-LOD/Detail, and control Collections/View Layers."""
+    try:
+        method, args = build_diag_dispatch(
+            action, agent_id, collection_id, view_layer_id, name, factor, options,
+            _require_object, _validate_agent_id,
         )
     except ValueError as exc:
         return _json_error("E_INVALID_ARG", str(exc))
