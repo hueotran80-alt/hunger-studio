@@ -45,3 +45,9 @@ Note: `inspectSceneBudget` accurately counts **multi-material geometry groups** 
   });
   ```
 - **Export Abort & Mutex Invariant:** `StudioExporter.exportGLTF` enforces a strict single-job mutex (`E_BUSY`). If aborted via `AbortSignal` mid-parse, the caller rejects immediately with `AbortError`, while `restoreAll()` and mutex unlock defer safely until `GLTFExporter.parse()` settles — preventing use-after-dispose and overlapping exports.
+
+## External MCP workflow
+
+`studio_diag_control`, `studio_history_inspect`, `studio_history_jump`. Check the live schema before use.
+
+Start with `diag.budget`, `diag.mesh` and `collection.tree`. Compare LOD at fixed distances. Keep an undo point before repair. Verify seams, UVs and CAD metadata after edits. Give one owner control of a transaction and honor confirmation on history jumps. If an external write returns `outcomeUnknown`, reconcile the remote state before retrying.

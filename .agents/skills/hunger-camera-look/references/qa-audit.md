@@ -17,7 +17,7 @@
 
 ## Histogram / Clipping Proxy
 
-Hunger does not expose scene-linear AgX False Color. Use browser-main `studio.auditExposure()` or the World Settings **Exposure QA** card to analyze a real rendered frame. The report includes mean luminance, P05/P50/P95, dynamic range, histogram and clipped black/white ratios.
+Measure the displayed frame separately from the path tracer diagnostic. Use browser-main `studio.auditExposure()` or the World Settings **Exposure QA** card to analyze a real rendered frame. The report includes mean luminance, P05/P50/P95, dynamic range, histogram and clipped black/white ratios.
 
 ```js
 const report = studio.auditExposure({ width: 384 });
@@ -59,3 +59,18 @@ const post = window.engine?.rasterRenderer?.postProcessing;
 ```
 
 Reject the shot if `sun.texelWorldSize` misses the target, the camera is obscured, the hero is clipped, the interior is unreadable, the material validation fails, or the final engine differs materially from the approved preview.
+
+## Reading AgX False Color
+
+Use a linear neutral card in a controlled scene. In the WebGPU diagnostic the input is exposure-scaled linear luminance. Compute EV as `log2(Y / 0.18)`. A display RGB triplet from a JPEG cannot be used directly. Sample the center of the card away from edges and specular reflections.
+
+| EV | Linear Y | Approximate display cue |
+|---|---|---|
+| −4 | 0.01125 | Blue to cyan |
+| −2 | 0.045 | Green |
+| 0 | 0.18 | Neutral gray |
+| +2 | 0.72 | Yellow |
+| +4 | 2.88 | Orange |
+| +6.5 | 16.29 | Red |
+
+Check a one-stop exposure change with the same camera. The reference should move one stop, while geometry and albedo stay fixed. Red marks high exposure. Inspect the beauty render separately for channel clipping. Preserve deliberate dark backgrounds and small bright practicals. Report the engine, exposure, view and sampled region. Avoid assigning absolute photometric values to a reference with unknown grading.

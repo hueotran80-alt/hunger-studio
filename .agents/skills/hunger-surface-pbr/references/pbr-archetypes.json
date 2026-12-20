@@ -131,7 +131,7 @@
       "defaultFinish": "clear",
       "provenance": "Supplied architectural practice range; renderer may need a tiny nonzero roughness to avoid fireflies.",
       "confidence": "practice",
-      "webNotes": "Three.js supports transmission/IOR but not Blender Thin Wall or Dispersion nodes."
+      "webNotes": "Use transmission and IOR. Thin Wall uses thinWalled in path tracing. Preserve raster warnings for dispersion."
     },
     "car_paint": {
       "label": "Coated car paint",

@@ -73,3 +73,9 @@ const cornice = studio.addSweep({
 2. **Indexed & Group-Safe Geometry:** CAD outputs automatically run `indexGeometry` which preserves multi-material `groups`, `drawRange`, `uv1`, `tangent`, vertex `color`, and `InterleavedBufferAttribute` buffers.
 3. **Zero Z-Fighting & Hollow Continuity:** Offset layered trims, frames, decals, and glass panes by `>= 0.005 m` along face normals; verify hollow rooms have flush floor/wall/vault joins with no floating skylight seams.
 4. **Parenting & Transforms:** Pass `{ parent, x, y, z, rotationX, rotationY, rotationZ, scale }` directly into primitives/CAD calls to keep Outliner hierarchy clean and shallow.
+
+## External MCP workflow
+
+`studio_cad_control`, `studio_execute_dsl`. Check the live schema before use.
+
+Use `cad.status` for engineering work. OpenCASCADE.js runs in an isolated LGPL Worker. Inspect and heal a solid before fillet, chamfer, shell, revolve, extrusion or boolean. Re-resolve edge selectors after topology changes. Check transforms and dimensions after STEP export and re-import. BREP and IGES import do not imply matching export support. Route mesh work to [edit and modifiers](../hunger-edit-modifiers/SKILL.md).

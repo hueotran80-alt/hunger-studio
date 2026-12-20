@@ -32,6 +32,14 @@ Capture and inspect at least 4–5 calibrated views via `studio_capture_viewport
   ```
   Verify:
   - **Fast Gate:** Python security/cloud/agent + Node CAD/PBR/Worker/Skills + Rust WASM + Godot/Blender import PASS.
-  - **Headless Browser Suites:** All 14/14 suites PASS (`0` failed, `0` COEP blocked, `0` uncaught).
-  - **Production `dist/` Gate:** Vite build + `dist/` size policy (`0` files `> 25 MB`) + all 9/9 runtime checks PASS.
-- When deploying live to Cloudflare Workers, run `npx cf deploy` and record the live URL + deployed Version ID.
+  - **Browser suites** Require zero failures, blocked resources and uncaught errors. Include the separate video, cloud and skill checks.
+  - **Production dist gate** Verify the bundle size policy and every runtime check. Report skipped integrations separately.
+- Release only through the approved workflow after publication evidence and CI pass. Record the deployed version.
+
+## External MCP workflow
+
+`studio_capture_viewport`, `studio_export_model`, `studio_cloud_control`, `studio_embed_share`. Check the live schema before use.
+
+Consult `export.formats` and check registration. GLB, glTF, OBJ, STL, PLY, JSON, FBX, USDZ, 3MF, STEP, BVH and WBS have different prerequisites. JSON and WBS cover the whole project. Enforce 24 MiB binary and 32 MiB text limits on the MCP path. Validate a re-import.
+
+Keep uploads private unless publication was explicitly approved. Require confirmation, overwrite and the observed expectedUpdatedAt revision. Re-read on conflict or outcomeUnknown. A private owner URL provides no anonymous access. Reject credentials, blob URLs, private endpoints and untrusted origins in hosted embeds. Confirm loaded from the expected iframe and origin.

@@ -29,7 +29,7 @@ Last verified: 2026-11-29. Update this matrix when public APIs or Inspector cont
 | Shared Look-Dev Contract | Implemented | Browser-main `studio.listLookDevPresets/readLookDevContract/validateLookDevContract/applyLookDevContract/auditLookDev`; Worker exposes only live `applyLookDevContract` | Probe methods; do not call missing Worker read/audit APIs or build parallel camera/lighting logic |
 | Shot hierarchy / light linking | Absent | Contract has `shot.role`, but runtime has no linked Master/Key/Child database or per-camera light linking | Save full approved contracts and clone deliberately; `readLookDevContract()` resets role to `master` and primary to `none` |
 | Exposure histogram / clipping | Implemented | Browser-main `studio.auditExposure()` and Inspector Exposure QA card | sRGB proxy from a real render; not scene-linear false color |
-| AgX False Color | Absent | No scene-linear false-color view or exposure audit pass | Use histogram/clipping proxy + real image; never call it false color |
+| AgX False Color | Path tracing | WebGPU and Rust CPU accept `false_color` | Inspect EV relative to 18% gray and restore the delivery tone map |
 | Vignette | Partial | Video color grading supports vignette; raster post stack does not expose it | Do not claim universal viewport vignette |
 | Distance fog | Implemented | Density slider maps to `THREE.Fog` `near/far`; presets keep density synchronized | Verify `scene.fog.near/far`; do not describe as true volumetric fog |
 | True volume / god rays | Partial | Rust/WebGPU volume parameters exist; no raster authoring UI | Verify per engine; otherwise `E_UNSUPPORTED` |

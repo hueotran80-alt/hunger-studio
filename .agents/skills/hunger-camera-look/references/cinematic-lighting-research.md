@@ -32,7 +32,7 @@ We adopted a production order rather than a light preset: **compose the camera f
 | Negative fill | No negative-intensity light or flag/gobo API. Place a dark matte `studio.addCube()`/`addPlane()` blocker between source and subject, set `castShadow:true`, mark it helper/non-hero, and keep it out of framing bounds. |
 | Motivated practicals | Put a restrained `role:'practical'` point/area light at the visible emitter; pair with `studio.setEmissive(mesh, color, intensity)` only after material validation. IES and blackbody/Kelvin controls are unsupported. |
 | One-by-one isolation | `studio.setLightInfluence(light, true)` shows range/cone; `studio.isolateLight(light, true/false)` toggles the rig; browser-main `studio.renderLightStudy(light)` supplies baseline/without-target/isolated images. Environment remains active, so record its state and do not call the delta “total light contribution.” |
-| Exposure/AgX | Contract `render.quality/exposure/toneMapping`; browser-main `studio.auditExposure()` or `studio.auditLookDev()`. AgX False Color, scene-linear AOVs and Blender's compositor are not exposed. |
+| Exposure/AgX | Contract `render.quality/exposure/toneMapping`; browser-main `studio.auditExposure()` or `studio.auditLookDev()`. Use the path tracer for AgX False Color. Keep AOVs and compositor features separate. |
 | Render validation | Compare environment-only, key-only, key+fill, and full-rig real frames; inspect value hierarchy, shadow direction, clipping, fireflies, materials and encoded video in the delivery engine. |
 | Master/Key/Child continuity | Persist the approved full contract JSON. Clone it per shot: Master establishes environment/sun/global rig; Key changes camera and minimum motivated accents; Child changes camera/render cost only unless a documented exception is approved. The runtime has no linked Master hierarchy or per-camera light linking. |
 
@@ -40,6 +40,6 @@ We adopted a production order rather than a light preset: **compose the camera f
 
 - Light linking/receiver collections, IES profiles, gobo cards, negative light intensity, native area-light shadows in Three.js WebGL.
 - Blender shader-node World graphs, Light Path camera/illumination separation, compositor blur/OPS grades and arbitrary HDRI ingestion through the shared contract.
-- AgX False Color, scene-linear render passes, Cycles light-path bounce/clamp controls, Blender watt normalization and light spread controls.
+- Scene-linear render passes, Cycles light-path bounce/clamp controls, Blender watt normalization and light spread controls.
 - Composition-guide overlays, camera noise modifiers and Blender's passepartout/clip-start UI controls.
 - Automatic Master/Key/Child inheritance. Preserve continuity by cloning and comparing saved contracts; `readLookDevContract()` normalizes the current scene as `shot.role:'master'` and `lighting.primary:'none'`, so it is not a shot-database read.

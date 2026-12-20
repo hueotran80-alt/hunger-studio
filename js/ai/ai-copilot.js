@@ -56,7 +56,7 @@ import { createImageObject } from '../core/image-objects.js';
 import { getSharedVoiceCoordinator, routeVoiceUtterance } from './voice-wake-router.js';
 import {
   selectCopilotSkills,
-  formatCopilotSkillsForPrompt,
+  formatCopilotSkillsWithReport,
   getCopilotSkillCatalog,
   resolveCopilotSkillId,
 } from './copilot-skills.js';
@@ -1256,30 +1256,38 @@ export class AICopilot {
       }
 
       /* Modular Skill Router Bar */
-      .copilot-skills-bar {
+      .copilot-turn-options {
         display: flex;
         align-items: center;
+        gap: 6px;
+        padding: 5px 10px 0;
+        background: #1b1d22;
+      }
+      .copilot-skills-bar {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
         gap: 4px;
-        padding: 5px 10px;
+        padding: 7px 10px;
         background: #1b1d22;
         border-bottom: 1px solid #2e3138;
-        overflow-x: auto;
-        scrollbar-width: none;
+        max-height: min(144px, 24vh);
+        overflow-y: auto;
         flex-shrink: 0;
       }
-      .copilot-skills-bar::-webkit-scrollbar { display: none; }
       .copilot-skill-pill {
         background: #252830;
         border: 1px solid #383c46;
-        color: #b7becb;
-        font-size: 10.5px;
+        color: #c7ced9;
+        font-size: 11px;
         font-weight: 500;
-        padding: 2px 7px;
-        border-radius: 11px;
+        padding: 3px 2px;
+        border-radius: 5px;
         cursor: pointer;
         white-space: nowrap;
-        flex-shrink: 0;
-        transition: all 0.15s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease;
+      }
+      .copilot-skill-pill:focus-visible {
+        outline: 2px solid #9ed0ff;
       }
       .copilot-skill-pill:hover {
         border-color: #e67e22;
@@ -1325,9 +1333,6 @@ export class AICopilot {
           <div class="copilot-logo">🤖</div>
           <span class="copilot-title">AI Copilot 3D</span>
           <span class="copilot-provider-badge cloud" id="copilot-badge">🚀 Cloud AI</span>
-          <button class="copilot-human-mode-toggle" id="btn-toggle-vision-qa" title="2-Pass Vision Self-Critique: AI chụp lại ảnh 3D vừa dựng, tự soi lỗi & nâng cấp chi tiết">🔍 Vision QA: ON</button>
-          <button class="copilot-human-mode-toggle" id="btn-toggle-human-mode" title="Toggle live visual build mode: AI sculpts and assembles objects step-by-step">🎬 Live Build: ON</button>
-          <span class="copilot-context-pill" id="copilot-context-badge" title="Current model context" style="display:none;"></span>
         </div>
         <div class="copilot-actions">
           <button class="copilot-btn-icon" id="copilot-btn-undo" title="Hoàn tác thao tác 3D vừa dựng (Ctrl+Z)">↩</button>
@@ -1339,8 +1344,14 @@ export class AICopilot {
         </div>
       </div>
 
+      <div class="copilot-turn-options">
+          <button class="copilot-human-mode-toggle" id="btn-toggle-vision-qa" title="2-Pass Vision Self-Critique: AI chụp lại ảnh 3D vừa dựng, tự soi lỗi & nâng cấp chi tiết">🔍 Vision QA: ON</button>
+          <button class="copilot-human-mode-toggle" id="btn-toggle-human-mode" title="Toggle live visual build mode: AI sculpts and assembles objects step-by-step">🎬 Live Build: ON</button>
+          <span class="copilot-context-pill" id="copilot-context-badge" title="Current model context" style="display:none;"></span>
+      </div>
+
       <!-- Modular Skill Router Bar (Auto or User-Pinned Specialist Skills) -->
-      <div class="copilot-skills-bar" id="copilot-skills-bar" title="Kỹ năng chuyên môn AI Copilot — Auto tự chọn theo yêu cầu hoặc bấm để ghim">
+      <div class="copilot-skills-bar" id="copilot-skills-bar" role="group" aria-label="Copilot skills" title="Kỹ năng chuyên môn AI Copilot — Auto tự chọn theo yêu cầu hoặc bấm để ghim">
         <button class="copilot-skill-pill pinned" data-skill="auto" title="Tự động chọn 1–3 kỹ năng phù hợp theo prompt & ảnh">✨ Auto</button>
         ${getCopilotSkillCatalog().map((s) => `<button class="copilot-skill-pill" data-skill="${s.id}" title="${escapeHtml(s.title)} — ${escapeHtml(s.summary)}">${s.icon} ${escapeHtml(s.label)}</button>`).join('')}
       </div>
@@ -1757,6 +1768,7 @@ export class AICopilot {
     const autoIds = new Set((this.lastActiveSkills || []).map((s) => s.id));
     this.skillsBar.querySelectorAll('.copilot-skill-pill').forEach((btn) => {
       const id = btn.dataset.skill;
+      btn.setAttribute('aria-pressed', String(id === 'auto' ? pinned.size === 0 : pinned.has(id)));
       if (id === 'auto') {
         btn.classList.toggle('pinned', pinned.size === 0);
         btn.classList.remove('auto-active');
@@ -3807,10 +3819,24 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       const app = scope?.app || null;
       const modeText = typeof document !== 'undefined' ? document.getElementById('viewport-mode')?.value : '';
       if (modeText) parts.push(`Viewport mode: ${modeText}`);
+      const brep = activeObj?.geometry?.userData?.occtBrep;
+      if (typeof brep === 'string' && brep.length > 0) parts.push('Active solid: BRep');
+      // Imported characters often have a Group root. Bound work on large scenes.
+      const nodes = activeObj ? [activeObj] : [];
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (node.isSkinnedMesh || node.isBone) {
+          parts.push('Active rig');
+          break;
+        }
+        const children = node.children || [];
+        for (let j = 0; j < children.length && nodes.length < 512; j++) nodes.push(children[j]);
+      }
       if (activeObj?.userData?.modifierStack?.length) {
         const stack = activeObj.userData.modifierStack.map((m) => `${m.type}${m.enabled === false ? '(off)' : ''}`).join(', ');
         parts.push(`Active modifiers: [${stack}]`);
       }
+      if ([activeObj?.material].flat().some(m => m?.userData?.shaderGraphJson)) parts.push('Active shader graph');
       if (activeObj?.userData?.physics) {
         parts.push(`Active physics: ${JSON.stringify(activeObj.userData.physics)}`);
       }
@@ -3834,7 +3860,8 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       images,
       liveScene: liveSceneText,
     });
-    const skillsSection = formatCopilotSkillsForPrompt(selectedSkills, { maxChars: 3400 });
+    this.lastSkillReport = formatCopilotSkillsWithReport(selectedSkills, { maxChars: 3400 });
+    const skillsSection = this.lastSkillReport.text;
     return `You are Hunger AI Copilot — a Principal 3D Technical Artist & Parametric CAD Engineer for Hunger 3D Studio (Three.js web-native 3D editor).
 
 === 1. LIVE SCENE & MULTI-TURN CONTEXT ===
@@ -3893,7 +3920,8 @@ ${skillsSection}
 
 === ANIMATION HONESTY RULES & CAPABILITY LIMITS ===
 - Only claim animation exists when code calls studio.animate / loadHumanWithAnimation / playCharacterAnimation / applyMotionPreset / insertKeyframe.
-- Sandbox blocks fetch, XMLHttpRequest, WebSocket, storage, import/export, document.body. Sculpt brush strokes (Clay/Grab/Flatten) are manual viewport mouse tools and cannot be scripted.
+- Sandbox blocks fetch, XMLHttpRequest, WebSocket, storage, import/export, document.body.
+- The JS Worker DSL has no sculpt brushes. Use structured Agent/MCP tools sculpt.* and paint.* only when offered for this turn.
 
 === OUTPUT FORMAT ===
 - NEVER include '<think>' tags.

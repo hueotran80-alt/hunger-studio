@@ -32,7 +32,7 @@ Use this skill whenever loading rigged characters, authoring skeletal rigs, appl
   - `studio.autoSkinMesh(mesh, armature)`, `studio.setPose(target, poseKey)`, `studio.mirrorPose(target)`, `studio.setIKEnabled(true, target)`, `studio.applyMotionPreset(target, 'walk_cycle'|'combat_slash'|'wave_hand')`
   - `studio.keyframePose(target, 'all', { frame })`, `studio.bakeRig(options)`
 - **Browser-Native Video-to-3D Mocap Pipeline:**
-  - Runs 100% client-side via MediaPipe `PoseLandmarker` WASM + WebCodecs `VideoDecoder` (sequential decode + portrait `tkhd` rotation handling) -> `MocapFilters` (1-Euro smoothing, gap fill, bone-length clamp, root trajectory, **Foot-Lock IK** reducing foot sliding to `~0.000 m`) -> `MocapRetargeter` -> `TimelineEngine.attachClip()`.
+  - Decode video in the browser and track landmarks with MediaPipe. Check timestamps, orientation, dropped frames and foot contacts through `mocap_kernel.wasm`, retargeting and timeline playback. Use the VRM runtime for humanoid bindings.
 
 ## 3. Skeleton Integrity & Export Invariants
 1. **NEVER Rename Bound Bones:** Renaming skeleton bones after `AnimationClip` binding breaks `THREE.PropertyBinding` track resolution during playback, timeline scrubbing, and glTF export.
@@ -43,3 +43,9 @@ Use this skill whenever loading rigged characters, authoring skeletal rigs, appl
 ## 4. Verification Gate
 - Confirm skeleton bone count (`>= 18` for humanoids), valid `skinIndex` / `skinWeight` attributes, and measurable bone transform delta after advancing animation time (`>= 500 ms`).
 - Re-import exported animated `.glb` via `GLTFLoader` (and headless Godot/Blender check when shipping to external game engines) and confirm duration, track count, and zero console errors.
+
+## External MCP workflow
+
+`studio_rig_control`. Check the live schema before use.
+
+Check `rig.status`, bone names and weight sums before solving IK. Compare wrist and ankle positions at contact frames. Inspect SpringBone chains for a VRM before updating or resetting them. Save poses by name and retain the rig identity. Send timing, blends and curve edits to [timeline](../hunger-timeline-nla/SKILL.md).
