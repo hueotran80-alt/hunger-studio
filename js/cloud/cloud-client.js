@@ -9,14 +9,43 @@ const STATUS_TTL_MS = 30_000;
 const REFRESH_AHEAD_MS = 60_000;
 const OAUTH_PROVIDERS = new Set(['google', 'github']);
 
+const MAX_ASSET_BYTES_DEFAULT = 50 * 1024 * 1024;
+const MAX_PROJECT_BYTES_DEFAULT = 16 * 1024 * 1024;
+
 export class CloudApiError extends Error {
-  constructor(message, { code = 'E_CLOUD', status = 0, hint = '' } = {}) {
+  constructor(message, { code = 'E_CLOUD', status = 0, hint = '', outcomeUnknown = false } = {}) {
     super(message);
     this.name = 'CloudApiError';
     this.code = code;
     this.status = status;
     this.hint = hint;
+    if (outcomeUnknown === true) this.outcomeUnknown = true;
   }
+}
+
+function createAbortCloudError(signal, outcomeUnknown = false) {
+  const isTimeout = signal?.reason?.code === 'E_TIMEOUT' || signal?.reason?.name === 'TimeoutError';
+  return new CloudApiError(isTimeout ? 'Cloud request timed out.' : 'Cloud request cancelled.', {
+    code: isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
+    outcomeUnknown,
+  });
+}
+
+function checkSignal(signal, outcomeUnknown = false) {
+  if (signal?.aborted) throw createAbortCloudError(signal, outcomeUnknown);
+}
+
+function raceWithSignal(promise, signal, outcomeUnknown = false) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortCloudError(signal, outcomeUnknown));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(createAbortCloudError(signal, outcomeUnknown));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
 }
 
 function memoryStorage() {
@@ -236,17 +265,21 @@ export class CloudClient {
     }
   }
 
-  async status({ force = false } = {}) {
+  async status({ force = false, signal } = {}) {
+    checkSignal(signal);
     if (!force && this._status && this.now() - this._statusAt < STATUS_TTL_MS) {
       return this._status;
     }
     try {
-      const response = await this._fetch('/api/cloud/status', { method: 'GET' });
+      const response = await this._fetch('/api/cloud/status', { method: 'GET', ...(signal ? { signal } : {}) });
+      checkSignal(signal);
       const data = await responseJson(response);
+      checkSignal(signal);
       this._status = response.ok && data.success !== false
         ? data
         : { enabled: false, error: data.error?.message || data.error || 'Cloud unavailable' };
     } catch (error) {
+      if (signal?.aborted) throw createAbortCloudError(signal);
       this._status = { enabled: false, error: error.message || 'Unable to connect to server' };
     }
     this._statusAt = this.now();
@@ -268,20 +301,24 @@ export class CloudClient {
     return headers;
   }
 
-  async _supabase(path, body) {
-    const status = await this.status();
+  async _supabase(path, body, { signal } = {}) {
+    const status = await this.status({ signal });
     if (!status.supabase?.url || !status.supabase?.anonKey) {
       throw new CloudApiError('Supabase Auth is not configured.', { code: 'E_PROVIDER' });
     }
+    checkSignal(signal);
     const response = await this.fetchImpl(`${status.supabase.url}${path}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         apikey: status.supabase.anonKey
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
+    checkSignal(signal);
     const data = await responseJson(response);
+    checkSignal(signal);
     if (!response.ok) {
       throw new CloudApiError(
         data.error_description || data.msg || data.message || data.error || 'Sign-in failed.',
@@ -457,8 +494,10 @@ export class CloudClient {
     return { updated: true, user: data };
   }
 
-  async refreshSession() {
-    if (this._refreshPromise) return this._refreshPromise;
+  async refreshSession({ signal } = {}) {
+    checkSignal(signal);
+    // Isolate caller signal from shared refresh promise: aborting caller B never cancels caller A.
+    if (this._refreshPromise) return raceWithSignal(this._refreshPromise, signal);
     const expectedVersion = this._sessionVersion;
     const expectedUserId = this._session?.user?.id ? String(this._session.user.id) : '';
     const expectedRefreshToken = this._session?.refreshToken || '';
@@ -487,13 +526,12 @@ export class CloudClient {
       return this._saveSession(next, { isTokenRefresh: true });
     })();
     this._refreshPromise = ownPromise;
-    try {
-      return await ownPromise;
-    } finally {
+    ownPromise.finally(() => {
       if (this._refreshPromise === ownPromise) {
         this._refreshPromise = null;
       }
-    }
+    }).catch(() => {});
+    return raceWithSignal(ownPromise, signal);
   }
 
   async handleAuthHash(hash) {
@@ -531,11 +569,12 @@ export class CloudClient {
     } catch (_) {}
   }
 
-  async _ensureFresh() {
+  async _ensureFresh({ signal } = {}) {
+    checkSignal(signal);
     const session = this._session;
     if (!session) return;
     if (session.provider === 'supabase' && session.expiresAt && session.expiresAt - this.now() < REFRESH_AHEAD_MS && session.refreshToken) {
-      await this.refreshSession();
+      await this.refreshSession({ signal });
       return;
     }
     if (session.provider !== 'supabase' && session.expiresAt && session.expiresAt <= this.now()) {
@@ -544,23 +583,63 @@ export class CloudClient {
     }
   }
 
-  async api(path, { method = 'GET', body, headers: extraHeaders = {}, _retried = false } = {}) {
-    await this._ensureFresh();
+  async api(path, { method = 'GET', body, headers: extraHeaders = {}, signal, onDispatch, _retried = false } = {}) {
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(String(method).toUpperCase());
+    checkSignal(signal, false);
+    await this._ensureFresh({ signal });
+    checkSignal(signal, false);
     const baseHeaders = body !== undefined ? { 'Content-Type': 'application/json' } : {};
     const headers = await this._authHeaders({ ...baseHeaders, ...extraHeaders });
-    const response = await this._fetch(path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body)
-    });
-    const data = await responseJson(response);
+    checkSignal(signal, false);
+    const serializedBody = body === undefined ? undefined : JSON.stringify(body);
+    checkSignal(signal);
+    let dispatched = false;
+    let response;
+    try {
+      if (isMutation) {
+        dispatched = true;
+        onDispatch?.();
+      }
+      response = await this._fetch(path, {
+        method,
+        headers,
+        body: serializedBody,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (err) {
+      if (signal?.aborted) throw createAbortCloudError(signal, dispatched);
+      if (dispatched && isMutation && err?.code !== 'E_INVALID_ARG') {
+        throw new CloudApiError(err?.message || 'Cloud mutation failed in transit.', {
+          code: err?.code || 'E_CLOUD',
+          outcomeUnknown: true,
+        });
+      }
+      throw err;
+    }
+    checkSignal(signal, dispatched);
+    let data;
+    try {
+      data = await responseJson(response);
+    } catch (err) {
+      if (signal?.aborted) throw createAbortCloudError(signal, dispatched);
+      if (dispatched) throw new CloudApiError('Cloud response interrupted.', { outcomeUnknown: true });
+      throw err;
+    }
+    checkSignal(signal, dispatched);
     if (response.status === 401 && !_retried && this._session?.provider === 'supabase' && this._session.refreshToken) {
       try {
-        await this.refreshSession();
-        return this.api(path, { method, body, headers: extraHeaders, _retried: true });
-      } catch (_) {
+        await this.refreshSession({ signal });
+        checkSignal(signal, false);
+        return this.api(path, { method, body, headers: extraHeaders, signal, onDispatch, _retried: true });
+      } catch (refreshErr) {
+        if (signal?.aborted || refreshErr?.code === 'E_CANCELLED' || refreshErr?.code === 'E_TIMEOUT') {
+          throw createAbortCloudError(signal, false);
+        }
         this.logout();
       }
+    }
+    if (dispatched && path.startsWith('/api/cloud/') && response.ok && data?.error && data?.success === undefined) {
+      throw new CloudApiError('Invalid Cloud response.', { outcomeUnknown: true });
     }
     if (!response.ok || data.success === false) {
       if (response.status === 401) this.logout();
@@ -584,8 +663,8 @@ export class CloudClient {
     );
   }
 
-  me() { return this.api('/api/cloud/me'); }
-  exportMyData() { return this.api('/api/cloud/me/export'); }
+  me(opts = {}) { return this.api('/api/cloud/me', opts); }
+  exportMyData(opts = {}) { return this.api('/api/cloud/me/export', opts); }
   async deleteMyAccount(confirm = 'DELETE') {
     const res = await this.api('/api/cloud/me/delete', { method: 'POST', body: { confirm } });
     this.logout({ remote: false });
@@ -605,18 +684,29 @@ export class CloudClient {
       body: '{}',
     })?.catch(() => null);
   }
-  aiChat(payload, { byokKey = '' } = {}) {
+  aiChat(payload, { byokKey = '', signal } = {}) {
     const headers = byokKey ? { 'X-AI-Provider-Key': String(byokKey).trim() } : {};
-    return this.api('/api/cloud/ai/chat', { method: 'POST', body: payload, headers });
+    return this.api('/api/cloud/ai/chat', { method: 'POST', body: payload, headers, signal });
   }
-  credits() { return this.api('/api/cloud/credits'); }
-  listProjects() { return this.api('/api/cloud/projects'); }
-  getProject(id) { return this.api(`/api/cloud/projects/${encodeURIComponent(id)}`); }
-  deleteProject(id) { return this.api(`/api/cloud/projects/${encodeURIComponent(id)}/delete`, { method: 'POST', body: {} }); }
-  saveProject(name, data, id = '') {
-    return this.api('/api/cloud/projects', { method: 'POST', body: { id: id || undefined, name, data } });
+  credits(opts = {}) { return this.api('/api/cloud/credits', opts); }
+  listProjects(opts = {}) { return this.api('/api/cloud/projects', opts); }
+  getProject(id, opts = {}) { return this.api(`/api/cloud/projects/${encodeURIComponent(id)}`, opts); }
+  deleteProject(id, opts = {}) { return this.api(`/api/cloud/projects/${encodeURIComponent(id)}/delete`, { method: 'POST', body: {}, signal: opts.signal, onDispatch: opts.onDispatch }); }
+  saveProject(name, data, id = '', opts = {}) {
+    if (opts.overwrite !== undefined && typeof opts.overwrite !== 'boolean') {
+      return Promise.reject(new CloudApiError('overwrite must be a boolean.', { code: 'E_INVALID_ARG', status: 400 }));
+    }
+    const maxBytes = Math.min(Number(opts.maxBytes || this._status?.limits?.maxProjectBytes) || MAX_PROJECT_BYTES_DEFAULT, MAX_PROJECT_BYTES_DEFAULT);
+    const serializedLen = new TextEncoder().encode(JSON.stringify(data ?? null)).byteLength;
+    if (serializedLen > maxBytes) {
+      return Promise.reject(new CloudApiError(`Project payload exceeds ${maxBytes} bytes.`, { code: 'E_TOO_LARGE', status: 413 }));
+    }
+    const body = { id: id || undefined, name, data };
+    if (opts.overwrite !== undefined) body.overwrite = opts.overwrite;
+    if (opts.expectedUpdatedAt) body.expectedUpdatedAt = String(opts.expectedUpdatedAt);
+    return this.api('/api/cloud/projects', { method: 'POST', body, signal: opts.signal, onDispatch: opts.onDispatch });
   }
-  listAssets() { return this.api('/api/cloud/assets'); }
+  listAssets(opts = {}) { return this.api('/api/cloud/assets', opts); }
   listCommunity({ category = 'all', q = '', limit = 48, offset = 0 } = {}) {
     const params = new URLSearchParams();
     if (category && category !== 'all') params.set('category', category);
@@ -627,7 +717,7 @@ export class CloudClient {
     return this.api(`/api/cloud/community${qs ? `?${qs}` : ''}`);
   }
   listPayments() { return this.api('/api/cloud/payments'); }
-  deleteAsset(id) { return this.api(`/api/cloud/assets/${encodeURIComponent(id)}/delete`, { method: 'POST', body: {} }); }
+  deleteAsset(id, opts = {}) { return this.api(`/api/cloud/assets/${encodeURIComponent(id)}/delete`, { method: 'POST', body: {}, signal: opts.signal, onDispatch: opts.onDispatch }); }
   checkout(plan, provider = 'sepay') {
     return this.api('/api/cloud/checkout', { method: 'POST', body: { plan, provider } });
   }
@@ -636,7 +726,15 @@ export class CloudClient {
     return this.api(`/api/cloud/payments/${encodeURIComponent(code)}/simulate`, { method: 'POST', body: {} });
   }
 
-  async uploadAsset(blobOrBytes, fileName = 'model.glb', metadata = {}) {
+  async uploadAsset(blobOrBytes, fileName = 'model.glb', metadata = {}, options = {}) {
+    const { signal, onDispatch } = options || {};
+    checkSignal(signal, false);
+    if (metadata && metadata.public !== undefined && typeof metadata.public !== 'boolean') {
+      throw new CloudApiError('metadata.public must be a boolean.', { code: 'E_INVALID_ARG', status: 400 });
+    }
+    const maxBytes = Math.min(Number(options?.maxBytes) || MAX_ASSET_BYTES_DEFAULT,
+      Number(this._status?.limits?.maxAssetBytes) || MAX_ASSET_BYTES_DEFAULT, MAX_ASSET_BYTES_DEFAULT);
+    if (blobOrBytes?.size > maxBytes) throw new CloudApiError('GLB exceeds upload budget.', { code: 'E_TOO_LARGE', status: 413 });
     let bytes;
     if (blobOrBytes instanceof Uint8Array) {
       bytes = blobOrBytes;
@@ -644,13 +742,22 @@ export class CloudClient {
       bytes = new Uint8Array(blobOrBytes);
     } else if (blobOrBytes && typeof blobOrBytes.arrayBuffer === 'function') {
       bytes = new Uint8Array(await blobOrBytes.arrayBuffer());
+      checkSignal(signal, false);
     } else {
       throw new CloudApiError('Invalid GLB data.', { code: 'E_INVALID_ARG' });
     }
+    if (!bytes.byteLength) {
+      throw new CloudApiError('GLB payload is empty.', { code: 'E_INVALID_ARG', status: 400 });
+    }
+    if (bytes.byteLength > maxBytes) {
+      throw new CloudApiError(`GLB exceeds maximum size (${maxBytes} bytes).`, { code: 'E_TOO_LARGE', status: 413 });
+    }
+    checkSignal(signal, false);
     const payload = {
       fileName,
       contentType: 'model/gltf-binary',
-      dataBase64: bytesToBase64(bytes)
+      dataBase64: bytesToBase64(bytes),
+      public: Boolean(metadata?.public === true),
     };
     if (metadata && typeof metadata === 'object') {
       if (metadata.title) payload.title = String(metadata.title);
@@ -659,11 +766,12 @@ export class CloudClient {
       if (metadata.description) payload.description = String(metadata.description);
       if (metadata.authorName) payload.authorName = String(metadata.authorName);
       if (metadata.thumbnailBase64) payload.thumbnailBase64 = String(metadata.thumbnailBase64);
-      if (typeof metadata.public === 'boolean') payload.public = metadata.public;
     }
     return this.api('/api/cloud/assets', {
       method: 'POST',
-      body: payload
+      body: payload,
+      signal,
+      onDispatch,
     });
   }
 

@@ -11,12 +11,10 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-
 import { ROOT, PYTHON_BIN } from './track4/test_helpers.mjs';
 import { launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
 import { bootRealWorkerDO } from './test_track41_do_integration.mjs';
 const TOKEN = 'tok_parity_e2e_415';
-
 async function getFreePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -27,7 +25,6 @@ async function getFreePort() {
     });
   });
 }
-
 class StdioMcpClient {
   constructor(proc) {
     this.proc = proc;
@@ -71,7 +68,6 @@ class StdioMcpClient {
     return this.request('tools/call', { name, arguments: args }, timeoutMs);
   }
 }
-
 let passed = 0;
 async function test(name, fn) {
   try {
@@ -83,17 +79,14 @@ async function test(name, fn) {
     process.exitCode = 1;
   }
 }
-
 const chromeBin = findChromeBinary();
 if (!chromeBin) {
   console.error('Chrome binary not found; cannot run Track 4.1.5 Chrome E2E parity');
   process.exit(1);
 }
-
 const httpPort = await getFreePort();
 const wsPort = await getFreePort();
 const baseUrl = `http://127.0.0.1:${httpPort}`;
-
 const srvProc = spawn(PYTHON_BIN, ['server.py', '--host', '127.0.0.1', '--port', String(httpPort), '--ws-port', String(wsPort)], {
   cwd: ROOT,
   env: { ...process.env, STUDIO_TOKEN: TOKEN, STUDIO_WS_ALLOWED_PORTS: String(httpPort) },
@@ -103,7 +96,6 @@ let mcpProc = null;
 let cdp = null;
 let edge = null;
 let slowUpstream = null;
-
 try {
   // Wait for server.py HTTP + WS
   for (let i = 0; i < 60; i += 1) {
@@ -149,7 +141,7 @@ try {
   });
   const pyMcp = new StdioMcpClient(mcpProc);
 
-  await test('Python MCP stdio <-> Edge Miniflare DO: exact 41 tools schema parity', async () => {
+  await test('Python MCP stdio <-> Edge Miniflare DO: exact 43 tools schema parity', async () => {
     const pyInit = await pyMcp.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -167,7 +159,7 @@ try {
 
     const pyNames = pyToolsRes.result.tools.map((t) => t.name).sort();
     const edgeNames = edgeToolsRes.result.tools.map((t) => t.name).sort();
-    assert.equal(pyNames.length, 41);
+    assert.equal(pyNames.length, 43);
     assert.deepEqual(pyNames, edgeNames);
   });
 
@@ -422,6 +414,14 @@ try {
         assert.equal(py.ok, true, JSON.stringify(py.error));
         assert.deepEqual(remote.data ?? remote, py.data);
         assert.ok(action === 'video_status' ? py.data.locked === false : py.data.presets.some(p => p.id === 'studio_product'));
+      }
+      for (const [tool,args] of [['studio_cloud_control',{action:'status'}],
+        ['studio_embed_share',{action:'validate_url',model_url:'/models/Bot_CC0.glb'}]]) {
+        const py = JSON.parse((await pyMcp.callTool(tool,args)).result.content[0].text);
+        const remote = JSON.parse((await edgeCall(args,tool)).content[0].text);
+        assert.equal(py.ok, true, JSON.stringify(py.error));
+        assert.deepEqual(remote.data ?? remote, py.data);
+        assert.ok(args.action === 'status' ? typeof py.data.enabled === 'boolean' : py.data.valid === true);
       }
       const valid = await edgeCall({ format: 'glb', compression: 'meshopt' });
       assert.notEqual(valid?.isError, true, valid?.content?.[0]?.text);

@@ -9,6 +9,8 @@ import path from 'node:path';
 import * as THREE from 'three';
 import { MeshoptDecoder } from 'meshoptimizer/decoder';
 import { StudioExporter } from '../js/exporters/export-import.js';
+import { CommandRegistry } from '../js/core/command-registry.js';
+import { registerCoreExporters } from '../js/exporters/export-pipeline.js';
 import { optimizeGlbWithTransform } from '../js/exporters/gltf-transform-pipeline.js';
 import { compressGlbBuffer } from '../js/exporters/glb-compressor.js';
 import { withGLTFLoader } from '../js/core/gltf-loader-factory.js';
@@ -79,39 +81,7 @@ function buildSkinnedMorphAnimatedScene(scene, sm) {
   return { rig, skinned, skeleton, clip };
 }
 
-async function withFileReaderStub(fn) {
-  const hadFR = Object.prototype.hasOwnProperty.call(globalThis, 'FileReader');
-  const prevFR = globalThis.FileReader;
-  if (typeof globalThis.FileReader !== 'function') {
-    globalThis.FileReader = class NodeFileReader {
-      readAsArrayBuffer(blob) {
-        blob.arrayBuffer().then((buf) => {
-          this.result = buf;
-          if (typeof this.onloadend === 'function') this.onloadend({ target: this });
-        }, (err) => {
-          this.error = err;
-          if (typeof this.onerror === 'function') this.onerror(err);
-        });
-      }
-      readAsDataURL(blob) {
-        blob.arrayBuffer().then((buf) => {
-          const b64 = Buffer.from(buf).toString('base64');
-          this.result = `data:${blob.type || 'application/octet-stream'};base64,${b64}`;
-          if (typeof this.onloadend === 'function') this.onloadend({ target: this });
-        }, (err) => {
-          this.error = err;
-          if (typeof this.onerror === 'function') this.onerror(err);
-        });
-      }
-    };
-  }
-  try {
-    return await fn();
-  } finally {
-    if (hadFR) globalThis.FileReader = prevFR;
-    else delete globalThis.FileReader;
-  }
-}
+import { withFileReaderStub } from './track4/test_helpers.mjs';
 
 await MeshoptDecoder.ready;
 
@@ -209,7 +179,10 @@ print(json.dumps({"msg": msg, "called": len(called)}))
     box.name = 'SourceBox';
     sm.addObject(box);
     const exporter = new StudioExporter({ scene, sceneManager: sm, engine });
+    const commandRegistry = new CommandRegistry({ sceneManager: sm });
+    registerCoreExporters(commandRegistry, { getExporter: () => exporter, getSceneManager: () => sm });
     app.exporter = exporter;
+    app.commandRegistry = commandRegistry;
     const agent = await createAgent(app);
     const exportRes = await agent.docs.get('export.glb');
     const exportDef = exportRes?.data || exportRes;
@@ -241,10 +214,14 @@ await runCase('4. Real meshopt GLB export + re-import preserves skinned mesh, bo
     const origChildrenCount = scene.children.length;
 
     const exporter = new StudioExporter({ scene, sceneManager: sm, engine });
+    const commandRegistry = new CommandRegistry({ sceneManager: sm });
+    registerCoreExporters(commandRegistry, { getExporter: () => exporter, getSceneManager: () => sm });
     app.exporter = exporter;
+    app.commandRegistry = commandRegistry;
     window.exporter = exporter;
+    window.commandRegistry = commandRegistry;
 
-    // 4a. AgentAPI export.glb with meshopt
+    // 4a. AgentAPI export.glb with meshopt (routed through CommandRegistry.runExporter)
     const agent = await createAgent(app);
     const agentRes = await agent.export.glb({ compression: 'meshopt', includeBase64: true });
     assert.equal(agentRes.ok, true, `agent.export.glb({compression:'meshopt'}) failed: ${agentRes.error?.code} ${agentRes.error?.message}`);

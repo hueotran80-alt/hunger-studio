@@ -15,9 +15,16 @@ import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutM
 import { buildMotionMcpCommand } from './mcp-motion-dispatch.js';
 import { buildDiagMcpCommand } from './mcp-diag-dispatch.js';
 import { buildVideoLookDevMcpCommand } from './mcp-video-dispatch.js';
+import { buildCloudExportMcpCommand } from './mcp-cloud-export-dispatch.js';
 import { buildStudioGenerateDisabledPayload } from '../js/ai/execution-policy.js';
 import { glbByteLength } from './glb-payload.js';
-import { assertExportActive, runExportStage, validateExportOptions } from '../js/exporters/export-lifecycle.js';
+import {
+  EXPORT_FORMAT_SPECS, MAX_EXPORT_BINARY_BYTES, MAX_EXPORT_TEXT_BYTES,
+  assertExportActive,
+  runExportStage,
+  validateExportArtifact,
+  validateExportOptions,
+} from '../js/exporters/export-lifecycle.js';
 import { createExecutionContext } from '../js/core/execution-lifecycle.js';
 import PBR_ARCHETYPES_CATALOG from '../.agents/skills/hunger-surface-pbr/references/pbr-archetypes.json' with { type: 'json' };
 
@@ -190,7 +197,7 @@ function resolveMaterialArchetype(archetypeId, finish, overrides) {
 }
 
 const EXPORT_TOOL = getToolContract('studio_export_model');
-const REST_EXPORT_KEYS = new Set(['webpQuality', 'maxTextureSize', 'timeoutMs', 'requestId']);
+const REST_EXPORT_KEYS = new Set(['webpQuality', 'maxTextureSize', 'meshoptLevel', 'lossyDataMaps', 'binary', 'timeoutMs', 'requestId']);
 
 function buildExportCommand(params, rest) {
   const props = EXPORT_TOOL.inputSchema.properties;
@@ -203,14 +210,23 @@ function buildExportCommand(params, rest) {
     throw new Error('Invalid save_path.');
   }
   if (('webpQuality' in params && 'webp_quality' in params)
-    || ('maxTextureSize' in params && 'max_texture_size' in params)) {
+    || ('maxTextureSize' in params && 'max_texture_size' in params)
+    || ('meshoptLevel' in params && 'meshopt_level' in params)
+    || ('lossyDataMaps' in params && 'lossy_data_maps' in params)) {
     throw new Error('Duplicate export option.');
   }
   const { format = props.format.default, compression = props.compression.default,
+    meshoptLevel = props.meshopt_level?.default ?? 'medium',
+    lossyDataMaps = props.lossy_data_maps?.default ?? false,
     webpQuality = props.webp_quality.default, maxTextureSize = props.max_texture_size.default,
+    meshopt_level: level = meshoptLevel, lossy_data_maps: lossy = lossyDataMaps,
     webp_quality: quality = webpQuality, max_texture_size: size = maxTextureSize,
-    timeoutMs = EXPORT_TOOL.timeout.defaultMs, requestId } = params;
-  const command = { action: 'export', format, compression, webpQuality: quality, maxTextureSize: size, timeoutMs };
+    binary, timeoutMs = EXPORT_TOOL.timeout.defaultMs, requestId } = params;
+  const command = {
+    action: 'export', format, compression, meshoptLevel: level, lossyDataMaps: lossy,
+    webpQuality: quality, maxTextureSize: size, timeoutMs,
+    ...(binary !== undefined ? { binary } : {}),
+  };
   validateExportOptions(command);
   if (timeoutMs !== resolveToolTimeoutMs(EXPORT_TOOL.name, timeoutMs)) throw new Error('Invalid timeoutMs.');
   if (requestId !== undefined) {
@@ -289,18 +305,44 @@ async function dispatchExport(request, env, sessionId, token, args, respond, wor
         const raw = data?.error?.code ?? data?.code;
         const code = typeof raw === 'string' && /^E_[A-Z][A-Z0-9_]{0,47}$/.test(raw)
           ? raw : status === 504 ? 'E_TIMEOUT' : 'E_EXPORT';
-        return fail(status >= 400 ? status : 500, code, `Model export failed (${code}).`);
+        const outUnknown = data?.error?.outcomeUnknown === true;
+        return respond(status >= 400 ? status : 500, {
+          success: false, ok: false, error: { code, message: `Model export failed (${code}).`, hint: '', toolId: null, ...(outUnknown ? { outcomeUnknown: true } : {}) },
+        });
       }
+      const expectBase64 = Boolean(EXPORT_FORMAT_SPECS[command.format]?.binary);
       if ((data.format !== undefined && data.format !== command.format)
-        || typeof data.content !== 'string' || !data.content || data.isBase64 !== (command.format === 'glb')) {
+        || typeof data.content !== 'string' || !data.content || data.isBase64 !== expectBase64) {
         return fail(502, 'E_EXPORT', 'Invalid export payload.');
       }
+      const limit = data.isBase64 ? 4 * Math.ceil(MAX_EXPORT_BINARY_BYTES / 3) : MAX_EXPORT_TEXT_BYTES;
+      if (data.content.length > limit) return fail(413, 'E_TOO_LARGE', 'Export exceeds transport budget.');
       let byteLength;
       if (data.isBase64) {
-        try { byteLength = glbByteLength(data.content, data.compressionStats); }
-        catch { byteLength = 0; }
+        if (command.format === 'glb') {
+          try { byteLength = glbByteLength(data.content, data.compressionStats); }
+          catch { byteLength = 0; }
+          assertExportActive(ctx);
+          if (!byteLength) return fail(502, 'E_EXPORT', 'Invalid GLB payload.');
+        } else {
+          try {
+            const bin = atob(data.content);
+            const rawBytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) rawBytes[i] = bin.charCodeAt(i);
+            byteLength = validateExportArtifact(command.format, rawBytes, data.compressionStats).byteLength;
+          } catch {
+            return fail(502, 'E_EXPORT', `Invalid ${command.format.toUpperCase()} payload.`);
+          }
+          assertExportActive(ctx);
+        }
+      } else {
+        try {
+          byteLength = validateExportArtifact(command.format, data.content, data.compressionStats).byteLength;
+          if (byteLength > MAX_EXPORT_TEXT_BYTES) return fail(413, 'E_TOO_LARGE', 'Export exceeds transport budget.');
+        } catch {
+          return fail(502, 'E_EXPORT', `Invalid ${command.format.toUpperCase()} payload.`);
+        }
         assertExportActive(ctx);
-        if (!byteLength) return fail(502, 'E_EXPORT', 'Invalid GLB payload.');
       }
       // Formatting and JSON serialization can be sizeable synchronous stages.
       // Do not publish a body constructed after the original deadline.
@@ -1031,6 +1073,11 @@ export async function handleMcpEndpoint(request, env, url, worker) {
       }
       case 'studio_video_lookdev': {
         commandPayload = buildVideoLookDevMcpCommand(toolName, args);
+        break;
+      }
+      case 'studio_cloud_control':
+      case 'studio_embed_share': {
+        commandPayload = buildCloudExportMcpCommand(toolName, args);
         break;
       }
       case 'studio_preferences': {

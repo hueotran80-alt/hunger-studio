@@ -9,6 +9,7 @@ import modelingSculptAnimCatalog from './catalog/modeling-sculpt-anim.json' with
 import timelineRigPhysicsCatalog from './catalog/timeline-rig-physics.json' with { type: 'json' };
 import diagnosticsCatalog from './catalog/diagnostics.json' with { type: 'json' };
 import videoLookdevCatalog from './catalog/video-lookdev.json' with { type: 'json' };
+import cloudExportCatalog from './catalog/cloud-export.json' with { type: 'json' };
 import agentPoliciesCatalog from './catalog/agent-policies.json' with { type: 'json' };
 
 export const ALLOWED_TX_MODES = Object.freeze(['none', 'shallow', 'deep', 'delta', 'staged', 'external', 'dynamic']);
@@ -61,6 +62,7 @@ const ALL_RAW_ENTRIES = [
   ...timelineRigPhysicsCatalog,
   ...diagnosticsCatalog,
   ...videoLookdevCatalog,
+  ...cloudExportCatalog,
 ];
 validateCatalogEntries(ALL_RAW_ENTRIES);
 

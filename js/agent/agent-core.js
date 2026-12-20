@@ -13,28 +13,46 @@ export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
   'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT', 'E_HISTORY_DRIFT',
+  'E_CONFLICT', 'E_CLOUD',
   'E_VIDEO_OP', 'E_LOOKDEV_OP', 'E_DIAG_OP', 'E_LOD_OP', 'E_COLLECTION_OP',
   'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP',
   'E_TIMELINE_OP', 'E_RIG_OP', 'E_PHYSICS_OP'
 ]);
 
 export class AgentError extends Error {
-  constructor(code, message, hint = '', toolId = null) {
+  constructor(code, message, hint = '', toolId = null, extra = null) {
     super(message);
     this.name = 'AgentError';
     this.code = ERROR_CODES.includes(code) ? code : 'E_INVALID_ARG';
     this.hint = hint || '';
     this.toolId = toolId;
+    if (extra && typeof extra === 'object' && extra.outcomeUnknown === true) {
+      this.outcomeUnknown = true;
+    }
   }
 }
 
 export const ok = (data) => ({ ok: true, data: data === undefined ? null : data });
-export const fail = (code, message, hint = '', toolId = null) =>
-  ({ ok: false, error: { code, message, hint: hint || '', toolId: toolId || null } });
+export const fail = (code, message, hint = '', toolId = null, extra = null) => ({
+  ok: false,
+  error: {
+    code,
+    message,
+    hint: hint || '',
+    toolId: toolId || null,
+    ...(extra?.outcomeUnknown === true ? { outcomeUnknown: true } : {}),
+  },
+});
 
 export function toErrorObject(e, toolId) {
   if (e instanceof AgentError) {
-    return { code: e.code, message: e.message, hint: e.hint, toolId: e.toolId || toolId || null };
+    return {
+      code: e.code,
+      message: e.message,
+      hint: e.hint,
+      toolId: e.toolId || toolId || null,
+      ...(e.outcomeUnknown === true ? { outcomeUnknown: true } : {}),
+    };
   }
   const message = e?.message || String(e);
   let code = 'E_INVALID_ARG';
@@ -46,7 +64,13 @@ export function toErrorObject(e, toolId) {
     code = 'E_NOT_FOUND';
     hint = 'Use agent.scene.find({...}) or agent.scene.tree() to get a valid agentId first.';
   }
-  return { code, message, hint, toolId: toolId || null };
+  return {
+    code,
+    message,
+    hint,
+    toolId: toolId || null,
+    ...(e?.outcomeUnknown === true ? { outcomeUnknown: true } : {}),
+  };
 }
 
 export const assertArg = (cond, message, hint, toolId) => {

@@ -287,3 +287,37 @@ export async function optionalImport(relPathFromTrack4) {
   }
   return { missing: false, mod: await import(pathToFileURL(targetPath).href) };
 }
+
+export async function withFileReaderStub(fn) {
+  const hadFR = Object.prototype.hasOwnProperty.call(globalThis, 'FileReader');
+  const prevFR = globalThis.FileReader;
+  if (typeof globalThis.FileReader !== 'function') {
+    globalThis.FileReader = class NodeFileReader {
+      readAsArrayBuffer(blob) {
+        blob.arrayBuffer().then((buf) => {
+          this.result = buf;
+          if (typeof this.onloadend === 'function') this.onloadend({ target: this });
+        }, (err) => {
+          this.error = err;
+          if (typeof this.onerror === 'function') this.onerror(err);
+        });
+      }
+      readAsDataURL(blob) {
+        blob.arrayBuffer().then((buf) => {
+          const b64 = Buffer.from(buf).toString('base64');
+          this.result = `data:${blob.type || 'application/octet-stream'};base64,${b64}`;
+          if (typeof this.onloadend === 'function') this.onloadend({ target: this });
+        }, (err) => {
+          this.error = err;
+          if (typeof this.onerror === 'function') this.onerror(err);
+        });
+      }
+    };
+  }
+  try {
+    return await fn();
+  } finally {
+    if (hadFR) globalThis.FileReader = prevFR;
+    else delete globalThis.FileReader;
+  }
+}

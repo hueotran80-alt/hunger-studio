@@ -1429,8 +1429,12 @@ export class CloudPanel {
     this._setStatus('Saving project…');
     const json = this.app.exporter.exportProjectJSON({ download: false });
     const data = JSON.parse(json);
-    const result = await this.client.saveProject(name, data, forceNew ? '' : this.currentProjectId);
+    const id = forceNew ? '' : this.currentProjectId;
+    const result = await this.client.saveProject(name, data, id, id ? {
+      overwrite: true, expectedUpdatedAt: this.currentProjectRevision,
+    } : {});
     this.currentProjectId = result.project.id;
+    this.currentProjectRevision = result.project.updatedAt;
     const msg = this.status?.freeMode
       ? `Saved private project "${result.project.name}" to Supabase.`
       : `Saved "${result.project.name}" · ${result.project.credits} credits remaining.`;
@@ -1443,6 +1447,7 @@ export class CloudPanel {
     const result = await this.client.getProject(projectId);
     await this.app.exporter.importProjectJSON(result.project.data);
     this.currentProjectId = result.project.id;
+    this.currentProjectRevision = result.project.updatedAt;
     this._els.projectName.value = result.project.name;
     this._toast(`Opened "${result.project.name}".`);
     this.close();

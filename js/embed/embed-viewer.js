@@ -613,7 +613,7 @@ export class EmbedViewer {
     const data = event && event.data;
     if (!data || data.type !== 'studio-embed') return;
     if (event.source && event.source !== window.parent && event.source !== window) return;
-    if (this.allowedOrigin && event.origin && event.origin !== this.allowedOrigin) return;
+    if (this.allowedOrigin && event.origin !== this.allowedOrigin) return;
     const action = String(data.action || '').toLowerCase();
     let handled = true;
     if (action === 'play') this.play();

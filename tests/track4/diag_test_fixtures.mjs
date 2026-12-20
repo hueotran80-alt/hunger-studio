@@ -23,7 +23,7 @@ export async function setupAgentWithRegistry(app, realSm, createAgentFn) {
   const agent = await createAgentFn(app);
   const registry = new CommandRegistry({ sceneManager: realSm, txManager: agent._tx, agent });
   const count = await syncAgentToolsToRegistry({ commandRegistry: registry, sceneManager: realSm, agent });
-  assert.equal(count, 243, `Expected 243 synced tools, got ${count}`);
+  assert.equal(count, 256, `Expected 256 synced tools, got ${count}`);
   return { agent, registry };
 }
 

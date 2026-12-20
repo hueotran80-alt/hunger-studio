@@ -46,9 +46,15 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+export function isPrivateCloudDownloadPath(pathname = '') {
+  return /^\/api\/cloud\/assets\/[^/]+\/download(?:\/|$)/i.test(String(pathname || ''));
+}
+
 /**
- * Normalizes a user-supplied model URL. Allows http(s), blob and same-origin
- * relative paths; rejects script-capable schemes.
+ * Normalizes a user-supplied model URL. Always rejects script-capable schemes
+ * and URLs with userinfo (`user:pass@host`). Viewer calls default to allowing
+ * http(s), blob and relative paths; Agent/MCP embed builders pass strict flags
+ * (`allowBlob: false, allowExternal: false, baseOrigin, trustedOrigins`).
  * @param {string|null|undefined} value
  * @returns {string|null}
  */
@@ -57,24 +63,58 @@ export function sanitizeModelUrl(value, options = {}) {
   const raw = value.trim();
   if (!raw || raw.length > MAX_SRC_LENGTH) return null;
   if (/[\u0000-\u001f\u007f]/.test(raw)) return null;
-  // Block protocol-relative URLs (//host/...) to prevent scheme confusion & external origin leaks
-  if (raw.startsWith('//')) return null;
+  // Block protocol-relative URLs (//host/...) and backslash confusion
+  if (raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('\\')) return null;
 
   const lower = raw.toLowerCase();
   if (lower.startsWith('javascript:') || lower.startsWith('vbscript:') || lower.startsWith('data:text/html')) {
     return null;
   }
+  const allowBlob = options.allowBlob !== false;
+  const allowExternal = options.allowExternal !== false;
+  const blockPrivateEndpoint = options.blockPrivateEndpoint === true;
+  const baseOrigin = typeof options.baseOrigin === 'string' ? options.baseOrigin.trim() : '';
+  const trustedOrigins = Array.isArray(options.trustedOrigins)
+    ? options.trustedOrigins.map((o) => sanitizeAllowedOrigin(o)).filter(Boolean)
+    : [];
   const pageProtocol = options.pageProtocol ?? (typeof globalThis !== 'undefined' ? globalThis.location?.protocol : undefined);
+
+  const checkParsed = (parsed) => {
+    if (parsed.username || parsed.password) return null;
+    if (!['http:', 'https:', 'blob:'].includes(parsed.protocol)) return null;
+    if (parsed.protocol === 'blob:' && !allowBlob) return null;
+    if (pageProtocol === 'https:' && parsed.protocol === 'http:') return null;
+    if (blockPrivateEndpoint && isPrivateCloudDownloadPath(parsed.pathname)) return null;
+    if (!allowExternal && parsed.protocol !== 'blob:') {
+      const originSet = new Set(trustedOrigins);
+      if (baseOrigin) {
+        const safeBase = sanitizeAllowedOrigin(baseOrigin);
+        if (safeBase) originSet.add(safeBase);
+      }
+      if (!originSet.size || !originSet.has(parsed.origin)) return null;
+      const isLoopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+      if (parsed.protocol !== 'https:' && !isLoopback && (!baseOrigin || parsed.origin !== sanitizeAllowedOrigin(baseOrigin))) {
+        return null;
+      }
+    }
+    return parsed.href;
+  };
+
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
     try {
-      const parsed = new URL(raw);
-      if (!['http:', 'https:', 'blob:'].includes(parsed.protocol)) return null;
-      if (pageProtocol === 'https:' && parsed.protocol === 'http:') return null;
-      return parsed.href;
+      return checkParsed(new URL(raw));
     } catch (_) {
       return null;
     }
   }
+  if (baseOrigin && !allowExternal) {
+    try {
+      return checkParsed(new URL(raw, baseOrigin));
+    } catch (_) {
+      return null;
+    }
+  }
+  if (blockPrivateEndpoint && isPrivateCloudDownloadPath(raw.split(/[?#]/)[0])) return null;
   return raw;
 }
 
@@ -302,12 +342,16 @@ export function serializeEmbedOptions(options = {}) {
  * @param {string} modelUrl http(s) URL of the .glb
  * @param {Partial<typeof DEFAULT_OPTIONS>} [options]
  */
-export function buildHostedEmbedUrl(baseUrl, modelUrl, options) {
-  const safeModel = sanitizeModelUrl(modelUrl);
+export function buildHostedEmbedUrl(baseUrl, modelUrl, options, securityOptions = {}) {
+  let url;
+  try { url = new URL(baseUrl); } catch { throw new Error('Invalid embed base URL'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('Embed base URL must be http(s) without credentials');
+  }
+  const safeModel = sanitizeModelUrl(modelUrl, securityOptions);
   if (!safeModel || !/^https?:/i.test(safeModel)) {
     throw new Error('Model URL must be http(s)');
   }
-  const url = new URL(baseUrl);
   url.hash = '';
   url.search = '';
   url.searchParams.set('glb', safeModel);

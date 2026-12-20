@@ -652,6 +652,7 @@ export class StudioExporter {
    * @returns {string} The OBJ formatted text
    */
   exportOBJ(target = null, options = {}) {
+    assertExportActive(options);
     const {
       filename = 'blender_scene.obj',
       download = true,
@@ -826,6 +827,7 @@ export class StudioExporter {
    * @returns {ArrayBuffer|string}
    */
   exportSTL(target = null, options = {}) {
+    assertExportActive(options);
     const {
       binary = true,
       filename = 'blender_print.stl',
@@ -1405,6 +1407,7 @@ export class StudioExporter {
    * deduplicated binary `blobs/<ref>` files via fflate) for large scenes.
    */
   async exportProjectPackage(options = {}) {
+    assertExportActive(options);
     const {
       filename = 'blender_project.wbs',
       download = true,
@@ -1412,10 +1415,12 @@ export class StudioExporter {
     } = options;
 
     const projectData = this.exportProjectData(options);
+    assertExportActive(options);
     const packagedBlobs = new Map();
     const { manifest } = await dehydrateProjectBlobs(
       projectData,
       async (bytes) => {
+        assertExportActive(options);
         const ref = await computeBlobRef(bytes);
         if (!packagedBlobs.has(ref)) {
           packagedBlobs.set(ref, bytes);
@@ -1424,6 +1429,7 @@ export class StudioExporter {
       },
       { minBytes: minBlobBytes }
     );
+    assertExportActive(options);
     manifest.meta.packaging = 'wbs-zip-v1';
 
     const archive = {
@@ -3177,6 +3183,7 @@ export class StudioExporter {
    * Export scene or target object (meshes, materials, skins, blendshapes & clips) as Binary FBX 7.4 (or ASCII with format:'ascii').
    */
   exportFBX(target = null, options = {}) {
+    assertExportActive(options);
     const filename = options.filename || 'blender_export.fbx';
     const download = options.download !== false;
     const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
@@ -3216,14 +3223,17 @@ export class StudioExporter {
    * Export scene or target object to Apple AR Quick Look `.usdz` (64-byte aligned ZIP + USDA).
    */
   async exportUSDZ(target = null, options = {}) {
+    assertExportActive(options);
     const filename = options.filename || 'blender_export.usdz';
     const download = options.download !== false;
     const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
 
     const { USDZExporter } = await import('./usdz-exporter.js');
+    assertExportActive(options);
     return await this._withExportableSceneAsync(exportTarget, 'usdz', async () => {
       const exporter = new USDZExporter();
       const res = await exporter.parseAsync(exportTarget, options);
+      assertExportActive(options);
       const blob = new Blob([res.bytes], { type: 'model/vnd.usdz+zip' });
       if (download) this.triggerDownload(blob, filename);
       if (!options.quiet) {
@@ -3237,6 +3247,7 @@ export class StudioExporter {
    * Export scene or target object to 3MF (`.3mf`) for 3D printing slicers.
    */
   export3MF(target = null, options = {}) {
+    assertExportActive(options);
     const filename = options.filename || 'blender_export.3mf';
     const download = options.download !== false;
     const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
@@ -3611,15 +3622,19 @@ export class StudioExporter {
    * Export B-Rep solid (from OCCT metadata or parametric primitive) to STEP AP214/AP203 text.
    */
   async exportCADStep(target = null, options = {}) {
+    assertExportActive(options);
     const active = target || this._sceneManager?.getActiveObject?.() || null;
     let targetMesh = active?.isMesh ? active : null;
     if (!targetMesh && active?.traverse) {
       active.traverse((o) => { if (!targetMesh && o.isMesh) targetMesh = o; });
     }
     const { stepPayload } = await import('./cad-step.js');
+    assertExportActive(options);
     const payload = stepPayload(targetMesh, options);
     const { exportCadToStep } = await import('../core/cad-occt-client.js');
+    assertExportActive(options);
     const stepText = await exportCadToStep(payload, { signal: options.signal });
+    assertExportActive(options);
     const baseName = (targetMesh?.name || options.filename || 'cad_part').replace(/\.[^/.]+$/, '');
     if (options.download !== false && typeof Blob !== 'undefined') {
       this.triggerDownload(new Blob([stepText], { type: 'application/step;charset=utf-8' }), `${baseName}.step`);
