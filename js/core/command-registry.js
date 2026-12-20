@@ -222,16 +222,7 @@ export class CommandRegistry {
           sceneEpoch: ctx?.sceneEpoch ?? this.sceneManager?._sceneEpoch,
           workerCapabilities: { transferable: true, typedArrays: true },
         };
-        const sameOwnerNested = Boolean(!tool.readOnly && root && root.ownerToken && root.ownerToken === execCtx.ownerToken);
-        const prevScopedOwner = this.txManager ? this.txManager._scopedOwnerToken : null;
-        if (sameOwnerNested && this.txManager) this.txManager._scopedOwnerToken = execCtx.ownerToken;
-        try {
-          result = await runWithReadOnlyGuard(tool, this.sceneManager, () => tool.handler(args, execCtx));
-        } finally {
-          if (sameOwnerNested && this.txManager && this.txManager._scopedOwnerToken === execCtx.ownerToken) {
-            this.txManager._scopedOwnerToken = prevScopedOwner || null;
-          }
-        }
+        result = await runWithReadOnlyGuard(tool, this.sceneManager, () => tool.handler(args, execCtx));
       } else {
         result = await tool.handler(args, ctx);
       }

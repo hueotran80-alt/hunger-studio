@@ -17,7 +17,7 @@ import {
 export { createConfirmedDestructiveHandler, uninstallToolCalling };
 
 function getSceneManager(commandRegistry, agent) {
-  return commandRegistry?.sceneManager || agent?._tx?.sm || null;
+  return commandRegistry?.sceneManager || agent?._tx?.ctx?.sceneManager || null;
 }
 
 function getSceneUndoDepth(commandRegistry, agent) {
@@ -25,23 +25,51 @@ function getSceneUndoDepth(commandRegistry, agent) {
   return Array.isArray(sm?.undoStack) ? sm.undoStack.length : null;
 }
 
-function verifyUndoStackMatchesTrace(sm, trace, stepsToUndo) {
-  if (!sm || !Array.isArray(sm.undoStack)) return { ok: true };
-  const stack = sm.undoStack;
-  if (stack.length < stepsToUndo) {
-    return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Ngăn xếp Undo không còn đủ các bước của lượt Agent gần nhất.' };
+function extractExpectedTxIds(trace) {
+  if (!Array.isArray(trace?.committedTxIds) || trace.committedTxIds.length === 0) {
+    return {
+      ok: false,
+      code: 'E_NOTHING_TO_UNDO',
+      error: 'Lượt Agent gần nhất không có transaction được chứng thực để hoàn tác.',
+      txIds: [],
+    };
   }
-  const expectedTxIds = Array.isArray(trace?.committedTxIds) ? trace.committedTxIds.map(String) : [];
-  if (expectedTxIds.length > 0) {
-    if (expectedTxIds.length !== stepsToUndo) {
-      return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Số bước Undo không khớp với danh sách transaction của lượt Agent.' };
+  const txIds = [];
+  const seen = new Set();
+  for (const raw of trace.committedTxIds) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id || seen.has(id)) {
+      return {
+        ok: false,
+        code: 'E_HISTORY_DRIFT',
+        error: 'Danh sách transaction của lượt Agent không hợp lệ hoặc bị trùng lặp.',
+        txIds: [],
+      };
     }
-    const tail = stack.slice(stack.length - stepsToUndo);
-    for (let i = 0; i < expectedTxIds.length; i += 1) {
-      const cmd = tail[i];
-      if (!cmd || cmd.isAgentCommand !== true || String(cmd.txId || '') !== expectedTxIds[i]) {
-        return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Lịch sử Undo không còn khớp với lượt Agent (người dùng đã chỉnh sửa hoặc hoàn tác thủ công).' };
-      }
+    seen.add(id);
+    txIds.push(id);
+  }
+  return { ok: true, txIds };
+}
+
+function verifyUndoStackMatchesTrace(sm, trace, stepsToUndo) {
+  if (!sm || !Array.isArray(sm.undoStack)) {
+    return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Không thể xác minh quyền sở hữu lịch sử Undo vì thiếu SceneManager.undoStack.' };
+  }
+  const expected = extractExpectedTxIds(trace);
+  if (!expected.ok) {
+    return { ok: false, code: 'E_HISTORY_DRIFT', error: expected.error };
+  }
+  const expectedTxIds = expected.txIds;
+  const stack = sm.undoStack;
+  if (expectedTxIds.length !== stepsToUndo || stack.length < stepsToUndo) {
+    return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Ngăn xếp Undo không còn khớp đủ các bước transaction của lượt Agent gần nhất.' };
+  }
+  const tail = stack.slice(stack.length - stepsToUndo);
+  for (let i = 0; i < expectedTxIds.length; i += 1) {
+    const cmd = tail[i];
+    if (!cmd || cmd.isAgentCommand !== true || String(cmd.txId || '').trim() !== expectedTxIds[i]) {
+      return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Lịch sử Undo không còn khớp với lượt Agent (người dùng đã chỉnh sửa hoặc hoàn tác thủ công).' };
     }
   }
   return { ok: true };
@@ -49,7 +77,7 @@ function verifyUndoStackMatchesTrace(sm, trace, stepsToUndo) {
 
 /**
  * Reverts every scene mutation committed by a single completed Agent turn,
- * strictly via CommandRegistry.invokeTool('undo', ...) (or fallback agent.undo).
+ * strictly via CommandRegistry.invokeTool('undo', ...).
  * Fails closed when read-only, when generating, when nothing was committed,
  * or when undoStack tail identity no longer matches the recorded turn's committedTxIds.
  */
@@ -73,13 +101,12 @@ export async function undoAgentTurnTrace({
 
   const sm = getSceneManager(commandRegistry, agent);
   const currentDepth = getSceneUndoDepth(commandRegistry, agent);
-  const stepsToUndo = Array.isArray(trace.committedTxIds) && trace.committedTxIds.length > 0
-    ? trace.committedTxIds.length
-    : (Number.isInteger(trace.undoSteps) && trace.undoSteps > 0 ? trace.undoSteps : 0);
-
-  if (stepsToUndo <= 0) {
-    return { ok: false, code: 'E_NOTHING_TO_UNDO', error: 'Lượt Agent gần nhất không tạo thay đổi cảnh nào.', undoneSteps: 0 };
+  const expected = extractExpectedTxIds(trace);
+  if (!expected.ok) {
+    return { ok: false, code: expected.code, error: expected.error, undoneSteps: 0 };
   }
+  const stepsToUndo = expected.txIds.length;
+
   if (Number.isInteger(currentDepth) && Number.isInteger(trace.undoDepthBefore)) {
     if (currentDepth <= trace.undoDepthBefore) {
       return { ok: false, code: 'E_NOTHING_TO_UNDO', error: 'Các thay đổi của lượt Agent đã được hoàn tác trước đó.', undoneSteps: 0 };
@@ -95,22 +122,37 @@ export async function undoAgentTurnTrace({
 
   let undoneSteps = 0;
   for (let i = 0; i < stepsToUndo; i += 1) {
+    if (i > 0) {
+      const expectedTxId = expected.txIds[stepsToUndo - 1 - i];
+      const liveSm = getSceneManager(commandRegistry, agent);
+      const liveStack = Array.isArray(liveSm?.undoStack) ? liveSm.undoStack : null;
+      const liveTop = liveStack && liveStack.length > 0 ? liveStack[liveStack.length - 1] : null;
+      if (!liveStack || !liveTop || liveTop.isAgentCommand !== true || String(liveTop.txId || '').trim() !== expectedTxId
+          || (Number.isInteger(trace.undoDepthAfter) && liveStack.length !== trace.undoDepthAfter - i)) {
+        return {
+          ok: false,
+          code: 'E_HISTORY_DRIFT',
+          error: 'Lịch sử Undo thay đổi giữa chừng; đã dừng hoàn tác để tránh xóa nhầm thao tác người dùng.',
+          undoneSteps,
+        };
+      }
+    }
     let res;
     if (commandRegistry && typeof commandRegistry.invokeTool === 'function' && commandRegistry.getTool?.('undo')) {
       res = await commandRegistry.invokeTool('undo', [], {
         enforcePolicy: true,
         caller: 'copilot_agent',
+        expectedUndoTxId: expected.txIds[stepsToUndo - 1 - i],
         ownerToken: Symbol(`agent:turn_undo:${i}`),
         readOnly: false,
       });
     } else if (agent && typeof agent._invokeWithContext === 'function') {
       res = await agent._invokeWithContext('undo', [], {
         toolId: 'undo',
+        expectedUndoTxId: expected.txIds[stepsToUndo - 1 - i],
         ownerToken: Symbol(`agent:turn_undo:${i}`),
         readOnly: false,
       });
-    } else if (typeof agent?.undo === 'function') {
-      res = await agent.undo();
     } else {
       return { ok: false, code: 'E_NOT_IMPLEMENTED', error: 'Không tìm thấy công cụ undo trên CommandRegistry/Agent.', undoneSteps };
     }

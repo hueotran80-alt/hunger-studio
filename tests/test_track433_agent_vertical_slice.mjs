@@ -277,7 +277,15 @@ export function createTrack433Probes(deps = {}) {
               // Verify stack-identity check: even with a non-null trace matching exact depth,
               // manual user edits replacing agent txIds must fail closed with E_HISTORY_DRIFT
               copilot._lastAgentTurnTrace = out.turnTrace;
+              const originalInvoke = host.commandRegistry.invokeTool;
+              let dispatched = false;
+              host.commandRegistry.invokeTool = function (...args) {
+                dispatched = true;
+                return originalInvoke.apply(this, args);
+              };
               const driftUndo = await copilot.undoLastAgentTurn();
+              host.commandRegistry.invokeTool = originalInvoke;
+              assert.equal(dispatched, false, 'Mismatched undoStack txIds must fail closed before dispatch');
               assert.equal(driftUndo.ok, false, 'Mismatched undoStack txIds must fail closed');
               assert.equal(driftUndo.code, 'E_HISTORY_DRIFT', `Stack identity mismatch must return E_HISTORY_DRIFT, got: ${JSON.stringify(driftUndo)}`);
               assert.equal(host.sm.undoStack.length, undoBeforeTurn + 3, 'E_HISTORY_DRIFT must leave user undoStack untouched');

@@ -12,7 +12,7 @@ import { getPaintLayerStack, ensurePaintLayerStack } from '../core/paint-layers.
 export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
-  'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT',
+  'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT', 'E_HISTORY_DRIFT',
   'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP',
   'E_TIMELINE_OP', 'E_RIG_OP', 'E_PHYSICS_OP'
 ]);
@@ -1467,11 +1467,16 @@ export class TxManager {
     return [...this.history, ...open];
   }
 
-  undo() {
+  undo(expectedTxId) {
     if (this.open) throw new AgentError('E_TX_CONFLICT', 'Cannot undo while a transaction is open', 'Commit or roll back the open transaction first.', 'undo');
     const sm = this.ctx.sceneManager;
     if (!sm.canUndo()) throw new AgentError('E_NOT_FOUND', 'Nothing to undo', 'Undo stack is empty.', 'undo');
-    const desc = sm.undoStack[sm.undoStack.length - 1]?.description || null;
+    // Registry policy checks can yield. Validate the live command at the point of undo.
+    const top = sm.undoStack.at(-1);
+    if (expectedTxId !== undefined && (!top?.isAgentCommand || top.txId !== expectedTxId)) {
+      throw new AgentError('E_HISTORY_DRIFT', 'The next undo command no longer belongs to this turn.', '', 'undo');
+    }
+    const desc = top?.description || null;
     this._origUndo();
     return { undone: desc, canUndo: sm.canUndo(), canRedo: sm.canRedo() };
   }

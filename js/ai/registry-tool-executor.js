@@ -10,6 +10,12 @@ import {
   resolveCopilotExecutionPolicy,
   isToolAllowedUnderPolicy,
 } from './execution-policy.js';
+import {
+  clampTimeoutMs,
+  createExecutionContext,
+  MAX_TOOL_TIMEOUT_MS,
+} from '../core/execution-lifecycle.js';
+import { createMutationGuard } from '../core/mutation-guard.js';
 
 const DEFAULT_MAX_ARGS_BYTES = 200_000;
 const DESTRUCTIVE_TOOLS = Object.freeze(['scene.delete', 'scene.clear', 'assets.delete', 'history.clear']);
@@ -142,34 +148,84 @@ export function createRegistryToolExecutor({
     const callTimeoutMs = Number.isFinite(regTool?.timeoutMs)
       ? Math.min(resolvedTimeout, regTool.timeoutMs)
       : resolvedTimeout;
+    const effectiveTimeoutMs = clampTimeoutMs(
+      Number.isFinite(callTimeoutMs) ? Math.max(1, callTimeoutMs) : 20000,
+      { minMs: 1, maxMs: MAX_TOOL_TIMEOUT_MS },
+    );
 
-    let timer = null;
+    let mutationGuard = null;
+    const toolExecCtx = createExecutionContext({
+      timeoutMs: effectiveTimeoutMs,
+      signal,
+      caller: 'copilot_agent',
+      txMode: regTool?.txMode || 'shallow',
+      confirmed: destructive ? userApproved : false,
+      onCancel: (reason) => {
+        mutationGuard?.revoke(reason || 'cancelled');
+      },
+    });
+    mutationGuard = createMutationGuard({
+      txManager: commandRegistry?.txManager || agent?._tx || null,
+      signal: toolExecCtx.signal,
+      label: toolId,
+      txMode: regTool?.txMode || 'shallow',
+    });
+
+    let onToolAbort = null;
+    let abortDrainTimer = null;
     try {
-      const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error('timeout'), { code: 'E_TIMEOUT' })), callTimeoutMs);
+      const cancelPromise = new Promise((_, reject) => {
+        onToolAbort = () => {
+          const reason = toolExecCtx.signal.reason;
+          mutationGuard.revoke(reason || 'timeout');
+          if (signal?.aborted) {
+            // Allow an already-committing tool to unwind briefly and report committedTxId
+            // while toolExecCtx.signal and mutationGuard remain revoked immediately.
+            abortDrainTimer = setTimeout(() => {
+              reject(Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED' }));
+            }, effectiveTimeoutMs);
+            return;
+          }
+          reject(Object.assign(new Error(reason?.message || `Tool '${toolId}' timed out after ${effectiveTimeoutMs}ms.`), { code: 'E_TIMEOUT' }));
+        };
+        if (toolExecCtx.signal.aborted) onToolAbort();
+        else toolExecCtx.signal.addEventListener('abort', onToolAbort, { once: true });
       });
 
-      const result = await Promise.race([
-        Promise.resolve().then(() => {
-          if (signal?.aborted) {
-            throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED' });
-          }
-          return commandRegistry.invokeTool(toolId, callArgs, {
-            enforcePolicy: true,
-            caller: 'copilot_agent',
-            signal,
-            ownerToken: Symbol(`agent:${toolId}`),
-            readOnly: Boolean(effectivePolicy?.readOnly),
-            confirmed: destructive ? userApproved : false,
-          });
-        }),
-        timeoutPromise,
-      ]);
+      const invokePromise = Promise.resolve().then(() => {
+        if (signal?.aborted || toolExecCtx.signal.aborted) {
+          throw Object.assign(
+            new Error(signal?.aborted ? 'Đã dừng yêu cầu AI theo thao tác của bạn.' : `Tool '${toolId}' timed out after ${effectiveTimeoutMs}ms.`),
+            { code: signal?.aborted ? 'E_ABORTED' : 'E_TIMEOUT' },
+          );
+        }
+        return commandRegistry.invokeTool(toolId, callArgs, {
+          enforcePolicy: true,
+          caller: 'copilot_agent',
+          signal: toolExecCtx.signal,
+          guard: mutationGuard.guard,
+          ownerToken: mutationGuard.ownerToken,
+          timeoutMs: effectiveTimeoutMs,
+          deadlineAtMs: toolExecCtx.deadlineAtMs,
+          readOnly: Boolean(effectivePolicy?.readOnly),
+          confirmed: destructive ? userApproved : false,
+        });
+      });
+      // Prevent unhandled rejection if invokePromise rejects after cancelPromise wins.
+      invokePromise.catch(() => {});
+
+      const result = await Promise.race([invokePromise, cancelPromise]);
+      if (toolExecCtx.signal.aborted && !result?.committedTxId) {
+        mutationGuard.revoke(toolExecCtx.signal.reason || 'aborted');
+        return signal?.aborted
+          ? fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.')
+          : fail(toolId, 'E_TIMEOUT', toolExecCtx.signal.reason?.message || `Tool '${toolId}' timed out after ${effectiveTimeoutMs}ms.`);
+      }
 
       if (result && typeof result === 'object' && 'ok' in result) {
         if (!result.ok && destructive && userApproved && result.error?.code === 'E_NEEDS_CONFIRM' && confirmedDestructiveFn) {
           if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
-          const fallbackData = await confirmedDestructiveFn(toolId, callArgs, { signal });
+          const fallbackData = await confirmedDestructiveFn(toolId, callArgs, { signal: toolExecCtx.signal });
           if (fallbackData) return { tool: toolId, ok: true, data: fallbackData, routedViaRegistry: true };
           if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
         }
@@ -194,9 +250,13 @@ export function createRegistryToolExecutor({
       if (signal?.aborted || code === 'E_ABORTED') {
         return fail(toolId, 'E_ABORTED', err?.message || 'Đã dừng yêu cầu AI theo thao tác của bạn.');
       }
+      if (code === 'E_TIMEOUT' || toolExecCtx.signal.reason?.code === 'E_TIMEOUT') {
+        mutationGuard.revoke(toolExecCtx.signal.reason || 'timeout');
+        return fail(toolId, 'E_TIMEOUT', err?.message || `Tool '${toolId}' timed out after ${effectiveTimeoutMs}ms.`);
+      }
       if (destructive && userApproved && code === 'E_NEEDS_CONFIRM' && confirmedDestructiveFn) {
         try {
-          const fallbackData = await confirmedDestructiveFn(toolId, callArgs, { signal });
+          const fallbackData = await confirmedDestructiveFn(toolId, callArgs, { signal: toolExecCtx.signal });
           if (fallbackData) return { tool: toolId, ok: true, data: fallbackData, routedViaRegistry: true };
           if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
         } catch (fbErr) {
@@ -205,7 +265,10 @@ export function createRegistryToolExecutor({
       }
       return fail(toolId, code, err?.message ? err.message : String(err));
     } finally {
-      if (timer) clearTimeout(timer);
+      if (abortDrainTimer) clearTimeout(abortDrainTimer);
+      if (onToolAbort) toolExecCtx.signal.removeEventListener('abort', onToolAbort);
+      toolExecCtx.dispose();
+      mutationGuard.dispose();
     }
   };
 
