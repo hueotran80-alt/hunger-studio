@@ -410,14 +410,14 @@ async function runCld02(deps) {
 
     const errObj = toErr(new AgentErr('E_TIMEOUT', 'late', '', 'cloud.saveProject', { outcomeUnknown: true }), 'cloud.saveProject');
     assert.equal(errObj.outcomeUnknown, true, 'toErrorObject MUST preserve outcomeUnknown:true');
-    const { sm, engine, agent, registry } = await setupStudio({ ...deps, cloud: client });
+    const { sm, engine, agent } = await setupStudio({ ...deps, cloud: client });
     const bridge = new BridgeCtor({ sceneManager: sm, engine, autoConnect: false });
     bridge._sessionToken = 'tok_br';
-    registry.registerTool({
-      id: 'test.slowDispatch', public: true, readOnly: false, txMode: 'external',
-      handler: async (_a, execCtx) => { execCtx.markDispatched?.(); await new Promise((r) => setTimeout(r, 200)); return { ok: true }; },
-    }, { replace: true });
-    const brRes = await bridge.handleRequest({ action: 'agent', method: 'test.slowDispatch', args: [], timeoutMs: 25 });
+    const beforeSave = fetchCalls;
+    const brRes = await bridge.handleRequest({
+      action: 'agent', method: 'cloud.saveProject', args: ['Probe', { data: { objects: [] } }], timeoutMs: 100,
+    });
+    assert.equal(fetchCalls, beforeSave + 1, `Expected one real save dispatch, got ${JSON.stringify(brRes)}`);
     assert.equal(brRes.error?.code, 'E_TIMEOUT');
     assert.equal(brRes.error?.outcomeUnknown, true, 'StudioBridge timeout after markDispatched MUST keep outcomeUnknown:true');
     assert.equal(JSON.stringify((await agent.cloud.status()).data).includes('tok_secret_123'), false, 'cloud.status must NEVER leak session token');

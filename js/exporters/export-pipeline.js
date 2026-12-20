@@ -179,7 +179,6 @@ export async function runExportPipeline({
   serialize = true,
   maxBinaryBytes = MAX_EXPORT_BINARY_BYTES,
   maxTextBytes = MAX_EXPORT_TEXT_BYTES,
-  validate = true,
 } = {}) {
   const spec = EXPORT_FORMAT_SPECS[format];
   if (!spec) throw Object.assign(new Error('Unsupported export format.'), { code: 'E_INVALID_ARG' });
@@ -213,11 +212,9 @@ export async function runExportPipeline({
   if (Number.isFinite(budget) && artifact.sizeBytes > budget) {
     throw Object.assign(new Error(`Export payload exceeds ${budget} bytes.`), { code: 'E_TOO_LARGE' });
   }
-  if (validate) {
-    validateExportArtifact(format, artifact.isBase64 ? artifact.bytes : artifact.text, artifact.compressionStats);
-    if (format === 'wbs' && artifact.bytes) {
-      await verifyWbsManifestAndBlobs(artifact.bytes);
-    }
+  validateExportArtifact(format, artifact.isBase64 ? artifact.bytes : artifact.text, artifact.compressionStats);
+  if (format === 'wbs' && artifact.bytes) {
+    await verifyWbsManifestAndBlobs(artifact.bytes);
   }
   assertExportActive(normalizedOpts);
   if (!serialize) return artifact;
