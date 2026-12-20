@@ -163,14 +163,17 @@ export function buildAgentTurnTrace({
   routedViaRegistry = false,
 } = {}) {
   const committedTxIds = [];
+  const seenTxIds = new Set();
   for (const obs of (Array.isArray(observations) ? observations : [])) {
-    if (obs?.ok === true && obs?.committedTxId) {
-      committedTxIds.push(String(obs.committedTxId));
+    if (obs?.ok === true && typeof obs?.committedTxId === 'string') {
+      const txId = obs.committedTxId.trim();
+      if (txId && !seenTxIds.has(txId)) {
+        seenTxIds.add(txId);
+        committedTxIds.push(txId);
+      }
     }
   }
-  const hasDepth = Number.isInteger(undoDepthBefore) && Number.isInteger(undoDepthAfter);
-  const undoDelta = hasDepth ? Math.max(0, undoDepthAfter - undoDepthBefore) : committedTxIds.length;
-  const canUndo = Boolean(!execPolicy?.readOnly && (committedTxIds.length > 0 || undoDelta > 0));
+  const canUndo = Boolean(!execPolicy?.readOnly && committedTxIds.length > 0);
   return Object.freeze({
     steps: Number.isInteger(steps) ? steps : 0,
     toolCount: Array.isArray(toolCalls) ? toolCalls.length : 0,
@@ -178,7 +181,7 @@ export function buildAgentTurnTrace({
     committedTxIds: Object.freeze(committedTxIds),
     undoDepthBefore: Number.isInteger(undoDepthBefore) ? undoDepthBefore : null,
     undoDepthAfter: Number.isInteger(undoDepthAfter) ? undoDepthAfter : null,
-    undoSteps: undoDelta,
+    undoSteps: committedTxIds.length,
     canUndo,
     executionMode: execPolicy?.mode || 'full',
     routedViaRegistry: Boolean(routedViaRegistry),

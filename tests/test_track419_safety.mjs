@@ -338,7 +338,7 @@ await regression('Timed out guide cannot paint after a later write', async ({ re
     document.createElement = k => k !== 'canvas' ? create(k) : {
       getContext: () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(16).fill(255) }) }),
     };
-    const a = await req('paint.projectGuideColors', [id, { imageUrl: '/demo.png' }], 'paint-a', 30);
+    const a = await req('paint.projectGuideColors', [id, { imageUrl: 'data:image/png;base64,AA==' }], 'paint-a', 30);
     assert.equal(a.error?.code, 'E_TIMEOUT');
     assert.equal((await req('scene.rename', [id, 'After'], 'paint-b')).ok, true);
     finish();
@@ -346,7 +346,7 @@ await regression('Timed out guide cannot paint after a later write', async ({ re
     assert.equal(cube.geometry.attributes.color, undefined);
     assert.equal(cube.material.vertexColors, false);
     assert.equal(cube.name, 'After');
-    const pending = req('paint.projectGuideColors', [id, { imageUrl: '/ok.png' }], 'paint-c');
+    const pending = req('paint.projectGuideColors', [id, { imageUrl: 'data:image/png;base64,AQ==' }], 'paint-c');
     await new Promise(r => setTimeout(r, 10));
     finish();
     assert.equal((await pending).ok, true);

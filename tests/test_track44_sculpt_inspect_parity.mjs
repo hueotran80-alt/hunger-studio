@@ -243,7 +243,7 @@ export function createTrack44Probes(deps = {}) {
         try {
           const guideRes = await host.agent._invokeWithContext(
             'paint.projectGuideColors',
-            [targetId, { imageUrl: '/assets/should-not-load.png' }],
+            [targetId, { imageUrl: 'data:image/png;base64,AA==' }],
             { toolId: 'paint.projectGuideColors', readOnly: true },
           );
           assert.equal(imageLoads, 0, 'paint.projectGuideColors under readOnly=true must NOT load image before failing closed');
@@ -427,7 +427,7 @@ export function createTrack44Probes(deps = {}) {
         };
         try {
           const ac = new AbortController();
-          const loadP = inspectMod.loadImageElement('/assets/ref.png', ac.signal);
+          const loadP = inspectMod.loadImageElement('data:image/png;base64,AA==', ac.signal);
           ac.abort(Object.assign(new Error('Cancelled inspect image load'), { code: 'E_CANCELLED' }));
           await assert.rejects(
             () => loadP,
@@ -464,7 +464,7 @@ export function createTrack44Probes(deps = {}) {
             };
             const p = host.agent._invokeWithContext(
               'observe.inspectSheet',
-              [{ preset: 'compare_ref', agentId: targetId, refImage: '/assets/slow_ref.png' }],
+              [{ preset: 'compare_ref', agentId: targetId, refImage: 'data:image/png;base64,AA==' }],
               { toolId: 'observe.inspectSheet', signal: acSheet.signal },
             );
             await new Promise((r) => setTimeout(r, 5));

@@ -99,7 +99,8 @@ await test('Single owner allows same-owner nested tx without double commit & pre
       public: true,
       txMode: 'shallow',
       handler: async (_args, execCtx) => {
-        const res1 = await agent.scene.rename(mesh.userData.agentId, 'RenamedTarget');
+        // Bind the nested call to this handler, without exposing ownership to concurrent callers.
+        const res1 = await agent._invokeWithContext('scene.rename', [mesh.userData.agentId, 'RenamedTarget'], execCtx);
         assert.equal(res1.ok, true);
         mesh.position.set(3, 4, 5);
         execCtx?.assertActive?.();
@@ -239,4 +240,4 @@ await test('End-to-end StudioBridge cancellation rolls back tx A, runs request B
   });
 });
 
-console.log(`\nALL ${passed} TRACK 4.1.4 TX SAFETY CHECKS PASSED`);
+if (!process.exitCode) console.log(`\nALL ${passed} TRACK 4.1.4 TX SAFETY CHECKS PASSED`);

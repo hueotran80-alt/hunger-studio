@@ -5,8 +5,6 @@
  * Mic activates ONLY on explicit user gesture (PTT button or Alt+Shift+V).
  */
 
-export const VOICE_WAKE_STORAGE_KEY = 'wbs_voice_ptt_enabled_v1';
-
 export const COPILOT_WAKE_WORDS = Object.freeze([
   'ai copilot ơi',
   'copilot ơi',

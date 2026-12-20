@@ -6,15 +6,53 @@ import { computeSilhouetteDiffMetrics } from '../core/geometry/silhouette-diff.j
 
 export { computeSilhouetteDiffMetrics };
 
+const ALLOWED_IMAGE_DATA_URL_RE = /^data:image\/[a-zA-Z0-9.+-]+(?:;charset=[a-zA-Z0-9-]+)?(?:;base64)?,/i;
+function assertAllowedImageUrl(rawUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    throw new AgentError('E_INVALID_ARG', 'Image URL is required.');
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new AgentError('E_PERMISSION', 'Image URL contains disallowed control characters.');
+  }
+  if (/^data:/i.test(trimmed)) {
+    if (!ALLOWED_IMAGE_DATA_URL_RE.test(trimmed)) {
+      throw new AgentError('E_PERMISSION', 'Only image data URLs (data:image/...) are permitted.');
+    }
+    return trimmed;
+  }
+  const locHref = typeof globalThis.location?.href === 'string' ? globalThis.location.href : '';
+  if (!locHref) throw new AgentError('E_PERMISSION', 'Cannot verify image origin without a document URL.');
+  let parsed;
+  try {
+    parsed = new URL(trimmed, locHref);
+  } catch {
+    throw new AgentError('E_INVALID_ARG', 'Invalid image URL.');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.origin !== new URL(locHref).origin || parsed.username || parsed.password) {
+    throw new AgentError('E_PERMISSION', 'Only same-origin image URLs or data:image URLs are permitted.');
+  }
+  return parsed.href;
+}
+
 export function loadImageElement(url, signal) {
   return new Promise((resolve, reject) => {
+    let safeUrl;
+    try {
+      safeUrl = assertAllowedImageUrl(url);
+    } catch (err) {
+      reject(err);
+      return;
+    }
     if (typeof Image === 'undefined') {
       reject(new AgentError('E_UNSUPPORTED', 'Image loading requires a browser DOM environment.'));
       return;
     }
     const img = new Image();
     img.crossOrigin = 'anonymous';
+    let objectUrl = null;
     const cleanup = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
       img.onload = img.onerror = null;
       signal?.removeEventListener('abort', abort);
     };
@@ -32,8 +70,26 @@ export function loadImageElement(url, signal) {
     if (signal?.aborted) return abort();
     signal?.addEventListener('abort', abort, { once: true });
     img.onload = () => { cleanup(); resolve(img); };
-    img.onerror = () => { cleanup(); reject(new AgentError('E_NOT_FOUND', `Failed to load image: ${url}`)); };
-    img.src = url;
+    img.onerror = () => { cleanup(); reject(new AgentError('E_NOT_FOUND', `Failed to load image: ${safeUrl}`)); };
+    if (/^data:/i.test(safeUrl)) {
+      img.src = safeUrl;
+      return;
+    }
+    // Image.src follows redirects automatically. Resolve against the page, not a document base tag.
+    fetch(safeUrl, { mode: 'same-origin', redirect: 'error', signal })
+      .then(response => {
+        if (!response.ok) throw new AgentError('E_NOT_FOUND', 'Image request failed.');
+        return response.blob();
+      })
+      .then(blob => {
+        if (signal?.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        img.src = objectUrl;
+      })
+      .catch(err => {
+        cleanup();
+        if (!signal?.aborted) reject(err instanceof AgentError ? err : new AgentError('E_NOT_FOUND', 'Image request failed.'));
+      });
   });
 }
 
@@ -83,6 +139,24 @@ export function createInspectTools(ctx) {
     }
 
     let targetMesh = null;
+    if (opts.agentId) {
+      targetMesh = ctx.mesh(opts.agentId);
+    }
+
+    // Load async reference image BEFORE snapshotting or mutating viewport state
+    // so abort/error or user camera movement during image download is never overwritten.
+    let refImg = null;
+    let refAz = 0;
+    let refEl = 4;
+    if (preset === 'compare_ref') {
+      const refUrl = String(opts.refImage || opts.refImageUrl || '').trim();
+      assertArg(refUrl.length > 0, 'refImage (data URL or same-origin URL) is required for compare_ref preset.');
+      refAz = Number(opts.refAzimuth ?? 0);
+      refEl = Number(opts.refElevation ?? 4);
+      refImg = await loadImageElement(refUrl, ctx.execCtx?.signal);
+      ctx.assertActive?.();
+    }
+
     let frameObjects = [];
     if (opts.agentId) {
       targetMesh = ctx.mesh(opts.agentId);
@@ -378,13 +452,8 @@ export function createInspectTools(ctx) {
           panelsMeta.push(renderPanelToCanvas({ label: `${tag} — CLAY`, center: tc, radius: tr, az, el, style: 'clay', fillRatio: 0.88, badgeColor: '#f6ad55' }, slot++));
         }
       } else if (preset === 'compare_ref') {
-        const refUrl = String(opts.refImage || opts.refImageUrl || '').trim();
-        assertArg(refUrl.length > 0, 'refImage (data URL or same-origin URL) is required for compare_ref preset.');
-        const az = Number(opts.refAzimuth ?? 0);
-        const el = Number(opts.refElevation ?? 4);
-
-        const refImg = await loadImageElement(refUrl, ctx.execCtx?.signal);
-        ctx.assertActive?.();
+        const az = refAz;
+        const el = refEl;
         const rw = refImg.naturalWidth || refImg.width;
         const rh = refImg.naturalHeight || refImg.height;
         const refCanvas = document.createElement('canvas');
