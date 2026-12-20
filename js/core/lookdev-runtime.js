@@ -17,10 +17,22 @@ export class LookDevRuntime {
     return validateLookDevContract(input);
   }
 
+  _getEnvStudio() {
+    return this.studio?._environmentStudio
+      || this.engine?.environmentStudio
+      || (typeof window !== 'undefined' ? window.environmentStudio : null);
+  }
+
+  _getCameraManager() {
+    return this.studio?._cameraManager
+      || this.engine?.cameraManager
+      || (typeof window !== 'undefined' ? window.cameraManager : null);
+  }
+
   readCurrent() {
     const engine = this.engine;
-    const env = typeof window !== 'undefined' ? window.environmentStudio : null;
-    const cm = typeof window !== 'undefined' ? window.cameraManager : null;
+    const env = this._getEnvStudio();
+    const cm = this._getCameraManager();
     const entry = cm?.getCameraEntry(cm.getActiveCameraObject());
     const optics = cm?.getOptics(entry);
     const camera = entry?.camera;
@@ -83,7 +95,7 @@ export class LookDevRuntime {
   }
 
   _captureEnvironmentState() {
-    const env = typeof window !== 'undefined' ? window.environmentStudio : null;
+    const env = this._getEnvStudio();
     const raster = this.engine?.rasterRenderer;
     const post = raster?.postProcessing;
     const lightState = (light) => light ? {
@@ -124,7 +136,7 @@ export class LookDevRuntime {
 
   _applyEnvironmentState(state) {
     if (!state) return;
-    const env = typeof window !== 'undefined' ? window.environmentStudio : null;
+    const env = this._getEnvStudio();
     if (env && state.environment) {
       const s = state.environment;
       env.enableHdri(s.hdriEnabled);
@@ -214,10 +226,25 @@ export class LookDevRuntime {
     const contract = validation.contract;
     const sm = this.sceneManager;
     if (!sm || !this.studio || !this.engine) return { ok: false, code: 'E_UNSUPPORTED' };
+    const useBatch = options.useBatch !== false;
     const label = options.label || `Apply Look-Dev: ${contract.id}`;
-    sm.beginBatch(label);
+    const rollbackOwnedBatch = (ownedBatch) => {
+      if (!ownedBatch || !Array.isArray(sm._batchStack)) return { foreignConflict: false };
+      const topIdx = sm._batchStack.length - 1;
+      const idx = sm._batchStack.indexOf(ownedBatch);
+      const foreignConflict = idx !== -1 && idx !== topIdx;
+      if (idx !== -1) sm._batchStack.splice(idx, 1);
+      for (let i = (ownedBatch.commands?.length || 0) - 1; i >= 0; i--) {
+        try { ownedBatch.commands[i].undo?.(); } catch (_) {}
+      }
+      return { foreignConflict };
+    };
+    let beforeEnvironment = null;
+    let ownedBatch = null;
     try {
-      const beforeEnvironment = this._captureEnvironmentState();
+      options.assertActive?.();
+      beforeEnvironment = this._captureEnvironmentState();
+      if (useBatch) ownedBatch = sm.beginBatch(label);
       if (options.replace !== false) this._removeOwned();
       let cameraGroup = null;
       if (contract.camera.enabled) {
@@ -241,7 +268,7 @@ export class LookDevRuntime {
         if (c.frameTarget) this.studio.frameCamera(c.frameTarget, { fillRatio: c.frameFillRatio });
       }
 
-      const env = typeof window !== 'undefined' ? window.environmentStudio : null;
+      const env = this._getEnvStudio();
       if (env) {
         env.enableHdri(contract.environment.hdriEnabled);
         if (contract.environment.hdriEnabled) {
@@ -285,24 +312,34 @@ export class LookDevRuntime {
       });
       this.engine.setToneMapping?.(contract.render.toneMapping, contract.render.exposure);
       const afterEnvironment = this._captureEnvironmentState();
-      sm.recordExecutedCommand({
-        description: 'Look-Dev Environment & Exposure',
-        bytes: 0,
-        execute: () => this._applyEnvironmentState(afterEnvironment),
-        undo: () => this._applyEnvironmentState(beforeEnvironment),
-      });
+      if (useBatch) {
+        sm.recordExecutedCommand({
+          description: 'Look-Dev Environment & Exposure',
+          bytes: 0,
+          execute: () => this._applyEnvironmentState(afterEnvironment),
+          undo: () => this._applyEnvironmentState(beforeEnvironment),
+        });
+      }
       if (cameraGroup && options.selectCamera !== false) sm.setSelection([cameraGroup]);
+      options.assertActive?.();
       const result = { ok: true, contract, camera: cameraGroup, lights };
       if (options.audit) result.audit = this.audit(contract);
-      sm.endBatch();
+      if (useBatch) {
+        if (sm._batchStack?.at(-1) !== ownedBatch) {
+          rollbackOwnedBatch(ownedBatch);
+          try { this._applyEnvironmentState(beforeEnvironment); } catch (_) {}
+          return { ok: false, code: 'E_TX_CONFLICT', message: 'Foreign batch interfered with Look-Dev apply.' };
+        }
+        sm.endBatch();
+      }
       return result;
     } catch (error) {
-      const batch = sm._batchStack?.at(-1);
-      if (batch) {
-        sm._batchStack.pop();
-        for (let i = (batch.commands?.length || 0) - 1; i >= 0; i--) {
-          try { batch.commands[i].undo?.(); } catch (_) {}
-        }
+      const { foreignConflict } = rollbackOwnedBatch(ownedBatch);
+      if (beforeEnvironment) {
+        try { this._applyEnvironmentState(beforeEnvironment); } catch (_) {}
+      }
+      if (foreignConflict) {
+        return { ok: false, code: 'E_TX_CONFLICT', message: 'Foreign batch interfered with Look-Dev rollback.' };
       }
       return { ok: false, code: error?.code || 'E_LOOKDEV_APPLY', message: error?.message || String(error) };
     }

@@ -1,0 +1,98 @@
+[
+  {
+    "name": "studio_video_lookdev",
+    "domain": "video",
+    "description": "Control deterministic Video Export (WebM default, MP4/auto/PNG-sequence via shared UI/Agent/Director lock, bounded artifact registry) and Look-Dev Contracts/Presets/Exposure Audit (reusing RapidLookDevRuntime with 1-step Undo/Redo).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "video_status",
+            "video_probe",
+            "video_render",
+            "video_discard",
+            "lookdev_presets",
+            "lookdev_read",
+            "lookdev_validate",
+            "lookdev_apply",
+            "lookdev_audit"
+          ],
+          "default": "video_status",
+          "description": "Video export or Look-Dev contract operation."
+        },
+        "artifact_id": {
+          "type": "string",
+          "default": "",
+          "description": "Artifact ID for video_discard."
+        },
+        "preset": {
+          "type": "string",
+          "default": "",
+          "description": "Look-Dev preset name (e.g. studio_product, archviz_day, golden_hour, interior_warm)."
+        },
+        "contract": {
+          "type": "object",
+          "description": "Look-Dev contract object (overrides preset for lookdev_validate/lookdev_apply/lookdev_audit)."
+        },
+        "options": {
+          "type": "object",
+          "default": {},
+          "description": "Action options (width, height, fps, format, startFrame, endFrame, allowWebmFallback, replace, audit, etc.)."
+        }
+      }
+    },
+    "policy": {
+      "public": true,
+      "readOnly": false,
+      "destructive": false,
+      "requireConfirm": false,
+      "txMode": "dynamic",
+      "externalSideEffect": false
+    },
+    "timeout": {
+      "defaultMs": 120000,
+      "maxMs": 120000
+    },
+    "target": {
+      "kind": "agent",
+      "methods": [
+        "video.status",
+        "video.probe",
+        "video.render",
+        "video.discard",
+        "lookdev.presets",
+        "lookdev.read",
+        "lookdev.validate",
+        "lookdev.apply",
+        "lookdev.audit"
+      ],
+      "readOnlyMethods": [
+        "video.status",
+        "video.probe",
+        "lookdev.presets",
+        "lookdev.read",
+        "lookdev.validate",
+        "lookdev.audit"
+      ]
+    },
+    "resultContract": {
+      "contentKind": "json",
+      "errorCodes": [
+        "E_INVALID_ARG",
+        "E_INVALID_CONTRACT",
+        "E_NOT_FOUND",
+        "E_PERMISSION",
+        "E_BUSY",
+        "E_TX_CONFLICT",
+        "E_UNSUPPORTED",
+        "E_TOO_LARGE",
+        "E_VIDEO_OP",
+        "E_LOOKDEV_OP",
+        "E_TIMEOUT",
+        "E_CANCELLED"
+      ]
+    }
+  }
+]

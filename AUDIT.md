@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **20/12/2026 — Track 4.5D-2, Video và LookDev.** Kiểm chứng local trên nhánh `feat/track45d2-video-lookdev` từ `71921e1`. PASS `test_track45d2_mutation_gate.mjs` (8/8), `test_video_export.mjs` (29/29), `test_track45d2_video_browser.mjs` (WebM VP9 và MP4 H.264, 6 frame chuyển động ở 12 FPS, khởi động ứng dụng thật), `test_track41_parity_e2e.mjs` (7/7). URL video thuộc phiên trình duyệt. Cloud/Export vẫn thuộc phần tiếp theo.
+
 > **20/12/2026 — Track 4.5D-1 đã merge tại `7d6f50e` qua [PR #31](https://github.com/hueotran80-alt/hunger-studio/pull/31).** [CI PR](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50612714591) PASS 4/4. CI trên main lần đầu báo WebSocket chưa mở. Bổ sung chờ tối đa 6 giây cho trạng thái OPEN và isConnected, kiểm tra cùng instance trước và sau khi chờ. Local `REQUIRE_NO_SKIPS=1 node tests/run_browser_suites.mjs browser` PASS 48/48. Đối chứng kết nối trễ và 4 trường hợp lỗi đều cho kết quả mong đợi.
 
 > **20/12/2026 — Track 4.5D-1, nghiệm thu local trên `feat/track45d1-diag-lod-col` từ `6fafb6b`.** Sửa ánh xạ weld WASM về đỉnh nguồn, bảo toàn seam, bỏ qua biên không thể vá an toàn, đồng bộ Collection và LOD khi hoàn tác. Đã kiểm tra 234 API và 40 MCP tool. Chạy `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track45d1_diag_lod_col.mjs` PASS 5/5, `tests/test_track45d1_mutation_gate.mjs` PASS 8/8 và `tests/test_track41_parity_e2e.mjs --swiftshader` PASS 7/7. `npm run test:dist` PASS 11/11. Chưa commit, chưa chạy CI từ xa. D-2 và D-3 chưa triển khai.
@@ -135,6 +137,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 20/12/2026 — 4.5D-2 giữ nguyên bộ đếm. Các hạng mục cần Cloud/Export vẫn mở.
+
 > 20/12/2026 — Giữ nguyên bộ đếm sau khi merge 4.5D-1 và kiểm tra lại Studio Bridge.
 
 > 20/12/2026 — Nghiệm thu local 4.5D-1 giữ nguyên bộ đếm. Chưa đóng hạng mục bao quát các subtrack còn lại.

@@ -15,7 +15,6 @@ import { spawn } from 'node:child_process';
 import { ROOT, PYTHON_BIN } from './track4/test_helpers.mjs';
 import { launchCdpBrowser, findChromeBinary } from './helpers/chrome-cdp-harness.mjs';
 import { bootRealWorkerDO } from './test_track41_do_integration.mjs';
-
 const TOKEN = 'tok_parity_e2e_415';
 
 async function getFreePort() {
@@ -150,7 +149,7 @@ try {
   });
   const pyMcp = new StdioMcpClient(mcpProc);
 
-  await test('Python MCP stdio <-> Edge Miniflare DO: exact 40 tools schema parity', async () => {
+  await test('Python MCP stdio <-> Edge Miniflare DO: exact 41 tools schema parity', async () => {
     const pyInit = await pyMcp.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -168,7 +167,7 @@ try {
 
     const pyNames = pyToolsRes.result.tools.map((t) => t.name).sort();
     const edgeNames = edgeToolsRes.result.tools.map((t) => t.name).sort();
-    assert.equal(pyNames.length, 40);
+    assert.equal(pyNames.length, 41);
     assert.deepEqual(pyNames, edgeNames);
   });
 
@@ -382,12 +381,12 @@ try {
     const endpoint = new URL('/api/bridge/ws', edge.wsBaseUrl);
     endpoint.searchParams.set('session', session);
     endpoint.searchParams.set('token', TOKEN);
-    const edgeCall = async args => {
+    const edgeCall = async (args, name = 'studio_export_model') => {
       const response = await fetch(`${edge.baseUrl}/mcp?session=${session}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
         body: JSON.stringify({ jsonrpc: '2.0', id: 429, method: 'tools/call',
-          params: { name: 'studio_export_model', arguments: args } }),
+          params: { name, arguments: args } }),
       });
       assert.equal(response.status, 200);
       return (await response.json()).result;
@@ -417,6 +416,13 @@ try {
         };
       })`, 10000);
       assert.equal(ready, true);
+      for (const action of ['video_status', 'lookdev_presets']) {
+        const py = JSON.parse((await pyMcp.callTool('studio_video_lookdev', { action })).result.content[0].text);
+        const remote = JSON.parse((await edgeCall({ action }, 'studio_video_lookdev')).content[0].text);
+        assert.equal(py.ok, true, JSON.stringify(py.error));
+        assert.deepEqual(remote.data ?? remote, py.data);
+        assert.ok(action === 'video_status' ? py.data.locked === false : py.data.presets.some(p => p.id === 'studio_product'));
+      }
       const valid = await edgeCall({ format: 'glb', compression: 'meshopt' });
       assert.notEqual(valid?.isError, true, valid?.content?.[0]?.text);
       const out = JSON.parse(valid.content[0].text);

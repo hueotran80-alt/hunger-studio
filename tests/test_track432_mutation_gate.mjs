@@ -120,6 +120,9 @@ async function runPyMutation(spec) {
   if (fs.existsSync(path.join(ROOT, 'mcp_diag_tools.py'))) {
     fs.symlinkSync(path.join(ROOT, 'mcp_diag_tools.py'), path.join(tmpDir, 'mcp_diag_tools.py'));
   }
+  if (fs.existsSync(path.join(ROOT, 'mcp_video_tools.py'))) {
+    fs.symlinkSync(path.join(ROOT, 'mcp_video_tools.py'), path.join(tmpDir, 'mcp_video_tools.py'));
+  }
   const tmpFile = path.join(tmpDir, path.basename(spec.targetFile));
   fs.writeFileSync(tmpFile, mutated, 'utf8');
   try {

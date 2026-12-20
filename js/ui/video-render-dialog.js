@@ -10,7 +10,7 @@
  * File: js/ui/video-render-dialog.js
  */
 
-import { VideoExportManager, VIDEO_BUDGET, normalizeVideoFormat, formatTimecode } from '../render/video-export.js';
+import { VideoExportManager, VIDEO_BUDGET, normalizeVideoFormat, formatTimecode, acquireVideoExportLock } from '../render/video-export.js';
 import { VideoEncoderClient } from '../render/video-encoder.js';
 
 export const RESOLUTION_PRESETS = Object.freeze({
@@ -1309,15 +1309,23 @@ export class VideoRenderManager {
     const curFrame = tl ? Math.round(tl.currentFrame || 0) : opts.startFrame;
     const engLabel = this._engineLabel(opts.engine);
 
-    this.busy = true;
-    this._closeWhenDone = false;
-    this._abortController = new AbortController();
-    this._setControlsDisabled(true);
-    this._q('#vr-progress-fill').style.width = '15%';
-    this._q('#vr-pill-left').textContent = `Preview Frame ${curFrame} (${engLabel})`;
-    this._setStatus(`Rendering preview frame ${curFrame} (${opts.width}×${opts.height})…`, '');
+    let lockHandle = null;
+    try {
+      lockHandle = acquireVideoExportLock({ engineInstance: engine, renderer: engine.renderer, scene: engine.scene }, 'video-render-dialog', 'Preview frame');
+    } catch (err) {
+      this._setStatus(err?.code === 'E_BUSY' ? 'Another video render is already running (UI/Agent).' : (err?.message || String(err)), 'err');
+      return;
+    }
 
     try {
+      this.busy = true;
+      this._closeWhenDone = false;
+      this._abortController = new AbortController();
+      this._setControlsDisabled(true);
+      this._q('#vr-progress-fill').style.width = '15%';
+      this._q('#vr-pill-left').textContent = `Preview Frame ${curFrame} (${engLabel})`;
+      this._setStatus(`Rendering preview frame ${curFrame} (${opts.width}×${opts.height})…`, '');
+
       const exporter = new VideoExportManager({
         renderer: engine.renderer,
         scene: engine.scene,
@@ -1329,6 +1337,7 @@ export class VideoRenderManager {
 
       const res = await exporter.renderVideo({
         ...opts,
+        _lockToken: lockHandle.token,
         startFrame: curFrame,
         endFrame: curFrame,
         frameStep: 1,
@@ -1360,15 +1369,19 @@ export class VideoRenderManager {
     } catch (err) {
       if (err?.name === 'AbortError') {
         this._setStatus('Preview cancelled.', '');
+      } else if (err?.code === 'E_BUSY') {
+        this._setStatus('Another video render is already running (UI/Agent).', 'err');
       } else {
         this._setStatus(`Preview error: ${err?.message || err}`, 'err');
       }
     } finally {
-      this.busy = false;
-      this._abortController = null;
-      this._setControlsDisabled(false);
-      if (this._closeWhenDone) {
-        this._backdrop.hidden = true;
+      try {
+        this.busy = false;
+        this._abortController = null;
+        this._setControlsDisabled(false);
+        if (this._closeWhenDone) this._backdrop.hidden = true;
+      } finally {
+        lockHandle.release();
       }
     }
   }
@@ -1393,16 +1406,24 @@ export class VideoRenderManager {
     }
 
     const engLabel = this._engineLabel(opts.engine);
-    this.busy = true;
-    this._closeWhenDone = false;
-    this._abortController = new AbortController();
-    this._setControlsDisabled(true);
-    this._q('#vr-btn-download').hidden = true;
-    this._q('#vr-progress-fill').style.width = '0%';
-    this._q('#vr-pill-left').textContent = `Starting ${engLabel}…`;
-    this._setStatus(`Rendering ${opts.totalFrames} frames (${opts.width}×${opts.height} @ ${opts.fps} FPS · ${engLabel})…`, '');
+    let lockHandle = null;
+    try {
+      lockHandle = acquireVideoExportLock({ engineInstance: engine, renderer: engine.renderer, scene: engine.scene }, 'video-render-dialog', 'Video render');
+    } catch (err) {
+      this._setStatus(err?.code === 'E_BUSY' ? 'Another video render is already running (UI/Agent).' : (err?.message || String(err)), 'err');
+      return;
+    }
 
     try {
+      this.busy = true;
+      this._closeWhenDone = false;
+      this._abortController = new AbortController();
+      this._setControlsDisabled(true);
+      this._q('#vr-btn-download').hidden = true;
+      this._q('#vr-progress-fill').style.width = '0%';
+      this._q('#vr-pill-left').textContent = `Starting ${engLabel}…`;
+      this._setStatus(`Rendering ${opts.totalFrames} frames (${opts.width}×${opts.height} @ ${opts.fps} FPS · ${engLabel})…`, '');
+
       const exporter = new VideoExportManager({
         renderer: engine.renderer,
         scene: engine.scene,
@@ -1415,6 +1436,7 @@ export class VideoRenderManager {
       let lastPreviewAt = 0;
       const res = await exporter.renderVideo({
         ...opts,
+        _lockToken: lockHandle.token,
         allowWebmFallback: opts.format === 'mp4',
         simulationManager: sim,
         signal: this._abortController.signal,
@@ -1480,16 +1502,21 @@ export class VideoRenderManager {
       if (err?.name === 'AbortError') {
         this._q('#vr-pill-left').textContent = 'Cancelled';
         this._setStatus('Render cancelled by user.', '');
+      } else if (err?.code === 'E_BUSY') {
+        this._q('#vr-pill-left').textContent = 'Busy';
+        this._setStatus('Another video render is already running (UI/Agent).', 'err');
       } else {
         this._q('#vr-pill-left').textContent = 'Error';
         this._setStatus(`Render error: ${err?.message || err}`, 'err');
       }
     } finally {
-      this.busy = false;
-      this._abortController = null;
-      this._setControlsDisabled(false);
-      if (this._closeWhenDone) {
-        this._backdrop.hidden = true;
+      try {
+        this.busy = false;
+        this._abortController = null;
+        this._setControlsDisabled(false);
+        if (this._closeWhenDone) this._backdrop.hidden = true;
+      } finally {
+        lockHandle.release();
       }
     }
   }

@@ -775,6 +775,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45c2_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d1_diag_lod_col.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d1_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_lookdev.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else
@@ -787,6 +789,7 @@ if [ "$FAST_MODE" != "1" ]; then
   echo "== 67/68  All 14 Headless Browser, WebGL & Chaos UI Suites (0 failed, 0 COEP blocked, 0 uncaught) =="
   node tests/run_browser_suites.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_agent_execution_integrity_browser.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_browser.mjs || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
