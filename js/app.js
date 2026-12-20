@@ -9,6 +9,7 @@ import { Engine } from './core/engine.js';
 import { SceneManager } from './core/scene-manager.js';
 import { UnifiedHistoryBus } from './core/history-bus.js';
 import { CommandRegistry } from './core/command-registry.js';
+import { registerCoreExporters } from './exporters/export-pipeline.js';
 import { syncAgentToolsToRegistry } from './agent/agent-registry-sync.js';
 import { MatCapStudio } from './core/matcap-studio.js';
 import { EnvironmentStudio } from './core/environment-studio.js';
@@ -1094,44 +1095,12 @@ class BlenderApp {
         },
       }, { replace: true });
     }
-    const exporters = [
-      { format: 'glb', label: 'glTF Binary (.glb)', extensions: ['glb'], mimeType: 'model/gltf-binary', export: (t, o) => this.exporter?.exportGLTF?.(t, { binary: true, ...o }) },
-      { format: 'step', label: 'STEP AP214 (.step)', extensions: ['step', 'stp'], mimeType: 'application/step', export: (t, o) => this.exporter?.exportCADStep?.(t, o) },
-      { format: 'gltf', label: 'glTF JSON (.gltf)', extensions: ['gltf'], mimeType: 'model/gltf+json', export: (t, o) => this.exporter?.exportGLTF?.(t, { binary: false, ...o }) },
-      { format: 'obj', label: 'Wavefront OBJ (.obj)', extensions: ['obj'], mimeType: 'text/plain', export: (t, o) => this.exporter?.exportOBJ?.(t, o) },
-      { format: 'stl', label: 'STL Mesh (.stl)', extensions: ['stl'], mimeType: 'model/stl', export: (t, o) => this.exporter?.exportSTL?.(t, o) },
-      { format: 'ply', label: 'PLY Mesh (.ply)', extensions: ['ply'], mimeType: 'application/octet-stream', export: (t, o) => this.exporter?.exportPLY?.(t, o) },
-      { format: 'fbx', label: 'Autodesk FBX (.fbx)', extensions: ['fbx'], mimeType: 'application/octet-stream', export: (t, o) => this.exporter?.exportFBX?.(t, o) },
-      { format: 'usdz', label: 'Apple USDZ (.usdz)', extensions: ['usdz'], mimeType: 'model/vnd.usdz+zip', export: (t, o) => this.exporter?.exportUSDZ?.(t, o) },
-      {
-        format: 'bvh',
-        label: 'BioVision BVH (.bvh)',
-        extensions: ['bvh'],
-        mimeType: 'text/plain;charset=utf-8',
-        export: async (t, o = {}) => {
-          const mocapTarget = this.mocapUI?._lastAppliedTarget || this.mocapUI?.retargeter?.character || null;
-          if (this.mocapUI?.retargeter?.currentClip && (!t || t === mocapTarget)) {
-            return this.mocapUI.exportBVH({ download: false, ...o });
-          }
-          const targetChar = t || this.sceneManager?.getActiveObject?.() || null;
-          const clip = this.timelineEngine?.getAttachedClip?.(targetChar) || targetChar?.animations?.[0] || null;
-          if (!targetChar || !clip) {
-            throw new Error('No rigged character with an active AnimationClip to export as BVH.');
-          }
-          const { exportClipToBVH } = await import('./animation/bvh-exporter.js');
-          let exportClip = clip;
-          if (targetChar.userData?.vrm) {
-            const { bakeVRMNormalizedToRawTrack } = await import('./animation/vrm-adapter.js');
-            exportClip = bakeVRMNormalizedToRawTrack(targetChar.userData.vrm, clip);
-          }
-          return exportClipToBVH(targetChar, exportClip, { fps: this.timelineEngine?.fps || 30, ...o });
-        },
-      },
-      { format: 'wbs', label: 'Hunger Project (.wbs)', extensions: ['wbs'], mimeType: 'application/zip', export: (_t, o) => this.exporter?.exportProjectPackage?.(o) },
-    ];
-    for (const exp of exporters) {
-      this.commandRegistry.registerExporter(exp, { replace: true });
-    }
+    registerCoreExporters(this.commandRegistry, {
+      getExporter: () => this.exporter,
+      getSceneManager: () => this.sceneManager,
+      getTimelineEngine: () => this.timelineEngine,
+      getMocapUI: () => this.mocapUI,
+    });
   }
 
   async _syncAgentToolsToRegistry(agent) {

@@ -264,7 +264,7 @@
         const first = await clientA.saveProject('Cloud Suite Project', projectData);
         projectId = first.project.id;
         assert(first.project.credits === 99, `after save=${first.project.credits}`);
-        const second = await clientA.saveProject('Cloud Suite Project', projectData, projectId);
+        const second = await clientA.saveProject('Cloud Suite Project', projectData, projectId, { overwrite: true, expectedUpdatedAt: first.project.updatedAt });
         assert(second.project.credits === 98, `upsert balance=${second.project.credits}`);
         return `id=${projectId} · credits=${second.project.credits}`;
       });
@@ -283,11 +283,16 @@
         return `round-trip ok · user B denied · size=${loaded.project.sizeBytes} B`;
       });
 
-      await test('GLB upload charges 5 credits and serves a public CORS URL', async () => {
-        const uploaded = await clientA.uploadAsset(glbBytes, 'cloud-suite.glb');
+      await test('GLB upload defaults to private (owner-only), explicit public:true charges 5 credits and serves a public CORS URL', async () => {
+        const privUploaded = await clientA.uploadAsset(glbBytes, 'cloud-suite-private.glb');
+        assert(privUploaded.asset.public === false, 'default upload must be private');
+        assert(/^\/api\/cloud\/assets\/.+\/download$/.test(privUploaded.asset.url || ''), 'private asset must return owner download URL');
+        await clientA.deleteAsset(privUploaded.asset.id);
+        const uploaded = await clientA.uploadAsset(glbBytes, 'cloud-suite.glb', { public: true });
         asset = uploaded.asset;
         assert(asset && asset.url, 'asset missing url');
-        assert(asset.credits === 93, `credits after upload=${asset.credits}`);
+        assert(asset.public === true, 'explicit public upload must be public');
+        assert(asset.credits === 88, `credits after 2 uploads=${asset.credits}`);
         const url = clientA.absoluteUrl(asset.url);
         assert(/^https?:\/\//.test(url), `relative public URL: ${url}`);
         const response = await fetch(url);
@@ -315,7 +320,7 @@
         assert(checkout.checkout?.qrUrl?.includes('vietqr'), 'missing VietQR URL');
         const paid = await clientA.simulatePayment(paymentCode);
         assert(paid.payment.status === 'paid', `status=${paid.payment.status}`);
-        assert(paid.credits === 393, `credits=${paid.credits}`);
+        assert(paid.credits === 388, `credits=${paid.credits}`);
         const replay = await clientA.simulatePayment(paymentCode);
         assert(replay.applied === false, 'payment applied twice');
         return `${paymentCode} · +300 credit · replay ignored`;

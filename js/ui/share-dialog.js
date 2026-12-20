@@ -372,6 +372,20 @@ export class ShareDialog {
       });
       const asset = result.asset;
       if (!asset?.url) throw new Error('Cloud did not return an asset.');
+      if (asset.public !== true) {
+        this.lastPrivateAsset = asset;
+        this.hostedUrl = '';
+        if (this._dom.hosted) this._dom.hosted.value = '';
+        this._regenerate();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('blender:communityUpdated'));
+        }
+        this._setStatus(
+          `Uploaded privately (${formatBytes(asset.sizeBytes)} · owner-only). Enable Public to create a share link.`,
+          'ok'
+        );
+        return;
+      }
       this.hostedUrl = cloud.absoluteUrl(asset.url);
       this._dom.hosted.value = this.hostedUrl;
       this._regenerate();
@@ -379,7 +393,7 @@ export class ShareDialog {
         window.dispatchEvent(new CustomEvent('blender:communityUpdated'));
       }
       this._setStatus(
-        `Uploaded to Cloud (${formatBytes(asset.sizeBytes)}). Short link ready.`,
+        `Uploaded to Cloud (${formatBytes(asset.sizeBytes)}). Public link ready.`,
         'ok'
       );
     } catch (error) {

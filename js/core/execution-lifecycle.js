@@ -60,6 +60,7 @@ export function createExecutionContext({
   const controller = new AbortController();
   let timer = null;
   let disposed = false;
+  let dispatched = false;
 
   const cancel = (reason = 'cancelled') => {
     if (controller.signal.aborted) return;
@@ -125,6 +126,8 @@ export function createExecutionContext({
     confirmed,
     workerCapabilities: Object.freeze({ transferable: true, typedArrays: true }),
     remainingMs,
+    markDispatched: () => { dispatched = true; },
+    hasDispatched: () => dispatched,
     isCancelled: () => controller.signal.aborted,
     assertActive,
     cancel,

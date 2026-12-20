@@ -30,6 +30,7 @@ RUN pip install --no-cache-dir "websockets>=14.0"
 RUN useradd --create-home --shell /bin/sh studio
 COPY server.py blend_converter.py package.json ./
 COPY js/ai/ai-provider-catalog.json ./js/ai/ai-provider-catalog.json
+COPY js/agent/catalog/material-render.json ./js/agent/catalog/material-render.json
 COPY scripts/blend_to_glb.py ./scripts/blend_to_glb.py
 COPY LICENSE THIRD_PARTY_LICENSES.md PRIVACY.md TERMS.md ./
 COPY --from=builder /app/dist ./dist

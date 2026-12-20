@@ -373,6 +373,7 @@ async function sbFetch(cfg, method, path, { body, token, apiKey, prefer } = {}) 
     if (resp.status === 404) {
       throw new CloudError('E_NOT_FOUND', 'Không tìm thấy tài nguyên.', 404);
     }
+    if (resp.status === 409 && path === '/rest/v1/cloud_projects') throw new CloudError('E_CONFLICT', 'Project already exists.', 409);
     throw new CloudError('E_PROVIDER', `Supabase HTTP ${resp.status}: ${String(detail).slice(0, 180)}`, 502);
   }
   return parsed;
@@ -1723,9 +1724,25 @@ export async function handleCloudBff(request, env, url) {
       const projectId = data.id ? String(data.id).trim() : crypto.randomUUID();
       if (!SAFE_ID_RE.test(projectId)) throw new CloudError('E_INVALID_ARG', 'projectId không hợp lệ.', 400);
       const name = safeName(data.name, 'Dự án không tên');
-      const existingRows = await sbFetch(cfg, 'GET', `/rest/v1/cloud_projects?id=eq.${encodeURIComponent(projectId)}&select=id,user_id,size_bytes,created_at&limit=1`);
+      if (data.overwrite !== undefined && typeof data.overwrite !== 'boolean') {
+        throw new CloudError('E_INVALID_ARG', 'Trường overwrite phải là boolean.', 400);
+      }
+      if (data.expectedUpdatedAt !== undefined && (typeof data.expectedUpdatedAt !== 'string' || !data.expectedUpdatedAt.trim())) {
+        throw new CloudError('E_INVALID_ARG', 'Trường expectedUpdatedAt không hợp lệ.', 400);
+      }
+      const existingRows = await sbFetch(cfg, 'GET', `/rest/v1/cloud_projects?id=eq.${encodeURIComponent(projectId)}&select=id,user_id,size_bytes,created_at,updated_at&limit=1`);
       const existing = Array.isArray(existingRows) ? existingRows[0] : null;
       if (existing && existing.user_id !== user.id) throw new CloudError('E_NOT_FOUND', 'Không tìm thấy dự án.', 404);
+      if (data.id && !existing) throw new CloudError('E_NOT_FOUND', 'Không tìm thấy dự án.', 404);
+      if (existing && data.overwrite !== true) {
+        throw new CloudError('E_CONFLICT', 'Truyền overwrite:true để ghi đè.', 409);
+      }
+      if (!data.id && (data.overwrite || data.expectedUpdatedAt)) throw new CloudError('E_INVALID_ARG', 'Thiếu projectId.', 400);
+      // PostgREST returns timestamptz with +00:00, JS uses Z. Compare instants at the write boundary.
+      if (existing && (!data.expectedUpdatedAt || !Number.isFinite(Date.parse(data.expectedUpdatedAt)) ||
+          Date.parse(existing.updated_at) !== Date.parse(data.expectedUpdatedAt))) {
+        throw new CloudError('E_CONFLICT', 'Dự án đã thay đổi trên server. Tải lại trước khi ghi đè.', 409);
+      }
       const statsRaw = (await sbRpc(cfg, 'cloud_stats', { p_user_id: user.id })) || {};
       const used = (Number(statsRaw.used_bytes) || 0) - (existing ? Number(existing.size_bytes) || 0 : 0);
       if (!existing && (Number(statsRaw.projects) || 0) >= cfg.maxProjects) throw new CloudError('E_QUOTA', 'Đã đạt số dự án tối đa.', 413);
@@ -1735,19 +1752,33 @@ export async function handleCloudBff(request, env, url) {
       const balance = cost > 0
         ? Number(await sbRpc(cfg, 'cloud_charge', { p_user_id: user.id, p_amount: cost, p_reason: 'save_project', p_ref: projectId, p_key: chargeKey }))
         : Number(await sbRpc(cfg, 'cloud_balance', { p_user_id: user.id }));
-      const now = new Date().toISOString();
-      const row = { id: projectId, user_id: user.id, name, data: data.data, size_bytes: sizeBytes, updated_at: now };
-      if (!existing) row.created_at = now;
-      try {
-        await sbFetch(cfg, 'POST', '/rest/v1/cloud_projects?on_conflict=id', { body: row, prefer: 'resolution=merge-duplicates,return=minimal' });
-      } catch (err) {
+      const now = new Date(existing ? Math.max(Date.now(), Date.parse(existing.updated_at) + 1) : Date.now()).toISOString();
+      const refundCharge = async () => {
         if (cost > 0) {
           try { await sbRpc(cfg, 'cloud_credit', { p_user_id: user.id, p_amount: cost, p_reason: 'refund_save_failed', p_ref: projectId, p_key: `refund:${chargeKey}` }); } catch {}
         }
+      };
+      try {
+        if (!existing) {
+          const row = { id: projectId, user_id: user.id, name, data: data.data, size_bytes: sizeBytes, created_at: now, updated_at: now };
+          await sbFetch(cfg, 'POST', '/rest/v1/cloud_projects', { body: row, prefer: 'return=minimal' });
+        } else {
+          const filter = `id=eq.${encodeURIComponent(projectId)}&user_id=eq.${encodeURIComponent(user.id)}&updated_at=eq.${encodeURIComponent(existing.updated_at)}`;
+          const patched = await sbFetch(cfg, 'PATCH', `/rest/v1/cloud_projects?${filter}`, {
+            body: { name, data: data.data, size_bytes: sizeBytes, updated_at: now },
+            prefer: 'return=representation',
+          });
+          if (!Array.isArray(patched) || patched.length === 0) {
+            throw new CloudError('E_CONFLICT', 'Dự án đã thay đổi đồng thời. Hãy tải lại trước khi ghi đè.', 409);
+          }
+        }
+      } catch (err) {
+        await refundCharge();
         throw err;
       }
       return jsonResponse({
         success: true,
+        created: !existing,
         project: { id: projectId, name, sizeBytes, createdAt: existing?.created_at || now, updatedAt: now, objectCount: Array.isArray(data.data.objects) ? data.data.objects.length : 0, credits: balance },
       });
     }
@@ -1784,7 +1815,10 @@ export async function handleCloudBff(request, env, url) {
       const assetId = crypto.randomUUID();
       const storagePath = useR2 ? `user_uploads/${user.id}/${assetId}.glb` : `${user.id}/${assetId}.glb`;
       const thumbPath = thumbBytes ? (useR2 ? `user_uploads/${user.id}/${assetId}.png` : `${user.id}/${assetId}.png`) : '';
-      const isPublic = data.public !== false;
+      if (data.public !== undefined && typeof data.public !== 'boolean') {
+        throw new CloudError('E_INVALID_ARG', 'Trường public phải là boolean (true/false).', 400);
+      }
+      const isPublic = data.public === true;
       const cost = cfg.costs.upload_asset;
       const chargeKey = `asset:${assetId}:${crypto.randomUUID()}`;
 

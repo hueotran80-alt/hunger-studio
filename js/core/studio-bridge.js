@@ -18,7 +18,8 @@ import {
   RequestIdempotencyStore,
   computePayloadFingerprint,
 } from './execution-lifecycle.js';
-import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
+import { assertExportActive, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
+import { runExportPipeline } from '../exporters/export-pipeline.js';
 import { createMutationGuard } from './mutation-guard.js';
 import { buildStudioGenerateDisabledPayload } from '../ai/execution-policy.js';
 
@@ -529,8 +530,9 @@ export class StudioBridge {
         const onAbort = () => {
           mutationGuard?.revoke(execCtx.signal.reason || 'aborted');
           const isTimeout = execCtx.signal.reason?.code === 'E_TIMEOUT';
+          const outcomeUnknown = Boolean(execCtx.hasDispatched?.());
           const fallback = typeof onTimeout === 'function'
-            ? onTimeout(isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED', execCtx.signal.reason)
+            ? onTimeout(isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED', execCtx.signal.reason, outcomeUnknown)
             : {
                 ok: false,
                 success: false,
@@ -538,8 +540,12 @@ export class StudioBridge {
                   code: isTimeout ? 'E_TIMEOUT' : 'E_CANCELLED',
                   message: execCtx.signal.reason?.message || (isTimeout ? 'Bridge browser call timed out.' : 'Bridge browser call cancelled.'),
                   hint: '',
+                  ...(outcomeUnknown ? { outcomeUnknown: true } : {}),
                 },
               };
+          if (outcomeUnknown && fallback?.error && typeof fallback.error === 'object') {
+            fallback.error.outcomeUnknown = true;
+          }
           resolve(fallback);
         };
         if (execCtx.signal.aborted) onAbort();
@@ -629,21 +635,25 @@ export class StudioBridge {
                 guard: mutationGuard.guard,
                 sessionToken: execCtx.sessionToken,
                 ownerToken: mutationGuard.ownerToken,
+                markDispatched: execCtx.markDispatched,
               });
               const response = result && typeof result === 'object' && typeof result.ok === 'boolean'
                 ? result : { ok: true, data: result === undefined ? null : result };
               JSON.stringify(response);
               return response;
             } catch (err) {
-              if (method === 'export.glb' && ['E_TIMEOUT', 'E_CANCELLED', 'E_BUSY', 'E_EXPORT'].includes(err?.code)) {
+              if ((method === 'export.glb' || method === 'export.model') && ['E_TIMEOUT', 'E_CANCELLED', 'E_BUSY', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NOT_FOUND', 'E_EXPORT'].includes(err?.code)) {
                 const failure = exportFailure(err);
                 return fail(failure.code, failure.message);
               }
               const codes = new Set(['E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
-                'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_CONFIRM_REQUIRED', 'E_TX_CONFLICT', 'E_CANCELLED', 'E_IDEMPOTENCY_CONFLICT']);
+                'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_CONFIRM_REQUIRED', 'E_TX_CONFLICT',
+                'E_CONFLICT', 'E_CLOUD', 'E_BUSY', 'E_EXPORT', 'E_CANCELLED', 'E_IDEMPOTENCY_CONFLICT']);
               if (typeof err?.toolId === 'string') toolId = err.toolId;
-              return fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
+              const out = fail(codes.has(err?.code) ? err.code : 'E_INVALID_ARG',
                 err?.message || 'Agent method failed.', typeof err?.hint === 'string' ? err.hint : '');
+              if (err?.outcomeUnknown === true && out?.error) out.error.outcomeUnknown = true;
+              return out;
             }
           },
         });
@@ -698,6 +708,7 @@ export class StudioBridge {
                 guard: mutationGuard.guard,
                 sessionToken: execCtx.sessionToken,
                 ownerToken: mutationGuard.ownerToken,
+                markDispatched: execCtx.markDispatched,
               });
               if (res && res.ok === false) {
                 return {
@@ -811,7 +822,7 @@ export class StudioBridge {
         });
       }
 
-      // 5. EXPORT 3D MODEL
+      // 5. EXPORT 3D MODEL (strictly through CommandRegistry.runExporter pipeline)
       case 'export': {
         const failure = err => {
           const error = exportFailure(err);
@@ -820,40 +831,39 @@ export class StudioBridge {
         return this._runWithLifecycle(req, {
           defaultTimeoutMs: 90000,
           label: 'export',
-          onTimeout: code => failure({ code }),
+          onTimeout: (code, _reason, outcomeUnknown) => failure({ code, outcomeUnknown }),
           run: async (execCtx) => {
             try {
               assertExportActive(execCtx);
               const { format = 'glb', compression = 'none', webpQuality, maxTextureSize, meshoptLevel,
-                lossyDataMaps, quiet = true } = req;
-              validateExportOptions(req);
-              const exp = window.exporter;
-              if (!exp) return failure({ code: 'E_UNSUPPORTED' });
-              const options = { download: false, quiet, signal: execCtx.signal, deadlineAtMs: execCtx.deadlineAtMs };
-              let content;
-              let compressionStats = null;
-              const isBase64 = format === 'glb';
-              if (isBase64 || format === 'gltf') {
-                const res = await exp.exportGLTF(null, {
-                  ...options, binary: isBase64, compression, webpQuality, maxTextureSize, meshoptLevel, lossyDataMaps,
-                });
-                assertExportActive(execCtx);
-                content = isBase64 ? exportBase64(res.buffer, execCtx) : res.json;
-                compressionStats = res.compressionStats || null;
-              } else if (format === 'ply') {
-                const res = await exp.exportPLY(null, { ...options, binary: false });
-                assertExportActive(execCtx);
-                content = res.result;
-              } else if (format === 'stl') {
-                content = exp.exportSTL(null, { ...options, binary: false });
-              } else if (format === 'json') {
-                content = safeJsonSerialize(exp.serializeProject(), 10);
-              } else {
-                content = exp.generateOBJString();
+                lossyDataMaps, binary, quiet = true } = req;
+              const options = {
+                format, compression, webpQuality, maxTextureSize, meshoptLevel, lossyDataMaps, binary,
+                download: false, quiet, signal: execCtx.signal, deadlineAtMs: execCtx.deadlineAtMs,
+              };
+              validateExportOptions(options);
+              const registry = window.commandRegistry;
+              if (!registry || typeof registry.runExporter !== 'function') {
+                return failure({ code: 'E_UNSUPPORTED' });
               }
+              const out = await runExportPipeline({
+                registry,
+                format,
+                target: null,
+                options,
+                serialize: true,
+              });
               assertExportActive(execCtx);
-              if (typeof content !== 'string' || !content) return failure({ code: 'E_EXPORT' });
-              return { success: true, format, content, isBase64, compressionStats };
+              return {
+                success: true,
+                format: out.format,
+                filename: out.filename,
+                mimeType: out.mimeType,
+                sizeBytes: out.sizeBytes,
+                content: out.content,
+                isBase64: out.isBase64,
+                compressionStats: out.compressionStats,
+              };
             } catch (err) { return failure(err); }
           },
         });
@@ -926,6 +936,7 @@ export class StudioBridge {
                 guard: mutationGuard.guard,
                 sessionToken: execCtx.sessionToken,
                 ownerToken: mutationGuard.ownerToken,
+                markDispatched: execCtx.markDispatched,
               });
               if (res && res.ok === false) {
                 return {

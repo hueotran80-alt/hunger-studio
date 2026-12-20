@@ -777,6 +777,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d1_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_lookdev.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_cloud_export.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else
@@ -790,6 +792,7 @@ if [ "$FAST_MODE" != "1" ]; then
   node tests/run_browser_suites.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_agent_execution_integrity_browser.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_browser.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_cloud_export_browser.mjs || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="

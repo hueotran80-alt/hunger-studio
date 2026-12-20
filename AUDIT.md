@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **20/12/2026 — Track 4.5D-3, Cloud, Embed và Export.** Từ `56cc4c3`, kiểm tra local PASS `test_track45d3_mutation_gate.mjs` (11/11), `test_track432_mutation_gate.mjs` (15/15), `test_track41_do_integration.mjs` (6/6), `test_track41_parity_e2e.mjs` (7/7), `test_cloudflare_worker.mjs` (19/19). Đã kiểm tra xung đột phiên bản bằng backend giả lập.
+
 > **20/12/2026 — Track 4.5D-2, Video và LookDev.** Kiểm chứng local trên nhánh `feat/track45d2-video-lookdev` từ `71921e1`. PASS `test_track45d2_mutation_gate.mjs` (9/9), `test_video_export.mjs` (29/29), `test_track45d2_video_browser.mjs` (WebM VP9 và MP4 H.264, 6 frame chuyển động ở 12 FPS, khởi động ứng dụng thật), `test_track41_parity_e2e.mjs` (7/7). Kiểm tra Undo/Redo với HDRI tắt và độ sâu trường ảnh. Chặn thay thế nguồn HDR tùy chỉnh khi không thể Undo. URL video thuộc phiên trình duyệt. Cloud/Export vẫn thuộc phần tiếp theo.
 
 > **20/12/2026 — Track 4.5D-1 đã merge tại `7d6f50e` qua [PR #31](https://github.com/hueotran80-alt/hunger-studio/pull/31).** [CI PR](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50612714591) PASS 4/4. CI trên main lần đầu báo WebSocket chưa mở. Bổ sung chờ tối đa 6 giây cho trạng thái OPEN và isConnected, kiểm tra cùng instance trước và sau khi chờ. Local `REQUIRE_NO_SKIPS=1 node tests/run_browser_suites.mjs browser` PASS 48/48. Đối chứng kết nối trễ và 4 trường hợp lỗi đều cho kết quả mong đợi.
@@ -137,6 +139,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 20/12/2026 — 4.5D-3 giữ nguyên bộ đếm. Chưa xác minh ghi dữ liệu trên Cloud thật.
+
 > 20/12/2026 — 4.5D-2 giữ nguyên bộ đếm. Các hạng mục cần Cloud/Export vẫn mở.
 
 > 20/12/2026 — Giữ nguyên bộ đếm sau khi merge 4.5D-1 và kiểm tra lại Studio Bridge.

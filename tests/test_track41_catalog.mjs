@@ -28,17 +28,17 @@ async function test(name, fn) {
   }
 }
 
-await test('Catalog JSON chunks stay <= 500 lines and contain exact 41 valid unique tools', () => {
+await test('Catalog JSON chunks stay <= 500 lines and contain exact 43 valid unique tools', () => {
   const dir = path.join(ROOT, 'js/agent/catalog');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
-  assert.deepEqual(files, ['agent-policies.json', 'core.json', 'diagnostics.json', 'material-render.json', 'modeling-sculpt-anim.json', 'timeline-rig-physics.json', 'video-lookdev.json']);
+  assert.deepEqual(files, ['agent-policies.json', 'cloud-export.json', 'core.json', 'diagnostics.json', 'material-render.json', 'modeling-sculpt-anim.json', 'timeline-rig-physics.json', 'video-lookdev.json']);
   for (const f of files) {
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
     assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
   }
-  assert.equal(MCP_CATALOG.length, 41);
-  assert.equal(MCP_TOOL_MAP.size, 41);
-  assert.equal(MCP_TOOLS.length, 41);
+  assert.equal(MCP_CATALOG.length, 43);
+  assert.equal(MCP_TOOL_MAP.size, 43);
+  assert.equal(MCP_TOOLS.length, 43);
   assert.deepEqual(MCP_TOOLS.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
   assert.deepEqual(toMcpToolDefinitions().map((t) => t.name), MCP_CATALOG.map((t) => t.name));
 });

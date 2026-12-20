@@ -170,8 +170,12 @@ await test('6. Dockerfile + isolated local runtime staging probe serves /healthz
     }
     fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
     fs.copyFileSync(path.join(ROOT, 'scripts/blend_to_glb.py'), path.join(tmpDir, 'scripts/blend_to_glb.py'));
-    fs.mkdirSync(path.join(tmpDir, 'js/ai'), { recursive: true });
-    fs.copyFileSync(path.join(ROOT, 'js/ai/ai-provider-catalog.json'), path.join(tmpDir, 'js/ai/ai-provider-catalog.json'));
+    const runtime = dockerfile.slice(dockerfile.lastIndexOf('FROM ')).split(/\r?\n/);
+    for (const rel of ['js/ai/ai-provider-catalog.json', 'js/agent/catalog/material-render.json']) {
+      assert.ok(runtime.includes(`COPY ${rel} ./${rel}`), `Runtime stage must copy ${rel}`);
+      fs.mkdirSync(path.dirname(path.join(tmpDir, rel)), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, rel), path.join(tmpDir, rel));
+    }
     fs.mkdirSync(path.join(tmpDir, 'dist/assets'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'dist/models'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'dist/vendor/occt-worker'), { recursive: true });

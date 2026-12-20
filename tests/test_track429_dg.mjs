@@ -17,6 +17,7 @@ import { ROOT, withDomStubs } from './track4/test_helpers.mjs';
 import { createAgent } from '../js/agent/agent-api.js';
 import { syncAgentToolsToRegistry } from '../js/agent/agent-registry-sync.js';
 import { StudioBridge } from '../js/core/studio-bridge.js';
+import { registerCoreExporters } from '../js/exporters/export-pipeline.js';
 import { CommandRegistry } from '../js/core/command-registry.js';
 import { compressGlbBuffer, packGlb } from '../js/exporters/glb-compressor.js';
 
@@ -90,6 +91,8 @@ async function bridgeFixture(t) {
   const app = { sceneManager, engine, exporter: f.exp };
   const agent = await createAgent(app);
   const registry = new CommandRegistry({ sceneManager, txManager: agent._tx, agent });
+  app.commandRegistry = registry;
+  registerCoreExporters(registry, { getExporter: () => f.exp, getSceneManager: () => sceneManager });
   await syncAgentToolsToRegistry({ commandRegistry: registry, sceneManager, agent });
   expose(t, { app, agent, commandRegistry: registry, sceneManager, exporter: f.exp });
   const bridge = new StudioBridge({ sceneManager, engine, autoConnect: false });
@@ -247,7 +250,7 @@ function assertToolError(msg, code) {
   assert.doesNotMatch(JSON.stringify(msg.result), /Successfully exported|Traceback/);
 }
 const invalid = [
-  { format: 'fbx' }, { compression: 'draco' }, { compression: 'webp' },
+  { format: 'unknown' }, { format: 'fbx', compression: 'meshopt' }, { compression: 'draco' }, { compression: 'webp' },
   { format: 'obj', compression: 'meshopt' }, { format: 1 }, { compression: null },
   { max_texture_size: 12 }, { max_texture_size: 100.5 }, { webp_quality: '0.7' },
   { webp_quality: 1.1 }, { max_texture_size: 4097 }, { save_path: false }, { not_a_parameter: true },

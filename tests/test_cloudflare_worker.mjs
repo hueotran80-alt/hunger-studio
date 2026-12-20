@@ -327,7 +327,7 @@ await test('/api/cloud/assets validates GLB magic, uses atomic cloud_reserve_ass
     }), envOk);
     assert.equal(badRes.status, 415);
 
-    // 2. Valid GLB reserves atomically and writes to R2
+    // 2. Valid GLB without `public` defaults strictly to PRIVATE (public: false) with owner-only download URL
     const okRes = await worker.fetch(new Request('https://hunger.example/api/cloud/assets', {
       method: 'POST',
       headers: { Authorization: 'Bearer jwt', 'Content-Type': 'application/json' },
@@ -335,10 +335,31 @@ await test('/api/cloud/assets validates GLB magic, uses atomic cloud_reserve_ass
     }), envOk);
     assert.equal(okRes.status, 200);
     const okBody = await okRes.json();
+    assert.equal(okBody.asset.public, false);
+    assert.match(okBody.asset.url || '', /^\/api\/cloud\/assets\/[^/]+\/download$/);
     assert.equal(okBody.asset.credits, 95);
     assert.equal(r2Ok.store.size, 1);
     const storedKey = [...r2Ok.store.keys()][0];
     assert.ok(storedKey.startsWith(`user_uploads/${userId}/`) && storedKey.endsWith('.glb'));
+
+    // 2b. Non-boolean `public` is rejected strictly (400 E_INVALID_ARG)
+    const badPubRes = await worker.fetch(new Request('https://hunger.example/api/cloud/assets', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer jwt', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'badpub.glb', public: 'false', dataBase64: makeValidGlbBase64() }),
+    }), envOk);
+    assert.equal(badPubRes.status, 400);
+
+    // 2c. Explicit `public: true` returns public URL
+    const pubRes = await worker.fetch(new Request('https://hunger.example/api/cloud/assets', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer jwt', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'pubhero.glb', public: true, dataBase64: makeValidGlbBase64() }),
+    }), envOk);
+    assert.equal(pubRes.status, 200);
+    const pubBody = await pubRes.json();
+    assert.equal(pubBody.asset.public, true);
+    assert.match(pubBody.asset.url || '', /^\/api\/cloud\/public\/assets\//);
 
     // 3. R2 write failure triggers DB row delete + R2 cleanup + credit refund
     calls.length = 0;
@@ -668,7 +689,7 @@ await test('/mcp JSON-RPC 2.0 and CLI REST bridge route through BRIDGE_HUB Durab
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
   }), env);
   const listJson = await listRes.json();
-  assert.equal(listJson.result.tools.length, 41);
+  assert.equal(listJson.result.tools.length, 43);
 
   // 3. MCP tools/call with valid Bearer token
   const sceneRes = await worker.fetch(new Request('https://hunger.example/mcp?session=hg_demo1', {

@@ -48,13 +48,14 @@ except ImportError:
 from mcp_motion_tools import build_timeline_dispatch, build_physics_dispatch, build_rig_dispatch
 from mcp_diag_tools import build_diag_dispatch
 from mcp_video_tools import build_video_lookdev_dispatch
+from mcp_cloud_export_tools import BINARY_EXPORT_FORMATS, build_cloud_export_dispatch, validate_export_payload
 
 DEFAULT_SERVER_URL = os.environ.get("STUDIO_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
 DEFAULT_SESSION = os.environ.get("STUDIO_SESSION", "default").strip() or "default"
 WORKSPACE_ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 PBR_CATALOG_PATH = os.path.join(WORKSPACE_ROOT, '.agents', 'skills', 'hunger-surface-pbr', 'references', 'pbr-archetypes.json')
 MCP_CATALOG_DIR = os.path.join(WORKSPACE_ROOT, "js", "agent", "catalog")
-MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json", "timeline-rig-physics.json", "diagnostics.json", "video-lookdev.json")
+MCP_CATALOG_FILES = ("core.json", "material-render.json", "modeling-sculpt-anim.json", "timeline-rig-physics.json", "diagnostics.json", "video-lookdev.json", "cloud-export.json")
 ALLOWED_TX_MODES = frozenset(("none", "shallow", "deep", "delta", "staged", "external", "dynamic"))
 
 
@@ -367,13 +368,7 @@ def studio_material_ingest(target: str, maps: dict, options: dict = None) -> str
     return studio_agent_call("material.ingest", [target.strip(), maps, options or {}])
 
 
-@mcp.tool()
-def studio_agent_call(method: str, args: list = None) -> str:
-    """Call a public window.agent method (e.g. scene.tree) with positional args.
-
-    Returns the agent JSON {ok,data} / {ok:false,error} contract unchanged.
-    The trusted agent.exec method uses the agent's isolated worker, not legacy DSL eval.
-    """
+def _studio_agent_call(method: str, args: list = None, confirm: bool = False) -> str:
     timeout_ms = get_tool_timeout_ms(method)
     req_payload = {
         'method': method,
@@ -381,6 +376,8 @@ def studio_agent_call(method: str, args: list = None) -> str:
         'timeoutMs': timeout_ms,
         'requestId': uuid.uuid4().hex,
     }
+    if confirm is True:
+        req_payload['confirm'] = True
     res = _request('/api/agent/call', req_payload, timeout_s=min(125.0, (timeout_ms / 1000.0) + 5.0))
     if not isinstance(res, dict) or not isinstance(res.get('ok'), bool):
         res = {'ok': False, 'error': {
@@ -388,6 +385,16 @@ def studio_agent_call(method: str, args: list = None) -> str:
             'hint': 'Run the local studio server and open the studio browser.', 'toolId': method,
         }}
     return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def studio_agent_call(method: str, args: list = None) -> str:
+    """Call a public window.agent method (e.g. scene.tree) with positional args.
+
+    Returns the agent JSON {ok,data} / {ok:false,error} contract unchanged.
+    The trusted agent.exec method uses the agent's isolated worker, not legacy DSL eval.
+    """
+    return _studio_agent_call(method, args)
 
 
 @mcp.tool()
@@ -511,11 +518,14 @@ def studio_capture_viewport(save_path: str = ""):
 
 class _ExportFailure(str):
     """Direct callers keep a string; MCP never infers failure from text."""
-    def __new__(cls, code, message=None):
+    def __new__(cls, code, message=None, outcome_unknown=False):
         if not isinstance(code, str) or not re.fullmatch(r"E_[A-Z][A-Z0-9_]{0,47}", code):
             code = "E_EXPORT"
         reason = message or f"Model export failed ({code})."
-        return super().__new__(cls, _json_error(code, f"Export Error: {reason}"))
+        raw = json.loads(_json_error(code, f"Export Error: {reason}"))
+        if outcome_unknown is True:
+            raw["error"]["outcomeUnknown"] = True
+        return super().__new__(cls, json.dumps(raw, ensure_ascii=False))
 
 
 def _validate_glb(data, stats):
@@ -577,12 +587,14 @@ def studio_export_model(
     format: str = "glb",
     save_path: str = "",
     compression: str = "none",
+    meshopt_level: str = "medium",
+    lossy_data_maps: bool = False,
     webp_quality: float = 0.85,
     max_texture_size: int = 1024,
 ) -> str:
     """
-    Export the 3D scene in glTF 2.0 Binary (.glb), glTF (.gltf), Wavefront OBJ (.obj), STL (.stl for 3D printing), Stanford PLY (.ply), or JSON project (.json) format.
-    Supports optional GLB compression ('none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with webp_quality and max_texture_size.
+    Export the 3D scene in GLB, GLTF, OBJ, STL, PLY, JSON, FBX, USDZ, 3MF, STEP, BVH, or WBS format through CommandRegistry.runExporter.
+    Supports optional GLB compression ('none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with meshopt_level, lossy_data_maps, webp_quality and max_texture_size.
     If save_path is provided, saves the file to disk.
     """
     props = MCP_TOOL_MAP["studio_export_model"]["inputSchema"]["properties"]
@@ -591,6 +603,10 @@ def studio_export_model(
         return _ExportFailure("E_INVALID_ARG", "Unsupported export format.")
     if comp not in props["compression"]["enum"] or (fmt != "glb" and comp != "none"):
         return _ExportFailure("E_INVALID_ARG", "Unsupported compression for this format.")
+    if meshopt_level not in ("medium", "high"):
+        return _ExportFailure("E_INVALID_ARG", "meshopt_level must be medium or high.")
+    if type(lossy_data_maps) is not bool:
+        return _ExportFailure("E_INVALID_ARG", "lossy_data_maps must be boolean.")
     if type(webp_quality) not in (int, float) or not 0 <= webp_quality <= 1:
         return _ExportFailure("E_INVALID_ARG", "webp_quality must be between 0 and 1.")
     if (type(max_texture_size) not in (int, float) or not 64 <= max_texture_size <= 4096
@@ -606,30 +622,47 @@ def studio_export_model(
         return _ExportFailure("E_INVALID_ARG", "Invalid workspace save_path.")
     t_ms = get_tool_timeout_ms("studio_export_model")
     deadline = time.monotonic() + t_ms / 1000
+    is_binary = fmt in BINARY_EXPORT_FORMATS
     try:
         _check_export_active(deadline)
         active = _export_context.get()
-        res = _request("/api/export", {
-            "format": fmt, "compression": comp, "webpQuality": webp_quality,
-            "maxTextureSize": int(max_texture_size), "timeoutMs": t_ms,
-            "requestId": active[0] if active else uuid.uuid4().hex,
-        }, timeout_s=t_ms / 1000)
+        req_body = {
+            "format": fmt, "compression": comp,
+            "meshoptLevel": meshopt_level, "lossyDataMaps": lossy_data_maps,
+            "webpQuality": webp_quality, "maxTextureSize": int(max_texture_size),
+            "timeoutMs": t_ms, "requestId": active[0] if active else uuid.uuid4().hex,
+        }
+        if fmt in ("stl", "ply"):
+            req_body["binary"] = False
+        res = _request("/api/export", req_body, timeout_s=t_ms / 1000)
         _check_export_active(deadline)
         if not isinstance(res, dict):
             return _ExportFailure("E_EXPORT", "Invalid bridge response.")
         if res.get("success") is not True or res.get("ok") is False or res.get("error"):
             error = res.get("error")
             code = error.get("code") if isinstance(error, dict) else None
-            return _ExportFailure(code or res.get("code"))
+            msg = error.get("message") if isinstance(error, dict) and isinstance(error.get("message"), str) else ""
+            return _ExportFailure(
+                code or res.get("code"),
+                msg,
+                outcome_unknown=bool(isinstance(error, dict) and error.get("outcomeUnknown") is True),
+            )
         content = res.get("content")
         if (not isinstance(content, str) or not content or res.get("format", fmt) != fmt
-                or res.get("isBase64") is not (fmt == "glb")):
+                or res.get("isBase64") is not is_binary):
             return _ExportFailure("E_EXPORT", "Invalid export payload.")
-        if fmt == "glb" and (len(content) % 4 or content.endswith("===")):
+        # 24 MiB raw binary expands to 32 MiB base64. Text has a 32 MiB UTF-8 limit.
+        if len(content) > 32 * 1024 * 1024:
+            return _ExportFailure("E_TOO_LARGE", "Export exceeds transport budget.")
+        if is_binary and (len(content) % 4 or content.endswith("===")):
             return _ExportFailure("E_EXPORT", "Invalid export payload.")
-        data = base64.b64decode(content, validate=True) if fmt == "glb" else content.encode("utf-8")
-        if fmt == "glb":
-            _validate_glb(data, res.get("compressionStats"))
+        data = base64.b64decode(content, validate=True) if is_binary else content.encode("utf-8")
+        try:
+            if len(data) > (24 if is_binary else 32) * 1024 * 1024:
+                return _ExportFailure("E_TOO_LARGE", "Export exceeds transport budget.")
+            validate_export_payload(fmt, data, res.get("compressionStats"), glb_validator=_validate_glb)
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            return _ExportFailure("E_EXPORT", "Invalid export payload.")
         size_kb = len(data) / 1024
         msg = f"Successfully exported {fmt.upper()} model ({size_kb:.1f} KB) to: {target_path}"
         stats = res.get("compressionStats")
@@ -1011,6 +1044,39 @@ def studio_video_lookdev(
     try:
         method, args = build_video_lookdev_dispatch(
             action, artifact_id, preset, contract, options, _require_object,
+        )
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return studio_agent_call(method, args)
+
+
+@mcp.tool()
+def studio_cloud_control(
+    action: str = "status",
+    id: str = "",
+    name: str = "",
+    options: dict = None,
+) -> str:
+    """Manage private-by-default Cloud projects and GLB assets (explicit overwrite+CAS, strict boolean public, real UI confirm)."""
+    try:
+        method, args, confirm = build_cloud_export_dispatch(
+            "studio_cloud_control", action, id, name, "", options, _require_object,
+        )
+    except ValueError as exc:
+        return _json_error("E_INVALID_ARG", str(exc))
+    return _studio_agent_call(method, args, confirm=confirm)
+
+
+@mcp.tool()
+def studio_embed_share(
+    action: str = "validate_url",
+    model_url: str = "",
+    options: dict = None,
+) -> str:
+    """Validate hosted model URLs and build safe embed.html URLs or iframe snippets using app-controlled trusted origins."""
+    try:
+        method, args, _ = build_cloud_export_dispatch(
+            "studio_embed_share", action, "", "", model_url, options, _require_object,
         )
     except ValueError as exc:
         return _json_error("E_INVALID_ARG", str(exc))

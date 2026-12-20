@@ -11,7 +11,7 @@ import { createAgent } from '../../js/agent/agent-api.js';
 import { calibratePBR } from '../../js/core/pbr-calibrator.js';
 import { RapidStudio } from '../../js/scripting/rapid-api.js';
 import { defineProbe } from './probe_runner.mjs';
-import { ROOT, withDomStubs, makeSceneFixture, invokeEdgeMcp, invokeEdgeMcpRpc, runPythonJson, assertCameraFrameDispatch, assertAnimPlayDispatch, assertUvUnwrapDispatch } from './test_helpers.mjs';
+import { ROOT, withFileReaderStub, withDomStubs, makeSceneFixture, invokeEdgeMcp, invokeEdgeMcpRpc, runPythonJson, assertCameraFrameDispatch, assertAnimPlayDispatch, assertUvUnwrapDispatch } from './test_helpers.mjs';
 
 export const MCP_CORE_PROBES = [
   defineProbe({
@@ -193,17 +193,20 @@ print(json.dumps({"text": text, "calls": calls}))
     phase: '4.2',
     expectRed: false,
     expectedFailureMatch: /agent\.export\.glb.*meshopt|E_INVALID_ARG/,
-    run: () => withDomStubs(async () => {
-      const { app } = makeSceneFixture();
-      app.exporter = {
-        async exportGLTF() {
-          return { buffer: new Uint8Array([1, 2, 3, 4]).buffer, compressionStats: { rawBytes: 4, compressedBytes: 4, savingsPct: 0 } };
-        },
-      };
+    run: () => withFileReaderStub(() => withDomStubs(async () => {
+      const { app, scene, sm, engine } = makeSceneFixture();
+      const { StudioExporter } = await import('../../js/exporters/export-import.js');
+      const { CommandRegistry } = await import('../../js/core/command-registry.js');
+      const { registerCoreExporters } = await import('../../js/exporters/export-pipeline.js');
+      sm.addObject(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()));
+      app.exporter = new StudioExporter({scene, sceneManager: sm, engine});
+      app.commandRegistry = new CommandRegistry({sceneManager: sm});
+      registerCoreExporters(app.commandRegistry, {getExporter: () => app.exporter});
       const agent = await createAgent(app);
       const res = await agent.export.glb({ compression: 'meshopt' });
+      assert.equal(res.data?.compressionStats?.meshoptCompressed, true, JSON.stringify(res.error));
       assert.equal(res.ok, true, `agent.export.glb({compression:'meshopt'}) failed: ${res.error?.code} ${res.error?.message}`);
-    }),
+    })),
   }),
 
   defineProbe({

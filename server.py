@@ -410,6 +410,30 @@ def _load_ai_provider_catalog():
 
 
 AI_PROVIDER_CATALOG = _load_ai_provider_catalog()
+
+
+def _load_export_catalog_spec():
+    catalog_path = os.path.join(BASE_DIR, "js", "agent", "catalog", "material-render.json")
+    with open(catalog_path, "r", encoding="utf-8") as fh:
+        entries = json.load(fh)
+    if not isinstance(entries, list):
+        raise RuntimeError("Invalid js/agent/catalog/material-render.json")
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("name") == "studio_export_model":
+            props = entry.get("inputSchema", {}).get("properties", {})
+            formats = props.get("format", {}).get("enum")
+            compressions = props.get("compression", {}).get("enum")
+            if not isinstance(formats, list) or not isinstance(compressions, list):
+                raise RuntimeError("Invalid studio_export_model schema in material-render.json")
+            return {
+                "formats": tuple(formats),
+                "compressions": tuple(compressions),
+                "defaultFormat": props.get("format", {}).get("default", "glb"),
+            }
+    raise RuntimeError("studio_export_model missing from material-render.json")
+
+
+EXPORT_CATALOG_SPEC = _load_export_catalog_spec()
 MAX_MANAGED_KEY_ATTEMPTS = 3
 MAX_MODEL_ID_LEN = 128
 
@@ -3144,10 +3168,13 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 remaining = _agent_remaining(call_deadline)
                 req_id = str(body.get('requestId') or uuid.uuid4().hex)[:128]
                 rem_ms = max(1, int(remaining * 1000))
-                response = bridge_hub.send_and_wait({
+                bridge_payload = {
                     'action': 'agent', 'method': method, 'args': args,
                     'requestId': req_id, 'timeoutMs': rem_ms, 'remainingMs': rem_ms,
-                }, timeout=remaining)
+                }
+                if body.get('confirm') is True:
+                    bridge_payload['confirm'] = True
+                response = bridge_hub.send_and_wait(bridge_payload, timeout=remaining)
                 _agent_remaining(call_deadline)
                 if not isinstance(response, dict) or not isinstance(response.get('ok'), bool):
                     if isinstance(response, dict):
@@ -3843,15 +3870,31 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 future.cancel()
                 return self._send_json(504, {"success": False})
 
-        # REST API: Export Scene
+        # REST API: Export Scene (validated strictly against shared material-render.json catalog)
         if path == '/api/export':
-            fmt = body.get("format", "obj")
+            fmt = body.get("format", EXPORT_CATALOG_SPEC["defaultFormat"])
+            if not isinstance(fmt, str) or fmt not in EXPORT_CATALOG_SPEC["formats"]:
+                return self._send_json(400, {"success": False, "ok": False, "error": {"code": "E_INVALID_ARG", "message": "Unsupported export format."}})
+            comp = body.get("compression", "none")
+            if comp is not None and (not isinstance(comp, str) or comp not in EXPORT_CATALOG_SPEC["compressions"] or (fmt != "glb" and comp != "none")):
+                return self._send_json(400, {"success": False, "ok": False, "error": {"code": "E_INVALID_ARG", "message": "Unsupported compression for format."}})
+            meshopt_level = body.get("meshoptLevel")
+            if meshopt_level is not None and meshopt_level not in ("medium", "high"):
+                return self._send_json(400, {"success": False, "ok": False, "error": {"code": "E_INVALID_ARG", "message": "Invalid meshoptLevel."}})
+            lossy_data = body.get("lossyDataMaps")
+            if lossy_data is not None and type(lossy_data) is not bool:
+                return self._send_json(400, {"success": False, "ok": False, "error": {"code": "E_INVALID_ARG", "message": "lossyDataMaps must be boolean."}})
+            if "binary" in body and body["binary"] is not None:
+                if type(body["binary"]) is not bool or (fmt in ("stl", "ply") and body["binary"] is not False):
+                    return self._send_json(400, {"success": False, "ok": False, "error": {"code": "E_INVALID_ARG", "message": "Invalid binary flag for format."}})
             t_s = self._clamped_bridge_timeout(body.get("timeoutMs"), default_s=90.0)
             t_ms = max(1, int(round(t_s * 1000)))
             req_id = str(body.get("requestId") or uuid.uuid4().hex)[:128]
             payload = {"action": "export", "format": fmt, "requestId": req_id, "timeoutMs": t_ms, "remainingMs": t_ms}
             payload["_export_session"] = self.headers.get("X-Studio-Session") or "default"
-            for opt_key in ("compression", "webpQuality", "maxTextureSize"):
+            if fmt in ("stl", "ply"):
+                payload["binary"] = False
+            for opt_key in ("compression", "webpQuality", "maxTextureSize", "meshoptLevel", "lossyDataMaps"):
                 if opt_key in body and body[opt_key] is not None:
                     payload[opt_key] = body[opt_key]
             res = bridge_hub.send_and_wait(payload, timeout=t_s)
