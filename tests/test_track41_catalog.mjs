@@ -28,17 +28,17 @@ async function test(name, fn) {
   }
 }
 
-await test('Catalog JSON chunks stay <= 500 lines and contain exact 39 valid unique tools', () => {
+await test('Catalog JSON chunks stay <= 500 lines and contain exact 40 valid unique tools', () => {
   const dir = path.join(ROOT, 'js/agent/catalog');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
-  assert.deepEqual(files, ['agent-policies.json', 'core.json', 'material-render.json', 'modeling-sculpt-anim.json', 'timeline-rig-physics.json']);
+  assert.deepEqual(files, ['agent-policies.json', 'core.json', 'diagnostics.json', 'material-render.json', 'modeling-sculpt-anim.json', 'timeline-rig-physics.json']);
   for (const f of files) {
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').length;
     assert.ok(lines <= 500, `${f} exceeded 500 lines (${lines})`);
   }
-  assert.equal(MCP_CATALOG.length, 39);
-  assert.equal(MCP_TOOL_MAP.size, 39);
-  assert.equal(MCP_TOOLS.length, 39);
+  assert.equal(MCP_CATALOG.length, 40);
+  assert.equal(MCP_TOOL_MAP.size, 40);
+  assert.equal(MCP_TOOLS.length, 40);
   assert.deepEqual(MCP_TOOLS.map((t) => t.name), MCP_CATALOG.map((t) => t.name));
   assert.deepEqual(toMcpToolDefinitions().map((t) => t.name), MCP_CATALOG.map((t) => t.name));
 });
@@ -109,6 +109,17 @@ await test('Mapped agent methods in catalog exist in AgentManifest and resolve c
   assert.equal(getPolicyByAgentMethod('paintLayer.stroke')?.readOnly, false);
   assert.equal(getPolicyByAgentMethod('bake.listModes')?.readOnly, true);
   assert.equal(getPolicyByAgentMethod('bake.map')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('diag.budget')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('diag.mesh')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('diag.scene')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('diag.repairMesh')?.readOnly, false);
+  assert.equal(getPolicyByAgentMethod('diag.repairMesh')?.txMode, 'deep');
+  assert.equal(getPolicyByAgentMethod('lod.status')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('lod.enableAutoLOD')?.txMode, 'deep');
+  assert.equal(getPolicyByAgentMethod('lod.setDetail')?.txMode, 'deep');
+  assert.equal(getPolicyByAgentMethod('lod.disableAutoLOD')?.txMode, 'deep');
+  assert.equal(getPolicyByAgentMethod('collection.tree')?.readOnly, true);
+  assert.equal(getPolicyByAgentMethod('collection.create')?.txMode, 'shallow');
 });
 
 await test('Negative controls: duplicate ID, bad txMode, timeout > 120000, missing target throw', () => {

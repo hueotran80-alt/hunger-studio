@@ -19,8 +19,11 @@ export function visitGeometryHistoryBuffers(geometry, visit) {
 }
 
 export function commandGeometrySnapshots(command) {
-  return [command.oldGeometry, command.newGeometry, command.before?.geometry, command.after?.geometry,
+  const out = [command.oldGeometry, command.newGeometry, command.before?.geometry, command.after?.geometry,
     command.before?.baseGeometry, command.after?.baseGeometry];
+  if (Array.isArray(command.oldGeometries)) out.push(...command.oldGeometries);
+  if (Array.isArray(command.newGeometries)) out.push(...command.newGeometries);
+  return out;
 }
 
 export function visitGeometrySnapshotBuffers(command, visit) {

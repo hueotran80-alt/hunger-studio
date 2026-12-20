@@ -65,15 +65,15 @@ await test('Track C3: COMMUNITY_FEATURED_ITEMS has 6 real shipped GLBs with exac
   assert.equal(searchHorse[0].id, 'featured-horse-cc0');
 });
 
-await test('MCP Parity: studio_mcp.py (@mcp.tool) and cloudflare/mcp-endpoint.js expose identical 39 tools', () => {
+await test('MCP Parity: studio_mcp.py (@mcp.tool) and cloudflare/mcp-endpoint.js expose identical 40 tools', () => {
   const cfNames = MCP_TOOLS.map((t) => t.name);
-  assert.equal(cfNames.length, 39, `Expected 39 Cloudflare MCP tools, got ${cfNames.length}`);
-  assert.equal(new Set(cfNames).size, 39, 'Duplicate Cloudflare MCP tool names detected');
+  assert.equal(cfNames.length, 40, `Expected 40 Cloudflare MCP tools, got ${cfNames.length}`);
+  assert.equal(new Set(cfNames).size, 40, 'Duplicate Cloudflare MCP tool names detected');
 
   const pySrc = fs.readFileSync(path.join(ROOT, 'studio_mcp.py'), 'utf8');
   const pyMatches = [...pySrc.matchAll(/@mcp\.tool\(\)\s*(?:async\s+)?def\s+([a-zA-Z0-9_]+)\s*\(/g)];
   const pyNames = pyMatches.map((m) => m[1]);
-  assert.equal(pyNames.length, 39, `Expected 39 studio_mcp.py tools, got ${pyNames.length}`);
+  assert.equal(pyNames.length, 40, `Expected 40 studio_mcp.py tools, got ${pyNames.length}`);
   assert.deepEqual([...pyNames].sort(), [...cfNames].sort());
 });
 

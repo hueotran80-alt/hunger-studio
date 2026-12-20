@@ -13,6 +13,7 @@
 
 import { MCP_CATALOG, toMcpToolDefinitions, getToolContract, resolveToolTimeoutMs } from '../js/agent/mcp-catalog.js';
 import { buildMotionMcpCommand } from './mcp-motion-dispatch.js';
+import { buildDiagMcpCommand } from './mcp-diag-dispatch.js';
 import { buildStudioGenerateDisabledPayload } from '../js/ai/execution-policy.js';
 import { glbByteLength } from './glb-payload.js';
 import { assertExportActive, runExportStage, validateExportOptions } from '../js/exporters/export-lifecycle.js';
@@ -1021,6 +1022,10 @@ export async function handleMcpEndpoint(request, env, url, worker) {
       case 'studio_timeline_control':
       case 'studio_rig_control': {
         commandPayload = buildMotionMcpCommand(toolName, args, { requireAgentIdArg });
+        break;
+      }
+      case 'studio_diag_control': {
+        commandPayload = buildDiagMcpCommand(toolName, args, { requireAgentIdArg });
         break;
       }
       case 'studio_preferences': {

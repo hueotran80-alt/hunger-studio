@@ -1368,7 +1368,8 @@ export class SceneManager extends EventEmitter {
       }
       this._forEachCommandSubjectNode(cmd, (node) => {
         if (found) return;
-        if (node.geometry === geometry || node.userData?.baseGeometry === geometry) {
+        if (node.geometry === geometry || node.userData?.baseGeometry === geometry ||
+            (Array.isArray(node.userData?._autoLodGeoms) && node.userData._autoLodGeoms.includes(geometry))) {
           found = true;
         }
       }, excludeRoot);
