@@ -783,7 +783,8 @@ fi
 if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 67/68  All 14 Headless Browser, WebGL & Chaos UI Suites (0 failed, 0 COEP blocked, 0 uncaught) =="
-  npm run test:browser || status=1
+  node tests/run_browser_suites.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_agent_execution_integrity_browser.mjs || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
