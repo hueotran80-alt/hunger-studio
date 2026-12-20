@@ -740,11 +740,16 @@
       {
         name: 'Bridge có đúng một WebSocket và đang mở',
         async run(win) {
-          if (!win.studioBridge) throw new Error('không có studioBridge');
-          if (win.studioBridge !== win.app.bridge) throw new Error('tồn tại bridge thứ hai ngoài app');
-          if (!win.studioBridge.ws || win.studioBridge.ws.readyState !== 1) {
-            throw new Error('WebSocket bridge chưa mở');
+          const bridge = win.studioBridge;
+          if (!bridge) throw new Error('không có studioBridge');
+          if (bridge !== win.app.bridge) throw new Error('tồn tại bridge thứ hai ngoài app');
+          // The async status lookup and the 2.5s reconnect timer can outlive UI startup.
+          try {
+            await waitUntil(() => bridge.ws?.readyState === win.WebSocket.OPEN && bridge.isConnected, 6000, 'StudioBridge OPEN');
+          } catch (err) {
+            throw new Error(`${err.message} (readyState=${bridge.ws?.readyState ?? 'missing'}, connected=${bridge.isConnected})`);
           }
+          if (bridge !== win.app.bridge || bridge !== win.studioBridge) throw new Error('studioBridge đã bị thay thế');
           return 'một kết nối WS duy nhất, trạng thái OPEN';
         },
       },
