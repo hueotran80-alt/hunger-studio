@@ -982,9 +982,6 @@ export class SceneSnapshotter {
     if (d.collections && sm.collectionManager?.fromJSON && d.collections[side]) {
       sm.collectionManager.fromJSON(JSON.parse(d.collections[side]), { silent: true });
     }
-    if (d.lookDev && d.lookDev[side]) {
-      this._getLookDevRuntime()?._applyEnvironmentState?.(JSON.parse(d.lookDev[side]));
-    }
     if (d.timeline) {
       const tl = this._getTimeline();
       if (tl && d.timeline[side]) this._restoreTimeline(tl, d.timeline[side]);
@@ -1089,6 +1086,10 @@ export class SceneSnapshotter {
     addedReg.forEach(o => sm.emit('objectAdded', { object: o, parent: o.parent }));
     sm.emit('hierarchyChanged');
     sm.emit('selectionChanged', { selected: sm.getSelectedObjects(), active: sm.activeObject });
+    // Camera registration reapplies optics and can reset depth of field. Restore the final pass settings last.
+    if (d.lookDev && d.lookDev[side]) {
+      this._getLookDevRuntime()?._applyEnvironmentState?.(JSON.parse(d.lookDev[side]));
+    }
     if (typeof window !== 'undefined') {
       window.outliner?.render?.();
       const em = window.editMode;

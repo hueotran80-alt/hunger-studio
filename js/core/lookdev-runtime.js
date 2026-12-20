@@ -139,16 +139,17 @@ export class LookDevRuntime {
     const env = this._getEnvStudio();
     if (env && state.environment) {
       const s = state.environment;
-      env.enableHdri(s.hdriEnabled);
-      if (s.hdriEnabled) {
-        env.setHdriPreset(s.hdriPreset);
+      // Never replace a user import made after this history entry.
+      if (!env.customHdrSource && !env.customHdrTexture && !env.customHdrPmremTarget) {
+        env.currentHdriPreset = s.hdriPreset;
+        env.enableHdri(s.hdriEnabled);
         env.setEnvironmentIntensity(s.hdriIntensity);
         env.setEnvironmentRotation(s.hdriRotation);
       }
       if (env.toggleHdriBackground) env.toggleHdriBackground(s.showHdriBackground);
       if (env.setBackgroundBlurriness) env.setBackgroundBlurriness(s.backgroundBlurriness);
       env.enableSky(s.skyEnabled, s.skyParams);
-      env.enableFog(s.fogEnabled, s.fogParams);
+      env.enableFog(s.fogEnabled, s.fogParams, { restoreRange: true });
     }
     const raster = this.engine?.rasterRenderer;
     if (raster) raster.setPreset(state.render.quality);
@@ -226,6 +227,12 @@ export class LookDevRuntime {
     const contract = validation.contract;
     const sm = this.sceneManager;
     if (!sm || !this.studio || !this.engine) return { ok: false, code: 'E_UNSUPPORTED' };
+    // Switching to a procedural preset disposes the imported texture and PMREM.
+    // JSON history cannot recreate these GPU resources.
+    const env = this._getEnvStudio();
+    if (env?.customHdrSource || env?.customHdrTexture || env?.customHdrPmremTarget) {
+      return { ok: false, code: 'E_UNSUPPORTED', message: 'Select a built-in environment before applying LookDev. Undo cannot restore an imported HDR texture.' };
+    }
     const useBatch = options.useBatch !== false;
     const label = options.label || `Apply Look-Dev: ${contract.id}`;
     const rollbackOwnedBatch = (ownedBatch) => {
@@ -268,7 +275,6 @@ export class LookDevRuntime {
         if (c.frameTarget) this.studio.frameCamera(c.frameTarget, { fillRatio: c.frameFillRatio });
       }
 
-      const env = this._getEnvStudio();
       if (env) {
         env.enableHdri(contract.environment.hdriEnabled);
         if (contract.environment.hdriEnabled) {

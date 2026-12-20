@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Track 4.5D-2 Focused Core-Invariant Mutation Gate (8 causal ESM mutants).
+ * Track 4.5D-2 Focused Core-Invariant Mutation Gate (9 causal ESM mutants).
  * Verifies exact causal FAIL on target probe (no 0-hit, no survivor, no crash).
  */
 import assert from 'node:assert/strict';
@@ -19,10 +19,9 @@ const MUTATABLE_SUFFIXES = Object.freeze([
 ]);
 
 async function loadMutatedDeps(importMut) {
-  const [apiMod, vemMod, ldMod, rapidMod] = await Promise.all([
+  const [apiMod, vemMod, rapidMod] = await Promise.all([
     importMut('js/agent/agent-api.js'),
     importMut('js/render/video-export.js'),
-    importMut('js/core/lookdev-runtime.js'),
     importMut('js/scripting/rapid-api.js'),
   ]);
   return {
@@ -31,7 +30,6 @@ async function loadMutatedDeps(importMut) {
     acquireVideoExportLock: vemMod.acquireVideoExportLock,
     getVideoExportLockState: vemMod.getVideoExportLockState,
     createVideoAbortError: vemMod.createVideoAbortError,
-    LookDevRuntime: ldMod.LookDevRuntime,
     RapidStudio: rapidMod.RapidStudio,
   };
 }
@@ -101,9 +99,18 @@ const MUTATIONS = [
     'M-45D2-08',
     'js/agent/agent-core.js',
     'VID-02',
-    /Undo must detach LookDev-owned light\.target/,
+    // RapidStudio parents the target to its light. Only a target-only edit isolates this mutation.
+    /^Undo must restore LookDev-owned light\.target position/,
     /if \(o\.userData\?\.lookdevOwned && o\.userData\?\.lookdevRole === 'target'\) return false;/,
     (hit) => `if ((${hit}, false) && o.userData?.lookdevOwned && o.userData?.lookdevRole === 'target') return false;`,
+  ),
+  esm(
+    'M-45D2-09',
+    'js/agent/agent-video-lookdev.js',
+    'VID-02',
+    /A failed LookDev apply must not commit/,
+    /if \(!out\?\.ok\) \{/,
+    (hit) => `if ((${hit}, false)) {`,
   ),
 ];
 

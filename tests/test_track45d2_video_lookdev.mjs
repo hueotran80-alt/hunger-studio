@@ -20,7 +20,6 @@ import { createAgent as defaultCreateAgent } from '../js/agent/agent-api.js';
 import { syncAgentToolsToRegistry } from '../js/agent/agent-registry-sync.js';
 import { CommandRegistry } from '../js/core/command-registry.js';
 import { SceneManager } from '../js/core/scene-manager.js';
-import { LookDevRuntime as DefaultLookDevRuntime } from '../js/core/lookdev-runtime.js';
 import {
   VideoExportManager as DefaultVideoExportManager,
   acquireVideoExportLock as defaultAcquireLock,
@@ -28,18 +27,18 @@ import {
   createVideoAbortError as defaultCreateAbortError,
 } from '../js/render/video-export.js';
 import { RapidStudio as DefaultRapidStudio } from '../js/scripting/rapid-api.js';
-import { makeSceneFixture, withDomStubs, invokeEdgeMcp, runPythonJson } from './track4/test_helpers.mjs';
+import { withDomStubs, invokeEdgeMcp, runPythonJson } from './track4/test_helpers.mjs';
 
 function makeEnvAndCameraMocks(scene) {
   const state = {
-    hdriEnabled: false, hdriPreset: 'studio-softbox', environmentIntensity: 1, environmentRotation: 0,
+    hdriEnabled: false, currentHdriPreset: 'studio-softbox', environmentIntensity: 1, environmentRotation: 0,
     showHdriBackground: false, backgroundBlurriness: 0, skyEnabled: false, skyParams: { turbidity: 6, rayleigh: 1.5 },
     fogEnabled: false, fogParams: { density: 0.028, color: '#98b8d4' },
   };
   const env = {
     ...state,
     enableHdri(v) { this.hdriEnabled = Boolean(v); },
-    setHdriPreset(p) { this.hdriPreset = p; },
+    setHdriPreset(p) { this.currentHdriPreset = p; },
     setEnvironmentIntensity(v) { this.environmentIntensity = v; },
     setEnvironmentRotation(v) { this.environmentRotation = v; },
     toggleHdriBackground(v) { this.showHdriBackground = Boolean(v); },
@@ -113,7 +112,6 @@ function makeFakeEngine(scene) {
 }
 
 async function setupRealWiring(deps = {}) {
-  const fx = makeSceneFixture();
   const realScene = new THREE.Scene();
   const realSm = new SceneManager(realScene);
   const engine = makeFakeEngine(realScene);
@@ -126,14 +124,6 @@ async function setupRealWiring(deps = {}) {
     scene: realScene, camera: engine.camera, renderer: engine.renderer,
     sceneManager: realSm, engine, THREE,
   });
-  studio._lookdevRuntime = null;
-  if (deps.LookDevRuntime) {
-    // Allow mutation loader to inject mutated LookDevRuntime subclass while keeping RapidLookDevRuntime overrides.
-    const rt = new deps.LookDevRuntime(studio, engine);
-    rt._isMutatedLookDev = true;
-    studio._getLookDevRuntime = () => rt;
-  }
-  const origAddCamera = studio.addCamera.bind(studio);
   studio.addCamera = (opts = {}) => {
     const g = new THREE.Group();
     g.name = opts.name || 'Camera_LookDev';
@@ -154,7 +144,6 @@ async function setupRealWiring(deps = {}) {
     return l;
   };
   studio.auditExposure = () => ({ ok: true, clippedWhiteRatio: 0.001, clippedBlackRatio: 0.002 });
-  void origAddCamera;
 
   // CRITICAL: Mirror production wiring — app.studio is UNDEFINED; window.studio IS set!
   globalThis.window.studio = studio;
@@ -174,7 +163,7 @@ async function setupRealWiring(deps = {}) {
   const registry = new CommandRegistry({ sceneManager: realSm, txManager: agent._tx, agent });
   const synced = await syncAgentToolsToRegistry({ commandRegistry: registry, sceneManager: realSm, agent });
   assert.equal(synced, 243, `Expected 243 synced tools, got ${synced}`);
-  return { fx, realScene, realSm, engine, env, cm, studio, timeline, app, agent, registry };
+  return { realScene, realSm, engine, env, cm, studio, timeline, app, agent, registry };
 }
 
 async function runVid01(deps) {
@@ -296,7 +285,10 @@ async function runVid02(deps) {
     );
     assert.equal(engine.renderer.toneMappingExposure, origExposure, 'Partial rollback must restore exposure');
     assert.equal(env.hdriEnabled, origHdri, 'Partial rollback must restore environmentStudio.hdriEnabled');
-    realSm._batchStack.length = 0; // clear test batches so next tx runs cleanly
+    realSm.endBatch();
+    assert.equal(realSm._batchStack.at(-1), foreignBatch);
+    realSm.endBatch();
+    assert.equal(realSm._batchStack.length, 0);
 
     // Apply via CommandRegistry -> pure JSON DTOs, light.target preserved across Undo/Redo, next tx works!
     const res = await registry.invokeTool('lookdev.apply', ['studio_product', { replace: true, audit: true }], { enforcePolicy: true });
@@ -339,7 +331,7 @@ async function runVid02(deps) {
     const undoLenBefore = realSm.undoStack.length;
     const failRes = await registry.invokeTool('lookdev.apply', ['archviz_day', {}], { enforcePolicy: true });
     rt.apply = origApply;
-    assert.equal(failRes.ok, false);
+    assert.equal(failRes.ok, false, "A failed LookDev apply must not commit");
     assert.equal(failRes.error.code, 'E_LOOKDEV_OP');
     assert.equal(env.fogEnabled, false, 'ok:false inside mutate must throw and trigger TxManager rollback');
     assert.equal(realSm.undoStack.length, undoLenBefore, 'Rolled-back lookdev.apply must not push undo command');

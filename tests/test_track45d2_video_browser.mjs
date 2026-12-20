@@ -434,8 +434,38 @@ try {
     if (!held || ui.lastRenderDiagnostics.stage !== 'setup' || getVideoExportLockState(key).locked || ui._isRendering) {
       throw new Error('Mocap setup failure leaked ownership');
     }
+    // Keep the real MediaRecorder and canvas. Only the motion source is synthetic.
+    Object.assign(ui.retargeter, { playOnceFromStart() {}, currentClip: {duration: 1} });
+    ui._updateFollowCamera = () => {};
+    const abort = new AbortController();
+    const live = ui.renderVideo({ ...opts, signal:abort.signal });
+    for (let i = 0; i < 100 && !ui._isRendering; i++) await new Promise(r => setTimeout(r, 5));
+    const busy = await agent.video.render({width:160,height:120,startFrame:1,endFrame:2});
+    abort.abort();
+    const recorded = await live;
+    if (busy.error?.code !== 'E_BUSY' || recorded || ui.lastRenderDiagnostics.status !== 'cancelled'
+        || getVideoExportLockState(key).locked || ui._isRendering) throw new Error('Live recorder contention / cancel failed');
+    const rt = window.studio._getLookDevRuntime();
+    const env = rt._getEnvStudio();
+    env.enableHdri(false);
+    env.setEnvironmentIntensity(0.37);
+    env.setEnvironmentRotation(17);
+    const snapshot = () => JSON.stringify(rt._captureEnvironmentState());
+    const before = snapshot();
     const applied = await agent.lookdev.apply('studio_product', {audit:true});
+    const after = snapshot();
     const undo = await agent.undo();
+    if (snapshot() !== before) throw new Error('LookDev Undo changed environment parameters');
+    if (!(await agent.redo()).ok || snapshot() !== after) throw new Error('LookDev Redo drift');
+    if (!(await agent.undo()).ok || snapshot() !== before) throw new Error('Repeated LookDev Undo drift');
+    let disposed = false;
+    const source = { dispose() { disposed = true; } };
+    env.customHdrSource = source;
+    const blocked = await agent.lookdev.apply('studio_product');
+    if (blocked.error?.code !== 'E_UNSUPPORTED' || disposed || env.customHdrSource !== source || snapshot() !== before) {
+      throw new Error('LookDev may discard an imported HDR source');
+    }
+    env.customHdrSource = null;
     const video = await agent.video.render({width:160,height:120,fps:12,startFrame:1,endFrame:3,postProcess:false});
     return [applied.ok, applied.data?.audit?.ok, undo.ok, video.ok, video.data?.frameCount];
   })()`, 60000);
