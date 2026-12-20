@@ -80,3 +80,7 @@ When the user supplies photographs, blueprints, orthographics, or concept art:
 - **Commercial Ship Boundary (`asset-ship-policy.json`):** Hunger Studio's commercial SaaS bundle ships only CC0/permissive general-purpose assets within the `<= 5 MB` per-asset cap and `<= 25 MB` per-file host ceiling. Single-project or oversized external `.glb` models stay dev-only / user-imported and are **never** hardcoded into `dist/`.
 - **Explicit Fallback Policy:** Mark each external asset `required: true` (must fail explicitly with `E_ASSET` if missing) or `required: false` with a documented procedural fallback (`fallback: "procedural"`).
 - **Validation Gate:** Reject any non-finite dimension (`NaN`, `Infinity`, `<= 0`), missing material ID reference, or tier budget mismatch before entering `hunger-parametric-cad`.
+
+## Image evidence
+
+Label observations, estimates and occluded detail independently. Record crop, aspect ratio and 3–5 normalized landmarks before choosing scale. Match the camera first. Compare silhouette and negative space at thumbnail size, then material boundaries at full size. Treat display RGB, linear reflectance and illuminant color as separate quantities. Keep uncertain samples out of the locked palette. Use [exposure checks](../hunger-camera-look/references/qa-audit.md) for rendered frames.

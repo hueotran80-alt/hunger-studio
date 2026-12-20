@@ -1079,7 +1079,13 @@ class WorkerStudio {
     }
     return queueLiveAsync('studio.scatter', [source, surface, options]);
   }
-  savePose(characterOrSkeleton = null, name = 'Pose') { return queueLive('studio.savePose', [characterOrSkeleton, name], null); }
+  savePose(name = 'Pose', characterOrSkeleton = null) {
+    // Legacy object-first calls remain unambiguous. Two strings follow RapidStudio.
+    if (name === null || typeof name === 'object') {
+      [name, characterOrSkeleton] = [characterOrSkeleton ?? 'Pose', name];
+    }
+    return queueLive('studio.savePose', [name, characterOrSkeleton], null);
+  }
   listPrefabs() { return queueLive('studio.listPrefabs', [], []); }
   searchPrefabs(query = '') { return queueLive('studio.searchPrefabs', [query], []); }
   batchToInstances(targets = [], options = {}) { return queueLiveAsync('studio.batchToInstances', [targets, options]); }

@@ -45,6 +45,8 @@ const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 const SKILLS_DIR = path.join(ROOT, '.agents', 'skills');
 
 const GENERIC_SKILLS = [
+  'hunger-sculpt-polypaint', 'hunger-paint-bake', 'hunger-shader-graph',
+  'hunger-edit-modifiers', 'hunger-timeline-nla', 'hunger-physics-rapier',
   'hunger-orchestrator',
   'hunger-project-contract',
   'hunger-parametric-cad',
@@ -73,7 +75,7 @@ async function test(name, fn) {
   passed++;
 }
 
-console.log('=== Phase 4 Hunger 3D Studio 8-Skill Suite + Unseen Domain Fixture Tests ===');
+console.log('=== Phase 4 Hunger 3D Studio 14-Skill Suite + Unseen Domain Fixture Tests ===');
 
 for (const skill of GENERIC_SKILLS) {
   await test(`Skill "${skill}" exists, has valid frontmatter, 0 bpy & 0 project hardcodes`, () => {
@@ -223,10 +225,10 @@ await test('Antigravity skills document Round 1-5 invariants (TextureLeaseRegist
   assert.ok(lookDoc.includes('studio.renderLightStudy') && lookDoc.includes('setLightInfluence'), 'hunger-camera-look documents influence overlays and rendered light studies');
 });
 
-await test('Copilot Modular Skill System: 8 domain-agnostic skills, 0 hardcodes, 0 Worker-missing API traps', () => {
+await test('Copilot Modular Skill System: 14 domain-agnostic skills, 0 hardcodes, 0 Worker-missing API traps', () => {
   const catalog = getCopilotSkillCatalog();
-  assert.equal(catalog.length, 8, '8 Copilot skills registered');
-  assert.equal(COPILOT_SKILLS.length, 8);
+  assert.equal(catalog.length, 14, '14 Copilot skills registered');
+  assert.equal(COPILOT_SKILLS.length, 14);
   for (const skill of COPILOT_SKILLS) {
     assert.ok(skill.id && skill.label && skill.icon && skill.prompt.length > 180, `${skill.id} has complete metadata & prompt`);
     const agyFile = path.join(SKILLS_DIR, skill.antigravitySkill, 'SKILL.md');
@@ -261,13 +263,13 @@ await test('Copilot Skill Router routes Vietnamese/English intents, images, pinn
   assert.equal(lightRes[0].id, 'camera-lighting', 'lighting prompt routes to camera-lighting');
 
   const expRes = selectCopilotSkills('Kiểm tra budget draw call và xuất file GLB');
-  assert.equal(expRes[0].id, 'budget-export', 'budget/export prompt routes to budget-export');
+  assert.deepEqual(new Set(expRes.map(s => s.id)), new Set(['runtime-budget','budget-export']));
 
   const modRes = selectCopilotSkills('Thêm bevel modifier và bật vật lý trọng lực');
-  assert.equal(modRes[0].id, 'edit-modifiers-physics', 'modifier/physics prompt routes to edit-modifiers-physics');
+  assert.deepEqual(new Set(modRes.map(s => s.id)), new Set(['edit-modifiers','physics-rapier']));
 
   const tutorRes = selectCopilotSkills('Hướng dẫn mình từng bước tạo hình');
-  assert.equal(tutorRes[0].id, 'tutor-coach', 'tutorial prompt routes to tutor-coach');
+  assert.equal(tutorRes[0].id, 'studio-guide', 'tutorial prompt routes to studio-guide');
 
   assert.equal(resolveCopilotSkillId('pbr'), 'surface-pbr');
   assert.equal(resolveCopilotSkillId('hunger-camera-look'), 'camera-lighting');
@@ -281,7 +283,7 @@ await test('Copilot Skill Router routes Vietnamese/English intents, images, pinn
 
 await test('AICopilot dynamically injects routed skills, 3D craftsmanship rules & Vision Critique trigger', () => {
   const copilot = new AICopilot({ studio: {} });
-  assert.equal(copilot.getSkills().length, 8, 'copilot.getSkills() exposes all 8 skills');
+  assert.equal(copilot.getSkills().length, 14, 'copilot.getSkills() exposes all 14 skills');
 
   const sysDefault = copilot._getSystemPrompt({ userPrompt: 'Build a suspension bridge with weathered_concrete' });
   assert.ok(sysDefault.includes('=== 2. 3D CRAFTSMANSHIP & QUALITY BAR'), 'system prompt leads with 3D craftsmanship bar');
@@ -296,7 +298,7 @@ await test('AICopilot dynamically injects routed skills, 3D craftsmanship rules 
   copilot.setPinnedSkills(['rig', 'export']);
   const sysPinned = copilot._getSystemPrompt({ userPrompt: 'hello' });
   assert.ok(sysPinned.includes('[SKILL: Characters, Rigging & Animation]'), 'pinned character skill injected');
-  assert.ok(sysPinned.includes('[SKILL: Runtime Budget, Optimization & Export]'), 'pinned export skill injected');
+  assert.ok(sysPinned.includes('[SKILL: Cloud, Embed & Multi-Format Export]'), 'pinned export skill injected');
 
   // Verify Vision Self-Critique heuristic with mock renderer
   const prevWin = globalThis.window;

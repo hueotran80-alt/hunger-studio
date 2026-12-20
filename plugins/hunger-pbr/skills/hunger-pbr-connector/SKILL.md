@@ -35,7 +35,7 @@ Biến yêu cầu vật liệu thành các lệnh MCP có cấu trúc, giữ ngu
 - Color map dùng sRGB; normal/roughness/metalness/AO/height dùng Non-Color.
 - DirectX normal: `normalConvention:"directx"`. Glossiness: `roughnessMode:"glossiness"`.
 - Không xoay UV tangent-space normal map. Với bề mặt vô hướng cần xoay tự do, dùng height → Bump.
-- SSS, Diffuse Roughness, Thin Wall, Dispersion và node graph tùy ý không có trong runtime chuẩn; báo `E_UNSUPPORTED_FEATURE`, không mô phỏng bằng metalness.
+- Giữ cảnh báo của bộ hiệu chỉnh raster cho Thin Wall, SSS và Dispersion. Kiểm tra riêng kính mỏng trên path tracer. Dùng hunger-shader-graph cho đồ thị và hunger-paint-bake cho lớp texture nếu host có các skill này.
 
 ## Skill nội bộ tương ứng
 

@@ -18,7 +18,7 @@ Use this map instead of Blender `bpy` socket names. Hunger renders with Three.js
 | Thin Film | `iridescence` | Approximate visual analogue, not a claim of Blender thin-film parity. |
 | Subsurface / SSS | No direct standard equivalent | Report `E_UNSUPPORTED_FEATURE`; do not fake measured scattering with metalness or clearcoat. |
 | Diffuse Roughness | No direct standard equivalent | Use roughness plus micro-normal; report the limitation for Oren-Nayar-specific requests. |
-| Thin Wall / Dispersion / node graph | No direct standard equivalent | Fail explicitly or use a project-specific custom shader outside this suite. |
+| Thin Wall / Dispersion / node graph | `thinWalled` applies to transmissive path-traced sheets. Shader nodes use the graph editor. | Keep raster calibration warnings. Check dispersion support separately. |
 | AO | `aoMap`, `aoMapIntensity` | Non-Color data; verify the UV channel. Do not bake AO into albedo by default in Three.js. |
 | Emission | `emissive`, `emissiveMap`, `emissiveIntensity` | Emission color map uses sRGB; tune strength under AgX instead of over-saturating albedo. |
 

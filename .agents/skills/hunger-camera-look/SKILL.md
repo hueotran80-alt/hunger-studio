@@ -14,7 +14,7 @@ Follow the source-backed workflow in [cinematic-lighting-research.md](references
 1. Identify the execution target: browser main DSL, Copilot Worker, `agent.exec`, Remote MCP, or a still/video render engine.
 2. Read [runtime-capability-matrix.md](references/runtime-capability-matrix.md) and probe live methods before writing code.
 3. Browser-main helpers such as `window.engine`, `window.environmentStudio`, `cameraManager`, projection-matrix edits and canvas readback are unavailable in isolated Workers.
-4. Return `E_UNSUPPORTED` for absent light-linking, IES, gobo, negative-intensity lights, composition guides, scene-linear AgX False Color and true raster volumetrics. Sensor shift, f-stop and DOF metadata exist, but their optical behavior is only partially consistent across engines.
+4. Return `E_UNSUPPORTED` for absent light-linking, IES, gobo, negative-intensity lights, composition guides and true raster volumetrics. Sensor shift, f-stop and DOF metadata exist, but their optical behavior is only partially consistent across engines.
 5. Distinguish **viewport preview**, **raster still**, **WebGPU Cycles X**, **Rust CPU WASM**, and **video export**. Approval in one engine is not approval in another.
 6. Use `studio.applyLookDevContract(...)` as the shared UI/AI path. Browser main exposes read/validate/apply/audit; the Copilot Worker exposes only live `applyLookDevContract` and must receive a complete serializable contract.
 
@@ -161,3 +161,11 @@ Contract fields use `focalLengthMm/sensorWidthMm/sensorHeightMm`; direct `addCam
 - [Lighting, exposure and Look-Dev](references/lighting-lookdev.md)
 - [Hunger runtime capability matrix](references/runtime-capability-matrix.md)
 - [Rendered QA and audit procedure](references/qa-audit.md)
+
+## External MCP workflow
+
+`studio_camera_list`, `studio_camera_create`, `studio_camera_frame`, `studio_set_lookdev`, `studio_render_pathtrace`, `studio_video_lookdev`. Check the live schema before use.
+
+For a matched view, record focal length, crop, horizon and two vanishing directions. Lock geometry and camera before lighting. Compare the same neutral patch in key-only, fill-only and combined frames. A colored rim is weak evidence about the base color. Check shadow contact and edge separation at thumbnail size.
+
+For AgX False Color use the path tracer with `tonemap: "false_color"` on WebGPU or Rust CPU. Read the [EV guide](references/qa-audit.md). Restore the original tone map and exposure for delivery. For motion, check `video.probe` first. Default to WebM, check MP4 encoder support and verify decoded frames and actual audio status. Custom HDR loading must be capability-checked on the chosen host.

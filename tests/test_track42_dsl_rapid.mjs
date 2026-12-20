@@ -54,6 +54,10 @@ await runCase('1. caps.features.execStudioMethods & docs match isolated worker c
     const capsRes = await agent.caps();
     assert.equal(capsRes.ok, true, `agent.caps() failed: ${capsRes.error?.code} ${capsRes.error?.message}`);
     const methods = capsRes.data?.features?.execStudioMethods || [];
+    const actual = await runInIsolatedExecWorker('return ' + JSON.stringify(methods) +
+      '.filter(name => typeof studio[name] === "function");');
+    assert.equal(actual?.kind, 'result', JSON.stringify(actual?.error));
+    assert.deepEqual(actual.value, methods, 'Every advertised exec method must exist in the isolated worker');
     for (const m of EXPECTED_STUDIO_METHODS) {
       assert.ok(methods.includes(m), `caps.features.execStudioMethods missing "${m}"`);
     }

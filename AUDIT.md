@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **21/12/2026 — Track 4.6, đồng bộ kỹ năng Copilot.** Từ `39ead6b`. PASS `tests/test_hunger_skills.mjs` 23/23, `tests/test_track46_mutation_gate.mjs` 11/11, RED baseline và verify 34/34 mỗi lượt, `npm run test:dist` 11/11. Chromium kiểm tra Bot_CC0, ghim skill và render Rust AgX/False Color. RED-09a thuộc 4.3 đã kiểm tra Undo thật.
+
 > **20/12/2026 — Track 4.5D-3, Cloud, Embed và Export.** Từ `56cc4c3`, kiểm tra local PASS `test_track45d3_mutation_gate.mjs` (11/11), `test_track432_mutation_gate.mjs` (15/15), `test_track41_do_integration.mjs` (6/6), `test_track41_parity_e2e.mjs` (7/7), `test_cloudflare_worker.mjs` (19/19). Đã kiểm tra xung đột phiên bản bằng backend giả lập.
 
 > **20/12/2026 — Track 4.5D-2, Video và LookDev.** Kiểm chứng local trên nhánh `feat/track45d2-video-lookdev` từ `71921e1`. PASS `test_track45d2_mutation_gate.mjs` (9/9), `test_video_export.mjs` (29/29), `test_track45d2_video_browser.mjs` (WebM VP9 và MP4 H.264, 6 frame chuyển động ở 12 FPS, khởi động ứng dụng thật), `test_track41_parity_e2e.mjs` (7/7). Kiểm tra Undo/Redo với HDRI tắt và độ sâu trường ảnh. Chặn thay thế nguồn HDR tùy chỉnh khi không thể Undo. URL video thuộc phiên trình duyệt. Cloud/Export vẫn thuộc phần tiếp theo.
@@ -139,6 +141,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 21/12/2026 — Đóng AUD-AGT-10 sau sửa định tuyến, nhận diện B-Rep/rig và hướng dẫn Sculpt. P1 mở giảm từ 15 xuống 14, số mục đã đóng tăng từ 61 lên 62. Giữ AUD-AGT-11 và AUD-AGT-14 mở.
+
 > 20/12/2026 — 4.5D-3 giữ nguyên bộ đếm. Chưa xác minh ghi dữ liệu trên Cloud thật.
 
 > 20/12/2026 — 4.5D-2 giữ nguyên bộ đếm. Các hạng mục cần Cloud/Export vẫn mở.
@@ -172,9 +176,9 @@
 Bàn giao 4.3.1B lên PR #17 ngày 17/12/2026 giữ nguyên bộ đếm. `AUD-HYG-01` vẫn PARTIAL đến 4.3.1C. Đối chiếu ngày 16/12/2026 cho Track 4.2.9H. Bổ sung kiểm chứng cho các mục đã đóng ở 4.2, giữ nguyên bộ đếm.
 - `AUDIT_TOTAL`: 87
 - `AUDIT_OPEN_P0`: 4
-- `AUDIT_OPEN_P1`: 15
+- `AUDIT_OPEN_P1`: 14
 - `AUDIT_OPEN_P2`: 7
-- `AUDIT_CLOSED`: 61
+- `AUDIT_CLOSED`: 62
 - `AUDIT_DISPOSITION_FIX`: 58
 - `AUDIT_DISPOSITION_REPLACE`: 21
 - `AUDIT_DISPOSITION_REMOVE`: 8
@@ -315,28 +319,28 @@ Bàn giao 4.3.1B lên PR #17 ngày 17/12/2026 giữ nguyên bộ đếm. `AUD-HY
 | `AUD-AGT-07` | P0 | FIX | [x] | `js/scripting/rapid-api.js`, `js/ai/copilot-runtime.js`, `js/ai/copilot-exec-worker.js` | Đã sửa `loadHumanWithAnimation({ keepScene: true })` giữ cảnh/camera/controls/selection, nạp trước khi xóa khi `keepScene: false`, hỗ trợ `signal`/`timeoutMs` và nối Copilot options (`15/12/2026`, `test_track42_dsl_rapid.mjs` 5/5 PASS, `red_probes --mode=verify --phase=4.2` 15/15 PASS). Tách binding MatCap của PBR và bảo vệ Undo/Redo khi tác vụ chạy muộn (`16/12/2026`, `test_track429_h.mjs` 8/8 PASS, `test_track41_parity_e2e.mjs` 7/7 PASS) | — |
 | `AUD-AGT-08` | P0 | REMOVE | [ ] | `js/app.js:740`, `js/ai/agent-tool-bridge.js:85-96, 319-325, 539-628` | (**[Live 08/12]** `executor.execute("undo")` fail `E_NOT_IMPLEMENTED`; `AgentToolBridge` bỏ `streamHooks` tắt SSE) | Gỡ bỏ tầng `AgentToolBridge` prompt-JSON 12KB; giữ chat AI nhẹ có SSE + chuyển tự động hóa sang External MCP |
 | `AUD-AGT-09` | P1 | FIX | [x] | `server.py:785, 2053, 2116` | `AGENT_TIMEOUT = 20.0s` cứng trong `server.py` cắt ngang tool nặng (render/remesh/visual inspect) dù MCP đặt 120s | Đã tách deadline `/api/agent/call` `1–120s` theo Shared JSON Catalog + monotonic deadline & outer headroom `+2.0s` (`server.py`, `studio_mcp.py`, `bridge-do.js`, `studio-bridge.js`) trong khi giữ cứng `<= 20s` cho `/api/agent/proxy` & `/api/agent/upload` (`15/12/2026`, `test_track419_python_deadline.py` 3/3, `test_track41_do_integration.mjs` 6/6, `test_track41_parity_e2e.mjs` 3/3 gồm tác vụ nặng `> 20s`, `red_probes --mode=verify --phase=4.1` 11/11 PASS) |
-| `AUD-AGT-10` | P1 | FIX | [ ] | `hunger-camera-look/SKILL.md:17`, `hunger-surface-pbr/SKILL.md:64`, `domain-evals.json`, `api-parity.md:8` | Skill báo sai AgX False Color, Thin-Walled Glass, Shader Graph, Sculpt không tồn tại; `domain-evals.json` lệch ngân sách `scene-budget.js`; `savePose`/`indexGeometry` sai parity | Đồng bộ lại toàn bộ `.agents/skills/` & evals khớp 100% năng lực thật của Studio |
-| `AUD-AGT-11` | P1 | REMOVE | [ ] | `js/ai/ai-copilot.js:2617-3691`, `js/ai/copilot-skills.js:332` | (**[Live 08/12]** `formatCopilotSkillsForPrompt` cắt còn `1.211/3.400` ký tự làm rơi cả `camera-lighting` lẫn `cad-modeling`!) + prompt 23.5k ký tự + regex fence/camera-guard hỏng | Gỡ bỏ bộ Copilot agentic cồng kềnh trong app (`copilot-exec-worker`/`copilot-runtime`/`copilot-skills`), thay bằng trợ lý chat đơn giản |
+| `AUD-AGT-10` | P1 | FIX | [x] | `.agents/skills/`, `js/ai/copilot-exec-worker.js` | Khả năng render, shader, parity Worker và hạn mức scene lệch runtime | 21/12/2026 PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track46_skills_sync.mjs`, `node tests/test_track46_skills_browser.mjs`, `node --import ./tests/three-resolve-hooks.mjs tests/test_copilot_worker.mjs`. |
+| `AUD-AGT-11` | P1 | REMOVE | [ ] | `js/ai/ai-copilot.js`, `js/ai/copilot-skills.js` | PARTIAL. 4.6 đã xử lý RED-09c về cắt prompt. Copilot vẫn gọi router và Worker. | Giữ đến khi có consumer thay thế, kiểm tra lại đường thực thi legacy theo roadmap. |
 | `AUD-AGT-12` | P1 | REMOVE | [x] | `.agents/skills/hung-nghia-gothic-archviz/SKILL.md`, `tests/test_hunger_skills.mjs:130` | Skill dự án nhà thờ riêng nằm trong repo thương mại | Đã xóa `hung-nghia-gothic-archviz` & thay bằng test `hunger-harness-governor` (`11/12/2026`, `node --import ./tests/three-resolve-hooks.mjs tests/test_hunger_skills.mjs` PASS 17/17) |
 | `AUD-AGT-13` | P1 | FIX | [ ] | `studio_mcp.py:267-928` | Trộn 2 transport (`/api/*` bypass confirm vs `/api/agent/call`) và `studio_stem_classroom` truyền sai arg | Xóa `studio_stem_classroom` (cùng STEM) và hợp nhất 100% MCP qua 1 Command Registry có schema thống nhất |
-| `AUD-AGT-14` | P1 | FIX | [ ] | `.agents/skills/`, `js/agent/agent-api.js`, `studio_mcp.py` | **Thiếu 12 mảng Agent Skill / MCP Tool** (bảng bên dưới) cho chế độ tự động hóa qua External MCP Server | Bổ sung đủ 12 Skill + Command Registry + MCP wrappers theo lộ trình Phase 2 |
+| `AUD-AGT-14` | P1 | FIX | [ ] | `.agents/skills/`, `js/agent/mcp-catalog.js` | 4.6 đã ánh xạ 12/12 mảng, kiểm tra 43 mục catalog và 19 lệnh đọc qua Chromium. | Chờ 4.6.1 kiểm chứng toàn bộ công cụ qua client MCP ngoài, DO và WebSocket thật. |
 
-#### Ma trận 12 mảng Agent Skill & MCP Tool cần hoàn thiện cho External MCP (`AUD-AGT-14`)
+#### Ma trận 12 mảng Agent Skill và MCP Tool (`AUD-AGT-14`, chờ E2E 4.6.1)
 
 | # | Mảng DCC trong Kiến trúc Đích | Trạng thái Skill (`.agents/skills/`) | Trạng thái Command Registry / `studio_mcp.py` |
 | --- | --- | --- | --- |
-| 1 | Sculpt Mode 2.0 & Polypaint + Visual Inspect | Thiếu skill điều phối | Đã có `studio_sculpt_control`, `studio_paint_control`, `studio_inspect_visual` |
-| 2 | Multi-layer Texture Painting & Map Baking | Thiếu skill | Thiếu `paint.layer*` & `bake.maps` |
-| 3 | TSL / Shader Node Graph Authoring | Thiếu skill (đang ghi sai là unsupported) | Thiếu `shader.createGraph` / `addNode` / `connect` |
-| 4 | Half-Edge Edit Mode, Manifold CSG & OpenSubdiv | Thiếu skill chuyên biệt | Thiếu `edit.*` & `modifier.*` |
-| 5 | Timeline Keyframes, Graph Editor, NLA & Drivers | Thiếu skill | Thiếu keyframe CRUD, F-Curve, NLA, Driver MCP |
-| 6 | Rigging Pro, VRM/SpringBone & Weight Painting | Mới nhắc sơ qua trong `character-mocap` | Thiếu `rig.*` / `pose.*` / `weights.*` |
-| 7 | Rapier Physics Joints, Motors & Bake | Thiếu skill riêng | Thiếu tool Joint/Motor/Limit, `physics.play/stop/reset/bake` |
-| 8 | `xatlas` UV Unwrap, Layout & Decal Projection | Thiếu skill UV chuyên biệt | Thiếu wrapper `uv.transform`, `decal.project`; `uv.unwrap(cube)` hỏng |
-| 9 | Video Export (MP4/WebM) & Look-Dev Contract/Audit | Thiếu quy trình video render & audit | Thiếu `studio_render_video`; `studio_set_lookdev` chưa đủ contract |
-| 10 | Cloud Save, Share/Embed & Multi-Format Export (`AssimpJS`/`gltf-transform`) | Thiếu skill xuất bản & chia sẻ | Thiếu `cloud.*` / `share.*` / multi-format export MCP tools |
-| 11 | Scene Diagnostics, Self-Repair, Auto-LOD & Collections | Thiếu quy trình tự sửa mesh/UV/budget | Thiếu MCP wrapper cho `scene.budget`, `scene.lod`, `collection.*`, `assets.*` |
-| 12 | Engineering CAD (`OpenCASCADE.js` Worker — BREP/NURBS/STEP/IGES) | Thiếu skill CAD cơ khí tách Worker LGPL | Thiếu `cad.importSTEP`, `cad.fillet`, `cad.chamfer`, `cad.extrudeBrep` |
+| 1 | Sculpt Mode 2.0 & Polypaint + Visual Inspect | `hunger-sculpt-polypaint` | `studio_sculpt_control`, `studio_paint_control`, `studio_inspect_visual` |
+| 2 | Multi-layer Texture Painting & Map Baking | `hunger-paint-bake` | `studio_paint_layers`, `studio_texture_bake` |
+| 3 | TSL / Shader Node Graph Authoring | `hunger-shader-graph` | `studio_shader_graph` |
+| 4 | Half-Edge Edit Mode, Manifold CSG & OpenSubdiv | `hunger-edit-modifiers` | `studio_edit_control`, `studio_modifier_control` |
+| 5 | Timeline Keyframes, Graph Editor, NLA & Drivers | `hunger-timeline-nla` | `studio_timeline_control`, `studio_animation_control` |
+| 6 | Rigging Pro, VRM/SpringBone & Weight Painting | `hunger-character-mocap` | `studio_rig_control` |
+| 7 | Rapier Physics Joints, Motors & Bake | `hunger-physics-rapier` | `studio_physics_control` |
+| 8 | `xatlas` UV Unwrap, Layout & Decal Projection | `hunger-surface-pbr` | `studio_uv_unwrap`, `studio_decal_project` |
+| 9 | Video Export (MP4/WebM) & Look-Dev Contract/Audit | `hunger-camera-look` | `studio_video_lookdev`, `studio_render_pathtrace` |
+| 10 | Cloud Save, Share/Embed & Multi-Format Export (`AssimpJS`/`gltf-transform`) | `hunger-multizoom-qa-delivery` | `studio_cloud_control`, `studio_embed_share`, `studio_export_model` |
+| 11 | Scene Diagnostics, Self-Repair, Auto-LOD & Collections | `hunger-runtime-budget-agent` | `studio_diag_control` |
+| 12 | Engineering CAD (`OpenCASCADE.js` Worker — BREP/NURBS/STEP/IGES) | `hunger-parametric-cad` | `studio_cad_control` |
 
 ---
 

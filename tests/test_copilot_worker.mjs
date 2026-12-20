@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { Worker } from 'node:worker_threads';
-import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { checkPose, emptyRoot, runWorker } from './helpers/copilot-worker.mjs';
 import * as THREE from 'three';
 import {
   serializeScene,
@@ -12,23 +9,6 @@ import {
 } from '../js/ai/copilot-serialization.js';
 import { __copilotRuntimeInternals } from '../js/ai/copilot-runtime.js';
 import { AICopilot } from '../js/ai/ai-copilot.js';
-
-const workerSource = readFileSync(resolve('js/ai/copilot-exec-worker.js'), 'utf8');
-const workerCode = [
-  "import { parentPort } from 'node:worker_threads';",
-  workerSource
-    .replace("from '../../vendor/three/three.module.js'", `from '${pathToFileURL(resolve('vendor/three/three.module.js')).href}'`)
-    .replace("from '../../vendor/three/addons/utils/SkeletonUtils.js'", `from '${pathToFileURL(resolve('vendor/three/addons/utils/SkeletonUtils.js')).href}'`)
-    .replace("from './copilot-serialization.js'", `from '${pathToFileURL(resolve('js/ai/copilot-serialization.js')).href}'`)
-    .replace("from './copilot-guard.js'", `from '${pathToFileURL(resolve('js/ai/copilot-guard.js')).href}'`)
-    .replace("from '../core/pbr-preset-defs.js'", `from '${pathToFileURL(resolve('js/core/pbr-preset-defs.js')).href}'`)
-    .replace("from '../core/geometry/parametric-cad.js'", `from '${pathToFileURL(resolve('js/core/geometry/parametric-cad.js')).href}'`)
-    .replace("from '../core/scene-budget.js'", `from '${pathToFileURL(resolve('js/core/scene-budget.js')).href}'`)
-    .replace("from '../core/pbr-calibrator.js'", `from '${pathToFileURL(resolve('js/core/pbr-calibrator.js')).href}'`)
-    .replace(/\bself\b/g, 'globalThis')
-    .replace('const send = globalThis.postMessage.bind(globalThis);', 'const send = message => parentPort.postMessage(message);'),
-  "parentPort.on('message', data => globalThis.onmessage({ data }));",
-].join('\n');
 
 let passed = 0;
 let failed = 0;
@@ -43,77 +23,6 @@ async function test(name, fn) {
   }
 }
 
-function emptyRoot() {
-  const root = new THREE.Group();
-  root.name = 'Scene_Collection';
-  root.userData.isSystemObject = true;
-  return root;
-}
-
-function runWorker(code, { scene = serializeScene(emptyRoot()), selection = [], camera = null, assetResponder = null, waitForAnimation = false } = {}) {
-  return new Promise((resolveRun, reject) => {
-    const worker = new Worker(workerCode, { eval: true });
-    const logs = [];
-    const animations = [];
-    let result = null;
-    let settled = false;
-    let timer;
-    let animationResolve;
-    const animationPromise = waitForAnimation
-      ? new Promise((resolveAnimation) => { animationResolve = resolveAnimation; })
-      : Promise.resolve();
-    const finish = async (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        if (waitForAnimation && result?.kind === 'result') await animationPromise;
-        await worker.terminate();
-        fn(value);
-      } catch (error) {
-        reject(error);
-      }
-    };
-    timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      worker.terminate();
-      reject(new Error('Copilot test worker timed out'));
-    }, 8000);
-    worker.on('error', (error) => finish(reject, error));
-    worker.on('message', async (message) => {
-      if (message.kind === 'log') {
-        logs.push(message.entry);
-        return;
-      }
-      if (message.kind === 'animation') {
-        animations.push(message);
-        animationResolve?.();
-        if (result) finish(resolveRun, { ...result, logs, animations });
-        return;
-      }
-      if (message.kind === 'assetRequest') {
-        try {
-          if (!assetResponder) throw Object.assign(new Error('Unexpected asset request.'), { code: 'E_ASSET' });
-          const response = await assetResponder(message);
-          worker.postMessage({ kind: 'assetResult', id: message.id, ...response });
-        } catch (error) {
-          worker.postMessage({ kind: 'assetResult', id: message.id, error: { code: error.code || 'E_ASSET', message: error.message } });
-        }
-        return;
-      }
-      if (message.kind === 'error') {
-        finish(reject, Object.assign(new Error(message.error?.message || 'Worker execution failed.'), { code: message.error?.code || 'E_EXECUTION' }));
-        return;
-      }
-      if (message.kind === 'result') {
-        result = message;
-        if (!waitForAnimation || animations.length) finish(resolveRun, { ...result, logs, animations });
-      }
-    });
-    worker.postMessage({ kind: 'execute', code, scene, selection, camera });
-  });
-}
 
 function fixtureScene() {
   const root = emptyRoot();
@@ -376,6 +285,8 @@ await test('Worker rejects direct fetch, storage, DOM and dynamic import access'
     );
   }
 });
+
+await test('savePose preserves RapidStudio name-first order and legacy object-first identity', () => checkPose());
 
 await test('Live command payloads are allowlisted facades with serializable object markers', async () => {
   const { payload } = fixtureScene();

@@ -155,7 +155,7 @@
         "scale": { "type": "number", "description": "Resolution scale when width/height are 0", "default": 0.5 },
         "denoise": { "type": "boolean", "description": "Enable path-trace denoising", "default": true },
         "engine": { "type": "string", "description": "Path tracing engine (auto, webgpu, rust)", "default": "auto" },
-        "tonemap": { "type": "string", "description": "Tonemapper (auto, agx, aces, neutral, linear)", "default": "auto" },
+        "tonemap": { "type": "string", "description": "Tonemapper (auto, agx, aces, neutral, linear, false_color)", "default": "auto" },
         "save_path": { "type": "string", "description": "Optional local file path hint (ignored in remote mode)", "default": "" }
       }
     },

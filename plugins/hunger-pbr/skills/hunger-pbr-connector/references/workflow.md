@@ -10,3 +10,5 @@
 | LookDev validator | Scalar/map/UV/budget checks + ảnh multi-zoom + AgX/Fresnel | `studio_material_validate`, `studio_capture_viewport` |
 
 Hunger không dùng socket Principled BSDF theo chỉ số hay tên `bpy`. Mọi ánh xạ phải đi tới thuộc tính Three.js và capability thực tế. Xem `openpbr-web-map.md` trong skill `hunger-surface-pbr` của project để biết bảng ánh xạ đầy đủ.
+
+Với đồ thị hoặc bake nhiều lớp, tra schema của `studio_shader_graph`, `studio_paint_layers` và `studio_texture_bake` trước khi chuyển sang hunger-shader-graph hoặc hunger-paint-bake.

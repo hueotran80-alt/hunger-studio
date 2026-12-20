@@ -689,6 +689,11 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_glb_optimizer.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_phase2_cad_budget.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_hunger_skills.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track46_skills_sync.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track46_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --probe=RED-09a || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --probe=RED-09c || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --phase=4.6 || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_procedural_contract.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_agent_shortcuts.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_p1_hardening.mjs || status=1
@@ -793,6 +798,7 @@ if [ "$FAST_MODE" != "1" ]; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_agent_execution_integrity_browser.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_browser.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_cloud_export_browser.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track46_skills_browser.mjs || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="

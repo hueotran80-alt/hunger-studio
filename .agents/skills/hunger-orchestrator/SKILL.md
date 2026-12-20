@@ -42,6 +42,14 @@ Delegate each phase to its dedicated specialist Hunger skill and verify exit cri
    - Run `studio.inspectSceneBudget(root, { tier })`, capture the 5-shot multi-zoom matrix, compare side-by-side against references, export optimized `.glb` (JPEG color + lossless PNG data maps), verify GLB re-import, and run the full automated gate.
 
 ## 3. Zero-Hardcode & Commercial Architecture Rules
-- **0% Project Hardcoding:** Engine modules (`js/`, `index.html`, `dist/`) and all 8 generic `.agents/skills/hunger-*` skills must remain 100% domain-agnostic and reusable across any architecture, product, mechanical, vehicle, or character domain.
+- **0% Project Hardcoding:** Engine modules (`js/`, `index.html`, `dist/`) and the shared `.agents/skills/hunger-*` skills must remain 100% domain-agnostic and reusable across any architecture, product, mechanical, vehicle, or character domain.
 - **Project Isolation:** Put single-project coordinates, palettes, asset lists, and reference shot matrices exclusively inside a thin Project Profile or JSON contract.
 - **Atomic Undo Discipline:** Wrap multi-step destructive merges, instancing, and procedural material swaps so a single `Ctrl+Z` cleanly restores the scene without orphaned geometry or leaked GPU leases.
+
+## External MCP workflow
+
+`studio_list_agent_tools`, `studio_agent_call`, `studio_get_scene`, `studio_select_object`, `studio_clear_scene`, `studio_preferences`, `studio_community_list`. Check the live schema before use.
+
+Start with the contract and one relevant specialist. Load a second workflow for cross-domain work and consult linked references only for the requested technique. The Copilot uses compact cards and injects at most three by default. Never expose project governance as a user action. `studio_generate_3d` remains disabled.
+
+Route shape work to [sculpt](../hunger-sculpt-polypaint/SKILL.md) or [mesh edits](../hunger-edit-modifiers/SKILL.md), map work to [texture layers](../hunger-paint-bake/SKILL.md) or [shading](../hunger-shader-graph/SKILL.md), and motion to [timing](../hunger-timeline-nla/SKILL.md) or [physics](../hunger-physics-rapier/SKILL.md). Confirm destructive operations separately. See [host parity](references/api-parity.md).

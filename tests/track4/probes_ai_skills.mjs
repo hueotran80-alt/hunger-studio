@@ -15,15 +15,23 @@ export const AI_SKILLS_PROBES = [
   defineProbe({
     id: 'RED-09a',
     phase: '4.3',
+    expectRed: false,
     expectedFailureMatch: /E_NOT_IMPLEMENTED/,
     run: () => withDomStubs(async () => {
-      const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
-      if (imp.missing) return;
-      const { app } = makeSceneFixture();
+      const { createAgentExecutor } = await import('../../js/ai/agent-tool-bridge.js');
+      const { app, sm, rootContainer } = makeSceneFixture();
       const agent = await createAgent(app);
-      const ex = imp.mod.createAgentExecutor(agent);
-      const res = await ex.execute({ tool: 'undo', args: [] });
-      assert.notEqual(res.error?.code, 'E_NOT_IMPLEMENTED', 'executor.execute("undo") must not return E_NOT_IMPLEMENTED');
+      const before = rootContainer.position.x;
+      sm.executeCommand({
+        description: 'Move fixture',
+        execute() { rootContainer.position.x = before + 1; },
+        undo() { rootContainer.position.x = before; },
+      });
+      assert.equal(rootContainer.position.x, before + 1);
+      const res = await createAgentExecutor(agent).execute({ tool: 'undo', args: [] });
+      assert.equal(res.ok, true, JSON.stringify(res.error));
+      assert.equal(rootContainer.position.x, before, 'Undo must restore the transform');
+      assert.equal(sm.canRedo(), true);
     }),
   }),
 
@@ -54,14 +62,14 @@ export const AI_SKILLS_PROBES = [
 
   defineProbe({
     id: 'RED-09c',
+    expectRed: false,
     phase: '4.3',
     expectedFailureMatch: /silently truncated matched skills/,
     async run() {
-      const imp = await optionalImport('../../js/ai/copilot-skills.js');
-      if (imp.missing) return;
+      const { formatCopilotSkillsForPrompt } = await import('../../js/ai/copilot-skills.js');
       const s1 = { id: 'a', prompt: 'A'.repeat(2000) };
       const s2 = { id: 'camera-lighting', prompt: 'B'.repeat(2000) };
-      const out = imp.mod.formatCopilotSkillsForPrompt([s1, s2], { maxChars: 3400 });
+      const out = formatCopilotSkillsForPrompt([s1, s2], { maxChars: 3400 });
       assert.ok(out.includes('BBB'), 'formatCopilotSkillsForPrompt silently truncated matched skills after 3400 chars');
     },
   }),
@@ -151,6 +159,7 @@ export const AI_SKILLS_PROBES = [
 
   defineProbe({
     id: 'RED-10a',
+    expectRed: false,
     phase: '4.6',
     expectedFailureMatch: /False Color|Thin Wall|node graph/i,
     run() {
@@ -169,6 +178,7 @@ export const AI_SKILLS_PROBES = [
 
   defineProbe({
     id: 'RED-10b',
+    expectRed: false,
     phase: '4.6',
     expectedFailureMatch: /domain-evals.*mismatch/,
     run() {

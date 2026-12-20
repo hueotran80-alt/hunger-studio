@@ -61,7 +61,7 @@ await studio.applyProceduralPBR(target, {
 - Read [openpbr-web-map.md](references/openpbr-web-map.md) before translating Blender/OpenPBR terminology.
 - Probe `typeof studio.calibratePBR` and `typeof studio.validatePBRMaterial`. If absent, report `E_UNSUPPORTED` instead of writing a Blender compatibility shim.
 - Check the live material for `isMeshPhysicalMaterial` before using clearcoat, sheen, transmission, IOR, iridescence, or anisotropy.
-- Treat SSS, Diffuse Roughness, Thin Wall, Dispersion, and arbitrary node graphs as unsupported unless a project-specific shader exists. Never fake them with metalness.
+- Raster calibration warns on SSS, diffuse roughness, thinWall, dispersion and arbitrary node graphs. Handle these warnings per renderer. Never approximate transmission using metalness.
 
 ## 2B. PBR Physics Calibrator
 
@@ -111,3 +111,11 @@ await studio.applyProceduralPBR(target, {
    - Data maps (`normalMap`, `roughnessMap`, `metalnessMap`, `aoMap`, `clearcoatNormalMap`) use linear space and **MUST ALWAYS export as lossless PNG** (`lossyDataMaps: false`).
 4. **Lease Safety (`TextureLeaseRegistry`):** Procedural cache entries are refcounted centrally across `ProceduralTextureClient`, `MaterialStudio.upgradeToPhysicalMaterial`, `RapidStudio`, `Inspector`, and `SceneManager.disposeMaterial`. Never manually call `texture.dispose()` on a procedural texture owned by the registry, and never store runtime texture leases inside `material.userData` (keeps WBS/JSON serialization lightweight).
 5. **Vertex Color Parity:** Always ensure `material.vertexColors === Boolean(geometry.attributes.color)` so WebGL never multiplies albedo by `(0, 0, 0)`.
+
+## External MCP workflow
+
+`studio_material_catalog`, `studio_material_calibrate`, `studio_material_validate`, `studio_material_apply`, `studio_material_ingest`, `studio_material_set`, `studio_uv_unwrap`, `studio_decal_project`. Check the live schema before use.
+
+For Thin Wall glass, check the path tracer transmission and `material.userData.thinWalled` flag on a single sheet. Compare a straight line behind the sheet against a thick solid at the same IOR. Do not infer a working volume or subsurface layer from transparency alone. Use the [shader graph](../hunger-shader-graph/SKILL.md) for typed nodes. Keep raster calibration and path-traced capabilities separate.
+
+Run `uv.list` and `uv.diagnose` before unwrapping. Compare checker aspect ratio, overlap and seams. Choose xatlas or LSCM for the target channel, verify UV0, skin and morph data after vertex splits. Check decal orientation and depth against a grazing view. Use [paint and bake](../hunger-paint-bake/SKILL.md) for texture layers. Sample several diffuse midtones and compare under a neutral illuminant before changing reflectance.
