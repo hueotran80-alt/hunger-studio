@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **20/12/2026 — [PR #29](https://github.com/hueotran80-alt/hunger-studio/pull/29) đã merge vào main tại `1938691`.** [CI PR 4/4 PASS](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50590053688), gồm Chromium với OCCT thật. Tách fixture và các probe khỏi file test 849 dòng, giữ nguyên nội dung INT-01 đến INT-05. Chạy lại bằng `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_agent_execution_integrity.mjs` PASS 5/5 và `tests/test_agent_execution_integrity_mutation_gate.mjs` PASS 6/6.
+
 > **20/12/2026 — Agent execution integrity, sửa sau review trên nền `3867cd0`.** Kiểm tra txId ngay tại TxManager.undo trước khi sửa lịch sử. Handler lồng nhau truyền execCtx tường minh. Chặn redirect ảnh, thu hồi Blob URL, xác minh phản hồi hình học của OCCT theo request ID. Ba test integrity đã nối vào regression và browser runner. Local PASS integrity 5/5, mutation 6/6, Chromium, TX safety 5/5, 4.1.9 và các suite 4.3.1D đến 4.5A. Đối chứng Chromium bỏ gửi Worker thất bại đúng nguyên nhân. Xem CI trên PR và main để xác nhận tích hợp.
 
 > **Review độc lập Agent Execution Integrity trên diff từ `3867cd0` — chưa nghiệm thu.** Chromium qua F01/F02 cũ nhưng vẫn Undo nhầm khi thêm object sau khi gọi Undo trước lúc registry thực thi. `test_track41_tx_safety.mjs` exit 1 ở nested same-owner. F05 redirect hai origin loopback còn gửi request. Test browser vẫn PASS khi bỏ gửi Worker và ba test mới chưa nối runner.
@@ -129,7 +131,7 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
-> 20/12/2026 — Agent execution integrity giữ nguyên bộ đếm. Các phát hiện review được theo dõi ở §0.
+> 20/12/2026 — Agent execution integrity đã merge tại `1938691`. Tách test giữ nguyên bộ đếm và phạm vi kiểm tra.
 
 > Review diff Agent Execution Integrity giữ nguyên bộ đếm, chờ sửa các phát hiện tại §0.
 
