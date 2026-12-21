@@ -251,12 +251,61 @@ export async function createAgent(app) {
     if (!opts.confirm) throw new AgentError('E_NEEDS_CONFIRM', title, 'Pass {confirm:true} to show a user confirmation dialog.');
     if (!await ctx.confirm({ title, message, danger: true })) throw new AgentError('E_PERMISSION', 'User declined the action.');
   };
-  const describe = (o, { depth = 20, compact = false } = {}, level = 0) => {
+  const describeNodeBase = (o, includeDetails) => {
     const node = { agentId: ctx.ids.assign(o), name: o.name, type: o.type, uuid: o.uuid, visible: o.visible, locked: !!o.userData.locked,
       transform: { pos: vec(o.position), rot: [o.rotation.x, o.rotation.y, o.rotation.z].map(v => Math.round(v * 10000) / 10000), scale: vec(o.scale) },
       material: ctx.materialsOf(o).map(m => ({ matId: ctx.materials.assign(m), name: m.name, type: m.type })) };
-    if (!compact && level < depth) node.children = o.children.filter(c => ctx.scan().includes(c)).map(c => describe(c, { depth, compact }, level + 1));
+    if (includeDetails) {
+      const geomInfo = {
+        vertices: 0,
+        faces: 0,
+        type: o.isInstancedMesh ? 'InstancedMesh' : o.type,
+        instances: o.isInstancedMesh ? o.count : 1,
+      };
+      if (o.geometry) {
+        geomInfo.vertices = o.geometry.attributes?.position?.count || 0;
+        geomInfo.faces = o.geometry.index
+          ? Math.floor(o.geometry.index.count / 3)
+          : Math.floor(geomInfo.vertices / 3);
+      }
+      const rawMats = ctx.materialsOf(o);
+      let legacyMaterial = null;
+      if (rawMats.length > 0) {
+        const m = rawMats[0];
+        legacyMaterial = {
+          color: m.color ? '#' + m.color.getHexString() : null,
+          roughness: m.roughness,
+          metalness: m.metalness,
+          wireframe: !!m.wireframe,
+        };
+      }
+      node.legacyId = o.userData?.id || o.uuid;
+      node.selected = sm.isSelected ? sm.isSelected(o) : (sm.getActiveObject() === o);
+      node.geometry = geomInfo;
+      node.legacyMaterial = legacyMaterial;
+    }
     return node;
+  };
+  const describe = (o, opts = {}, level = 0, allowedSet = null) => {
+    const { depth = 20, compact = false, includeDetails = false } = opts || {};
+    const rootNode = describeNodeBase(o, includeDetails);
+    if (compact || level >= depth) return rootNode;
+    const allowed = allowedSet || new Set(ctx.scan());
+    const stack = [{ obj: o, node: rootNode, lvl: level }];
+    while (stack.length > 0) {
+      const { obj, node, lvl } = stack.pop();
+      if (lvl >= depth) continue;
+      const children = [];
+      for (let i = 0; i < obj.children.length; i += 1) {
+        const c = obj.children[i];
+        if (!allowed.has(c)) continue;
+        const cNode = describeNodeBase(c, includeDetails);
+        children.push(cNode);
+        if (lvl + 1 < depth) stack.push({ obj: c, node: cNode, lvl: lvl + 1 });
+      }
+      node.children = children;
+    }
+    return rootNode;
   };
   const info = id => {
     const o = ctx.node(id), geometry = o.geometry;
@@ -332,11 +381,46 @@ export async function createAgent(app) {
   };
   const namespace = (name, raw, opts = {}) => Object.freeze(Object.fromEntries(Object.entries(raw).map(([key, fn]) => [key, wrap(`${name}.${key}`, fn, opts[key] || {})])));
   const scene = namespace('scene', {
-    tree: (opts = {}) => { const nodes = ctx.scan(); return nodes.filter(o => !nodes.includes(o.parent)).map(o => describe(o, opts)); },
+    tree: (opts = {}) => {
+      const nodes = ctx.scan();
+      const allowed = new Set(nodes);
+      return nodes.filter(o => !allowed.has(o.parent)).map(o => describe(o, opts, 0, allowed));
+    },
     find: (q = {}) => ctx.scan().filter(o => (!q.name || o.name.toLowerCase().includes(String(q.name).toLowerCase())) && (!q.agentId || o.userData.agentId === q.agentId) && (!q.type || o.type === q.type) && (!q.tag || o.userData.tags?.includes(q.tag)) && (!q.materialName || ctx.materialsOf(o).some(m => m.name === q.materialName))).map(o => describe(o, { compact: true })),
     get: () => { throw new AgentError('E_PERMISSION', 'Live scene handles are only exposed inside agent.exec.', "Use agent.scene.info(id), or agent.exec(\"$('obj_1').position.x = 2\")."); },
     info,
-    select: ids => { assertArg(Array.isArray(ids), 'Selection must be an array of agentIds.'); sm.setSelection(ids.map(ctx.node)); return ids; },
+    select: (reqCtx, ids) => {
+      reqCtx.assertActive();
+      if (reqCtx.execCtx?.readOnly) {
+        throw new AgentError('E_PERMISSION', 'readOnly context forbids changing scene selection.', '', 'scene.select');
+      }
+      assertArg(Array.isArray(ids), 'Selection must be an array of agentIds.');
+      const uniqueTargets = [];
+      const seen = new Set();
+      for (const rawId of ids) {
+        const target = ctx.node(rawId);
+        if (target.userData?.locked) {
+          throw new AgentError('E_PERMISSION', `Object '${target.name || rawId}' is locked and cannot be selected.`, '', 'scene.select');
+        }
+        if (target.userData?.selectable === false) {
+          throw new AgentError('E_PERMISSION', `Object '${target.name || rawId}' is not selectable.`, '', 'scene.select');
+        }
+        if (!seen.has(target)) {
+          seen.add(target);
+          uniqueTargets.push(target);
+        }
+      }
+      const prevSelection = sm.getSelectedObjects();
+      const prevActive = sm.getActiveObject();
+      sm.setSelection(uniqueTargets);
+      const actualSelected = sm.getSelectedObjects();
+      const allSelected = uniqueTargets.every(t => actualSelected.includes(t));
+      if (!allSelected) {
+        sm.setSelection(prevSelection, prevActive);
+        throw new AgentError('E_PERMISSION', 'Selection rejected by SceneManager.', '', 'scene.select');
+      }
+      return actualSelected.map(o => ctx.ids.assign(o));
+    },
     focus: id => { const o = ctx.node(id); app.engine.focusOnObject(o); return { agentId: id }; },
     rename: (id, name) => { assertArg(typeof name === 'string' && name.trim().length > 0 && name.length <= 200, 'Name must be 1–200 characters.'); const o = ctx.node(id); sm.renameObject(o, uniqueName(o, name.trim())); return describe(o, { compact: true }); },
     delete: async (reqCtx, id, opts = {}) => { const o = ctx.node(id); await reqCtx.requireConfirm('Delete object', o.name, opts); return reqCtx.mutate('Delete object', () => { ctx.detach(o); return { agentId: id, deleted: true }; }); },
@@ -344,7 +428,7 @@ export async function createAgent(app) {
   }, Object.fromEntries(['tree', 'find', 'info', 'select', 'focus', 'rename', 'delete', 'clear'].map(k => [k, {
     bucket: 'scene',
     write: k === 'rename',
-    passReqCtx: k === 'delete' || k === 'clear',
+    passReqCtx: k === 'delete' || k === 'clear' || k === 'select',
   }])));
   const getCameraManager = () => {
     const cm = app.cameraManager || app.engine?.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null);
@@ -805,6 +889,8 @@ export async function createAgent(app) {
     if (app.engine.rasterRenderer && app.engine.rasterRenderer.preset !== 'fast' && app.engine.rasterRenderer.postProcessing?.enabled) {
       app.engine.rasterRenderer.renderFrame({ scene: app.engine.scene, camera: app.engine.camera, hideHelpers: true });
     } else {
+      renderer.setRenderTarget?.(null);
+      if (renderer.autoClear === false) renderer.clear?.();
       renderer.render(app.engine.scene, app.engine.camera);
     }
     const source = renderer.domElement;
@@ -817,7 +903,19 @@ export async function createAgent(app) {
     screenshot: ctx.screenshot,
     inspectSheet: (reqCtx, opts) => createInspectTools(reqCtx).inspectSheet(opts),
     logs: opts => ctx.log.query(opts),
-    state: () => ({ activePanel: ctx.ui.activePanel(), selection: sm.getSelectedObjects().map(o => ctx.ids.assign(o)), mode: app.sculptMode?.isActive ? 'sculpt' : app.editMode?.isActive ? 'edit' : 'object', dirty: sm.canUndo(), objectCount: ctx.scan().length, fps: Number(document.getElementById('stat-fps')?.textContent) || 0 }),
+    state: () => {
+      const activeObj = sm.getActiveObject();
+      return {
+        activePanel: ctx.ui.activePanel(),
+        selection: sm.getSelectedObjects().map(o => ctx.ids.assign(o)),
+        activeObjectId: activeObj ? ctx.ids.assign(activeObj) : null,
+        activeObjectName: activeObj ? (activeObj.name || null) : null,
+        mode: app.sculptMode?.isActive ? 'sculpt' : app.editMode?.isActive ? 'edit' : 'object',
+        dirty: sm.canUndo(),
+        objectCount: ctx.scan().length,
+        fps: Number(document.getElementById('stat-fps')?.textContent) || 0,
+      };
+    },
     performance: () => ({ fps: Number(document.getElementById('stat-fps')?.textContent) || 0, drawCalls: app.engine.renderer.isWebGPURenderer ? app.engine.renderer.info.render.drawCalls : app.engine.renderer.info.render.calls, tris: app.engine.renderer.info.render.triangles, textures: app.engine.renderer.info.memory.textures, gpuMemMB: null })
   }, { inspectSheet: { passReqCtx: true } });
   const uvDecal = createUvDecalTools(ctx);
@@ -1142,7 +1240,7 @@ export async function createAgent(app) {
     history, render, export: exportNs, cloud, embed, physics, timeline, rig, diag, lod, collection, video, lookdev, preferences, community, sculpt, paint,
     undo: wrap('undo', (reqCtx) => { if (reqCtx?.execCtx?.readOnly) throw new AgentError('E_PERMISSION', 'readOnly context forbids undo.', '', 'undo'); if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.undo(reqCtx?.execCtx?.expectedUndoTxId); }, { passReqCtx: true }),
     redo: wrap('redo', (reqCtx) => { if (reqCtx?.execCtx?.readOnly) throw new AgentError('E_PERMISSION', 'readOnly context forbids redo.', '', 'redo'); if (busy) throw new AgentError('E_TX_CONFLICT', 'Write in progress.'); return tx.redo(); }, { passReqCtx: true }),
-    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube', 'xatlas', 'lscm', 'conformal'], uvDiagnose: true, decal: true, edit: true, modifier: true, cad: true, shaderGraph: true, paintLayers: true, textureBake: ['ao', 'normal', 'worldNormal', 'position', 'curvature', 'combined', 'thickness', 'cavity'], timeline: true, rig: true, vrmSpringBone: true, meshRepair: true, lod: true, collections: true, videoRender: true, lookDevContract: true, multiFormatExport: true, cloudControl: true, embedShare: true, physicsJoints: ['revolute', 'fixed'], rustMeshKernel: true, rustRenderKernel: true, rustMocapKernel: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addGroup', 'addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'sampleContour', 'addExtrude', 'addSweep', 'addLathe', 'addSurfaceGrid', 'addLoft', 'sampleCurve3D', 'createCurve3D', 'addInstancedMesh', 'scatterOnCurve', 'scatter', 'boolean', 'applyProceduralPBR', 'exportModel', 'inspectSceneBudget', 'calibratePBR', 'validatePBRMaterial', 'indexGeometry', 'mergeMeshes', 'modifyGeometry', 'clearScene', 'setColor', 'setEmissive', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp', 'EXT_meshopt_compression'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
+    caps: wrap('caps', async (opts = {}) => ({ version: '1.0.0', buildHash: fnv1a(JSON.stringify(ctx.manifest.tools().map(t => t.id))), features: { gltf: true, fbx: true, obj: true, draco: true, ktx2: false, exr: true, hdr: true, uvUnwrap: ['smart', 'cube', 'xatlas', 'lscm', 'conformal'], uvDiagnose: true, decal: true, edit: true, modifier: true, cad: true, shaderGraph: true, paintLayers: true, textureBake: ['ao', 'normal', 'worldNormal', 'position', 'curvature', 'combined', 'thickness', 'cavity'], timeline: true, rig: true, vrmSpringBone: true, meshRepair: true, lod: true, collections: true, videoRender: true, lookDevContract: true, multiFormatExport: true, cloudControl: true, embedShare: true, physicsJoints: ['revolute', 'fixed'], rustMeshKernel: true, rustRenderKernel: true, rustMocapKernel: true, morph: true, skeleton: true, retarget: true, videoExport: true, screenshot: true, inspectSheet: true, undo: true, proxy, execIsolation: 'worker-csp', execAddons: false, execLiveHandles: 'mirrored', execStudioMethods: ['addGroup', 'addCube', 'addSphere', 'addPlane', 'addCylinder', 'addCone', 'addTorus', 'sampleContour', 'addExtrude', 'addSweep', 'addLathe', 'addSurfaceGrid', 'addLoft', 'sampleCurve3D', 'createCurve3D', 'addInstancedMesh', 'scatterOnCurve', 'scatter', 'boolean', 'applyProceduralPBR', 'exportModel', 'inspectSceneBudget', 'calibratePBR', 'validatePBRMaterial', 'indexGeometry', 'mergeMeshes', 'modifyGeometry', 'clearScene', 'setColor', 'setEmissive', 'getObject'], glbCompression: ['KHR_mesh_quantization', 'EXT_texture_webp', 'EXT_meshopt_compression'], falseColor: true, thinWalledGlass: true, sseStreaming: true, unifiedHistory: true, sculpt: true, paint: true, inspect: true }, tools: opts.summaryOnly ? ctx.manifest.tools().map(t => ({ id: t.id, summary: t.summary ?? t.description })) : ctx.manifest.tools(), shortcuts: SHORTCUTS, limits: { maxUploadMB: 50, maxTextureSize: app.engine.renderer.capabilities?.maxTextureSize || app.engine.renderer.backend?.device?.limits?.maxTextureDimension2D || 8192, maxObjects: 5000, allowedDomains }, audit: await ctx.manifest.audit(opts) }))
   };
   const runExec = (code, opts = {}, execCtx = null) =>
     executeIsolated(code, opts, createScopedCtx(execCtx), tx, wrap, describe, () => busy, value => { busy = value; });

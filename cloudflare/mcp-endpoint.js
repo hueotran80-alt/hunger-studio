@@ -846,7 +846,7 @@ export async function handleMcpEndpoint(request, env, url, worker) {
           commandPayload = { action: 'agent', method: 'docs.search', args: [q] };
         } else {
           isListToolsCaps = true;
-          commandPayload = { action: 'agent', method: 'caps', args: [] };
+          commandPayload = { action: 'agent', method: 'caps', args: [{ summaryOnly: true }] };
         }
         break;
       }

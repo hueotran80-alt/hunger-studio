@@ -543,17 +543,20 @@ export class SceneSnapshotter {
   collectNodes({ snapshot = false } = {}) {
     const sm = this.sm;
     const set = new Set();
-    const visit = (o) => {
-      if (set.has(o)) return;
-      if (o !== sm.rootContainer && (isHelperNode(o) || (!snapshot && o.userData?.isHelper))) return;
-      set.add(o);
-      o.children.forEach(visit);
-    };
-    visit(sm.rootContainer);
-    sm.objects.forEach(o => visit(o));
+    const roots = [sm.rootContainer];
+    sm.objects.forEach(o => roots.push(o));
     sm.scene.children.forEach(c => {
-      if (c !== sm.rootContainer && !isHelperNode(c) && c !== this.ctx.engine?.transformControls) visit(c);
+      if (c !== sm.rootContainer && !isHelperNode(c) && c !== this.ctx.engine?.transformControls) roots.push(c);
     });
+    const stack = [];
+    for (let i = roots.length - 1; i >= 0; i -= 1) if (roots[i]) stack.push(roots[i]);
+    while (stack.length > 0) {
+      const o = stack.pop();
+      if (!o || set.has(o)) continue;
+      if (o !== sm.rootContainer && (isHelperNode(o) || (!snapshot && o.userData?.isHelper))) continue;
+      set.add(o);
+      for (let i = o.children.length - 1; i >= 0; i -= 1) stack.push(o.children[i]);
+    }
     return set;
   }
 
