@@ -88,7 +88,7 @@ async function setupStudio(deps = {}) {
   const agent = await (deps.createAgent || defaultCreateAgent)(app);
   registry.setRuntime({ txManager: agent._tx, agent });
   const synced = await syncAgentToolsToRegistry({ commandRegistry: registry, sceneManager: sm, agent });
-  assert.equal(synced, 256, `Expected 256 synced tools, got ${synced}`);
+  assert.equal(synced, 259, `Expected 259 synced tools, got ${synced}`);
   return { ...fx, exporter, registry, agent };
 }
 async function runExp01(deps) {

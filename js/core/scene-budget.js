@@ -68,11 +68,25 @@ export function inspectSceneBudget(root, options = {}) {
   const texSet = new Set();
   const imgMeta = new Map(); // image -> { w, h, isData }
 
-  if (root && typeof root.traverse === 'function') {
-    root.traverse((obj) => {
-      if (!(obj.isMesh || obj.isInstancedMesh)) return;
-      if (obj.userData?.isSystemObject || obj.userData?.isHelper || obj.userData?.isGizmo) return;
-      if (options.onlyVisible !== false && obj.visible === false) return;
+  if (root && typeof root === 'object') {
+    const stack = [{ obj: root, parentVisible: true }];
+    const visited = new Set();
+    while (stack.length > 0) {
+      const { obj, parentVisible } = stack.pop();
+      if (!obj || visited.has(obj)) continue;
+      visited.add(obj);
+      const effectiveVisible = parentVisible && obj.visible !== false;
+      if (options.onlyVisible !== false && !effectiveVisible) continue;
+
+      const children = obj.children;
+      if (Array.isArray(children) && children.length > 0) {
+        for (let i = children.length - 1; i >= 0; i -= 1) {
+          stack.push({ obj: children[i], parentVisible: effectiveVisible });
+        }
+      }
+
+      if (!(obj.isMesh || obj.isInstancedMesh)) continue;
+      if (obj.userData?.isSystemObject || obj.userData?.isHelper || obj.userData?.isGizmo) continue;
 
       const g = obj.geometry;
       const count = obj.isInstancedMesh ? Math.max(0, Number(obj.count) || 0) : 1;
@@ -139,7 +153,7 @@ export function inspectSceneBudget(root, options = {}) {
           }
         }
       }
-    });
+    }
   }
 
   let textureVramBytes = 0;
@@ -182,8 +196,12 @@ export function inspectSceneBudget(root, options = {}) {
   let envSource = options.scene || null;
   if (!envSource && root) {
     let cur = root;
-    while (cur && !cur.isScene) cur = cur.parent;
-    envSource = cur || root;
+    const seenAnc = new Set();
+    while (cur && !cur.isScene && !seenAnc.has(cur)) {
+      seenAnc.add(cur);
+      cur = cur.parent;
+    }
+    envSource = cur?.isScene ? cur : root;
   }
   if (envSource) {
     addEnvTexVram(envSource.environment);
