@@ -183,8 +183,8 @@ export function buildTrack431a2Mutations() {
 
     // 18: Redirect following (Edge & Python) & untrusted API base
     esm('M-A2-18a', CF, 'PRV-CFG-21', /Edge upstream fetch must pass redirect:manual/,
-      /redirect: 'manual',/,
-      (hit) => `redirect: ((${hit}), 'follow'),`),
+      /redirect: 'manual',\n(\s*headers: reqHeaders,)/,
+      (hit, m, tail) => `redirect: ((${hit}), 'follow'),\n${tail}`),
     py('M-A2-18b', 'PRV-CFG-21', 'local_py_redirect_307', /local_py must NEVER follow 307 redirect|local_py 307 must fail closed/,
       String.raw`opener = urllib\.request\.build_opener\(_NoRedirectHandler\(\)\)\n\s+return opener\.open\(req, timeout=timeout\)`,
       `__HIT__\n    opener = urllib.request.build_opener()\n    return opener.open(req, timeout=timeout)`),

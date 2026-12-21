@@ -8,11 +8,15 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **21/12/2026 — Track 4.8A, nghiệm thu độc lập trên `feat/track48a-realtime-voice` từ `main@f05705d`, đã kiểm tra local trước PR.** Đã sửa lỗi phiên cũ đóng nhầm phiên mới, hủy lúc bắt tay, thu hồi khóa, GoAway, tắt mic còn dư mẫu, Stop nuốt lượt kế, hủy nhóm tool và cắt payload thiếu cờ. Khóa đích WSS theo catalog, giới hạn mint cùng origin, tách test dev khỏi bản build dist. PASS `.venv/bin/python -m unittest tests.test_track48a_realtime_voice` 6/6 và `node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_<suite>.mjs` với `audio_and_edge` 4/4, `session_and_tools` 8/8 (6 tool chỉ đọc), `races` 19/19, `mutation_gate` 8/8. Mutation hồi quy A2 78/78, D 32/32, PTT 10/10, Scene Intelligence 8/8. PASS `npm run test:browser`, `npm run test:dist` (11/11 và Voice), parity 7/7, MCP 43/43 trên mỗi transport. Chromium dùng WSS loopback và mic giả, đo tín hiệu Web Audio trước và sau khi ngắt. 40 tình huống đánh giá trực tiếp chưa chạy, không kết luận chất lượng giọng nói hay độ trễ Gemini thật. Chưa chạy CI từ xa hoặc Docker runtime.
+
 > **21/12/2026 — Track 4.7, nghiệm thu local trên 8b43361.** Bản đầu trượt 9/9 phản chứng và lọt mutation docs.search rỗng. Đã sửa F01–F07 và phân nhóm catalog. PASS `REQUIRE_NO_SKIPS=1 npm run test:fast` (integrity 12/12, core 14/14, mutation 8/8), `npm run test:browser` (14/14 và các suite bổ sung), `npm run test:dist` 11/11. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track461_mcp_exit_gate.mjs --swiftshader` 43/43 trên Python và Edge. Probe độc lập nhận đủ 231/231 object qua cả hai transport, lọc theo ID vẫn thấy vật che, targetIds không tồn tại trả E_NOT_FOUND. Chưa có CI cho diff, chưa chạy Docker hoặc Tier 3 GPU.
 
 > **21/12/2026 — Track 4.6.1, External MCP.** Từ `0c14440`, chuyển ba thao tác đọc cảnh, chọn và chụp ảnh qua CommandRegistry. Kiểm tra trực tiếp qua Python stdio và Edge HTTP với Miniflare DO, WebSocket và Chromium. PASS `test_track461_bridge_contracts.mjs` 14/14, `test_track461_mutation_gate.mjs` 10/10, `test_track461_mcp_exit_gate.mjs --swiftshader` 5/5. Mỗi transport gọi đủ 43 tool. So sánh toàn bộ ID của danh sách khả năng với Studio, kiểm tra 1.000 mesh và 80 cấp lồng nhau. Các phản chứng bỏ dispatch, ảnh phẳng, clip rỗng và GLB thiếu BIN đều bị phát hiện. Đóng AUD-AGT-13 và AUD-AGT-14 sau khi `013fc85` đạt [CI 4/4](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50776647461).
 
 > **21/12/2026 — Track 4.6, đồng bộ kỹ năng Copilot.** Từ `39ead6b`. PASS `tests/test_hunger_skills.mjs` 23/23, `tests/test_track46_mutation_gate.mjs` 11/11, RED baseline và verify 34/34 mỗi lượt, `npm run test:dist` 11/11. Chromium kiểm tra Bot_CC0, ghim skill và render Rust AgX/False Color. RED-09a thuộc 4.3 đã kiểm tra Undo thật.
+
+> **21/12/2026 — Khôi phục và kiểm chứng Cloud.** Supabase production và staging ACTIVE_HEALTHY, Auth và community HTTP 200. Đối chiếu 110 mục schema Cloud, chỉ khác một chú thích RPC. Worker tạm chạy handleCloudBff của 39ead6b trên staging thật. PASS ghi đồng thời (200/409, hoàn 3 credit), GLB riêng tư và lỗi sau khi ghi R2 (hoàn 5 credit, xoá object). Đã xoá Worker và dữ liệu thử. Frontend và Worker thường trực giữ nguyên. Phát hành đầy đủ còn chờ bằng chứng cho OpenSubdiv và ba video.
 
 > **20/12/2026 — Track 4.5D-3, Cloud, Embed và Export.** Từ `56cc4c3`, kiểm tra local PASS `test_track45d3_mutation_gate.mjs` (11/11), `test_track432_mutation_gate.mjs` (15/15), `test_track41_do_integration.mjs` (6/6), `test_track41_parity_e2e.mjs` (7/7), `test_cloudflare_worker.mjs` (19/19). Đã kiểm tra xung đột phiên bản bằng backend giả lập.
 
@@ -145,11 +149,15 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 21/12/2026 — Nghiệm thu 4.8A tại máy, giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.
+
 > 21/12/2026 — Đã kiểm chứng lại các lỗi 4.7 trên máy. Giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.
 
 > 21/12/2026 — Đóng AUD-AGT-13 và AUD-AGT-14 sau nghiệm thu PR #36. P1 mở giảm từ 14 xuống 12, số mục đã đóng tăng từ 62 lên 64.
 
 > 21/12/2026 — Đóng AUD-AGT-10 sau sửa định tuyến, nhận diện B-Rep/rig và hướng dẫn Sculpt. P1 mở giảm từ 15 xuống 14, số mục đã đóng tăng từ 61 lên 62. Giữ AUD-AGT-11 và AUD-AGT-14 mở.
+
+> 21/12/2026 — Giữ nguyên bộ đếm. Chưa kiểm chứng ghi Cloud trên production.
 
 > 20/12/2026 — 4.5D-3 giữ nguyên bộ đếm. Chưa xác minh ghi dữ liệu trên Cloud thật.
 

@@ -5,7 +5,17 @@
  * js/ai/provider-config.js, and cloudflare/cloud-bff.js.
  */
 
-const TRUSTED_AI_PATHS = new Set(['/api/ai/chat', '/api/cloud/ai/chat']);
+const TRUSTED_AI_PATHS = new Set(['/api/ai/chat', '/api/cloud/ai/chat', '/api/ai/realtime/session']);
+const TRUSTED_REALTIME_SESSION_PATH = '/api/ai/realtime/session';
+
+export function resolveTrustedRealtimeSessionUrl({ location = null, trustedOrigins = null } = {}) {
+  return resolveTrustedAiApiUrl({
+    path: TRUSTED_REALTIME_SESSION_PATH,
+    cloudClient: null,
+    location,
+    trustedOrigins,
+  });
+}
 
 const TRANSIENT_429_CODES = new Set([
   'rate_limit_exceeded',

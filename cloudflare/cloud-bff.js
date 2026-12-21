@@ -19,6 +19,7 @@ import {
   parseKeyPool,
   redactSecrets,
   validateAiChatRequest,
+  validateRealtimeSessionRequest,
 } from '../js/ai/provider-config.js';
 import {
   buildAnthropicUpstreamHeaders,
@@ -618,6 +619,106 @@ function validateAiMessages(messages) {
     cleaned.push({ role: m.role, content: m.content });
   }
   return cleaned;
+}
+
+async function handleRealtimeSession(request, env) {
+  await checkEdgeRateLimit(request, env, 'realtime', null, 20);
+  const { data: body } = await readJsonBody(request, 16 * 1024);
+  const byokHeaderPresent = request.headers.has('x-ai-provider-key');
+  const byokHeaderRaw = request.headers.get('x-ai-provider-key') || '';
+  const validated = validateRealtimeSessionRequest({ body, byokHeaderPresent, byokHeaderRaw });
+  if (!validated.ok) {
+    throw new CloudError(validated.code, validated.message, validated.status, '', {
+      category: 'validation',
+      retryableSafe: false,
+    });
+  }
+  const { model, apiVersion, byokKey, authTokensEndpoint, wsBaseUrl, voice, lang, modelSpec } = validated;
+  const nowMs = Date.now();
+  const expireIso = new Date(nowMs + 15 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const newSessionIso = new Date(nowMs + 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const reqPayload = {
+    uses: 1,
+    expireTime: expireIso,
+    newSessionExpireTime: newSessionIso,
+    bidiGenerateContentSetup: {
+      model: `models/${model}`,
+      generationConfig: { responseModalities: ['AUDIO'] },
+    },
+    fieldMask: 'model,generationConfig.responseModalities',
+  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(Object.assign(new Error('Realtime token mint timeout'), { code: 'E_TIMEOUT' })), 15000);
+  let upstream, rawText;
+  try {
+    upstream = await fetch(authTokensEndpoint, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': byokKey,
+        'User-Agent': 'WebBlenderStudio/2.0',
+      },
+      body: JSON.stringify(reqPayload),
+      signal: controller.signal,
+    });
+    rawText = await upstream.text();
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError' || err?.code === 'E_TIMEOUT' || controller.signal.reason?.code === 'E_TIMEOUT';
+    if (isTimeout) {
+      throw new CloudError('E_TIMEOUT', 'Quá thời gian chờ dịch vụ cấp token Gemini Live.', 504, '', { category: 'upstream_timeout', retryableSafe: false });
+    }
+    throw new CloudError('E_UPSTREAM_UNCERTAIN', 'Mất kết nối hoặc phản hồi không xác định từ Gemini Live token service.', 502, '', { category: 'upstream_uncertain', retryableSafe: false });
+  } finally {
+    clearTimeout(timer);
+  }
+  if (upstream.type === 'opaqueredirect' || (upstream.status >= 300 && upstream.status < 400)) {
+    throw new CloudError('E_UPSTREAM_REDIRECT', 'Upstream redirect blocked.', 502, '', { category: 'upstream_redirect', retryableSafe: false });
+  }
+  const safeText = redactSecrets(rawText, [byokKey]);
+  if (!upstream.ok) {
+    const classified = classifyUpstreamHttpError(upstream.status, safeText, 'gemini');
+    let msg;
+    if (upstream.status === 401 || upstream.status === 403) {
+      msg = 'Gemini BYOK key không hợp lệ hoặc chưa được cấp quyền Live API.';
+    } else if (classified.category === 'provider_quota') {
+      msg = 'Khóa Gemini BYOK đã chạm hạn mức quota.';
+    } else if (upstream.status === 429) {
+      msg = 'Gemini Live đang giới hạn tốc độ yêu cầu. Vui lòng thử lại sau.';
+    } else if (upstream.status === 400 || upstream.status === 404) {
+      msg = `Model Live '${model}' không khả dụng hoặc yêu cầu không hợp lệ trên Gemini v1beta.`;
+    } else {
+      msg = `Dịch vụ cấp token Gemini Live phản hồi lỗi (HTTP ${upstream.status}).`;
+    }
+    throw new CloudError(classified.code, redactSecrets(msg, [byokKey]), classified.outStatus, '', { category: classified.category, retryableSafe: false });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new CloudError('E_INVALID_UPSTREAM_RESPONSE', 'Malformed response from Gemini ephemeral token service.', 502, '', { category: 'upstream_invalid', retryableSafe: false });
+  }
+  const tokenName = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+  if (!/^auth_tokens\/\S+$/.test(tokenName) || tokenName.includes(byokKey)) {
+    throw new CloudError('E_INVALID_UPSTREAM_RESPONSE', 'Upstream did not return a valid ephemeral token.', 502, '', { category: 'upstream_invalid', retryableSafe: false });
+  }
+  return jsonResponse({
+    success: true,
+    provider: 'gemini',
+    model,
+    apiVersion,
+    authMode: 'byok',
+    ephemeralToken: tokenName,
+    wsBaseUrl,
+    expiresAt: expireIso,
+    newSessionExpiresAt: newSessionIso,
+    uses: 1,
+    audioInputRateHz: modelSpec.audioInputRateHz,
+    audioOutputRateHz: modelSpec.audioOutputRateHz,
+    voice,
+    lang,
+    billedCredits: 0,
+  }, 200, { 'Cache-Control': 'no-store', Pragma: 'no-cache', 'X-Content-Type-Options': 'nosniff' });
 }
 
 async function handleAiChat(request, env, cfg, user) {
@@ -1435,6 +1536,29 @@ export async function handleCloudBff(request, env, url) {
     // AI chat without Cloud sign-in (BYOK or server secret)
     if (method === 'POST' && path === '/api/ai/chat') {
       return await handleAiChat(request, env, cfg, null);
+    }
+
+    // Track 4.8A: Gemini Live BYOK ephemeral token mint (zero managed fallback, zero billing)
+    if (path === '/api/ai/realtime/session') {
+      if (method !== 'POST') {
+        return jsonResponse(
+          { success: false, error: { code: 'E_METHOD_NOT_ALLOWED', message: 'Use POST for /api/ai/realtime/session.' } },
+          405,
+          { Allow: 'POST', 'Cache-Control': 'no-store', Pragma: 'no-cache', 'X-Content-Type-Options': 'nosniff' },
+        );
+      }
+      try {
+        return await handleRealtimeSession(request, env);
+      } catch (err) {
+        if (err instanceof CloudError) {
+          return jsonResponse(
+            { success: false, error: { code: err.code, message: err.message, category: err.meta?.category || 'realtime', retryableSafe: false } },
+            err.status || 400,
+            { 'Cache-Control': 'no-store', Pragma: 'no-cache', 'X-Content-Type-Options': 'nosniff' },
+          );
+        }
+        throw err;
+      }
     }
 
     if (!cfg.enabled) {
