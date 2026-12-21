@@ -42,6 +42,7 @@ import {
   canManagedCrossProviderFailover,
   executeAuthorizedAiFetch,
   getProviderModels,
+  getRealtimeModels,
   modelSupportsVision,
   normalizeClientModel,
   normalizeClientProvider,
@@ -56,6 +57,8 @@ import {
 import { CopilotRuntime } from './copilot-runtime.js';
 import { createImageObject } from '../core/image-objects.js';
 import { getSharedVoiceCoordinator, routeVoiceUtterance } from './voice-wake-router.js';
+import { LiveVoiceCoordinator } from './voice/voice-coordinator.js';
+import { createVoiceControlsUI } from './voice/voice-controls.js';
 import {
   selectCopilotSkills,
   formatCopilotSkillsWithReport,
@@ -135,6 +138,8 @@ export class AICopilot {
       customModel: '',
       allowAutoFailover: false,
       voiceLang: 'vi-VN',
+      voiceLiveModel: 'gemini-4-live',
+      voiceName: 'Kore',
       autoRunCode: true,
       humanConstructionMode: true,
       visualCritique: true,
@@ -161,6 +166,7 @@ export class AICopilot {
           this._createDOM();
           this._bindEvents();
           this._initSpeechRecognition();
+          this._initLiveVoice();
           this._addBotMessage(
             `Chào mừng bạn đến với **Hunger AI Copilot**! Trợ lý AI tạo hình 3D bằng **Cloud AI** theo thời gian thực, hỗ trợ **chỉnh sửa cảnh nhiều lượt**, **đọc ảnh tham chiếu 🖼️** và **nhập lệnh giọng nói 🎙️**.\n\n` +
             `Thử gõ hoặc chọn một gợi ý phía trên (ví dụ: *"Create a modern garden house"*, sau đó *"add a swimming pool in front"* hoặc *"đổi mái nhà sang màu xanh dương"*).`,
@@ -1340,6 +1346,7 @@ export class AICopilot {
           <button class="copilot-btn-icon" id="copilot-btn-undo" title="Hoàn tác thao tác 3D vừa dựng (Ctrl+Z)">↩</button>
           <button class="copilot-btn-icon" id="copilot-btn-clear-chat" title="Làm mới khung chat (giữ nguyên cảnh 3D)">🧹</button>
           <button class="copilot-btn-icon" id="copilot-btn-wake" title="Bật/tắt Push-To-Talk Voice (Alt+Shift+V)">🎧</button>
+          <button class="copilot-btn-icon" id="copilot-btn-live-voice" aria-label="Toggle Live Voice (Read-only Gemini Live)" aria-pressed="false" title="Live Voice hai chiều (Chỉ đọc · Gemini Live BYOK)">🔊</button>
           <button class="copilot-btn-icon" id="copilot-btn-settings" title="AI Model &amp; Behavior Settings">⚙️</button>
           <button class="copilot-btn-icon" id="copilot-btn-minimize" title="Minimize">_</button>
           <button class="copilot-btn-icon" id="copilot-btn-close" title="Close">✕</button>
@@ -1464,6 +1471,17 @@ export class AICopilot {
             <option value="en-US">🇺🇸 English (en-US)</option>
           </select>
         </div>
+        <div class="settings-row">
+          <label class="settings-label" for="settings-voice-live-model">🔊 Live Voice (4.8A · Gemini BYOK · Chỉ đọc)</label>
+          <div style="display:flex;gap:6px;">
+            <select class="settings-select" id="settings-voice-live-model" style="flex:1;">
+              ${getRealtimeModels('gemini').map((m) => `<option value="${m.id}">${m.id}</option>`).join('')}
+            </select>
+            <select class="settings-select" id="settings-voice-name" aria-label="Live Voice speaker" style="width:110px;">
+              ${(AI_PROVIDER_CATALOG.providers.gemini.realtime?.voices || ['Kore']).map((v) => `<option value="${v}">${v}</option>`).join('')}
+            </select>
+          </div>
+        </div>
 
         <div class="settings-row">
           <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
@@ -1527,6 +1545,7 @@ export class AICopilot {
     this.contextBadge = this.panel.querySelector('#copilot-context-badge');
     this.settingsModal = this.panel.querySelector('#copilot-settings-modal');
     this.wakeBtn = this.panel.querySelector('#copilot-btn-wake');
+    this.liveVoiceBtn = this.panel.querySelector('#copilot-btn-live-voice');
     this.skillsBar = this.panel.querySelector('#copilot-skills-bar');
 
     this._updateBadge();
@@ -1620,6 +1639,9 @@ export class AICopilot {
         }
       });
     }
+    if (this.liveVoiceBtn) {
+      this.liveVoiceBtn.addEventListener('click', () => this.toggleLiveVoice());
+    }
 
     // Quick prompt chips
     this.panel.querySelectorAll('.quick-chip').forEach((btn) => {
@@ -1641,6 +1663,7 @@ export class AICopilot {
       this.isMinimized = !this.isMinimized;
       this.panel.classList.toggle('minimized', this.isMinimized);
       btnMin.textContent = this.isMinimized ? '▢' : '_';
+      this._syncLiveVoiceUI();
     });
 
     // Close button (hides panel and shows FAB button)
@@ -1820,7 +1843,9 @@ export class AICopilot {
     if (this.fabBtn?.style) this.fabBtn.style.display = this.isVisible ? 'none' : 'flex';
     if (!this.isVisible) {
       this.voiceCoordinator?.stopPtt?.();
+      this.liveVoiceCoordinator?.endSession?.();
     }
+    this._syncLiveVoiceUI();
   }
 
   // =========================================================================
@@ -1837,6 +1862,9 @@ export class AICopilot {
   _initSpeechRecognition() {
     const coord = this._getVoiceCoordinator();
     coord.setLang(this.settings.voiceLang || 'vi-VN');
+    coord.setBeforeStartHook?.(() => {
+      this.liveVoiceCoordinator?.endSession?.();
+    });
     coord.setHandlers({
       onCopilotWakeOnly: () => {
         this.show();
@@ -1928,6 +1956,96 @@ export class AICopilot {
   _stopSpeechRecognition() {
     this.voiceCoordinator?.stopPtt?.();
     this._syncVoiceUI();
+  }
+
+  _getLiveVoiceCoordinator() {
+    if (!this.liveVoiceCoordinator) {
+      this.liveVoiceCoordinator = new LiveVoiceCoordinator({
+        copilot: this,
+        pttCoordinator: this._getVoiceCoordinator(),
+        commandRegistry: this.commandRegistry || (typeof window !== 'undefined' ? (window.app?.commandRegistry || window.commandRegistry) : null),
+        agent: typeof window !== 'undefined' ? window.agent : null,
+        onTranscriptEntry: ({ role, text }) => {
+          if (!text) return;
+          if (role === 'user') this._addUserMessage(`🎙️ ${text}`);
+          else this._addBotMessage(`🔊 ${text}`);
+        },
+        onStateChange: (snap) => this._syncLiveVoiceUI(snap),
+      });
+    }
+    return this.liveVoiceCoordinator;
+  }
+
+  _initLiveVoice() {
+    if (!this.panel || this.voiceControls) return;
+    const vpHost = typeof document !== 'undefined' ? document.getElementById('viewport-canvas-host') : null;
+    this.voiceControls = createVoiceControlsUI({
+      panel: this.panel,
+      viewportHost: vpHost || this.container,
+      handlers: {
+        onToggleMute: () => this._getLiveVoiceCoordinator().toggleMute(),
+        onStopTurn: () => this._getLiveVoiceCoordinator().stopTurn(),
+        onEndSession: () => this._getLiveVoiceCoordinator().endSession(),
+        onRetry: () => {
+          this.liveVoiceCoordinator?.endSession?.();
+          this.toggleLiveVoice();
+        },
+        onOpenSettings: () => {
+          this.openSettings();
+          const provider = this.panel.querySelector('#settings-provider');
+          if (provider) {
+            provider.value = 'gemini';
+            provider.dispatchEvent(new Event('change'));
+          }
+          this.panel.querySelector('#settings-byok-key')?.focus();
+        },
+        onSwitchPtt: () => {
+          this.liveVoiceCoordinator?.endSession?.();
+          this._toggleSpeechRecognition();
+        },
+        onExpand: () => {
+          this.show();
+          this.isMinimized = false;
+          this.panel?.classList?.remove?.('minimized');
+          const minimize = this.panel.querySelector('#copilot-btn-minimize');
+          if (minimize) minimize.textContent = '_';
+          this._syncLiveVoiceUI();
+          this.liveVoiceBtn?.focus();
+        },
+      },
+    });
+    window.addEventListener('pagehide', () => this.liveVoiceCoordinator?.endSession());
+    this._syncLiveVoiceUI(this._getLiveVoiceCoordinator().getSnapshot());
+  }
+
+  _syncLiveVoiceUI(snap = null) {
+    const cur = snap || this.liveVoiceCoordinator?.getSnapshot?.() || { phase: 'idle', active: false, lang: this.settings.voiceLang };
+    if (this.liveVoiceBtn) {
+      const active = Boolean(cur.active);
+      this.liveVoiceBtn.classList.toggle('copilot-btn-live-active', active);
+      this.liveVoiceBtn.setAttribute('aria-pressed', String(active));
+      this.liveVoiceBtn.title = active
+        ? 'Đang mở Live Voice (Chỉ đọc) — Bấm để kết thúc'
+        : 'Live Voice hai chiều (Chỉ đọc · Gemini Live BYOK)';
+    }
+    this.voiceControls?.render?.(cur, { panelMinimized: this.isMinimized, panelVisible: this.isVisible });
+  }
+
+  async toggleLiveVoice() {
+    const live = this._getLiveVoiceCoordinator();
+    if (live.isActive || live.isStarting) {
+      live.endSession();
+      return false;
+    }
+    this.show();
+    this.isMinimized = false;
+    this.panel?.classList?.remove?.('minimized');
+    if (this.isGenerating || this._turnController?.getActiveTurn?.()?.isActive()) {
+      this._addBotMessage('Hãy dừng hoặc chờ lượt chat hiện tại kết thúc trước khi bật Live Voice.');
+      return false;
+    }
+    const res = await live.startSession();
+    return Boolean(res?.ok);
   }
 
   // =========================================================================
@@ -2022,6 +2140,10 @@ export class AICopilot {
     if (selAnthropicModel) selAnthropicModel.value = this.settings.anthropicModel;
     if (selCustomModel) selCustomModel.value = this.settings.customModel;
     if (selVoiceLang) selVoiceLang.value = this.settings.voiceLang || 'vi-VN';
+    const selLiveModel = this.panel.querySelector('#settings-voice-live-model');
+    const selVoiceName = this.panel.querySelector('#settings-voice-name');
+    if (selLiveModel) selLiveModel.value = this.settings.voiceLiveModel || 'gemini-4-live';
+    if (selVoiceName) selVoiceName.value = this.settings.voiceName || 'Kore';
     if (chkAutoRun) chkAutoRun.checked = this.settings.autoRunCode !== false;
     if (chkVision) chkVision.checked = this.settings.visualCritique !== false;
     if (chkHumanMode) chkHumanMode.checked = this.settings.humanConstructionMode !== false;
@@ -2095,16 +2217,29 @@ export class AICopilot {
     if (selAnthropicModel && selAnthropicModel.value) this.settings.anthropicModel = selAnthropicModel.value;
     if (selCustomModel && selCustomModel.value) this.settings.customModel = selCustomModel.value;
     if (chkFailover) this.settings.allowAutoFailover = Boolean(chkFailover.checked);
+    const prevVoiceLang = this.settings.voiceLang;
     if (selVoiceLang && selVoiceLang.value) {
       this.settings.voiceLang = selVoiceLang.value || 'vi-VN';
       this._getVoiceCoordinator?.()?.setLang?.(this.settings.voiceLang);
     }
+    const selLiveModel = this.panel.querySelector('#settings-voice-live-model');
+    const selVoiceName = this.panel.querySelector('#settings-voice-name');
+    const prevLiveModel = this.settings.voiceLiveModel;
+    const prevVoiceName = this.settings.voiceName;
+    if (selLiveModel?.value) this.settings.voiceLiveModel = selLiveModel.value;
+    if (selVoiceName?.value) this.settings.voiceName = selVoiceName.value;
     if (chkAutoRun) this.settings.autoRunCode = chkAutoRun.checked;
     if (chkVision) this.settings.visualCritique = chkVision.checked;
     if (chkHumanMode) this.settings.humanConstructionMode = chkHumanMode.checked;
     if (selSpeed) this.settings.constructionSpeed = parseInt(selSpeed.value, 10) || 130;
 
     this._normalizeProviderAndModels();
+    if (
+      this.liveVoiceCoordinator?.isActive &&
+      (this.settings.voiceLang !== prevVoiceLang || this.settings.voiceLiveModel !== prevLiveModel || this.settings.voiceName !== prevVoiceName)
+    ) {
+      this.liveVoiceCoordinator.endSession();
+    }
     const inpByok = this.panel.querySelector('#settings-byok-key');
     if (inpByok) {
       const typed = String(inpByok.value || '').trim();
@@ -2595,6 +2730,7 @@ export class AICopilot {
     if (!turn) {
       return { ok: false, error: 'Empty prompt or generation already in progress', explanation: null, code: null };
     }
+    if (this.liveVoiceCoordinator?.isActive) this.liveVoiceCoordinator.endSession();
     // Invalidate any prior turn's undo trace as soon as a new turn is admitted
     // so subsequent code-gen, mixed, fallback, or aborted turns never leave a stale trace.
     this._lastAgentTurnTrace = null;
@@ -3308,6 +3444,7 @@ export class AICopilot {
 
   stopGeneration() {
     this.voiceCoordinator?.stopPtt?.();
+    this.liveVoiceCoordinator?.stopTurn?.();
     const prev = this._turnController.detachActive();
     const capturedAbort = this._activeAbortController;
     const capturedPlan = this._activeTurnPlan;
@@ -4054,6 +4191,7 @@ ${skillsSection}
       activePlan.credentialRef?.revoke?.();
       try { (activeTurn?.abortController || this._activeAbortController)?.abort(); } catch (_) {}
     }
+    this.liveVoiceCoordinator?.handleCredentialChange?.(p);
     if (clean) {
       this._byokMemCache.set(p, {
         key: clean,
@@ -4103,6 +4241,7 @@ ${skillsSection}
     if (activePlan?.authMode === 'byok') {
       try { (activeTurn?.abortController || this._activeAbortController)?.abort(); } catch (_) {}
     }
+    this.liveVoiceCoordinator?.handleCredentialChange?.('gemini');
   }
 
   _createTurnExecutionPlan(images = [], explicitProvider = null) {

@@ -23,6 +23,7 @@ import os
 import stat as _stat
 import errno
 import time
+from datetime import datetime, timedelta, timezone
 import json
 import gzip
 import shutil
@@ -2013,6 +2014,21 @@ def public_config(cfg=None):
                 "serverKeysAvailable": bool(gemini_keys),
                 "defaultModel": gemini_model,
                 "models": gemini_entry["models"],
+                "realtime": {
+                    "supported": True,
+                    "apiVersion": gemini_entry["realtime"]["apiVersion"],
+                    "defaultModel": gemini_entry["realtime"]["defaultModel"],
+                    "models": [
+                        {
+                            "id": m["id"],
+                            "audioInputRateHz": m["audioInputRateHz"],
+                            "audioOutputRateHz": m["audioOutputRateHz"],
+                        }
+                        for m in gemini_entry["realtime"]["models"]
+                    ],
+                    "voices": gemini_entry["realtime"]["voices"],
+                    "defaultVoice": gemini_entry["realtime"]["defaultVoice"],
+                } if gemini_entry.get("realtime", {}).get("supported") else {"supported": False},
             },
             "openai": {
                 "displayName": openai_entry["displayName"],
@@ -3517,6 +3533,14 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 "error": probe.get("error"),
             })
 
+        if path == '/api/ai/realtime/session':
+            return self._send_json(
+                405,
+                {"success": False, "error": {"code": "E_METHOD_NOT_ALLOWED", "message": "Use POST for /api/ai/realtime/session."}},
+                cache_control="no-store",
+                extra_headers={"Allow": "POST", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"},
+            )
+
         if path == '/api/tts':
             qs = parse_qs(self.path.split('?', 1)[1] if '?' in self.path else '')
             text = (qs.get('text', [''])[0] or '').strip()
@@ -3955,12 +3979,202 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 return self._send_json(503, payload_dict, extra_headers={"Retry-After": "3"})
             return self._send_json(status_code, payload_dict)
 
+        if path == '/api/ai/realtime/session':
+            if not self._enforce_rate_limit('ai_realtime', 'STUDIO_RL_AI_REALTIME_PER_MIN', 20):
+                return
+            byok_present = 'X-AI-Provider-Key' in self.headers
+            byok_key = str(self.headers.get('X-AI-Provider-Key') or '')
+            rt_headers = {"Pragma": "no-cache", "X-Content-Type-Options": "nosniff"}
+            try:
+                _ok, status_code, payload_dict = self._execute_realtime_session(
+                    body, byok_key=byok_key, byok_header_present=byok_present
+                )
+            except AgentRequestError as err:
+                return self._send_json(
+                    err.status,
+                    {"success": False, "error": {"code": err.code, "message": _redact_secrets(str(err), (byok_key,)), "category": "validation", "retryableSafe": False}},
+                    cache_control="no-store",
+                    extra_headers=rt_headers,
+                )
+            return self._send_json(status_code, payload_dict, cache_control="no-store", extra_headers=rt_headers)
+
         if path == '/api/tts':
             text = str(body.get("text") or "").strip()
             lang = str(body.get("lang") or "vi").strip()[:10]
             return self._handle_tts(text, lang)
 
         return self._send_json(404, {"success": False, "error": f"Endpoint not found: {path}"})
+
+    def _execute_realtime_session(self, body, byok_key='', byok_header_present=None):
+        """Mints a single-use Gemini Live ephemeral auth token strictly using BYOK (zero managed fallback, zero billing)."""
+        if not isinstance(body, dict):
+            raise AgentRequestError('E_INVALID_ARG', 'Request body must be a JSON object.', 400)
+        for forbidden in ('endpoint', 'wsUrl', 'wsBaseUrl', 'upstreamUrl', 'url', 'authTokensEndpoint'):
+            if forbidden in body:
+                raise AgentRequestError('E_ENDPOINT_OVERRIDE_FORBIDDEN', 'endpoint cannot be overridden; configure it server-side.', 400)
+
+        raw_provider = body.get("provider")
+        if raw_provider is None or raw_provider == "":
+            raw_provider = "gemini"
+        if not isinstance(raw_provider, str):
+            raise AgentRequestError('E_INVALID_PROVIDER', 'Unknown AI provider.', 400)
+        provider = raw_provider.strip().lower()
+        if provider not in ("gemini", "openai", "anthropic", "custom"):
+            raise AgentRequestError('E_INVALID_PROVIDER', 'Unknown AI provider.', 400)
+
+        header_present = bool(byok_header_present) if byok_header_present is not None else bool(str(byok_key or ""))
+        byok_clean = str(byok_key or "").strip()
+        raw_auth_mode = body.get("authMode")
+        if raw_auth_mode is None or raw_auth_mode == "":
+            auth_mode = "byok"
+        elif isinstance(raw_auth_mode, str):
+            auth_mode = raw_auth_mode.strip().lower()
+        else:
+            raise AgentRequestError('E_INVALID_AUTH_MODE', 'Invalid authMode.', 400)
+
+        if provider == "custom" and (header_present or auth_mode == "byok"):
+            raise AgentRequestError('E_BYOK_FORBIDDEN', 'BYOK is forbidden for custom provider.', 400)
+        rt = AI_PROVIDER_CATALOG["providers"].get(provider, {}).get("realtime") or {}
+        if provider != "gemini" or not rt.get("supported"):
+            raise AgentRequestError('E_PROVIDER_UNSUPPORTED', f"Realtime Voice 4.8A only supports Google Gemini (not '{provider}').", 400)
+        if auth_mode != "byok":
+            raise AgentRequestError('E_BYOK_REQUIRED', 'Realtime Voice 4.8A requires authMode="byok" and a Gemini BYOK key.', 400)
+        if not header_present or not byok_clean:
+            raise AgentRequestError('E_BYOK_KEY_MISSING', 'X-AI-Provider-Key header is required for Gemini Live BYOK.', 400)
+        if len(byok_clean) < 6 or len(byok_clean) > 2048:
+            raise AgentRequestError('E_INVALID_BYOK_KEY', 'BYOK key length is out of allowed bounds.', 400)
+
+        models_list = rt.get("models") or []
+        raw_model = body.get("model")
+        if raw_model is None or raw_model == "":
+            model = rt["defaultModel"]
+        elif not isinstance(raw_model, str):
+            raise AgentRequestError('E_INVALID_MODEL', 'model must be a string.', 400)
+        else:
+            model = raw_model.strip()
+            if not model or len(model) > MAX_MODEL_ID_LEN:
+                raise AgentRequestError('E_INVALID_MODEL', 'Invalid or overlong model identifier.', 400)
+        model_spec = next((m for m in models_list if m["id"] == model), None)
+        if model_spec is None:
+            raise AgentRequestError('E_INVALID_MODEL', "Live model is not in the Gemini allowlist.", 400)
+
+        allowed_voices = rt.get("voices") or ["Kore"]
+        raw_voice = body.get("voice")
+        voice = rt.get("defaultVoice", allowed_voices[0]) if (raw_voice is None or raw_voice == "") else str(raw_voice).strip()
+        if voice not in allowed_voices:
+            raise AgentRequestError('E_INVALID_ARG', "Voice is not in the allowlist.", 400)
+        raw_lang = body.get("lang")
+        lang = "vi-VN" if (raw_lang is None or raw_lang == "") else str(raw_lang).strip()
+        if lang not in ("vi-VN", "en-US"):
+            raise AgentRequestError('E_INVALID_ARG', 'lang must be vi-VN or en-US.', 400)
+
+        endpoint = rt["authTokensEndpoint"]
+        ws_base_url = rt["wsBaseUrl"]
+        now = datetime.now(timezone.utc)
+        expire_iso = (now + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_session_iso = (now + timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        req_payload = {
+            "uses": 1,
+            "expireTime": expire_iso,
+            "newSessionExpireTime": new_session_iso,
+            "bidiGenerateContentSetup": {
+                "model": f"models/{model}",
+                "generationConfig": {"responseModalities": ["AUDIO"]},
+            },
+            "fieldMask": "model,generationConfig.responseModalities",
+        }
+        payload_bytes = json.dumps(req_payload).encode("utf-8")
+        req_headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": byok_clean,
+            "User-Agent": "WebBlenderStudio/2.0",
+        }
+        if not _AI_CHAT_SEMAPHORE.acquire(timeout=0.5):
+            return False, 503, {
+                "success": False,
+                "error": {"code": "E_PROVIDER_TRANSIENT", "message": "Server busy, please retry.", "category": "upstream_transient", "retryableSafe": True},
+            }
+        try:
+            req = urllib.request.Request(endpoint, data=payload_bytes, headers=req_headers, method="POST")
+            with _ai_urlopen(req, timeout=15) as resp:
+                raw_resp_text = resp.read().decode("utf-8", errors="replace")
+            try:
+                resp_data = json.loads(raw_resp_text)
+            except Exception:
+                return False, 502, {
+                    "success": False,
+                    "error": {"code": "E_INVALID_UPSTREAM_RESPONSE", "message": "Malformed response from Gemini ephemeral token service.", "category": "upstream_invalid", "retryableSafe": False},
+                }
+            if not isinstance(resp_data, dict):
+                return False, 502, {
+                    "success": False,
+                    "error": {"code": "E_INVALID_UPSTREAM_RESPONSE", "message": "Unexpected response format from Gemini token service.", "category": "upstream_invalid", "retryableSafe": False},
+                }
+            token_name = resp_data["name"].strip() if isinstance(resp_data.get("name"), str) else ""
+            if not re.fullmatch(r'auth_tokens/[^\s]+', token_name) or byok_clean in token_name:
+                return False, 502, {
+                    "success": False,
+                    "error": {"code": "E_INVALID_UPSTREAM_RESPONSE", "message": "Upstream did not return a valid ephemeral token.", "category": "upstream_invalid", "retryableSafe": False},
+                }
+            return True, 200, {
+                "success": True,
+                "provider": "gemini",
+                "model": model,
+                "apiVersion": rt.get("apiVersion", "v1beta"),
+                "authMode": "byok",
+                "ephemeralToken": token_name,
+                "wsBaseUrl": ws_base_url,
+                "expiresAt": expire_iso,
+                "newSessionExpiresAt": new_session_iso,
+                "uses": 1,
+                "audioInputRateHz": model_spec["audioInputRateHz"],
+                "audioOutputRateHz": model_spec["audioOutputRateHz"],
+                "voice": voice,
+                "lang": lang,
+                "billedCredits": 0,
+            }
+        except urllib.error.HTTPError as err:
+            try:
+                raw_detail = err.read().decode("utf-8", errors="replace")[:800]
+            except Exception:
+                raw_detail = ""
+            detail = _redact_secrets(raw_detail, (byok_clean,))
+            if 300 <= err.code < 400:
+                _safe_log(f"[Realtime Proxy] blocked redirect HTTP {err.code}")
+                return False, 502, {
+                    "success": False,
+                    "error": {"code": "E_UPSTREAM_REDIRECT", "message": "Upstream redirect blocked.", "category": "upstream_redirect", "retryableSafe": False},
+                }
+            classified = _classify_upstream_http_error(err.code, detail, provider="gemini")
+            _safe_log(f"[Realtime Proxy] mint failed: HTTP {err.code}")
+            if err.code in (401, 403):
+                msg = "Gemini BYOK key không hợp lệ hoặc chưa được cấp quyền Live API."
+            elif classified["category"] == "provider_quota":
+                msg = "Khóa Gemini BYOK đã chạm hạn mức quota."
+            elif err.code == 429:
+                msg = "Gemini Live đang giới hạn tốc độ yêu cầu. Vui lòng thử lại sau."
+            elif err.code in (400, 404):
+                msg = f"Model Live '{model}' không khả dụng hoặc yêu cầu không hợp lệ trên Gemini v1beta."
+            else:
+                msg = f"Dịch vụ cấp token Gemini Live phản hồi lỗi (HTTP {err.code})."
+            return False, classified["out_status"], {
+                "success": False,
+                "error": {"code": classified["code"], "message": _redact_secrets(msg, (byok_clean,)), "category": classified["category"], "retryableSafe": False},
+            }
+        except (TimeoutError, socket.timeout):
+            _safe_log("[Realtime Proxy] mint timed out")
+            return False, 504, {
+                "success": False,
+                "error": {"code": "E_TIMEOUT", "message": "Quá thời gian chờ dịch vụ cấp token Gemini Live.", "category": "upstream_timeout", "retryableSafe": False},
+            }
+        except Exception:
+            _safe_log("[Realtime Proxy] mint uncertain error")
+            return False, 502, {
+                "success": False,
+                "error": {"code": "E_UPSTREAM_UNCERTAIN", "message": "Mất kết nối hoặc phản hồi không xác định từ Gemini Live token service.", "category": "upstream_uncertain", "retryableSafe": False},
+            }
+        finally:
+            _AI_CHAT_SEMAPHORE.release()
 
     def _execute_ai_proxy(self, body, byok_key='', byok_header_present=None, stream_response=False):
         if not isinstance(body, dict):

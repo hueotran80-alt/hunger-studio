@@ -7,6 +7,7 @@ import AI_PROVIDER_CATALOG from './ai-provider-catalog.json' with { type: 'json'
 import { MAX_API_KEY_LEN, MIN_API_KEY_LEN, redactSecrets } from './secret-stream-redactor.js';
 import {
   resolveTrustedAiApiUrl,
+  resolveTrustedRealtimeSessionUrl,
   executeAuthorizedAiFetch,
   classifyUpstreamHttpError,
   parseClientErrorMetadata,
@@ -19,6 +20,7 @@ export {
   MIN_API_KEY_LEN,
   redactSecrets,
   resolveTrustedAiApiUrl,
+  resolveTrustedRealtimeSessionUrl,
   executeAuthorizedAiFetch,
   classifyUpstreamHttpError,
   parseClientErrorMetadata,
@@ -198,6 +200,14 @@ export function buildPublicProviderConfig(env = {}) {
         serverKeysAvailable: geminiKeys.length > 0,
         defaultModel: geminiDefault,
         models: geminiEntry.models,
+        realtime: geminiEntry.realtime ? {
+          supported: true,
+          apiVersion: geminiEntry.realtime.apiVersion,
+          defaultModel: geminiEntry.realtime.defaultModel,
+          models: geminiEntry.realtime.models.map((m) => ({ id: m.id, audioInputRateHz: m.audioInputRateHz, audioOutputRateHz: m.audioOutputRateHz })),
+          voices: geminiEntry.realtime.voices,
+          defaultVoice: geminiEntry.realtime.defaultVoice,
+        } : { supported: false },
       },
       openai: {
         displayName: openAiEntry.displayName,
@@ -358,6 +368,99 @@ export function validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, 
     maxTokens,
     vision: modelSpec.vision,
     anthropicPayload,
+  };
+}
+
+export function getRealtimeModels(provider = 'gemini') {
+  const p = String(provider || '').trim().toLowerCase();
+  const rt = AI_PROVIDER_CATALOG.providers[p]?.realtime;
+  return rt?.supported && Array.isArray(rt.models) ? rt.models : [];
+}
+
+export function validateRealtimeSessionRequest({ body, byokHeaderPresent, byokHeaderRaw }) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, status: 400, code: 'E_INVALID_ARG', message: 'Request body must be a JSON object.' };
+  }
+  for (const forbidden of ['endpoint', 'wsUrl', 'wsBaseUrl', 'upstreamUrl', 'url', 'authTokensEndpoint']) {
+    if (forbidden in body) {
+      return { ok: false, status: 400, code: 'E_ENDPOINT_OVERRIDE_FORBIDDEN', message: 'Không được ghi đè endpoint từ client.' };
+    }
+  }
+  const rawProvider = body.provider === undefined || body.provider === null || body.provider === ''
+    ? 'gemini'
+    : body.provider;
+  if (typeof rawProvider !== 'string') {
+    return { ok: false, status: 400, code: 'E_INVALID_PROVIDER', message: 'Nguồn AI không hợp lệ.' };
+  }
+  const provider = rawProvider.trim().toLowerCase();
+  if (!['gemini', 'openai', 'anthropic', 'custom'].includes(provider)) {
+    return { ok: false, status: 400, code: 'E_INVALID_PROVIDER', message: 'Nguồn AI không hợp lệ.' };
+  }
+  if (provider === 'custom' && (byokHeaderPresent || String(body.authMode || '').trim().toLowerCase() === 'byok')) {
+    return { ok: false, status: 400, code: 'E_BYOK_FORBIDDEN', message: 'Không cho phép dùng BYOK với nguồn Custom.' };
+  }
+  const rt = AI_PROVIDER_CATALOG.providers[provider]?.realtime;
+  if (provider !== 'gemini' || !rt?.supported) {
+    return { ok: false, status: 400, code: 'E_PROVIDER_UNSUPPORTED', message: `Realtime Voice 4.8A chỉ hỗ trợ Google Gemini (không hỗ trợ "${provider}").` };
+  }
+
+  const rawAuthMode = body.authMode === undefined || body.authMode === null || body.authMode === ''
+    ? 'byok'
+    : body.authMode;
+  if (typeof rawAuthMode !== 'string') {
+    return { ok: false, status: 400, code: 'E_INVALID_AUTH_MODE', message: 'Chế độ xác thực Realtime không hợp lệ.' };
+  }
+  const authMode = rawAuthMode.trim().toLowerCase();
+  if (authMode !== 'byok') {
+    return { ok: false, status: 400, code: 'E_BYOK_REQUIRED', message: 'Realtime Voice 4.8A yêu cầu authMode="byok" và Gemini BYOK key.' };
+  }
+  const byokKey = String(byokHeaderRaw || '').trim();
+  if (!byokHeaderPresent || !byokKey) {
+    return { ok: false, status: 400, code: 'E_BYOK_KEY_MISSING', message: 'Thiếu header X-AI-Provider-Key cho Gemini Live BYOK.' };
+  }
+  if (byokKey.length < MIN_API_KEY_LEN || byokKey.length > MAX_API_KEY_LEN) {
+    return { ok: false, status: 400, code: 'E_INVALID_BYOK_KEY', message: 'Độ dài BYOK API key không hợp lệ.' };
+  }
+
+  const models = Array.isArray(rt.models) ? rt.models : [];
+  let modelId = rt.defaultModel;
+  if (body.model !== undefined && body.model !== null && body.model !== '') {
+    if (typeof body.model !== 'string') {
+      return { ok: false, status: 400, code: 'E_INVALID_MODEL', message: 'Tên model Live phải là chuỗi hợp lệ.' };
+    }
+    const trimmed = body.model.trim();
+    if (!trimmed || trimmed.length > MAX_MODEL_ID_LEN) {
+      return { ok: false, status: 400, code: 'E_INVALID_MODEL', message: 'Tên model Live không hợp lệ hoặc quá dài.' };
+    }
+    modelId = trimmed;
+  }
+  const modelSpec = models.find((m) => m.id === modelId);
+  if (!modelSpec) {
+    return { ok: false, status: 400, code: 'E_INVALID_MODEL', message: `Model Live không nằm trong danh sách cho phép của Gemini.` };
+  }
+
+  const allowedVoices = Array.isArray(rt.voices) && rt.voices.length ? rt.voices : ['Kore'];
+  const rawVoice = body.voice === undefined || body.voice === null || body.voice === '' ? (rt.defaultVoice || allowedVoices[0]) : String(body.voice).trim();
+  if (Array.isArray(body.voice) || !allowedVoices.includes(rawVoice)) {
+    return { ok: false, status: 400, code: 'E_INVALID_ARG', message: `Giọng nói không thuộc danh mục cho phép.` };
+  }
+  const rawLang = body.lang === undefined || body.lang === null || body.lang === '' ? 'vi-VN' : String(body.lang).trim();
+  if (Array.isArray(body.lang) || !['vi-VN', 'en-US'].includes(rawLang)) {
+    return { ok: false, status: 400, code: 'E_INVALID_ARG', message: 'Ngôn ngữ phải là vi-VN hoặc en-US.' };
+  }
+
+  return {
+    ok: true,
+    provider: 'gemini',
+    model: modelId,
+    apiVersion: rt.apiVersion || 'v1beta',
+    authMode: 'byok',
+    byokKey,
+    authTokensEndpoint: rt.authTokensEndpoint,
+    wsBaseUrl: rt.wsBaseUrl,
+    voice: rawVoice,
+    lang: rawLang,
+    modelSpec,
   };
 }
 

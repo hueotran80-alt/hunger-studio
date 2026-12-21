@@ -15,7 +15,38 @@
         { "id": "gemini-3-flash-preview", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
         { "id": "gemini-4-hydrogen", "vision": true, "streaming": true, "maxOutputTokens": 65536 },
         { "id": "gemma-4-31b-it", "vision": false, "streaming": true, "maxOutputTokens": 8192 }
-      ]
+      ],
+      "realtime": {
+        "supported": true,
+        "apiVersion": "v1beta",
+        "defaultModel": "gemini-4-live",
+        "wsBaseUrl": "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
+        "authTokensEndpoint": "https://generativelanguage.googleapis.com/v1beta/auth_tokens",
+        "models": [
+          {
+            "id": "gemini-4-live",
+            "audioInputRateHz": 16000,
+            "audioOutputRateHz": 24000,
+            "supportsSessionResumption": true,
+            "supportsContextCompression": true,
+            "supportsNonBlockingTools": true,
+            "supportsThinkingLevel": true,
+            "inactivityTimeoutSec": 120
+          },
+          {
+            "id": "gemini-3.8-live",
+            "audioInputRateHz": 16000,
+            "audioOutputRateHz": 24000,
+            "supportsSessionResumption": true,
+            "supportsContextCompression": true,
+            "supportsNonBlockingTools": true,
+            "supportsThinkingLevel": false,
+            "inactivityTimeoutSec": 120
+          }
+        ],
+        "voices": ["Kore", "Aoede", "Puck", "Charon", "Zephyr"],
+        "defaultVoice": "Kore"
+      }
     },
     "openai": {
       "displayName": "OpenAI",

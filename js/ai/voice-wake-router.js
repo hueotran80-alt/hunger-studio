@@ -249,6 +249,7 @@ export class VoiceWakeCoordinator {
     this.lastTranscript = '';
     this._listeners = new Set();
     this._handlers = {};
+    this._beforeStart = null;
     this._disposed = false;
 
     this.session = new PttVoiceSession({
@@ -335,9 +336,14 @@ export class VoiceWakeCoordinator {
     return decision;
   }
 
+  setBeforeStartHook(fn) {
+    this._beforeStart = typeof fn === 'function' ? fn : null;
+  }
+
   /** Explicit Push-To-Talk start (never auto-invoked on background gestures). */
   startPtt() {
     if (this._disposed) return false;
+    try { this._beforeStart?.(); } catch (_) {}
     this.mode = 'copilot';
     this.lastTranscript = '';
     const started = this.session.start();
