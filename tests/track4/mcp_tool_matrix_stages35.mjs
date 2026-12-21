@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ROOT } from './test_helpers.mjs';
+import { runSceneIntelMcpChecks } from './mcp_scene_intel_e2e.mjs';
 import {
   decodePngStatsInChrome,
   comparePngPairInChrome,
@@ -257,6 +258,7 @@ export function buildStages3To5Steps({ transport, cdp, prefix, state, tmpDirRel 
         assert.equal(lod.ok, true);
         assert.equal(lod.data?.managed, true);
         assert.equal(parseToolJson(await callTool('studio_diag_control', { action: 'lod_disable', agent_id: state.boxId }), 'diag.lod_disable').ok, true);
+        await runSceneIntelMcpChecks({ callTool, cdp, prefix, camId: state.camId || null });
       },
     },
 

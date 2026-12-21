@@ -141,6 +141,12 @@ class _StudioMCPServer(MCPServer):
                 isError=True,
                 structuredContent=None,
             )
+        if name == "studio_diag_control" and isinstance(arguments, dict):
+            for key in ("camera_id", "agent_id"):
+                if key in arguments and not isinstance(arguments[key], str):
+                    from mcp.types import CallToolResult
+                    return CallToolResult(isError=True, content=[TextContent(
+                        type="text", text=_json_error("E_INVALID_ARG", f"{key} must be a string."))])
         if name != "studio_export_model":
             return await super().call_tool(name, arguments, context)
 
@@ -1015,17 +1021,18 @@ def studio_rig_control(
 def studio_diag_control(
     action: str = "diag_budget",
     agent_id: str = "",
+    camera_id: str = "",
     collection_id: str = "",
     view_layer_id: str = "",
     name: str = "",
     factor: float = None,
     options: dict = None,
 ) -> str:
-    """Inspect scene budget/topology, run Gap #4a mesh repair, manage Auto-LOD/Detail, and control Collections/View Layers."""
+    """Inspect scene budget/topology/intelligence/spatial/framing, run Gap #4a mesh repair, manage Auto-LOD/Detail, and control Collections/View Layers."""
     try:
         method, args = build_diag_dispatch(
             action, agent_id, collection_id, view_layer_id, name, factor, options,
-            _require_object, _validate_agent_id,
+            _require_object, _validate_agent_id, camera_id=camera_id,
         )
     except ValueError as exc:
         return _json_error("E_INVALID_ARG", str(exc))

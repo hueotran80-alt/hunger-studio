@@ -256,7 +256,7 @@ try {
     tick();
   })`, 30000);
   const out = await browser.evalAsync('window.__run45D3()', 90000);
-  assert.equal(out.synced, 256);
+  assert.equal(out.synced, 259);
   assert.equal(out.glbOk, true);
   assert.equal(out.stlAscii, true);
   assert.equal(out.usdzValid, true);

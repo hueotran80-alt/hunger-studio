@@ -162,7 +162,7 @@ async function setupRealWiring(deps = {}) {
   const agent = await (deps.createAgent || defaultCreateAgent)(app);
   const registry = new CommandRegistry({ sceneManager: realSm, txManager: agent._tx, agent });
   const synced = await syncAgentToolsToRegistry({ commandRegistry: registry, sceneManager: realSm, agent });
-  assert.equal(synced, 256, `Expected 256 synced tools, got ${synced}`);
+  assert.equal(synced, 259, `Expected 259 synced tools, got ${synced}`);
   return { realScene, realSm, engine, env, cm, studio, timeline, app, agent, registry };
 }
 

@@ -38,12 +38,19 @@ await test('2. buildToolCatalog groups tools by domain cleanly without mid-line 
     { id: 'inspect.budget', description: 'Inspect scene budget' },
   ];
   const cat = buildToolCatalog(defs, { maxCatalogChars: 2000 });
-  assert.ok(cat.text.includes('## scene'), 'has scene section');
-  assert.ok(cat.text.includes('## geometry'), 'has geometry section');
-  assert.ok(cat.text.includes('## material'), 'has material section');
-  assert.ok(cat.text.includes('## animation'), 'has animation section');
-  assert.ok(cat.text.includes('## export'), 'has export section');
-  assert.ok(cat.text.includes('## observe'), 'has observe section');
+  // Track 4.7 uses capability groups. Check membership and complete lines,
+  // not merely the presence of six headings somewhere in the prompt.
+  const domains = ['core', 'edit-modifiers', 'surface-uv-pbr', 'rig-character',
+    'cloud-export-assets', 'diagnostics-lod-collections'];
+  const sections = new Map(cat.text.split(/^## /m).filter(Boolean).map(section => {
+    const [name, ...lines] = section.split('\n');
+    return [name,lines.filter(Boolean)];
+  }));
+  assert.equal(sections.size, domains.length);
+  defs.forEach(({id,description},i) => {
+    assert.deepEqual(sections.get(domains[i]), ['- ' + id + '() — ' + description], id);
+  });
+  assert.deepEqual(cat.omittedIds, []);
 });
 
 await test('3. disposeBVH clears boundsTree safely on mesh or geometry', () => {

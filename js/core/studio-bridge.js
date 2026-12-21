@@ -163,6 +163,14 @@ function exceedsWireBudget(payload) {
 }
 
 export function serializeBridgeWireResponse(reqId, response, action = '', method = '') {
+  // Typed diagnostic DTOs must cross intact, including repeated references.
+  if (action === 'agent' && response?.ok && ['diag.intel', 'diag.spatial', 'diag.framing'].includes(method)) {
+    const payload = JSON.stringify({ id: reqId, ...response });
+    if (!exceedsWireBudget(payload)) return payload;
+    return JSON.stringify({ id: reqId, ok: false, error: {
+      code: 'E_TOO_LARGE', message: 'Diagnostic response exceeds wire limit. Reduce the analysis scope.'
+    } });
+  }
   if (action === 'agent' && method === 'caps' && response?.ok && Array.isArray(response.data?.tools)) {
     const tools = response.data.tools;
     // Only lift the array cap for the capability inventory, never for tool payloads.

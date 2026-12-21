@@ -79,8 +79,8 @@ export const COPILOT_SKILLS = Object.freeze([
   card('runtime-budget', 'runtime-budget-agent', 'Budget', '📊', 'Scene Budget, Diagnostics & LOD',
     'diag lod', /\b(budget|draw calls?|vram|fps|lag|poly count|memory|giam da giac|thong ke|triangles?|lod|diagnostics?|collection[s]?|performance|optimi[sz]e|ngan sach|toi uu|chan doan|hieu nang|sua luoi)\b/,
     'Measure the requested tier before repair. Compare rendered triangles, draw calls and texture memory after the change.',
-    ['diag.budget', 'diag.mesh', 'collection.tree'],
-    'Use studio.inspectSceneBudget for the target tier. Separate geometry cost from material switches. Check UVs, seams and CAD metadata before repair. Verify LOD transitions at fixed camera distances. Report any remaining overages.'),
+    ['diag.intel', 'diag.spatial', 'diag.framing', 'diag.budget', 'diag.mesh', 'collection.tree'],
+    'Use diag.intel/spatial/framing for world bounds, support, z-fight and camera checks. Separate geometry cost from material switches. Check UVs, seams and CAD metadata before repair. Report any remaining overages.'),
 
   card('budget-export', 'multizoom-qa-delivery', 'Export', '📦', 'Cloud, Embed & Multi-Format Export',
     'glb qa cloud embed delivery budget/glb', /\b(export|(?<=export )step|(?<=xuat )step|json|download|tai xuong|obj|ply|glb|gltf|usdz|3mf|wbs|fbx|stl|bvh|cloud|embed|iframe|upload|share|xuat|chia se|tai len|luu du an|dong goi|kiem tra da goc)\b/,

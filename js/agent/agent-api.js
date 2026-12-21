@@ -15,6 +15,7 @@ import { createTimelineTools } from './agent-timeline.js';
 import { createPhysicsTools } from './agent-physics.js';
 import { createRigTools } from './agent-rig.js';
 import { createDiagnosticsTools } from './agent-diagnostics.js';
+import { createSceneIntelTools } from './agent-scene-intel.js';
 import { createVideoLookDevTools } from './agent-video-lookdev.js';
 import { createCloudExportTools } from './agent-cloud-export.js';
 import { createTutorialTools } from './agent-tutorial.js';
@@ -1194,8 +1195,10 @@ export async function createAgent(app) {
     Object.keys(rigRaw).map(k => [k, { passReqCtx: true, bucket: ['status', 'listBones', 'listPoses', 'inspectWeights', 'inspectSpringBones'].includes(k) ? null : 'scene' }])
   ));
   const diagBundle = createDiagnosticsTools();
-  const diag = namespace('diag', diagBundle.diag, Object.fromEntries(
-    Object.keys(diagBundle.diag).map(k => [k, { passReqCtx: true, bucket: k === 'repairMesh' ? 'scene' : null }])
+  const sceneIntelBundle = createSceneIntelTools();
+  const mergedDiag = { ...diagBundle.diag, ...sceneIntelBundle.diag };
+  const diag = namespace('diag', mergedDiag, Object.fromEntries(
+    Object.keys(mergedDiag).map(k => [k, { passReqCtx: true, bucket: k === 'repairMesh' ? 'scene' : null }])
   ));
   const lod = namespace('lod', diagBundle.lod, Object.fromEntries(
     Object.keys(diagBundle.lod).map(k => [k, { passReqCtx: true, bucket: k === 'status' ? null : 'scene' }])
@@ -1263,6 +1266,7 @@ export async function createAgent(app) {
     },
     enumerable: false,
   });
+  Object.defineProperty(agent, '_identityLookup', { value: Object.freeze({ get: id => ctx.ids.get(id) }) });
   Object.defineProperty(agent, '_tx', { value: tx, enumerable: false });
   ctx.ui.init();
   for (const key of ['log', 'info', 'warn', 'error', 'debug']) {

@@ -1,13 +1,12 @@
 /**
  * @file tool-call-parser.js
- * @description Standalone zero-DOM tool catalog builder, protocol prompt formatter,
+ * @description Standalone zero-DOM progressive tool catalog builder, protocol prompt formatter,
  * and JSON tool-call extractor shared by AgentOrchestrator and AgentToolBridge.
+ * Orders domains dynamically per turn (Core -> active skills -> live scene cues -> rest)
+ * while retaining 100% of eligible tool definitions in `catalog.defs`.
  */
 import { stripThinkingTags } from './scene-digest.js';
 
-/**
- * Loads canonical API_TOOL_DEFS manifest (falling back to runtime agent introspection in dist bundles).
- */
 export async function loadToolDefinitions(options = {}) {
   try {
     const mod = await import('../agent/agent-manifest.js');
@@ -17,7 +16,6 @@ export async function loadToolDefinitions(options = {}) {
   return introspectAgentTools(options.agent || scope.agent || null);
 }
 
-/** Generates a minimal catalog directly from an agent facade when manifest is unavailable. */
 export function introspectAgentTools(agent) {
   const defs = [];
   if (!agent || typeof agent !== 'object') return defs;
@@ -51,8 +49,94 @@ function shortType(schema) {
   return schema.type || 'any';
 }
 
+const CORE_FOUNDATION_IDS = new Set([
+  'scene.tree', 'scene.find', 'scene.info', 'scene.select', 'scene.focus', 'scene.rename',
+  'scene.delete', 'scene.clear', 'object.create', 'object.transform',
+  'diag.intel', 'diag.spatial', 'diag.framing', 'diag.budget',
+  'observe.state', 'camera.list', 'camera.frame',
+  'docs.search', 'docs.get', 'undo', 'redo', 'caps',
+]);
+
+const SKILL_TO_DOMAINS = Object.freeze({
+  'cad-modeling': ['cad', 'edit-modifiers'],
+  'surface-pbr': ['surface-uv-pbr'],
+  'camera-lighting': ['camera-lookdev-video'],
+  'character-mocap': ['rig-character', 'timeline-nla'],
+  'edit-modifiers': ['edit-modifiers'],
+  'physics-rapier': ['physics'],
+  'sculpt-polypaint': ['sculpt-polypaint'],
+  'paint-bake': ['paint-bake', 'surface-uv-pbr'],
+  'shader-graph': ['shader-graph'],
+  'timeline-nla': ['timeline-nla', 'rig-character'],
+  'runtime-budget': ['diagnostics-lod-collections'],
+  'budget-export': ['cloud-export-assets'],
+  'reference-3d': ['sculpt-polypaint', 'camera-lookdev-video'],
+  'studio-guide': ['ui-session-util'],
+});
+
+const DEFAULT_DOMAIN_ORDER = Object.freeze([
+  'core',
+  'diagnostics-lod-collections',
+  'cad',
+  'edit-modifiers',
+  'surface-uv-pbr',
+  'shader-graph',
+  'paint-bake',
+  'sculpt-polypaint',
+  'camera-lookdev-video',
+  'rig-character',
+  'timeline-nla',
+  'physics',
+  'cloud-export-assets',
+  'ui-session-util',
+]);
+
+function classifyDomain(id) {
+  const s = String(id).trim();
+  if (CORE_FOUNDATION_IDS.has(s) || /^(scene|object)\./.test(s)) return 'core';
+  if (/^(diag|lod|collection|inspect)\./.test(s) || /^observe\.(logs|performance)$/.test(s)) return 'diagnostics-lod-collections';
+  if (/^cad\./.test(s)) return 'cad';
+  if (/^(edit|modifier|geom|mesh)\./.test(s)) return 'edit-modifiers';
+  if (/^(sculpt\.|paint\.|observe\.(inspectSheet|screenshot))/.test(s)) return 'sculpt-polypaint';
+  if (/^(material|mat|uv|decal)\./.test(s)) return 'surface-uv-pbr';
+  if (/^(paintLayer\.|bake\.)/.test(s)) return 'paint-bake';
+  if (/^shader\./.test(s)) return 'shader-graph';
+  if (/^(camera\.|render\.|lookdev\.|video\.)/.test(s)) return 'camera-lookdev-video';
+  if (/^(rig\.|anim\.)/.test(s)) return 'rig-character';
+  if (/^timeline\./.test(s)) return 'timeline-nla';
+  if (/^physics\./.test(s)) return 'physics';
+  if (/^(export\.|cloud\.|embed\.|assets\.|community\.)/.test(s)) return 'cloud-export-assets';
+  return 'ui-session-util';
+}
+
+function resolveDomainOrder(activeSkillIds = [], liveScene = '') {
+  const order = ['core'];
+  const seen = new Set(order);
+  const add = (dom) => {
+    if (dom && !seen.has(dom) && DEFAULT_DOMAIN_ORDER.includes(dom)) {
+      seen.add(dom);
+      order.push(dom);
+    }
+  };
+  for (const skillId of (Array.isArray(activeSkillIds) ? activeSkillIds : [])) {
+    for (const dom of (SKILL_TO_DOMAINS[skillId] || [])) add(dom);
+  }
+  const live = String(liveScene || '').toLowerCase();
+  if (/\bbrep\b/.test(live)) add('cad');
+  if (/\brig\b/.test(live)) add('rig-character');
+  if (/\bmodifiers?\b/.test(live)) add('edit-modifiers');
+  if (/\bshader[- ]graph\b/.test(live)) add('shader-graph');
+  if (/\bpaint[- ]layers?\b/.test(live)) add('paint-bake');
+  if (/\bphysics\b/.test(live)) add('physics');
+  if (/spatial alerts:/.test(live)) add('diagnostics-lod-collections');
+  if (/lighting: unlit/.test(live)) add('camera-lookdev-video');
+  for (const dom of DEFAULT_DOMAIN_ORDER) add(dom);
+  return order;
+}
+
 /**
- * Builds a character-budgeted domain-grouped prompt catalog from tool definitions.
+ * Builds a character-budgeted, skill- and scene-aware prompt catalog from tool definitions.
+ * `catalog.defs` always contains 100% of eligible tools even if omitted from prompt text.
  */
 export function buildToolCatalog(definitions = [], options = {}) {
   const allow = Array.isArray(options.allow) && options.allow.length ? new Set(options.allow) : null;
@@ -61,26 +145,7 @@ export function buildToolCatalog(definitions = [], options = {}) {
 
   const defs = new Map();
   const excludedIds = [];
-  const domainGroups = new Map([
-    ['scene', []],
-    ['geometry', []],
-    ['material', []],
-    ['animation', []],
-    ['export', []],
-    ['observe', []],
-    ['other', []],
-  ]);
-
-  const classifyDomain = (id) => {
-    const s = String(id).toLowerCase();
-    if (/^(scene\.|object\.|select|transform|group|parent|clear|undo|redo)/.test(s)) return 'scene';
-    if (/^(geom|mesh|cad|loft|curve|mod|bevel|subdiv|boolean|sculpt|edit)/.test(s)) return 'geometry';
-    if (/^(mat|pbr|tex|light|env|sky|render|post|camera)/.test(s)) return 'material';
-    if (/^(anim|rig|mocap|pose|timeline|keyframe|phys)/.test(s)) return 'animation';
-    if (/^(export|import|load|save|share|embed|cloud|glb|gltf)/.test(s)) return 'export';
-    if (/^(inspect|budget|obs|shot|screen|ui\.|view|get|list|search|status|info)/.test(s)) return 'observe';
-    return 'other';
-  };
+  const domainGroups = new Map(DEFAULT_DOMAIN_ORDER.map((d) => [d, []]));
 
   for (const def of definitions) {
     const id = def?.id || def?.toolId;
@@ -93,46 +158,84 @@ export function buildToolCatalog(definitions = [], options = {}) {
     if (allow && !allow.has(id)) continue;
 
     defs.set(id, def);
-    const args = def.argsSchema && Array.isArray(def.argsSchema.prefixItems)
-      ? def.argsSchema.prefixItems
-      : [];
+    const args = def.argsSchema && Array.isArray(def.argsSchema.prefixItems) ? def.argsSchema.prefixItems : [];
     const signature = args
       .map((schema, index) => `${index}:${shortType(schema)}${args.length && index >= requiredCount(def) ? '?' : ''}`)
       .join(', ');
     const description = String(def.description || '').replace(/\s+/g, ' ').slice(0, 72);
     const line = `- ${id}(${signature}) — ${description}${def.requiresConfirm ? ' [DESTRUCTIVE: confirm]' : ''}`;
-    domainGroups.get(classifyDomain(id)).push(line);
+    domainGroups.get(classifyDomain(id)).push({ id, line });
   }
 
   const maxChars = Number.isFinite(options.maxCatalogChars) ? options.maxCatalogChars : 12000;
+  const reserveForFooter = maxChars >= 800 ? Math.min(380, Math.floor(maxChars * 0.25)) : 0;
+  const contentBudget = Math.max(0, maxChars - reserveForFooter);
+  const domainOrder = resolveDomainOrder(options.activeSkillIds, options.liveScene);
+
   const sections = [];
+  const shownIds = [];
+  const omittedIds = [];
+  const omittedDomains = [];
   let charBudget = 0;
-  for (const [domain, groupLines] of domainGroups) {
-    if (!groupLines.length) continue;
+  let truncated = false;
+
+  for (const domain of domainOrder) {
+    const entries = domainGroups.get(domain) || [];
+    if (!entries.length) continue;
+    if (truncated) {
+      omittedDomains.push(domain);
+      for (const e of entries) omittedIds.push(e.id);
+      continue;
+    }
     const header = `## ${domain}`;
-    if (charBudget + header.length + 2 > maxChars) break;
+    if (charBudget + header.length + 2 > contentBudget) {
+      truncated = true;
+      omittedDomains.push(domain);
+      for (const e of entries) omittedIds.push(e.id);
+      continue;
+    }
     const kept = [header];
     charBudget += header.length + 1;
-    for (const line of groupLines) {
-      if (charBudget + line.length + 1 > maxChars - 2) {
-        kept.push('…');
-        charBudget = maxChars;
-        break;
+    let domainPartiallyOmitted = false;
+    for (const entry of entries) {
+      if (charBudget + entry.line.length + 1 > contentBudget) {
+        domainPartiallyOmitted = true;
+        truncated = true;
+        omittedIds.push(entry.id);
+        continue;
       }
-      kept.push(line);
-      charBudget += line.length + 1;
+      kept.push(entry.line);
+      shownIds.push(entry.id);
+      charBudget += entry.line.length + 1;
+    }
+    if (domainPartiallyOmitted) {
+      omittedDomains.push(domain);
+      kept.push('…');
     }
     sections.push(kept.join('\n'));
-    if (charBudget >= maxChars) break;
+  }
+
+  if (omittedIds.length > 0 && reserveForFooter > 0) {
+    let footer = `## omitted_domains\n- Omitted for prompt budget (${omittedIds.length} tools in: ${omittedDomains.join(', ')}). Call docs.search("<keyword>") for signatures; all permitted tools remain directly callable.`;
+    if (footer.length > reserveForFooter) {
+      footer = `## omitted_domains\n- Omitted ${omittedIds.length} tools (${omittedDomains.slice(0, 6).join(', ')}${omittedDomains.length > 6 ? ', …' : ''}). Call docs.search("<keyword>").`;
+    }
+    if (sections.join('\n').length + 1 + footer.length <= maxChars) {
+      sections.push(footer);
+    }
   }
   const text = sections.join('\n');
-
-  return { ids: [...defs.keys()], defs, text, excluded: excludedIds };
+  return {
+    ids: [...defs.keys()],
+    shownIds,
+    omittedIds,
+    domainOrder,
+    defs,
+    text,
+    excluded: excludedIds,
+  };
 }
 
-/**
- * Formats the system-prompt Agent Tool Protocol block scoped to the active turn catalog.
- */
 export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
   const lines = [
     '',
@@ -155,15 +258,11 @@ export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
   return lines.join('\n');
 }
 
-/** Finds the first balanced JSON object while respecting escaped strings. */
 export function findBalancedJson(text) {
   const source = String(text || '');
   const start = source.indexOf('{');
   if (start === -1) return null;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
+  let depth = 0, inString = false, escaped = false;
   for (let i = start; i < source.length; i += 1) {
     const char = source[i];
     if (inString) {
@@ -186,26 +285,18 @@ function normalizeSingleToolCall(value) {
   if (!value || typeof value !== 'object') return null;
   const tool = value.tool || value.toolId || value.method || (typeof value.name === 'string' && !value.final ? value.name : null);
   if (!tool || typeof tool !== 'string') return null;
-
   let args = value.args ?? value.arguments ?? [];
   if (typeof args === 'string') {
-    try {
-      args = JSON.parse(args);
-    } catch (_) {
-      return null;
-    }
+    try { args = JSON.parse(args); } catch (_) { return null; }
   }
   if (!Array.isArray(args)) args = [args];
   const out = { tool, args };
-  if (value.id !== undefined && value.id !== null && String(value.id).trim() !== '') {
-    out.id = String(value.id).trim();
-  }
+  if (value.id !== undefined && value.id !== null && String(value.id).trim() !== '') out.id = String(value.id).trim();
   return out;
 }
 
 function normalizeToolCallList(value) {
   if (!value || typeof value !== 'object') return null;
-
   if (Array.isArray(value.tool_calls) && value.tool_calls.length) {
     const list = [];
     for (const entry of value.tool_calls) {
@@ -215,7 +306,6 @@ function normalizeToolCallList(value) {
     }
     return list;
   }
-
   const single = normalizeSingleToolCall(value);
   return single ? [single] : null;
 }
@@ -230,9 +320,7 @@ function parseJsonWithToolCalls(candidate) {
     return parseJsonWithToolCalls(balanced);
   }
   let value;
-  try {
-    value = JSON.parse(trimmed);
-  } catch (_) {
+  try { value = JSON.parse(trimmed); } catch (_) {
     const balanced = findBalancedJson(trimmed);
     if (!balanced || balanced === trimmed) return null;
     return parseJsonWithToolCalls(balanced);
@@ -240,21 +328,16 @@ function parseJsonWithToolCalls(candidate) {
   return normalizeToolCallList(value);
 }
 
-/** Extracts the first structured tool call from a model response (or null if final prose). */
 export function extractToolCall(text) {
   const calls = extractToolCalls(text);
   return Array.isArray(calls) && calls.length ? calls[0] : null;
 }
 
-/** Extracts all structured tool calls (single or `tool_calls` batch) after stripping `<think>` blocks. */
 export function extractToolCalls(text) {
   const raw = stripThinkingTags(text);
   if (!raw) return null;
-
   const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((match) => match[1]);
-  const candidates = [...fenced, raw];
-
-  for (const candidate of candidates) {
+  for (const candidate of [...fenced, raw]) {
     const parsed = parseJsonWithToolCalls(candidate);
     if (parsed) return parsed;
     const embedded = findBalancedJson(candidate);

@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **21/12/2026 — Track 4.7, nghiệm thu local trên 8b43361.** Bản đầu trượt 9/9 phản chứng và lọt mutation docs.search rỗng. Đã sửa F01–F07 và phân nhóm catalog. PASS `REQUIRE_NO_SKIPS=1 npm run test:fast` (integrity 12/12, core 14/14, mutation 8/8), `npm run test:browser` (14/14 và các suite bổ sung), `npm run test:dist` 11/11. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track461_mcp_exit_gate.mjs --swiftshader` 43/43 trên Python và Edge. Probe độc lập nhận đủ 231/231 object qua cả hai transport, lọc theo ID vẫn thấy vật che, targetIds không tồn tại trả E_NOT_FOUND. Chưa có CI cho diff, chưa chạy Docker hoặc Tier 3 GPU.
+
 > **21/12/2026 — Track 4.6.1, External MCP.** Từ `0c14440`, chuyển ba thao tác đọc cảnh, chọn và chụp ảnh qua CommandRegistry. Kiểm tra trực tiếp qua Python stdio và Edge HTTP với Miniflare DO, WebSocket và Chromium. PASS `test_track461_bridge_contracts.mjs` 14/14, `test_track461_mutation_gate.mjs` 10/10, `test_track461_mcp_exit_gate.mjs --swiftshader` 5/5. Mỗi transport gọi đủ 43 tool. So sánh toàn bộ ID của danh sách khả năng với Studio, kiểm tra 1.000 mesh và 80 cấp lồng nhau. Các phản chứng bỏ dispatch, ảnh phẳng, clip rỗng và GLB thiếu BIN đều bị phát hiện. Đóng AUD-AGT-13 và AUD-AGT-14 sau khi `013fc85` đạt [CI 4/4](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50776647461).
 
 > **21/12/2026 — Track 4.6, đồng bộ kỹ năng Copilot.** Từ `39ead6b`. PASS `tests/test_hunger_skills.mjs` 23/23, `tests/test_track46_mutation_gate.mjs` 11/11, RED baseline và verify 34/34 mỗi lượt, `npm run test:dist` 11/11. Chromium kiểm tra Bot_CC0, ghim skill và render Rust AgX/False Color. RED-09a thuộc 4.3 đã kiểm tra Undo thật.
@@ -143,6 +145,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 21/12/2026 — Đã kiểm chứng lại các lỗi 4.7 trên máy. Giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.
+
 > 21/12/2026 — Đóng AUD-AGT-13 và AUD-AGT-14 sau nghiệm thu PR #36. P1 mở giảm từ 14 xuống 12, số mục đã đóng tăng từ 62 lên 64.
 
 > 21/12/2026 — Đóng AUD-AGT-10 sau sửa định tuyến, nhận diện B-Rep/rig và hướng dẫn Sculpt. P1 mở giảm từ 15 xuống 14, số mục đã đóng tăng từ 61 lên 62. Giữ AUD-AGT-11 và AUD-AGT-14 mở.

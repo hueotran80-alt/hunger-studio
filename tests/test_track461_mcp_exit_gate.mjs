@@ -6,6 +6,7 @@
  * real RGBA visual assertions, GLTFLoader+MeshoptDecoder, mandatory Bot_CC0 Walk/Idle anim,
  * isolated temp save_path hygiene (never overwriting exports/*), and negative transport controls.
  */
+import { checkDiagnosticWire } from './track4/mcp_scene_intel_e2e.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -137,6 +138,7 @@ try {
     ];
     await runToolMatrixSteps(steps, tracker);
     assertToolMatrixCoverage(tracker, 'Python stdio');
+    await checkDiagnosticWire({cdp,callTool:rawCall});
     await verifyLargeAndDeepSceneOverTransport({ cdp, callTool: rawCall, prefix: 'Py' });
   });
 
@@ -159,6 +161,7 @@ try {
       ];
       await runToolMatrixSteps(steps, tracker);
       assertToolMatrixCoverage(tracker, 'Edge HTTP /mcp');
+      await checkDiagnosticWire({cdp,callTool:rawCall});
       await verifyLargeAndDeepSceneOverTransport({ cdp, callTool: rawCall, prefix: 'Edge' });
     } finally {
       await detachEdgeBrowserSocket(cdp);

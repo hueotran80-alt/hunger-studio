@@ -27,13 +27,15 @@ export function resolveCopilotSkillId(value) {
 }
 
 const cues = {
-  'edit-modifiers': /^(viewport mode: edit$|active modifiers:)/m,
+  'edit-modifiers': /^(viewport mode: edit$|active modifiers:|scene capabilities:.*\bmodifiers\b)/m,
   'sculpt-polypaint': /^viewport mode: (sculpt|vertex-paint)$/m,
-  'paint-bake': /^viewport mode: texture-paint$/m,
-  'physics-rapier': /^(active physics|physics sim):/m,
-  'cad-modeling': /^active solid: brep$/m,
-  'shader-graph': /^active shader graph$/m,
-  'character-mocap': /^(active rig|viewport mode: (pose|weight-paint|edit-bone))$/m,
+  'paint-bake': /^(viewport mode: texture-paint$|scene capabilities:.*\bpaint-layers\b)/m,
+  'physics-rapier': /^(active physics|physics sim:|scene capabilities:.*\bphysics\b)/m,
+  'cad-modeling': /^(active solid: brep$|scene capabilities:.*\bbrep\b)/m,
+  'shader-graph': /^(active shader graph$|scene capabilities:.*\bshader-graph\b)/m,
+  'character-mocap': /^(active rig|viewport mode: (pose|weight-paint|edit-bone)$|scene capabilities:.*\brig\b)/m,
+  'runtime-budget': /^spatial alerts:/m,
+  'camera-lighting': /^lighting: unlit/m,
 };
 
 export function selectCopilotSkills(userPrompt = '', options = {}) {

@@ -682,14 +682,30 @@ export async function installToolCalling(copilot, options = {}) {
     const turn = callOpts?.turn || turnPlan?.turn || null;
     const lockedProvider = turnPlan?.provider || provider;
     const execPolicy = callOpts?.execPolicy || turnPlan?.execPolicy || resolveCopilotExecutionPolicy(copilot, callOpts);
-    const turnCatalog = filterCatalogForExecutionPolicy(catalog, execPolicy, (allowedDefs) => buildToolCatalog(allowedDefs, {
-      ...options,
-      allowExec: false,
-      exclude: [...(options.exclude || []), 'exec'],
-    }));
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
       ? copilot._buildOpenAIMessages(userPrompt, images)
       : [{ role: 'system', content: '' }, { role: 'user', content: String(userPrompt) }];
+    // Read fresh per-turn skills & live scene computed by _buildOpenAIMessages (never stale pre-turn state).
+    const freshSkillIds = Array.isArray(copilot.lastActiveSkills)
+      ? copilot.lastActiveSkills.map((s) => s?.id).filter(Boolean)
+      : [];
+    const freshLiveScene = typeof copilot._lastLiveSceneText === 'string' ? copilot._lastLiveSceneText : '';
+    const policyScoped = filterCatalogForExecutionPolicy(catalog, execPolicy, (allowedDefs) => buildToolCatalog(allowedDefs, {
+      ...options,
+      allowExec: false,
+      exclude: [...(options.exclude || []), 'exec'],
+      activeSkillIds: freshSkillIds,
+      liveScene: freshLiveScene,
+    }));
+    const turnCatalog = execPolicy?.readOnly
+      ? policyScoped
+      : buildToolCatalog([...policyScoped.defs.values()], {
+          ...options,
+          allowExec: false,
+          exclude: [...(options.exclude || []), 'exec'],
+          activeSkillIds: freshSkillIds,
+          liveScene: freshLiveScene,
+        });
     const signal = callOpts?.signal || turn?.signal || turnPlan?.signal || copilot._activeAbortController?.signal || null;
     const isStale = () => Boolean(signal?.aborted || (turn && !turn.isActive()));
     const guardedExecutor = {

@@ -12,6 +12,9 @@
             "diag_budget",
             "diag_mesh",
             "diag_scene",
+            "diag_intel",
+            "diag_spatial",
+            "diag_framing",
             "diag_repair_mesh",
             "lod_status",
             "lod_enable",
@@ -32,7 +35,12 @@
         "agent_id": {
           "type": "string",
           "default": "",
-          "description": "Target object agentId (required for diag_mesh, diag_repair_mesh, lod_enable, lod_set_detail, lod_disable, collection_move_object; optional for lod_status)."
+          "description": "Target object agentId (required for diag_mesh, diag_repair_mesh, lod_enable, lod_set_detail, lod_disable, collection_move_object; optional for lod_status and diag_spatial)."
+        },
+        "camera_id": {
+          "type": "string",
+          "default": "",
+          "description": "Optional scene camera agentId for diag_framing or diag_intel (empty uses active viewport camera)."
         },
         "collection_id": {
           "type": "string",
@@ -79,6 +87,9 @@
         "diag.budget",
         "diag.mesh",
         "diag.scene",
+        "diag.intel",
+        "diag.spatial",
+        "diag.framing",
         "diag.repairMesh",
         "lod.status",
         "lod.enableAutoLOD",
@@ -97,6 +108,9 @@
         "diag.budget",
         "diag.mesh",
         "diag.scene",
+        "diag.intel",
+        "diag.spatial",
+        "diag.framing",
         "lod.status",
         "collection.tree"
       ]

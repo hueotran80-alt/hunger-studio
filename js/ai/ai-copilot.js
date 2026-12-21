@@ -30,7 +30,9 @@
 
 import { studio } from '../scripting/rapid-api.js';
 import { prefabLibrary } from '../scripting/prefab-library.js';
-import { buildSceneDigest, formatSceneDigestForPrompt, stripThinkingTags } from './scene-digest.js';
+import { buildSceneDigest, formatSceneDigestForPrompt, fitLinesToBudget, stripThinkingTags } from './scene-digest.js';
+import { extractSceneGraphSnapshot } from '../core/scene-intelligence.js';
+import { analyzeSceneSpatialGraph } from '../core/scene-spatial-analysis.js';
 import { escapeHtml } from '../core/escape-html.js';
 import { undoAgentTurnTrace } from './agent-orchestrator.js';
 import {
@@ -3802,31 +3804,45 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       const scope = typeof window !== 'undefined' ? window : null;
       const sm = scope?.sceneManager || null;
       const scene = scope?.scene || scope?.engine?.scene || sm?.scene || this.studio?.scene || null;
-      let selection = [];
       let activeObj = null;
+      let selectedObjects = [];
       try {
         activeObj = typeof sm?.getActiveObject === 'function' ? sm.getActiveObject() : null;
-        if (activeObj?.name) selection = [activeObj.name];
+        if (typeof sm?.getSelectedObjects === 'function') {
+          selectedObjects = sm.getSelectedObjects().filter(Boolean);
+        } else if (activeObj) {
+          selectedObjects = [activeObj];
+        }
       } catch (_) {}
-      const digest = buildSceneDigest(scene, { selection, maxObjects: 24 });
-      const parts = [formatSceneDigestForPrompt(digest, { maxChars: 1350 })];
 
-      if (digest.isEmpty && sm?.objects?.size > 0) {
-        const tracked = Array.from(sm.objects.values()).map((o) => o?.name || o?.type).slice(0, 24);
-        parts[0] = `Scene tracked objects (${sm.objects.size}): ${tracked.join(', ')}`;
+      const idRegistry = scope?.agent?._identityLookup || null;
+      const snapshot = scene ? extractSceneGraphSnapshot(scene, { idRegistry, maxNodes: 2000, maxVertexEvaluations: 120000, maxInstanceEvaluations: 4096 }) : null;
+      const spatialAlerts = [];
+      if (snapshot && snapshot.meshes.length > 0 && snapshot.meshes.length <= 200) {
+        try {
+          const sp = analyzeSceneSpatialGraph(snapshot, { maxNodes: 200, maxBroadphaseComparisons: 20000, maxNarrowphasePairs: 64, maxTrianglePairs: 12000, maxTriangleEvaluations: 12000, includeSymmetry: false });
+          if (sp.incomplete) spatialAlerts.push('partial analysis');
+          if (sp.supportSummary.floating > 0) spatialAlerts.push(`${sp.supportSummary.floating} floating`);
+          if (sp.supportSummary.sunk > 0) spatialAlerts.push(`${sp.supportSummary.sunk} sunk`);
+          const zf = sp.relations.filter((r) => r.relation === 'coplanar_zfight_risk').length;
+          if (zf > 0) spatialAlerts.push(`${zf} z-fight risk`);
+          const pen = sp.relations.filter((r) => r.relation === 'interpenetrating').length;
+          if (pen > 0) spatialAlerts.push(`${pen} interpenetrating`);
+        } catch (_) {}
       }
 
+      const extraCues = [];
       const app = scope?.app || null;
       const modeText = typeof document !== 'undefined' ? document.getElementById('viewport-mode')?.value : '';
-      if (modeText) parts.push(`Viewport mode: ${modeText}`);
+      if (modeText) extraCues.push(`Viewport mode: ${modeText}`);
       const brep = activeObj?.geometry?.userData?.occtBrep;
-      if (typeof brep === 'string' && brep.length > 0) parts.push('Active solid: BRep');
+      if (typeof brep === 'string' && brep.length > 0) extraCues.push('Active solid: BRep');
       // Imported characters often have a Group root. Bound work on large scenes.
       const nodes = activeObj ? [activeObj] : [];
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
         if (node.isSkinnedMesh || node.isBone) {
-          parts.push('Active rig');
+          extraCues.push('Active rig');
           break;
         }
         const children = node.children || [];
@@ -3834,17 +3850,32 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       }
       if (activeObj?.userData?.modifierStack?.length) {
         const stack = activeObj.userData.modifierStack.map((m) => `${m.type}${m.enabled === false ? '(off)' : ''}`).join(', ');
-        parts.push(`Active modifiers: [${stack}]`);
+        extraCues.push(`Active modifiers: [${stack}]`);
       }
-      if ([activeObj?.material].flat().some(m => m?.userData?.shaderGraphJson)) parts.push('Active shader graph');
+      if ([activeObj?.material].flat().some(m => m?.userData?.shaderGraphJson)) extraCues.push('Active shader graph');
       if (activeObj?.userData?.physics) {
-        parts.push(`Active physics: ${JSON.stringify(activeObj.userData.physics)}`);
+        extraCues.push(`Active physics: ${JSON.stringify(activeObj.userData.physics)}`);
       }
       const sim = scope?.simulationManager || app?.simulationManager || null;
       if (sim && ((sim.bodies?.size || 0) || (sim.joints?.size || 0) || sim.isPlaying)) {
-        parts.push(`Physics sim: ${sim.bodies?.size || 0} bodies, ${sim.joints?.size || 0} joints, playing=${Boolean(sim.isPlaying)}`);
+        extraCues.push(`Physics sim: ${sim.bodies?.size || 0} bodies, ${sim.joints?.size || 0} joints, playing=${Boolean(sim.isPlaying)}`);
       }
-      return parts.join('\n').slice(0, 1650);
+
+      const digest = buildSceneDigest(scene, {
+        selectedObjects,
+        activeObject: activeObj,
+        snapshot,
+        idRegistry,
+        spatialAlerts,
+        maxObjects: 24,
+      });
+
+      if (digest.isEmpty && sm?.objects?.size > 0) {
+        const tracked = Array.from(sm.objects.values()).map((o) => o?.name || o?.type).slice(0, 24);
+        const lines = [`Scene tracked objects (${sm.objects.size}): ${tracked.join(', ')}`, ...extraCues];
+        return fitLinesToBudget(lines, 1650);
+      }
+      return formatSceneDigestForPrompt(digest, { maxChars: 1650, extraCues });
     } catch (_) {
       return 'Scene digest unavailable.';
     }
@@ -3856,6 +3887,7 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       ? prefabLibrary.describeForAI()
       : '';
     const liveSceneText = this._describeLiveScene();
+    this._lastLiveSceneText = liveSceneText;
     const selectedSkills = this.selectSkills(userPrompt, {
       images,
       liveScene: liveSceneText,
