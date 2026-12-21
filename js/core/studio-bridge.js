@@ -21,9 +21,218 @@ import {
 import { assertExportActive, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { runExportPipeline } from '../exporters/export-pipeline.js';
 import { createMutationGuard } from './mutation-guard.js';
+import { crc32 } from './crc32.js';
 import { buildStudioGenerateDisabledPayload } from '../ai/execution-policy.js';
 
-export function safeJsonSerialize(value, maxDepth = 6) {
+const MAX_SCENE_SNAPSHOT_OBJECTS = 5000;
+const MAX_SCENE_WIRE_BYTES = 16 * 1024 * 1024;
+const SCENE_SNAPSHOT_MAX_DEPTH = 10000;
+
+function decodePngDimensions(dataUrl) {
+  const raw = String(dataUrl || '');
+  if (!raw) return null;
+  if (raw.startsWith('data:') && !/^data:image\/png;base64,/i.test(raw)) return null;
+  const b64 = raw.includes(',') ? raw.split(',', 2)[1] : raw;
+  if (!b64) return null;
+  let bytes;
+  try {
+    if (typeof Buffer !== 'undefined') {
+      bytes = Buffer.from(b64, 'base64');
+    } else if (typeof atob === 'function') {
+      const bin = atob(b64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  if (!bytes || bytes.length < 33) return null;
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < 8; i += 1) if (bytes[i] !== sig[i]) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ihdrLen = view.getUint32(8, false);
+  if (ihdrLen !== 13 || bytes[12] !== 0x49 || bytes[13] !== 0x48 || bytes[14] !== 0x44 || bytes[15] !== 0x52) {
+    return null;
+  }
+  const width = view.getUint32(16, false);
+  const height = view.getUint32(20, false);
+  if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return null;
+  let offset = 8;
+  let idatBytes = 0;
+  let sawIend = false;
+  while (offset + 12 <= bytes.length) {
+    const chunkLen = view.getUint32(offset, false);
+    if (offset + 12 + chunkLen > bytes.length) return null;
+    const end = offset + 8 + chunkLen;
+    if (crc32(bytes.subarray(offset + 4, end)) !== view.getUint32(end, false)) return null;
+    const t0 = bytes[offset + 4], t1 = bytes[offset + 5], t2 = bytes[offset + 6], t3 = bytes[offset + 7];
+    if (t0 === 0x49 && t1 === 0x44 && t2 === 0x41 && t3 === 0x54) idatBytes += chunkLen;
+    offset += 12 + chunkLen;
+    if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) { sawIend = chunkLen === 0 && offset === bytes.length; break; }
+  }
+  if (!sawIend || idatBytes <= 0) return null;
+  return { width, height };
+}
+
+function buildBridgeInvokeCtx(req, execCtx, mutationGuard, timeoutMs) {
+  return {
+    enforcePolicy: true,
+    caller: 'bridge',
+    confirmed: Boolean(req.confirm),
+    timeoutMs,
+    deadlineAtMs: execCtx.deadlineAtMs,
+    signal: execCtx.signal,
+    requestId: execCtx.requestId,
+    guard: mutationGuard.guard,
+    sessionToken: execCtx.sessionToken,
+    ownerToken: mutationGuard.ownerToken,
+    markDispatched: execCtx.markDispatched,
+  };
+}
+
+function roundVec3(arr) {
+  if (!Array.isArray(arr) || arr.length < 3) return [0, 0, 0];
+  return [
+    Number(Number(arr[0] || 0).toFixed(3)),
+    Number(Number(arr[1] || 0).toFixed(3)),
+    Number(Number(arr[2] || 0).toFixed(3)),
+  ];
+}
+
+function flattenDetailedTree(roots) {
+  const objects = [];
+  const stack = [];
+  const list = Array.isArray(roots) ? roots : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    stack.push({ node: list[i], parentLegacyId: null });
+  }
+  while (stack.length > 0) {
+    const { node, parentLegacyId } = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    const legacyId = node.legacyId || node.uuid || node.agentId;
+    objects.push({
+      id: legacyId,
+      agentId: node.agentId || null,
+      uuid: node.uuid || null,
+      parentId: parentLegacyId,
+      name: node.name || 'Unnamed',
+      type: node.type || 'Object3D',
+      visible: node.visible !== false,
+      position: roundVec3(node.transform?.pos),
+      rotation: roundVec3(node.transform?.rot),
+      scale: roundVec3(node.transform?.scale),
+      geometry: node.geometry || { vertices: 0, faces: 0, type: node.type || 'Object3D', instances: 1 },
+      material: node.legacyMaterial ?? null,
+      selected: Boolean(node.selected),
+    });
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: node.children[i], parentLegacyId: legacyId });
+      }
+    }
+  }
+  return objects;
+}
+
+function findNodeInTree(roots, query) {
+  const flat = [];
+  const stack = [];
+  const list = Array.isArray(roots) ? roots : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) stack.push(list[i]);
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    flat.push(node);
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]);
+    }
+  }
+  return flat.find((n) => n.legacyId === query)
+    || flat.find((n) => n.agentId === query)
+    || flat.find((n) => n.uuid === query)
+    || flat.find((n) => n.name === query)
+    || null;
+}
+
+function exceedsWireBudget(payload) {
+  // JSON length counts UTF-16 code units. Only encode near the byte limit.
+  return payload.length > MAX_SCENE_WIRE_BYTES ||
+    (payload.length * 3 > MAX_SCENE_WIRE_BYTES && new TextEncoder().encode(payload).length > MAX_SCENE_WIRE_BYTES);
+}
+
+export function serializeBridgeWireResponse(reqId, response, action = '', method = '') {
+  if (action === 'agent' && method === 'caps' && response?.ok && Array.isArray(response.data?.tools)) {
+    const tools = response.data.tools;
+    // Only lift the array cap for the capability inventory, never for tool payloads.
+    if (tools.length <= 65536) {
+      const payload = safeJsonSerialize({ id: reqId, ...response }, 6, tools);
+      if (!exceedsWireBudget(payload)) return payload;
+    }
+    return safeJsonSerialize({ id: reqId, ok: false,
+      error: { code: 'E_TOO_LARGE', message: 'Capability inventory exceeds the bridge response limit.' } });
+  }
+  if (action === 'get_scene' && response?.success === true && response?.scene && Array.isArray(response.scene.objects)) {
+    const objs = response.scene.objects;
+    if (objs.length > MAX_SCENE_SNAPSHOT_OBJECTS) {
+      return safeJsonSerialize({
+        id: reqId,
+        success: false,
+        ok: false,
+        code: 'E_TOO_LARGE',
+        error: `Scene snapshot exceeds maximum ${MAX_SCENE_SNAPSHOT_OBJECTS} objects (${objs.length}).`,
+      });
+    }
+    const cleanObjects = objs.map((o) => ({
+      id: typeof o?.id === 'string' ? o.id : String(o?.id ?? ''),
+      agentId: typeof o?.agentId === 'string' ? o.agentId : null,
+      uuid: typeof o?.uuid === 'string' ? o.uuid : null,
+      parentId: typeof o?.parentId === 'string' ? o.parentId : null,
+      name: typeof o?.name === 'string' ? o.name : 'Unnamed',
+      type: typeof o?.type === 'string' ? o.type : 'Object3D',
+      visible: o?.visible !== false,
+      position: roundVec3(o?.position),
+      rotation: roundVec3(o?.rotation),
+      scale: roundVec3(o?.scale),
+      geometry: o?.geometry && typeof o.geometry === 'object' ? {
+        vertices: Number.isFinite(Number(o.geometry.vertices)) ? Number(o.geometry.vertices) : 0,
+        faces: Number.isFinite(Number(o.geometry.faces)) ? Number(o.geometry.faces) : 0,
+        type: typeof o.geometry.type === 'string' ? o.geometry.type : 'Object3D',
+        instances: Number.isFinite(Number(o.geometry.instances)) ? Number(o.geometry.instances) : 1,
+      } : { vertices: 0, faces: 0, type: 'Object3D', instances: 1 },
+      material: o?.material && typeof o.material === 'object' ? {
+        color: typeof o.material.color === 'string' ? o.material.color : null,
+        roughness: Number.isFinite(Number(o.material.roughness)) ? Number(o.material.roughness) : undefined,
+        metalness: Number.isFinite(Number(o.material.metalness)) ? Number(o.material.metalness) : undefined,
+        wireframe: Boolean(o.material.wireframe),
+      } : null,
+      selected: Boolean(o?.selected),
+    }));
+    const payload = JSON.stringify({
+      id: reqId,
+      success: true,
+      scene: {
+        totalObjects: cleanObjects.length,
+        activeObject: typeof response.scene.activeObject === 'string' ? response.scene.activeObject : null,
+        objects: cleanObjects,
+      },
+    });
+    if (exceedsWireBudget(payload)) {
+      return safeJsonSerialize({
+        id: reqId,
+        success: false,
+        ok: false,
+        code: 'E_TOO_LARGE',
+        error: `Scene snapshot wire payload exceeds ${MAX_SCENE_WIRE_BYTES} bytes.`,
+      });
+    }
+    return payload;
+  }
+  return safeJsonSerialize({ id: reqId, ...response });
+}
+
+export function safeJsonSerialize(value, maxDepth = 6, capabilityList = null) {
   const seen = new WeakSet();
   const sanitize = (val, depth) => {
     if (val === null || val === undefined) return val;
@@ -62,7 +271,7 @@ export function safeJsonSerialize(value, maxDepth = 6) {
       return `[${val.constructor?.name || 'TypedArray'}(${val.length})]`;
     }
     if (Array.isArray(val)) {
-      const cap = Math.min(val.length, 200);
+      const cap = val === capabilityList ? val.length : Math.min(val.length, 200);
       const arr = [];
       for (let i = 0; i < cap; i += 1) arr.push(sanitize(val[i], depth + 1));
       if (val.length > cap) arr.push(`…(+${val.length - cap} more)`);
@@ -371,25 +580,7 @@ export class StudioBridge {
         }
       };
 
-      this.ws.onmessage = async (event) => {
-        let reqId = null;
-        try {
-          const req = JSON.parse(event.data);
-          if (req?.type === 'pong' || req?.type === 'registered') return;
-          reqId = req?.id ?? null;
-          const response = await this.handleRequest(req);
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(safeJsonSerialize({ id: reqId, ...response }));
-          }
-        } catch (err) {
-          console.error('[StudioBridge] Error processing message:', err);
-          if (reqId !== null && this.ws && this.ws.readyState === WebSocket.OPEN) {
-            try {
-              this.ws.send(safeJsonSerialize({ id: reqId, success: false, ok: false, error: err?.message || 'Bridge serialization error' }));
-            } catch (_) {}
-          }
-        }
-      };
+      this.ws.onmessage = (event) => this.handleSocketMessage(this.ws, event.data);
 
       this.ws.onclose = () => {
         if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
@@ -561,6 +752,32 @@ export class StudioBridge {
       mutationGuard?.dispose();
       active.delete(activeKey);
       execCtx?.dispose();
+    }
+  }
+
+  /**
+   * Production WebSocket message handler: parses incoming bridge request, executes via handleRequest(),
+   * and sends wire-serialized response using serializeBridgeWireResponse().
+   */
+  async handleSocketMessage(ws, rawData) {
+    let reqId = null;
+    let action = '';
+    try {
+      const req = JSON.parse(rawData);
+      if (req?.type === 'pong' || req?.type === 'registered') return;
+      reqId = req?.id ?? null;
+      action = typeof req?.action === 'string' ? req.action : '';
+      const response = await this.handleRequest(req);
+      if (ws && ws.readyState === 1) {
+        ws.send(serializeBridgeWireResponse(reqId, response, action, req.method));
+      }
+    } catch (err) {
+      console.error('[StudioBridge] Error processing message:', err);
+      if (reqId !== null && ws && ws.readyState === 1) {
+        try {
+          ws.send(safeJsonSerialize({ id: reqId, success: false, ok: false, error: err?.message || 'Bridge serialization error' }));
+        } catch (_) {}
+      }
     }
   }
 
@@ -747,76 +964,130 @@ export class StudioBridge {
         return buildStudioGenerateDisabledPayload();
       }
 
-      // 3. GET SCENE OBJECTS & HIERARCHY
+      // 3. GET SCENE OBJECTS & HIERARCHY (strictly through CommandRegistry, O(1) invokes)
       case 'get_scene': {
+        const registry = window.commandRegistry;
+        if (!registry || typeof registry.invokeTool !== 'function'
+            || !registry.getTool('scene.tree') || !registry.getTool('observe.state')) {
+          return {
+            success: false,
+            ok: false,
+            code: 'E_DISABLED',
+            error: {
+              code: 'E_DISABLED',
+              message: 'CommandRegistry scene.tree/observe.state is unavailable; refusing unguarded scene bypass.',
+              hint: '',
+            },
+          };
+        }
         return this._runWithLifecycle(req, {
           defaultTimeoutMs: 20000,
           label: 'get_scene',
-          run: async () => {
+          onTimeout: (code, reason) => ({
+            success: false,
+            ok: false,
+            code,
+            error: { code, message: reason?.message || 'Scene snapshot timed out.' },
+          }),
+          run: async (execCtx, mutationGuard, timeoutMs) => {
             try {
-              const sm = window.sceneManager;
-              const objects = [];
-              if (sm && sm.objects) {
-                sm.objects.forEach((obj, uuid) => {
-                  const geomInfo = { vertices: 0, faces: 0, type: obj.isInstancedMesh ? 'InstancedMesh' : obj.type, instances: obj.isInstancedMesh ? obj.count : 1 };
-                  if (obj.geometry) {
-                    geomInfo.vertices = obj.geometry.attributes?.position?.count || 0;
-                    geomInfo.faces = obj.geometry.index ? Math.floor(obj.geometry.index.count / 3) : Math.floor(geomInfo.vertices / 3);
-                  }
-                  let matInfo = null;
-                  if (obj.material) {
-                    const m = Array.isArray(obj.material) ? obj.material[0] : obj.material;
-                    matInfo = {
-                      color: m.color ? '#' + m.color.getHexString() : null,
-                      roughness: m.roughness,
-                      metalness: m.metalness,
-                      wireframe: !!m.wireframe,
-                    };
-                  }
-                  objects.push({
-                    id: obj.userData?.id || uuid,
-                    name: obj.name || 'Unnamed',
-                    type: obj.type,
-                    visible: obj.visible,
-                    position: [Number(obj.position.x.toFixed(3)), Number(obj.position.y.toFixed(3)), Number(obj.position.z.toFixed(3))],
-                    rotation: [Number(obj.rotation.x.toFixed(3)), Number(obj.rotation.y.toFixed(3)), Number(obj.rotation.z.toFixed(3))],
-                    scale: [Number(obj.scale.x.toFixed(3)), Number(obj.scale.y.toFixed(3)), Number(obj.scale.z.toFixed(3))],
-                    geometry: geomInfo,
-                    material: matInfo,
-                    selected: sm.isSelected ? sm.isSelected(obj) : (sm.getActiveObject() === obj),
-                  });
-                });
+              const callCtx = buildBridgeInvokeCtx(req, execCtx, mutationGuard, timeoutMs);
+              const treeRes = await registry.invokeTool('scene.tree', [{ depth: SCENE_SNAPSHOT_MAX_DEPTH, includeDetails: true }], callCtx);
+              if (treeRes && treeRes.ok === false) {
+                const code = treeRes.error?.code || 'E_INVALID_ARG';
+                return { success: false, ok: false, code, error: treeRes.error?.message || 'Failed to read scene tree.' };
               }
-              const activeObj = sm ? sm.getActiveObject() : null;
+              const stateRes = await registry.invokeTool('observe.state', [], callCtx);
+              if (stateRes && stateRes.ok === false) {
+                const code = stateRes.error?.code || 'E_INVALID_ARG';
+                return { success: false, ok: false, code, error: stateRes.error?.message || 'Failed to read scene state.' };
+              }
+              const roots = Array.isArray(treeRes?.data) ? treeRes.data : (Array.isArray(treeRes) ? treeRes : []);
+              const state = stateRes?.data ?? stateRes ?? {};
+              const objects = flattenDetailedTree(roots);
               return {
                 success: true,
                 scene: {
                   totalObjects: objects.length,
-                  activeObject: activeObj ? activeObj.name : null,
+                  activeObject: state.activeObjectName ?? null,
                   objects,
                 },
               };
             } catch (err) {
-              return { success: false, error: err.message };
+              const code = err?.code || 'E_INVALID_ARG';
+              return { success: false, ok: false, code, error: err?.message || String(err) };
             }
           },
         });
       }
 
-      // 4. CAPTURE VIEWPORT SCREENSHOT
+      // 4. CAPTURE VIEWPORT SCREENSHOT (strictly through CommandRegistry observe.screenshot)
       case 'screenshot': {
+        const registry = window.commandRegistry;
+        if (!registry || typeof registry.invokeTool !== 'function' || !registry.getTool('observe.screenshot')) {
+          return {
+            success: false,
+            ok: false,
+            code: 'E_DISABLED',
+            error: {
+              code: 'E_DISABLED',
+              message: 'CommandRegistry observe.screenshot is unavailable; refusing unguarded exporter bypass.',
+              hint: '',
+            },
+          };
+        }
+        const rawScale = req.scale === undefined || req.scale === null ? 1 : Number(req.scale);
+        if (!Number.isFinite(rawScale) || rawScale <= 0) {
+          return {
+            success: false,
+            ok: false,
+            code: 'E_INVALID_ARG',
+            error: { code: 'E_INVALID_ARG', message: 'Screenshot scale must be a positive finite number.' },
+          };
+        }
         return this._runWithLifecycle(req, {
           defaultTimeoutMs: 20000,
           label: 'screenshot',
-          run: async () => {
+          onTimeout: (code, reason) => ({
+            success: false,
+            ok: false,
+            code,
+            error: { code, message: reason?.message || 'Viewport screenshot timed out.' },
+          }),
+          run: async (execCtx, mutationGuard, timeoutMs) => {
             try {
-              if (!window.exporter) throw new Error('Exporter module not available');
-              const exp = window.exporter;
-              const shotFn = (exp.captureViewport || exp.captureRenderPNG).bind(exp);
-              const shot = await shotFn({ scale: req.scale || 1, download: false });
-              return { success: true, dataUrl: shot.dataUrl, width: shot.width, height: shot.height };
+              const renderer = window.app?.engine?.renderer || window.engine?.renderer;
+              const domCanvas = renderer?.domElement;
+              const dpr = (typeof renderer?.getPixelRatio === 'function'
+                ? renderer.getPixelRatio()
+                : (typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 1)) || 1;
+              const baseW = domCanvas?.clientWidth || (domCanvas?.width ? Math.round(domCanvas.width / dpr) : 0) || window.innerWidth || 0;
+              const baseH = domCanvas?.clientHeight || (domCanvas?.height ? Math.round(domCanvas.height / dpr) : 0) || window.innerHeight || 0;
+              const shotOpts = { format: 'png', viewportOnly: true };
+              if (baseW > 0 && baseH > 0) {
+                shotOpts.width = Math.max(1, Math.min(4096, Math.round(baseW * rawScale)));
+                shotOpts.height = Math.max(1, Math.min(4096, Math.round(baseH * rawScale)));
+              }
+              const callCtx = buildBridgeInvokeCtx(req, execCtx, mutationGuard, timeoutMs);
+              const shotRes = await registry.invokeTool('observe.screenshot', [shotOpts], callCtx);
+              if (shotRes && shotRes.ok === false) {
+                const code = shotRes.error?.code || 'E_INVALID_ARG';
+                return { success: false, ok: false, code, error: shotRes.error?.message || 'Viewport screenshot failed.' };
+              }
+              const dataUrl = typeof shotRes === 'string' ? shotRes : (shotRes?.data || '');
+              const decoded = decodePngDimensions(dataUrl);
+              if (!decoded || decoded.width <= 0 || decoded.height <= 0) {
+                return {
+                  success: false,
+                  ok: false,
+                  code: 'E_INVALID_ARG',
+                  error: 'Viewport screenshot produced empty or invalid PNG data.',
+                };
+              }
+              return { success: true, dataUrl, width: decoded.width, height: decoded.height };
             } catch (err) {
-              return { success: false, error: err.message };
+              const code = err?.code || 'E_INVALID_ARG';
+              return { success: false, ok: false, code, error: err?.message || String(err) };
             }
           },
         });
@@ -869,23 +1140,62 @@ export class StudioBridge {
         });
       }
 
-      // 6. SELECT OBJECT
+      // 6. SELECT OBJECT (strictly through CommandRegistry scene.tree + scene.select)
       case 'select': {
+        const registry = window.commandRegistry;
+        if (!registry || typeof registry.invokeTool !== 'function'
+            || !registry.getTool('scene.tree') || !registry.getTool('scene.select')) {
+          return {
+            success: false,
+            ok: false,
+            code: 'E_DISABLED',
+            error: {
+              code: 'E_DISABLED',
+              message: 'CommandRegistry scene.tree/scene.select is unavailable; refusing unguarded selection bypass.',
+              hint: '',
+            },
+          };
+        }
+        const query = typeof req.name === 'string' ? req.name.trim() : '';
+        if (!query) {
+          return {
+            success: false,
+            ok: false,
+            code: 'E_INVALID_ARG',
+            error: 'Object name or ID is required.',
+          };
+        }
         return this._runWithLifecycle(req, {
           defaultTimeoutMs: 20000,
           label: 'select',
-          run: async () => {
+          onTimeout: (code, reason) => ({
+            success: false,
+            ok: false,
+            code,
+            error: { code, message: reason?.message || 'Object selection timed out.' },
+          }),
+          run: async (execCtx, mutationGuard, timeoutMs) => {
             try {
-              const sm = window.sceneManager;
-              if (!sm) throw new Error('SceneManager not available');
-              const target = sm.resolveObject(req.name);
-              if (target) {
-                sm.select(target);
-                return { success: true, selected: target.name };
+              const callCtx = buildBridgeInvokeCtx(req, execCtx, mutationGuard, timeoutMs);
+              const treeRes = await registry.invokeTool('scene.tree', [{ depth: SCENE_SNAPSHOT_MAX_DEPTH, includeDetails: true }], callCtx);
+              if (treeRes && treeRes.ok === false) {
+                const code = treeRes.error?.code || 'E_INVALID_ARG';
+                return { success: false, ok: false, code, error: treeRes.error?.message || 'Failed to read scene tree.' };
               }
-              return { success: false, error: `Object '${req.name}' not found` };
+              const roots = Array.isArray(treeRes?.data) ? treeRes.data : (Array.isArray(treeRes) ? treeRes : []);
+              const match = findNodeInTree(roots, query);
+              if (!match?.agentId) {
+                return { success: false, ok: false, code: 'E_NOT_FOUND', error: `Object '${req.name}' not found` };
+              }
+              const selRes = await registry.invokeTool('scene.select', [[match.agentId]], callCtx);
+              if (selRes && selRes.ok === false) {
+                const code = selRes.error?.code || 'E_PERMISSION';
+                return { success: false, ok: false, code, error: selRes.error?.message || `Failed to select '${req.name}'.` };
+              }
+              return { success: true, selected: match.name };
             } catch (err) {
-              return { success: false, error: err.message };
+              const code = err?.code || 'E_INVALID_ARG';
+              return { success: false, ok: false, code, error: err?.message || String(err) };
             }
           },
         });

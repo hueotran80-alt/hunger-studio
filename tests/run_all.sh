@@ -784,6 +784,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_cloud_export.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track461_bridge_contracts.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track461_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else
@@ -811,6 +813,10 @@ if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 68b/68  Track 4.1 Real Parity E2E (Python MCP stdio + Miniflare DO + Chrome) =="
   node --import ./tests/three-resolve-hooks.mjs tests/test_track41_parity_e2e.mjs || status=1
+
+  echo
+  echo "== 68d/68  Track 4.6.1 External MCP Exit Gate (43/43 x 2 transports on real Chromium + Miniflare DO) =="
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track461_mcp_exit_gate.mjs || status=1
 else
   echo
   echo "SKIP 67..68: --fast / STUDIO_FAST=1 enabled (Tier 2 browser & dist deferred)"

@@ -403,7 +403,7 @@ def studio_list_agent_tools(query: str = "") -> str:
     q = str(query or "").strip()
     if q:
         return studio_agent_call("docs.search", [q])
-    res_str = studio_agent_call("caps", [])
+    res_str = studio_agent_call("caps", [{"summaryOnly": True}])
     try:
         res = json.loads(res_str)
         if isinstance(res, dict) and res.get("ok") and isinstance(res.get("data"), dict):
@@ -799,7 +799,7 @@ def studio_render_pathtrace(
     engine: str = "auto",
     tonemap: str = "auto",
     save_path: str = "",
-) -> str:
+):
     """Render a Cycles-style path-traced frame (WebGPU or Rust CPU WASM) and save the PNG output."""
     try:
         target_path = _resolve_safe_save_path(save_path, "pathtrace_render.png")

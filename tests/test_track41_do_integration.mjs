@@ -5,6 +5,7 @@
  * and verifies real end-to-end HTTP /mcp & /api/* semantics (ZERO mocked DO).
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as THREE from 'three';
@@ -21,7 +22,23 @@ import { ROOT, withDomStubs, makeSceneFixture } from './track4/test_helpers.mjs'
 
 const TEST_TOKEN = 'tok_real_do_bridge_415';
 
-export async function bootRealWorkerDO({ token = TEST_TOKEN } = {}) {
+export async function bootRealWorkerDO({ token = TEST_TOKEN, mutateSource = null } = {}) {
+  const plugins = [];
+  if (typeof mutateSource === 'function') {
+    plugins.push({
+      name: 'wbs-test-mutate',
+      setup(build) {
+        build.onLoad({ filter: /\.js$/ }, (args) => {
+          const orig = fs.readFileSync(args.path, 'utf8');
+          const next = mutateSource(args.path, orig);
+          if (typeof next === 'string' && next !== orig) {
+            return { contents: next, loader: 'js' };
+          }
+          return null;
+        });
+      },
+    });
+  }
   const bundled = await esbuild({
     entryPoints: [path.join(ROOT, 'cloudflare/worker.js')],
     bundle: true,
@@ -30,6 +47,7 @@ export async function bootRealWorkerDO({ token = TEST_TOKEN } = {}) {
     target: 'es2022',
     write: false,
     external: ['cloudflare:*'],
+    plugins,
   });
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
@@ -140,8 +158,7 @@ async function connectBrowserBridgeSocket({ wsBaseUrl, session = 's415', token =
     const req = JSON.parse(ev.data);
     if (req?.type === 'pong' || req?.type === 'registered') return;
     onReq?.(req);
-    const resp = await bridge.handleRequest(req);
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id: req.id, ...resp }));
+    await bridge.handleSocketMessage(ws, ev.data);
   });
 
   return {

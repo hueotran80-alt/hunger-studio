@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **21/12/2026 — Track 4.6.1, External MCP.** Từ `0c14440`, chuyển ba thao tác đọc cảnh, chọn và chụp ảnh qua CommandRegistry. Kiểm tra trực tiếp qua Python stdio và Edge HTTP với Miniflare DO, WebSocket và Chromium. PASS `test_track461_bridge_contracts.mjs` 14/14, `test_track461_mutation_gate.mjs` 10/10, `test_track461_mcp_exit_gate.mjs --swiftshader` 5/5. Mỗi transport gọi đủ 43 tool. So sánh toàn bộ ID của danh sách khả năng với Studio, kiểm tra 1.000 mesh và 80 cấp lồng nhau. Các phản chứng bỏ dispatch, ảnh phẳng, clip rỗng và GLB thiếu BIN đều bị phát hiện.
+
 > **21/12/2026 — Track 4.6, đồng bộ kỹ năng Copilot.** Từ `39ead6b`. PASS `tests/test_hunger_skills.mjs` 23/23, `tests/test_track46_mutation_gate.mjs` 11/11, RED baseline và verify 34/34 mỗi lượt, `npm run test:dist` 11/11. Chromium kiểm tra Bot_CC0, ghim skill và render Rust AgX/False Color. RED-09a thuộc 4.3 đã kiểm tra Undo thật.
 
 > **20/12/2026 — Track 4.5D-3, Cloud, Embed và Export.** Từ `56cc4c3`, kiểm tra local PASS `test_track45d3_mutation_gate.mjs` (11/11), `test_track432_mutation_gate.mjs` (15/15), `test_track41_do_integration.mjs` (6/6), `test_track41_parity_e2e.mjs` (7/7), `test_cloudflare_worker.mjs` (19/19). Đã kiểm tra xung đột phiên bản bằng backend giả lập.
@@ -141,6 +143,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 21/12/2026 — Giữ AUD-AGT-13 và AUD-AGT-14 mở chờ CI của PR 4.6.1.
+
 > 21/12/2026 — Đóng AUD-AGT-10 sau sửa định tuyến, nhận diện B-Rep/rig và hướng dẫn Sculpt. P1 mở giảm từ 15 xuống 14, số mục đã đóng tăng từ 61 lên 62. Giữ AUD-AGT-11 và AUD-AGT-14 mở.
 
 > 20/12/2026 — 4.5D-3 giữ nguyên bộ đếm. Chưa xác minh ghi dữ liệu trên Cloud thật.
@@ -322,10 +326,10 @@ Bàn giao 4.3.1B lên PR #17 ngày 17/12/2026 giữ nguyên bộ đếm. `AUD-HY
 | `AUD-AGT-10` | P1 | FIX | [x] | `.agents/skills/`, `js/ai/copilot-exec-worker.js` | Khả năng render, shader, parity Worker và hạn mức scene lệch runtime | 21/12/2026 PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track46_skills_sync.mjs`, `node tests/test_track46_skills_browser.mjs`, `node --import ./tests/three-resolve-hooks.mjs tests/test_copilot_worker.mjs`. |
 | `AUD-AGT-11` | P1 | REMOVE | [ ] | `js/ai/ai-copilot.js`, `js/ai/copilot-skills.js` | PARTIAL. 4.6 đã xử lý RED-09c về cắt prompt. Copilot vẫn gọi router và Worker. | Giữ đến khi có consumer thay thế, kiểm tra lại đường thực thi legacy theo roadmap. |
 | `AUD-AGT-12` | P1 | REMOVE | [x] | `.agents/skills/hung-nghia-gothic-archviz/SKILL.md`, `tests/test_hunger_skills.mjs:130` | Skill dự án nhà thờ riêng nằm trong repo thương mại | Đã xóa `hung-nghia-gothic-archviz` & thay bằng test `hunger-harness-governor` (`11/12/2026`, `node --import ./tests/three-resolve-hooks.mjs tests/test_hunger_skills.mjs` PASS 17/17) |
-| `AUD-AGT-13` | P1 | FIX | [ ] | `studio_mcp.py:267-928` | Trộn 2 transport (`/api/*` bypass confirm vs `/api/agent/call`) và `studio_stem_classroom` truyền sai arg | Xóa `studio_stem_classroom` (cùng STEM) và hợp nhất 100% MCP qua 1 Command Registry có schema thống nhất |
-| `AUD-AGT-14` | P1 | FIX | [ ] | `.agents/skills/`, `js/agent/mcp-catalog.js` | 4.6 đã ánh xạ 12/12 mảng, kiểm tra 43 mục catalog và 19 lệnh đọc qua Chromium. | Chờ 4.6.1 kiểm chứng toàn bộ công cụ qua client MCP ngoài, DO và WebSocket thật. |
+| `AUD-AGT-13` | P1 | FIX | [ ] | `js/core/studio-bridge.js`, `js/agent/agent-api.js`, `js/agent/agent-manifest.js`, `studio_mcp.py` | Đã xóa `studio_stem_classroom` và hợp nhất 100% action bridge (`agent`, `execute`, `get_scene` `O(1)` + WS wire 306/1.000 + depth >64, `screenshot` DPR-safe + fail-closed invalid PNG, `export`, `select` legacy-ID + locked-guard, `clear`) qua `CommandRegistry` với 0 bypass; PASS local `test_track461_bridge_contracts.mjs` 14/14 & `test_track461_mutation_gate.mjs` 10/10 | Chờ CI 4/4 của PR 4.6.1 |
+| `AUD-AGT-14` | P1 | FIX | [ ] | `.agents/skills/`, `js/agent/mcp-catalog.js`, `studio_mcp.py`, `cloudflare/mcp-endpoint.js`, `tests/test_track461_mcp_exit_gate.mjs` | Đã phủ 12/12 mảng skill + kiểm chứng 43/43 public MCP tools (41 browser + 1 hybrid `studio_material_catalog` + 1 disabled `studio_generate_3d`) trên Python stdio & Edge HTTP `/mcp` qua real Miniflare DO + real WS + real Chromium (`test_track461_mcp_exit_gate.mjs --swiftshader` 5/5 PASS) | Chờ CI 4/4 của PR 4.6.1 |
 
-#### Ma trận 12 mảng Agent Skill và MCP Tool (`AUD-AGT-14`, chờ E2E 4.6.1)
+#### Ma trận 12 mảng Agent Skill và MCP Tool (`AUD-AGT-14`, chờ nghiệm thu cuối & CI 4/4)
 
 | # | Mảng DCC trong Kiến trúc Đích | Trạng thái Skill (`.agents/skills/`) | Trạng thái Command Registry / `studio_mcp.py` |
 | --- | --- | --- | --- |
