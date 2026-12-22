@@ -67,12 +67,14 @@ import {
   validateImageDataUrl,
   validateSerializedChatBody,
 } from './ai-image-policy.js';
-import { createMultimodalIntakeController } from './multimodal-intake.js';
+import { createMultimodalIntakeController, normalizeImageFile } from './multimodal-intake.js';
 import {
   captureActiveViewportImage,
   extractSceneReferenceImage,
   listSceneReferencePlanes,
 } from './multimodal-viewport-capture.js';
+import { composeAnnotatedImage, decodeDataUrlToImage } from './multimodal-annotation.js';
+import { openAnnotationOverlay } from './annotation-overlay.js';
 import { getSharedVoiceCoordinator, routeVoiceUtterance } from './voice-wake-router.js';
 import { LiveVoiceCoordinator } from './voice/voice-coordinator.js';
 import { createVoiceControlsUI } from './voice/voice-controls.js';
@@ -122,10 +124,26 @@ export class AICopilot {
     this._lastHeroSceneEpoch = null;
     this._conversationEpoch = 0;
     this._activeTurnHasImages = false;
+    this._activeAnnotationOverlay = null;
     this._disposed = false;
     this._intake = createMultimodalIntakeController({
       maxAttachments: MAX_USER_ATTACHMENTS_PER_TURN,
       targetBytes: TARGET_TURN_IMAGES_BYTES,
+      composeAnnotationsFn: async ({ baseItem, annotations, maxDataUrlBytes }) => {
+        const img = await decodeDataUrlToImage(baseItem.dataUrl);
+        return composeAnnotatedImage(img, annotations, {
+          name: baseItem.name,
+          role: baseItem.role,
+          source: baseItem.source || 'upload',
+          maxDim: 1280,
+          maxDataUrlBytes,
+          existingId: baseItem.id,
+          extraMeta: {
+            ...(baseItem.camera ? { camera: baseItem.camera } : {}),
+            ...(baseItem.sceneObjectId ? { sceneObjectId: baseItem.sceneObjectId } : {}),
+          },
+        });
+      },
       onRoleError: (error) => {
         this._lastAttachmentError = error;
         if (this.messageList) this._addBotMessage('⚠️ ' + error.message);
@@ -133,6 +151,7 @@ export class AICopilot {
       onChange: ({ items, pendingCount }) => {
         this.attachedImages = items;
         this._pendingAttachmentCount = pendingCount;
+        this.voiceControls?.validateShareSource?.();
         this._renderAttachmentsTray();
       },
     });
@@ -271,11 +290,14 @@ export class AICopilot {
     if (!cfg || typeof cfg !== 'object') return;
     const providers = cfg.providers && typeof cfg.providers === 'object' ? cfg.providers : null;
     this.serverCapabilities = {
+      ...(providers?.gemini?.realtime !== undefined
+        ? { providers: { gemini: { realtime: providers.gemini.realtime } } } : {}),
       gemini: Boolean(providers ? providers.gemini?.serverKeysAvailable : cfg.geminiConfigured),
       openai: Boolean(providers ? providers.openai?.serverKeysAvailable : cfg.openAiConfigured),
       anthropic: Boolean(providers ? providers.anthropic?.serverKeysAvailable : cfg.anthropicConfigured),
       custom: Boolean(providers ? providers.custom?.available : cfg.customConfigured),
     };
+    if (this.liveVoiceCoordinator?.isActive) this.liveVoiceCoordinator.refreshShareCapability();
     this._serverCustomModels = Array.isArray(providers?.custom?.models) ? providers.custom.models : [];
 
     const userLocked = (this._userSelectionVersion || 0) !== capturedVersion
@@ -887,6 +909,26 @@ export class AICopilot {
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+
+      .copilot-thumb-annotate {
+        background: #2f3742;
+        border: 1px solid #475569;
+        color: #f8fafc;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 10px;
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+      }
+
+      .copilot-thumb-annotate:hover {
+        background: #f59e0b;
+        border-color: #f59e0b;
+        color: #0f172a;
       }
 
       .copilot-thumb-remove {
@@ -1948,6 +1990,15 @@ export class AICopilot {
     });
   }
 
+  _closeActiveVisualDialogs() {
+    if (this._activeAnnotationOverlay) {
+      const ov = this._activeAnnotationOverlay;
+      this._activeAnnotationOverlay = null;
+      try { ov.dispose?.(); } catch (_) {}
+    }
+    this.voiceControls?.closeShareComposer?.();
+  }
+
   _clearTransientImages() {
     this._intake?.clear?.();
     this.attachedImages = [];
@@ -1955,6 +2006,7 @@ export class AICopilot {
     this._lastHeroImages = [];
     this._lastHeroPrompt = '';
     this._lastHeroSceneEpoch = null;
+    this._closeActiveVisualDialogs();
     if (this.sceneRefMenu) {
       this.sceneRefMenu.style.display = 'none';
       this.sceneRefMenu.innerHTML = '';
@@ -2162,7 +2214,38 @@ export class AICopilot {
         onCancelPlan: () => this._getLiveVoiceCoordinator().cancelPendingPlan({ reason: 'user_clicked_cancel' }),
         onToggleMute: () => this._getLiveVoiceCoordinator().toggleMute(),
         onStopTurn: () => this._getLiveVoiceCoordinator().stopTurn(),
-        onEndSession: () => this._getLiveVoiceCoordinator().endSession(),
+        onEndSession: () => {
+          this._closeActiveVisualDialogs();
+          this._getLiveVoiceCoordinator().endSession();
+        },
+        onListVoiceShareSources: (src) => {
+          const choices = src === 'tray' ? this.attachedImages : listSceneReferencePlanes(window.sceneManager);
+          return choices.map(({ id, name }) => ({ id, name }));
+        },
+        onCancelVoiceShare: () => this.liveVoiceCoordinator?.cancelImageShare(),
+        onPickVoiceShareSource: (...args) => this._pickVoiceShareSource(...args),
+        onAnnotateVoiceShareDraft: (draft, onUpdated) => {
+          if (!draft?.item) return;
+          this._closeActiveAnnotationOnly();
+          const ov = openAnnotationOverlay({
+            item: draft.item,
+            baseItem: draft.baseItem,
+            originalDataUrl: draft.originalDataUrl || draft.item.dataUrl,
+            initialAnnotations: draft.annotations || [],
+            maxDim: 1024,
+            maxDataUrlBytes: 340_000,
+            onApply: (res) => {
+              if (this._activeAnnotationOverlay !== ov) return false;
+              this._activeAnnotationOverlay = null;
+              onUpdated(res);
+              return true;
+            },
+            onCancel: () => { if (this._activeAnnotationOverlay === ov) this._activeAnnotationOverlay = null; },
+          });
+          this._activeAnnotationOverlay = ov;
+          return () => { if (this._activeAnnotationOverlay === ov) this._closeActiveAnnotationOnly(); };
+        },
+        onSendVoiceShare: (opts) => this._getLiveVoiceCoordinator().shareImageOnce(opts),
         onRetry: () => {
           this.liveVoiceCoordinator?.endSession?.();
           this.toggleLiveVoice();
@@ -2538,6 +2621,89 @@ export class AICopilot {
     return { ok: true, item: added.item };
   }
 
+  _closeActiveAnnotationOnly() {
+    if (this._activeAnnotationOverlay) {
+      const ov = this._activeAnnotationOverlay;
+      this._activeAnnotationOverlay = null;
+      try { ov.dispose?.(); } catch (_) {}
+    }
+  }
+
+  async _pickVoiceShareSource(src, file = null, id = null) {
+    try {
+      if (src === 'viewport') {
+        const eng = typeof window !== 'undefined' ? window.engine : null;
+        const camMgr = typeof window !== 'undefined' ? window.cameraManager : null;
+        const item = captureActiveViewportImage({ engine: eng, cameraManager: camMgr, maxDim: 1024, maxDataUrlBytes: 340_000 });
+        return { ok: true, item, originalDataUrl: item.dataUrl, annotations: [] };
+      }
+      if (src === 'tray') {
+        const intake = this._intake;
+        if (intake.getPendingCount()) return { ok: false, code: 'E_BUSY', message: 'Chờ xử lý ảnh xong rồi chọn lại.' };
+        const st = intake.getAnnotationState(id ?? (this.attachedImages.length === 1 ? this.attachedImages[0].id : null));
+        if (!st) return { ok: false, code: 'E_NOT_FOUND', message: 'Chọn một ảnh có trong khay đính kèm Copilot.' };
+        const isSourceCurrent = () => {
+          const current = intake.getAnnotationState(st.item.id);
+          return current?.item === st.item && current.revision === st.revision;
+        };
+        return { ok: true, ...st, isSourceCurrent };
+      }
+      if (src === 'scene_ref') {
+        const planes = listSceneReferencePlanes(window.sceneManager);
+        const plane = id == null && planes.length === 1 ? planes[0] : planes.find((p) => p.id === id);
+        if (!plane) return { ok: false, code: 'E_NOT_FOUND', message: 'Chọn một Reference Image Plane có trong cảnh 3D.' };
+        const sm = window.sceneManager, epoch = sm._sceneEpoch;
+        const source = () => plane.mesh.material?.map?.image || plane.mesh.userData.imageSrc;
+        const image = source();
+        const isSourceCurrent = () => sm === window.sceneManager && sm._sceneEpoch === epoch && image === source()
+          && listSceneReferencePlanes(sm).some((p) => p.id === plane.id && p.mesh === plane.mesh);
+        const watchSource = (validate) => sm.on('objectRemoved', validate);
+        const item = await extractSceneReferenceImage(plane.mesh, { maxDim: 1024, maxDataUrlBytes: 340_000 });
+        return { ok: true, item, isSourceCurrent, watchSource };
+      }
+      if (src === 'file' && file) {
+        const item = await normalizeImageFile(file, { role: 'reference', source: 'voice_share_file', maxDim: 1024, maxDataUrlBytes: 340_000 });
+        return { ok: true, item, originalDataUrl: item.dataUrl, annotations: [] };
+      }
+      return { ok: false, code: 'E_INVALID_ARG', message: 'Nguồn ảnh không hợp lệ.' };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'E_INVALID_IMAGE', message: err?.message || 'Không thể lấy ảnh chia sẻ.' };
+    }
+  }
+
+  annotateAttachedImage(id, returnFocusEl = null) {
+    const state = this._intake?.getAnnotationState?.(id);
+    if (!state?.item) return null;
+    this._closeActiveAnnotationOnly();
+    const ov = openAnnotationOverlay({
+      item: state.item,
+      baseItem: state.baseItem,
+      resolveFocus: () => Array.from(this.attachmentsTray.querySelectorAll('.copilot-thumb-annotate'))
+        .find((btn) => btn.dataset.id === String(id)),
+      originalDataUrl: state.originalDataUrl,
+      initialAnnotations: state.annotations,
+      returnFocusEl,
+      onApply: ({ annotations, annotatedItem, originalDataUrl }) => {
+        const res = this._intake.updateAnnotatedItem(id, {
+          annotatedItem,
+          annotations,
+          originalDataUrl,
+          expectedRevision: state.revision,
+        });
+        if (!res.ok) {
+          this._lastAttachmentError = res;
+          if (this.messageList) this._addBotMessage(`⚠️ ${res.message}`);
+          return false;
+        }
+        if (this._activeAnnotationOverlay === ov) this._activeAnnotationOverlay = null;
+        return true;
+      },
+      onCancel: () => { if (this._activeAnnotationOverlay === ov) this._activeAnnotationOverlay = null; },
+    });
+    this._activeAnnotationOverlay = ov;
+    return ov;
+  }
+
   setAttachmentRole(id, role) {
     const normalized = normalizeAttachmentRole(role);
     if (this._intake?.setRole?.(id, normalized)) return true;
@@ -2599,11 +2765,19 @@ export class AICopilot {
         ${safeSrc ? `<img src="${safeSrc}" class="copilot-thumb-img" alt="${safeName}" />` : ''}
         <span class="copilot-thumb-name" title="${safeName}">${safeName}</span>
         ${metaText ? `<span class="copilot-thumb-meta">${this._escapeHTML(metaText)}</span>` : ''}
+        <button type="button" class="copilot-thumb-annotate" data-id="${safeId}" title="Chú thích ảnh / Annotate">✏️${img.annotationSummary?.count ? img.annotationSummary.count : ''}</button>
         <select class="copilot-thumb-role" data-id="${safeId}" title="Visual input role">${optionsHtml}</select>
         <button class="copilot-thumb-remove" data-id="${safeId}" title="Remove attached image">✕</button>
       </div>
     `;
     }).join('');
+
+    this.attachmentsTray.querySelectorAll('.copilot-thumb-annotate').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        const id = e.currentTarget.getAttribute('data-id');
+        this.annotateAttachedImage(id, e.currentTarget);
+      });
+    });
 
     this.attachmentsTray.querySelectorAll('.copilot-thumb-role').forEach((sel) => {
       sel.addEventListener('change', (e) => {
@@ -3239,6 +3413,8 @@ export class AICopilot {
     }
 
     // Only clear draft & attachments after pre-network validation succeeds.
+    this._closeActiveAnnotationOnly();
+    let draftSnapshot = this._intake?.snapshotDraft?.() || null;
     this.textarea.value = '';
     this.textarea.style.height = 'auto';
     this._intake?.clear?.();
@@ -3605,7 +3781,11 @@ export class AICopilot {
       if (isPreNetworkValidationErr && isContextCurrent()) {
         if (this.textarea && !this.textarea.value) this.textarea.value = rawPrompt;
         if (currentImages.length > 0 && this.attachedImages.length === 0) {
-          this._intake?.setItems?.(currentImages);
+          if (draftSnapshot && draftSnapshot.length > 0 && this._intake?.restoreDraft) {
+            this._intake.restoreDraft(draftSnapshot);
+          } else {
+            this._intake?.setItems?.(currentImages);
+          }
         }
         try { userMsgEl?.remove?.(); } catch (_) {}
         draftPreserved = true;
@@ -3639,6 +3819,7 @@ export class AICopilot {
         this.textarea.focus();
       }
       if (!this.isGenerating) this._activeTurnHasImages = false;
+      draftSnapshot = null;
     }
   }
 

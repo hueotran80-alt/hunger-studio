@@ -19,6 +19,7 @@ description: >-
 - **Task-Level (Propose -> Probe -> Compose):**
   - *Propose* the smallest, simplest change (`<=500` lines for any new/refactored file; delete dead/duplicate code before adding).
   - *Probe* with real headless commands (`node --import ./tests/three-resolve-hooks.mjs ...`, `.venv/bin/python -m unittest ...`, `cargo test`, `npm run check:docs`).
+  - For asynchronous media, pause the real decoder, use the visible cancel/remove/clear controls, resume and assert zero additional frames at the receiver after an audio barrier. Check both dev and built assets. Exercise explicit server denial, late pickers, partial sends, and continuous PCM under bounded drain. See `tests/track4/probes_track49b_browser.mjs` and `tests/track4/helpers_track49b.mjs`.
   - *Compose* only verified wins; discard unverified speculative refactors.
 - **Harnessing-Level (Cross-Session Memory):**
   - Save durable root causes, invariants, and traps into Obsidian (`03_Harness2_Lessons.md` & `02_Session_Logs.md`) using `ADD / UPDATE / NOOP` (`SOP_Memory.md`).

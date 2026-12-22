@@ -1,3 +1,4 @@
+import { createVoiceShareComposer } from './voice-share-composer.js';
 /**
  * Track 4.8A/4.8B Compact Live Voice Controls, Plan Preview Card & Destructive Confirmation Bar.
  * Matches Studio dark tokens, zero large modals, zero React, zero viewport gizmo/timeline occlusion.
@@ -65,6 +66,14 @@ export function injectVoiceControlStyles() {
     .copilot-lv-plan-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
     .copilot-lv-error { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 10.5px; color: #fca5a5; background: rgba(127,29,29,0.35); border: 1px solid rgba(239,68,68,0.4); border-radius: 4px; padding: 4px 6px; }
     .copilot-lv-error[hidden] { display: none !important; }
+    .copilot-lv-share { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; background: #22262c; border: 1px solid #3b424d; border-radius: 6px; }
+    #copilot-lv-share-ask[hidden], .copilot-lv-share-row[hidden], .copilot-lv-share[hidden], .copilot-lv-share-preview[hidden], .copilot-lv-share-status[hidden] { display: none !important; }
+    .copilot-lv-share-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .copilot-lv-share-preview { display: flex; align-items: center; gap: 6px; }
+    .copilot-lv-share-thumb { width: 76px; height: 52px; display: block; cursor: zoom-in; object-fit: contain; background: #111418; border: 1px solid #3f464e; border-radius: 4px; flex-shrink: 0; }
+    .copilot-lv-share-note { flex: 1 1 120px; min-width: 90px; background: #16191e; color: #f1f5f9; border: 1px solid #3f464e; border-radius: 4px; padding: 3px 6px; font-size: 10.5px; }
+    .copilot-lv-share-status { font-size: 10px; color: #93c5fd; }
+    .copilot-lv-share-status.err { color: #fca5a5; }
     .copilot-lv-collapsed-pill { position: absolute; left: 12px; bottom: 52px; z-index: 950; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: rgba(24,27,31,0.92); border: 1px solid #10b981; border-radius: 999px; color: #f3f4f6; font-size: 11px; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.45); }
     .copilot-lv-collapsed-pill.pending { border-color: #f59e0b; }
     .copilot-lv-collapsed-pill[hidden] { display: none !important; }
@@ -92,10 +101,34 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
         <div class="copilot-lv-meter-fill" id="copilot-lv-meter-fill"></div>
       </div>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-undo" hidden title="Đề xuất hoàn tác lượt Voice gần nhất (cần xác nhận)">↩ Hoàn tác</button>
+      <button type="button" class="copilot-lv-btn" id="copilot-lv-share" disabled title="Chia sẻ 1 ảnh một lần vào phiên Live Voice">📸 Ảnh</button>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-mute" aria-label="Mute or resume microphone" title="Tắt/Bật mic">Tắt mic</button>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-stop" aria-label="Stop current voice response" title="Dừng phản hồi lượt hiện tại">Dừng</button>
       <button type="button" class="copilot-lv-btn danger" id="copilot-lv-end" aria-label="End live voice session" title="Kết thúc phiên Live Voice & giải phóng mic">Kết thúc</button>
     </div>
+    <div class="copilot-lv-share" id="copilot-lv-share-box" role="region" aria-label="One-shot voice image share" hidden>
+      <div class="copilot-lv-share-row">
+        <span style="font-weight:600;font-size:10.5px;">Gửi 1 ảnh</span>
+        <button type="button" class="copilot-lv-btn" data-share-src="viewport">📷 Viewport</button>
+        <button type="button" class="copilot-lv-btn" data-share-src="tray">🖼️ Khay ảnh</button>
+        <button type="button" class="copilot-lv-btn" data-share-src="scene_ref">📌 Ref Plane</button>
+        <button type="button" class="copilot-lv-btn" data-share-src="file">📁 Tệp</button>
+        <button type="button" class="copilot-lv-btn" style="margin-left:auto" id="copilot-lv-share-cancel">Hủy</button>
+        <input type="file" id="copilot-lv-share-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+      </div>
+      <select id="copilot-lv-share-source" aria-label="Chọn ảnh chia sẻ" hidden></select>
+      <div class="copilot-lv-share-preview" id="copilot-lv-share-preview" hidden>
+        <button type="button" class="copilot-lv-btn" id="copilot-lv-share-zoom" aria-label="Xem ảnh lớn"><img id="copilot-lv-share-thumb" class="copilot-lv-share-thumb" alt="Ảnh chia sẻ một lần" /></button>
+        <span id="copilot-lv-share-meta" style="font-size:10px;color:#cbd5e1;flex:1 1 auto;"></span>
+        <button type="button" class="copilot-lv-btn" id="copilot-lv-share-annotate" title="Chú thích ảnh trước khi gửi">✏️ Chú thích</button>
+      </div>
+      <div class="copilot-lv-share-row" id="copilot-lv-share-actions" hidden>
+        <input type="text" id="copilot-lv-share-note" class="copilot-lv-share-note" maxlength="160" placeholder="Câu hỏi ngắn kèm ảnh (tùy chọn)..." />
+        <button type="button" class="copilot-lv-btn primary" id="copilot-lv-share-send">Gửi 1 lần</button>
+        <button type="button" class="copilot-lv-btn" id="copilot-lv-share-ask" title="Gửi ảnh và yêu cầu AI trả lời ngay">Gửi &amp; hỏi ngay</button>
+      </div>
+    </div>
+    <div class="copilot-lv-share-status" role="status" id="copilot-lv-share-status" hidden></div>
     <div class="copilot-lv-plan" id="copilot-lv-plan" role="region" aria-label="Voice action plan confirmation" hidden>
       <div class="copilot-lv-plan-head">
         <span id="copilot-lv-plan-title">Kế hoạch hành động</span>
@@ -143,6 +176,8 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
   const meterEl = q('#copilot-lv-meter');
   const meterFill = q('#copilot-lv-meter-fill');
   const undoBtn = q('#copilot-lv-undo');
+  const composer = createVoiceShareComposer(bar, handlers);
+  const { closeShareComposer, validateShareSource } = composer;
   const muteBtn = q('#copilot-lv-mute');
   const stopBtn = q('#copilot-lv-stop');
   const endBtn = q('#copilot-lv-end');
@@ -209,7 +244,7 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
   pttBtn?.addEventListener('click', () => handlers.onSwitchPtt?.());
   pill?.addEventListener('click', () => handlers.onExpand?.());
 
-  // Scoped Escape cancels pending plan; never bind global Enter to confirm destructive!
+  // Scoped Escape cancels pending plan or closes share composer; never bind global Enter to confirm destructive!
   bar.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && lastRenderedSnap?.plan && ['AWAITING_APPROVAL', 'AWAITING_DESTRUCTIVE_APPROVAL'].includes(lastRenderedSnap.plan.state)) {
       ev.preventDefault();
@@ -253,6 +288,7 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
       undoBtn.hidden = !canUndo;
       setTxt(undoBtn, en ? `↩ Undo (${snap?.lastUndoStepCount || 1})` : `↩ Hoàn tác (${snap?.lastUndoStepCount || 1})`);
     }
+    composer.render(snap);
     if (muteBtn) {
       setTxt(muteBtn, snap?.muted ? (en ? 'Resume' : 'Bật mic') : (en ? 'Mute' : 'Tắt mic'));
       muteBtn.setAttribute('aria-pressed', String(Boolean(snap?.muted)));
@@ -385,10 +421,11 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
   }
 
   function dispose() {
+    closeShareComposer();
     stopCountdown();
     bar.remove();
     pill.remove();
   }
 
-  return { render, dispose, bar, pill };
+  return { render, dispose, closeShareComposer, validateShareSource, bar, pill };
 }

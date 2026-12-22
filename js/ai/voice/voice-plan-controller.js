@@ -25,8 +25,14 @@ export class VoicePlanController extends VoiceApprovalGate {
     this._armInactivityTimer(sessionId);
   }
 
+  _invalidateImageShare() {
+    this._shareGen = (this._shareGen || 0) + 1;
+    this._sharingImageInFlight = false;
+  }
+
   _onPlanStaged(sessionId, staged) {
     if (!this._isCurrentSession(sessionId)) return null;
+    this._invalidateImageShare();
     if (staged.isRevision) this._revokePlan(staged.plan.planId);
     const preview = this._preview.renderPlanPreview(staged.plan, {
       sceneManager: this._getSceneManager(), engine: this._getEngine(), agent: this._getAgent(),
