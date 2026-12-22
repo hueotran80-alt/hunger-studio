@@ -60,7 +60,7 @@ function makeRectVec4() {
 }
 
 export function captureActiveViewportImage({ engine, cameraManager = null, maxDim = 1280, maxDataUrlBytes = 420_000 } = {}) {
-  if (!engine?.renderer?.domElement || !engine?.scene || !engine?.camera) {
+  if (!engine?.renderer?.domElement || engine._rendererReady === false || !engine.scene || !engine.camera) {
     throw Object.assign(new Error('Viewport 3D chưa sẵn sàng để chụp ảnh.'), { code: 'E_UNAVAILABLE' });
   }
   const renderer = engine.renderer;

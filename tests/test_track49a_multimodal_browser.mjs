@@ -135,7 +135,9 @@ async function runBrowserMode(mode, staticRoot) {
     },
   });
 
-  const browser = await launchCdpBrowser({ extraArgs: ['--window-size=1280,820'] });
+  const software = process.platform === 'linux' || process.argv.includes('--swiftshader');
+  const flags = software ? ['--use-gl=angle', '--use-angle=swiftshader-webgl', '--enable-unsafe-swiftshader'] : [];
+  const browser = await launchCdpBrowser({ webgpu: !software, extraArgs: ['--window-size=1280,820', ...flags] });
   try {
     await browser.call('Emulation.setDeviceMetricsOverride', {
       width: 1280, height: 820, deviceScaleFactor: 1, mobile: false,
@@ -147,7 +149,8 @@ async function runBrowserMode(mode, staticRoot) {
       20_000,
     );
 
-    // 0. Verify all 4 shared test fixtures truly decode via real Chromium Image.decode()
+    const ready = await browser.evalAsync('window.engine.rendererReadyPromise.then(() => window.engine._rendererReady)');
+    assert.equal(ready, true, mode + ': renderer initialization failed ' + browser.consoleErrors.slice(-3).join(' '));
     const fixtureDecode = await browser.evalAsync(`(async () => {
       const urls = ${JSON.stringify({ png: VALID_PNG_URL, jpeg: VALID_JPEG_URL, webp: VALID_WEBP_URL, gif: VALID_GIF_URL })};
       const out = {};
@@ -295,7 +298,6 @@ async function runBrowserMode(mode, staticRoot) {
     assert.equal(draftRes.count, 3);
     assert.equal(chatLog.length, 0);
 
-    // 3. Successful multimodal submit over loopback /api/ai/chat (verifies wire payload + 0 data:image persisted)
     chatMode = 'success_prose';
     const sendOk = await browser.evalAsync(`(async () => {
       const c = window.aiCopilot;

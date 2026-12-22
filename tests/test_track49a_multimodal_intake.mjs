@@ -419,6 +419,11 @@ export function createTrack49aProbes(deps = {}) {
           },
         };
 
+        // During WebGL fallback, the canvas exists before the backend can accept state changes.
+        engine._rendererReady = false;
+        assert.throws(() => capture.captureActiveViewportImage({ engine }), { code: 'E_UNAVAILABLE' });
+        assert.equal(renderCalls.length, 0);
+        engine._rendererReady = true;
         const cap = await capture.captureActiveViewportImage({ engine });
         assert.ok(cap?.dataUrl, 'capture must return valid item with dataUrl');
         assert.equal(cap.role, 'viewport');
