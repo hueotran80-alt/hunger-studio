@@ -796,6 +796,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_intake.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_mutation_gate.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else
@@ -814,12 +816,14 @@ if [ "$FAST_MODE" != "1" ]; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track47_scene_intel_browser.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dev || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dev || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dev || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
   node tests/test_dist_production.mjs --build || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dist || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dist || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dist || status=1
 
   echo
   echo "== 68c/68  Track 4.3.1A2 Post-Build dist/, Bundled Worker & Live Chromium UI/BYOK Smoke =="

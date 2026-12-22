@@ -13,6 +13,7 @@ import {
   parseClientErrorMetadata,
 } from './ai-request-policy.js';
 import { buildAnthropicMessagesPayload } from './anthropic-adapter.js';
+import { validateChatMessageImages } from './ai-image-policy.js';
 
 export {
   AI_PROVIDER_CATALOG,
@@ -318,6 +319,10 @@ export function validateAiChatRequest({ body, byokHeaderPresent, byokHeaderRaw, 
 
   if (messagesContainImage(body.messages) && !modelSpec.vision) {
     return { ok: false, status: 400, code: 'E_CAPABILITY_UNSUPPORTED', message: `Model "${modelId}" không hỗ trợ đầu vào hình ảnh.` };
+  }
+  if (provider !== 'anthropic' && Array.isArray(body.messages)) {
+    const imgValidation = validateChatMessageImages(body.messages, { requireSignature: true });
+    if (!imgValidation.ok) return imgValidation;
   }
 
   const maxTemp = provider === 'anthropic' ? 1 : 2;

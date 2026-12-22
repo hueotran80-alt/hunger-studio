@@ -1136,6 +1136,88 @@ def _classify_upstream_http_error(status, body_text="", provider=""):
     return {"status": status, "out_status": 400 if status == 400 else 502, "code": "E_PROVIDER", "category": "upstream_rejected", "can_rotate": False, "retryable_safe": False}
 
 
+_MAX_CHAT_IMAGES_PER_REQUEST = 6
+_MAX_CHAT_IMAGE_RAW_BYTES = 1_500_000
+_STRICT_DATA_IMAGE_URI_RE = re.compile(r"^data:(image/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_IMAGE_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _detect_image_signature(raw_bytes):
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < 4:
+        return None
+    if len(raw_bytes) >= 8 and raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(raw_bytes) >= 3 and raw_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if len(raw_bytes) >= 6 and raw_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+def _validate_chat_image_data_url(raw_url):
+    if not isinstance(raw_url, str):
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "Image URL must be a valid base64 data:image URI.", 400)
+    trimmed = raw_url.strip()
+    if not trimmed or _IMAGE_CTRL_CHAR_RE.search(trimmed):
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "Image URL is empty or contains disallowed control characters.", 400)
+    if trimmed.lower().startswith("data:image/svg+xml"):
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "SVG images (image/svg+xml) are rejected for security.", 400)
+    if not trimmed.lower().startswith("data:image/"):
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "Only base64 data:image/(png|jpeg|webp|gif) URIs are allowed; remote, blob, and file URLs are rejected.", 400)
+    m = _STRICT_DATA_IMAGE_URI_RE.match(trimmed)
+    if not m:
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "Unsupported image format (only base64 PNG, JPEG, WebP, GIF are permitted).", 400)
+    mime = m.group(1).lower()
+    clean_b64 = re.sub(r"\s+", "", m.group(2))
+    if not clean_b64 or len(clean_b64) % 4 != 0:
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "Invalid base64 image payload.", 400)
+    if (len(clean_b64) * 3) // 4 > _MAX_CHAT_IMAGE_RAW_BYTES + 3:
+        raise AgentRequestError("E_IMAGE_TOO_LARGE", "Image exceeds maximum allowed byte size.", 413)
+    try:
+        raw_bytes = base64.b64decode(clean_b64, validate=True)
+        if not raw_bytes or base64.b64encode(raw_bytes).decode("ascii") != clean_b64:
+            raise ValueError("non-canonical base64")
+    except Exception:
+        raise AgentRequestError("E_INVALID_IMAGE_URL", "Image payload is not valid strict base64.", 400) from None
+    if len(raw_bytes) > _MAX_CHAT_IMAGE_RAW_BYTES:
+        raise AgentRequestError("E_IMAGE_TOO_LARGE", "Image exceeds maximum allowed byte size.", 413)
+    detected = _detect_image_signature(raw_bytes)
+    if not detected or detected != mime:
+        raise AgentRequestError("E_INVALID_IMAGE_SIGNATURE", f"Binary image signature does not match declared MIME ({mime}).", 400)
+    return mime, clean_b64, len(raw_bytes)
+
+
+def _validate_chat_message_images(messages):
+    if not isinstance(messages, list):
+        return 0
+    count = 0
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                raise AgentRequestError("E_INVALID_ARG", "Invalid message content part.", 400)
+            if not (part.get("type") == "image_url" or "image_url" in part):
+                continue
+            if part.get("type") != "image_url":
+                raise AgentRequestError("E_INVALID_IMAGE_URL", "Image content part must have type='image_url'.", 400)
+            img = part.get("image_url")
+            if isinstance(img, str):
+                raw_url = img
+            elif isinstance(img, dict):
+                raw_url = img.get("url")
+            else:
+                raise AgentRequestError("E_INVALID_IMAGE_URL", "Malformed image_url part.", 400)
+            count += 1
+            if count > _MAX_CHAT_IMAGES_PER_REQUEST:
+                raise AgentRequestError("E_TOO_MANY_IMAGES", f"Maximum {_MAX_CHAT_IMAGES_PER_REQUEST} images allowed per request.", 400)
+            _validate_chat_image_data_url(raw_url)
+    return count
+
+
 def _messages_contain_image(messages):
     if not isinstance(messages, list):
         return False
@@ -2099,6 +2181,7 @@ def _validated_ai_url(base, provider=""):
 def _build_anthropic_messages_payload(model, messages, temperature, max_tokens, stream=False):
     system_parts = []
     out_messages = []
+    image_count = 0
     for msg in messages:
         role = msg.get("role")
         content = msg.get("content")
@@ -2129,7 +2212,9 @@ def _build_anthropic_messages_payload(model, messages, temperature, max_tokens, 
                     if not isinstance(part.get("text"), str):
                         raise AgentRequestError('E_INVALID_ARG', 'Anthropic text block must be string.', 400)
                     blocks.append({"type": "text", "text": part["text"]})
-                elif part.get("type") == "image_url" or part.get("image_url"):
+                elif "image_url" in part and part.get("type") != "image_url":
+                    raise AgentRequestError('E_INVALID_IMAGE_URL', 'image_url content part must have type="image_url".', 400)
+                elif part.get("type") == "image_url":
                     img = part.get("image_url")
                     raw_url = img if isinstance(img, str) else (img.get("url") if isinstance(img, dict) else "")
                     m = _ANTHROPIC_BASE64_IMAGE_RE.match(str(raw_url or "").strip())
@@ -2138,6 +2223,10 @@ def _build_anthropic_messages_payload(model, messages, temperature, max_tokens, 
                     clean_b64 = re.sub(r"\s+", "", m.group(2))
                     if not clean_b64 or len(clean_b64) % 4 == 1:
                         raise AgentRequestError('E_INVALID_ARG', 'Invalid base64 image payload for Anthropic.', 400)
+                    image_count += 1
+                    if image_count > _MAX_CHAT_IMAGES_PER_REQUEST:
+                        raise AgentRequestError('E_TOO_MANY_IMAGES', f"Maximum {_MAX_CHAT_IMAGES_PER_REQUEST} images allowed per request.", 400)
+                    _validate_chat_image_data_url(raw_url)
                     blocks.append({"type": "image", "source": {"type": "base64", "media_type": m.group(1).lower(), "data": clean_b64}})
                 else:
                     raise AgentRequestError('E_INVALID_ARG', f"Unsupported Anthropic content type '{part.get('type')}'.", 400)
@@ -4251,6 +4340,8 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         messages = _validate_messages(body.get("messages"))
         if _messages_contain_image(messages) and not model_spec.get("vision"):
             raise AgentRequestError('E_CAPABILITY_UNSUPPORTED', f"Model '{model}' does not support image inputs.", 400)
+        if provider != "anthropic":
+            _validate_chat_message_images(messages)
 
         temperature = self._num(body, "temperature", 0.35, 0.0, 2.0)
         if provider == "anthropic":

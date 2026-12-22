@@ -55,7 +55,24 @@ import {
   describeViolations
 } from './copilot-guard.js';
 import { CopilotRuntime } from './copilot-runtime.js';
-import { createImageObject } from '../core/image-objects.js';
+import { createImageObject, loadImageTexture } from '../core/image-objects.js';
+import {
+  ATTACHMENT_ROLES,
+  ATTACHMENT_ROLE_META,
+  MAX_USER_ATTACHMENTS_PER_TURN,
+  TARGET_TURN_IMAGES_BYTES,
+  alignForAttachmentRole,
+  normalizeAttachmentRole,
+  validateChatMessageImages,
+  validateImageDataUrl,
+  validateSerializedChatBody,
+} from './ai-image-policy.js';
+import { createMultimodalIntakeController } from './multimodal-intake.js';
+import {
+  captureActiveViewportImage,
+  extractSceneReferenceImage,
+  listSceneReferencePlanes,
+} from './multimodal-viewport-capture.js';
 import { getSharedVoiceCoordinator, routeVoiceUtterance } from './voice-wake-router.js';
 import { LiveVoiceCoordinator } from './voice/voice-coordinator.js';
 import { createVoiceControlsUI } from './voice/voice-controls.js';
@@ -97,6 +114,28 @@ export class AICopilot {
     this.fileInput = null;
     this.attachmentsTray = null;
     this.attachedImages = [];
+    this._pendingAttachmentCount = 0;
+    this._lastAttachmentError = null;
+    this._lastPlacementError = null;
+    this._lastHeroImages = [];
+    this._lastHeroPrompt = '';
+    this._lastHeroSceneEpoch = null;
+    this._conversationEpoch = 0;
+    this._activeTurnHasImages = false;
+    this._disposed = false;
+    this._intake = createMultimodalIntakeController({
+      maxAttachments: MAX_USER_ATTACHMENTS_PER_TURN,
+      targetBytes: TARGET_TURN_IMAGES_BYTES,
+      onRoleError: (error) => {
+        this._lastAttachmentError = error;
+        if (this.messageList) this._addBotMessage('⚠️ ' + error.message);
+      },
+      onChange: ({ items, pendingCount }) => {
+        this.attachedImages = items;
+        this._pendingAttachmentCount = pendingCount;
+        this._renderAttachmentsTray();
+      },
+    });
     this._lastExecutionError = null;
     this._voicePromptActive = false;
     this.pinnedSkills = new Set();
@@ -751,13 +790,74 @@ export class AICopilot {
 
       .copilot-attachments-tray {
         display: flex;
-        gap: 8px;
-        padding: 6px 12px;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
         background-color: #1a1a1a;
         border-top: 1px solid #333;
-        overflow-x: auto;
+        overflow-y: auto;
+        overflow-x: hidden;
         flex-shrink: 0;
-        max-height: 60px;
+        max-height: 76px;
+      }
+
+      .copilot-tray-budget {
+        font-size: 10px;
+        color: #9ca3af;
+        background: #23272e;
+        border: 1px solid #374151;
+        border-radius: 4px;
+        padding: 2px 6px;
+        white-space: nowrap;
+      }
+
+      .copilot-tray-budget.over-budget {
+        color: #fca5a5;
+        border-color: #991b1b;
+        background: #2b1818;
+      }
+
+      .copilot-thumb-role {
+        background: #1f242c;
+        color: #cbd5e1;
+        border: 1px solid #3f4756;
+        border-radius: 4px;
+        font-size: 10px;
+        padding: 1px 4px;
+        max-width: 108px;
+        cursor: pointer;
+      }
+
+      .copilot-thumb-meta {
+        font-size: 10px;
+        color: #94a3b8;
+        white-space: nowrap;
+      }
+
+      .copilot-sceneref-menu {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 5px 10px;
+        background: #181c22;
+        border-top: 1px solid #334155;
+        font-size: 11px;
+      }
+
+      .copilot-sceneref-option {
+        background: #262f3d;
+        color: #e2e8f0;
+        border: 1px solid #475569;
+        border-radius: 4px;
+        padding: 2px 7px;
+        font-size: 11px;
+        cursor: pointer;
+      }
+
+      .copilot-sceneref-option:hover {
+        border-color: #38bdf8;
+        color: #fff;
       }
 
       .copilot-img-chip {
@@ -1388,11 +1488,14 @@ export class AICopilot {
 
       <!-- Attachments Preview Tray -->
       <div class="copilot-attachments-tray" id="copilot-attachments-tray" style="display:none;"></div>
+      <div class="copilot-sceneref-menu" id="copilot-sceneref-menu" style="display:none;"></div>
 
       <!-- Input Area with Image Upload & Voice Microphone Button -->
       <div class="copilot-input-area" id="copilot-input-area">
         <input type="file" id="copilot-file-input" accept="image/png, image/jpeg, image/webp, image/gif" style="display:none;" multiple>
-        <button class="copilot-img-btn" id="copilot-img-btn" title="Attach Reference / Concept Art / Blueprint (PNG, JPG, WebP) or Drag & Drop / Ctrl+V">🖼️</button>
+        <button class="copilot-img-btn" id="copilot-img-btn" title="Attach Reference / Concept Art / Blueprint (PNG, JPG, WebP, GIF) or Drag &amp; Drop / Ctrl+V">🖼️</button>
+        <button class="copilot-img-btn" id="copilot-viewport-btn" title="Capture current 3D viewport for AI">📷</button>
+        <button class="copilot-img-btn" id="copilot-sceneref-btn" title="Attach Reference Image Plane from 3D scene">📌</button>
         <button class="copilot-mic-btn" id="copilot-mic-btn" title="Voice Input (Web Speech API)">🎙️</button>
         <textarea class="copilot-textarea" id="copilot-input" rows="1" placeholder="Ask AI, attach an image 🖼️, or speak 🎙️..."></textarea>
         <button class="copilot-send-btn" id="copilot-send-btn" title="Send Request">
@@ -1539,6 +1642,9 @@ export class AICopilot {
     this.stopBtn = this.panel.querySelector('#copilot-stop-btn');
     this.micBtn = this.panel.querySelector('#copilot-mic-btn');
     this.imgBtn = this.panel.querySelector('#copilot-img-btn');
+    this.viewportBtn = this.panel.querySelector('#copilot-viewport-btn');
+    this.sceneRefBtn = this.panel.querySelector('#copilot-sceneref-btn');
+    this.sceneRefMenu = this.panel.querySelector('#copilot-sceneref-menu');
     this.fileInput = this.panel.querySelector('#copilot-file-input');
     this.attachmentsTray = this.panel.querySelector('#copilot-attachments-tray');
     this.badge = this.panel.querySelector('#copilot-badge');
@@ -1581,12 +1687,24 @@ export class AICopilot {
       this.imgBtn.addEventListener('click', () => this.fileInput.click());
       this.fileInput.addEventListener('change', (e) => {
         const files = Array.from(e.target.files || []);
-        files.forEach(f => this.addAttachedImage(f));
+        if (files.length > 0) void this.addAttachedImages(files, { source: 'picker' });
         this.fileInput.value = '';
       });
     }
 
-    // Drag and Drop Image Support
+    if (this.viewportBtn) {
+      this.viewportBtn.addEventListener('click', () => {
+        void this.captureViewportAttachment();
+      });
+    }
+
+    if (this.sceneRefBtn) {
+      this.sceneRefBtn.addEventListener('click', () => {
+        void this.openSceneReferencePicker();
+      });
+    }
+
+    // Drag and Drop Image Support (unified intake validates magic bytes & MIME)
     const dropArea = this.panel;
     if (dropArea) {
       ['dragenter', 'dragover'].forEach(eventName => {
@@ -1607,21 +1725,30 @@ export class AICopilot {
 
       dropArea.addEventListener('drop', (e) => {
         const dt = e.dataTransfer;
-        const files = Array.from(dt?.files || []).filter(f => ALLOWED_COPILOT_IMAGE_TYPES.has((f.type || '').toLowerCase()));
-        files.forEach(f => this.addAttachedImage(f));
+        const files = Array.from(dt?.files || []);
+        if (files.length > 0) void this.addAttachedImages(files, { source: 'drop' });
       }, false);
     }
 
     // Clipboard Paste Image Support (Ctrl+V)
     if (this.textarea) {
       this.textarea.addEventListener('paste', (e) => {
-        const items = Array.from(e.clipboardData?.items || []);
-        items.forEach(item => {
-          if (ALLOWED_COPILOT_IMAGE_TYPES.has((item.type || '').toLowerCase())) {
-            const file = item.getAsFile();
-            if (file) this.addAttachedImage(file);
+        const dt = e.clipboardData;
+        const files = [];
+        const items = Array.from(dt?.items || []);
+        for (const item of items) {
+          if (item && item.kind === 'file') {
+            const file = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+            if (file) files.push(file);
           }
-        });
+        }
+        if (files.length === 0 && dt?.files?.length) {
+          files.push(...Array.from(dt.files));
+        }
+        if (files.length > 0) {
+          e.preventDefault();
+          void this.addAttachedImages(files, { source: 'paste' });
+        }
       });
     }
 
@@ -1810,7 +1937,44 @@ export class AICopilot {
   hide() { this.toggleVisibility(false); }
   toggle() { this.toggleVisibility(); }
 
+  _invalidateStaleChatImageControls() {
+    if (!this.messageList?.querySelectorAll) return;
+    this.messageList.querySelectorAll('.copilot-btn-ref-plane').forEach((btn) => {
+      btn.disabled = true;
+      btn.dataset.stale = '1';
+    });
+    this.messageList.querySelectorAll('.copilot-msg-images').forEach((el) => {
+      el.remove?.();
+    });
+  }
+
+  _clearTransientImages() {
+    this._intake?.clear?.();
+    this.attachedImages = [];
+    this._pendingAttachmentCount = 0;
+    this._lastHeroImages = [];
+    this._lastHeroPrompt = '';
+    this._lastHeroSceneEpoch = null;
+    if (this.sceneRefMenu) {
+      this.sceneRefMenu.style.display = 'none';
+      this.sceneRefMenu.innerHTML = '';
+    }
+    this._renderAttachmentsTray();
+  }
+
+  dispose() {
+    this._disposed = true;
+    this._conversationEpoch = (this._conversationEpoch || 0) + 1;
+    this.stopGeneration();
+    this._clearTransientImages();
+    this.voiceCoordinator?.stopPtt?.();
+    this.liveVoiceCoordinator?.endSession?.();
+  }
+
   clearSceneAndContext() {
+    this._conversationEpoch = (this._conversationEpoch || 0) + 1;
+    this._cancelActiveBuildAnimation();
+    if (this._activeTurnHasImages) this.stopGeneration();
     const studioInst = this.studio || (typeof window !== 'undefined' ? window.studio : null);
     if (studioInst && typeof studioInst.clearScene === 'function') {
       studioInst.clearScene();
@@ -1822,14 +1986,19 @@ export class AICopilot {
     this.conversationContext.lastModelGroup = null;
     this.conversationContext.createdObjects = [];
     this.conversationContext.turns = [];
+    this._invalidateStaleChatImageControls();
+    this._clearTransientImages();
     this._updateContextBadge();
     this._addBotMessage('🧹 Đã xóa toàn bộ cảnh 3D và làm mới ngữ cảnh hội thoại.');
   }
 
   clearConversationOnly() {
+    this._conversationEpoch = (this._conversationEpoch || 0) + 1;
+    this._cancelActiveBuildAnimation();
+    if (this._activeTurnHasImages) this.stopGeneration();
     this.conversationContext.turns = [];
-    this.attachedImages = [];
-    this._renderAttachmentsTray();
+    this._invalidateStaleChatImageControls();
+    this._clearTransientImages();
     if (this.messageList) {
       this.messageList.innerHTML = '';
     }
@@ -2271,76 +2440,256 @@ export class AICopilot {
   // MESSAGE STREAM & RENDERING
   // =========================================================================
 
-  addAttachedImage(file) {
-    if (!file || !ALLOWED_COPILOT_IMAGE_TYPES.has((file.type || '').toLowerCase())) return;
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const dataUrl = String(e.target?.result || '');
-      if (!SAFE_DATA_IMAGE_RE.test(dataUrl)) return;
-      const imgObj = {
-        id: 'img_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6),
-        name: file.name || 'image.png',
-        type: file.type || 'image/png',
-        size: file.size || 0,
-        dataUrl: dataUrl
-      };
-      this.attachedImages.push(imgObj);
+  async addAttachedImages(files, options = {}) {
+    const list = Array.from(files || []).filter(Boolean);
+    if (list.length === 0) return { added: [], errors: [] };
+    this._lastAttachmentError = null;
+    const res = await this._intake.enqueueFiles(list, options);
+    if (res.errors.length > 0) {
+      const firstErr = res.errors[0];
+      this._lastAttachmentError = firstErr;
+      if (this.messageList) {
+        this._addBotMessage(`⚠️ Không thể đính kèm ảnh (${this._escapeHTML(firstErr.name || 'file')}): ${firstErr.message}`);
+      }
+    }
+    if (res.added.length > 0 && this.textarea) this.textarea.focus();
+    return res;
+  }
+
+  async addAttachedImage(file, options = {}) {
+    if (!file) return null;
+    const res = await this.addAttachedImages([file], options);
+    return res.added[0] || null;
+  }
+
+  async captureViewportAttachment(options = {}) {
+    this._lastAttachmentError = null;
+    const eng = options.engine || (typeof window !== 'undefined' ? window.engine : null);
+    const added = await this._intake.enqueue((budget) => captureActiveViewportImage({
+      engine: eng,
+      cameraManager: options.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null),
+      maxDim: options.maxDimension || 1280,
+      maxDataUrlBytes: budget.maxDataUrlBytes,
+    }));
+    if (!added.ok) {
+      if (added.cancelled) return added;
+      this._lastAttachmentError = added;
+      if (this.messageList) this._addBotMessage(`⚠️ Không thể chụp viewport 3D: ${added.message}`);
+      return added;
+    }
+    if (this.textarea) this.textarea.focus();
+    return { ok: true, item: added.item };
+  }
+
+  async openSceneReferencePicker(options = {}) {
+    const sm = options.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    const planes = listSceneReferencePlanes(sm);
+    if (planes.length === 0) {
+      const err = { ok: false, code: 'E_NOT_FOUND', message: 'Không có Reference Image Plane nào trong cảnh 3D.' };
+      this._lastAttachmentError = err;
+      if (this.messageList) this._addBotMessage(`ℹ️ ${err.message}`);
+      return err;
+    }
+    if (options.planeId || planes.length === 1 || !this.sceneRefMenu) {
+      const target = options.planeId
+        ? planes.find((p) => p.id === options.planeId || p.name === options.planeId)
+        : planes[0];
+      if (!target) {
+        return { ok: false, code: 'E_NOT_FOUND', message: `Không tìm thấy Reference Plane "${options.planeId}".` };
+      }
+      return this.attachSceneReferencePlane(target.mesh, options);
+    }
+    if (this.sceneRefMenu.style.display === 'flex') {
+      this.sceneRefMenu.style.display = 'none';
+      this.sceneRefMenu.innerHTML = '';
+      return { ok: true, closed: true };
+    }
+    this.sceneRefMenu.style.display = 'flex';
+    this.sceneRefMenu.innerHTML = planes.map((p) => `
+      <button class="copilot-sceneref-option" data-plane-id="${this._escapeHTML(p.id)}" title="${this._escapeHTML(p.align)}">
+        📌 ${this._escapeHTML(p.name)} (${this._escapeHTML(p.align)})
+      </button>
+    `).join('');
+    this.sceneRefMenu.querySelectorAll('.copilot-sceneref-option').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.getAttribute('data-plane-id');
+        const found = planes.find((p) => p.id === pid);
+        this.sceneRefMenu.style.display = 'none';
+        this.sceneRefMenu.innerHTML = '';
+        if (found) void this.attachSceneReferencePlane(found.mesh);
+      });
+    });
+    return { ok: true, planes: planes.map(({ id, name, align, mode }) => ({ id, name, align, mode })) };
+  }
+
+  async attachSceneReferencePlane(mesh, options = {}) {
+    this._lastAttachmentError = null;
+    const added = await this._intake.enqueue((budget) => extractSceneReferenceImage(mesh, {
+      ...options,
+      maxDataUrlBytes: budget.maxDataUrlBytes,
+    }));
+    if (!added.ok) {
+      if (added.cancelled) return added;
+      this._lastAttachmentError = added;
+      if (this.messageList) this._addBotMessage(`⚠️ Không thể lấy ảnh tham chiếu từ scene: ${added.message}`);
+      return added;
+    }
+    if (this.textarea) this.textarea.focus();
+    return { ok: true, item: added.item };
+  }
+
+  setAttachmentRole(id, role) {
+    const normalized = normalizeAttachmentRole(role);
+    if (this._intake?.setRole?.(id, normalized)) return true;
+    const found = (this.attachedImages || []).find((item) => item.id === id);
+    if (!found) return false;
+    found.role = normalized;
+    this._renderAttachmentsTray();
+    return true;
+  }
+
+  removeAttachedImage(id) {
+    if (this._intake?.remove?.(id)) return true;
+    const before = (this.attachedImages || []).length;
+    this.attachedImages = (this.attachedImages || []).filter((item) => item.id !== id);
+    if (this.attachedImages.length !== before) {
       this._renderAttachmentsTray();
-      if (this.textarea) this.textarea.focus();
-    };
-    reader.readAsDataURL(file);
+      return true;
+    }
+    return false;
   }
 
   _renderAttachmentsTray() {
     if (!this.attachmentsTray) return;
-    if (this.attachedImages.length === 0) {
+    const items = Array.isArray(this.attachedImages) ? this.attachedImages : [];
+    const pending = this._pendingAttachmentCount || 0;
+    if (items.length === 0 && pending === 0) {
       this.attachmentsTray.style.display = 'none';
       this.attachmentsTray.innerHTML = '';
       return;
     }
 
+    const totalBytes = items.reduce((sum, img) => sum + (Number(img.dataUrlBytes || img.size || img.byteLength) || 0), 0);
+    const totalKb = Math.round(totalBytes / 1024);
+    const targetMb = (TARGET_TURN_IMAGES_BYTES / (1024 * 1024)).toFixed(2);
+    const overBudget = totalBytes > TARGET_TURN_IMAGES_BYTES;
+    const budgetHtml = `
+      <span class="copilot-tray-budget${overBudget ? ' over-budget' : ''}" id="copilot-tray-budget">
+        ${items.length}/${MAX_USER_ATTACHMENTS_PER_TURN} ảnh · ${totalKb} KB / ${targetMb} MB${pending > 0 ? ` · ⏳ +${pending}` : ''}
+      </span>
+    `;
+
     this.attachmentsTray.style.display = 'flex';
-    this.attachmentsTray.innerHTML = this.attachedImages.map(img => {
-      const safeName = this._escapeHTML(img.name);
+    this.attachmentsTray.innerHTML = budgetHtml + items.map((img) => {
+      const safeName = this._escapeHTML(img.name || 'image.png');
+      const safeId = this._escapeHTML(img.id);
       const safeSrc = SAFE_DATA_IMAGE_RE.test(String(img.dataUrl || '')) ? img.dataUrl : '';
+      const role = normalizeAttachmentRole(img.role);
+      const dimText = img.width && img.height ? `${img.width}×${img.height}` : '';
+      const wireBytes = Number(img.dataUrlBytes || img.size || img.byteLength);
+      const kbText = Number.isFinite(wireBytes) && wireBytes > 0 ? `${Math.max(1, Math.round(wireBytes / 1024))}KB` : '';
+      const metaText = [dimText, kbText].filter(Boolean).join(' · ');
+      const optionsHtml = ATTACHMENT_ROLES.map((r) => {
+        const meta = ATTACHMENT_ROLE_META[r];
+        const sel = r === role ? ' selected' : '';
+        return `<option value="${r}"${sel}>${this._escapeHTML(meta?.label || r)}</option>`;
+      }).join('');
       return `
-      <div class="copilot-img-chip" data-id="${this._escapeHTML(img.id)}">
+      <div class="copilot-img-chip" data-id="${safeId}" data-role="${this._escapeHTML(role)}">
         ${safeSrc ? `<img src="${safeSrc}" class="copilot-thumb-img" alt="${safeName}" />` : ''}
         <span class="copilot-thumb-name" title="${safeName}">${safeName}</span>
-        <button class="copilot-thumb-remove" data-id="${this._escapeHTML(img.id)}" title="Remove attached image">✕</button>
+        ${metaText ? `<span class="copilot-thumb-meta">${this._escapeHTML(metaText)}</span>` : ''}
+        <select class="copilot-thumb-role" data-id="${safeId}" title="Visual input role">${optionsHtml}</select>
+        <button class="copilot-thumb-remove" data-id="${safeId}" title="Remove attached image">✕</button>
       </div>
     `;
     }).join('');
 
-    this.attachmentsTray.querySelectorAll('.copilot-thumb-remove').forEach(btn => {
+    this.attachmentsTray.querySelectorAll('.copilot-thumb-role').forEach((sel) => {
+      sel.addEventListener('change', (e) => {
+        const id = e.currentTarget.getAttribute('data-id');
+        this.setAttachmentRole(id, e.currentTarget.value);
+      });
+    });
+
+    this.attachmentsTray.querySelectorAll('.copilot-thumb-remove').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         const id = e.currentTarget.getAttribute('data-id');
-        this.attachedImages = this.attachedImages.filter(item => item.id !== id);
-        this._renderAttachmentsTray();
+        this.removeAttachedImage(id);
       });
     });
   }
 
-  async placeImageAsReferencePlane(dataUrl, width = 4) {
-    if (typeof window === 'undefined') return null;
-    const scene = window.scene || (window.engine ? window.engine.scene : null);
+  async placeImageAsReferencePlane(dataUrl, width = 4, options = {}) {
+    this._lastPlacementError = null;
+    if (typeof window === 'undefined' && !options.scene && !options.sceneManager) return null;
+    const policy = resolveCopilotExecutionPolicy(this);
+    if (policy.readOnly) {
+      this._lastPlacementError = {
+        code: 'E_PERMISSION',
+        message: 'Chế độ chỉ đọc (autoRunCode=false): không được phép chèn Reference Image Plane vào cảnh 3D.',
+      };
+      if (this.messageList) this._addBotMessage(`🔒 ${this._lastPlacementError.message}`);
+      return null;
+    }
+    const imgCheck = validateImageDataUrl(dataUrl, { requireSignature: true });
+    if (!imgCheck.ok) {
+      this._lastPlacementError = { code: imgCheck.code, message: imgCheck.message };
+      if (this.messageList) this._addBotMessage(`⚠️ Không thể đặt ảnh tham chiếu: ${imgCheck.message}`);
+      return null;
+    }
+
+    const sm = options.sceneManager || (typeof window !== 'undefined' ? window.sceneManager : null);
+    const scene = options.scene || sm?.scene || (typeof window !== 'undefined' ? (window.scene || window.engine?.scene) : null);
     if (!scene) return null;
 
+    const align = options.align || alignForAttachmentRole(options.role);
+    const startEpoch = sm?._sceneEpoch ?? 0;
+    const startConvEpoch = this._conversationEpoch || 0;
+
     try {
-      const mesh = await createImageObject({
+      const loaded = await loadImageTexture({
         src: dataUrl,
-        width,
-        mode: 'reference',
-        opacity: 0.88,
-        align: 'view',
-        camera: window.engine?.camera || null,
-        sceneManager: window.sceneManager || null,
-        scene,
+        pixelWidth: options.widthPx || null,
+        pixelHeight: options.heightPx || null,
       });
-      this._addBotMessage(`📌 Placed image into 3D Viewport as a **Reference Image Plane** (\`${mesh.name}\`). Use Move (G), Rotate (R), Scale (S), or the Inspector Image Properties panel to adjust!`);
+
+      const currentPolicy = resolveCopilotExecutionPolicy(this);
+      const epochChanged = (sm?._sceneEpoch ?? 0) !== startEpoch || (this._conversationEpoch || 0) !== startConvEpoch;
+      if (this._disposed || options.signal?.aborted || currentPolicy.readOnly || epochChanged) {
+        try { loaded.texture?.dispose?.(); } catch (_) {}
+        this._lastPlacementError = {
+          code: currentPolicy.readOnly ? 'E_PERMISSION' : 'E_CANCELLED',
+          message: currentPolicy.readOnly
+            ? 'Đã hủy chèn Reference Image Plane vì Copilot chuyển sang chế độ chỉ đọc.'
+            : 'Đã hủy chèn Reference Image Plane vì cảnh 3D đã thay đổi trong lúc tải ảnh.',
+        };
+        return null;
+      }
+
+      const mesh = await createImageObject({
+        texture: loaded.texture,
+        src: dataUrl,
+        pixelWidth: loaded.pixelWidth,
+        pixelHeight: loaded.pixelHeight,
+        name: options.name || null,
+        width,
+        mode: options.mode || 'reference',
+        opacity: options.opacity ?? 0.88,
+        align,
+        camera: options.camera || (typeof window !== 'undefined' ? window.engine?.camera : null) || null,
+        sceneManager: sm,
+        scene,
+        recordHistory: true,
+        selectAfter: options.selectAfter ?? true,
+      });
+      if (this.messageList) {
+        this._addBotMessage(`📌 Placed image into 3D Viewport as a **Reference Image Plane** (\`${mesh.name}\`, align: \`${align}\`). Use Move (G), Rotate (R), Scale (S), or the Inspector Image Properties panel to adjust!`);
+      }
       return mesh;
     } catch (err) {
-      this._addBotMessage(`⚠️ Could not place reference image: ${err.message}`);
+      this._lastPlacementError = { code: 'E_INTERNAL', message: err?.message || String(err) };
+      if (this.messageList) this._addBotMessage(`⚠️ Could not place reference image: ${err.message}`);
       return null;
     }
   }
@@ -2369,19 +2718,27 @@ export class AICopilot {
       </div>
     `;
 
-    // Bind reference plane buttons in user message
+    // Bind reference plane buttons in user message (scoped to current conversation epoch)
+    const msgConvEpoch = this._conversationEpoch || 0;
     msg.querySelectorAll('.copilot-btn-ref-plane').forEach(btn => {
       btn.addEventListener('click', (e) => {
+        if (e.currentTarget.disabled || (this._conversationEpoch || 0) !== msgConvEpoch) return;
         const id = e.currentTarget.getAttribute('data-src');
         const targetImg = attachedImages.find(i => i.id === id);
         if (targetImg) {
-          this.placeImageAsReferencePlane(targetImg.dataUrl);
+          void this.placeImageAsReferencePlane(targetImg.dataUrl, 4, {
+            role: targetImg.role,
+            name: targetImg.name ? `Ref_${String(targetImg.name).replace(/\.[^.]+$/, '')}` : null,
+            widthPx: targetImg.width || null,
+            heightPx: targetImg.height || null,
+          });
         }
       });
     });
 
     this.messageList.appendChild(msg);
     this._scrollToBottom();
+    return msg;
   }
 
   _addBotMessage(text, code = null) {
@@ -2762,15 +3119,11 @@ export class AICopilot {
 
     const promptText = rawPrompt || (currentImages.length > 0 ? "Build a 3D model matching this attached reference image." : "");
 
-    this.textarea.value = '';
-    this.textarea.style.height = 'auto';
-    this.attachedImages = [];
-    this._renderAttachmentsTray();
-
-    this._addUserMessage(promptText, currentImages);
-
     // 0. Lệnh nội bộ `/skill [list|auto|<id>]` để xem/ghim nhanh kỹ năng Copilot (0 tốn token)
     if (currentImages.length === 0 && /^\/skills?(?:\s|$)/i.test(promptText)) {
+      this.textarea.value = '';
+      this.textarea.style.height = 'auto';
+      this._addUserMessage(promptText, []);
       const arg = promptText.replace(/^\/skills?\s*/i, '').trim();
       if (!arg || /^list$/i.test(arg)) {
         const pinnedList = [...this.pinnedSkills];
@@ -2807,6 +3160,9 @@ export class AICopilot {
     if (currentImages.length === 0) {
       const wakeDecision = routeVoiceUtterance(promptText, { requireWakeWord: true });
       if (wakeDecision.target === 'copilot' && wakeDecision.wakeOnly) {
+        this.textarea.value = '';
+        this.textarea.style.height = 'auto';
+        this._addUserMessage(promptText, []);
         this._addBotMessage('👋 **Copilot đây!** Hãy gõ hoặc nói yêu cầu dựng hình 3D của bạn.');
         this._turnController.finishTurn(turn);
         return { ok: true, explanation: 'Copilot ready', code: null };
@@ -2819,27 +3175,51 @@ export class AICopilot {
       return (d.target === 'copilot' && d.query) ? d.query : promptText;
     })();
 
-    const turnsRef = this.conversationContext.turns;
-    const pendingTurn = createPendingUserTurn(effectivePrompt);
-    this._lastExecutionError = null;
-
-    this.isGenerating = true;
-    this._userAborted = false;
-    this._activeAbortController = turn.abortController;
-    this._activeTurnPlan = null;
-    this.sendBtn.disabled = true;
-    if (this.stopBtn) this.stopBtn.hidden = false;
-
+    // Pre-network validation BEFORE clearing draft prompt or attached images.
     this._normalizeProviderAndModels();
     let turnPlan;
     try {
+      if ((this._pendingAttachmentCount || 0) > 0) {
+        throw Object.assign(
+          new Error('Ảnh đính kèm đang được xử lý, vui lòng chờ giây lát rồi gửi lại.'),
+          { code: 'E_ATTACHMENTS_PENDING', category: 'validation', retryableSafe: false },
+        );
+      }
       turnPlan = this._createTurnExecutionPlan(currentImages);
+      const previewMessages = this._buildOpenAIMessages(effectivePrompt, currentImages);
+      const imgCheck = validateChatMessageImages(previewMessages, { requireSignature: true });
+      if (!imgCheck.ok) {
+        throw Object.assign(new Error(imgCheck.message), {
+          code: imgCheck.code,
+          status: imgCheck.status,
+          category: 'validation',
+          retryableSafe: false,
+        });
+      }
+      const previewBody = JSON.stringify({
+        provider: turnPlan.provider,
+        model: turnPlan.model,
+        authMode: turnPlan.authMode,
+        messages: previewMessages,
+        temperature: 0.35,
+        max_tokens: 12288,
+        stream: true,
+      });
+      const bodyCheck = validateSerializedChatBody(previewBody);
+      if (!bodyCheck.ok) {
+        throw Object.assign(new Error(bodyCheck.message), {
+          code: bodyCheck.code,
+          status: bodyCheck.status,
+          category: 'validation',
+          retryableSafe: false,
+        });
+      }
     } catch (planErr) {
       if (this._turnController.finishTurn(turn)) {
         this._activeAbortController = null;
         this._activeTurnPlan = null;
         this.isGenerating = false;
-        this.sendBtn.disabled = false;
+        if (this.sendBtn) this.sendBtn.disabled = false;
         if (this.stopBtn) this.stopBtn.hidden = true;
       }
       const cleanErr = redactSecrets(planErr?.message || 'Cấu hình AI không hợp lệ.');
@@ -2850,12 +3230,35 @@ export class AICopilot {
         ok: false,
         error: cleanErr,
         code: planErr?.code || 'E_INVALID_ARG',
+        draftPreserved: true,
         explanation: null,
         codeBlock: null,
         executed: false,
         executionStatus: 'failed',
       };
     }
+
+    // Only clear draft & attachments after pre-network validation succeeds.
+    this.textarea.value = '';
+    this.textarea.style.height = 'auto';
+    this._intake?.clear?.();
+    this.attachedImages = [];
+    this._renderAttachmentsTray();
+    const userMsgEl = this._addUserMessage(promptText, currentImages);
+
+    const turnsRef = this.conversationContext.turns;
+    const startConvEpoch = this._conversationEpoch || 0;
+    const isContextCurrent = () => (this._conversationEpoch || 0) === startConvEpoch && this.conversationContext.turns === turnsRef;
+    const pendingTurn = createPendingUserTurn(effectivePrompt);
+    this._lastExecutionError = null;
+
+    this.isGenerating = true;
+    this._activeTurnHasImages = currentImages.length > 0;
+    this._userAborted = false;
+    this._activeAbortController = turn.abortController;
+    this._activeTurnPlan = null;
+    this.sendBtn.disabled = true;
+    if (this.stopBtn) this.stopBtn.hidden = false;
     turnPlan.turn = turn;
     turnPlan.signal = turn.signal;
     turn.setTurnPlan(turnPlan);
@@ -2885,7 +3288,7 @@ export class AICopilot {
       // If user explicitly asked to build/modify/clear 3D objects and LLM answered only prose with 0 code & 0 tool calls, ask once for executable code.
       const asksSceneMutation = /(tạo|thêm|dựng|vẽ|xây|xóa|xoá|dọn|clear|đổi\s*màu|di\s*chuyển|xoay|scale|create|build|add|delete|remove|clear)/i.test(effectivePrompt)
         && !/^(?:trong\s+scene|có\s+những|liệt\s+kê|đọc\s+scene|kiểm\s+tra|what|list|hướng\s+dẫn|tại\s+sao|là\s+gì)/i.test(effectivePrompt.trim());
-      if (result && !result.code && !(result._toolCallsCount > 0) && asksSceneMutation && currentImages.length === 0) {
+      if (result && !result.code && !(result._toolCallsCount > 0) && asksSceneMutation && currentImages.length === 0 && isContextCurrent()) {
         this._updateThinkingStep(`🔁 Yêu cầu dựng/sửa 3D chưa có khối mã thực thi — đang yêu cầu AI trả về code chuẩn \`studio\`...`, 48);
         const fixPrompt =
           `Yêu cầu người dùng: "${effectivePrompt}"\n` +
@@ -2904,6 +3307,10 @@ export class AICopilot {
       this._updateThinkingStep(`🧠 <b>Step 2/4</b>: Đã nhận phản hồi! Đang trích xuất mã Three.js DSL...`, 65);
 
       if (result && result.code) {
+        if (!isContextCurrent()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn();
+        }
         this._updateThinkingStep(`⚡ <b>Step 3/4</b>: Đang biên dịch & dựng hình 3D trong Viewport...`, 85);
 
         let finalCode = result.code;
@@ -2996,9 +3403,10 @@ export class AICopilot {
           }
 
           // Auto-fit 4K shadow frustum for hero builds so architectural/medium scenes never suffer clipped shadows
-          if (executed && turn.isActive() && typeof window !== 'undefined') {
+          if (executed && turn.isActive() && isContextCurrent() && typeof window !== 'undefined') {
             this._lastHeroPrompt = effectivePrompt;
             this._lastHeroImages = currentImages;
+            this._lastHeroSceneEpoch = window.sceneManager?._sceneEpoch ?? 0;
             try {
               const diagSnap = this._computeSceneDiagnostics();
               if (diagSnap && diagSnap.diag > 6 && typeof window.engine?.fitShadowFrustumToScene === 'function') {
@@ -3189,6 +3597,20 @@ export class AICopilot {
         }
       }
 
+      // Restore draft & attachments if a pre-network validation error occurred after clearing (e.g., bridged tool protocol pushed JSON > 2 MiB)
+      const isPreNetworkValidationErr = !turnPlan?.streamStarted
+        && !turnPlan?.toolDispatched
+        && ['E_PAYLOAD_TOO_LARGE', 'E_INVALID_IMAGE_URL', 'E_INVALID_IMAGE_SIGNATURE', 'E_IMAGE_TOO_LARGE', 'E_TOO_MANY_IMAGES', 'E_CAPABILITY_UNSUPPORTED'].includes(err?.code);
+      let draftPreserved = false;
+      if (isPreNetworkValidationErr && isContextCurrent()) {
+        if (this.textarea && !this.textarea.value) this.textarea.value = rawPrompt;
+        if (currentImages.length > 0 && this.attachedImages.length === 0) {
+          this._intake?.setItems?.(currentImages);
+        }
+        try { userMsgEl?.remove?.(); } catch (_) {}
+        draftPreserved = true;
+      }
+
       this._hideThinking();
       const safeErrMsg = redactSecrets(err?.message || 'Lỗi kết nối máy chủ AI');
       console.error('[AICopilot Error]', safeErrMsg);
@@ -3199,6 +3621,8 @@ export class AICopilot {
       return {
         ok: false,
         error: redactSecrets(this._lastExecutionError?.message || safeErrMsg || 'AI request failed'),
+        ...(err?.code ? { errorCode: err.code } : {}),
+        ...(draftPreserved ? { draftPreserved: true } : {}),
         explanation: null,
         code: null,
         executed: false,
@@ -3214,12 +3638,17 @@ export class AICopilot {
         if (this.stopBtn) this.stopBtn.hidden = true;
         this.textarea.focus();
       }
+      if (!this.isGenerating) this._activeTurnHasImages = false;
     }
   }
 
   _shouldRunAutoVisualCritique(promptText = '', code = '', images = []) {
     if (this.settings.visualCritique === false) return false;
     if (typeof window === 'undefined' || !window.engine?.renderer?.domElement) return false;
+    if (resolveCopilotExecutionPolicy(this).readOnly) return false;
+    const activeProvider = normalizeClientProvider(this.settings.provider, this.serverCapabilities);
+    const activeModel = this._modelForProvider(activeProvider);
+    if (!modelSupportsVision(activeProvider, activeModel, this._serverCustomModels)) return false;
     if (!code || /studio\.tutor\.(?:guideSteps|command)/i.test(code)) return false;
     const stripped = String(code).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '').trim();
     if (/^studio\.clearScene\s*\(\s*\)\s*;?$/i.test(stripped)) return false;
@@ -3376,8 +3805,12 @@ export class AICopilot {
       plan.turn = activeTurn;
       plan.signal = activeTurn.signal;
     }
+    // Text-only builds become image turns when automatic QA submits the viewport.
+    const visionEpoch = this._conversationEpoch;
+    if (activeTurn) this._activeTurnHasImages = true;
     const upgraded = await this._callWithFailover(plan.provider, critiquePrompt, visionImages, null, plan);
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
+    if (visionEpoch !== this._conversationEpoch) return { ok: false, aborted: true, reason: 'Context cleared' };
     if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
     const ok = await this.executeGeneratedCode(upgraded.code, { turn: activeTurn, skipHumanAnimation: true });
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
@@ -3397,6 +3830,7 @@ export class AICopilot {
     const turn = this._turnController.beginTurn();
     if (!turn) return;
     this.isGenerating = true;
+    this._activeTurnHasImages = true;
     this._userAborted = false;
     this._activeAbortController = turn.abortController;
     this._activeTurnPlan = null;
@@ -3404,7 +3838,9 @@ export class AICopilot {
     if (this.stopBtn) this.stopBtn.hidden = false;
     this._showThinking('🔍 <b>Vision Refine</b>: Đang chụp ảnh 3D hiện tại & gửi cho AI thẩm định nâng cấp chi tiết...');
     try {
-      const refImages = this._lastHeroImages || [];
+      const curEpoch = typeof window !== 'undefined' ? (window.sceneManager?._sceneEpoch ?? 0) : 0;
+      const heroFresh = this._lastHeroSceneEpoch === null || this._lastHeroSceneEpoch === undefined || this._lastHeroSceneEpoch === curEpoch;
+      const refImages = heroFresh && Array.isArray(this._lastHeroImages) ? this._lastHeroImages : [];
       const turnPlan = this._createTurnExecutionPlan(refImages);
       turnPlan.turn = turn;
       turnPlan.signal = turn.signal;
@@ -3439,6 +3875,7 @@ export class AICopilot {
         if (this.sendBtn) this.sendBtn.disabled = false;
         if (this.stopBtn) this.stopBtn.hidden = true;
       }
+      if (!this.isGenerating) this._activeTurnHasImages = false;
     }
   }
 
@@ -3460,6 +3897,7 @@ export class AICopilot {
     const fallbackAbort = (capturedAbort && capturedAbort !== prev?.abortController) ? capturedAbort : null;
 
     this._userAborted = true;
+    this._activeTurnHasImages = false;
     this._cancelActiveBuildAnimation();
     if (this._activeAbortController === capturedAbort) this._activeAbortController = null;
     if (this._activeTurnPlan === capturedPlan) this._activeTurnPlan = null;
@@ -4230,6 +4668,9 @@ ${skillsSection}
     this._byokProviderVersions.openai = (this._byokProviderVersions.openai || 0) + 1;
     this._byokProviderVersions.anthropic = (this._byokProviderVersions.anthropic || 0) + 1;
     this._byokMemCache?.clear?.();
+    this._lastHeroImages = [];
+    this._lastHeroPrompt = '';
+    this._lastHeroSceneEpoch = null;
     try {
       if (typeof sessionStorage !== 'undefined') {
         const toRemove = [];
@@ -4359,15 +4800,34 @@ ${skillsSection}
     let activeSecrets = [];
     let url = turnPlan.trustedUrl;
     try {
+      const messages = this._buildOpenAIMessages(userPrompt, images);
+      const imgCheck = validateChatMessageImages(messages, { requireSignature: true });
+      if (!imgCheck.ok) {
+        throw Object.assign(new Error(imgCheck.message), {
+          code: imgCheck.code,
+          status: imgCheck.status,
+          category: 'validation',
+          retryableSafe: false,
+        });
+      }
       const bodyJson = JSON.stringify({
         provider: effectiveProvider,
         model: usedModel,
         authMode,
-        messages: this._buildOpenAIMessages(userPrompt, images),
+        messages,
         temperature: 0.35,
         max_tokens: 12288,
         stream: true,
       });
+      const bodyCheck = validateSerializedChatBody(bodyJson);
+      if (!bodyCheck.ok) {
+        throw Object.assign(new Error(bodyCheck.message), {
+          code: bodyCheck.code,
+          status: bodyCheck.status,
+          category: 'validation',
+          retryableSafe: false,
+        });
+      }
       const executed = await executeAuthorizedAiFetch({
         turnPlan,
         copilot: this,

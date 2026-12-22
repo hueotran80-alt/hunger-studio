@@ -135,19 +135,26 @@ class ObjectHistoryCommand extends Command {
 }
 
 export class AddObjectCommand extends ObjectHistoryCommand {
-  constructor(sceneManager, object, parent = null) {
+  constructor(sceneManager, object, parent = null, selectAfter = false) {
     super(`Add ${object.name || 'Object'}`);
     this.sceneManager = sceneManager;
     this.object = object;
     this.parent = parent;
+    this.selectAfter = Boolean(selectAfter);
+    this.prevSelectedList = this.selectAfter ? [...sceneManager.selectedObjects] : [];
+    this.prevActive = this.selectAfter ? sceneManager.activeObject : null;
   }
 
   execute() {
-    this.sceneManager.addObject(this.object, this.parent, false, false);
+    this.sceneManager.addObject(this.object, this.parent, this.selectAfter, false);
   }
 
   undo() {
     this.sceneManager.removeObject(this.object, false, false);
+    if (this.selectAfter) {
+      const alive = this.prevSelectedList.filter(o => this.sceneManager.objects.get(o.userData.id) === o);
+      this.sceneManager.setSelection(alive, this.prevActive);
+    }
   }
 }
 
@@ -511,9 +518,10 @@ export class SceneManager extends EventEmitter {
    * @param {THREE.Object3D} [parent]
    * @param {boolean} [selectAfter=true]
    * @param {boolean} [recordHistory=true]
+   * @param {{restoreSelection?: boolean}} [options] Include the selection change in Undo/Redo.
    * @returns {THREE.Object3D}
    */
-  addObject(object, parent = null, selectAfter = true, recordHistory = true) {
+  addObject(object, parent = null, selectAfter = true, recordHistory = true, { restoreSelection = false } = {}) {
     if (!object) return null;
 
     // Ensure unique ID & name
@@ -557,7 +565,7 @@ export class SceneManager extends EventEmitter {
 
     // Record history
     if (recordHistory) {
-      this.executeCommand(new AddObjectCommand(this, object, targetParent));
+      this.executeCommand(new AddObjectCommand(this, object, targetParent, selectAfter && restoreSelection));
     }
 
     this.collectionManager?.ensureObjectTracked(object);

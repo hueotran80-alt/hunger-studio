@@ -12,6 +12,10 @@ import {
   redactSecrets,
   resolveTrustedAiApiUrl,
 } from './provider-config.js';
+import {
+  validateChatMessageImages,
+  validateSerializedChatBody,
+} from './ai-image-policy.js';
 import { parseOpenAiSseStream } from './sse-stream-parser.js';
 
 export function validateNonStreamJsonResponse(data) {
@@ -116,6 +120,20 @@ export function createBridgeStreamTransport(copilot, options = {}) {
       };
       if (wantStream) reqBody.stream = true;
 
+      const imgValidation = validateChatMessageImages(messages, { requireSignature: true });
+      if (!imgValidation.ok) {
+        throw Object.assign(new Error(imgValidation.message), {
+          code: imgValidation.code, status: imgValidation.status, category: 'validation', retryableSafe: false,
+        });
+      }
+      const bodyJson = JSON.stringify(reqBody);
+      const sizeCheck = validateSerializedChatBody(bodyJson);
+      if (!sizeCheck.ok) {
+        throw Object.assign(new Error(sizeCheck.message), {
+          code: sizeCheck.code, status: sizeCheck.status, category: 'validation', retryableSafe: false,
+        });
+      }
+
       const activeSignal = controller ? controller.signal : parentSignal;
       const executed = await executeAuthorizedAiFetch({
         turnPlan: plan,
@@ -123,7 +141,7 @@ export function createBridgeStreamTransport(copilot, options = {}) {
         cloudClient,
         location: loc,
         signal: activeSignal,
-        body: JSON.stringify(reqBody),
+        body: bodyJson,
       });
       url = executed.url;
       activeSecrets = executed.activeSecrets;
