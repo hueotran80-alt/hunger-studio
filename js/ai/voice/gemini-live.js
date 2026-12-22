@@ -10,12 +10,18 @@
  *  - Zero fake silent PCM keepalives; strict socket-generation isolation so stale callbacks are dropped.
  */
 
+import { validateVoiceShareImage } from '../ai-image-policy.js';
 import { AI_PROVIDER_CATALOG } from '../provider-config.js';
 import { decodeBase64ToBytes, encodeBytesToBase64 } from './audio-io.js';
 import { redactSecrets } from '../secret-stream-redactor.js';
 
 const DEFAULT_MAX_RECONNECTS = 2;
 const DEFAULT_SETUP_TIMEOUT_MS = 12000;
+const AUDIO_BACKPRESSURE_LIMIT = 48 * 1024;
+const PRE_IMAGE_BACKPRESSURE_LIMIT = 32 * 1024;
+const MAX_MEDIA_DRAIN_WINDOW_MS = 2000;
+const MAX_MEDIA_DRAIN_ALLOWANCE_BYTES = 524_288;
+const WIRE_UTF8_ENCODER = new TextEncoder();
 
 function parseDurationMs(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, raw * 1000);
@@ -55,6 +61,7 @@ export class GeminiLiveClient {
     this._wsFactory = options.wsFactory || ((url) => new globalThis.WebSocket(url));
     this._maxReconnects = Number.isInteger(options.maxReconnects) ? Math.max(0, options.maxReconnects) : DEFAULT_MAX_RECONNECTS;
     this._setupTimeoutMs = Number.isFinite(options.setupTimeoutMs) ? Math.max(200, options.setupTimeoutMs) : DEFAULT_SETUP_TIMEOUT_MS;
+    this._now = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
     this._handlers = options.handlers || {};
 
     this._ws = null;
@@ -71,10 +78,13 @@ export class GeminiLiveClient {
     this._audioStreamOpen = false;
     this._outputRateHz = 24000;
     this._cancelSetup = null;
+    this._mediaDrainBytes = 0;
+    this._mediaDrainUntil = 0;
   }
 
   get isReady() { return Boolean(this._ws && this._setupReady && this._ws.readyState === 1); }
   get isOpen() { return Boolean(this._ws && (this._ws.readyState === 0 || this._ws.readyState === 1)); }
+  get socketGeneration() { return this._socketGen; }
   get reconnectAttempts() { return this._reconnectAttempts; }
   get hasResumptionHandle() { return Boolean(this._resumptionHandle); }
 
@@ -391,9 +401,18 @@ export class GeminiLiveClient {
     }
   }
 
+  _refreshMediaDrain(buffered) {
+    if (this._mediaDrainBytes > 0 && (buffered <= AUDIO_BACKPRESSURE_LIMIT || this._now() > this._mediaDrainUntil)) {
+      this._mediaDrainBytes = 0;
+      this._mediaDrainUntil = 0;
+    }
+  }
+
   sendAudioChunk(pcmArrayBuffer, sampleRate = 16000) {
     if (!this.isReady || !pcmArrayBuffer) return false;
-    if (this._ws.bufferedAmount > 48 * 1024) {
+    const buffered = Number(this._ws.bufferedAmount) || 0;
+    this._refreshMediaDrain(buffered);
+    if (buffered > AUDIO_BACKPRESSURE_LIMIT + this._mediaDrainBytes) {
       this._handlers.onError?.({ code: 'E_BACKPRESSURE', message: 'Mạng quá chậm. Hãy kết nối lại.' });
       return false;
     }
@@ -406,6 +425,24 @@ export class GeminiLiveClient {
         },
       },
     });
+  }
+
+  sendVideoFrame({ mimeType, data } = {}) {
+    if (!this.isReady) return { ok: false, code: 'E_NOT_READY', message: 'Phiên Live Voice chưa sẵn sàng.' };
+    const frame = validateVoiceShareImage('data:' + mimeType + ';base64,' + data);
+    if (!frame.ok || frame.cleanB64 !== data || frame.mimeType !== mimeType) return { ok: false, code: frame.code || 'E_INVALID_IMAGE_URL', message: frame.message || 'Khung ảnh không hợp lệ.' };
+    const buffered = Number(this._ws.bufferedAmount) || 0;
+    this._refreshMediaDrain(buffered);
+    if (this._mediaDrainBytes > 0 || buffered > PRE_IMAGE_BACKPRESSURE_LIMIT) {
+      return { ok: false, code: 'E_BACKPRESSURE', message: 'Đường truyền đang bận; chưa gửi ảnh để giữ ổn định âm thanh.' };
+    }
+    const payload = JSON.stringify({ realtimeInput: { video: { mimeType, data } } });
+    const wireBytes = WIRE_UTF8_ENCODER.encode(payload).byteLength;
+    try { this._ws.send(payload); }
+    catch { return { ok: false, code: 'E_WS_SEND', message: 'Không thể gửi khung ảnh qua WebSocket.' }; }
+    this._mediaDrainBytes = Math.min(MAX_MEDIA_DRAIN_ALLOWANCE_BYTES, wireBytes + 4096);
+    this._mediaDrainUntil = this._now() + MAX_MEDIA_DRAIN_WINDOW_MS;
+    return { ok: true, wireBytes, mimeType };
   }
 
   sendAudioStreamEnd() {
@@ -434,6 +471,8 @@ export class GeminiLiveClient {
     const ws = this._ws;
     this._ws = null;
     this._setupReady = false;
+    this._mediaDrainBytes = 0;
+    this._mediaDrainUntil = 0;
     if (ws) {
       try {
         if (ws.readyState === 0 || ws.readyState === 1) ws.close(1000, 'client_closed');

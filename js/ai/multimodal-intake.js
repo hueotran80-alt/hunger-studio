@@ -67,42 +67,29 @@ export function extractLocalVisualMetadata(rgba, origWidth, origHeight) {
 
 function createTempCanvas(width, height) {
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width));
-  canvas.height = Math.max(1, Math.round(height));
-  return canvas;
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(width));
+  c.height = Math.max(1, Math.round(height));
+  return c;
 }
-
-function disposeTempCanvas(canvas) {
-  if (!canvas) return;
-  try { canvas.width = 0; canvas.height = 0; } catch (_) {}
-}
+const disposeTempCanvas = (c) => { if (c) { try { c.width = 0; c.height = 0; } catch (_) {} } };
 
 function sampleSourcePixels(source, srcW, srcH) {
-  const side = 64;
-  const tmp = createTempCanvas(side, side);
+  const tmp = createTempCanvas(64, 64);
   if (!tmp) return null;
   try {
     const ctx = tmp.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
-    ctx.clearRect(0, 0, side, side);
-    ctx.drawImage(source, 0, 0, srcW, srcH, 0, 0, side, side);
-    return ctx.getImageData(0, 0, side, side).data;
-  } catch {
-    return null;
-  } finally {
-    disposeTempCanvas(tmp);
-  }
+    ctx.clearRect(0, 0, 64, 64);
+    ctx.drawImage(source, 0, 0, srcW, srcH, 0, 0, 64, 64);
+    return ctx.getImageData(0, 0, 64, 64).data;
+  } catch { return null; }
+  finally { disposeTempCanvas(tmp); }
 }
 
-/**
- * Exact full-resolution (up to 1440px) alpha detector so even tiny 1x1 / 5x5 transparent holes
- * in a 1024x1024 PNG are never lost to 64x64 bilinear downsampling.
- */
 function detectSourceTransparency(source, srcW, srcH, maxScanDim = 1440) {
   const scale = Math.min(1, maxScanDim / Math.max(srcW, srcH, 1));
-  const w = Math.max(1, Math.round(srcW * scale));
-  const h = Math.max(1, Math.round(srcH * scale));
+  const w = Math.max(1, Math.round(srcW * scale)), h = Math.max(1, Math.round(srcH * scale));
   const tmp = createTempCanvas(w, h);
   if (!tmp) return false;
   try {
@@ -112,15 +99,10 @@ function detectSourceTransparency(source, srcW, srcH, maxScanDim = 1440) {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(source, 0, 0, srcW, srcH, 0, 0, w, h);
     const data = ctx.getImageData(0, 0, w, h).data;
-    for (let i = 3; i < data.length; i += 4) {
-      if (data[i] < 255) return true;
-    }
+    for (let i = 3; i < data.length; i += 4) if (data[i] < 255) return true;
     return false;
-  } catch {
-    return false;
-  } finally {
-    disposeTempCanvas(tmp);
-  }
+  } catch { return false; }
+  finally { disposeTempCanvas(tmp); }
 }
 
 function encodeCanvasAdaptive(source, srcW, srcH, { role = 'reference', hasAlpha = false, maxDim = 1280, maxDataUrlBytes = 420_000 } = {}) {
@@ -177,12 +159,7 @@ function encodeCanvasAdaptive(source, srcW, srcH, { role = 'reference', hasAlpha
 async function decodeBlobToSource(blob) {
   if (typeof createImageBitmap === 'function') {
     const bmp = await createImageBitmap(blob);
-    return {
-      source: bmp,
-      width: bmp.width,
-      height: bmp.height,
-      dispose: () => { try { bmp.close(); } catch (_) {} },
-    };
+    return { source: bmp, width: bmp.width, height: bmp.height, dispose: () => { try { bmp.close(); } catch (_) {} } };
   }
   if (typeof Image !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
     const objUrl = URL.createObjectURL(blob);
@@ -193,16 +170,8 @@ async function decodeBlobToSource(blob) {
         el.onerror = () => reject(Object.assign(new Error('Không thể giải mã tệp hình ảnh.'), { code: 'E_INVALID_IMAGE' }));
         el.src = objUrl;
       });
-      return {
-        source: img,
-        width: img.naturalWidth || img.width,
-        height: img.naturalHeight || img.height,
-        dispose: () => { try { URL.revokeObjectURL(objUrl); } catch (_) {} },
-      };
-    } catch (err) {
-      try { URL.revokeObjectURL(objUrl); } catch (_) {}
-      throw err;
-    }
+      return { source: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, dispose: () => { try { URL.revokeObjectURL(objUrl); } catch (_) {} } };
+    } catch (err) { try { URL.revokeObjectURL(objUrl); } catch (_) {} throw err; }
   }
   throw Object.assign(new Error('Môi trường hiện tại không hỗ trợ giải mã hình ảnh.'), { code: 'E_UNSUPPORTED' });
 }
@@ -220,21 +189,11 @@ function finalizeNormalizedVisual(source, srcW, srcH, {
   return {
     id: existingId || `img_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     name: sanitizeUntrustedLabel(name || `image.${encoded.mimeType.split('/')[1] || 'png'}`, 64),
-    type: encoded.mimeType,
-    size: wireCheck.byteLength,
-    dataUrlBytes: encoded.dataUrlBytes,
-    dataUrl: encoded.dataUrl,
-    role: normalizedRole,
-    source: sanitizeUntrustedLabel(sourceTag, 24),
-    width: encoded.width,
-    height: encoded.height,
-    origWidth: srcW,
-    origHeight: srcH,
-    aspectRatio: visual.aspectRatio,
-    orientation: visual.orientation,
-    hasAlpha,
-    avgLuminance: visual.avgLuminance,
-    palette: visual.palette,
+    type: encoded.mimeType, size: wireCheck.byteLength, dataUrlBytes: encoded.dataUrlBytes, dataUrl: encoded.dataUrl,
+    role: normalizedRole, source: sanitizeUntrustedLabel(sourceTag, 24),
+    width: encoded.width, height: encoded.height, origWidth: srcW, origHeight: srcH,
+    aspectRatio: visual.aspectRatio, orientation: visual.orientation,
+    hasAlpha, avgLuminance: visual.avgLuminance, palette: visual.palette,
     ...(extraMeta && typeof extraMeta === 'object' ? extraMeta : {}),
   };
 }
@@ -290,19 +249,19 @@ export function createMultimodalIntakeController({
   maxAttachments = MAX_USER_ATTACHMENTS_PER_TURN,
   targetBytes = TARGET_TURN_IMAGES_BYTES,
   normalizeFn = normalizeImageFile,
+  composeAnnotationsFn = null,
   onChange = null,
   onRoleError = null,
 } = {}) {
-  let slots = []; // { token, status: 'pending'|'ready', item, sourceFile, sourceOpts }
+  let slots = []; // { token, status: 'pending'|'ready', item, baseItem, sourceFile, sourceOpts, annotations, revision, conversion }
+  const wireBytesOf = (item) => (item?.dataUrlBytes || measureUtf8Bytes(item?.dataUrl));
+  const cloneAnns = (list) => (Array.isArray(list) ? list.map((a) => (a.points ? { ...a, points: a.points.map((p) => ({ ...p })) } : { ...a })) : []);
+  const clearSlotDraftData = (s) => { s.sourceFile = null; s.sourceOpts = null; s.baseItem = null; s.annotations = []; s.conversion = null; s.revision = (s.revision || 0) + 1; };
 
   const readyItems = () => slots.filter((s) => s.status === 'ready' && s.item).map((s) => s.item);
-  const totalBytes = () => readyItems().reduce((sum, item) => sum + (item.dataUrlBytes || measureUtf8Bytes(item.dataUrl)), 0);
+  const totalBytes = () => readyItems().reduce((sum, item) => sum + wireBytesOf(item), 0);
   const pendingCount = () => slots.filter((s) => s.status === 'pending' || s.conversion).length;
-  const notify = () => onChange?.({
-    items: readyItems(),
-    pendingCount: pendingCount(),
-    totalBytes: totalBytes(),
-  });
+  const notify = () => onChange?.({ items: readyItems(), pendingCount: pendingCount(), totalBytes: totalBytes() });
 
   async function runSlotTask(slot, taskFn) {
     try {
@@ -317,18 +276,16 @@ export function createMultimodalIntakeController({
         notify();
         return { ok: false, code: rawOut?.code || 'E_INVALID_IMAGE', message: rawOut?.message || 'Không thể nạp hình ảnh.' };
       }
-      const projected = totalBytes() + (item.dataUrlBytes || measureUtf8Bytes(item.dataUrl));
-      if (projected > targetBytes) {
+      if (totalBytes() + wireBytesOf(item) > targetBytes) {
         slots.splice(idx, 1);
         notify();
-        return {
-          ok: false,
-          code: 'E_IMAGE_TOO_LARGE',
-          message: `Tổng dung lượng ảnh vượt ngân sách mục tiêu (${Math.round(targetBytes / 1024)} KiB). Hãy giảm số lượng hoặc dùng ảnh nhẹ hơn.`,
-        };
+        return { ok: false, code: 'E_IMAGE_TOO_LARGE', message: `Tổng dung lượng ảnh vượt ngân sách mục tiêu (${Math.round(targetBytes / 1024)} KiB). Hãy giảm số lượng hoặc dùng ảnh nhẹ hơn.` };
       }
       slot.status = 'ready';
       slot.item = item;
+      slot.baseItem = item;
+      slot.annotations = [];
+      slot.revision = (slot.revision || 0) + 1;
       notify();
       return { ok: true, item };
     } catch (err) {
@@ -341,23 +298,37 @@ export function createMultimodalIntakeController({
 
   async function convertRole(slot, conversion) {
     const current = () => slots.includes(slot) && slot.conversion === conversion;
-    const bytes = (item) => item.dataUrlBytes || measureUtf8Bytes(item.dataUrl);
-    const otherBytes = () => totalBytes() - bytes(slot.item);
+    const otherBytes = () => totalBytes() - wireBytesOf(slot.item);
     let error = null;
     try {
+      const budget = Math.min(480_000, Math.max(140_000, targetBytes - otherBytes()));
       const out = await normalizeFn(slot.sourceFile, {
-        ...slot.sourceOpts, role: slot.item.role, existingId: slot.item.id,
-        maxDataUrlBytes: Math.min(480_000, Math.max(140_000, targetBytes - otherBytes())),
+        ...slot.sourceOpts, role: slot.item.role, existingId: slot.item.id, maxDataUrlBytes: budget,
       });
       if (!current()) return;
-      const item = out && 'ok' in out ? (out.ok ? out.item : null) : out;
-      if (!item) throw new Error('Invalid conversion');
-      if (otherBytes() + bytes(item) > targetBytes) {
+      const reencodedBase = out && 'ok' in out ? (out.ok ? out.item : null) : out;
+      if (!reencodedBase) throw new Error('Invalid conversion');
+      const roleTaggedBase = { ...reencodedBase, role: slot.item.role };
+      let finalItem = roleTaggedBase;
+      if (slot.annotations?.length > 0 && typeof composeAnnotationsFn === 'function') {
+        finalItem = await composeAnnotationsFn({
+          baseItem: roleTaggedBase,
+          annotations: cloneAnns(slot.annotations),
+          maxDataUrlBytes: budget,
+        });
+        if (!current()) return;
+        if (!finalItem) throw new Error('Invalid annotation recomposite');
+        finalItem = { ...finalItem, role: slot.item.role };
+      }
+      if (otherBytes() + wireBytesOf(finalItem) > targetBytes) {
         throw Object.assign(new Error('Image budget exceeded'), { code: 'E_IMAGE_TOO_LARGE' });
       }
-      slot.item = { ...item, role: slot.item.role };
+      slot.baseItem = roleTaggedBase;
+      slot.item = finalItem;
+      slot.revision = (slot.revision || 0) + 1;
     } catch (err) {
       if (!current()) return;
+      slot.baseItem = conversion.originalBase;
       slot.item = conversion.original;
       error = { code: err?.code || 'E_INVALID_IMAGE', message: 'Không thể chuyển đổi ảnh. Đã giữ lại vai trò và ảnh ban đầu.' };
     }
@@ -369,19 +340,47 @@ export function createMultimodalIntakeController({
   const ctrl = {
     getItems() { return readyItems(); },
     getPendingCount: pendingCount,
+    snapshotDraft() {
+      return slots.filter((s) => s.status === 'ready' && s.item).map((s) => ({
+        item: s.item,
+        baseItem: s.baseItem || s.item,
+        sourceFile: s.sourceFile || null,
+        sourceOpts: s.sourceOpts || null,
+        annotations: cloneAnns(s.annotations),
+      }));
+    },
+    restoreDraft(draftSlots = []) {
+      for (const s of slots) clearSlotDraftData(s);
+      slots = (Array.isArray(draftSlots) ? draftSlots : []).slice(0, maxAttachments).map((entry, idx) => ({
+        token: `restore_${Date.now()}_${idx}`,
+        status: 'ready',
+        item: entry.item || entry,
+        baseItem: entry.baseItem || entry.item || entry,
+        sourceFile: entry.sourceFile || null,
+        sourceOpts: entry.sourceOpts || null,
+        annotations: cloneAnns(entry.annotations),
+        revision: 1,
+        conversion: null,
+      }));
+      notify();
+    },
     clear() {
-      for (const s of slots) s.sourceFile = null;
+      for (const s of slots) clearSlotDraftData(s);
       slots = [];
       notify();
     },
     setItems(list = []) {
-      for (const s of slots) s.sourceFile = null;
+      for (const s of slots) clearSlotDraftData(s);
       slots = (Array.isArray(list) ? list : []).slice(0, maxAttachments).map((item, idx) => ({
         token: `preset_${Date.now()}_${idx}`,
         status: 'ready',
         item,
+        baseItem: item,
         sourceFile: null,
         sourceOpts: null,
+        annotations: [],
+        revision: 1,
+        conversion: null,
       }));
       notify();
     },
@@ -389,23 +388,53 @@ export function createMultimodalIntakeController({
       const prevLen = slots.length;
       slots = slots.filter((s) => {
         const match = s.item?.id === id || s.token === id;
-        if (match) s.sourceFile = null;
+        if (match) clearSlotDraftData(s);
         return !match;
       });
       if (slots.length !== prevLen) notify();
       return slots.length !== prevLen;
+    },
+    getAnnotationState(id) {
+      const slot = slots.find((s) => s.item?.id === id && s.status === 'ready');
+      if (!slot || !slot.item) return null;
+      return {
+        item: slot.item,
+        baseItem: slot.baseItem || slot.item,
+        originalDataUrl: slot.baseItem?.dataUrl || slot.item.dataUrl,
+        annotations: cloneAnns(slot.annotations),
+        revision: slot.revision || 1,
+      };
+    },
+    updateAnnotatedItem(id, { annotatedItem, annotations = [], originalDataUrl = null, expectedRevision = null } = {}) {
+      const slot = slots.find((s) => s.item?.id === id && s.status === 'ready');
+      if (!slot || !slot.item || !annotatedItem) return { ok: false, code: 'E_NOT_FOUND', message: 'Ảnh đính kèm không còn tồn tại.' };
+      if (expectedRevision !== null && slot.revision !== expectedRevision) {
+        return { ok: false, code: 'E_STALE', message: 'Ảnh đã thay đổi trong lúc chỉnh sửa chú thích.' };
+      }
+      const otherBytes = totalBytes() - wireBytesOf(slot.item);
+      if (otherBytes + wireBytesOf(annotatedItem) > targetBytes) {
+        return { ok: false, code: 'E_IMAGE_TOO_LARGE', message: `Ảnh sau khi chú thích vượt ngân sách dung lượng (${Math.round(targetBytes / 1024)} KiB).` };
+      }
+      if (!slot.baseItem && originalDataUrl) slot.baseItem = { ...slot.item, dataUrl: originalDataUrl, annotationSummary: null };
+      slot.annotations = cloneAnns(annotations);
+      slot.item = { ...annotatedItem, id: slot.item.id, role: slot.item.role };
+      slot.revision = (slot.revision || 0) + 1;
+      notify();
+      return { ok: true, item: slot.item, revision: slot.revision };
     },
     setRole(id, nextRole) {
       const slot = slots.find((s) => s.item?.id === id);
       if (!slot || !slot.item) return false;
       const role = normalizeAttachmentRole(nextRole);
       const original = slot.conversion?.original || slot.item;
-      const needsConversion = slot.sourceFile && isLineArtRole(normalizeAttachmentRole(original.role)) !== isLineArtRole(role);
-      // Keep the preview visible. Same-family edits share a decode, reverting cancels its ownership.
+      const originalBase = slot.conversion?.originalBase || slot.baseItem || original;
+      const needsConversion = Boolean(slot.sourceFile && isLineArtRole(normalizeAttachmentRole(original.role)) !== isLineArtRole(role));
       slot.item = { ...original, role };
+      slot.baseItem = { ...originalBase, role };
+      slot.revision = (slot.revision || 0) + 1;
       if (!needsConversion) slot.conversion = null;
       if (needsConversion && !slot.conversion) {
-        slot.conversion = { original };
+        slot.conversion = { original, originalBase };
         void convertRole(slot, slot.conversion);
       }
       notify();
@@ -417,10 +446,7 @@ export function createMultimodalIntakeController({
       }
       const slot = {
         token: `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        status: 'pending',
-        item: null,
-        sourceFile,
-        sourceOpts,
+        status: 'pending', item: null, baseItem: null, sourceFile, sourceOpts, annotations: [], revision: 0, conversion: null,
       };
       slots.push(slot);
       notify();
@@ -430,7 +456,6 @@ export function createMultimodalIntakeController({
       const list = Array.from(files || []).filter(Boolean);
       const added = [];
       const errors = [];
-      // Reserve slots upfront in exact insertion order, then decode sequentially (1x peak bitmap RAM)
       const reserved = [];
       for (const file of list) {
         if (slots.length >= maxAttachments) {
@@ -439,10 +464,7 @@ export function createMultimodalIntakeController({
         }
         const slot = {
           token: `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          status: 'pending',
-          item: null,
-          sourceFile: file,
-          sourceOpts: options,
+          status: 'pending', item: null, baseItem: null, sourceFile: file, sourceOpts: options, annotations: [], revision: 0, conversion: null,
         };
         slots.push(slot);
         reserved.push({ file, slot });

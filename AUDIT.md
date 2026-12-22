@@ -8,6 +8,10 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **23/12/2026 — Track 4.9B · Chú thích ảnh và chia sẻ một lần qua Live Voice** trên nền `main@9cdc325`. Kiểm tra độc lập phát hiện một frame vẫn đến WSS khi xóa hội thoại trong lúc giải mã dù 10 mutation ban đầu đều bị bắt. Đã bổ sung hủy theo phiên, nguồn và phiên bản ảnh, kiểm lại quyền video ngay trước khi gửi, bỏ cache URL toàn cục, sửa tải tệp, chọn ảnh, khôi phục bản gốc, Undo và thông báo khi chỉ truyền được ảnh.
+>
+> **Kiểm chứng cục bộ** · Chạy `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track49b_annotation_and_voice_share.mjs` PASS 5/5 và `tests/test_track49b_mutation_gate.mjs` PASS 15/15. Chromium `tests/test_track49b_multimodal_browser.mjs --dev` và `--dist` sau `npm run build` dùng micro giả lập và WSS cục bộ. Đếm frame sau hủy, kiểm pixel ảnh và thử yêu cầu tạo vật thể thật qua luồng chờ duyệt. Hồi quy 4.8A/B, 4.9A, mutation 4.3.1A1/D và `.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` (72/72) PASS. Không gọi dịch vụ Gemini trả phí.
+
 > **22/12/2026 — Track 4.9A · Multimodal Inputs** trên nền `main@2c389f0`. Thống nhất nạp ảnh, kiểm tra chữ ký và ngân sách trước khi gửi, khôi phục bản nháp, giới hạn vòng đời ảnh và đặt Reference Plane. Lượt văn bản chuyển sang Vision QA tự động được huỷ khi người dùng xoá cảnh hoặc hội thoại. Chặn gửi khi đổi định dạng ảnh, giữ vai trò mới nhất và khôi phục ảnh gốc nếu chuyển đổi lỗi. Undo khi đặt Reference Plane khôi phục cả thứ tự chọn và đối tượng active. Các lệnh thêm đối tượng thông thường giữ hành vi cũ. 4.9B vẫn tách riêng.
 >
 > **Kiểm chứng tại máy** · `.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` PASS 72/72, gồm **5/5** bài trong `test_track49a_chat_image_security.py`. Chạy Node với `--import ./tests/three-resolve-hooks.mjs` cho `tests/test_track49a_multimodal_intake.mjs` PASS 7/7 và `tests/test_track49a_mutation_gate.mjs` PASS **17/17 killed**. `tests/test_track429_c1.mjs` PASS 28/28. Chromium `tests/test_track49a_multimodal_browser.mjs` PASS cả dev và dist bằng Worker thật với phản hồi AI giả lập trên loopback. Không dùng API trả phí.
@@ -155,6 +159,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 23/12/2026 — 4.9B đã bổ sung kiểm tra hồi quy. Giữ nguyên bộ đếm vì không thay đổi trạng thái các mục kiểm toán hiện có.
+
 > 22/12/2026 — Kiểm tra 4.9A, giữ nguyên bộ đếm vì không đóng thêm mục AUDIT.
 
 > 22/12/2026 — Rà soát 4.8B tại máy. Giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.

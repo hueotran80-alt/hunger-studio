@@ -155,6 +155,18 @@ export function modelSupportsVision(provider, modelId, serverCustomModels = null
   return Boolean(found && found.vision === true);
 }
 
+export function realtimeModelSupportsVideo(modelId, serverCapabilities = null) {
+  const cleanId = String(modelId || '').trim().replace(/^models\//, '');
+  if (!cleanId) return false;
+  const catModels = AI_PROVIDER_CATALOG.providers.gemini?.realtime?.models || [];
+  const found = catModels.find((m) => m && m.id === cleanId);
+  if (found?.supportsVideoInput !== true) return false;
+  const live = serverCapabilities?.providers?.gemini?.realtime;
+  if (live === undefined) return true; // Legacy config without a realtime catalog
+  return live?.supported !== false && Array.isArray(live?.models)
+    && live.models.some((m) => m?.id === cleanId && m.supportsVideoInput === true);
+}
+
 export function buildPublicProviderConfig(env = {}) {
   const custom = resolveCustomRuntimeConfig(env);
   const geminiKeys = parseKeyPool(env.GEMINI_API_KEYS, env.GEMINI_API_KEY);
@@ -205,7 +217,12 @@ export function buildPublicProviderConfig(env = {}) {
           supported: true,
           apiVersion: geminiEntry.realtime.apiVersion,
           defaultModel: geminiEntry.realtime.defaultModel,
-          models: geminiEntry.realtime.models.map((m) => ({ id: m.id, audioInputRateHz: m.audioInputRateHz, audioOutputRateHz: m.audioOutputRateHz })),
+          models: geminiEntry.realtime.models.map((m) => ({
+            id: m.id,
+            audioInputRateHz: m.audioInputRateHz,
+            audioOutputRateHz: m.audioOutputRateHz,
+            supportsVideoInput: Boolean(m.supportsVideoInput),
+          })),
           voices: geminiEntry.realtime.voices,
           defaultVoice: geminiEntry.realtime.defaultVoice,
         } : { supported: false },

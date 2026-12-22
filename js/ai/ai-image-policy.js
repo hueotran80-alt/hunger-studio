@@ -10,6 +10,8 @@ export const MAX_CHAT_IMAGES_PER_REQUEST = 6;
 export const MAX_CHAT_IMAGE_RAW_BYTES = 1_500_000;
 export const MAX_USER_ATTACHMENTS_PER_TURN = 4;
 export const TARGET_TURN_IMAGES_BYTES = Math.floor(1.35 * 1024 * 1024);
+export const MAX_VOICE_SHARE_RAW_BYTES = 350_000;
+export const VOICE_SHARE_ALLOWED_MIMES = Object.freeze(['image/jpeg', 'image/png']);
 
 export const ATTACHMENT_ROLES = Object.freeze([
   'reference',
@@ -127,16 +129,17 @@ export function validateImageDataUrl(rawUrl, {
   }
   const mimeType = match[1].toLowerCase();
   const cleanB64 = match[2].replace(/\s+/g, '');
-  const approxRawBytes = Math.floor((cleanB64.length * 3) / 4);
-  if (approxRawBytes > maxImageBytes) {
-    return { ok: false, status: 413, code: 'E_IMAGE_TOO_LARGE', message: `Ảnh vượt quá giới hạn dung lượng (${Math.round(maxImageBytes / 1024)} KiB).` };
+  const padLen = cleanB64.endsWith('==') ? 2 : (cleanB64.endsWith('=') ? 1 : 0);
+  const exactRawBytes = Math.floor((cleanB64.length * 3) / 4) - padLen;
+  if (cleanB64.length % 4 === 0 && exactRawBytes > maxImageBytes) {
+    return { ok: false, status: 413, code: 'E_IMAGE_TOO_LARGE', message: `Ảnh vượt quá giới hạn dung lượng (${maxImageBytes.toLocaleString('en-US')} bytes).` };
   }
   const bytes = decodeStrictBase64(cleanB64);
   if (!bytes || bytes.byteLength === 0) {
     return { ok: false, status: 400, code: 'E_INVALID_IMAGE_URL', message: 'Dữ liệu base64 của hình ảnh không hợp lệ.' };
   }
   if (bytes.byteLength > maxImageBytes) {
-    return { ok: false, status: 413, code: 'E_IMAGE_TOO_LARGE', message: `Ảnh vượt quá giới hạn dung lượng (${Math.round(maxImageBytes / 1024)} KiB).` };
+    return { ok: false, status: 413, code: 'E_IMAGE_TOO_LARGE', message: `Ảnh vượt quá giới hạn dung lượng (${maxImageBytes.toLocaleString('en-US')} bytes).` };
   }
   if (requireSignature) {
     const detected = detectImageSignature(bytes);
@@ -150,6 +153,88 @@ export function validateImageDataUrl(rawUrl, {
     }
   }
   return { ok: true, mimeType, cleanB64, byteLength: bytes.byteLength, bytes };
+}
+
+/**
+ * Minimal binary container structure check for PNG and JPEG so truncated headers
+ * (e.g., an 8-byte PNG signature with no IHDR/IEND) fail closed even outside a browser decoder.
+ */
+export function inspectBinaryImageStructure(bytes, mimeType) {
+  if (!(bytes instanceof Uint8Array)) return { ok: false, reason: 'missing_bytes' };
+  if (mimeType === 'image/png') {
+    // 8B sig + 4B IHDR len(13) + 4B 'IHDR' + 13B IHDR data + 4B CRC + 12B IEND = 45B minimum valid PNG
+    if (bytes.byteLength < 45) return { ok: false, reason: 'truncated_png' };
+    const ihdrLen = ((bytes[8] << 24) | (bytes[9] << 16) | (bytes[10] << 8) | bytes[11]) >>> 0;
+    const isIhdr = bytes[12] === 0x49 && bytes[13] === 0x48 && bytes[14] === 0x44 && bytes[15] === 0x52;
+    if (ihdrLen !== 13 || !isIhdr) return { ok: false, reason: 'invalid_png_ihdr' };
+    const width = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+    const height = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+    if (!width || !height || width > 16384 || height > 16384) return { ok: false, reason: 'invalid_png_dimensions' };
+    return { ok: true, width, height };
+  }
+  if (mimeType === 'image/jpeg') {
+    if (bytes.byteLength < 32) return { ok: false, reason: 'truncated_jpeg' };
+    // Scan JPEG markers for SOF0/SOF1/SOF2 to extract real pixel dimensions and verify non-truncated stream
+    let pos = 2;
+    let width = 0;
+    let height = 0;
+    let sawSos = false;
+    while (pos + 3 < bytes.byteLength) {
+      if (bytes[pos] !== 0xFF) break;
+      while (pos < bytes.byteLength && bytes[pos] === 0xFF) pos += 1;
+      if (pos >= bytes.byteLength) break;
+      const marker = bytes[pos++];
+      if (marker === 0xD9) break; // EOI
+      if (marker === 0xD8 || (marker >= 0xD0 && marker <= 0xD7) || marker === 0x01) continue;
+      if (pos + 1 >= bytes.byteLength) break;
+      const segLen = (bytes[pos] << 8) | bytes[pos + 1];
+      if (segLen < 2 || pos + segLen > bytes.byteLength) return { ok: false, reason: 'truncated_jpeg_segment' };
+      if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+        if (segLen >= 7) {
+          height = (bytes[pos + 3] << 8) | bytes[pos + 4];
+          width = (bytes[pos + 5] << 8) | bytes[pos + 6];
+        }
+      } else if (marker === 0xDA) {
+        sawSos = true;
+        break;
+      }
+      pos += segLen;
+    }
+    if (!width || !height || !sawSos || width > 16384 || height > 16384) {
+      return { ok: false, reason: 'invalid_jpeg_structure' };
+    }
+    return { ok: true, width, height };
+  }
+  return { ok: false, reason: 'unsupported_voice_mime' };
+}
+
+/**
+ * Validates a single one-shot Live Voice image frame strictly:
+ *  - Only image/jpeg or image/png (official Google Gemini Live realtimeInput.video contract)
+ *  - Exact raw byte ceiling <= 350,000 bytes (exact base64 padding subtraction)
+ *  - Strict canonical base64 + magic bytes + minimal container/dimension sanity
+ */
+export function validateVoiceShareImage(rawUrl, { maxImageBytes = MAX_VOICE_SHARE_RAW_BYTES } = {}) {
+  const base = validateImageDataUrl(rawUrl, { maxImageBytes, requireSignature: true });
+  if (!base.ok) return base;
+  if (!VOICE_SHARE_ALLOWED_MIMES.includes(base.mimeType)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'E_INVALID_IMAGE_URL',
+      message: `Live Voice chỉ hỗ trợ khung ảnh JPEG hoặc PNG (nhận ${base.mimeType}).`,
+    };
+  }
+  const struct = inspectBinaryImageStructure(base.bytes, base.mimeType);
+  if (!struct.ok) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'E_INVALID_IMAGE',
+      message: 'Dữ liệu ảnh bị hỏng hoặc cắt cụt, không thể gửi tới Live Voice.',
+    };
+  }
+  return { ...base, width: struct.width, height: struct.height };
 }
 
 /**
@@ -236,7 +321,7 @@ export function hasStructuredVisualMetadata(images = []) {
   if (!Array.isArray(images) || images.length === 0) return false;
   return images.some((img) => Boolean(
     img && typeof img === 'object'
-    && (img.role || img.source || Number.isFinite(img.width) || Array.isArray(img.palette)),
+    && (img.role || img.source || Number.isFinite(img.width) || Array.isArray(img.palette) || img.annotationSummary?.count > 0),
   ));
 }
 
@@ -271,6 +356,17 @@ export function formatVisualInputManifest(images = []) {
       parts.push(`camera=${camType}${pos ? `@[${pos}]` : ''}`);
     }
     if (img.sceneObjectId) parts.push(`refObjectId=${sanitizeUntrustedLabel(img.sceneObjectId, 32)}`);
+    if (img.annotationSummary && Number(img.annotationSummary.count) > 0) {
+      const annCount = Math.min(32, Math.max(1, Math.round(Number(img.annotationSummary.count))));
+      const tools = Array.isArray(img.annotationSummary.tools)
+        ? img.annotationSummary.tools.map((t) => sanitizeUntrustedLabel(t, 16)).filter(Boolean).slice(0, 5)
+        : [];
+      const labels = Array.isArray(img.annotationSummary.labels)
+        ? img.annotationSummary.labels.map((l) => sanitizeUntrustedLabel(l, 40)).filter((l) => l && l !== 'unnamed').slice(0, 4)
+        : [];
+      parts.push(`annotated=true`, `annotations=${annCount}${tools.length ? `(${tools.join(',')})` : ''}`);
+      if (labels.length) parts.push(`callouts="${labels.join('; ')}"`);
+    }
     if (img.name) parts.push(`label="${sanitizeUntrustedLabel(img.name, 48)}"`);
     lines.push(parts.join(' '));
   });

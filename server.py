@@ -2105,6 +2105,7 @@ def public_config(cfg=None):
                             "id": m["id"],
                             "audioInputRateHz": m["audioInputRateHz"],
                             "audioOutputRateHz": m["audioOutputRateHz"],
+                            "supportsVideoInput": bool(m.get("supportsVideoInput", False)),
                         }
                         for m in gemini_entry["realtime"]["models"]
                     ],

@@ -15,6 +15,7 @@ import { VoicePlanManager, DEFAULT_DESTRUCTIVE_TTL_MS } from './voice-plan-manag
 import { VoicePreviewManager } from './voice-preview.js';
 import { VoiceTurnHistory } from './voice-turn-history.js';
 import { buildLiveSystemInstruction, sanitizeVoiceTranscript, mintGeminiRealtimeToken } from './voice-session-helpers.js';
+import { canCoordinatorShareImage, executeOneShotVoiceShare, supportsImageShare } from './voice-image-share.js';
 
 export { buildLiveSystemInstruction, sanitizeVoiceTranscript };
 const DEFAULT_INACTIVITY_SLEEP_MS = 105_000;
@@ -30,17 +31,8 @@ export class LiveVoiceCoordinator extends VoicePlanController {
     this._dispatcherFactory = options.dispatcherFactory || ((opts) => createVoiceToolDispatcher(opts));
     this._preview = options.previewManager || new VoicePreviewManager();
     this._history = options.turnHistory || new VoiceTurnHistory();
-    this._planManager = options.planManager || new VoicePlanManager({
-      nowFn: options.nowFn,
-      onDriftDetected: (drift) => this._handleExternalDrift(drift),
-      onExpired: plan => this._handlePlanExpired(plan),
-    });
-    this._sceneContextFn = options.sceneContextFn || (() => buildVoiceSceneContext({
-      studio: this._copilot?.studio,
-      sceneManager: this._getSceneManager(),
-      engine: this._getEngine(),
-      agent: this._getAgent(),
-    }));
+    this._planManager = options.planManager || new VoicePlanManager({ nowFn: options.nowFn, onDriftDetected: (drift) => this._handleExternalDrift(drift), onExpired: (plan) => this._handlePlanExpired(plan) });
+    this._sceneContextFn = options.sceneContextFn || (() => buildVoiceSceneContext({ studio: this._copilot?.studio, sceneManager: this._getSceneManager(), engine: this._getEngine(), agent: this._getAgent() }));
     this._onTranscriptEntry = typeof options.onTranscriptEntry === 'function' ? options.onTranscriptEntry : null;
     this._onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
     this._inactivityMs = Number.isFinite(options.inactivityMs) ? Math.max(200, options.inactivityMs) : DEFAULT_INACTIVITY_SLEEP_MS;
@@ -57,8 +49,9 @@ export class LiveVoiceCoordinator extends VoicePlanController {
     this._credRef = null; this._activeSecrets = []; this._inactivityTimer = null;
     this._batches = new Set(); this._opQueue = Promise.resolve(); this._execPauseState = null;
     this._listeners = new Set(); this._starting = false;
+    this._connectedModel = ''; this._shareGen = 0; this._lastImageSharedAt = 0; this._sharingImageInFlight = false; this._lastSharedImageSummary = '';
     this._disposed = false;
-    this._stats = { pcmFramesSent: 0, pcmChunksPlayed: 0, toolCallsHandled: 0, bargeIns: 0, turnsCompleted: 0, plansExecuted: 0 };
+    this._stats = { pcmFramesSent: 0, pcmChunksPlayed: 0, toolCallsHandled: 0, bargeIns: 0, turnsCompleted: 0, plansExecuted: 0, imagesShared: 0 };
   }
 
   get phase() { return this._phase; }
@@ -95,7 +88,9 @@ export class LiveVoiceCoordinator extends VoicePlanController {
     return {
       phase: this._phase, active: this.isActive, sessionId: this._activeSessionId, muted: this._muted, rms: this._rms,
       actionMode: this._actionMode, actionsAllowed: this._actionsAllowed(), activeActionLabel: this._activeActionLabel,
-      lang: this._copilot?.settings?.voiceLang || 'vi-VN', model: this._copilot?.settings?.voiceLiveModel || 'gemini-4-live',
+      lang: this._copilot?.settings?.voiceLang || 'vi-VN', model: this._connectedModel || this._copilot?.settings?.voiceLiveModel || 'gemini-4-live',
+      connectedModel: this._connectedModel || '',
+      shareGeneration: this._shareGen, canShareImage: canCoordinatorShareImage(this), sharingImage: this._sharingImageInFlight, lastSharedImageSummary: this._lastSharedImageSummary,
       voice: this._copilot?.settings?.voiceName || 'Kore', interimUserTranscript: this._interimUserTranscript,
       lastUserTranscript: this._lastUserTranscript, lastAssistantTranscript: this._lastAssistantTranscript,
       canUndoVoice: this._history.canUndo, lastUndoStepCount: this._history.latest?.trace?.committedTxIds?.length || 0,
@@ -300,7 +295,6 @@ export class LiveVoiceCoordinator extends VoicePlanController {
           },
           onReconnecting: () => {
             if (!this._isCurrentSession(sessionId)) return;
-            this._abortActivePlan('CANCELLED', false);
             this.stopTurn();
             this._setPhase('reconnecting');
           },
@@ -391,6 +385,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
         },
       });
       this._client = client;
+      this._connectedModel = tokenResp.model || model;
       await client.connect({
         wsBaseUrl: tokenResp.wsBaseUrl, ephemeralToken: tokenResp.ephemeralToken, model: tokenResp.model || model,
         voice: tokenResp.voice || voice, systemInstruction, functionDeclarations: dispatcher.getDeclarations(),
@@ -425,6 +420,16 @@ export class LiveVoiceCoordinator extends VoicePlanController {
 
   toggleMute() { return this.setMuted(!this._muted); }
 
+  refreshShareCapability() {
+    if (supportsImageShare(this)) this._notify();
+    else this.cancelImageShare();
+  }
+  cancelImageShare() {
+    this._invalidateImageShare();
+    this._notify();
+  }
+  shareImageOnce(opts) { return executeOneShotVoiceShare({ ...opts, coordinator: this }); }
+
   _syncSceneContextIfChanged(sessionId) {
     if (!this._isCurrentSession(sessionId) || !this._client?.isReady) return false;
     try {
@@ -445,6 +450,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
 
   stopTurn() {
     if (!this.isActive) return false;
+    this._invalidateImageShare();
     this._batches.clear();
     this._suppressAudioUntilTurnBoundary ||= Boolean(this._turnCtrl.getActiveTurn());
     const flushed = this._audio?.flushPlayback?.() || { epoch: this._activePlaybackEpoch + 1 };
@@ -466,6 +472,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
     this._execPauseState = null;
     if (!preserveMode) this._actionMode = 'readonly';
     this._activeSessionId = 0; this._sessionSeq += 1; this._starting = false;
+    this._connectedModel = ''; this._invalidateImageShare(); this._lastImageSharedAt = 0; this._lastSharedImageSummary = '';
     this._clearInactivityTimer();
     if (this._mintAbort) { try { this._mintAbort.abort(); } catch (_) {} this._mintAbort = null; }
     this._detachAndCancelTurn();
