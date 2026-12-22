@@ -1983,6 +1983,14 @@ export class AICopilot {
       panel: this.panel,
       viewportHost: vpHost || this.container,
       handlers: {
+        onToggleMode: () => {
+          const live = this._getLiveVoiceCoordinator();
+          live.setActionMode(live.actionMode === 'actions' ? 'readonly' : 'actions');
+        },
+        onRequestUndo: () => this._getLiveVoiceCoordinator().requestUndoLastTurn(),
+        onConfirmPlan: (opts) => this._getLiveVoiceCoordinator().confirmPendingPlan(opts),
+        onRevisePlan: () => this._getLiveVoiceCoordinator().revisePendingPlan(),
+        onCancelPlan: () => this._getLiveVoiceCoordinator().cancelPendingPlan({ reason: 'user_clicked_cancel' }),
         onToggleMute: () => this._getLiveVoiceCoordinator().toggleMute(),
         onStopTurn: () => this._getLiveVoiceCoordinator().stopTurn(),
         onEndSession: () => this._getLiveVoiceCoordinator().endSession(),
@@ -2025,8 +2033,8 @@ export class AICopilot {
       this.liveVoiceBtn.classList.toggle('copilot-btn-live-active', active);
       this.liveVoiceBtn.setAttribute('aria-pressed', String(active));
       this.liveVoiceBtn.title = active
-        ? 'Đang mở Live Voice (Chỉ đọc) — Bấm để kết thúc'
-        : 'Live Voice hai chiều (Chỉ đọc · Gemini Live BYOK)';
+        ? (cur.actionMode === 'actions' ? 'Đang mở Live Voice (Hành động · cần xác nhận) — Bấm để kết thúc' : 'Đang mở Live Voice (Chỉ đọc) — Bấm để kết thúc')
+        : 'Live Voice hai chiều (Gemini Live BYOK)';
     }
     this.voiceControls?.render?.(cur, { panelMinimized: this.isMinimized, panelVisible: this.isVisible });
   }
@@ -2236,7 +2244,8 @@ export class AICopilot {
     this._normalizeProviderAndModels();
     if (
       this.liveVoiceCoordinator?.isActive &&
-      (this.settings.voiceLang !== prevVoiceLang || this.settings.voiceLiveModel !== prevLiveModel || this.settings.voiceName !== prevVoiceName)
+      (this.settings.voiceLang !== prevVoiceLang || this.settings.voiceLiveModel !== prevLiveModel || this.settings.voiceName !== prevVoiceName
+        || (this.settings.autoRunCode === false && this.liveVoiceCoordinator.actionMode === 'actions'))
     ) {
       this.liveVoiceCoordinator.endSession();
     }

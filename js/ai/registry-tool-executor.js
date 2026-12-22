@@ -108,7 +108,7 @@ export function createRegistryToolExecutor({
     commandRegistry,
   });
 
-  const execute = async ({ tool, args } = {}, { signal = null, readOnly = false, execPolicy = null } = {}) => {
+  const execute = async ({ tool, args } = {}, { signal = null, readOnly = false, execPolicy = null, voiceApprovalProof = null } = {}) => {
     const toolId = String(tool || '').trim();
     const def = defsMap.get(toolId);
     const regTool = typeof commandRegistry.getTool === 'function' ? commandRegistry.getTool(toolId) : null;
@@ -134,7 +134,7 @@ export function createRegistryToolExecutor({
         return fail(toolId, 'E_CONFIRM_REQUIRED', `'${toolId}' cần người dùng xác nhận.`);
       }
       try {
-        userApproved = Boolean(await approveFn({ tool: toolId, args: callArgs, signal }));
+        userApproved = Boolean(await approveFn({ tool: toolId, args: callArgs, signal, voiceApprovalProof }));
       } catch (_) {
         userApproved = false;
       }
@@ -209,6 +209,7 @@ export function createRegistryToolExecutor({
           deadlineAtMs: toolExecCtx.deadlineAtMs,
           readOnly: Boolean(effectivePolicy?.readOnly),
           confirmed: destructive ? userApproved : false,
+          ...(destructive && userApproved && voiceApprovalProof ? { voiceApprovalProof } : {}),
         });
       });
       // Prevent unhandled rejection if invokePromise rejects after cancelPromise wins.

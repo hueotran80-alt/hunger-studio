@@ -2365,6 +2365,18 @@ export class Engine {
     return false;
   }
 
+  // Viewport only. Never insert transient geometry into scene traversal or exports.
+  _renderVoicePreview(camera) {
+    if (!this.voicePreviewScene) return;
+    const prev = this.renderer.autoClear;
+    try {
+      this.renderer.autoClear = false;
+      this.renderer.render(this.voicePreviewScene, camera);
+    } finally {
+      this.renderer.autoClear = prev;
+    }
+  }
+
   _render() {
     if (!this.renderer || !this.scene || !this.camera) return;
     if (this.renderer.isWebGPURenderer && !this._rendererReady) {
@@ -2473,6 +2485,8 @@ export class Engine {
       } else {
         this.renderer.render(this.scene, this.camera);
       }
+
+      this._renderVoicePreview(this.camera);
 
       // Render Navigation Gizmo ViewHelper on top (scaled/hidden consistently on small viewports)
       if (this.viewHelper?.visible && !(typeof window !== 'undefined' && window.cameraManager?.lookingThrough)) {
@@ -2655,6 +2669,7 @@ export class Engine {
           this.renderer.setViewport(vx, vy, vw, vh);
           this.renderer.setScissor(vx, vy, vw, vh);
           this.renderer.setScissorTest(true);
+          this._renderVoicePreview(renderCam);
           this._renderPaneViewHelper(pane, renderCam, vx, vy, vw, vh);
         } finally {
           for (let i = 0; i < wireSnapshots.length; i++) {

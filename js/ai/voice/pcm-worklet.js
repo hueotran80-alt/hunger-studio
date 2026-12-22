@@ -192,7 +192,7 @@
           ch0,
           (frame) => {
             this.port.postMessage(
-              { type: 'frame', pcm: frame.pcm, rms: frame.rms, samples: frame.samples, sampleRate: frame.sampleRate },
+              { type: 'frame', capturedAt: currentTime, pcm: frame.pcm, rms: frame.rms, samples: frame.samples, sampleRate: frame.sampleRate },
               [frame.pcm],
             );
             this._meterCount += 1;
