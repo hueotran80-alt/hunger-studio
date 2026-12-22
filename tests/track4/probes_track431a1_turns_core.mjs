@@ -227,13 +227,14 @@ export function createTrack431a1CoreProbes(deps = {}) {
       });
       try {
         await withCopilotMode(mode, { deps }, async ({ copilot }) => {
-          copilot.attachedImages = [{ dataUrl: 'data:image/png;base64,AA==' }];
+          const PNG_A = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP8nyLHwMDAxAAGABMXAYXk0UpBAAAAAElFTkSuQmCC';
+          copilot.attachedImages = [{ dataUrl: PNG_A }];
           await withLoopbackFetch(srv.baseUrl, async () => {
             await withBoundedTimeout(copilot.sendPrompt('Dựng theo ảnh'), 2000);
             const u0 = countUserMessages(srv.requests[0].body.messages);
             assert.equal(u0.length, 1, `${mode}: expected 1 user message for image prompt, got ${u0.length}`);
             assert.deepEqual(u0[0].content, [
-              { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==', detail: 'high' } },
+              { type: 'image_url', image_url: { url: PNG_A, detail: 'high' } },
               { type: 'text', text: 'Dựng theo ảnh' },
             ], 'invalid image caption or payload');
 
@@ -256,14 +257,16 @@ export function createTrack431a1CoreProbes(deps = {}) {
       });
       try {
         await withCopilotMode(mode, { deps }, async ({ copilot }) => {
-          copilot.attachedImages = [{ dataUrl: 'data:image/png;base64,BB==' }];
+          const PNG_B = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP8nyLHwMDAxAAGABMXAYXk0UpBAAAAAElFTkSuQmCC';
+          copilot.attachedImages = [{ dataUrl: PNG_B }];
           copilot.textarea.value = '';
           await withLoopbackFetch(srv.baseUrl, async () => {
             await withBoundedTimeout(copilot.handleUserSubmit(), 2000);
+            assert.ok(srv.requests[0], 'invalid image-only payload: outbound request missing');
             const nonSys0 = nonSystemMessages(srv.requests[0].body.messages);
             assert.equal(nonSys0.length, 1);
             const text = 'Build a 3D model matching this attached reference image.';
-            assert.deepEqual(nonSys0[0].content, [{ type: 'image_url', image_url: { url: 'data:image/png;base64,BB==', detail: 'high' } },
+            assert.deepEqual(nonSys0[0].content, [{ type: 'image_url', image_url: { url: PNG_B, detail: 'high' } },
               { type: 'text', text }], 'invalid image-only payload');
             assert.ok(copilot.conversationContext.turns[0].text === text,
               `${mode}: image-only turn must not commit empty user text`);

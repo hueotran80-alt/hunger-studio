@@ -1,4 +1,5 @@
 import { COPILOT_SKILLS } from './copilot-skill-cards.js';
+import { normalizeAttachmentRole } from './ai-image-policy.js';
 export { COPILOT_SKILLS };
 
 function normalize(text) {
@@ -41,6 +42,15 @@ const cues = {
 export function selectCopilotSkills(userPrompt = '', options = {}) {
   const limit = Math.min(4, Math.max(1, Math.floor(Number(options.maxSkills) || 3)));
   const image = Array.isArray(options.images) && options.images.length > 0;
+  const imageRoles = image
+    ? options.images.map((img) => normalizeAttachmentRole(img?.role))
+    : [];
+  const hasMaterialSwatch = imageRoles.includes('material_swatch');
+  const hasBlueprint = imageRoles.some((r) => r.startsWith('blueprint_'));
+  const hasSketch = imageRoles.includes('sketch');
+  const hasViewport = imageRoles.includes('viewport');
+  const onlyMaterialSwatch = image && imageRoles.every((r) => r === 'material_swatch');
+  const onlyViewport = image && imageRoles.every((r) => r === 'viewport');
   const prompt = normalize(userPrompt).replace(/[_\s]+/g, ' ');
   const live = normalize(options.liveScene);
   const chosen = new Map();
@@ -52,17 +62,28 @@ export function selectCopilotSkills(userPrompt = '', options = {}) {
   if (Array.isArray(options.pinnedSkillIds)) {
     for (const value of options.pinnedSkillIds) add(resolveCopilotSkillId(value), 'pinned');
   }
-  if (image) add('reference-3d', 'image-attached');
+  if (onlyMaterialSwatch) {
+    add('surface-pbr', 'image-role:material_swatch');
+  } else if (image && !onlyViewport) {
+    add('reference-3d', 'image-attached');
+  }
   const build = /\b(build|model|dung|tao hinh|reconstruct|construct|design|thiet ke|xay)\b/.test(prompt);
   const ranked = COPILOT_SKILLS.map(({ id, intent }) => {
     const hits = new Set(prompt.match(new RegExp(intent.source, 'g'))).size;
     const scene = cues[id]?.test(live) ? 1 : 0;
-    const hint = id === 'cad-modeling' && (build || image) ? 2 : id === 'surface-pbr' && image ? 1 : 0;
-    return { id, score: hits * 5 + hint + scene };
+    let roleBoost = 0;
+    if (hasMaterialSwatch && id === 'surface-pbr') roleBoost += 8;
+    if (hasBlueprint && id === 'cad-modeling') roleBoost += 8;
+    if (hasSketch && (id === 'cad-modeling' || id === 'sculpt-polypaint')) roleBoost += 3;
+    if (hasViewport && id === 'camera-lighting') roleBoost += 4;
+    if (onlyViewport && id === 'runtime-budget') roleBoost += 2;
+    const hint = id === 'cad-modeling' && (build || (image && !onlyMaterialSwatch)) ? 2 : id === 'surface-pbr' && image ? 1 : 0;
+    return { id, score: hits * 5 + roleBoost + hint + scene };
   });
   for (const { id, score } of ranked.sort((a, b) => b.score - a.score)) {
     if (score) add(id, 'auto');
   }
+  if (onlyViewport && chosen.size < limit) add('reference-3d', 'image-attached');
   if (!chosen.size) add('cad-modeling', 'default');
   return [...chosen.values()];
 }

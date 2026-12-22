@@ -14,6 +14,8 @@ import {
   jsonChat,
 } from './probes_track431a1_turns_core.mjs';
 
+const VALID_VQA_JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwC1RRRXxJ+lH//Z';
+
 function withVisionScene(fn) {
   const prev = {
     THREE: globalThis.window.THREE,
@@ -28,7 +30,7 @@ function withVisionScene(fn) {
   scene.add(mesh);
   const camera = new THREE.PerspectiveCamera(45, 1.33, 0.1, 100);
   camera.position.set(4, 3, 5);
-  const domElement = { width: 640, height: 480, toDataURL: () => 'data:image/jpeg;base64,VQA' };
+  const domElement = { width: 640, height: 480, toDataURL: () => VALID_VQA_JPEG };
   const sm = { rootContainer: scene, _sceneEpoch: 0, objects: new Map([[mesh.uuid, mesh]]) };
   Object.assign(globalThis.window, {
     THREE,
@@ -41,7 +43,7 @@ function withVisionScene(fn) {
     const origCreate = globalThis.document.createElement;
     globalThis.document.createElement = (tag, ...rest) => {
       if (tag === 'canvas') {
-        return { width: 0, height: 0, getContext: () => ({ drawImage() {} }), toDataURL: () => 'data:image/jpeg;base64,VQA' };
+        return { width: 0, height: 0, getContext: () => ({ drawImage() {} }), toDataURL: () => VALID_VQA_JPEG };
       }
       return origCreate.call(globalThis.document, tag, ...rest);
     };
@@ -179,7 +181,7 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
             assert.equal(srv.requests.length, 2);
             const pass2Str = JSON.stringify(srv.requests[1].body.messages);
             assert.ok(pass2Str.includes('VISION SELF-CRITIQUE PASS'));
-            assert.ok(pass2Str.includes('data:image/jpeg;base64,VQA'));
+            assert.ok(pass2Str.includes(VALID_VQA_JPEG));
             assert.equal(JSON.stringify(copilot.conversationContext.turns).includes('VISION SELF-CRITIQUE PASS'), false,
               'critiquePrompt must not appear in committed turns');
             assert.equal(copilot.conversationContext.turns.length, 2);
@@ -224,7 +226,7 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
             assert.equal(srv.requests.length, 2);
             assert.deepEqual(execCalls, suffix === '08d3' ? ['pass1Code();', 'pass2Broken();'] : ['pass1Code();']);
             const critique = JSON.stringify(srv.requests[1].body.messages.at(-1));
-            assert.ok(critique.includes('VISION SELF-CRITIQUE PASS') && critique.includes('data:image/jpeg;base64,VQA'));
+            assert.ok(critique.includes('VISION SELF-CRITIQUE PASS') && critique.includes(VALID_VQA_JPEG));
             assert.equal(copilot.conversationContext.turns.length, 2,
               `vision Pass 2 failure must preserve pass1Code in turns (got len=${copilot.conversationContext.turns.length})`);
             assert.equal(copilot.conversationContext.turns[1].code, 'pass1Code();',

@@ -6,6 +6,12 @@
  * thinking isolation, and fail-closed native tool_use rejection.
  */
 
+import {
+  MAX_CHAT_IMAGES_PER_REQUEST,
+  MAX_CHAT_IMAGE_RAW_BYTES,
+  validateImageDataUrl,
+} from './ai-image-policy.js';
+
 export const ANTHROPIC_API_VERSION = '2023-06-01';
 export const ANTHROPIC_MAX_APP_TOKENS = 16384;
 const ALLOWED_ANTHROPIC_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -37,7 +43,7 @@ function parseAnthropicBase64Image(rawUrl) {
   };
 }
 
-function normalizeMessageBlocks(content) {
+function normalizeMessageBlocks(content, imgCounter = { count: 0 }) {
   if (typeof content === 'string') {
     return [{ type: 'text', text: content }];
   }
@@ -54,11 +60,22 @@ function normalizeMessageBlocks(content) {
       blocks.push({ type: 'text', text: part.text });
       continue;
     }
-    if (part.type === 'image_url' || part.image_url) {
+    if ('image_url' in part && part.type !== 'image_url') {
+      return { error: 'Phần tử image_url phải có type="image_url".', code: 'E_INVALID_IMAGE_URL', status: 400 };
+    }
+    if (part.type === 'image_url') {
       const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
       const imgBlock = parseAnthropicBase64Image(url);
       if (!imgBlock) {
         return { error: 'Anthropic chỉ chấp nhận ảnh base64 data URI (png/jpeg/gif/webp); từ chối URL từ xa.' };
+      }
+      imgCounter.count += 1;
+      if (imgCounter.count > MAX_CHAT_IMAGES_PER_REQUEST) {
+        return { error: `Vượt quá số lượng ảnh tối đa mỗi yêu cầu (${MAX_CHAT_IMAGES_PER_REQUEST} ảnh).`, code: 'E_TOO_MANY_IMAGES', status: 400 };
+      }
+      const sigCheck = validateImageDataUrl(url, { maxImageBytes: MAX_CHAT_IMAGE_RAW_BYTES, requireSignature: true });
+      if (!sigCheck.ok) {
+        return { error: sigCheck.message, code: sigCheck.code, status: sigCheck.status };
       }
       blocks.push(imgBlock);
       continue;
@@ -74,6 +91,7 @@ export function buildAnthropicMessagesPayload({ model, messages, temperature = 0
   }
   const systemParts = [];
   const outMessages = [];
+  const imgCounter = { count: 0 };
 
   for (const msg of messages) {
     if (!msg || typeof msg !== 'object') {
@@ -99,9 +117,9 @@ export function buildAnthropicMessagesPayload({ model, messages, temperature = 0
     if (role !== 'user' && role !== 'assistant') {
       return { ok: false, status: 400, code: 'E_INVALID_ARG', message: `Role "${String(role)}" không được hỗ trợ cho Anthropic.` };
     }
-    const blocks = normalizeMessageBlocks(msg.content);
+    const blocks = normalizeMessageBlocks(msg.content, imgCounter);
     if (!Array.isArray(blocks)) {
-      return { ok: false, status: 400, code: 'E_INVALID_ARG', message: blocks.error };
+      return { ok: false, status: blocks.status || 400, code: blocks.code || 'E_INVALID_ARG', message: blocks.error };
     }
     const prev = outMessages[outMessages.length - 1];
     if (prev && prev.role === role) {

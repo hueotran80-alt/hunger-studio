@@ -8,6 +8,10 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **22/12/2026 — Track 4.9A · Multimodal Inputs** trên nền `main@2c389f0`. Thống nhất nạp ảnh, kiểm tra chữ ký và ngân sách trước khi gửi, khôi phục bản nháp, giới hạn vòng đời ảnh và đặt Reference Plane. Lượt văn bản chuyển sang Vision QA tự động được huỷ khi người dùng xoá cảnh hoặc hội thoại. Chặn gửi khi đổi định dạng ảnh, giữ vai trò mới nhất và khôi phục ảnh gốc nếu chuyển đổi lỗi. Undo khi đặt Reference Plane khôi phục cả thứ tự chọn và đối tượng active. Các lệnh thêm đối tượng thông thường giữ hành vi cũ. 4.9B vẫn tách riêng.
+>
+> **Kiểm chứng tại máy** · `.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` PASS 72/72, gồm **5/5** bài trong `test_track49a_chat_image_security.py`. Chạy Node với `--import ./tests/three-resolve-hooks.mjs` cho `tests/test_track49a_multimodal_intake.mjs` PASS 7/7 và `tests/test_track49a_mutation_gate.mjs` PASS **17/17 killed**. `tests/test_track429_c1.mjs` PASS 28/28. Chromium `tests/test_track49a_multimodal_browser.mjs` PASS cả dev và dist bằng Worker thật với phản hồi AI giả lập trên loopback. Không dùng API trả phí.
+
 > **22/12/2026 — Track 4.8B, nghiệm thu độc lập tại máy trên `feat/track48b-realtime-voice-actions` từ `main@a927549`.** Đã chặn duyệt sai mục tiêu, câu phủ định, thao tác giả, phát lại mã cũ và ghi trực tiếp qua dispatcher. Xác nhận toàn kế hoạch trước khi hỏi riêng từng bước phá hủy. Tách preview khỏi scene xuất, giữ lịch sử phần đã ghi khi dừng, hủy thao tác còn trong hàng đợi và bỏ gói mic cũ sau khi luồng giao diện bị nghẽn. PASS `test_track48b_voice_actions.mjs` 19/19, `test_track48b_mutation_gate.mjs` 18/18, hồi quy 4.8A, 4.7, 4.3.1D–4.3.4, Bridge 14/14, parity 7/7, MCP 43/43 trên Python stdio và Edge HTTP. PASS `npm run test:dist` 11/11 và Chromium 4.8A/4.8B trên bản build, bao gồm kiểm tra hai lần duyệt xóa, Undo, tên gần giống, phủ định, thu hồi BYOK và màu trong viewport. PASS `test_track0_release_integrity.mjs` 6/6 và `test_release_boundaries.mjs`. Chromium dùng micro giả và WSS loopback. Chưa dùng Gemini Live trả phí, chưa chạy Docker hoặc CI từ xa. Chưa commit, push hay merge.
 
 > **21/12/2026 — Track 4.8A, nghiệm thu độc lập trên `feat/track48a-realtime-voice` từ `main@f05705d`, đã kiểm tra local trước PR.** Đã sửa lỗi phiên cũ đóng nhầm phiên mới, hủy lúc bắt tay, thu hồi khóa, GoAway, tắt mic còn dư mẫu, Stop nuốt lượt kế, hủy nhóm tool và cắt payload thiếu cờ. Khóa đích WSS theo catalog, giới hạn mint cùng origin, tách test dev khỏi bản build dist. PASS `.venv/bin/python -m unittest tests.test_track48a_realtime_voice` 6/6 và `node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_<suite>.mjs` với `audio_and_edge` 4/4, `session_and_tools` 8/8 (6 tool chỉ đọc), `races` 19/19, `mutation_gate` 8/8. Mutation hồi quy A2 78/78, D 32/32, PTT 10/10, Scene Intelligence 8/8. PASS `npm run test:browser`, `npm run test:dist` (11/11 và Voice), parity 7/7, MCP 43/43 trên mỗi transport. Chromium dùng WSS loopback và mic giả, đo tín hiệu Web Audio trước và sau khi ngắt. 40 tình huống đánh giá trực tiếp chưa chạy, không kết luận chất lượng giọng nói hay độ trễ Gemini thật. Chưa chạy CI từ xa hoặc Docker runtime.
@@ -151,6 +155,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 22/12/2026 — Kiểm tra 4.9A, giữ nguyên bộ đếm vì không đóng thêm mục AUDIT.
+
 > 22/12/2026 — Rà soát 4.8B tại máy. Giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.
 
 > 21/12/2026 — Nghiệm thu 4.8A tại máy, giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.

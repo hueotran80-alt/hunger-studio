@@ -4,6 +4,8 @@
  * commitCompletedTurn is an explicit stateful mutator on conversationContext.turns.
  */
 
+import { formatVisualInputManifest } from './ai-image-policy.js';
+
 const PROPOSED_ONLY_NOTE = '[Note: Proposed code only — not executed in the 3D scene.]';
 
 function selectHistoryWindow(committedTurns, maxHistoryEntries = 6) {
@@ -89,7 +91,12 @@ export function buildOpenAIMessageList({
       type: 'image_url',
       image_url: { url: img.dataUrl, detail: 'high' },
     }));
-    parts.push({ type: 'text', text: userPrompt });
+    const manifest = formatVisualInputManifest(images);
+    if (manifest) {
+      parts.push({ type: 'text', text: `${manifest}\n\n${userPrompt}` });
+    } else {
+      parts.push({ type: 'text', text: userPrompt });
+    }
     messages.push({ role: 'user', content: parts });
   } else {
     messages.push({ role: 'user', content: userPrompt });

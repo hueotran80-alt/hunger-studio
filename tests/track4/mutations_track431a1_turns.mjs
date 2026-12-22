@@ -59,7 +59,7 @@ export function buildTrack431a1Mutations() {
       (hit) => `const pendingTurn = createPendingUserTurn(rawPrompt || ((${hit}), ''));`),
     mut('M-A1-05b', CT, 'DUP-TURN-04a', 'FAIL', /turn 2 text-only must not carry prior image_url/,
       /if \(Array\.isArray\(images\) && images\.length > 0\) \{/,
-      (hit) => `if ((Array.isArray(images) && images.length > 0) || (Array.isArray(committedTurns) && committedTurns.length > 0 && ((${hit}), images = [{ dataUrl: 'data:image/png;base64,LEAK' }], true))) {`),
+      (hit) => `if ((Array.isArray(images) && images.length > 0) || (Array.isArray(committedTurns) && committedTurns.length > 0 && ((${hit}), images = [{ dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP8nyLHwMDAxAAGABMXAYXk0UpBAAAAAElFTkSuQmCC' }], true))) {`),
 
     mut('M-A1-05c', CT, 'DUP-TURN-04a', 'FAIL', /invalid image caption or payload/,
       /parts\.push\(\{ type: 'text', text: userPrompt \}\);/,

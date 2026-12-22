@@ -308,7 +308,7 @@ export async function createImageObject({
   mesh.updateMatrixWorld?.(true);
 
   if (sceneManager && typeof sceneManager.addObject === 'function') {
-    sceneManager.addObject(mesh, null, selectAfter, recordHistory);
+    sceneManager.addObject(mesh, null, selectAfter, recordHistory, { restoreSelection: imageMode === 'reference' });
   } else if (scene && typeof scene.add === 'function') {
     scene.add(mesh);
   }

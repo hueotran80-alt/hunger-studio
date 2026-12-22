@@ -185,6 +185,7 @@ export function buildSceneDigest(scene, options = {}) {
   const clips = new Set();
   const lights = [];
   const cameras = [];
+  const referencePlanes = [];
   const selectedLabels = [];
   const selectedEntries = [];
   const semantics = { brep: false, rig: false, modifiers: false, shaderGraph: false, paintLayers: false, physics: false, unlit: false };
@@ -294,6 +295,16 @@ export function buildSceneDigest(scene, options = {}) {
         boundsMode: snapEntry?.boundsMode || null,
       };
       objects.push(entry);
+      if (object.userData?.isImageObject) {
+        referencePlanes.push({
+          name: label,
+          agentId,
+          mode: String(object.userData.imageMode || 'reference'),
+          align: String(object.userData.align || 'view'),
+          baseWidth: round(object.userData.baseWidth || (size ? size[0] : 4)),
+          aspect: round(object.userData.aspect || 1, 3),
+        });
+      }
       if (selected) { selectedLabels.push(label); selectedEntries.push({ name: label, agentId, type: meshKind }); }
     } else if (object.isGroup || object.type === 'Group') {
       const label = labelFor(object, 'Group');
@@ -343,6 +354,7 @@ export function buildSceneDigest(scene, options = {}) {
     objects: objects.slice(0, maxObjects),
     lights: lights.slice(0, 8),
     cameras: cameras.slice(0, 6),
+    referencePlanes: referencePlanes.slice(0, 8),
     semantics,
     spatialAlerts: Array.isArray(options.spatialAlerts) ? options.spatialAlerts.slice(0, 6) : [],
     materials: Array.from(materials).sort().slice(0, 24),
@@ -380,6 +392,11 @@ export function fitLinesToBudget(lines, maxChars) {
 /**
  * Formats digest into complete, priority-ordered lines strictly within `maxChars`.
  */
+function cleanDigestLabel(raw, maxLen = 80) {
+  const s = String(raw || '').replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
 export function formatSceneDigestForPrompt(digest, options = {}) {
   if (!digest) return 'Scene digest unavailable.';
   const maxChars = Number.isFinite(options.maxChars) ? Math.max(200, options.maxChars) : 1600;
@@ -396,7 +413,7 @@ export function formatSceneDigestForPrompt(digest, options = {}) {
     `Scene: ${c.objects} objects (${c.meshes} meshes, ${c.groups} groups, ${c.lights} lights, ${c.cameras} cameras), ` +
     `${c.triangles} triangles / ${c.vertices} vertices, ${c.skinned} skinned, ${c.bones} bones.`,
   );
-  if (digest.selection.length) lines.push(`Selection: ${digest.selection.join(', ')}`);
+  if (digest.selection.length) lines.push(`Selection: ${digest.selection.map((s) => cleanDigestLabel(s)).join(', ')}`);
 
   // Include active/capability cues high in priority so they never get dropped.
   for (const cue of extraCues) lines.push(cue);
@@ -409,6 +426,12 @@ export function formatSceneDigestForPrompt(digest, options = {}) {
   if (digest.semantics?.physics) caps.push('physics');
   if (caps.length) lines.push(`Scene capabilities: ${caps.join(', ')}`);
   if (digest.semantics?.unlit) lines.push('Lighting: unlit (0 lights, no environment)');
+  if (Array.isArray(digest.referencePlanes) && digest.referencePlanes.length) {
+    const refSummary = digest.referencePlanes
+      .map((r) => `${cleanDigestLabel(r.name)}(${cleanDigestLabel(r.mode, 24)}, align:${cleanDigestLabel(r.align, 16)}, w:${r.baseWidth}m${r.agentId ? `, id:${cleanDigestLabel(r.agentId, 32)}` : ''})`)
+      .join('; ');
+    lines.push(`Reference planes: ${refSummary}`);
+  }
   if (Array.isArray(digest.spatialAlerts) && digest.spatialAlerts.length) {
     lines.push(`Spatial alerts: ${digest.spatialAlerts.join('; ')}`);
   }
@@ -416,21 +439,21 @@ export function formatSceneDigestForPrompt(digest, options = {}) {
   if (digest.objects.length) {
     lines.push('Objects (selected & largest first):');
     for (const object of digest.objects) {
-      const id = object.agentId ? `, id:${object.agentId}` : '';
+      const id = object.agentId ? `, id:${cleanDigestLabel(object.agentId, 32)}` : '';
       const sel = object.selected ? ', SELECTED' : '';
       const inst = object.instanceCount > 1 ? `, x${object.instanceCount}` : '';
-      const mat = object.material ? `, mat: ${object.material}` : '';
+      const mat = object.material ? `, mat: ${cleanDigestLabel(object.material)}` : '';
       const morph = object.morphTargets ? `, ${object.morphTargets} morphs` : '';
       const tris = object.type === 'Group' ? '' : `, ${object.triangles} tris`;
       const pos = Array.isArray(object.position) ? `, pos:[${object.position.join(',')}]` : '';
       const sz = Array.isArray(object.size) ? `, size:[${object.size.join(',')}]` : '';
-      lines.push(`- ${object.name} [${object.type}${id}${sel}${tris}${inst}${pos}${sz}${mat}${morph}]`);
+      lines.push(`- ${cleanDigestLabel(object.name)} [${object.type}${id}${sel}${tris}${inst}${pos}${sz}${mat}${morph}]`);
     }
   }
 
   if (digest.truncated) lines.push(`(${Math.max(0, c.objects - digest.objects.length)} smaller objects omitted)`);
-  if (digest.materials.length) lines.push(`Materials: ${digest.materials.join(', ')}`);
-  if (digest.clips.length) lines.push(`Animation clips: ${digest.clips.join(', ')}`);
+  if (digest.materials.length) lines.push(`Materials: ${digest.materials.map((m) => cleanDigestLabel(m)).join(', ')}`);
+  if (digest.clips.length) lines.push(`Animation clips: ${digest.clips.map((cl) => cleanDigestLabel(cl)).join(', ')}`);
   lines.push('Build ON these objects. Do not recreate what already exists unless the user asks.');
 
   return fitLinesToBudget(lines, maxChars);
