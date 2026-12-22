@@ -328,7 +328,16 @@ export class GeminiLiveClient {
       this._handlers.onInputTranscript?.({ text: sc.interimInputTranscription.text, isFinal: false, languageCode: sc.interimInputTranscription.languageCode || '', generation: gen });
     }
     if (sc.inputTranscription && typeof sc.inputTranscription.text === 'string') {
-      this._handlers.onInputTranscript?.({ text: sc.inputTranscription.text, isFinal: sc.inputTranscription.finished !== false, languageCode: sc.inputTranscription.languageCode || '', generation: gen });
+      const hasExplicitFinished = typeof sc.inputTranscription.finished === 'boolean';
+      const explicitFinished = sc.inputTranscription.finished === true;
+      this._handlers.onInputTranscript?.({
+        text: sc.inputTranscription.text,
+        isFinal: sc.inputTranscription.finished !== false,
+        finished: explicitFinished,
+        hasExplicitFinished,
+        languageCode: sc.inputTranscription.languageCode || '',
+        generation: gen,
+      });
     }
     if (sc.outputTranscription && typeof sc.outputTranscription.text === 'string') {
       this._handlers.onOutputTranscript?.({ text: sc.outputTranscription.text, languageCode: sc.outputTranscription.languageCode || '', generation: gen });

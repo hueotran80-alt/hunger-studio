@@ -319,6 +319,9 @@ export class VoiceAudioPipeline {
         if (this._disposed || myEpoch !== this._startEpoch) return;
         const msg = ev && ev.data;
         if (!msg) return;
+        // A blocked render thread can deliver seconds of worklet buffers in one task burst.
+        // Discard stale capture on the same AudioContext clock before it reaches the socket.
+        if (Number.isFinite(msg.capturedAt) && this._captureCtx.currentTime - msg.capturedAt > 0.4) return;
         if (msg.type === 'frame' && !this._muted) {
           this._onPcmFrame?.(msg);
         } else if (msg.type === 'rms') {

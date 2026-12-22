@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **22/12/2026 — Track 4.8B, nghiệm thu độc lập tại máy trên `feat/track48b-realtime-voice-actions` từ `main@a927549`.** Đã chặn duyệt sai mục tiêu, câu phủ định, thao tác giả, phát lại mã cũ và ghi trực tiếp qua dispatcher. Xác nhận toàn kế hoạch trước khi hỏi riêng từng bước phá hủy. Tách preview khỏi scene xuất, giữ lịch sử phần đã ghi khi dừng, hủy thao tác còn trong hàng đợi và bỏ gói mic cũ sau khi luồng giao diện bị nghẽn. PASS `test_track48b_voice_actions.mjs` 19/19, `test_track48b_mutation_gate.mjs` 18/18, hồi quy 4.8A, 4.7, 4.3.1D–4.3.4, Bridge 14/14, parity 7/7, MCP 43/43 trên Python stdio và Edge HTTP. PASS `npm run test:dist` 11/11 và Chromium 4.8A/4.8B trên bản build, bao gồm kiểm tra hai lần duyệt xóa, Undo, tên gần giống, phủ định, thu hồi BYOK và màu trong viewport. PASS `test_track0_release_integrity.mjs` 6/6 và `test_release_boundaries.mjs`. Chromium dùng micro giả và WSS loopback. Chưa dùng Gemini Live trả phí, chưa chạy Docker hoặc CI từ xa. Chưa commit, push hay merge.
+
 > **21/12/2026 — Track 4.8A, nghiệm thu độc lập trên `feat/track48a-realtime-voice` từ `main@f05705d`, đã kiểm tra local trước PR.** Đã sửa lỗi phiên cũ đóng nhầm phiên mới, hủy lúc bắt tay, thu hồi khóa, GoAway, tắt mic còn dư mẫu, Stop nuốt lượt kế, hủy nhóm tool và cắt payload thiếu cờ. Khóa đích WSS theo catalog, giới hạn mint cùng origin, tách test dev khỏi bản build dist. PASS `.venv/bin/python -m unittest tests.test_track48a_realtime_voice` 6/6 và `node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_<suite>.mjs` với `audio_and_edge` 4/4, `session_and_tools` 8/8 (6 tool chỉ đọc), `races` 19/19, `mutation_gate` 8/8. Mutation hồi quy A2 78/78, D 32/32, PTT 10/10, Scene Intelligence 8/8. PASS `npm run test:browser`, `npm run test:dist` (11/11 và Voice), parity 7/7, MCP 43/43 trên mỗi transport. Chromium dùng WSS loopback và mic giả, đo tín hiệu Web Audio trước và sau khi ngắt. 40 tình huống đánh giá trực tiếp chưa chạy, không kết luận chất lượng giọng nói hay độ trễ Gemini thật. Chưa chạy CI từ xa hoặc Docker runtime.
 
 > **21/12/2026 — Track 4.7, nghiệm thu local trên 8b43361.** Bản đầu trượt 9/9 phản chứng và lọt mutation docs.search rỗng. Đã sửa F01–F07 và phân nhóm catalog. PASS `REQUIRE_NO_SKIPS=1 npm run test:fast` (integrity 12/12, core 14/14, mutation 8/8), `npm run test:browser` (14/14 và các suite bổ sung), `npm run test:dist` 11/11. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track461_mcp_exit_gate.mjs --swiftshader` 43/43 trên Python và Edge. Probe độc lập nhận đủ 231/231 object qua cả hai transport, lọc theo ID vẫn thấy vật che, targetIds không tồn tại trả E_NOT_FOUND. Chưa có CI cho diff, chưa chạy Docker hoặc Tier 3 GPU.
@@ -149,6 +151,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 22/12/2026 — Rà soát 4.8B tại máy. Giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.
+
 > 21/12/2026 — Nghiệm thu 4.8A tại máy, giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.
 
 > 21/12/2026 — Đã kiểm chứng lại các lỗi 4.7 trên máy. Giữ nguyên bộ đếm vì chưa đóng thêm mục AUDIT.

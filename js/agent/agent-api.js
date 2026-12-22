@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { AgentError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
 import { acquireSceneWriteLease, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSync } from '../core/mutation-guard.js';
+import { verifyAndConsumeVoiceApproval } from '../ai/voice/voice-approval-authority.js';
 import { AgentUI } from './agent-ui.js';
 import { AgentManifest, SHORTCUTS } from './agent-manifest.js';
 import { createAssetTools } from './agent-assets.js';
@@ -110,7 +111,9 @@ export async function createAgent(app) {
       timeoutMs: execCtx.timeoutMs || null,
       deadlineAtMs: execCtx.deadlineAtMs,
       requestId: execCtx.requestId || null,
+      caller: execCtx.caller,
       confirmed: Boolean(execCtx.confirmed),
+      voiceApprovalProof: execCtx.voiceApprovalProof || null,
       toolId: execCtx.toolId || '',
       sceneEpoch: execCtx.sceneEpoch ?? sm._sceneEpoch,
     } : null;
@@ -141,6 +144,18 @@ export async function createAgent(app) {
     };
     reqCtx.requireConfirm = async (title, message, reqOpts = {}) => {
       reqCtx.assertActive();
+      if (trustedExec?.voiceApprovalProof) {
+        const check = verifyAndConsumeVoiceApproval(trustedExec.voiceApprovalProof, {
+          scope: 'destructive', sceneManager: sm, caller: trustedExec.caller, confirmed: trustedExec.confirmed,
+          toolId: trustedExec.toolId,
+          targetIdentity: reqOpts?.targetIdentity,
+        });
+        if (!check.ok) {
+          throw new AgentError(check.code || 'E_PERMISSION', 'Voice destructive approval rejected or expired.');
+        }
+        reqCtx.assertActive();
+        return;
+      }
       if (!reqOpts?.confirm) throw new AgentError('E_NEEDS_CONFIRM', title, 'Pass {confirm:true} to show a user confirmation dialog.');
       if (!await reqCtx.confirm({ title, message, danger: true })) {
         reqCtx.assertActive();
@@ -424,7 +439,7 @@ export async function createAgent(app) {
     },
     focus: id => { const o = ctx.node(id); app.engine.focusOnObject(o); return { agentId: id }; },
     rename: (id, name) => { assertArg(typeof name === 'string' && name.trim().length > 0 && name.length <= 200, 'Name must be 1–200 characters.'); const o = ctx.node(id); sm.renameObject(o, uniqueName(o, name.trim())); return describe(o, { compact: true }); },
-    delete: async (reqCtx, id, opts = {}) => { const o = ctx.node(id); await reqCtx.requireConfirm('Delete object', o.name, opts); return reqCtx.mutate('Delete object', () => { ctx.detach(o); return { agentId: id, deleted: true }; }); },
+    delete: async (reqCtx, id, opts = {}) => { const o = ctx.node(id); await reqCtx.requireConfirm('Delete object', o.name, { ...opts, targetIdentity: id }); return reqCtx.mutate('Delete object', () => { ctx.detach(o); return { agentId: id, deleted: true }; }); },
     clear: async (reqCtx, opts = {}) => { await reqCtx.requireConfirm('Clear scene', 'Delete all user objects in the scene?', opts); return reqCtx.mutate('Clear scene', () => { const nodes = ctx.scan(); nodes.filter(o => !nodes.includes(o.parent)).forEach(ctx.detach); return { cleared: true }; }); }
   }, Object.fromEntries(['tree', 'find', 'info', 'select', 'focus', 'rename', 'delete', 'clear'].map(k => [k, {
     bucket: 'scene',
