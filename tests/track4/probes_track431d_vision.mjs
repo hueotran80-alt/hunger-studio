@@ -34,6 +34,7 @@ export function createTrack431dVisionProbes(deps = {}) {
         });
         const refineEntered = createBarrier();
         const refineRelease = createBarrier();
+        const committed = { description: 'Vision Refine fixture' };
         let execCalls = 0;
         let seenHumanModeDuringExec = null;
         copilot._callWithFailover = async () => {
@@ -47,6 +48,8 @@ export function createTrack431dVisionProbes(deps = {}) {
           assert.equal(opts.skipHumanAnimation, true);
           assert.equal(opts.selfCorrectionMode, true);
           assert.equal(typeof opts.validateCandidate, 'function');
+          // The positive control models a commit. A bare true is a no-op in 4.10C.
+          opts.onExecutionResult({ transaction: committed, checkUndoDrift: () => ({ drifted: false }) });
           return true;
         };
 
@@ -80,6 +83,7 @@ export function createTrack431dVisionProbes(deps = {}) {
           turn: turnActive,
         });
         assert.equal(okRefine?.ok, true);
+        assert.equal(copilot._lastDslSelfCorrection?.command, committed);
         assert.equal(execCalls, 1);
         assert.equal(seenHumanModeDuringExec, true, 'refineCurrentSceneWithVision must pass skipHumanAnimation instead of mutating this.settings.humanConstructionMode');
         copilot._turnController.finishTurn(turnActive);
