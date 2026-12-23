@@ -156,6 +156,20 @@ export async function executeAuthorizedAiFetch({
   if (isTurnAborted()) {
     throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', category: 'aborted', retryableSafe: false });
   }
+  const assertCloudRoute = () => {
+    if (copilot?.isLocalOnlyMode?.() || turnPlan?.routeMode === 'local_only' || turnPlan?.routeScope === 'local') {
+      throw Object.assign(
+        new Error('Đang bật chế độ Local Only — đã chặn yêu cầu gửi tới Cloud của Studio.'),
+        { code: 'E_LOCAL_ONLY_BLOCKED', category: 'policy', retryableSafe: false },
+      );
+    }
+    if (turnPlan?.routeDecision?.fallbackFrom === 'local' && !copilot?.isHybridCloudAllowed?.()) {
+      throw Object.assign(new Error('Quyền chuyển sang Cloud đã bị thu hồi.'), {
+        code: 'E_LOCAL_CLOUD_FALLBACK_DISABLED', category: 'policy', retryableSafe: false,
+      });
+    }
+  };
+  assertCloudRoute();
   const useCloudRoute = Boolean(turnPlan.useCloudRoute);
   const apiPath = turnPlan.apiPath || (useCloudRoute ? '/api/cloud/ai/chat' : '/api/ai/chat');
   const preUrl = resolveTrustedAiApiUrl({
@@ -170,6 +184,7 @@ export async function executeAuthorizedAiFetch({
     await cloudClient._ensureFresh();
   }
   // === FINAL SYNCHRONOUS BARRIER + IMMEDIATE fetch() DISPATCH (ZERO MICROTASK GAP) ===
+  assertCloudRoute();
   if (isTurnAborted()) {
     throw Object.assign(new Error('Đã dừng yêu cầu AI theo thao tác của bạn.'), { code: 'E_ABORTED', category: 'aborted', retryableSafe: false });
   }

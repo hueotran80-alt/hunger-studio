@@ -461,6 +461,10 @@ class Wave1HardeningTests(ApiTestBase):
         self.assertEqual(st_e, 200)
         csp_e = {k.lower(): v for k, v in hdrs_e.items()}.get("content-security-policy", "")
         self.assertIn("frame-ancestors *", csp_e)
+        connect = next(x.strip() for x in csp.split(";") if x.strip().startswith("connect-src "))
+        presets = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (11434, 1234)}
+        self.assertEqual({v for v in connect.split() if v.startswith("http://")}, presets)
+        self.assertFalse(presets.intersection(csp_e.split()))
 
     def test_tts_does_not_scrape_google_translate(self):
         src = (Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")

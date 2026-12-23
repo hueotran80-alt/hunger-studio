@@ -8,11 +8,18 @@ import { formatVisualInputManifest } from './ai-image-policy.js';
 
 const PROPOSED_ONLY_NOTE = '[Note: Proposed code only — not executed in the 3D scene.]';
 
-function selectHistoryWindow(committedTurns, maxHistoryEntries = 6) {
+function selectHistoryWindow(committedTurns, maxHistoryEntries = 6, historyScope = null) {
   if (!Array.isArray(committedTurns) || maxHistoryEntries <= 0) return [];
-  const valid = committedTurns.filter(
-    (turn) => turn && (turn.role === 'user' || turn.role === 'assistant') && typeof turn.text === 'string',
-  );
+  const valid = committedTurns.filter((turn) => {
+    if (!turn || (turn.role !== 'user' && turn.role !== 'assistant') || typeof turn.text !== 'string') {
+      return false;
+    }
+    if (historyScope === 'cloud' || historyScope === 'local') {
+      const origin = turn.origin === 'local' ? 'local' : 'cloud';
+      if (origin !== historyScope) return false;
+    }
+    return true;
+  });
   const window = valid.slice(-maxHistoryEntries);
   if (valid.length > maxHistoryEntries && window.length > 0 && window[0].role === 'assistant') {
     return window.slice(1);
@@ -38,24 +45,29 @@ export function commitCompletedTurn(
   conversationContext,
   expectedTurnsRef,
   pendingTurn,
-  { text = '', code = null, executed = undefined, timestamp = Date.now() } = {},
+  { text = '', code = null, executed = undefined, origin = 'cloud', timestamp = Date.now() } = {},
 ) {
   if (!conversationContext || !Array.isArray(conversationContext.turns)) return false;
   if (conversationContext.turns !== expectedTurnsRef) return false;
   if (!pendingTurn || pendingTurn.committed === true) return false;
 
+  const safeOrigin = origin === 'local' ? 'local' : 'cloud';
   const userEntry = {
     role: 'user',
     text: pendingTurn.text,
+    origin: safeOrigin,
     timestamp: pendingTurn.timestamp,
   };
   const assistantEntry = {
     role: 'assistant',
     text: String(text || ''),
-    code: code ?? null,
+    code: safeOrigin === 'local' ? null : (code ?? null),
+    origin: safeOrigin,
     timestamp,
   };
-  if (code && executed === false) {
+  if (safeOrigin === 'local') {
+    assistantEntry.executed = false;
+  } else if (code && executed === false) {
     assistantEntry.executed = false;
   }
 
@@ -70,9 +82,11 @@ export function buildOpenAIMessageList({
   userPrompt,
   images = [],
   maxHistoryEntries = 6,
+  historyScope = 'cloud',
 }) {
+  const safeScope = historyScope === 'local' ? 'local' : 'cloud';
   const messages = [{ role: 'system', content: systemPrompt }];
-  for (const turn of selectHistoryWindow(committedTurns, maxHistoryEntries)) {
+  for (const turn of selectHistoryWindow(committedTurns, maxHistoryEntries, safeScope)) {
     let content = turn.text;
     if (turn.role === 'assistant' && turn.code) {
       content = `${turn.text}\n\`\`\`javascript\n${turn.code}\n\`\`\``;

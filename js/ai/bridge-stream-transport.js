@@ -135,6 +135,12 @@ export function createBridgeStreamTransport(copilot, options = {}) {
       }
 
       const activeSignal = controller ? controller.signal : parentSignal;
+      if (copilot?.isLocalOnlyMode?.() || plan?.routeMode === 'local_only' || plan?.routeScope === 'local') {
+        throw Object.assign(
+          new Error('Đang bật chế độ Local Only — đã chặn yêu cầu Bridge tới Cloud của Studio.'),
+          { code: 'E_LOCAL_ONLY_BLOCKED', category: 'policy', retryableSafe: false },
+        );
+      }
       const executed = await executeAuthorizedAiFetch({
         turnPlan: plan,
         copilot,

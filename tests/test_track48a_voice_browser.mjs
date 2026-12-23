@@ -440,6 +440,27 @@ async function runBrowserMode(mode, rootDir, tls) {
     await browser.evalAsync("window.aiCopilot._setByokKey('gemini', '')");
     await waitFor(() => conn3.closed, 'credential revocation');
     assert.deepEqual(await browser.evalAsync('window.__tracks.map(t=>t.readyState)'), ['ended','ended']);
+    // 4.12A: close an actual streaming session, then verify no reconnect or token renewal.
+    await browser.evalAsync(`window.aiCopilot._setByokKey('gemini', ${JSON.stringify(fakeByok)});
+      document.getElementById('copilot-btn-live-voice').click()`);
+    const conn4 = await waitFor(() => mockWs.connections[3]?.setup && mockWs.connections[3], 'Voice before Local Only');
+    await waitFor(() => mockWs.audioFrames.some(f => f.connId === 4), 'audio before Local Only', 10000);
+    const before = mintRequests;
+    await browser.evalAsync("window.aiCopilot.setAiRoutingMode('local_only', {persist:false})");
+    await waitFor(() => conn4.closed, 'Local Only must close the active socket');
+    const framesAtClose = mockWs.audioFrames.length;
+    const blocked = await browser.evalAsync(`(async () => ({
+      code: (await window.aiCopilot.liveVoiceCoordinator.startSession()).code,
+      tracks: window.__tracks.map(t => t.readyState),
+      ptt: window.aiCopilot.voiceCoordinator.startPtt(),
+    }))()`);
+    assert.equal(blocked.code, 'E_LOCAL_ONLY_BLOCKED');
+    assert.equal(blocked.ptt, false);
+    assert.deepEqual(blocked.tracks, ['ended','ended','ended']);
+    await new Promise(resolve => setTimeout(resolve, 480));
+    assert.equal(mockWs.connections.length,4);
+    assert.equal(mockWs.audioFrames.length,framesAtClose);
+    assert.equal(mintRequests,before);
     assert.equal(finalCheck.localHasToken, false);
     assert.equal(finalCheck.sessionHasToken, false);
     assert.equal(browser.pageErrors.length, 0, `${mode} pageErrors: ${browser.pageErrors.join('; ')}`);

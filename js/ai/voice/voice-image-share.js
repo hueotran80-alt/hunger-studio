@@ -159,6 +159,7 @@ export function supportsImageShare(coord) {
 
 export function canCoordinatorShareImage(coord) {
   if (!coord || !coord.isActive || !coord._client?.isReady) return false;
+  if (coord._copilot?.isLocalOnlyMode?.()) return false;
   if (coord._sharingImageInFlight) return false;
   if (!SHARE_PHASES.includes(coord._phase)) return false;
   if (coord._planManager?.activePlan || BLOCKED_VOICE_SHARE_PLAN_STATES.includes(coord._planManager?.state)) return false;
@@ -174,6 +175,9 @@ export async function executeOneShotVoiceShare({
   prepareFn = prepareVoiceShareFrame,
   isSourceCurrent = () => true,
 } = {}) {
+  if (coordinator?._copilot?.isLocalOnlyMode?.()) {
+    return { ok: false, code: 'E_LOCAL_ONLY_BLOCKED', message: 'Đang bật chế độ Local Only — đã chặn chia sẻ ảnh lên Cloud.', frameSent: false, contextSent: false };
+  }
   if (!coordinator || !coordinator.isActive || !coordinator._client?.isReady) {
     return { ok: false, code: 'E_NOT_READY', message: 'Phiên Live Voice chưa sẵn sàng để chia sẻ ảnh.', frameSent: false, contextSent: false };
   }
@@ -215,6 +219,7 @@ export async function executeOneShotVoiceShare({
 
   const stillOwned = Boolean(
     coordinator._isCurrentSession(sessionId)
+    && !coordinator._copilot?.isLocalOnlyMode?.()
     && coordinator._client === client
     && client.isReady
     && client.socketGeneration === socketGen
