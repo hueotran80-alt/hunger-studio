@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **24/12/2026 — [PR #45](https://github.com/hueotran80-alt/hunger-studio/pull/45) · tương thích mutation lịch sử hội thoại**. Tham số `safeScope` làm hai mutation A1 không còn khớp vòng lặp. Giữ bộ lọc phạm vi khi mô phỏng bỏ nhầm câu hỏi lặp lại và mất lịch sử. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_mutation_gate.mjs` (41/41), A1 baseline (32/32), 4.12A (14/14, 17/17 mutation). Không thay đổi mã ứng dụng.
+
 > **24/12/2026 — Track 4.12A · Review độc lập Local AI Companion & Hybrid Routing** trên nền `main@ab0be9b`, nhánh `feat/track412a-local-ai-routing`. Đã sửa mất cờ model từ xa qua alias Ollama, quyền Hybrid/BYOK thay đổi trong lúc chờ, gửi nhầm qua Bridge, thực thi DSL khi fallback hỏi đáp, nhận phản hồi rỗng/cụt và phân loại lệnh tiếng Việt. PASS `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track412a_hybrid_router.mjs` (14/14), `tests/test_track412a_mutation_gate.mjs` (17/17 bị phát hiện đúng nguyên nhân), `npm run build`, Chromium dev/dist cho 4.12A, 4.8A và 4.10C, smoke 4.3.1A2 (3/3), `.venv/bin/python -m unittest tests/test_security.py` (36/36). Dùng dịch vụ mô phỏng và khóa giả. Chưa đo suy luận model thật hoặc quyền mạng từ tên miền triển khai. CI theo dõi qua GitHub Actions.
 
 > **24/12/2026 — Review kế hoạch 4.12A trên ab0be9b** · Chưa triển khai. Probe Node với dữ liệu giả xác nhận lịch sử hiện dùng chung, SSE từ chối native tool_calls và runToolLoop có thể gọi executor hai lần trong một bước. Cần cô lập lịch sử Local, nêu rõ phạm vi xử lý cục bộ và khóa quyền trước khi thực thi.
@@ -181,7 +183,7 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
-> 24/12/2026 — Đã kiểm chứng và sửa 4.12A trước khi gửi PR. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.
+> 24/12/2026 — Đã kiểm chứng 4.12A và cập nhật hai mutation A1 trên PR #45. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.
 
 > 24/12/2026 — Review thiết kế 4.12A, giữ nguyên bộ đếm.
 

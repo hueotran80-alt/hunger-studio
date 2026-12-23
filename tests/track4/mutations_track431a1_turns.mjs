@@ -7,6 +7,7 @@
 const CP = 'js/ai/ai-copilot.js';
 const CT = 'js/ai/conversation-turns.js';
 const SB = 'js/core/studio-bridge.js';
+const historyLoop = /for \(const turn of selectHistoryWindow\(committedTurns, maxHistoryEntries, safeScope\)\) \{/;
 
 function mut(id, targetFile, targetProbe, expectedStatus, reason, anchor, replace) {
   return Object.freeze({ id, kind: 'esm', targetFile, targetProbe, expectedStatus, reason, anchor, replace });
@@ -34,8 +35,8 @@ export function buildTrack431a1Mutations() {
       /if \(Array\.isArray\(images\) && images\.length > 0\) \{/,
       (hit) => `const prevUsers = messages.filter((m) => m.role === 'user'); const lastUser = prevUsers[prevUsers.length - 1]; if (lastUser && lastUser.content === userPrompt) { (${hit}); return messages; } if (Array.isArray(images) && images.length > 0) {`),
     mut('M-A1-02b', CT, 'DUP-TURN-02', 'FAIL', /repeated user turn expected 2 user messages in req\[1\], got 1/,
-      /for \(const turn of selectHistoryWindow\(committedTurns, maxHistoryEntries\)\) \{/,
-      (hit) => `for (const turn of selectHistoryWindow(committedTurns, maxHistoryEntries)) { if (turn.role === 'user' && turn.text === userPrompt) { (${hit}); continue; }`),
+      historyLoop,
+      (hit, full) => `${full} if (turn.role === 'user' && turn.text === userPrompt) { (${hit}); continue; }`),
 
     // M-A1-03: Double-commit guard disabled + intermediate assistant duplicate on retry
     mut('M-A1-03a', CT, 'DUP-TURN-10c', 'FAIL', /double-commit must return false and keep turns\.length === 2/,
@@ -70,8 +71,8 @@ export function buildTrack431a1Mutations() {
 
     // M-A1-06: Lost committed history
     mut('M-A1-06a', CT, 'DUP-TURN-02', 'FAIL', /missing prior committed history in req\[1\]/,
-      /for \(const turn of selectHistoryWindow\(committedTurns, maxHistoryEntries\)\)/,
-      (hit) => `for (const turn of (committedTurns?.length ? ((${hit}), []) : []))`),
+      historyLoop,
+      (hit, full) => `${full} (${hit}); break;`),
 
     // M-A1-07: Error/abort/empty contamination & failure history reset
     mut('M-A1-07a', CP, 'DUP-TURN-05a', 'FAIL', /history mutated after HTTP 500 failure/,
