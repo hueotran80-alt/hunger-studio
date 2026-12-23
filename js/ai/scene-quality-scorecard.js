@@ -334,6 +334,39 @@ export function* computeSceneQualityScorecardSteps(root, options = {}) {
     insufficient_data: geometricFindings.filter((f) => f.confidence === 'insufficient_data').length,
   };
 
+  // Full un-truncated affected target keys (Track 4.10B — never capped at 12 preview items)
+  const toTargetKeys = (list) => [...new Set((Array.isArray(list) ? list : []).map((o) => o?.agentId || o?.name).filter(Boolean))];
+  const relKeys = (rels) => [...new Set((Array.isArray(rels) ? rels : []).flatMap((r) => [r?.a, r?.b]).filter(Boolean))];
+  const framingCriticalStatuses = new Set(['out_of_frustum', 'behind_camera', 'before_near_plane', 'beyond_far_plane', 'camera_inside']);
+  const framingCriticalObjs = framing ? framing.objects.filter((o) => framingCriticalStatuses.has(o.status)) : [];
+  const exactAffectedTargets = {
+    floating: toTargetKeys(floatingObjs.filter((o) => o.confidence === 'exact')),
+    sunk: toTargetKeys(sunkObjs.filter((o) => o.confidence === 'exact')),
+    interpenetrating: relKeys(interpenetratingRels.filter((r) => r.confidence === 'exact')),
+    coplanar: relKeys(coplanarRels.filter((r) => r.confidence === 'exact')),
+    scaleAnomalies: toTargetKeys(spatial.scaleAnomalies),
+    framing: toTargetKeys(framingCriticalObjs),
+    topology: toTargetKeys([
+      ...topology.items.nanBounds,
+      ...topology.items.nonManifold,
+      ...topology.items.degenerate,
+    ]),
+  };
+  const affectedTargets = {
+    floating: toTargetKeys(floatingObjs),
+    sunk: toTargetKeys(sunkObjs),
+    interpenetrating: relKeys(interpenetratingRels),
+    coplanar: relKeys(coplanarRels),
+    scaleAnomalies: exactAffectedTargets.scaleAnomalies,
+    framing: exactAffectedTargets.framing,
+    topology: toTargetKeys([
+      ...topology.items.nanBounds,
+      ...topology.items.nonManifold,
+      ...topology.items.degenerate,
+      ...topology.items.invertedNormals,
+    ]),
+  };
+
   return {
     schemaVersion: '4.10A',
     sceneSummary: {
@@ -382,6 +415,8 @@ export function* computeSceneQualityScorecardSteps(root, options = {}) {
     geometricFindings,
     artisticAdvisories,
     confidenceSummary,
+    affectedTargets,
+    exactAffectedTargets,
     incomplete,
     truncated: incomplete,
     truncationReasons,
@@ -393,6 +428,14 @@ export function* computeSceneQualityScorecardSteps(root, options = {}) {
       topologyAnalyzedTriangles: topology.analyzedTriangles,
     },
   };
+}
+
+/**
+ * Computes a Scene Quality Scorecard strictly synchronously (returns a plain object,
+ * NEVER a Promise) for zero-await trial evaluation in Track 4.10B.
+ */
+export function computeSceneQualityScorecardSync(root, options = {}) {
+  return finishSceneWork(computeSceneQualityScorecardSteps(root, options));
 }
 
 /**

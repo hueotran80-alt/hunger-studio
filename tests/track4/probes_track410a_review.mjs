@@ -134,12 +134,15 @@ export function createReviewProbes(mods, harness) {
           cp.settings.provider = 'openai';
           cp.serverCapabilities = { openai: true };
           cp._captureDiagnosticSnapshot = () => ({ dataUrl: png, metrics: {} });
-          let hop = 0;
-          await installAgentOrchestrator(cp, { agent, commandRegistry, maxSteps: 4, transport: async () =>
-            ++hop === 1 ? JSON.stringify({ tool: 'object.create', args: [{ type: 'cube', name: 'QAAdded' }] }) : 'done' });
+          let hop = 0, requestReadOnly;
+          await installAgentOrchestrator(cp, { agent, commandRegistry, maxSteps: 4, transport: async (_messages, _provider, plan) => {
+            requestReadOnly = plan.execPolicy.readOnly;
+            return ++hop === 1 ? JSON.stringify({ tool: 'object.create', args: [{ type: 'cube', name: 'QAAdded' }] }) : 'done';
+          } });
           const depth = sm.undoStack.length;
           const res = await cp.refineCurrentSceneWithVision({ turnPlan: { provider: 'openai', execPolicy: { allowCodeExecution: true, readOnly: false } } });
-          assert.ok(hop > 0);
+          assert.equal(hop, 1, 'Pass 2 must not reenter the tool loop');
+          assert.equal(requestReadOnly, true, 'Pass 2 request lost read-only policy');
           assert.equal(sm.undoStack.length, depth, 'Unexpected Pass 2 tool mutation');
           assert.equal(res.ok, false);
         });

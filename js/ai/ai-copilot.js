@@ -35,7 +35,10 @@ import { extractSceneGraphSnapshot } from '../core/scene-intelligence.js';
 import { analyzeSceneSpatialGraph } from '../core/scene-spatial-analysis.js';
 import { escapeHtml } from '../core/escape-html.js';
 import { undoAgentTurnTrace } from './agent-orchestrator.js';
-import { computeSceneQualityScorecard, formatScorecardForPrompt } from './scene-quality-scorecard.js';
+import { createRegistryToolExecutor } from './registry-tool-executor.js';
+import { computeSceneQualityScorecard, computeSceneQualityScorecardSync, formatScorecardForPrompt } from './scene-quality-scorecard.js';
+import { evaluateCorrectionDelta } from './scene-correction-evaluator.js';
+import { runBoundedSelfCorrection, withCorrectionDeadline } from './scene-self-correction.js';
 import { bindSceneRevision } from './agent-observation.js';
 import { captureMultiViewObservation, mapReferenceRoleToView } from './scene-observation-capture.js';
 import {
@@ -2031,10 +2034,21 @@ export class AICopilot {
     this._lastObservationSummary = null;
   }
 
+  _cancelActiveSelfCorrection() {
+    this._selfCorrectionEpoch = (this._selfCorrectionEpoch || 0) + 1;
+    if (this._activeSelfCorrectionControllers) {
+      for (const ac of this._activeSelfCorrectionControllers) {
+        try { ac.abort(Object.assign(new Error('Self-correction cancelled.'), { code: 'E_CANCELLED' })); } catch (_) {}
+      }
+      this._activeSelfCorrectionControllers.clear();
+    }
+  }
+
   dispose() {
     this._disposed = true;
     this._conversationEpoch = (this._conversationEpoch || 0) + 1;
     this._cancelActiveObservations();
+    this._cancelActiveSelfCorrection();
     this.stopGeneration();
     this._clearTransientImages();
     this.voiceCoordinator?.stopPtt?.();
@@ -2046,6 +2060,8 @@ export class AICopilot {
     this._cancelActiveBuildAnimation();
     if (this._activeTurnHasImages) this.stopGeneration();
     this._cancelActiveObservations();
+    this._cancelActiveSelfCorrection();
+    this._lastSelfCorrectionTrace = null;
     const studioInst = this.studio || (typeof window !== 'undefined' ? window.studio : null);
     if (studioInst && typeof studioInst.clearScene === 'function') {
       studioInst.clearScene();
@@ -2069,6 +2085,7 @@ export class AICopilot {
     if (this._activeTurnHasImages) this.stopGeneration();
     this._cancelActiveObservations();
     this.conversationContext.turns = [];
+    this._cancelActiveSelfCorrection();
     this._invalidateStaleChatImageControls();
     this._clearTransientImages();
     if (this.messageList) {
@@ -3274,6 +3291,49 @@ export class AICopilot {
       if (res.ok) {
         this._lastAgentTurnTrace = null;
       }
+      if (res.ok) this._lastSelfCorrectionTrace = null;
+      return res;
+    } finally {
+      this._undoingAgentTurn = false;
+    }
+  }
+
+  /**
+   * Reverts ONLY the most recent accepted bounded self-correction transaction (Track 4.10B).
+   * Preserves the primary AI turn and any unrelated user history; fails closed on readOnly/busy/drift.
+   */
+  async undoLastSelfCorrection() {
+    if (this._undoingAgentTurn) {
+      return { ok: false, code: 'E_BUSY', error: 'Đang thực hiện hoàn tác trước đó.', undoneSteps: 0 };
+    }
+    const trace = this._lastSelfCorrectionTrace || null;
+    const execPolicy = resolveCopilotExecutionPolicy(this);
+    const win = typeof window !== 'undefined' ? window : null;
+    this._undoingAgentTurn = true;
+    try {
+      const res = await undoAgentTurnTrace({
+        trace,
+        commandRegistry: win?.commandRegistry || null,
+        agent: win?.agent || null,
+        execPolicy,
+        isGenerating: Boolean(this.isGenerating),
+      });
+      if (res.ok) {
+        const undoneId = trace?.committedTxIds?.[0] || null;
+        this._lastSelfCorrectionTrace = null;
+        if (undoneId && this._lastAgentTurnTrace && Array.isArray(this._lastAgentTurnTrace.committedTxIds)) {
+          const remaining = this._lastAgentTurnTrace.committedTxIds.filter((id) => id !== undoneId);
+          this._lastAgentTurnTrace = remaining.length > 0
+            ? {
+                ...this._lastAgentTurnTrace,
+                committedTxIds: remaining,
+                undoSteps: remaining.length,
+                undoDepthAfter: res.undoDepthAfter ?? this._lastAgentTurnTrace.undoDepthAfter,
+                canUndo: true,
+              }
+            : null;
+        }
+      }
       return res;
     } finally {
       this._undoingAgentTurn = false;
@@ -3692,7 +3752,40 @@ export class AICopilot {
           return buildAbortedReturn();
         }
         let observationSummary = null;
+        let selfCorrection = null;
         if (Array.isArray(result.committedTxIds) && result.committedTxIds.length > 0 && isContextCurrent()) {
+          if (!turnPlan?.execPolicy?.readOnly && this.settings.autoRunCode !== false) {
+            try {
+              const scopedTargetIds = result.correctionTargetIds || [];
+              selfCorrection = await this._runPostTurnSelfCorrection({
+                promptText: effectivePrompt,
+                scopedTargetIds,
+                turnPlan,
+                turn,
+              });
+              if (selfCorrection?.status === 'IMPROVED_ACCEPTED' && selfCorrection.committedTxId) {
+                result.committedTxIds = [...result.committedTxIds, selfCorrection.committedTxId];
+                if (result.turnTrace) {
+                  const smDepth = typeof window !== 'undefined' && Array.isArray(window.sceneManager?.undoStack)
+                    ? window.sceneManager.undoStack.length
+                    : result.turnTrace.undoDepthAfter;
+                  result.turnTrace = {
+                    ...result.turnTrace,
+                    committedTxIds: [...(result.turnTrace.committedTxIds || []), selfCorrection.committedTxId],
+                    undoSteps: (result.turnTrace.committedTxIds?.length || 0) + 1,
+                    undoDepthAfter: smDepth,
+                    canUndo: true,
+                  };
+                }
+              }
+            } catch (_) {
+              selfCorrection = null;
+            }
+            if (!turn.isActive() || !isContextCurrent()) {
+              if (turn.isCurrent()) this._hideThinking();
+              return buildAbortedReturn();
+            }
+          }
           try {
             const postObs = await this.observeCurrentScene({
               includeVisual: false,
@@ -3731,6 +3824,7 @@ export class AICopilot {
           ...(Array.isArray(result.committedTxIds) && result.committedTxIds.length ? { committedTxIds: result.committedTxIds } : {}),
           ...(result.turnTrace ? { turnTrace: result.turnTrace } : {}),
           ...(observationSummary ? { observationSummary } : {}),
+          ...(selfCorrection ? { selfCorrection } : {}),
         };
       }
 
@@ -3871,6 +3965,7 @@ export class AICopilot {
     if (enabled) return;
     this._visionEpoch = (this._visionEpoch || 0) + 1;
     this._cancelActiveObservations();
+    this._cancelActiveSelfCorrection();
     if (this._activeTurnHasImages && this.isGenerating) this.stopGeneration();
   }
 
@@ -3943,12 +4038,150 @@ export class AICopilot {
     };
   }
 
+  /**
+   * Post-turn bounded self-correction for Structured Agent turns (Track 4.10B).
+   * Enforces 1 round / 1 request, position-only object.transform on scoped exact targets,
+   * Geometry-only fallback for non-vision models (0 image_url), and cancellation on Stop/Clear/BYOK.
+   */
+  async _runPostTurnSelfCorrection({
+    promptText = '',
+    scopedTargetIds = [],
+    turnPlan = null,
+    turn = null,
+  } = {}) {
+    const win = typeof window !== 'undefined' ? window : null;
+    const sm = win?.sceneManager || null;
+    const eng = win?.engine || this.studio?.engine || null;
+    const root = sm?.rootContainer || sm?.scene || eng?.scene || null;
+    const agent = win?.agent || null;
+    const commandRegistry = win?.commandRegistry || this.__agentToolBridge?.commandRegistry || null;
+    if (!root || !agent?._tx) return { ok: false, status: 'SKIPPED_UNAVAILABLE', committedTxId: null };
+
+    const admitted = turnPlan || this._activeTurnPlan || null;
+    const policy = admitted?.execPolicy || resolveCopilotExecutionPolicy(this);
+    if (policy?.readOnly || this.settings.autoRunCode === false) {
+      return { ok: false, status: 'SKIPPED_READ_ONLY', committedTxId: null };
+    }
+    if (!this._activeSelfCorrectionControllers) this._activeSelfCorrectionControllers = new Set();
+
+    const startConvEpoch = this._conversationEpoch || 0;
+    const startCorrEpoch = this._selfCorrectionEpoch || 0;
+    const startVisionEpoch = this._visionEpoch || 0;
+    const startByokEpoch = this._byokEpoch || 0;
+    const startSceneEpoch = sm?._sceneEpoch ?? 0;
+    const corrAc = new AbortController();
+    const parentSignal = turn?.signal || admitted?.signal || null;
+    const onParentAbort = () => {
+      try { corrAc.abort(parentSignal?.reason || Object.assign(new Error('Self-correction cancelled.'), { code: 'E_CANCELLED' })); } catch (_) {}
+    };
+    if (parentSignal?.aborted) onParentAbort();
+    else parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
+    this._activeSelfCorrectionControllers.add(corrAc);
+
+    const provider = normalizeClientProvider(admitted?.provider || this.settings.provider, this.serverCapabilities);
+    const model = admitted?.model || this._modelForProvider(provider);
+    const canVisual = Boolean(
+      this.settings.visualCritique !== false
+      && admitted?.visualCritiqueEnabled !== false
+      && modelSupportsVision(provider, model, this._serverCustomModels)
+      && eng?.renderer?.domElement
+    );
+
+    const isCancelledFn = () => Boolean(
+      this._disposed
+      || corrAc.signal.aborted
+      || (this._conversationEpoch || 0) !== startConvEpoch
+      || (this._selfCorrectionEpoch || 0) !== startCorrEpoch
+      || (sm?._sceneEpoch ?? 0) !== startSceneEpoch
+      || (turn && !turn.isActive())
+      || (admitted?.authMode === 'byok' && ((this._byokEpoch || 0) !== startByokEpoch || !admitted.credentialRef?.readKey?.()))
+      || (canVisual && (this.settings.visualCritique === false || (this._visionEpoch || 0) !== startVisionEpoch))
+    );
+
+    try {
+      if (isCancelledFn()) return { ok: false, status: 'ABORTED_STOP_OR_CLEAR', committedTxId: null };
+      const defs = this.__agentToolBridge?.catalog?.defs || new Map();
+      const executor = this.__agentToolBridge?.orchestrator?.executor
+        || (commandRegistry ? createRegistryToolExecutor({ commandRegistry, agent, defs }) : null);
+      if (!executor) return { ok: false, status: 'SKIPPED_UNAVAILABLE', committedTxId: null };
+
+      const undoDepthBefore = Array.isArray(sm?.undoStack) ? sm.undoStack.length : null;
+      const domEl = eng?.renderer?.domElement || null;
+      const viewport = domEl && (domEl.clientWidth || domEl.width)
+        ? { width: domEl.clientWidth || domEl.width, height: domEl.clientHeight || domEl.height }
+        : null;
+
+      const proposeFn = async ({ baselineScorecard, allowedTargetIds, signal }) => {
+        const corrImages = [];
+        if (canVisual) {
+          const obs = await this.observeCurrentScene({ includeVisual: true, preset: 'overview_2x2', turn, signal });
+          if (signal.aborted || obs?.aborted || isCancelledFn()) throw Object.assign(new Error('Self-correction cancelled.'), { code: 'E_CANCELLED' });
+          if (obs?.ok && obs.visual?.dataUrl && obs.renderSanity?.allPanelsValid) {
+            corrImages.push({ id: 'self_corr_qa', name: 'self_correction_2x2.jpg', type: 'image/jpeg', dataUrl: obs.visual.dataUrl });
+          }
+        }
+        const corrPrompt =
+          '[BOUNDED SELF-CORRECTION 4.10B — JSON PROPOSAL ONLY]\n'
+          + `User brief: "${promptText}"\n`
+          + `${formatScorecardForPrompt(baselineScorecard)}\n`
+          + `Allowed target IDs (ONLY these may be moved): ${JSON.stringify(allowedTargetIds)}\n`
+          + 'You may ONLY propose position-only `object.transform` adjustments on the allowed target IDs to fix exact floating/sunk/interpenetrating/framing defects. Do NOT emit scale, rotation, visible, delete, or any other tool.\n'
+          + 'Return STRICT JSON only: {"action":"propose_corrections","rationale":"...","corrections":[{"tool":"object.transform","args":["<id>",{"position":[x,y,z]}]}]} OR {"action":"no_change","rationale":"..."}.';
+        const sourcePlan = admitted || this._createTurnExecutionPlan(corrImages, provider);
+        const corrPlan = {
+          ...sourcePlan,
+          provider,
+          model,
+          turn,
+          signal,
+          execPolicy: resolveCopilotExecutionPolicy(this, { readOnly: true }),
+          allowAutoFailover: false, proposalOnly: 'position',
+        };
+        const resp = await this._callWithFailover(provider, corrPrompt, corrImages, null, corrPlan);
+        return resp?.explanation || resp?.code || '';
+      };
+
+      const res = await runBoundedSelfCorrection({
+        root,
+        camera: eng?.camera || null,
+        sceneManager: sm,
+        engine: eng,
+        agent,
+        commandRegistry,
+        executor,
+        defs,
+        scopedTargetIds,
+        promptText,
+        includeVisual: canVisual,
+        signal: corrAc.signal,
+        propose: proposeFn,
+        isCancelledFn,
+        viewport,
+      });
+
+      if (res?.status === 'IMPROVED_ACCEPTED' && res.committedTxId) {
+        const undoDepthAfter = Array.isArray(sm?.undoStack) ? sm.undoStack.length : null;
+        this._lastSelfCorrectionTrace = {
+          canUndo: true,
+          committedTxIds: [res.committedTxId],
+          undoDepthBefore,
+          undoDepthAfter,
+          undoSteps: 1,
+        };
+      }
+      return res;
+    } finally {
+      this._activeSelfCorrectionControllers?.delete(corrAc);
+      parentSignal?.removeEventListener?.('abort', onParentAbort);
+    }
+  }
+
   async _captureDiagnosticSnapshot(options) {
     const obs = await this.observeCurrentScene({ ...options, includeVisual: true, preset: 'overview_2x2' });
     if (obs.aborted) return obs;
     if (!obs.ok || !obs.visual?.dataUrl || !obs.renderSanity?.allPanelsValid) return null;
     const metrics = this._computeSceneDiagnostics();
-    return metrics ? { dataUrl: obs.visual.dataUrl, metrics, scorecardText: obs.scorecardText } : null;
+    return metrics ? { dataUrl: obs.visual.dataUrl, metrics, scorecardText: obs.scorecardText, scorecard: obs.scorecard } : null;
   }
 
   /**
@@ -4097,9 +4330,9 @@ export class AICopilot {
       `${hasRef ? 'First image(s) = user attachments; LAST image = your actual current 3D multi-angle render in Hunger Studio.' : 'Attached image = your actual current 3D multi-angle render in Hunger Studio.'}\n` +
       `Measured 3D Scene Telemetry: bbox=${m.width}m(W) × ${m.height}m(H) × ${m.depth}m(D), minY=${m.minY}m, meshes=${m.meshCount}, tris=${m.renderedTris}, drawCalls=${m.drawCalls}, materials=${m.uniqueMaterials}, textures=${m.uniqueImages}.\n` +
       scorecardBlock +
-      'Respect attachment roles and the original brief. Treat approximate findings and style hints as advisory. Do not use structured tools to change the scene.\n' +
+      'Respect attachment roles and the original brief. Treat approximate findings and style hints as advisory. Do not use structured tools to change the scene. Do NOT emit exportModel, renderVideo, takeScreenshot, setupSunLight, applyMaterialPreset, applyProceduralPBR, or external asset loaders in Pass 2.\n' +
       `Current code snippet (Pass 1):\n\`\`\`javascript\n${String(previousCode || '').slice(0, 5000)}\n\`\`\`\n` +
-      `Critique what looks blocky, misaligned, floating, untextured, or under-detailed in the attached 3D viewport render, then output ONE complete upgraded \`\`\`javascript ... \`\`\` script starting with \`studio.clearScene();\` only when the proposed change is supported by the request and the evidence. Preserve intentional materials, styles and placement. If no change is warranted, explain why without code.`;
+      `Propose ONE incremental JavaScript patch only when supported by the request and evidence. Keep existing objects and their geometry intact. Never clear the scene. Use studio.getObject(nameOrUuid), studio.setColor or studio.setEmissive on the existing scene. If no change is warranted, explain why without code.`;
 
     const sourcePlan = admitted || this._createTurnExecutionPlan(visionImages);
     if (!(sourcePlan.execPolicy || resolveCopilotExecutionPolicy(this)).allowCodeExecution) {
@@ -4107,7 +4340,7 @@ export class AICopilot {
     }
     // Pass 2 may propose DSL. Structured tools must not write before the proposal is checked.
     const plan = {
-      ...sourcePlan, turn: activeTurn, signal: activeTurn?.signal || sourcePlan.signal,
+      ...sourcePlan, turn: activeTurn, signal: activeTurn?.signal || sourcePlan.signal, proposalOnly: 'dsl',
       execPolicy: resolveCopilotExecutionPolicy(this, { readOnly: true }), allowAutoFailover: false,
     };
     if (activeTurn) this._activeTurnHasImages = true;
@@ -4115,7 +4348,23 @@ export class AICopilot {
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
     if (!allowed()) return { ok: false, aborted: true, reason: 'Observation no longer current' };
     if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
-    const ok = await this.executeGeneratedCode(upgraded.code, { turn: activeTurn, skipHumanAnimation: true });
+    const winRef = typeof window !== 'undefined' ? window : null;
+    const baselineScorecard = snap.scorecard;
+    if (!baselineScorecard || baselineScorecard.incomplete) return { ok: false, reason: 'Incomplete baseline' };
+    const validateCandidate = ({ root }) => {
+      const afterSc = computeSceneQualityScorecardSync(root, {
+        camera: winRef?.engine?.camera || null,
+        renderer: winRef?.engine?.renderer || null,
+        idRegistry: winRef?.agent?._identityLookup || null,
+      });
+      return evaluateCorrectionDelta(baselineScorecard, afterSc, { promptText: originalPrompt, mode: 'dsl_pass2' });
+    };
+    const ok = await this.executeGeneratedCode(upgraded.code, {
+      turn: activeTurn,
+      skipHumanAnimation: true,
+      selfCorrectionMode: true,
+      validateCandidate,
+    });
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
     if (!ok) return { ok: false, reason: this._lastExecutionError?.message || 'Pass 2 execution error' };
     try { window.engine?.fitShadowFrustumToScene?.(); } catch (_) {}
@@ -4203,6 +4452,7 @@ export class AICopilot {
     this._activeTurnHasImages = false;
     this._cancelActiveBuildAnimation();
     this._cancelActiveObservations();
+    this._cancelActiveSelfCorrection();
     if (this._activeAbortController === capturedAbort) this._activeAbortController = null;
     if (this._activeTurnPlan === capturedPlan) this._activeTurnPlan = null;
     this.isGenerating = false;
@@ -4228,6 +4478,15 @@ export class AICopilot {
       execPolicy: activePlan.execPolicy || resolveCopilotExecutionPolicy(this),
     };
     const primary = normalizeClientProvider(activePlan.provider || primaryProvider, this.serverCapabilities);
+    if (activePlan.proposalOnly === 'dsl') {
+      try {
+        return await withCorrectionDeadline(callOpts.signal, undefined, (signal, _deadline, cancelled) =>
+          Promise.race([cancelled, this._callProxyAPI(primary, userPrompt, images, null, { ...callOpts, signal })]));
+      } catch (err) {
+        if (callOpts.signal?.aborted || err?.code === 'E_TIMEOUT') return null;
+        throw err;
+      }
+    }
     try {
       return await this._callProxyAPI(primary, userPrompt, images, streamHooks, callOpts);
     } catch (primaryErr) {
@@ -4547,7 +4806,7 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
     }, 2000);
   }
 
-  async executeGeneratedCode(code, { turn = null, skipHumanAnimation = false } = {}) {
+  async executeGeneratedCode(code, { turn = null, skipHumanAnimation = false, selfCorrectionMode = false, validateCandidate = null } = {}) {
     if (turn && !turn.isActive()) return false;
     this._lastExecutionError = null;
     let runtime = null;
@@ -4620,6 +4879,8 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       turn?.attachRuntime(runtime);
       const result = await runtime.execute(cleanCode, {
         signal: turn?.signal || null,
+        selfCorrectionMode: Boolean(selfCorrectionMode),
+        validateCandidate: typeof validateCandidate === 'function' ? validateCandidate : null,
         onLog: (entry) => {
           if (turn && !turn.isActive()) return;
           const message = entry.args.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ');
@@ -4995,6 +5256,7 @@ ${skillsSection}
     if (activePlan?.authMode === 'byok') {
       try { (activeTurn?.abortController || this._activeAbortController)?.abort(); } catch (_) {}
     }
+    this._cancelActiveSelfCorrection();
     this.liveVoiceCoordinator?.handleCredentialChange?.('gemini');
   }
 

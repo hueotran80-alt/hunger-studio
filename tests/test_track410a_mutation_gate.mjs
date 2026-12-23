@@ -116,7 +116,7 @@ const MUTATIONS = [
     (hit) => 'if ((' + hit + ', analyzedMeshes > 0) && analyzedTriangles + estTris > maxTopologyTriangles)'),
 
   esm('M-410A-15', 'js/ai/ai-copilot.js', 'OBS-PLAN',
-    /Unexpected Pass 2 tool mutation/,
+    /Pass 2 request lost read-only policy/,
     /execPolicy: resolveCopilotExecutionPolicy\(this, \{ readOnly: true \}\), allowAutoFailover: false,/,
     (hit) => 'execPolicy: (' + hit + ', sourcePlan.execPolicy), allowAutoFailover: false,'),
 ];

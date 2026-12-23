@@ -108,7 +108,13 @@ export function createRegistryToolExecutor({
     commandRegistry,
   });
 
-  const execute = async ({ tool, args } = {}, { signal = null, readOnly = false, execPolicy = null, voiceApprovalProof = null } = {}) => {
+  const execute = async ({ tool, args } = {}, {
+    signal = null,
+    readOnly = false,
+    execPolicy = null,
+    voiceApprovalProof = null,
+    txContext = null,
+  } = {}) => {
     const toolId = String(tool || '').trim();
     const def = defsMap.get(toolId);
     const regTool = typeof commandRegistry.getTool === 'function' ? commandRegistry.getTool(toolId) : null;
@@ -117,6 +123,13 @@ export function createRegistryToolExecutor({
     const staticErr = validateStatic({ tool: toolId, args: callArgs });
     if (staticErr) return fail(toolId, staticErr.code, staticErr.message);
     if (signal?.aborted) return fail(toolId, 'E_ABORTED', 'Đã dừng yêu cầu AI theo thao tác của bạn.');
+    if (txContext !== null && txContext !== undefined) {
+      const validOwner = typeof txContext === 'object' && typeof txContext.ownerToken === 'symbol';
+      const validSession = txContext.sessionToken === null || txContext.sessionToken === undefined || typeof txContext.sessionToken === 'symbol';
+      if (!validOwner || !validSession) {
+        return fail(toolId, 'E_TX_CONFLICT', 'Ngữ cảnh transaction nội bộ không hợp lệ (yêu cầu Symbol token).');
+      }
+    }
 
     // Layer 1 (Track 4.3.2): enforce cap-scoped readOnly BEFORE CommandRegistry / confirmFn / approve()
     const effectivePolicy = execPolicy || (readOnly ? resolveCopilotExecutionPolicy(null, { readOnly: true }) : null);
@@ -169,6 +182,7 @@ export function createRegistryToolExecutor({
       signal: toolExecCtx.signal,
       label: toolId,
       txMode: regTool?.txMode || 'shallow',
+      ownerToken: txContext?.ownerToken || null,
     });
 
     let onToolAbort = null;
@@ -204,7 +218,8 @@ export function createRegistryToolExecutor({
           caller: 'copilot_agent',
           signal: toolExecCtx.signal,
           guard: mutationGuard.guard,
-          ownerToken: mutationGuard.ownerToken,
+          ownerToken: txContext?.ownerToken || mutationGuard.ownerToken,
+          ...(txContext?.sessionToken ? { sessionToken: txContext.sessionToken } : {}),
           timeoutMs: effectiveTimeoutMs,
           deadlineAtMs: toolExecCtx.deadlineAtMs,
           readOnly: Boolean(effectivePolicy?.readOnly),
