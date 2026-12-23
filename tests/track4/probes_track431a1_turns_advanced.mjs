@@ -181,12 +181,21 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
       try {
         await withCopilotMode(mode, { deps, autoRunCode: true, visualCritique: true }, ({ copilot }) => withVisionScene(async () => {
           const execCalls = [];
-          copilot.executeGeneratedCode = async (code) => { execCalls.push(code); return true; };
+          const pass2Command = { description: 'Committed Vision QA revision' };
+          copilot.executeGeneratedCode = async (code, options) => {
+            execCalls.push(code);
+            if (code === 'pass2Code();') {
+              assert.equal(options.selfCorrectionMode, true);
+              options.onExecutionResult({ transaction: pass2Command, checkUndoDrift: () => ({ drifted: false }) });
+            }
+            return true;
+          };
           await withLoopbackFetch(srv.baseUrl, async () => {
             const res = await withBoundedTimeout(copilot.sendPrompt('Xây một ngôi biệt thự cổ điển'), 2000);
             assert.equal(res.ok, true);
             assert.equal(res.executed, true);
             assert.deepEqual(execCalls, ['pass1Code();', 'pass2Code();']);
+            assert.equal(copilot._lastDslSelfCorrection?.command, pass2Command);
             assert.equal(srv.requests.length, 2);
             const pass2Str = JSON.stringify(srv.requests[1].body.messages);
             assert.ok(pass2Str.includes('VISION SELF-CRITIQUE PASS'));
