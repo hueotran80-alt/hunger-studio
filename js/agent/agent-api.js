@@ -246,6 +246,14 @@ export async function createAgent(app) {
     const tookBusy = !busy;
     busy = true;
     try {
+      // Position writes already have an owner and a per-axis undo record. A nested
+      // scene snapshot would capture unrelated edits between transform and commit.
+      if (rootTx?.positionEdits) {
+        if (!sameOwner || rootTx.sessionToken !== sessionToken || label !== 'object.transform' || tx.current !== rootTx) {
+          throw new AgentError('E_TX_CONFLICT', 'Only the correction owner may transform positions.');
+        }
+        return await fn(rootTx);
+      }
       const root = !tx.current;
       const outcome = await tx.run(label, fn, { deep, txMode, readOnly, ownerToken: effectiveOwner, signal, guard, sceneEpoch, targetObjects, captureTimeline, captureCollections, captureAutoLOD, captureLookDev });
       if (root && outcome.tx.committed) onCommit?.(outcome.tx.txId);
@@ -1277,7 +1285,7 @@ export async function createAgent(app) {
   ));
   const sculpt = scopedTools('sculpt');
   const paint = scopedTools('paint');
-  const object = createObjectTools(ctx, { wrap, describe, uniqueName, vec });
+  const object = createObjectTools(ctx, { wrap, describe, uniqueName, vec, tx });
   const session = Object.freeze({ id: `session_${crypto.randomUUID()}`, token: crypto.randomUUID(), user: 'local', startedAt: new Date().toISOString(), confirm: wrap('session.confirm', ctx.confirm) });
   const agent = { version: '1.0.0', session, scene, object, camera, assets, material, shader, paintLayer, bake, uv, decal, edit, modifier, cad, anim, ui, observe: Object.freeze({ ...observe, events: Object.freeze({ on: (event, callback) => { assertArg(typeof callback === 'function', 'Event listener must be a function.'); ctx.log.push({ source: 'agent', message: `observe.events.on(${event})` }); return ctx.events.on(event, callback); } }) }), docs, tx: txApi, tutorial, util,
     history, render, export: exportNs, cloud, embed, physics, timeline, rig, diag, lod, collection, video, lookdev, preferences, community, sculpt, paint,

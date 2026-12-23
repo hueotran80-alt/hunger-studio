@@ -107,17 +107,17 @@ export async function undoAgentTurnTrace({
   }
   const stepsToUndo = expected.txIds.length;
 
-  if (Number.isInteger(currentDepth) && Number.isInteger(trace.undoDepthBefore)) {
-    if (currentDepth <= trace.undoDepthBefore) {
-      return { ok: false, code: 'E_NOTHING_TO_UNDO', error: 'Các thay đổi của lượt Agent đã được hoàn tác trước đó.', undoneSteps: 0 };
-    }
-    if (Number.isInteger(trace.undoDepthAfter) && currentDepth !== trace.undoDepthAfter) {
-      return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Lịch sử Undo đã thay đổi sau lượt Agent; hãy dùng Undo thủ công để tránh hoàn tác nhầm.', undoneSteps: 0 };
-    }
-  }
   const identityCheck = verifyUndoStackMatchesTrace(sm, trace, stepsToUndo);
   if (!identityCheck.ok) {
+    if (Number.isInteger(currentDepth) && Number.isInteger(trace.undoDepthBefore)
+        && currentDepth <= trace.undoDepthBefore
+        && (!Number.isInteger(trace.undoDepthAfter) || currentDepth < trace.undoDepthAfter)) {
+      return { ok: false, code: 'E_NOTHING_TO_UNDO', error: 'Các thay đổi của lượt Agent đã được hoàn tác trước đó.', undoneSteps: 0 };
+    }
     return { ok: false, code: identityCheck.code, error: identityCheck.error, undoneSteps: 0 };
+  }
+  if (Number.isInteger(currentDepth) && Number.isInteger(trace.undoDepthAfter) && currentDepth !== trace.undoDepthAfter) {
+    return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Lịch sử Undo đã thay đổi sau lượt Agent; hãy dùng Undo thủ công để tránh hoàn tác nhầm.', undoneSteps: 0 };
   }
 
   let undoneSteps = 0;

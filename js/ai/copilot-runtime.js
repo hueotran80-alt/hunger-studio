@@ -49,6 +49,26 @@ const ASSET_METHODS = new Set([
   'studio.loadHumanWithAnimation', 'studio.createHumanoidArmature', 'studio.createRiggedMannequin'
 ]);
 
+function collectMaterialAndGeoRefs(root) {
+  const geos = new Set();
+  const mats = new Set();
+  if (!root) return { geos, mats };
+  const stack = [root];
+  while (stack.length > 0) {
+    const obj = stack.pop();
+    if (!obj) continue;
+    if (obj.geometry?.isBufferGeometry) geos.add(obj.geometry);
+    if (obj.material) {
+      if (Array.isArray(obj.material)) obj.material.forEach((m) => { if (m?.isMaterial) mats.add(m); });
+      else if (obj.material.isMaterial) mats.add(obj.material);
+    }
+    if (Array.isArray(obj.children)) {
+      for (let i = obj.children.length - 1; i >= 0; i -= 1) stack.push(obj.children[i]);
+    }
+  }
+  return { geos, mats };
+}
+
 function runtimeError(code, message) {
   return Object.assign(new Error(message), { code });
 }
@@ -1216,7 +1236,7 @@ export class CopilotRuntime {
     session.cancel?.(cancelErr);
   }
 
-  async execute(code, { timeout = 30000, onLog, signal = null } = {}) {
+  async execute(code, { timeout = 30000, onLog, signal = null, selfCorrectionMode = false, validateCandidate = null } = {}) {
     if (!this.sceneManager?.rootContainer) throw runtimeError('E_INVALID_ARG', 'SceneManager is not available.');
     if (typeof code !== 'string' || !code.trim()) throw runtimeError('E_INVALID_ARG', 'Copilot code must be a non-empty string.');
     if (code.length > MAX_CODE_BYTES) throw runtimeError('E_LIMIT', 'Copilot code exceeds the 200 KB safety limit.');
@@ -1305,6 +1325,7 @@ export class CopilotRuntime {
       beforeSelectedObjs = sm.getSelectedObjects?.() ? [...sm.getSelectedObjects()] : [];
       beforeCamera = cameraSnapshot(this.camera, this.engine);
       const beforeObjects = new Set(collectSceneObjects(sm.rootContainer).values());
+      const beforeResources = selfCorrectionMode ? collectMaterialAndGeoRefs(sm.rootContainer) : null;
       const logs = [];
       let assetSequence = 0;
       let latestAnimation = null;
@@ -1354,6 +1375,11 @@ export class CopilotRuntime {
             } else if (message.kind === 'animation') {
               latestAnimation = validateAnimationMessage(message, collectSceneObjects(sm.rootContainer));
             } else if (message.kind === 'assetRequest') {
+              if (selfCorrectionMode) {
+                worker.terminate();
+                reject(runtimeError('E_SELF_CORRECTION_DISALLOWED_EFFECT', `DSL self-correction forbids asset staging "${message.method}".`));
+                return;
+              }
               if (!ASSET_METHODS.has(message.method) || assets.size >= 32) throw runtimeError('E_PERMISSION', 'Invalid asset request.');
               const assetId = `copilot_asset_${++assetSequence}`;
               try {
@@ -1432,6 +1458,27 @@ export class CopilotRuntime {
 
       if (session.stopped || signal?.aborted || liveAbort.signal.aborted) {
         throw runtimeError('E_CANCELLED', 'Copilot execution was stopped.');
+      }
+      if (selfCorrectionMode) {
+        if (response.clearScene) {
+          throw runtimeError('REGRESSED_ROLLED_BACK', 'DSL self-correction must preserve existing objects.');
+        }
+        if (response.hasAnimations || response.stopAnimations) {
+          throw runtimeError('E_SELF_CORRECTION_DISALLOWED_EFFECT', 'DSL self-correction forbids live animations.');
+        }
+        // Color and emissive edits run on the Worker mirror. Never dispatch live methods here.
+        if (response.commands?.length) {
+          throw runtimeError('E_SELF_CORRECTION_DISALLOWED_EFFECT', 'DSL self-correction forbids live commands.');
+        }
+        for (const [uuid, before] of beforeFlat.nodes) {
+          const after = afterFlat.nodes.get(uuid);
+          if (!after || (before.visible !== false && after.visible === false) ||
+              resourceChanged(before.geometry, changedGeometry) || before.geometry !== after.geometry ||
+              before.scale?.some((v, i) => v !== after.scale?.[i]) ||
+              beforeFlat.parents.get(uuid) !== afterFlat.parents.get(uuid)) {
+            throw runtimeError('REGRESSED_ROLLED_BACK', 'DSL self-correction must preserve existing objects.');
+          }
+        }
       }
       const ownedBatch = sm.beginBatch('AI Copilot Generation');
       let batchOpen = true;
@@ -1522,17 +1569,21 @@ export class CopilotRuntime {
         let liveTimer = null;
         let dispatched;
         try {
-          const livePromise = dispatchLiveCommands(response.commands || [], context, liveObjects);
-          livePromise.catch(() => {});
-          const timeoutPromise = new Promise((_, reject) => {
-            liveTimer = setTimeout(() => {
-              txOwnerActive = false;
-              const error = runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`);
-              liveAbort.abort(error);
-              reject(error);
-            }, remainingMs);
-          });
-          dispatched = await Promise.race([livePromise, timeoutPromise]);
+          if (selfCorrectionMode && (!Array.isArray(response.commands) || response.commands.length === 0)) {
+            dispatched = { results: [], pendingModifiers: new Map(), mutatedSelection: false };
+          } else {
+            const livePromise = dispatchLiveCommands(response.commands || [], context, liveObjects);
+            livePromise.catch(() => {});
+            const timeoutPromise = new Promise((_, reject) => {
+              liveTimer = setTimeout(() => {
+                txOwnerActive = false;
+                const error = runtimeError('E_TIMEOUT', `Copilot live commands exceeded ${timeout} ms absolute deadline.`);
+                liveAbort.abort(error);
+                reject(error);
+              }, remainingMs);
+            });
+            dispatched = await Promise.race([livePromise, timeoutPromise]);
+          }
         } finally {
           if (liveTimer) clearTimeout(liveTimer);
           if (origExecuteCommand && sm.executeCommand === wrappedExecuteCommand) {
@@ -1552,6 +1603,19 @@ export class CopilotRuntime {
         commandResults = dispatched.results;
         responseValue = rewritePendingTokens(response.value, dispatched.pendingModifiers);
         var liveMutatedSelection = Boolean(dispatched.mutatedSelection);
+        if (typeof validateCandidate === 'function') {
+          const candidateVerdict = validateCandidate({ root: sm.rootContainer, beforeObjects });
+          if (candidateVerdict && typeof candidateVerdict.then === 'function') {
+            throw runtimeError('E_SELF_CORRECTION_DISALLOWED_EFFECT', 'validateCandidate must be strictly synchronous.');
+          }
+          if (!candidateVerdict || candidateVerdict.accept !== true) {
+            const rejCode = candidateVerdict?.reason || 'REGRESSED_ROLLED_BACK';
+            throw runtimeError(
+              rejCode,
+              candidateVerdict?.message || `DSL self-correction candidate rejected (${rejCode}); rolled back cleanly.`,
+            );
+          }
+        }
         const batchStack = sm._batchStack;
         if (!Array.isArray(batchStack) || batchStack.at(-1) !== ownedBatch) {
           throw runtimeError('E_TX_CONFLICT', 'Foreign scene batch detected on top of SceneManager batch stack before commit.');
@@ -1562,6 +1626,7 @@ export class CopilotRuntime {
       } catch (error) {
         if (batchOpen) {
           txOwnerActive = false;
+          const candidateResources = selfCorrectionMode ? collectMaterialAndGeoRefs(sm.rootContainer) : null;
           const stack = sm._batchStack;
           const batchIdx = Array.isArray(stack) ? stack.lastIndexOf(ownedBatch) : -1;
           const batch = batchIdx >= 0 ? stack.splice(batchIdx, 1)[0] : null;
@@ -1569,6 +1634,19 @@ export class CopilotRuntime {
           if (commands.length) {
             const rollback = commands.length === 1 ? commands[0] : new CompositeCommand(commands, 'AI Copilot Generation');
             rollback.undo();
+          }
+          if (selfCorrectionMode && candidateResources && beforeResources) {
+            const liveAfterRollback = collectMaterialAndGeoRefs(sm.rootContainer);
+            for (const g of candidateResources.geos) {
+              if (!beforeResources.geos.has(g) && !liveAfterRollback.geos.has(g)) {
+                try { g.dispose?.(); } catch (_) {}
+              }
+            }
+            for (const m of candidateResources.mats) {
+              if (!beforeResources.mats.has(m) && !liveAfterRollback.mats.has(m)) {
+                try { m.dispose?.(); } catch (_) {}
+              }
+            }
           }
           // Restore user selection & camera cleanly when transaction rolls back (unless user caused conflict)
           if (error?.code !== 'E_TX_CONFLICT') {

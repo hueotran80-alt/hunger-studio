@@ -8,6 +8,10 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **23/12/2026 — Track 4.10B · Tự sửa vị trí và hoàn tác theo lượt** trên nền `080a8f6`. Phản chứng Chromium cho thấy snapshot lồng nhau làm mất thao tác khi Clear, phạm vi rỗng cho phép sửa nhầm vật thể, Pass 2 có thể chỉ giữ sàn và tool loop vượt ngân sách. Bản sửa ghi lại từng trục do AI thay đổi, lấy ID từ kết quả ghi đã commit, chỉ cho phép chỉnh bổ sung trên Worker và hủy yêu cầu khi hết hạn. Không thêm tool MCP hay UI 4.10C.
+>
+> **Kiểm chứng cục bộ** · `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track410b_self_correction.mjs` 8/8 PASS, `tests/test_track410b_mutation_gate.mjs` 11/11 killed, `tests/test_track410b_browser.mjs --dev` và `--dist` sau `npm run build` PASS. 4.10A kiểm tra quyền chỉ đọc tại transport, 15/15 mutation. Browser dùng Chromium và provider loopback. Kiểm tra cả từ chối xóa chủ thể lẫn chấp nhận đổi màu hợp lệ.
+
 > **23/12/2026 — Track 4.10A · Quan sát đa góc và đánh giá scene** trên nền main@7b12227. Ảnh 2×2 được đo trước khi vẽ nhãn. Chụp ảnh không gán ID, không cập nhật OrbitControls và dọn canvas kể cả khi cấp phát hoặc render lỗi. Scorecard phân biệt seam với lỗi topology, áp dụng ngân sách từ mesh đầu tiên, báo dữ liệu thiếu. Vision Refine giữ ảnh người dùng, so sánh theo vai trò ảnh phù hợp đầu tiên, chỉ cho phép tool đọc trong khi xin đề xuất. Nếu tắt Vision QA, đổi scene hoặc thu hồi quyền thì bỏ ảnh cũ. Lượt tự sửa có rollback và UI so sánh vẫn thuộc 4.10B/C.
 >
 > **Kiểm chứng cục bộ** · Chạy `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track410a_observation_scorecard.mjs` **15/15 PASS**, `tests/test_track410a_mutation_gate.mjs` **15/15 killed** và `tests/test_track410a_browser.mjs` trên Chromium dev/dist. Kiểm tra pixel từng góc và cả hai ảnh đến endpoint loopback, thu hồi giữa lượt, giữ 4 ảnh tham chiếu, chọn đúng bản vẽ bên phải sau mẫu vật liệu, hủy khi xóa hội thoại. Không gọi dịch vụ AI trả phí.
@@ -165,6 +169,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 23/12/2026 — Kiểm tra hồi quy Track 4.10B. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.
+
 > 23/12/2026 — Nghiệm thu 4.10A và kiểm tra hồi quy. Giữ nguyên bộ đếm vì không đóng thêm mục kiểm toán.
 
 > 23/12/2026 — Chỉ đánh giá kế hoạch 4.10, giữ nguyên trạng thái các mục kiểm toán.

@@ -132,10 +132,11 @@ export function createMutationGuard({
   requestId = null,
   label = 'agent',
   txMode = 'shallow',
+  ownerToken: providedOwnerToken = null,
 } = {}) {
   let revoked = false;
   let revokeReason = null;
-  const ownerToken = Symbol(requestId || label);
+  const ownerToken = typeof providedOwnerToken === 'symbol' ? providedOwnerToken : Symbol(requestId || label);
   const startEpoch = txManager ? Number(txManager.epoch || 0) : 0;
 
   const isActive = () => {

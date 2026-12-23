@@ -1199,6 +1199,9 @@ export class TxManager {
     this._origClearHistory = sm.clearHistory.bind(sm);
     sm.executeCommand = (...args) => {
       if (this.open) {
+        if (this.current.positionEdits) {
+          return this._origExecute(...args);
+        }
         const [cmd] = args;
         this.stack.forEach(t => t.ops.push(cmd?.description || cmd?.constructor?.name || 'command'));
         return;
@@ -1260,8 +1263,12 @@ export class TxManager {
     captureAutoLOD = false,
     captureLookDev = false,
     idleTimeoutMs = null,
+    positionTargets = null,
   } = {}) {
     this._discardStale();
+    if (this.current?.positionEdits || (positionTargets && (!(positionTargets instanceof Map) || this.open || !explicit || typeof ownerToken !== 'symbol' || typeof sessionToken !== 'symbol'))) {
+      throw new AgentError('E_TX_CONFLICT', 'Position corrections require an isolated explicit transaction.');
+    }
     if (this.ctx.sceneManager?._placingGLTF) {
       throw new AgentError('E_TX_CONFLICT', 'A GLTF edit is being applied.', 'Retry after placement finishes.', 'tx.begin');
     }
@@ -1331,7 +1338,7 @@ export class TxManager {
     }
     let beforeSnap;
     try {
-      beforeSnap = this.snap.capture({
+      beforeSnap = positionTargets ? null : this.snap.capture({
         deep: snapshotDeep,
         targetObjects,
         captureTimeline: Boolean(captureTimeline || explicit),
@@ -1364,6 +1371,8 @@ export class TxManager {
       ops: [],
       before: beforeSnap,
       nested: this.stack.length > 0,
+      positionTargets,
+      positionEdits: positionTargets ? [] : null,
       status: 'open',
       _abortOff: null,
       _ownedLease: ownedLease,
@@ -1428,6 +1437,7 @@ export class TxManager {
       this.rollback(tx.txId);
       throw new AgentError(code, tx.signal?.reason?.message || `Transaction ${tx.txId} was cancelled or invalidated before commit.`, '', 'tx.commit');
     }
+    if (tx.positionEdits) return this._finishPositions(tx, true);
     const d = this.snap.diff(tx.before);
     tx._abortOff?.();
     tx._abortOff = null;
@@ -1613,6 +1623,7 @@ export class TxManager {
 
   rollback(txId) {
     const tx = this._find(txId, 'tx.rollback');
+    if (tx.positionEdits) return this._finishPositions(tx, false);
     tx._abortOff?.();
     tx._abortOff = null;
     this.stack.pop();
@@ -1652,6 +1663,47 @@ export class TxManager {
     return { txId: tx.txId, label: tx.label, rolledBack: true, reverted: summary, deepSkipped: tx.before.deepSkipped, txMode: tx.txMode, rollbackable: tx.rollbackable };
   }
 
+  // Only replay axes written by this group. Never snapshot unrelated scene state.
+  _finishPositions(tx, commit) {
+    const edits = tx.positionEdits;
+    const { sceneManager: sm, engine } = this.ctx;
+    const replay = (from, to) => {
+      for (const { object, [from]: source, [to]: destination } of edits) {
+        for (let axis = 0; axis < 3; axis++) {
+          if (source[axis] !== destination[axis] && object.position.getComponent(axis) === source[axis]) {
+            object.position.setComponent(axis, destination[axis]);
+          }
+        }
+        object.updateWorldMatrix(true, true);
+        sm.emit?.('objectTransformed', { object });
+      }
+      engine?.markShadowDirty?.();
+      engine?.requestRender?.();
+    };
+    tx._abortOff?.();
+    this.stack.pop();
+    clearTimeout(this._idleTimer);
+    this.epoch++;
+    this.activeOwnerToken = null;
+    tx._ownedLease?.release?.();
+    const committed = commit && edits.length > 0;
+    tx.status = committed ? 'committed' : 'rolledBack';
+    tx.changes = { empty: !committed, modified: committed ? edits.length : 0 };
+    this._record(tx);
+    if (committed) {
+      this._origExecute({
+        description: 'Agent: ' + tx.label, isAgentCommand: true, txId: tx.txId,
+        bytes: 128 * edits.length,
+        execute: () => replay('before', 'after'),
+        undo: () => replay('after', 'before'),
+      });
+      this.ctx.events?.emit('scene:change', { source: 'agent', txId: tx.txId, label: tx.label, changes: tx.changes });
+    } else if (edits.length) {
+      replay('after', 'before');
+    }
+    return { txId: tx.txId, committed, rolledBack: !committed, changes: tx.changes };
+  }
+
   abortBySignal(signal, _reason = 'aborted') {
     this._discardStale();
     if (!signal) return 0;
@@ -1668,6 +1720,7 @@ export class TxManager {
   preview(tx = this.current) {
     this._discardStale();
     if (tx?.status !== 'open') return null;
+    if (tx.positionEdits) return { empty: !tx.positionEdits.length, modified: tx.positionEdits.length };
     return this.snap.summarize(this.snap.diff(tx.before));
   }
 

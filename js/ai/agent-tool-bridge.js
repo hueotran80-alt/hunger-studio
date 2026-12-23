@@ -826,6 +826,13 @@ export async function installToolCalling(copilot, options = {}) {
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
       ? copilot._buildOpenAIMessages(userPrompt, images)
       : [{ role: 'system', content: '' }, { role: 'user', content: String(userPrompt) }];
+    // Proposal-only calls have no tool loop or retries. Treat a tool-shaped reply as data.
+    if (turnPlan?.proposalOnly) {
+      const signal = callOpts?.signal || turnPlan.signal || turn?.signal;
+      const raw = await transport(baseMessages, lockedProvider, turnPlan, { step: 1, signal, turn });
+      const text = stripThinkingTags(redactImageUrls(String(raw || '')));
+      return turnPlan.proposalOnly === 'dsl' ? copilot._parseLLMResponse(text) : { explanation: text };
+    }
     // Read fresh per-turn skills & live scene computed by _buildOpenAIMessages (never stale pre-turn state).
     const freshSkillIds = Array.isArray(copilot.lastActiveSkills)
       ? copilot.lastActiveSkills.map((s) => s?.id).filter(Boolean)
@@ -970,6 +977,11 @@ export async function installToolCalling(copilot, options = {}) {
       toolCommitId: committedTxIds[0],
       committedTxIds,
       turnTrace,
+      // Keep only IDs certified by successful placement writes. No arguments or names
+      // from failed/read-only calls can widen the correction scope.
+      correctionTargetIds: loop.observations
+        .filter(o => o.ok && o.committedTxId && (o.tool === 'object.create' || o.tool === 'object.transform'))
+        .map(o => o.data?.agentId).filter(id => typeof id === 'string' && id.length > 0),
       toolCalls: loop.toolCalls
     };
   };

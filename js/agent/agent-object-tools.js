@@ -81,7 +81,7 @@ function buildPrimitiveGeometry(type, dims = {}) {
   }
 }
 
-export function createObjectTools(ctx, { wrap, describe, uniqueName, vec }) {
+export function createObjectTools(ctx, { wrap, describe, uniqueName, vec, tx }) {
   const sm = ctx.sceneManager;
 
   const create = (spec = {}) => {
@@ -163,6 +163,15 @@ export function createObjectTools(ctx, { wrap, describe, uniqueName, vec }) {
     assertArg(typeof id === 'string' && id.trim().length > 0, 'object.transform requires an object agentId.');
     assertArg(patch && typeof patch === 'object' && !Array.isArray(patch), 'object.transform requires a patch object.');
     const o = ctx.node(id);
+    const edits = tx?.current?.positionEdits;
+    if (edits) {
+      assertArg(Object.keys(patch).length === 1 && Array.isArray(patch.position) && !o.userData?.locked,
+        'Correction must only set the absolute position of an unlocked object.');
+      const original = tx.current.positionTargets.get(o);
+      assertArg(original?.every((n, axis) => o.position.getComponent(axis) === n),
+        'Correction target changed before dispatch.');
+      assertArg(!edits.some(e => e.object === o), 'Duplicate correction target.');
+    }
     const relative = patch.relative === true;
     let touched = false;
 
@@ -170,6 +179,7 @@ export function createObjectTools(ctx, { wrap, describe, uniqueName, vec }) {
       const [x, y, z] = validateVec3(patch.position, 'position');
       const next = relative ? [o.position.x + x, o.position.y + y, o.position.z + z] : [x, y, z];
       validateVec3(next, 'resulting position');
+      if (edits) edits.push({ object: o, before: o.position.toArray(), after: [...next] });
       o.position.set(next[0], next[1], next[2]);
       touched = true;
     }
