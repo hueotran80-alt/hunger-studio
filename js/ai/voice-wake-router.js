@@ -343,7 +343,17 @@ export class VoiceWakeCoordinator {
   /** Explicit Push-To-Talk start (never auto-invoked on background gestures). */
   startPtt() {
     if (this._disposed) return false;
-    try { this._beforeStart?.(); } catch (_) {}
+    try {
+      if (this._beforeStart?.() === false) {
+        this.mode = 'idle';
+        this._notify();
+        return false;
+      }
+    } catch (_) {
+      this.mode = 'idle';
+      this._notify();
+      return false;
+    }
     this.mode = 'copilot';
     this.lastTranscript = '';
     const started = this.session.start();

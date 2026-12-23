@@ -93,7 +93,7 @@ import {
   resolveCopilotSkillId,
 } from './copilot-skills.js';
 import { parseOpenAiSseStream } from './sse-stream-parser.js';
-import { validateNonStreamJsonResponse } from './bridge-stream-transport.js';
+import { createBridgeStreamTransport, validateNonStreamJsonResponse } from './bridge-stream-transport.js';
 import {
   createPendingUserTurn,
   commitCompletedTurn,
@@ -101,6 +101,18 @@ import {
 } from './conversation-turns.js';
 import { createTurnEpochController } from './turn-epoch-controller.js';
 import { resolveCopilotExecutionPolicy } from './execution-policy.js';
+import {
+  LOCAL_LOOPBACK_PRESETS,
+  resolveLoopbackPreset,
+  probeLocalCompanion,
+  callLocalCompanionChat,
+} from './local-loopback-adapter.js';
+import {
+  AI_ROUTING_MODES,
+  normalizeRoutingMode,
+  resolveRouteDecision,
+  canFallbackLocalToCloud,
+} from './hybrid-router.js';
 import { iconSvg } from '../ui/icons.js';
 
 const ALLOWED_COPILOT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
@@ -203,6 +215,11 @@ export class AICopilot {
       anthropicModel: AI_PROVIDER_CATALOG.providers.anthropic.defaultModel,
       customModel: '',
       allowAutoFailover: false,
+      aiRoutingMode: AI_ROUTING_MODES.CLOUD_ONLY,
+      localAiEnabled: false,
+      localAiPreset: 'ollama_127',
+      localAiModel: '',
+      allowHybridCloudFallback: false,
       voiceLang: 'vi-VN',
       voiceLiveModel: 'gemini-4-live',
       voiceName: 'Kore',
@@ -224,6 +241,8 @@ export class AICopilot {
     this._observationEpoch = 0;
     this._activeObservationControllers = new Set();
     this._lastObservationSummary = null;
+    this._localModelCatalog = new Map(); // preset → model id → metadata
+    this._localProbeStatus = { ok: false, state: 'idle', message: '', models: [] };
 
     this._loadSettings();
 
@@ -237,8 +256,8 @@ export class AICopilot {
           this._initSpeechRecognition();
           this._initLiveVoice();
           this._addBotMessage(
-            `Chào mừng bạn đến với **Hunger AI Copilot**! Trợ lý AI tạo hình 3D bằng **Cloud AI** theo thời gian thực, hỗ trợ **chỉnh sửa cảnh nhiều lượt**, **đọc ảnh tham chiếu 🖼️** và **nhập lệnh giọng nói 🎙️**.\n\n` +
-            `Thử gõ hoặc chọn một gợi ý phía trên (ví dụ: *"Create a modern garden house"*, sau đó *"add a swimming pool in front"* hoặc *"đổi mái nhà sang màu xanh dương"*).`,
+            `Chào bạn! **Hunger AI Copilot** có thể giải thích cảnh 3D và trả lời câu hỏi về vật liệu, ánh sáng hoặc dựng hình.\n\n` +
+            `Thử hỏi *“Trong cảnh đang có những gì?”* hoặc *“Làm sao để giảm độ bóng của vật liệu?”* Bật Cloud để chỉnh sửa cảnh, dùng ảnh và giọng nói.`,
             null
           );
         }
@@ -351,7 +370,18 @@ export class AICopilot {
                 hadSecretsOrLegacy = true;
               }
               const hadAllowFailover = saved.allowAutoFailover === true;
-              this.settings = { ...this.settings, ...saved, allowAutoFailover: hadAllowFailover };
+              const hadHybridFallback = saved.allowHybridCloudFallback === true;
+              const hadLocalEnabled = saved.localAiEnabled === true;
+              this.settings = {
+                ...this.settings,
+                ...saved,
+                allowAutoFailover: hadAllowFailover,
+                allowHybridCloudFallback: hadHybridFallback,
+                localAiEnabled: hadLocalEnabled,
+                aiRoutingMode: normalizeRoutingMode(saved.aiRoutingMode),
+                localAiPreset: resolveLoopbackPreset(saved.localAiPreset)?.id || 'ollama_127',
+                localAiModel: typeof saved.localAiModel === 'string' ? saved.localAiModel.trim().slice(0, 160) : '',
+              };
               if (hadSecretsOrLegacy) {
                 this._normalizeProviderAndModels();
                 try {
@@ -383,6 +413,7 @@ export class AICopilot {
       if (typeof fetch === 'function') {
         const capturedVersion = this._userSelectionVersion || 0;
         const loadServerCfg = () => {
+          if (this.isLocalOnlyMode()) return;
           fetch('/api/config')
             .then(res => res.ok ? res.json() : null)
             .then(cfg => this._applyServerConfig(cfg, capturedVersion))
@@ -407,7 +438,7 @@ export class AICopilot {
         for (const k of SETTINGS_SECRET_FIELDS) delete safe[k];
         localStorage.setItem('blender_ai_copilot_settings', JSON.stringify(safe));
       }
-      if (typeof fetch === 'function') {
+      if (!this.isLocalOnlyMode() && typeof fetch === 'function') {
         const payload = {
           provider: this.settings.provider,
           geminiModel: this.settings.geminiModel,
@@ -1066,6 +1097,18 @@ export class AICopilot {
         flex-shrink: 0;
       }
 
+      .copilot-send-btn[hidden],
+      .blender-copilot-panel.local-only :is(.copilot-turn-options,.copilot-skills-bar,.copilot-quick-prompts,
+        .copilot-img-btn,.copilot-mic-btn,#copilot-btn-wake,#copilot-btn-live-voice,.refine-btn) { display: none; }
+      .copilot-local-notice { display: none; }
+      .local-only .copilot-local-notice {
+        display: block; font-size: 12px; color: #8ee1dc; background: #153637; padding: 9px 12px;
+      }
+      .copilot-settings-modal.local-choice > .settings-row:not(#group-local-ai-routing) { display: none !important; }
+      #group-local-ai-routing .settings-hint { color: #b4b9c3; line-height: 1.45; }
+      #group-local-ai-routing .settings-select { min-width: 0; }
+      #btn-local-probe { background: #245253; color: #d9ffff; border-color: #347576; }
+      #btn-local-probe:hover { background: #316666; }
       .copilot-send-btn:hover {
         filter: brightness(1.15);
         transform: scale(1.04);
@@ -1196,6 +1239,7 @@ export class AICopilot {
       }
 
       .settings-btn {
+        background: #393d44; color: #eee;
         padding: 6px 14px;
         border-radius: 4px;
         font-size: 12px;
@@ -1506,6 +1550,7 @@ export class AICopilot {
         </div>
       </div>
 
+      <div class="copilot-local-notice">Chỉ hỏi đáp văn bản · Không chỉnh sửa cảnh, gửi ảnh hay dùng giọng nói</div>
       <div class="copilot-turn-options">
           <button class="copilot-human-mode-toggle" id="btn-toggle-vision-qa" title="2-Pass Vision Self-Critique: AI chụp lại ảnh 3D vừa dựng, tự soi lỗi & nâng cấp chi tiết">🔍 Vision QA: ON</button>
           <button class="copilot-human-mode-toggle" id="btn-toggle-human-mode" title="Toggle live visual build mode: AI sculpts and assembles objects step-by-step">🎬 Live Build: ON</button>
@@ -1563,6 +1608,35 @@ export class AICopilot {
       <!-- Settings Overlay Modal (Official Verified Providers & Behavior) -->
       <div class="copilot-settings-modal hidden" id="copilot-settings-modal">
         <div class="settings-title">AI Copilot 3D — Cài đặt Mô hình</div>
+        <div class="settings-row" id="group-local-ai-routing" style="border-top: 1px solid #333; padding-top: 10px; margin-top: 4px;">
+          <label class="settings-label" for="settings-routing-mode">Nơi xử lý yêu cầu</label>
+          <select class="settings-select" id="settings-routing-mode">
+            <option value="cloud_only">☁️ Cloud Only (mặc định)</option>
+            <option value="hybrid_auto">🔀 Hybrid Auto (hỏi đáp Local, tác vụ khác tùy chọn Cloud)</option>
+            <option value="local_only">🔒 Local Only (chặn gửi lên Cloud của Studio)</option>
+          </select>
+          <div id="group-local-companion-config" style="display: none; flex-direction: column; gap: 6px; margin-top: 6px;">
+            <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+              <input type="checkbox" id="settings-local-enabled" />
+              Kết nối trực tiếp với Ollama hoặc LM Studio trên máy này
+            </label>
+            <div style="display: flex; gap: 6px;">
+              <select class="settings-select" id="settings-local-preset" aria-label="Local AI Preset" style="flex: 1;">
+                ${LOCAL_LOOPBACK_PRESETS.map((p) => `<option value="${p.id}">${p.label}</option>`).join('')}
+              </select>
+              <button type="button" class="settings-btn" id="btn-local-probe">Kiểm tra kết nối</button>
+            </div>
+            <select class="settings-select" id="settings-local-model" aria-label="Local AI Model">
+              <option value="">-- Chưa nạp danh sách model (bấm Kiểm tra kết nối) --</option>
+            </select>
+            <label class="settings-label" id="row-hybrid-fallback" style="display: none; align-items: center; gap: 6px; cursor: pointer;">
+              <input type="checkbox" id="settings-hybrid-fallback" />
+              Cho phép gửi yêu cầu, mô tả cảnh 3D và ảnh đính kèm lên Cloud khi cần sửa cảnh, phân tích ảnh hoặc khi Local chưa sẵn sàng. Có thể phát sinh phí.
+            </label>
+            <div class="settings-hint" id="settings-local-status">Bấm Kiểm tra kết nối để xem các model đã cài.</div>
+            <div class="settings-hint" style="color: #9aa0a6;">Local Only chặn AI Cloud của Studio. Câu hỏi và mô tả cảnh được gửi tới ứng dụng trên máy. Hãy kiểm tra cài đặt của ứng dụng đó để chắc chắn model chạy ngoại tuyến.</div>
+          </div>
+        </div>
         <div class="settings-row">
           <label class="settings-label">Nguồn AI (Cloud Provider)</label>
           <select class="settings-select" id="settings-provider">
@@ -2138,7 +2212,9 @@ export class AICopilot {
     const coord = this._getVoiceCoordinator();
     coord.setLang(this.settings.voiceLang || 'vi-VN');
     coord.setBeforeStartHook?.(() => {
+      if (this.isLocalOnlyMode()) return false;
       this.liveVoiceCoordinator?.endSession?.();
+      return true;
     });
     coord.setHandlers({
       onCopilotWakeOnly: () => {
@@ -2208,7 +2284,7 @@ export class AICopilot {
       }
       this.textarea.placeholder = directCopilot
         ? '🎙️ Đang nghe Push-To-Talk... nói yêu cầu 3D của bạn!'
-        : this._originalPlaceholder;
+        : this.isLocalOnlyMode() ? 'Hỏi về cảnh 3D hoặc kỹ thuật dựng hình…' : this._originalPlaceholder;
     }
     if (this.wakeBtn) {
       this.wakeBtn.style.color = directCopilot ? '#1dd1a1' : '';
@@ -2219,6 +2295,10 @@ export class AICopilot {
   }
 
   _toggleSpeechRecognition() {
+    if (this.isLocalOnlyMode()) {
+      this._addBotMessage('🔒 Đang bật chế độ **Local Only** — Push-To-Talk (Web Speech API) gửi âm thanh tới dịch vụ nhận diện của trình duyệt nên đã tạm khóa.');
+      return;
+    }
     const coord = this._getVoiceCoordinator();
     coord.setLang(this.settings.voiceLang || 'vi-VN');
     const started = coord.togglePtt();
@@ -2352,6 +2432,11 @@ export class AICopilot {
       live.endSession();
       return false;
     }
+    if (this.isLocalOnlyMode()) {
+      this.show();
+      this._addBotMessage('🔒 Đang bật chế độ **Local Only** — Live Voice sử dụng Cloud Gemini đã bị tạm khóa.');
+      return false;
+    }
     this.show();
     this.isMinimized = false;
     this.panel?.classList?.remove?.('minimized');
@@ -2385,11 +2470,139 @@ export class AICopilot {
     }
   }
 
+  getAiRoutingMode() {
+    return normalizeRoutingMode(this.settings?.aiRoutingMode);
+  }
+
+  isLocalOnlyMode() {
+    return this.getAiRoutingMode() === AI_ROUTING_MODES.LOCAL_ONLY;
+  }
+
+  isHybridCloudAllowed() {
+    return this.getAiRoutingMode() === AI_ROUTING_MODES.HYBRID_AUTO && this.settings.allowHybridCloudFallback === true;
+  }
+
+  // No secrets or Cloud request in this snapshot. Re-check before promoting a local turn.
+  _fallbackIdentity() {
+    const provider = this.settings.provider;
+    return JSON.stringify([
+      provider, this._modelForProvider(provider), this._getByokScope(),
+      this._byokEpoch || 0, this._byokProviderVersions?.[provider] || 0,
+      this.settings.localAiEnabled, this.settings.localAiPreset, this.settings.localAiModel,
+      this._userSelectionVersion || 0,
+    ]);
+  }
+
+  setAiRoutingMode(nextMode, { persist = true } = {}) {
+    const mode = normalizeRoutingMode(nextMode);
+    const prev = this.getAiRoutingMode();
+    this.settings.aiRoutingMode = mode;
+    if (mode === AI_ROUTING_MODES.LOCAL_ONLY) {
+      // Immediately halt every active Cloud egress channel when entering Local Only.
+      this.stopGeneration();
+      this.voiceCoordinator?.stopPtt?.();
+      this.liveVoiceCoordinator?.cancelImageShare?.();
+      this.liveVoiceCoordinator?.endSession?.({
+        phase: 'idle',
+        error: { code: 'E_LOCAL_ONLY_BLOCKED', message: 'Đã đóng phiên Live Voice khi chuyển sang chế độ Local Only.' },
+      });
+      this._cancelActiveObservations();
+      this._cancelActiveSelfCorrection();
+    } else if (prev !== mode) {
+      this._activeTurnPlan?.turn?.isActive?.() && this.stopGeneration();
+    }
+    this._updateBadge();
+    if (persist) this._saveSettings();
+    return mode;
+  }
+
+  async probeLocalCompanion(presetId = null) {
+    const targetPreset = resolveLoopbackPreset(presetId || this.settings.localAiPreset)?.id || 'ollama_127';
+    const pageOrigin = typeof window !== 'undefined' ? String(window.location?.origin || '') : '';
+    this._localProbeStatus = { ok: false, state: 'probing', message: 'Đang kiểm tra kết nối Local Companion...', models: [] };
+    const request = this._localProbeStatus;
+    const res = await probeLocalCompanion({ presetId: targetPreset, pageOrigin });
+    if (this._localProbeStatus !== request) return res;
+    if (res.ok) {
+      this._localModelCatalog.set(targetPreset, new Map(res.models.map(m => [m.id, m])));
+      this._localProbeStatus = {
+        ok: true,
+        state: 'connected', presetId: targetPreset,
+        message: res.models.length
+          ? `Đã kết nối ${res.label} — tìm thấy ${res.models.length} model${res.cloudBackedCount ? ` (${res.cloudBackedCount} cloud-backed)` : ''}.`
+          : `Đã kết nối ${res.label} nhưng chưa có model nào sẵn sàng.`,
+        models: res.models,
+      };
+    } else {
+      this._localProbeStatus = {
+        ok: false,
+        state: 'error', presetId: targetPreset,
+        code: res.code,
+        message: res.message,
+        models: [],
+      };
+    }
+    return res;
+  }
+
+  _buildReadOnlyTextPrompt(userPrompt = '') {
+    let sceneText = '';
+    try {
+      const win = typeof window !== 'undefined' ? window : null;
+      const root = win?.sceneManager?.rootContainer || win?.sceneManager?.scene || win?.engine?.scene || null;
+      if (root) {
+        const digest = buildSceneDigest(root, { activeObject: win?.sceneManager?.activeObject || null });
+        sceneText = formatSceneDigestForPrompt(digest);
+      }
+    } catch (_) {}
+    let scorecardText = '';
+    try {
+      const win = typeof window !== 'undefined' ? window : null;
+      const root = win?.sceneManager?.rootContainer || win?.sceneManager?.scene || null;
+      if (root && typeof computeSceneQualityScorecardSync === 'function') {
+        const sc = computeSceneQualityScorecardSync(root, { camera: win?.engine?.camera || null });
+        if (sc) scorecardText = formatScorecardForPrompt(sc);
+      }
+    } catch (_) {}
+    return [
+      'You are Hunger AI Copilot in read-only text mode.',
+      'Answer concisely in the user language (Vietnamese or English).',
+      'Capabilities: explain the current 3D scene, summarize the scorecard, answer 3D modeling/PBR/rendering/CAD questions.',
+      'STRICT RULES: Do NOT output executable tool-call JSON. Do NOT claim to have edited, created, or deleted scene objects. If asked to modify the scene, explain politely that this turn is read-only text Q&A.',
+      sceneText ? `\n=== LIVE SCENE DIGEST ===\n${sceneText}` : '',
+      scorecardText ? `\n=== DETERMINISTIC SCORECARD ===\n${scorecardText}` : '',
+      userPrompt ? `\nTask: concise text answer only.` : '',
+    ].filter(Boolean).join('\n');
+  }
+
   _updateBadge() {
     this._normalizeProviderAndModels();
+    const mode = this.getAiRoutingMode();
+    const localOnly = mode === AI_ROUTING_MODES.LOCAL_ONLY;
+    this.panel?.classList?.toggle?.('local-only', localOnly);
+    if (this.textarea && !this.isListening) {
+      this._originalPlaceholder ||= this.textarea.placeholder;
+      this.textarea.placeholder = localOnly ? 'Hỏi về cảnh 3D hoặc kỹ thuật dựng hình…' : this._originalPlaceholder;
+    }
+    if (!this.badge) return;
+    if (mode === AI_ROUTING_MODES.LOCAL_ONLY) {
+      const preset = resolveLoopbackPreset(this.settings.localAiPreset);
+      const model = this.settings.localAiModel || 'chưa chọn model';
+      this.badge.title = `${preset?.label} · ${model}`;
+      this.badge.textContent = this.settings.localAiEnabled && this.settings.localAiModel ? '🔒 Local Only' : '🔒 Local · Chưa kết nối';
+      this.badge.classList.remove('cloud');
+      return;
+    }
+    if (mode === AI_ROUTING_MODES.HYBRID_AUTO) {
+      const preset = resolveLoopbackPreset(this.settings.localAiPreset);
+      const model = this.settings.localAiModel || 'chưa chọn';
+      this.badge.title = `${preset?.label} · ${model}`;
+      this.badge.textContent = '🔀 Hybrid';
+      this.badge.classList.remove('cloud');
+      return;
+    }
     const p = this.settings.provider;
     const model = this._modelForProvider(p);
-    if (!this.badge) return;
     if (p === 'gemini') {
       this.badge.textContent = `✨ Gemini: ${model}`;
     } else if (p === 'openai') {
@@ -2399,6 +2612,7 @@ export class AICopilot {
     } else {
       this.badge.textContent = `🏢 Custom: ${model || 'Server'}`;
     }
+    this.badge.title = this.badge.textContent;
     this.badge.classList.add('cloud');
   }
 
@@ -2505,8 +2719,76 @@ export class AICopilot {
         refreshByokUi(p);
       };
     }
+    const selRouting = this.panel.querySelector('#settings-routing-mode');
+    const grpLocalCfg = this.panel.querySelector('#group-local-companion-config');
+    const chkLocalEnabled = this.panel.querySelector('#settings-local-enabled');
+    const selLocalPreset = this.panel.querySelector('#settings-local-preset');
+    const btnLocalProbe = this.panel.querySelector('#btn-local-probe');
+    const selLocalModel = this.panel.querySelector('#settings-local-model');
+    const rowHybridFallback = this.panel.querySelector('#row-hybrid-fallback');
+    const chkHybridFallback = this.panel.querySelector('#settings-hybrid-fallback');
+    const localStatusEl = this.panel.querySelector('#settings-local-status');
+
+    const populateLocalModels = (models = [], selected = '') => {
+      if (!selLocalModel) return;
+      const list = Array.isArray(models) ? models : [];
+      if (!list.length) {
+        selLocalModel.innerHTML = selected
+          ? `<option value="${this._escapeHTML(selected)}">${this._escapeHTML(selected)} (chưa kiểm tra lại)</option>`
+          : '<option value="">-- Chưa nạp danh sách model (bấm Kiểm tra kết nối) --</option>';
+        return;
+      }
+      selLocalModel.innerHTML = list.map((m) => {
+        const label = m.cloudBacked ? `${m.id} (☁️ cloud-backed)` : m.id;
+        return `<option ${m.cloudBacked ? 'disabled' : ''} value="${this._escapeHTML(m.id)}">${this._escapeHTML(label)}</option>`;
+      }).join('');
+      selLocalModel.value = list.find(m => !m.cloudBacked && m.id === selected)?.id || list.find(m => !m.cloudBacked)?.id || '';
+    };
+
+    const syncLocalUi = () => {
+      const m = normalizeRoutingMode(selRouting?.value);
+      this.settingsModal.classList.toggle?.('local-choice', m === AI_ROUTING_MODES.LOCAL_ONLY);
+      if (grpLocalCfg) grpLocalCfg.style.display = m === AI_ROUTING_MODES.CLOUD_ONLY ? 'none' : 'flex';
+      if (rowHybridFallback) rowHybridFallback.style.display = m === AI_ROUTING_MODES.HYBRID_AUTO ? 'flex' : 'none';
+    };
+    if (selRouting) {
+      selRouting.value = this.getAiRoutingMode();
+      selRouting.onchange = syncLocalUi;
+    }
+    if (chkLocalEnabled) chkLocalEnabled.checked = this.settings.localAiEnabled === true;
+    if (selLocalPreset) selLocalPreset.value = resolveLoopbackPreset(this.settings.localAiPreset)?.id || 'ollama_127';
+    if (chkHybridFallback) chkHybridFallback.checked = this.settings.allowHybridCloudFallback === true;
+    const refreshPreset = () => {
+      const preset = selLocalPreset?.value;
+      const selected = preset === this.settings.localAiPreset ? this.settings.localAiModel : '';
+      const status = this._localProbeStatus?.presetId === preset ? this._localProbeStatus : null;
+      populateLocalModels(status?.models, selected);
+      if (localStatusEl) localStatusEl.textContent = status?.message || 'Bấm Kiểm tra kết nối để xem các model đã cài.';
+    };
+    if (selLocalPreset) selLocalPreset.onchange = refreshPreset;
+    refreshPreset();
+    if (btnLocalProbe) {
+      btnLocalProbe.onclick = async () => {
+        btnLocalProbe.disabled = true;
+        if (localStatusEl) localStatusEl.textContent = 'Đang kiểm tra kết nối Local Companion...';
+        try {
+          const probeRes = await this.probeLocalCompanion(selLocalPreset?.value || 'ollama_127');
+          if (selLocalPreset?.value !== probeRes.presetId) return;
+          if (localStatusEl) localStatusEl.textContent = this._localProbeStatus.message || probeRes.message || '';
+          const preferred = probeRes.models?.find((m) => !m.cloudBacked && m.id === (selLocalModel?.value || this.settings.localAiModel))?.id
+            || probeRes.models?.find((m) => !m.cloudBacked)?.id
+            || '';
+          populateLocalModels(probeRes.models || [], preferred);
+          if (selLocalModel && preferred) selLocalModel.value = preferred;
+        } finally {
+          btnLocalProbe.disabled = false;
+        }
+      };
+    }
+    syncLocalUi();
     if (selProvider) selProvider.onchange = updateVisibility;
     updateVisibility();
+    this.settingsModal.scrollTop = 0;
     this.settingsModal.classList.remove('hidden');
   }
 
@@ -2522,6 +2804,11 @@ export class AICopilot {
     const chkHumanMode = this.panel.querySelector('#settings-human-mode');
     const chkFailover = this.panel.querySelector('#settings-allow-failover');
     const selSpeed = this.panel.querySelector('#settings-construction-speed');
+    const selRouting = this.panel.querySelector('#settings-routing-mode');
+    const chkLocalEnabled = this.panel.querySelector('#settings-local-enabled');
+    const selLocalPreset = this.panel.querySelector('#settings-local-preset');
+    const selLocalModel = this.panel.querySelector('#settings-local-model');
+    const chkHybridFallback = this.panel.querySelector('#settings-hybrid-fallback');
 
     this._userSelectionVersion = (this._userSelectionVersion || 0) + 1;
     this._hasPersistedProvider = true;
@@ -2532,6 +2819,21 @@ export class AICopilot {
     if (selAnthropicModel && selAnthropicModel.value) this.settings.anthropicModel = selAnthropicModel.value;
     if (selCustomModel && selCustomModel.value) this.settings.customModel = selCustomModel.value;
     if (chkFailover) this.settings.allowAutoFailover = Boolean(chkFailover.checked);
+    if (chkLocalEnabled) this.settings.localAiEnabled = Boolean(chkLocalEnabled.checked);
+    if (selLocalPreset?.value) {
+      this.settings.localAiPreset = resolveLoopbackPreset(selLocalPreset.value)?.id || 'ollama_127';
+    }
+    if (selLocalModel) this.settings.localAiModel = String(selLocalModel.value || '').trim().slice(0, 160);
+    if (chkHybridFallback) {
+      const revoked = this.settings.allowHybridCloudFallback && !chkHybridFallback.checked;
+      this.settings.allowHybridCloudFallback = Boolean(chkHybridFallback.checked);
+      if (revoked && this._activeTurnPlan?.routeMode === 'hybrid_auto') this.stopGeneration();
+    }
+    const prevRoutingMode = this.getAiRoutingMode();
+    if (selRouting?.value) {
+      const nextRouting = normalizeRoutingMode(selRouting.value);
+      if (nextRouting !== prevRoutingMode) this.setAiRoutingMode(nextRouting, { persist: false });
+    }
     const prevVoiceLang = this.settings.voiceLang;
     if (selVoiceLang && selVoiceLang.value) {
       this.settings.voiceLang = selVoiceLang.value || 'vi-VN';
@@ -2559,7 +2861,7 @@ export class AICopilot {
     const inpByok = this.panel.querySelector('#settings-byok-key');
     if (inpByok) {
       const typed = String(inpByok.value || '').trim();
-      if (typed && (this.settings.provider === 'gemini' || this.settings.provider === 'openai' || this.settings.provider === 'anthropic')) {
+      if (!this.isLocalOnlyMode() && typed && (this.settings.provider === 'gemini' || this.settings.provider === 'openai' || this.settings.provider === 'anthropic')) {
         this._setByokKey(this.settings.provider, typed);
       }
       inpByok.value = '';
@@ -2571,7 +2873,7 @@ export class AICopilot {
     this._updateBadge();
     this.settingsModal.classList.add('hidden');
 
-    this._addBotMessage(`✓ Đã lưu cài đặt AI. Mô hình đang dùng: **${this.badge?.textContent || this.settings.provider}**.`);
+    this._addBotMessage(`✓ Đã lưu cài đặt AI. Chế độ hiện tại **${this.badge?.textContent || this.settings.provider}**.`);
   }
 
   // =========================================================================
@@ -3071,7 +3373,14 @@ export class AICopilot {
     const msg = document.createElement('div');
     msg.className = 'copilot-msg bot';
 
-    let html = `<div class="copilot-msg-bubble">${this._formatMarkdown(text)}`;
+    let html = `<div class="copilot-msg-bubble">`;
+    if (options?.sourceBadge) {
+      const badgeCls = options.sourceKind === 'local'
+        ? 'background:rgba(0,206,201,0.18);color:#2ce6e0;border:1px solid rgba(44,230,224,0.42);'
+        : 'background:rgba(243,156,18,0.18);color:#ffbe55;border:1px solid rgba(255,190,85,0.42);';
+      html += `<div style="margin-bottom:6px;"><span class="copilot-source-badge" data-ai-origin="${this._escapeHTML(options.sourceKind || 'cloud')}" style="display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:500;padding:2px 8px;border-radius:10px;${badgeCls}">${this._escapeHTML(options.sourceBadge)}</span></div>`;
+    }
+    html += `${this._formatMarkdown(text)}`;
 
     if (code) {
       html += `
@@ -3358,6 +3667,13 @@ export class AICopilot {
 
   _formatMarkdown(text) {
     let out = this._escapeHTML(String(text || ''));
+    // Preserve fenced code blocks as read-only <pre> blocks before inline markdown passes
+    const fencedBlocks = [];
+    out = out.replace(/```[\w-]*\r?\n([\s\S]*?)```/g, (_, body) => {
+      const idx = fencedBlocks.length;
+      fencedBlocks.push(`<pre class="copilot-md-pre" style="margin:6px 0;padding:7px 9px;background:#16191d;border:1px solid rgba(255,255,255,0.1);border-radius:6px;overflow-x:auto;font-size:11px;line-height:1.45;color:#dbe7ff;"><code>${body.replace(/\r?\n$/, '')}</code></pre>`);
+      return `\u0000FENCED_${idx}\u0000`;
+    });
     // Blockquotes (escaped `&gt;` at start of line)
     out = out.replace(/^&gt;\s?(.*)$/gm, '<blockquote>$1</blockquote>');
     // Headings
@@ -3371,6 +3687,7 @@ export class AICopilot {
     // Clean blockquote line joins & remaining newlines
     out = out.replace(/<\/blockquote>\n+/g, '</blockquote>');
     out = out.replace(/\n/g, '<br/>');
+    out = out.replace(/\u0000FENCED_(\d+)\u0000(<br\/>)?/g, (_, i) => fencedBlocks[Number(i)] || '');
     return out;
   }
 
@@ -3618,6 +3935,8 @@ export class AICopilot {
 
     // Pre-network validation BEFORE clearing draft prompt or attached images.
     this._normalizeProviderAndModels();
+    let routeDecision;
+    let fallbackIdentity;
     let turnPlan;
     try {
       if ((this._pendingAttachmentCount || 0) > 0) {
@@ -3626,34 +3945,57 @@ export class AICopilot {
           { code: 'E_ATTACHMENTS_PENDING', category: 'validation', retryableSafe: false },
         );
       }
-      turnPlan = this._createTurnExecutionPlan(currentImages);
-      const previewMessages = this._buildOpenAIMessages(effectivePrompt, currentImages);
-      const imgCheck = validateChatMessageImages(previewMessages, { requireSignature: true });
-      if (!imgCheck.ok) {
-        throw Object.assign(new Error(imgCheck.message), {
-          code: imgCheck.code,
-          status: imgCheck.status,
-          category: 'validation',
-          retryableSafe: false,
-        });
-      }
-      const previewBody = JSON.stringify({
-        provider: turnPlan.provider,
-        model: turnPlan.model,
-        authMode: turnPlan.authMode,
-        messages: previewMessages,
-        temperature: 0.35,
-        max_tokens: 12288,
-        stream: true,
+      const selectedLocalModel = String(this.settings.localAiModel || '').trim();
+      const selectedLocalMeta = selectedLocalModel ? (this._localModelCatalog.get(this.settings.localAiPreset)?.get(selectedLocalModel) || null) : null;
+      routeDecision = resolveRouteDecision({
+        mode: this.getAiRoutingMode(),
+        localEnabled: this.settings.localAiEnabled === true,
+        presetId: this.settings.localAiPreset,
+        model: selectedLocalModel,
+        modelMeta: selectedLocalMeta,
+        allowHybridCloudFallback: this.settings.allowHybridCloudFallback === true,
+        hasImages: currentImages.length > 0,
+        promptText: effectivePrompt,
       });
-      const bodyCheck = validateSerializedChatBody(previewBody);
-      if (!bodyCheck.ok) {
-        throw Object.assign(new Error(bodyCheck.message), {
-          code: bodyCheck.code,
-          status: bodyCheck.status,
-          category: 'validation',
-          retryableSafe: false,
+      if (routeDecision.backend === 'blocked') {
+        throw Object.assign(
+          new Error(routeDecision.errorMessage || 'Yêu cầu bị chặn bởi chính sách định tuyến AI hiện tại.'),
+          { code: routeDecision.errorCode || 'E_LOCAL_UNAVAILABLE', category: 'policy', retryableSafe: false },
+        );
+      }
+      if (routeDecision.backend === 'local') {
+        turnPlan = this._createLocalTurnPlan(routeDecision);
+        if (routeDecision.allowCloudFallback) fallbackIdentity = this._fallbackIdentity();
+      } else {
+        turnPlan = this._createTurnExecutionPlan(currentImages, null, { routeDecision });
+        const previewMessages = this._buildOpenAIMessages(effectivePrompt, currentImages, { historyScope: 'cloud' });
+        const imgCheck = validateChatMessageImages(previewMessages, { requireSignature: true });
+        if (!imgCheck.ok) {
+          throw Object.assign(new Error(imgCheck.message), {
+            code: imgCheck.code,
+            status: imgCheck.status,
+            category: 'validation',
+            retryableSafe: false,
+          });
+        }
+        const previewBody = JSON.stringify({
+          provider: turnPlan.provider,
+          model: turnPlan.model,
+          authMode: turnPlan.authMode,
+          messages: previewMessages,
+          temperature: 0.35,
+          max_tokens: 12288,
+          stream: true,
         });
+        const bodyCheck = validateSerializedChatBody(previewBody);
+        if (!bodyCheck.ok) {
+          throw Object.assign(new Error(bodyCheck.message), {
+            code: bodyCheck.code,
+            status: bodyCheck.status,
+            category: 'validation',
+            retryableSafe: false,
+          });
+        }
       }
     } catch (planErr) {
       if (this._turnController.finishTurn(turn)) {
@@ -3706,19 +4048,143 @@ export class AICopilot {
     turnPlan.signal = turn.signal;
     turn.setTurnPlan(turnPlan);
     this._activeTurnPlan = turnPlan;
-    const provName = AI_PROVIDER_CATALOG.providers[turnPlan.provider]?.displayName || turnPlan.provider;
+    const isLocalRoute = turnPlan.routeScope === 'local';
+    const localPreset = isLocalRoute ? resolveLoopbackPreset(turnPlan.routeDecision?.presetId) : null;
+    const provName = isLocalRoute
+      ? (localPreset?.label || 'Local Companion')
+      : (AI_PROVIDER_CATALOG.providers[turnPlan.provider]?.displayName || turnPlan.provider);
     const modelTag = turnPlan.model;
-    const activeSkills = this.selectSkills(effectivePrompt, { images: currentImages });
+    const activeSkills = isLocalRoute ? [] : this.selectSkills(effectivePrompt, { images: currentImages });
     const skillTag = activeSkills.length
       ? ` · 🧩 ${activeSkills.map((s) => `${s.icon} ${s.label}`).join(', ')}`
       : '';
-    this._showThinking(`📡 <b>Step 1/4</b>: Đang gửi yêu cầu tới ${this._escapeHTML(provName)} (<code>${this._escapeHTML(modelTag)}</code>${this._escapeHTML(skillTag)})...`);
+    this._showThinking(
+      isLocalRoute
+        ? `🖥️ Đang hỏi Local AI ${this._escapeHTML(provName)} (<code>${this._escapeHTML(modelTag)}</code> · chỉ văn bản)...`
+        : `📡 <b>Step 1/4</b>: Đang gửi yêu cầu tới ${this._escapeHTML(provName)} (<code>${this._escapeHTML(modelTag)}</code>${this._escapeHTML(skillTag)})...`,
+    );
 
     try {
-      const streamUi = this._createStreamUiController(turn);
+      let streamUi = this._createStreamUiController(turn);
       turn.attachStreamUi(streamUi);
       let result;
+      let fallbackFromLocalReason = turnPlan.routeDecision?.fallbackFrom === 'local'
+        ? (turnPlan.routeDecision?.reason || 'routed_to_cloud')
+        : null;
+
+      if (isLocalRoute) {
+        let localErr = null;
+        try {
+          const localMessages = this._buildOpenAIMessages(effectivePrompt, [], { historyScope: 'local' });
+          const localRes = await callLocalCompanionChat({
+            presetId: turnPlan.routeDecision.presetId,
+            model: turnPlan.model,
+            modelMeta: this._localModelCatalog.get(turnPlan.routeDecision.presetId)?.get(turnPlan.model) || null,
+            messages: localMessages,
+            signal: turn.signal,
+            pageOrigin: typeof window !== 'undefined' ? String(window.location?.origin || '') : '',
+            onStreamStart: () => { turnPlan.streamStarted = true; },
+            onTextDelta: (delta) => {
+              if (!turn.isActive()) return;
+              turnPlan.streamStarted = true;
+              streamUi.hooks?.onTextDelta?.(delta);
+            },
+          });
+          turn.destroyStreamUi();
+          if (!turn.isActive() || !isContextCurrent()) {
+            if (turn.isCurrent()) this._hideThinking();
+            return buildAbortedReturn();
+          }
+          // 4.12A hard lock: ALWAYS plain text, ZERO code/tool parsing, ZERO scene mutation even if autoRunCode=true.
+          const plainText = stripThinkingTags(String(localRes?.text || ''));
+          if (!plainText.trim()) throw Object.assign(new Error('Local AI trả về nội dung rỗng.'), {code:'E_EMPTY_RESPONSE'});
+          const kindLabel = localRes?.kind === 'lmstudio' ? 'LM Studio' : 'Ollama';
+          const sourceBadge = `🖥️ Local · ${kindLabel} (${localRes.model}) · Chỉ văn bản`;
+          this._hideThinking();
+          this._addBotMessage(plainText, null, { sourceBadge, sourceKind: 'local' });
+          commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
+            text: plainText,
+            code: null,
+            executed: false,
+            origin: 'local',
+          });
+          this._updateContextBadge();
+          return {
+            ok: true,
+            origin: 'local',
+            routeMode: turnPlan.routeMode,
+            presetId: localRes.presetId,
+            model: localRes.model,
+            explanation: plainText,
+            code: null,
+            executed: false,
+            executionStatus: 'not_executed',
+          };
+        } catch (err) {
+          turn.destroyStreamUi();
+          localErr = err;
+        }
+        if (!turn.isActive()) {
+          if (turn.isCurrent()) this._hideThinking();
+          return buildAbortedReturn(localErr);
+        }
+        if (!isContextCurrent()) {
+          this._hideThinking();
+          return buildAbortedReturn();
+        }
+        if (this.isHybridCloudAllowed() && fallbackIdentity === this._fallbackIdentity() && canFallbackLocalToCloud({
+          routeDecision: turnPlan.routeDecision,
+          turnPlan,
+          error: localErr,
+          turnActive: turn.isActive(),
+        })) {
+          fallbackFromLocalReason = localErr?.code || 'local_unavailable';
+          const cloudDecision = Object.freeze({
+            ...turnPlan.routeDecision,
+            backend: 'cloud',
+            scope: 'cloud',
+            allowCloudFallback: false,
+            fallbackFrom: 'local',
+            reason: fallbackFromLocalReason,
+          });
+          turnPlan = this._createTurnExecutionPlan([], null, { routeDecision: cloudDecision });
+          turnPlan.turn = turn;
+          turnPlan.signal = turn.signal;
+          turn.setTurnPlan(turnPlan);
+          this._activeTurnPlan = turnPlan;
+          streamUi = this._createStreamUiController(turn);
+          turn.attachStreamUi(streamUi);
+          this._updateThinkingStep(`↪ Local chưa sẵn sàng. Đang chuyển sang Cloud với lịch sử Cloud.`, 30);
+        } else {
+          throw localErr;
+        }
+      }
       try {
+        // A Hybrid question stays text-only, including when no companion is configured.
+        if (fallbackFromLocalReason && turnPlan.routeDecision.taskClass === 'text_qa_explain') {
+          turnPlan.execPolicy = resolveCopilotExecutionPolicy(this, { readOnly: true });
+          turnPlan.visualCritiqueEnabled = false;
+          const messages = buildOpenAIMessageList({
+            systemPrompt: this._buildReadOnlyTextPrompt(effectivePrompt),
+            committedTurns: turnsRef, historyScope: 'cloud', userPrompt: effectivePrompt,
+          });
+          const text = await createBridgeStreamTransport(this)(messages, turnPlan.provider, turnPlan,
+            { turn, signal: turn.signal, streamHooks: streamUi.hooks });
+          if (!turn.isActive() || !isContextCurrent() || !this.isHybridCloudAllowed()) {
+            if (turn.isCurrent()) this._hideThinking();
+            return buildAbortedReturn();
+          }
+          const explanation = stripThinkingTags(text);
+          if (!explanation.trim()) throw Object.assign(new Error('Cloud trả về nội dung rỗng.'), { code: 'E_EMPTY_RESPONSE' });
+          this._hideThinking();
+          this._addBotMessage(explanation, null, {
+            sourceKind: 'fallback',
+            sourceBadge: `↪ Fallback Cloud · ${turnPlan.provider} (${fallbackFromLocalReason})`,
+          });
+          commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, { text: explanation, origin: 'cloud' });
+          this._updateContextBadge();
+          return { ok: true, origin: 'cloud', explanation, code: null, executed: false, executionStatus: 'not_executed' };
+        }
         result = await this._callWithFailover(turnPlan.provider, effectivePrompt, currentImages, streamUi.hooks, turnPlan);
       } finally {
         turn.destroyStreamUi();
@@ -3727,6 +4193,12 @@ export class AICopilot {
         if (turn.isCurrent()) this._hideThinking();
         return buildAbortedReturn();
       }
+      const cloudBadgeOpts = fallbackFromLocalReason
+        ? {
+            sourceBadge: `↪ Fallback Cloud · ${AI_PROVIDER_CATALOG.providers[turnPlan.provider]?.displayName || turnPlan.provider} (${fallbackFromLocalReason})`,
+            sourceKind: 'fallback',
+          }
+        : null;
 
       // If user explicitly asked to build/modify/clear 3D objects and LLM answered only prose with 0 code & 0 tool calls, ask once for executable code.
       const asksSceneMutation = /(tạo|thêm|dựng|vẽ|xây|xóa|xoá|dọn|clear|đổi\s*màu|di\s*chuyển|xoay|scale|create|build|add|delete|remove|clear)/i.test(effectivePrompt)
@@ -3916,7 +4388,10 @@ export class AICopilot {
         }
         this._hideThinking();
 
-        this._addBotMessage(finalExplanation, finalCode, autoDslComparison ? { comparison: autoDslComparison } : null);
+        this._addBotMessage(finalExplanation, finalCode, {
+          ...(autoDslComparison ? { comparison: autoDslComparison } : {}),
+          ...(cloudBadgeOpts || {}),
+        });
 
         if (executionStatus === 'not_executed' || executionStatus === 'executed' || executionStatus === 'repaired') {
           commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
@@ -4000,7 +4475,10 @@ export class AICopilot {
         }
         this._hideThinking();
         this._lastAgentTurnTrace = result.turnTrace || null;
-        this._addBotMessage(result.explanation, null, structuredComparison ? { comparison: structuredComparison } : null);
+        this._addBotMessage(result.explanation, null, {
+          ...(structuredComparison ? { comparison: structuredComparison } : {}),
+          ...(cloudBadgeOpts || {}),
+        });
         commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
           text: result.explanation,
           code: null,
@@ -4036,7 +4514,10 @@ export class AICopilot {
       }
       // Local fallbacks are strictly forbidden for BYOK turns, post-tool/post-stream failures,
       // uncertain transport/network/timeout failures, or auth/validation/quota/policy errors.
-      const allowLocalFallback = turnPlan?.authMode === 'managed'
+      const allowLocalFallback = !this.isLocalOnlyMode()
+        && !isLocalRoute
+        && turnPlan?.routeMode !== AI_ROUTING_MODES.HYBRID_AUTO
+        && turnPlan?.authMode === 'managed'
         && !turnPlan?.toolDispatched
         && !turnPlan?.streamStarted
         && !['validation', 'auth', 'upstream_redirect', 'upstream_uncertain', 'upstream_stream_error', 'provider_quota', 'aborted', 'tool_loop_limit'].includes(err?.category)
@@ -4061,7 +4542,8 @@ export class AICopilot {
           this._hideThinking();
           this._addBotMessage(
             `⚡ Cloud AI tạm gián đoạn (${err.message || 'máy chủ bận'}), Copilot đã đề xuất mã **dựng 3D nội bộ** (chưa tự động thực thi):\n\n${localPlan.explanation}`,
-            localPlan.code
+            localPlan.code,
+            { sourceBadge: '🧩 Offline Template (mẫu cục bộ, không phải LLM)', sourceKind: 'fallback' },
           );
           this._updateContextBadge();
           return {
@@ -4083,7 +4565,8 @@ export class AICopilot {
         if (ranLocal) {
           this._addBotMessage(
             `⚡ Cloud AI tạm gián đoạn (${err.message || 'máy chủ bận'}), Copilot đã dùng **bộ dựng 3D nội bộ** cho bạn:\n\n${localPlan.explanation}`,
-            localPlan.code
+            localPlan.code,
+            { sourceBadge: '🧩 Offline Template (mẫu cục bộ, không phải LLM)', sourceKind: 'fallback' },
           );
           commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
             text: localPlan.explanation,
@@ -4125,7 +4608,8 @@ export class AICopilot {
       console.error('[AICopilot Error]', safeErrMsg);
       this._addBotMessage(
         `❌ **Không thể tạo phản hồi AI**:\n\n> \`${safeErrMsg}\`\n\n` +
-        `💡 Hãy thử lại sau vài giây hoặc mở **⚙️ Cài đặt** để chuyển sang model nhanh/ổn định như **gemini-3.5-flash-lite** hoặc **gpt-4o-mini**.`
+        (turnPlan?.routeScope === 'local' ? 'Kiểm tra kết nối và model trong cài đặt Local AI.' :
+        `💡 Hãy thử lại sau vài giây hoặc mở **⚙️ Cài đặt** để chuyển sang model nhanh/ổn định như **gemini-3.5-flash-lite** hoặc **gpt-4o-mini**.`)
       );
       return {
         ok: false,
@@ -4251,6 +4735,9 @@ export class AICopilot {
     if (!root || !agent?._tx) return { ok: false, status: 'SKIPPED_UNAVAILABLE', committedTxId: null };
 
     const admitted = turnPlan || this._activeTurnPlan || null;
+    if (this.isLocalOnlyMode() || admitted?.routeMode === 'local_only' || admitted?.routeScope === 'local') {
+      return { ok: false, status: 'SKIPPED_LOCAL_ONLY', committedTxId: null };
+    }
     const policy = admitted?.execPolicy || resolveCopilotExecutionPolicy(this);
     if (policy?.readOnly || this.settings.autoRunCode === false) {
       return { ok: false, status: 'SKIPPED_READ_ONLY', committedTxId: null };
@@ -4553,12 +5040,15 @@ export class AICopilot {
   async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null, turn = null, source = 'auto' } = {}) {
     const activeTurn = turn || turnPlan?.turn || null;
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
+    if (this.isLocalOnlyMode() || turnPlan?.routeMode === 'local_only' || turnPlan?.routeScope === 'local') {
+      return { ok: false, code: 'E_LOCAL_ONLY_BLOCKED', reason: 'Vision QA (Cloud) bị khóa trong chế độ Local Only.' };
+    }
 
     const visionEpoch = this._conversationEpoch;
     const qaEpoch = this._visionEpoch;
     const sceneCurrent = bindSceneRevision();
     const admitted = turnPlan || this._activeTurnPlan;
-    const allowed = () => this.settings.visualCritique !== false && this._visionEpoch === qaEpoch
+    const allowed = () => !this.isLocalOnlyMode() && this.settings.visualCritique !== false && this._visionEpoch === qaEpoch
       && visionEpoch === this._conversationEpoch && !this._disposed && sceneCurrent()
       && admitted?.visualCritiqueEnabled !== false
       && (!admitted?.model || modelSupportsVision(admitted.provider, admitted.model, this._serverCustomModels))
@@ -4824,6 +5314,12 @@ export class AICopilot {
   }
 
   async _callWithFailover(primaryProvider, userPrompt, images = [], streamHooks = null, turnPlan = null) {
+    if (this.isLocalOnlyMode() || turnPlan?.routeMode === 'local_only' || turnPlan?.routeScope === 'local') {
+      throw Object.assign(
+        new Error('Đang bật chế độ Local Only — đã chặn gửi yêu cầu tới Cloud của Studio.'),
+        { code: 'E_LOCAL_ONLY_BLOCKED', category: 'policy', retryableSafe: false },
+      );
+    }
     const activePlan = turnPlan || this._createTurnExecutionPlan(images, primaryProvider);
     const activeTurn = activePlan.turn || null;
     const callOpts = {
@@ -5473,12 +5969,23 @@ ${skillsSection}
 - For any 3D creation/modification/clear request, reply with a concise Vietnamese/English summary AND ONE complete runnable \`\`\`javascript ... \`\`\` block (NEVER reply claiming "Đã thêm/xoá" without code or a JSON tool call).`;
   }
 
-  _buildOpenAIMessages(userPrompt, images = []) {
+  _buildOpenAIMessages(userPrompt, images = [], options = null) {
+    const historyScope = options?.historyScope === 'local' ? 'local' : 'cloud';
+    if (historyScope === 'local') {
+      return buildOpenAIMessageList({
+        systemPrompt: this._buildReadOnlyTextPrompt(userPrompt),
+        committedTurns: this.conversationContext.turns,
+        userPrompt,
+        images: [],
+        historyScope: 'local',
+      });
+    }
     return buildOpenAIMessageList({
       systemPrompt: this._getSystemPrompt({ userPrompt, images }),
       committedTurns: this.conversationContext.turns,
       userPrompt,
       images,
+      historyScope: 'cloud',
     });
   }
 
@@ -5624,7 +6131,37 @@ ${skillsSection}
     this.liveVoiceCoordinator?.handleCredentialChange?.('gemini');
   }
 
-  _createTurnExecutionPlan(images = [], explicitProvider = null) {
+  _createLocalTurnPlan(routeDecision) {
+    return {
+      provider: 'local_companion',
+      model: routeDecision.model,
+      authMode: 'local',
+      routeMode: routeDecision.mode,
+      routeScope: 'local',
+      routeDecision,
+      useCloudRoute: false,
+      apiPath: null,
+      expectedAccountId: 'local',
+      expectedSessionVersion: 0,
+      trustedUrl: null,
+      credentialRef: null,
+      allowAutoFailover: false,
+      failoverUsed: false,
+      failoverTarget: null,
+      execPolicy: resolveCopilotExecutionPolicy(this, { readOnly: true, autoRunCode: false }),
+      visualCritiqueEnabled: false,
+      streamStarted: false,
+      toolDispatched: false,
+    };
+  }
+
+  _createTurnExecutionPlan(images = [], explicitProvider = null, { routeDecision = null } = {}) {
+    if (this.isLocalOnlyMode() || routeDecision?.mode === AI_ROUTING_MODES.LOCAL_ONLY) {
+      throw Object.assign(
+        new Error('Đang bật chế độ Local Only — đã chặn tạo lượt gọi Cloud của Studio.'),
+        { code: 'E_LOCAL_ONLY_BLOCKED', category: 'policy', retryableSafe: false },
+      );
+    }
     const provider = normalizeClientProvider(explicitProvider || this.settings.provider, this.serverCapabilities);
     const model = this._modelForProvider(provider);
     if (Array.isArray(images) && images.length > 0 && !modelSupportsVision(provider, model, this._serverCustomModels)) {
@@ -5694,6 +6231,9 @@ ${skillsSection}
       provider,
       model,
       authMode,
+      routeMode: routeDecision?.mode || this.getAiRoutingMode(),
+      routeScope: 'cloud',
+      routeDecision: routeDecision || null,
       useCloudRoute,
       apiPath,
       expectedAccountId: scope.accountId,
@@ -5716,6 +6256,12 @@ ${skillsSection}
    * local dev falls back to /api/ai/chat.
    */
   async _callProxyAPI(provider, userPrompt, images = [], streamHooks = null, callOpts = null) {
+    if (this.isLocalOnlyMode() || callOpts?.turnPlan?.routeMode === 'local_only' || callOpts?.turnPlan?.routeScope === 'local') {
+      throw Object.assign(
+        new Error('Đang bật chế độ Local Only — đã chặn yêu cầu Proxy tới Cloud của Studio.'),
+        { code: 'E_LOCAL_ONLY_BLOCKED', category: 'policy', retryableSafe: false },
+      );
+    }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const turnPlan = callOpts?.turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(images, provider);
     const callTurn = callOpts?.turn || turnPlan?.turn || null;

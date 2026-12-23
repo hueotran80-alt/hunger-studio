@@ -105,7 +105,7 @@ function buildHtmlCsp(pathname, env) {
     "font-src 'self' data:; " +
     `media-src 'self' blob: data:${extra}; ` +
     "worker-src 'self' blob:; " +
-    `connect-src 'self' ws: wss: blob: data: https://*.supabase.co https://api.polyhaven.com https://dl.polyhaven.org https://cdn.polyhaven.com https://cdn.polyhaven.org https://raw.githubusercontent.com${extra}; ` +
+    `connect-src 'self' ws: wss: blob: data: http://127.0.0.1:11434 http://localhost:11434 http://127.0.0.1:1234 http://localhost:1234 https://*.supabase.co https://api.polyhaven.com https://dl.polyhaven.org https://cdn.polyhaven.com https://cdn.polyhaven.org https://raw.githubusercontent.com${extra}; ` +
     "object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
   );
 }

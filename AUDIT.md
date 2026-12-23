@@ -8,6 +8,12 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **24/12/2026 — Track 4.12A · Review độc lập Local AI Companion & Hybrid Routing** trên nền `main@ab0be9b`, nhánh `feat/track412a-local-ai-routing`. Đã sửa mất cờ model từ xa qua alias Ollama, quyền Hybrid/BYOK thay đổi trong lúc chờ, gửi nhầm qua Bridge, thực thi DSL khi fallback hỏi đáp, nhận phản hồi rỗng/cụt và phân loại lệnh tiếng Việt. PASS `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track412a_hybrid_router.mjs` (14/14), `tests/test_track412a_mutation_gate.mjs` (17/17 bị phát hiện đúng nguyên nhân), `npm run build`, Chromium dev/dist cho 4.12A, 4.8A và 4.10C, smoke 4.3.1A2 (3/3), `.venv/bin/python -m unittest tests/test_security.py` (36/36). Dùng dịch vụ mô phỏng và khóa giả. Chưa đo suy luận model thật hoặc quyền mạng từ tên miền triển khai. CI theo dõi qua GitHub Actions.
+
+> **24/12/2026 — Review kế hoạch 4.12A trên ab0be9b** · Chưa triển khai. Probe Node với dữ liệu giả xác nhận lịch sử hiện dùng chung, SSE từ chối native tool_calls và runToolLoop có thể gọi executor hai lần trong một bước. Cần cô lập lịch sử Local, nêu rõ phạm vi xử lý cục bộ và khóa quyền trước khi thực thi.
+
+> **24/12/2026 — Quyết định của chủ dự án sau 4.10C** · Tạm hoãn 4.11 (Generative 3D), giữ `studio_generate_3d` ở `E_DISABLED` và chuyển sang 4.12. Đã đồng bộ lộ trình tổng và [quyết định Track 4](docs/track4/ARCHITECTURE_AND_ROADMAP.md). Chỉ cập nhật tài liệu.
+
 > **23/12/2026 — Hồi quy phát hiện khi chạy CI 4.10C** · Fixture Vision Refine 4.3.1A1 và 4.3.1D xác minh lệnh đã commit. Lưu tự động từng tắt Checker 3D giữa hai khung hình. Ép `exportProjectData()` lúc đang xem UV tái hiện 47/48 trước sửa. Khôi phục preview cùng mesh sau khi lưu, không ghi texture tạm vào file. `node tests/run_browser_suites.mjs interaction chaos-ui` PASS 55/55. `node --import ./tests/three-resolve-hooks.mjs tests/test_wave1_bleeding_fixes.mjs` PASS 11/11.
 
 > **23/12/2026 — Track 4.10C · Before/After, Revert và hậu kiểm Voice** trên nền `220e0a5`. Phản chứng trước sửa tái hiện ghi đè metadata khi Undo DSL, bỏ qua Y thay đổi trong lúc chờ registry, sai thẻ sau Redo hoặc Pass 2 không thay đổi và giữ kết quả Voice của cảnh cũ. Đã sửa, dọn thẻ khi dừng và tách fixture X, roughness để diệt hai mutant sống sót.
@@ -175,6 +181,12 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 24/12/2026 — Đã kiểm chứng và sửa 4.12A trước khi gửi PR. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.
+
+> 24/12/2026 — Review thiết kế 4.12A, giữ nguyên bộ đếm.
+
+> 24/12/2026 — Tạm hoãn 4.11 theo yêu cầu của chủ dự án. Giữ nguyên trạng thái kiểm toán và bộ đếm.
+
 > 23/12/2026 — 4.10C đã qua kiểm chứng cục bộ. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.
 
 > 23/12/2026 — Kiểm tra hồi quy Track 4.10B. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.

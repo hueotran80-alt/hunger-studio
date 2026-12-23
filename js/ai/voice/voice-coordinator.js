@@ -196,6 +196,11 @@ export class LiveVoiceCoordinator extends VoicePlanController {
 
   async startSession({ actionMode = null } = {}) {
     if (this._disposed) return { ok: false, code: 'E_DISPOSED' };
+    if (this._copilot?.isLocalOnlyMode?.()) {
+      const msg = 'Đang bật chế độ Local Only — Live Voice dùng Cloud Gemini đã bị tạm khóa.';
+      this._setPhase('error', { code: 'E_LOCAL_ONLY_BLOCKED', message: msg });
+      return { ok: false, code: 'E_LOCAL_ONLY_BLOCKED', message: msg };
+    }
     if (this._copilot?.isGenerating || this._copilot?._turnController?.getActiveTurn?.()?.isActive() || this._starting || this.isActive) {
       return { ok: false, code: 'E_BUSY', alreadyActive: true };
     }

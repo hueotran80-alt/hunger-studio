@@ -820,11 +820,23 @@ export async function installToolCalling(copilot, options = {}) {
 
   const patched = async function toolCallingProxy(provider, userPrompt, images = [], streamHooks = null, callOpts = null) {
     const turnPlan = callOpts?.turnPlan || copilot._activeTurnPlan || null;
+    if (turnPlan?.routeScope === 'local') {
+      throw Object.assign(
+        new Error('Local AI 4.12A chỉ hỗ trợ văn bản thuần — cấm chạy AgentToolBridge / runToolLoop.'),
+        { code: 'E_PERMISSION', category: 'policy', retryableSafe: false },
+      );
+    }
+    if (copilot?.isLocalOnlyMode?.() || turnPlan?.routeMode === 'local_only') {
+      throw Object.assign(
+        new Error('Đang bật chế độ Local Only — đã chặn AgentToolBridge gọi Cloud.'),
+        { code: 'E_LOCAL_ONLY_BLOCKED', category: 'policy', retryableSafe: false },
+      );
+    }
     const turn = callOpts?.turn || turnPlan?.turn || null;
     const lockedProvider = turnPlan?.provider || provider;
     const execPolicy = callOpts?.execPolicy || turnPlan?.execPolicy || resolveCopilotExecutionPolicy(copilot, callOpts);
     const baseMessages = typeof copilot._buildOpenAIMessages === 'function'
-      ? copilot._buildOpenAIMessages(userPrompt, images)
+      ? copilot._buildOpenAIMessages(userPrompt, images, { historyScope: 'cloud' })
       : [{ role: 'system', content: '' }, { role: 'user', content: String(userPrompt) }];
     // Proposal-only calls have no tool loop or retries. Treat a tool-shaped reply as data.
     if (turnPlan?.proposalOnly) {

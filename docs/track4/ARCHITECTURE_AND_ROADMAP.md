@@ -81,7 +81,7 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
 
 - **D1–D4:** Option B+ + Browser-first Hybrid Compute + BYOK + Cloudflare Control Plane (GPU chuyên dụng khi có workload thật); giữ nguyên `4.4`, `4.5A–D`, `4.6`; tách Exit Gate External MCP thành **`4.6.1`** bảo toàn 100% tiêu chí `4.7` gốc (Python stdio, Edge HTTP, real DO/WS, 100% public MCP tools, real browser scene, 3 browser runs, dist, Docker, CI 4/4); giữ Basic PTT Voice ở `4.3.4` khi chứng minh có real consumer với Agent.
 - **D5 (Turn-Epoch Concurrency, `4.3.1D`):** Active A chặn B trước Stop; sau Stop B chạy ngay; late A bị chặn ghi UI/history/controller B; tách lifecycle hủy model / tool / scene tx.
-- **D6 (`studio_generate_3d`):** Giữ deprecated catalog entry trả `E_DISABLED` nhất quán ở `4.3.2` (không khóa HTTP 410), chỉ mở lại khi có execution pipeline thật ở `4.11`.
+- **D6 (`studio_generate_3d`):** Giữ công cụ trong catalog và trả `E_DISABLED` nhất quán trên Python stdio và Edge HTTP theo quyết định tạm hoãn 4.11 của chủ dự án.
 - **D7 (Two Workers):** Không hợp nhất cơ học `agent-exec-worker.js` và `copilot-exec-worker.js`; giữ `agent-exec-worker.js` pure staged và thay dần `queueLive`/`requestAsset` bằng structured tools, xóa ngay legacy symbol khi `0` caller & replace `PASS`.
 - **D8 (Async `readOnly`, `4.3.2`):** Bác bỏ blacklist trên `sceneManager` Proxy đơn lẻ; thiết kế capability-scoped read interface + snapshot/DTO chống async mutation mà không rollback nhầm MCP writes đồng thời.
 
@@ -109,11 +109,15 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
 4. **`4.3.1C` (Đã triển khai & sửa 2 P0 + 2 P1 sau review độc lập trên nhánh riêng `feat/track431c-anthropic-bridged-sse` từ `0c1fede`, đã đóng `AUD-HYG-01` sau [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4 tại `5ca8b01` trên Draft PR #19):** Native Anthropic `/v1/messages` Adapter (Local Python + Cloudflare Edge + Client/UI, BYOK & managed, base64-only vision, structured `529/429`, 0 cross-provider failover cho Anthropic, bắt buộc envelope `type === 'message'` & `stop_reason` chỉ chấp nhận `end_turn`/`stop_sequence`) + **P0 Cross-Event/Cross-Block/Multiline-Data/Split-JSON Secret Redaction** trên cả Local & Edge (`createCrossEventChannelRedactor` / `_SseChannelCarryRedactor` kênh text toàn stream `ant:text`, `redactContentTextBlocks`) + Strict SSE Protocol Lock (`js/ai/sse-anthropic-events.js`, `js/ai/sse-stream-parser.js`) + Bridged SSE Parity (`js/ai/bridge-stream-transport.js`, `js/ai/agent-tool-bridge.js`, giữ `stream: true`/`onTextDelta`/body-read timeout/byte-1 `streamStarted`/shared static batch validation gồm trùng `id` + tối đa `6` args + UTF-8 byte size/chặn JSON tool trần & xen văn bản ra UI/`E_MAX_STEPS` fail-closed, chặn native `tool_use`/`tool_calls` bằng `E_UNSUPPORTED_TOOL_PROTOCOL`); `16` IDs / `32` modes, `15` groups / `58` mutations + `10` CLI + `7` self-checks; chuyển đúng `4` probe (`SSE-PRV-05a/b/e`, `CHAT-SSE-02`) → `4.3.0.1` đạt `32 PASS / 3 EXPECTED_RED` (`24/0` SSE, `8/3` Chat), legacy `29 PASS / 5 EXPECTED_RED`, bảo toàn trọn `199` mutation cũ (tổng `257/257` mutations KILLED). Kế tiếp: **`4.3.1D`** Turn-Epoch Abort & Concurrency (`CHAT-CONC-01b/02`).
 5. **`4.3.2` → `4.3.3` → `4.3.4`:** Unified Execution Policy, cap-scoped `readOnly` (`CHAT-ISO-02`), `studio_generate_3d` `E_DISABLED` → Minimal Working Agent Vertical Slice (Text → Structured Tools → `CommandRegistry` → Scene → Observation → Streaming → Undo) → Legacy Consolidation (`AgentToolBridge` / nhánh STEM chết) & Basic PTT Voice.
 6. **`4.4` → `4.5A` → `4.5B` → `4.5C` → `4.5D` → `4.6` → `4.6.1`:** Bảo toàn trọn vẹn Sculpt, Modeling/CAD/UV, Shader/Paint/Bake, Timeline/Rig/Physics, Video/Export/Diagnostics, Skills Sync & Exit Gate External MCP đầy đủ.
-7. **`4.7` → `4.13` → `Track 5–6`:** Scene Intelligence → Realtime Voice VN/EN → Multimodal Inputs → Observation & Self-Correction → Generative 3D → Local AI Hybrid Routing → Academic Benchmark & Thesis Demo → Pro UI (`Track 5`) → Cloud Compute/SaaS (`Track 6`).
+7. **`4.7` → `4.13` → `Track 5–6`:** Scene Intelligence → Realtime Voice VN/EN → Multimodal Inputs → Observation & Self-Correction (`4.10C`) → Local AI Hybrid Routing (`4.12`) → Academic Benchmark & Thesis Demo → Pro UI (`Track 5`) → Cloud Compute/SaaS (`Track 6`).
+
+> **4.11 — Generative 3D · TẠM HOÃN theo yêu cầu của chủ dự án ngày 24/12/2026.** Sau 4.10C chuyển thẳng sang 4.12. Không lập kế hoạch hay triển khai 4.11 trong giai đoạn này. Không tích hợp dịch vụ tạo 3D bên thứ ba (Tripo, Meshy…) hoặc viết sẵn adapter chờ vì chủ dự án muốn tránh chi phí và sẽ tự huấn luyện mô hình để tích hợp sau.
+>
+> Chỉ xem xét lại 4.11 khi chủ dự án yêu cầu. Giữ `studio_generate_3d` ở `E_DISABLED`. Các công cụ AI dựng hình hiện có vẫn hoạt động. 4.11 không chặn 4.12, 4.13 hay nghiệm thu Track 4.
 
 ### Dependency DAG Tóm tắt
 
-`502cc09 → 4.3.1A1 → 4.3.1A2 → 4.3.1B → 4.3.1C → 4.3.1D → 4.3.2 → 4.3.3 → 4.3.4 → 4.4 → 4.5A → 4.5B → 4.5C → 4.5D → 4.6 → 4.6.1 → 4.7 → {4.8, 4.9, 4.10} → 4.11/4.12 → 4.13 → Track 5 → Track 6`.
+`502cc09 → 4.3.1A1 → 4.3.1A2 → 4.3.1B → 4.3.1C → 4.3.1D → 4.3.2 → 4.3.3 → 4.3.4 → 4.4 → 4.5A → 4.5B → 4.5C → 4.5D → 4.6 → 4.6.1 → 4.7 → {4.8, 4.9, 4.10} → 4.12 → 4.13 → Track 5 → Track 6`.
 
 ### Legacy Retirement Matrix (Theo Symbol — Kiểm kê từ `502cc09`)
 
@@ -132,7 +136,7 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
 | `AgentToolBridge` (`installToolCalling`, `toolCallingProxy`) | `js/app.js`, `js/ai/agent-tool-bridge.js` | Native structured tool calling + Agent Orchestrator | `4.3.3` → `4.3.4` | `LEGACY_IN_USE` |
 | `copilot-runtime.js`, `copilot-exec-worker.js`, `copilot-guard.js:createSandboxScope` | `ai-copilot.js` | Structured tools + `agent-exec-worker.js` | `4.3.4` → `4.5D` | `LEGACY_IN_USE` |
 | `copilot-skills.js` | `ai-copilot.js` | Progressive domain skills đồng bộ `CommandRegistry` | `4.6` → `4.7` | `LEGACY_IN_USE` |
-| `studio_generate_3d` | `core.json`, `studio_mcp.py`, `mcp-endpoint.js`, `studio-bridge.js` | `E_DISABLED` tạm (`4.3.2`) → Unified Generative Pipeline (`4.11`) | `4.3.2` → `4.11` | `DEFERRED` |
+| `studio_generate_3d` | `core.json`, `studio_mcp.py`, `mcp-endpoint.js`, `studio-bridge.js` | Giữ `E_DISABLED` theo quyết định của chủ dự án | `4.11` tạm hoãn | `DEFERRED` |
 | `_callMotapisAPI`, `get_motapis_keys`, `FREE_TIER_MODELS`, `MOTAPIS_*` | `0` caller production (đã gỡ khỏi `ai-copilot.js`, `server.py`, `cloud-bff.js`, `cloudflare.config.ts`) | `js/ai/ai-provider-catalog.json` + `js/ai/provider-config.js` | `4.3.1A2` | `RETIRED_IN_4.3.1A2` |
 
 ### Tiến độ sau Track 4.7 — Track 4.8 Realtime Voice
@@ -161,3 +165,8 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
   - Revert kiểm tra đúng lệnh và trạng thái trước khi đổi lịch sử. Structured so sánh đúng từng trục AI đã ghi tại `TxManager.undo` sau bước kiểm tra quyền. DSL kiểm tra đối tượng, metadata, hoạt ảnh, vật liệu và thuộc tính texture bị tác động. Nếu không thể xác minh thì từ chối. Pass 2 không có thay đổi trả `NO_CHANGE`. Redo đúng lệnh khôi phục trạng thái thẻ và quyền hoàn tác.
   - Voice hậu kiểm cục bộ một lần khi hoàn thành hoặc giữ lại một phần kế hoạch, kể cả khi từ chối bước phá hủy hoặc hết hạn. Kết quả cũ hết hiệu lực khi đổi cảnh hoặc lịch sử. Nút Kiểm tra không gửi ảnh hay context. Không thêm công cụ hoặc quyền thực thi.
   - Kiểm chứng bằng `tests/test_track410c_ux_revert_voice.mjs` (8/8), `tests/test_track410c_mutation_gate.mjs` (12/12 killed, tách riêng X và roughness) và `tests/test_track410c_browser.mjs` (`--dev` & `--dist`). Không mở rộng sang Track 4.11.
+
+- **4.12A — Local AI Companion & Hybrid Routing** (nền `ab0be9b`). Mặc định `cloud_only`. Người dùng chủ động kết nối Ollama hoặc LM Studio qua một trong bốn địa chỉ loopback cố định. Studio không tự dò dịch vụ khi mở trang.
+  - `local_only` chỉ gửi văn bản, tóm tắt cảnh và lịch sử Local tới Companion. Chặn AI Cloud của Studio, dừng Voice, không chuyển cookie, BYOK, ảnh hay lệnh thực thi. Kiểm tra lại model Ollama qua `/api/tags` trước khi gửi. Người dùng vẫn cần kiểm tra nơi ứng dụng Companion chạy suy luận.
+  - `hybrid_auto` cần quyền dùng Cloud rõ ràng. Khi một câu hỏi Local đã bắt đầu xử lý, chỉ chuyển sang Cloud nếu Local từ chối rõ ràng trước khi phát nội dung, lượt còn hiệu lực và quyền, phiên, provider, BYOK còn khớp. Không tự chuyển khi lỗi mạng mơ hồ, đã có nội dung, đã gửi lệnh hoặc đã dừng. Câu hỏi vẫn chỉ nhận văn bản và dùng lịch sử Cloud riêng.
+  - Kiểm chứng bằng `tests/test_track412a_hybrid_router.mjs`, `tests/test_track412a_mutation_gate.mjs`, `tests/test_track412a_browser.mjs` và `tests/test_track48a_voice_browser.mjs` trên Chromium dev/dist. Dịch vụ mô phỏng kiểm chứng đường đi dữ liệu. Chất lượng và tốc độ phụ thuộc model thật.
