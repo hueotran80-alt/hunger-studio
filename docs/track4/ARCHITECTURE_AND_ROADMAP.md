@@ -1,4 +1,4 @@
-# Track 4 — Revised Architecture, Governance Decisions & Roadmap (4.0 → 4.7)
+# Track 4 — Revised Architecture, Governance Decisions & Roadmap (4.0 → 4.13)
 
 > **Baseline:** `v0.9.0-beta.2` @ `cd02ae6` (`feat/track4-external-mcp`)
 > **Quy tắc bất biến:** 1-Track-Only (0% Track 5 UI/Billing, 0% Python compute backend, 0% GPL/AGPL, `OpenCASCADE.js` cô lập LGPL-2.1 Worker); mọi file mới/tách `<= 500` dòng kể cả file JSON catalog (chia catalog theo domain `js/agent/catalog/*.json`).
@@ -109,15 +109,17 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
 4. **`4.3.1C` (Đã triển khai & sửa 2 P0 + 2 P1 sau review độc lập trên nhánh riêng `feat/track431c-anthropic-bridged-sse` từ `0c1fede`, đã đóng `AUD-HYG-01` sau [CI #50141471513](https://github.com/hueotran80-alt/hunger-studio/actions/runs/50141471513) PASS 4/4 tại `5ca8b01` trên Draft PR #19):** Native Anthropic `/v1/messages` Adapter (Local Python + Cloudflare Edge + Client/UI, BYOK & managed, base64-only vision, structured `529/429`, 0 cross-provider failover cho Anthropic, bắt buộc envelope `type === 'message'` & `stop_reason` chỉ chấp nhận `end_turn`/`stop_sequence`) + **P0 Cross-Event/Cross-Block/Multiline-Data/Split-JSON Secret Redaction** trên cả Local & Edge (`createCrossEventChannelRedactor` / `_SseChannelCarryRedactor` kênh text toàn stream `ant:text`, `redactContentTextBlocks`) + Strict SSE Protocol Lock (`js/ai/sse-anthropic-events.js`, `js/ai/sse-stream-parser.js`) + Bridged SSE Parity (`js/ai/bridge-stream-transport.js`, `js/ai/agent-tool-bridge.js`, giữ `stream: true`/`onTextDelta`/body-read timeout/byte-1 `streamStarted`/shared static batch validation gồm trùng `id` + tối đa `6` args + UTF-8 byte size/chặn JSON tool trần & xen văn bản ra UI/`E_MAX_STEPS` fail-closed, chặn native `tool_use`/`tool_calls` bằng `E_UNSUPPORTED_TOOL_PROTOCOL`); `16` IDs / `32` modes, `15` groups / `58` mutations + `10` CLI + `7` self-checks; chuyển đúng `4` probe (`SSE-PRV-05a/b/e`, `CHAT-SSE-02`) → `4.3.0.1` đạt `32 PASS / 3 EXPECTED_RED` (`24/0` SSE, `8/3` Chat), legacy `29 PASS / 5 EXPECTED_RED`, bảo toàn trọn `199` mutation cũ (tổng `257/257` mutations KILLED). Kế tiếp: **`4.3.1D`** Turn-Epoch Abort & Concurrency (`CHAT-CONC-01b/02`).
 5. **`4.3.2` → `4.3.3` → `4.3.4`:** Unified Execution Policy, cap-scoped `readOnly` (`CHAT-ISO-02`), `studio_generate_3d` `E_DISABLED` → Minimal Working Agent Vertical Slice (Text → Structured Tools → `CommandRegistry` → Scene → Observation → Streaming → Undo) → Legacy Consolidation (`AgentToolBridge` / nhánh STEM chết) & Basic PTT Voice.
 6. **`4.4` → `4.5A` → `4.5B` → `4.5C` → `4.5D` → `4.6` → `4.6.1`:** Bảo toàn trọn vẹn Sculpt, Modeling/CAD/UV, Shader/Paint/Bake, Timeline/Rig/Physics, Video/Export/Diagnostics, Skills Sync & Exit Gate External MCP đầy đủ.
-7. **`4.7` → `4.13` → `Track 5–6`:** Scene Intelligence → Realtime Voice VN/EN → Multimodal Inputs → Observation & Self-Correction (`4.10C`) → Local AI Hybrid Routing (`4.12`) → Academic Benchmark & Thesis Demo → Pro UI (`Track 5`) → Cloud Compute/SaaS (`Track 6`).
+7. **`4.7` → `4.13` → `Track 5–6`:** Scene Intelligence → Realtime Voice VN/EN → Multimodal Inputs → Observation & Self-Correction (`4.10C`) → Local AI Companion & Hybrid Routing (`4.12A`) → Academic Benchmark & Thesis Demo (`4.13`) → Pro UI (`Track 5`) → Cloud Compute/SaaS (`Track 6`).
 
-> **4.11 — Generative 3D · TẠM HOÃN theo yêu cầu của chủ dự án ngày 24/12/2026.** Sau 4.10C chuyển thẳng sang 4.12. Không lập kế hoạch hay triển khai 4.11 trong giai đoạn này. Không tích hợp dịch vụ tạo 3D bên thứ ba (Tripo, Meshy…) hoặc viết sẵn adapter chờ vì chủ dự án muốn tránh chi phí và sẽ tự huấn luyện mô hình để tích hợp sau.
+> **4.11 — Generative 3D · TẠM HOÃN theo yêu cầu của chủ dự án ngày 24/12/2026.** Sau 4.10C chuyển thẳng sang 4.12A. Không lập kế hoạch hay triển khai 4.11 trong giai đoạn này. Không tích hợp dịch vụ tạo 3D bên thứ ba (Tripo, Meshy…) hoặc viết sẵn adapter chờ vì chủ dự án muốn tránh chi phí và sẽ tự huấn luyện mô hình để tích hợp sau.
 >
-> Chỉ xem xét lại 4.11 khi chủ dự án yêu cầu. Giữ `studio_generate_3d` ở `E_DISABLED`. Các công cụ AI dựng hình hiện có vẫn hoạt động. 4.11 không chặn 4.12, 4.13 hay nghiệm thu Track 4.
+> Chỉ xem xét lại 4.11 khi chủ dự án yêu cầu. Giữ `studio_generate_3d` ở `E_DISABLED`. Các công cụ AI dựng hình hiện có vẫn hoạt động. 4.11 không chặn 4.12A, 4.13 hay nghiệm thu Track 4.
+
+> **4.12 kết thúc ở 4.12A theo quyết định của chủ dự án ngày 24/12/2026.** Giữ kết nối Ollama/LM Studio tùy chọn đã merge trong [PR #45](https://github.com/hueotran80-alt/hunger-studio/pull/45). Loại 4.12B (tìm kiếm ngữ nghĩa VN/EN bằng mô hình cục bộ) và 4.12C (WebLLM, PhoWhisper, Chrome Nano) khỏi lộ trình để tránh thêm tải cho thiết bị khi dựng hình 3D. Không lập kế hoạch, triển khai hay viết mã chờ cho hai mục này. Chuyển thẳng sang 4.13.
 
 ### Dependency DAG Tóm tắt
 
-`502cc09 → 4.3.1A1 → 4.3.1A2 → 4.3.1B → 4.3.1C → 4.3.1D → 4.3.2 → 4.3.3 → 4.3.4 → 4.4 → 4.5A → 4.5B → 4.5C → 4.5D → 4.6 → 4.6.1 → 4.7 → {4.8, 4.9, 4.10} → 4.12 → 4.13 → Track 5 → Track 6`.
+`502cc09 → 4.3.1A1 → 4.3.1A2 → 4.3.1B → 4.3.1C → 4.3.1D → 4.3.2 → 4.3.3 → 4.3.4 → 4.4 → 4.5A → 4.5B → 4.5C → 4.5D → 4.6 → 4.6.1 → 4.7 → {4.8, 4.9, 4.10} → 4.12A → 4.13 → Track 5 → Track 6`.
 
 ### Legacy Retirement Matrix (Theo Symbol — Kiểm kê từ `502cc09`)
 
@@ -170,3 +172,5 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
   - `local_only` chỉ gửi văn bản, tóm tắt cảnh và lịch sử Local tới Companion. Chặn AI Cloud của Studio, dừng Voice, không chuyển cookie, BYOK, ảnh hay lệnh thực thi. Kiểm tra lại model Ollama qua `/api/tags` trước khi gửi. Người dùng vẫn cần kiểm tra nơi ứng dụng Companion chạy suy luận.
   - `hybrid_auto` cần quyền dùng Cloud rõ ràng. Khi một câu hỏi Local đã bắt đầu xử lý, chỉ chuyển sang Cloud nếu Local từ chối rõ ràng trước khi phát nội dung, lượt còn hiệu lực và quyền, phiên, provider, BYOK còn khớp. Không tự chuyển khi lỗi mạng mơ hồ, đã có nội dung, đã gửi lệnh hoặc đã dừng. Câu hỏi vẫn chỉ nhận văn bản và dùng lịch sử Cloud riêng.
   - Kiểm chứng bằng `tests/test_track412a_hybrid_router.mjs`, `tests/test_track412a_mutation_gate.mjs`, `tests/test_track412a_browser.mjs` và `tests/test_track48a_voice_browser.mjs` trên Chromium dev/dist. Dịch vụ mô phỏng kiểm chứng đường đi dữ liệu. Chất lượng và tốc độ phụ thuộc model thật.
+
+- **4.13 — [Đánh giá AI và demo đồ án](THESIS_DEMO.md)**. Đã đo mốc `ae9c697`, đối chiếu thêm 5 lượt Gemini và kiểm thử cảnh cố định sau tối ưu. Xem kết quả, giới hạn và cách chạy lại trong tài liệu demo. Tách kết quả mô hình thật khỏi kiểm thử mô phỏng. Lưu riêng lần thử lại, lỗi bộ đo và phần cần xác nhận bằng mắt. Chưa kết luận chất lượng nhận dạng giọng nói thật hoặc khả năng tự sửa của mô hình.

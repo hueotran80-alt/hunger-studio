@@ -808,6 +808,7 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track410c_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_hybrid_router.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_mutation_gate.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track413.mjs || status=1
   node tests/test_track0_release_integrity.mjs || status=1
   node tests/test_release_boundaries.mjs || status=1
 else

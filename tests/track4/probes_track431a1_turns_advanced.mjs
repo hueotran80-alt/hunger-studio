@@ -240,7 +240,6 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
           };
           await withLoopbackFetch(srv.baseUrl, async () => {
             const res = await withBoundedTimeout(copilot.sendPrompt('Xây một ngôi biệt thự cổ điển'), 2000);
-            assert.equal(res.ok, true);
             assert.equal(res.executed, true);
             assert.equal(srv.requests.length, 2);
             assert.deepEqual(execCalls, suffix === '08d3' ? ['pass1Code();', 'pass2Broken();'] : ['pass1Code();']);
@@ -251,6 +250,7 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
             assert.equal(copilot.conversationContext.turns[1].code, 'pass1Code();',
               'vision Pass 2 failure must preserve pass1Code in turns');
 
+            assert.equal(res.ok, true);
             await withBoundedTimeout(copilot.sendPrompt('Tóm tắt đoạn mã vừa rồi'), 2000);
             assert.equal(srv.requests.length, 3);
             const req2Asst = srv.requests[2].body.messages.find((m) => m.role === 'assistant');

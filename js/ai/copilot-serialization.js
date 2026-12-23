@@ -68,13 +68,26 @@ function serializeRoot(root) {
     for (const value of [object, object.geometry, ...(Array.isArray(object.material) ? object.material : [object.material])]) {
       if (!value?.userData || processed.has(value)) continue;
       processed.add(value);
+      // The execution Worker already substitutes a single pixel for each
+      // image. Keep source UUIDs, skip encoding pixels on the UI thread.
+      if (value.isMaterial) {
+        for (const slot of Object.values(value)) {
+          const source = slot?.isTexture && slot.source;
+          if (!source?.data || Array.isArray(source.data) || processed.has(source)) continue;
+          processed.add(source);
+          restore.push([source, 'data', source.data]);
+          source.data = null;
+        }
+      }
       restore.push([value, 'userData', value.userData]);
       value.userData = safeUserData(value.userData) || {};
     }
     object.children.forEach(visit);
   };
-  visit(root);
-  try { return root.toJSON(); } finally {
+  try {
+    visit(root);
+    return root.toJSON();
+  } finally {
     restore.forEach(([target, key, value]) => { target[key] = value; });
   }
 }

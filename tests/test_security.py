@@ -1,5 +1,6 @@
 """Phase-1 (P0) regression tests: secrets, origin/token guards, SSRF, uploads, bridge."""
 import base64
+import http.client
 import json
 import os
 import sys
@@ -113,6 +114,21 @@ class ConfigRedactionTests(ApiTestBase):
 
 
 class OriginAndTokenTests(ApiTestBase):
+    def test_rejected_chat_does_not_corrupt_next_request(self):
+        conn = http.client.HTTPConnection(self.host, timeout=5)
+        try:
+            conn.request("POST", "/api/ai/chat", body=b'{"messages":[]}',
+                         headers={"Origin": "https://other.example"})
+            rejected = conn.getresponse()
+            rejected.read()
+            self.assertEqual(rejected.status, 403)
+            conn.request("GET", "/api/config")
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 200)
+        finally:
+            conn.close()
+
     def test_foreign_origin_is_rejected(self):
         status, _, data = self.call("POST", "/api/execute", {"code": "1+1"},
                                     headers={"Origin": "https://evil.example"})

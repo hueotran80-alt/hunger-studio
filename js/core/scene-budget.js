@@ -218,7 +218,9 @@ export function inspectSceneBudget(root, options = {}) {
   }
   textureVramBytes += envVramBytes;
 
-  const drawCalls = renderer?.info?.render?.calls ?? estimatedDrawCalls;
+  // A renderer counts the entire last frame (editor overlays, shadows, other
+  // roots). Only the selected mesh passes belong to the asset budget.
+  const drawCalls = estimatedDrawCalls;
   const uniqueGeomMB = +(uniqueGeomBytes / 1048576).toFixed(2);
   const expandedGeomMB = +(expandedGeomBytes / 1048576).toFixed(2);
   const envVramMB = +(envVramBytes / 1048576).toFixed(2);
@@ -271,6 +273,7 @@ export function inspectSceneBudget(root, options = {}) {
     instancedCount,
     totalInstances,
     drawCalls,
+    frameDrawCalls: renderer?.info?.render?.calls ?? null,
     uniqueGeoms: geomSet.size,
     indexedGeoms,
     nonIndexedGeoms,

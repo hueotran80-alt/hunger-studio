@@ -3844,7 +3844,10 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
             return self._do_post()
         except AgentRequestError as error:
             try:
-                return self._send_json(error.status, {"success": False, "error": str(error)})
+                # Guard failures may precede body consumption. Retiring this
+                # connection keeps remaining bytes out of the next request.
+                return self._send_json(error.status, {"success": False, "error": str(error)},
+                                       extra_headers={"Connection": "close"})
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
         except (BrokenPipeError, ConnectionResetError):
