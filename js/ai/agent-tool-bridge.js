@@ -37,7 +37,21 @@ import {
   isToolAllowedUnderPolicy,
   filterCatalogForExecutionPolicy,
 } from './execution-policy.js';
-import { serializeToolObservation, buildAgentTurnTrace } from './agent-observation.js';
+import {
+  serializeToolObservation,
+  buildAgentTurnTrace,
+  stripImageDataFromObservation,
+  extractForwardableObservationImage,
+  bindSceneRevision, redactImageUrls,
+} from './agent-observation.js';
+import { modelSupportsVision } from './provider-config.js';
+import {
+  MAX_CHAT_IMAGES_PER_REQUEST,
+  MAX_CHAT_IMAGE_RAW_BYTES,
+  MAX_CHAT_REQUEST_BYTES,
+  validateImageDataUrl,
+  measureUtf8Bytes,
+} from './ai-image-policy.js';
 import {
   loadToolDefinitions,
   introspectAgentTools,
@@ -475,6 +489,96 @@ function validateToolCallBatch(calls, defs, maxArgBytes = DEFAULT_MAX_ARGS_BYTES
   return null;
 }
 
+const DEFAULT_MAX_EPHEMERAL_IMAGES_PER_REQUEST = 2;
+
+function countMessageImages(messages) {
+  let count = 0;
+  for (const msg of (Array.isArray(messages) ? messages : [])) {
+    if (!msg || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (part && typeof part === 'object' && (part.type === 'image_url' || 'image_url' in part)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Builds an ephemeral request message array attaching validated observation images
+ * strictly within all wire budgets (<= 6 total images, <= 1,500,000 bytes/image, <= 2 MiB UTF-8 JSON body).
+ * Always preserves immutable user images and user text; drops oldest ephemeral observation images first.
+ */
+export function fitEphemeralVisionHistory(history, ephemeralSlots = [], {
+  maxImages = MAX_CHAT_IMAGES_PER_REQUEST,
+  maxImageBytes = MAX_CHAT_IMAGE_RAW_BYTES,
+  maxBodyBytes = MAX_CHAT_REQUEST_BYTES,
+  maxEphemeralPerRequest = DEFAULT_MAX_EPHEMERAL_IMAGES_PER_REQUEST,
+  reqEnvelopeMeta = null,
+} = {}) {
+  const baseList = Array.isArray(history) ? history : [];
+  const baseImageCount = countMessageImages(baseList);
+  const availableSlots = Math.max(0, maxImages - baseImageCount);
+  const droppedReasons = [];
+
+  const validSlots = [];
+  for (const slot of (Array.isArray(ephemeralSlots) ? ephemeralSlots : [])) {
+    if (!slot || typeof slot.dataUrl !== 'string' || !Number.isInteger(slot.msgIndex)) continue;
+    if (slot.msgIndex < 0 || slot.msgIndex >= baseList.length) continue;
+    const targetMsg = baseList[slot.msgIndex];
+    if (!targetMsg || targetMsg.role !== 'user' || typeof targetMsg.content !== 'string') continue;
+    const check = validateImageDataUrl(slot.dataUrl, { maxImageBytes, requireSignature: true });
+    if (!check.ok) {
+      droppedReasons.push(check.code || 'E_INVALID_IMAGE');
+      continue;
+    }
+    validSlots.push(slot);
+  }
+
+  const maxKeep = Math.min(availableSlots, Math.max(0, maxEphemeralPerRequest));
+  const kept = validSlots.length > maxKeep ? validSlots.slice(validSlots.length - maxKeep) : [...validSlots];
+  if (validSlots.length > maxKeep) droppedReasons.push('MAX_IMAGES_CAP');
+
+  const buildCandidate = (activeSlots) => {
+    const byMsgIdx = new Map();
+    for (const s of activeSlots) {
+      let arr = byMsgIdx.get(s.msgIndex);
+      if (!arr) { arr = []; byMsgIdx.set(s.msgIndex, arr); }
+      arr.push(s);
+    }
+    return baseList.map((msg, idx) => {
+      const attached = byMsgIdx.get(idx);
+      if (!attached || !attached.length) return { ...msg };
+      const parts = [{ type: 'text', text: String(msg.content || '') }];
+      for (const s of attached) {
+        parts.push({ type: 'image_url', image_url: { url: s.dataUrl } });
+      }
+      return { ...msg, content: parts };
+    });
+  };
+
+  const measureEnvelope = (msgs) => {
+    const body = reqEnvelopeMeta && typeof reqEnvelopeMeta === 'object'
+      ? { ...reqEnvelopeMeta, messages: msgs }
+      : { messages: msgs };
+    return measureUtf8Bytes(JSON.stringify(body));
+  };
+
+  let candidate = buildCandidate(kept);
+  while (kept.length > 0 && measureEnvelope(candidate) > maxBodyBytes) {
+    kept.shift();
+    droppedReasons.push('MAX_BODY_BYTES_CAP');
+    candidate = buildCandidate(kept);
+  }
+
+  return {
+    messages: candidate,
+    attachedCount: kept.length,
+    droppedCount: (Array.isArray(ephemeralSlots) ? ephemeralSlots.length : 0) - kept.length,
+    droppedReasons,
+  };
+}
+
 export async function runToolLoop({
   chat,
   messages = [],
@@ -487,6 +591,7 @@ export async function runToolLoop({
   strictBatchValidation = false,
   maxArgBytes = DEFAULT_MAX_ARGS_BYTES,
   execPolicy = null,
+  visionForwarding = null,
 }) {
   if (typeof chat !== 'function') throw new Error('runToolLoop: chat() là bắt buộc.');
   if (!executor || typeof executor.execute !== 'function') throw new Error('runToolLoop: executor là bắt buộc.');
@@ -521,89 +626,125 @@ export async function runToolLoop({
 
   const toolCalls = [];
   const observations = [];
+  const ephemeralVisionSlots = [];
   let text = '';
   let step = 0;
   let emittedPriorText = false;
 
-  while (step < maxSteps) {
-    assertNotAborted();
-    step += 1;
-    let stepEmittedText = false;
-    const emitStepText = (chunk) => {
-      if (!chunk) return;
-      if (emittedPriorText && !stepEmittedText) {
-        streamHooks.onTextDelta?.('\n');
-      }
-      stepEmittedText = true;
-      streamHooks.onTextDelta?.(chunk);
-    };
-    const uiFilter = streamHooks ? createUiToolJsonFilter(emitStepText) : null;
-    const stepStreamHooks = streamHooks
-      ? {
-          ...streamHooks,
-          onTextDelta: (delta) => { uiFilter.push(delta); },
+  const canForwardVision = () => Boolean(
+    visionForwarding?.enabled === true
+    && !signal?.aborted
+    && (typeof visionForwarding.isAllowed !== 'function' || visionForwarding.isAllowed())
+  );
+
+  try {
+    while (step < maxSteps) {
+      assertNotAborted();
+      step += 1;
+      let stepEmittedText = false;
+      const emitStepText = (chunk) => {
+        if (!chunk) return;
+        if (emittedPriorText && !stepEmittedText) {
+          streamHooks.onTextDelta?.('\n');
         }
-      : null;
+        stepEmittedText = true;
+        streamHooks.onTextDelta?.(chunk);
+      };
+      const uiFilter = streamHooks ? createUiToolJsonFilter(emitStepText) : null;
+      const stepStreamHooks = streamHooks
+        ? {
+            ...streamHooks,
+            onTextDelta: (delta) => { uiFilter.push(delta); },
+          }
+        : null;
 
-    let rawChatReply;
-    try {
-      rawChatReply = await chat(history, { step, streamHooks: stepStreamHooks, signal });
-    } catch (chatErr) {
-      if (signal?.aborted) {
-        assertNotAborted();
+      let requestMessages = history;
+      if (ephemeralVisionSlots.length && !canForwardVision()) ephemeralVisionSlots.length = 0;
+      for (let i = ephemeralVisionSlots.length - 1; i >= 0; i--) {
+        if (!ephemeralVisionSlots[i].captureCurrent()) ephemeralVisionSlots.splice(i, 1);
       }
-      throw chatErr;
-    }
-    text = String(rawChatReply || '');
-    assertNotAborted();
-    emit(onEvent, { type: 'model', step, text });
+      if (ephemeralVisionSlots.length > 0) {
+        const fitted = fitEphemeralVisionHistory(history, ephemeralVisionSlots, {
+          reqEnvelopeMeta: visionForwarding?.reqEnvelopeMeta || null,
+        });
+        if (fitted.attachedCount > 0) {
+          visionForwarding.onImageForwarded?.({ attachedCount: fitted.attachedCount, step });
+          requestMessages = fitted.messages;
+        }
+      }
 
-    const extracted = extractToolCalls(text);
-    uiFilter?.finish(Boolean(extracted));
-    if (stepEmittedText) emittedPriorText = true;
-    if (!extracted) {
-      return { text, steps: step, toolCalls, observations };
-    }
-    if (!Array.isArray(extracted) && extracted.error) {
-      throw Object.assign(new Error(extracted.message || 'Tool call payload không hợp lệ.'), {
-        code: extracted.error, category: 'validation', retryableSafe: false,
-      });
-    }
-    const calls = extracted;
-    if (strictBatchValidation && calls.length > 1) {
-      const batchErr = validateToolCallBatch(calls, catalog?.defs, maxArgBytes, executor.validateStatic, execPolicy);
-      if (batchErr) {
-        throw Object.assign(new Error(batchErr.message), {
-          code: batchErr.code, category: 'validation', retryableSafe: false,
+      let rawChatReply;
+      try {
+        rawChatReply = await chat(requestMessages, { step, streamHooks: stepStreamHooks, signal });
+      } catch (chatErr) {
+        if (signal?.aborted) {
+          assertNotAborted();
+        }
+        throw chatErr;
+      }
+      text = redactImageUrls(String(rawChatReply || ''));
+      assertNotAborted();
+      emit(onEvent, { type: 'model', step, text });
+
+      const extracted = extractToolCalls(text);
+      uiFilter?.finish(Boolean(extracted));
+      if (stepEmittedText) emittedPriorText = true;
+      if (!extracted) {
+        return { text, steps: step, toolCalls, observations };
+      }
+      if (!Array.isArray(extracted) && extracted.error) {
+        throw Object.assign(new Error(extracted.message || 'Tool call payload không hợp lệ.'), {
+          code: extracted.error, category: 'validation', retryableSafe: false,
         });
       }
-    }
-
-    history.push({ role: 'assistant', content: text });
-    const roundResultLines = [];
-    for (const call of calls) {
-      assertNotAborted();
-      const result = await executor.execute(call, { signal });
-      if (signal?.aborted) {
-        if (isCommittedResult(result)) {
-          toolCalls.push(call);
-          observations.push(result);
+      const calls = extracted;
+      if (strictBatchValidation && calls.length > 1) {
+        const batchErr = validateToolCallBatch(calls, catalog?.defs, maxArgBytes, executor.validateStatic, execPolicy);
+        if (batchErr) {
+          throw Object.assign(new Error(batchErr.message), {
+            code: batchErr.code, category: 'validation', retryableSafe: false,
+          });
         }
-        assertNotAborted();
       }
-      toolCalls.push(call);
-      observations.push(result);
-      emit(onEvent, { type: 'tool', step, call, result });
-      roundResultLines.push(`${TOOL_RESULT_PREFIX} ${serializeToolResult(result)}`);
+
+      history.push({ role: 'assistant', content: text });
+      const roundResultLines = [];
+      const resultMsgIndex = history.length;
+      for (const call of calls) {
+        assertNotAborted();
+        const captureCurrent = canForwardVision() ? bindSceneRevision() : null;
+        const rawResult = await executor.execute(call, { signal });
+        const safeResult = stripImageDataFromObservation(rawResult);
+        if (signal?.aborted) {
+          if (isCommittedResult(safeResult)) {
+            toolCalls.push(call);
+            observations.push(safeResult);
+          }
+          assertNotAborted();
+        }
+        if (captureCurrent?.() && canForwardVision()) {
+          const img = extractForwardableObservationImage(call?.tool, rawResult);
+          if (img && validateImageDataUrl(img.dataUrl, { requireSignature: true }).ok) {
+            if (ephemeralVisionSlots.length >= DEFAULT_MAX_EPHEMERAL_IMAGES_PER_REQUEST) ephemeralVisionSlots.shift();
+            ephemeralVisionSlots.push({ msgIndex: resultMsgIndex, dataUrl: img.dataUrl, captureCurrent });
+          }
+        }
+        toolCalls.push(call);
+        observations.push(safeResult);
+        emit(onEvent, { type: 'tool', step, call, result: safeResult });
+        roundResultLines.push(`${TOOL_RESULT_PREFIX} ${serializeToolResult(safeResult)}`);
+      }
+
+      history.push({
+        role: 'user',
+        content: roundResultLines.join('\n'),
+      });
     }
 
-    history.push({
-      role: 'user',
-      content: roundResultLines.join('\n'),
-    });
+    return { text, steps: step, toolCalls, observations, error: 'E_MAX_STEPS' };
+  } finally {
+    ephemeralVisionSlots.length = 0;
   }
-
-  return { text, steps: step, toolCalls, observations, error: 'E_MAX_STEPS' };
 }
 
 function emit(onEvent, payload) {
@@ -718,6 +859,9 @@ export async function installToolCalling(copilot, options = {}) {
             return fail(toolId, decision.code || 'E_PERMISSION', decision.message);
           }
         }
+        if (['observe.screenshot', 'observe.inspectSheet'].includes(call.tool) && visionForwarding.isAllowed()) {
+          copilot._activeTurnHasImages = true;
+        }
         return await executor.execute(call, {
           ...(execOpts && typeof execOpts === 'object' ? execOpts : {}),
           readOnly: execPolicy.readOnly,
@@ -733,6 +877,41 @@ export async function installToolCalling(copilot, options = {}) {
         }
       : undefined;
 
+    const lockedModel = turnPlan?.model || (typeof copilot._modelForProvider === 'function' ? copilot._modelForProvider(lockedProvider) : undefined);
+    const lockedAuthMode = turnPlan?.authMode || 'managed';
+    const lockedVisionQa = turnPlan?.visualCritiqueEnabled === true;
+    const visionEpoch = copilot._visionEpoch;
+    const startConvEpoch = copilot._conversationEpoch;
+    const visionModelSupported = Boolean(
+      lockedProvider && lockedModel && modelSupportsVision(lockedProvider, lockedModel, copilot._serverCustomModels)
+    );
+    const isByokStillAuthorized = () => (
+      lockedAuthMode !== 'byok' || Boolean(turnPlan?.credentialRef?.readKey?.())
+    );
+    const visionForwarding = {
+      enabled: Boolean(lockedVisionQa && visionModelSupported && isByokStillAuthorized()),
+      isAllowed: () => Boolean(
+        lockedVisionQa
+        && copilot.settings?.visualCritique !== false
+        && copilot._visionEpoch === visionEpoch
+        && visionModelSupported
+        && isByokStillAuthorized()
+        && !isStale()
+        && copilot._conversationEpoch === startConvEpoch
+      ),
+      onImageForwarded: () => {
+        if (!isStale()) copilot._activeTurnHasImages = true;
+      },
+      reqEnvelopeMeta: {
+        provider: lockedProvider,
+        model: lockedModel,
+        authMode: lockedAuthMode,
+        temperature: 0.35,
+        max_tokens: 12288,
+        ...(streamHooks ? { stream: true } : {}),
+      },
+    };
+
     const undoDepthBefore = orchestrator ? orchestrator.captureUndoDepth() : null;
     const loop = await runToolLoop({
       chat: (messages, stepOpts) => transport(messages, lockedProvider, turnPlan, { ...stepOpts, signal, turn }),
@@ -746,6 +925,7 @@ export async function installToolCalling(copilot, options = {}) {
       strictBatchValidation: true,
       maxArgBytes: Number.isFinite(options.maxArgBytes) ? options.maxArgBytes : DEFAULT_MAX_ARGS_BYTES,
       execPolicy,
+      visionForwarding,
     });
 
     if (loop.error === 'E_MAX_STEPS') {

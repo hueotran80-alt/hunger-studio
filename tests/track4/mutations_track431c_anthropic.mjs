@@ -165,8 +165,10 @@ export function buildTrack431cMutations() {
       /if \(strictBatchValidation && calls\.length > 1\) \{/,
       (hit) => `if (strictBatchValidation && calls.length > 1) { (${hit}); } if (false) {`),
     esm('M-C-09b', BR, 'ANT-10', /abort between tools must skip remaining tools/,
-      /for \(const call of calls\) \{\n\s*assertNotAborted\(\);\n\s*const result = await executor\.execute\(call, \{ signal \}\);\n\s*if \(signal\?\.aborted\) \{\n\s*if \(isCommittedResult\(result\)\) \{\n\s*toolCalls\.push\(call\);\n\s*observations\.push\(result\);\n\s*\}\n\s*assertNotAborted\(\);\n\s*\}/,
-      (hit) => `for (const call of calls) { (${hit}); const result = await executor.execute(call);`),
+      /for \(const call of calls\) \{\n\s*assertNotAborted\(\);\n(\s*const captureCurrent = [^\n]+\n)\s*const rawResult = await executor\.execute\(call, \{ signal \}\);\n\s*const safeResult = stripImageDataFromObservation\(rawResult\);\n\s*if \(signal\?\.aborted\) \{\n\s*if \(isCommittedResult\(safeResult\)\) \{\n\s*toolCalls\.push\(call\);\n\s*observations\.push\(safeResult\);\n\s*\}\n\s*assertNotAborted\(\);\n\s*\}/,
+      (hit, full) => full.replace('assertNotAborted();', '(' + hit + ');')
+        .replace('executor.execute(call, { signal })', 'executor.execute(call)')
+        .replace('if (signal?.aborted)', 'if (false)')),
     esm('M-C-09c', BR, 'ANT-09', /E_MAX_STEPS must NOT return ok=true/,
       /if \(loop\.error === 'E_MAX_STEPS'\) \{/,
       (hit) => `if (loop.error === 'E_MAX_STEPS') { (${hit}); } if (false) {`),

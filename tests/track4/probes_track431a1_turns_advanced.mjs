@@ -43,7 +43,16 @@ function withVisionScene(fn) {
     const origCreate = globalThis.document.createElement;
     globalThis.document.createElement = (tag, ...rest) => {
       if (tag === 'canvas') {
-        return { width: 0, height: 0, getContext: () => ({ drawImage() {} }), toDataURL: () => VALID_VQA_JPEG };
+        // Model a nonblank panel, including the readback required before a Pass 2 request.
+        const context = {
+          drawImage() {}, clearRect() {}, fillRect() {}, strokeRect() {}, fillText() {},
+          getImageData(x, y, width, height) {
+            const data = new Uint8ClampedArray(width * height * 4);
+            data.fill(255, Math.floor(height / 3) * width * 4, Math.floor(2 * height / 3) * width * 4);
+            return { data, width, height };
+          },
+        };
+        return { width: 0, height: 0, getContext: () => context, toDataURL: () => VALID_VQA_JPEG };
       }
       return origCreate.call(globalThis.document, tag, ...rest);
     };
@@ -182,6 +191,7 @@ export function createTrack431a1AdvancedProbes(deps = {}) {
             const pass2Str = JSON.stringify(srv.requests[1].body.messages);
             assert.ok(pass2Str.includes('VISION SELF-CRITIQUE PASS'));
             assert.ok(pass2Str.includes(VALID_VQA_JPEG));
+            assert.ok(pass2Str.includes('SCENE QUALITY SCORECARD'), 'Pass 2 must use real multi-view diagnostics');
             assert.equal(JSON.stringify(copilot.conversationContext.turns).includes('VISION SELF-CRITIQUE PASS'), false,
               'critiquePrompt must not appear in committed turns');
             assert.equal(copilot.conversationContext.turns.length, 2);

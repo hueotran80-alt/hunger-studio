@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 
 // Even a provider that ignores AbortSignal and resolves late must not execute its script.
 export async function checkVisionClear(c, dataUrl) {
+  const qa = c.settings.visualCritique;
   const snapshot = c._captureDiagnosticSnapshot;
   const request = c._callWithFailover;
   const execute = c.executeGeneratedCode;
   try {
+    c.settings.visualCritique = true;
     c._captureDiagnosticSnapshot = () => ({ dataUrl, metrics: { minY: 0 } });
     for (const clear of ['clearConversationOnly', 'clearSceneAndContext']) {
       const turn = c._turnController.beginTurn();
@@ -20,6 +22,7 @@ export async function checkVisionClear(c, dataUrl) {
         return { code: 'studio.clearScene();' };
       };
       const pending = c.refineCurrentSceneWithVision({ turn });
+      await Promise.resolve(); // Multi-view capture completes asynchronously.
       assert.equal(typeof release, 'function');
       c[clear]();
       release();
@@ -29,6 +32,7 @@ export async function checkVisionClear(c, dataUrl) {
       assert.equal(executed, false);
     }
   } finally {
+    c.settings.visualCritique = qa;
     c._captureDiagnosticSnapshot = snapshot;
     c._callWithFailover = request;
     c.executeGeneratedCode = execute;
