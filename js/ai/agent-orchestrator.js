@@ -137,6 +137,7 @@ export async function undoAgentTurnTrace({
         };
       }
     }
+    const expectedCmdBefore = sm?.undoStack?.at(-1);
     let res;
     if (commandRegistry && typeof commandRegistry.invokeTool === 'function' && commandRegistry.getTool?.('undo')) {
       res = await commandRegistry.invokeTool('undo', [], {
@@ -162,6 +163,14 @@ export async function undoAgentTurnTrace({
         ok: false,
         code: res.error?.code || 'E_UNDO_FAILED',
         error: res.error?.message || 'Hoàn tác thất bại.',
+        undoneSteps,
+      };
+    }
+    if (expectedCmdBefore && sm.undoStack.at(-1) === expectedCmdBefore) {
+      return {
+        ok: false,
+        code: 'E_UNDO_BLOCKED',
+        error: 'Lệnh hoàn tác không thực sự dịch chuyển ngăn xếp Undo.',
         undoneSteps,
       };
     }

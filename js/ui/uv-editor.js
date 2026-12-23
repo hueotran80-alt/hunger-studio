@@ -1763,8 +1763,17 @@ export class UVEditorUI {
     addWin('blender:textureUpdated', () => this.render());
     addWin('blender:geometryChanged', () => this.render());
     addWin('blender:uvSeamsChanged', () => this.render());
-    addWin('blender:beforeExport', () => {
-      if (this.checker3DEnabled) this.toggleChecker3D(false);
+    addWin('blender:beforeExport', ({ detail }) => {
+      if (!this.checker3DEnabled) return;
+      const mesh = this._checker3DMesh;
+      this.toggleChecker3D(false);
+      // Project snapshots include automatic saves. Exclude the checker from the
+      // file and resume it only on the same mesh after serialization finishes.
+      if (detail?.mode === 'project' && mesh) {
+        detail.onRestore?.(() => {
+          if (this._getActiveMesh() === mesh) this.toggleChecker3D(true);
+        });
+      }
     });
 
     // Pointer hover tracking for Blender cursor-over-area focus

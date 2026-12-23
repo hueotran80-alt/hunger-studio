@@ -39,6 +39,8 @@ import { createRegistryToolExecutor } from './registry-tool-executor.js';
 import { computeSceneQualityScorecard, computeSceneQualityScorecardSync, formatScorecardForPrompt } from './scene-quality-scorecard.js';
 import { evaluateCorrectionDelta } from './scene-correction-evaluator.js';
 import { runBoundedSelfCorrection, withCorrectionDeadline } from './scene-self-correction.js';
+import { createSceneComparisonStore } from './scene-comparison-store.js';
+import { createComparisonCardElement, shouldRenderComparisonCard } from './scene-comparison-card.js';
 import { bindSceneRevision } from './agent-observation.js';
 import { captureMultiViewObservation, mapReferenceRoleToView } from './scene-observation-capture.js';
 import {
@@ -2044,11 +2046,25 @@ export class AICopilot {
     }
   }
 
+  _getComparisonStore() {
+    if (!this._comparisonStore) this._comparisonStore = createSceneComparisonStore();
+    return this._comparisonStore;
+  }
+
+  _clearComparisonCards(reason = 'cleared') {
+    this._comparisonStore?.revokeAll?.(reason);
+    this._activeComparisonCard?.dispose();
+    this._activeComparisonCard = null;
+    this._lastDslSelfCorrection = null;
+    this._lastSelfCorrectionTrace = null;
+  }
+
   dispose() {
     this._disposed = true;
     this._conversationEpoch = (this._conversationEpoch || 0) + 1;
     this._cancelActiveObservations();
     this._cancelActiveSelfCorrection();
+    this._clearComparisonCards('disposed');
     this.stopGeneration();
     this._clearTransientImages();
     this.voiceCoordinator?.stopPtt?.();
@@ -2061,7 +2077,7 @@ export class AICopilot {
     if (this._activeTurnHasImages) this.stopGeneration();
     this._cancelActiveObservations();
     this._cancelActiveSelfCorrection();
-    this._lastSelfCorrectionTrace = null;
+    this._clearComparisonCards('clear_scene');
     const studioInst = this.studio || (typeof window !== 'undefined' ? window.studio : null);
     if (studioInst && typeof studioInst.clearScene === 'function') {
       studioInst.clearScene();
@@ -2086,6 +2102,7 @@ export class AICopilot {
     this._cancelActiveObservations();
     this.conversationContext.turns = [];
     this._cancelActiveSelfCorrection();
+    this._clearComparisonCards('clear_conversation');
     this._invalidateStaleChatImageControls();
     this._clearTransientImages();
     if (this.messageList) {
@@ -2283,6 +2300,7 @@ export class AICopilot {
           return () => { if (this._activeAnnotationOverlay === ov) this._closeActiveAnnotationOnly(); };
         },
         onSendVoiceShare: (opts) => this._getLiveVoiceCoordinator().shareImageOnce(opts),
+        onVerifyReadOnly: () => this._getLiveVoiceCoordinator().verifyCurrentSceneReadOnly(),
         onRetry: () => {
           this.liveVoiceCoordinator?.endSession?.();
           this.toggleLiveVoice();
@@ -2952,7 +2970,104 @@ export class AICopilot {
     return msg;
   }
 
-  _addBotMessage(text, code = null) {
+  _mountComparisonCard(bubbleEl, comparison) {
+    if (!bubbleEl || !comparison || !shouldRenderComparisonCard(comparison.status)) return null;
+    if (typeof document === 'undefined') return null;
+    this._activeComparisonCard?.dispose();
+    this._activeComparisonCard = null;
+    let previewHandle = null;
+    if (comparison.status === 'IMPROVED_ACCEPTED' && comparison._beforeDataUrl && comparison._afterDataUrl) {
+      previewHandle = this._getComparisonStore().setActivePair({
+        beforeDataUrl: comparison._beforeDataUrl,
+        afterDataUrl: comparison._afterDataUrl,
+        width: comparison._previewWidth || 1024,
+        height: comparison._previewHeight || 1024,
+        sceneEpoch: comparison.sceneEpoch ?? 0,
+      });
+    }
+    const win = typeof window !== 'undefined' ? window : null;
+    const isDsl = comparison.kind === 'dsl';
+    const expectedTxId = comparison.committedTxId || null;
+    const expectedDslCmd = comparison._dslCommand || null;
+    const cardSceneEpoch = comparison.sceneEpoch ?? (win?.sceneManager?._sceneEpoch ?? 0);
+
+    const checkRevertState = () => {
+      const sm = win?.sceneManager;
+      if (!sm || (sm._sceneEpoch ?? 0) !== cardSceneEpoch) {
+        return { canRevert: false, reverted: false, hint: 'Cảnh đã thay đổi.' };
+      }
+      if (resolveCopilotExecutionPolicy(this).readOnly) {
+        return { canRevert: false, reverted: false, hint: 'Chế độ chỉ đọc không cho phép hoàn tác.' };
+      }
+      const stack = Array.isArray(sm.undoStack) ? sm.undoStack : [];
+      const redo = Array.isArray(sm.redoStack) ? sm.redoStack : [];
+      const top = stack.length > 0 ? stack[stack.length - 1] : null;
+      const redoTop = redo.length > 0 ? redo[redo.length - 1] : null;
+      if (isDsl) {
+        if (!expectedDslCmd) return { canRevert: false, reverted: false, hint: 'Không có thao tác để hoàn tác.' };
+        if (top === expectedDslCmd && this._lastDslSelfCorrection?.command === expectedDslCmd) {
+          const drift = this._lastDslSelfCorrection.checkUndoDrift?.();
+          if (drift?.drifted) return { canRevert: false, reverted: false, hint: 'Đối tượng đã được chỉnh thủ công — không hoàn tác tự động.' };
+          return { canRevert: true, reverted: false };
+        }
+        if (redoTop === expectedDslCmd) return { canRevert: false, reverted: true, hint: 'Đã hoàn tác — nhấn Ctrl+Y để làm lại (Redo).' };
+        return { canRevert: false, reverted: false, hint: 'Lịch sử đã thay đổi — dùng Ctrl+Z thủ công.' };
+      }
+      if (!expectedTxId) return { canRevert: false, reverted: false, hint: 'Không có giao dịch để hoàn tác.' };
+      if (top && top.isAgentCommand === true && String(top.txId || '') === expectedTxId && this._lastSelfCorrectionTrace?.committedTxIds?.[0] === expectedTxId) {
+        if (typeof top.checkUndoConflict === 'function' && top.checkUndoConflict()?.conflict) {
+          return { canRevert: false, reverted: false, hint: 'Trục AI chỉnh đã bị sửa thủ công — không hoàn tác tự động.' };
+        }
+        return { canRevert: true, reverted: false };
+      }
+      if (redoTop && redoTop.isAgentCommand === true && String(redoTop.txId || '') === expectedTxId) {
+        return { canRevert: false, reverted: true, hint: 'Đã hoàn tác — nhấn Ctrl+Y để làm lại (Redo).' };
+      }
+      return { canRevert: false, reverted: false, hint: 'Lịch sử đã thay đổi — dùng Ctrl+Z thủ công.' };
+    };
+
+    const onRevert = isDsl
+      ? () => this.revertLastDslSelfCorrection()
+      : () => this.undoLastSelfCorrection();
+
+    const cardCtrl = createComparisonCardElement({
+      data: comparison,
+      previewHandle,
+      onRevert,
+      checkRevertState,
+    });
+    if (!cardCtrl) return null;
+    // Only the current card owns a command. Restore its receipt on an actual
+    // Redo of that command, never on an unrelated change at the same depth.
+    const sm = win?.sceneManager;
+    const receipt = isDsl ? this._lastDslSelfCorrection : this._lastSelfCorrectionTrace;
+    const turnTrace = this._lastAgentTurnTrace;
+    const offHistory = sm?.on?.('historyChanged', ({ action, command } = {}) => {
+      if (action === 'redo' && receipt && (sm._sceneEpoch ?? 0) === cardSceneEpoch) {
+        if (isDsl && command === expectedDslCmd && receipt.command === command) {
+          this._lastDslSelfCorrection = receipt;
+        } else if (!isDsl && command?.isAgentCommand && command.txId === expectedTxId
+            && receipt.committedTxIds?.[0] === expectedTxId) {
+          this._lastSelfCorrectionTrace = receipt;
+          if (turnTrace?.committedTxIds?.at(-1) === expectedTxId) this._lastAgentTurnTrace = turnTrace;
+        }
+      }
+      cardCtrl.syncRevertAvailability();
+    });
+    const offScene = sm?.on?.('sceneInvalidated', () => this._clearComparisonCards('scene_invalidated'));
+    this._activeComparisonCard = {
+      dispose() {
+        offHistory?.();
+        offScene?.();
+        cardCtrl.dispose();
+      },
+    };
+    bubbleEl.appendChild(cardCtrl.element);
+    cardCtrl.syncRevertAvailability();
+    return cardCtrl;
+  }
+
+  _addBotMessage(text, code = null, options = null) {
     const msg = document.createElement('div');
     msg.className = 'copilot-msg bot';
 
@@ -2998,6 +3113,11 @@ export class AICopilot {
       runBtn.addEventListener('click', async () => {
         await this.executeGeneratedCode(code);
       });
+    }
+
+    if (options?.comparison) {
+      const bubble = msg.querySelector('.copilot-msg-bubble');
+      this._mountComparisonCard(bubble, options.comparison);
     }
 
     this.messageList.appendChild(msg);
@@ -3340,6 +3460,71 @@ export class AICopilot {
     }
   }
 
+  /**
+   * Reverts ONLY the most recent accepted DSL Vision Refine Pass 2 batch (Track 4.10C).
+   * Fail-closed on readOnly, busy, active TX/batch, sceneEpoch mismatch, stack drift,
+   * OR direct post-commit edits to any touched object/material property (without whole-scene snapshot).
+   */
+  async revertLastDslSelfCorrection() {
+    if (this._undoingAgentTurn || this.isGenerating) {
+      return { ok: false, code: 'E_BUSY', error: 'Không thể hoàn tác khi AI hoặc thao tác khác đang chạy.', undoneSteps: 0 };
+    }
+    if (resolveCopilotExecutionPolicy(this).readOnly) {
+      return { ok: false, code: 'E_PERMISSION', error: 'Chế độ chỉ đọc (autoRunCode tắt) không cho phép hoàn tác cảnh.', undoneSteps: 0 };
+    }
+    const rec = this._lastDslSelfCorrection || null;
+    if (!rec?.command) {
+      return { ok: false, code: 'E_NOTHING_TO_UNDO', error: 'Không có bước Vision Refine Pass 2 nào để hoàn tác.', undoneSteps: 0 };
+    }
+    const win = typeof window !== 'undefined' ? window : null;
+    const sm = win?.sceneManager || null;
+    const ag = win?.agent || null;
+    if (!sm || !Array.isArray(sm.undoStack)) {
+      return { ok: false, code: 'E_HISTORY_DRIFT', error: 'SceneManager không khả dụng để xác minh lịch sử Undo.', undoneSteps: 0 };
+    }
+    if (ag?._tx?.open || sm._isCapturingCommands?.() || (Array.isArray(sm._batchStack) && sm._batchStack.length > 0)) {
+      return { ok: false, code: 'E_BUSY', error: 'Đang có giao dịch cảnh khác hoạt động.', undoneSteps: 0 };
+    }
+    if ((sm._sceneEpoch ?? 0) !== rec.sceneEpoch) {
+      this._lastDslSelfCorrection = null;
+      return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Cảnh đã bị thay thế sau Vision Refine.', undoneSteps: 0 };
+    }
+    const top = sm.undoStack.length > 0 ? sm.undoStack[sm.undoStack.length - 1] : null;
+    if (top !== rec.command) {
+      return { ok: false, code: 'E_HISTORY_DRIFT', error: 'Lịch sử Undo đã thay đổi sau Vision Refine; hãy dùng Ctrl+Z thủ công.', undoneSteps: 0 };
+    }
+    if (typeof rec.checkUndoDrift !== 'function') return { ok: false, code: 'E_HISTORY_DRIFT', undoneSteps: 0 };
+    const drift = rec.checkUndoDrift();
+    if (drift?.drifted) {
+      return {
+        ok: false,
+        code: 'E_HISTORY_DRIFT',
+        reason: drift.reason,
+        error: 'Đối tượng đã được chỉnh sửa sau Vision Refine. Giữ nguyên cảnh để bảo toàn thay đổi của bạn.',
+        undoneSteps: 0,
+      };
+    }
+    this._undoingAgentTurn = true;
+    try {
+      const depthBefore = sm.undoStack.length;
+      sm.undo();
+      const depthAfter = sm.undoStack.length;
+      const redoTop = Array.isArray(sm.redoStack) && sm.redoStack.length > 0 ? sm.redoStack[sm.redoStack.length - 1] : null;
+      if (depthAfter !== depthBefore - 1 || redoTop !== rec.command) {
+        return { ok: false, code: 'E_UNDO_BLOCKED', error: 'Hoàn tác bị chặn hoặc ngăn xếp Undo không dịch chuyển.', undoneSteps: 0 };
+      }
+      this._lastDslSelfCorrection = null;
+      win?.engine?.markShadowDirty?.();
+      win?.engine?.requestRender?.();
+      if (win?.app?.outliner?.render) win.app.outliner.render();
+      else if (win?.outliner?.render) win.outliner.render();
+      win?.inspector?.updateObjectProperties?.();
+      return { ok: true, undoneSteps: 1, undoDepthAfter: depthAfter };
+    } finally {
+      this._undoingAgentTurn = false;
+    }
+  }
+
   async handleUserSubmit() {
     const rawPrompt = this.textarea.value.trim();
     const currentImages = [...this.attachedImages];
@@ -3351,6 +3536,8 @@ export class AICopilot {
       return { ok: false, error: 'Empty prompt or generation already in progress', explanation: null, code: null };
     }
     if (this.liveVoiceCoordinator?.isActive) this.liveVoiceCoordinator.endSession();
+    // Revoke prior active Before/After Blob pair on new turn to bound RAM to 1 active pair
+    this._clearComparisonCards('new_turn');
     // Invalidate any prior turn's undo trace as soon as a new turn is admitted
     // so subsequent code-gen, mixed, fallback, or aborted turns never leave a stale trace.
     this._lastAgentTurnTrace = null;
@@ -3570,6 +3757,7 @@ export class AICopilot {
         this._updateThinkingStep(`⚡ <b>Step 3/4</b>: Đang biên dịch & dựng hình 3D trong Viewport...`, 85);
 
         let finalCode = result.code;
+        let autoDslComparison = null;
         let finalExplanation = result.explanation || 'Đã tạo kịch bản dựng hình 3D:';
         let executed = false;
         let executionStatus = 'not_executed';
@@ -3680,11 +3868,13 @@ export class AICopilot {
                   previousCode: finalCode,
                   turnPlan,
                   turn,
+                  source: 'auto',
                 });
                 if (!turn.isActive()) {
                   if (turn.isCurrent()) this._hideThinking();
                   return buildAbortedReturn();
                 }
+                if (refined?._comparison) autoDslComparison = refined._comparison;
                 if (refined?.ok && refined.code) {
                   finalCode = refined.code;
                   const metaLine = refined.metrics
@@ -3726,7 +3916,7 @@ export class AICopilot {
         }
         this._hideThinking();
 
-        this._addBotMessage(finalExplanation, finalCode);
+        this._addBotMessage(finalExplanation, finalCode, autoDslComparison ? { comparison: autoDslComparison } : null);
 
         if (executionStatus === 'not_executed' || executionStatus === 'executed' || executionStatus === 'repaired') {
           commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
@@ -3753,6 +3943,7 @@ export class AICopilot {
         }
         let observationSummary = null;
         let selfCorrection = null;
+        let structuredComparison = null;
         if (Array.isArray(result.committedTxIds) && result.committedTxIds.length > 0 && isContextCurrent()) {
           if (!turnPlan?.execPolicy?.readOnly && this.settings.autoRunCode !== false) {
             try {
@@ -3762,6 +3953,7 @@ export class AICopilot {
                 scopedTargetIds,
                 turnPlan,
                 turn,
+                onComparisonReady: (cmp) => { structuredComparison = cmp; },
               });
               if (selfCorrection?.status === 'IMPROVED_ACCEPTED' && selfCorrection.committedTxId) {
                 result.committedTxIds = [...result.committedTxIds, selfCorrection.committedTxId];
@@ -3807,13 +3999,13 @@ export class AICopilot {
           }
         }
         this._hideThinking();
-        this._addBotMessage(result.explanation);
+        this._lastAgentTurnTrace = result.turnTrace || null;
+        this._addBotMessage(result.explanation, null, structuredComparison ? { comparison: structuredComparison } : null);
         commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
           text: result.explanation,
           code: null,
         });
         this._updateContextBadge();
-        this._lastAgentTurnTrace = result.turnTrace || null;
         return {
           ok: true,
           explanation: result.explanation,
@@ -4048,6 +4240,7 @@ export class AICopilot {
     scopedTargetIds = [],
     turnPlan = null,
     turn = null,
+    onComparisonReady = null,
   } = {}) {
     const win = typeof window !== 'undefined' ? window : null;
     const sm = win?.sceneManager || null;
@@ -4111,12 +4304,19 @@ export class AICopilot {
         ? { width: domEl.clientWidth || domEl.width, height: domEl.clientHeight || domEl.height }
         : null;
 
+      let beforeVisual = null;
       const proposeFn = async ({ baselineScorecard, allowedTargetIds, signal }) => {
         const corrImages = [];
         if (canVisual) {
           const obs = await this.observeCurrentScene({ includeVisual: true, preset: 'overview_2x2', turn, signal });
           if (signal.aborted || obs?.aborted || isCancelledFn()) throw Object.assign(new Error('Self-correction cancelled.'), { code: 'E_CANCELLED' });
           if (obs?.ok && obs.visual?.dataUrl && obs.renderSanity?.allPanelsValid) {
+            beforeVisual = {
+              dataUrl: obs.visual.dataUrl,
+              framingSpec: obs.framingSpec || null,
+              width: obs.visual.width || 1024,
+              height: obs.visual.height || 1024,
+            };
             corrImages.push({ id: 'self_corr_qa', name: 'self_correction_2x2.jpg', type: 'image/jpeg', dataUrl: obs.visual.dataUrl });
           }
         }
@@ -4169,6 +4369,51 @@ export class AICopilot {
           undoSteps: 1,
         };
       }
+      if (typeof onComparisonReady === 'function' && shouldRenderComparisonCard(res?.status)) {
+        let afterVisualUrl = null;
+        let visualUnavailableReason = '';
+        if (res.status === 'IMPROVED_ACCEPTED' && canVisual && beforeVisual?.dataUrl && !isCancelledFn()) {
+          try {
+            const afterObs = await this.observeCurrentScene({
+              includeVisual: true,
+              preset: 'overview_2x2',
+              framing: beforeVisual.framingSpec,
+              turn,
+              signal: corrAc.signal,
+            });
+            const topAfter = Array.isArray(sm?.undoStack) && sm.undoStack.length > 0 ? sm.undoStack[sm.undoStack.length - 1] : null;
+            const stillOwned = !isCancelledFn()
+              && (sm?._sceneEpoch ?? 0) === startSceneEpoch
+              && topAfter?.isAgentCommand === true
+              && String(topAfter?.txId || '') === String(res.committedTxId);
+            if (stillOwned && afterObs?.ok && !afterObs.aborted && afterObs.visual?.dataUrl && afterObs.renderSanity?.allPanelsValid) {
+              afterVisualUrl = afterObs.visual.dataUrl;
+            } else {
+              visualUnavailableReason = 'Không thể chụp ảnh Sau đồng khung; kết quả tự sửa & hoàn tác vẫn hợp lệ.';
+            }
+          } catch (_) {
+            visualUnavailableReason = 'Không thể chụp ảnh Sau đồng khung; kết quả tự sửa & hoàn tác vẫn hợp lệ.';
+          }
+        }
+        onComparisonReady({
+          kind: 'structured',
+          status: res.status,
+          committedTxId: res.committedTxId || null,
+          canRevert: Boolean(res.status === 'IMPROVED_ACCEPTED' && res.committedTxId),
+          sceneEpoch: startSceneEpoch,
+          includeVisual: canVisual,
+          appliedCount: res.appliedCount || 0,
+          rationale: res.rationale || '',
+          reason: res.reason || res.error || '',
+          baselineScorecard: res.baselineScorecard || null,
+          finalScorecard: res.status === 'IMPROVED_ACCEPTED' ? (res.finalScorecard || null) : null,
+          visualUnavailableReason,
+          _beforeDataUrl: afterVisualUrl ? beforeVisual?.dataUrl : null,
+          _afterDataUrl: afterVisualUrl,
+          _previewWidth: beforeVisual?.width || 1024,
+          _previewHeight: beforeVisual?.height || 1024,
+        });
+      }
       return res;
     } finally {
       this._activeSelfCorrectionControllers?.delete(corrAc);
@@ -4181,7 +4426,17 @@ export class AICopilot {
     if (obs.aborted) return obs;
     if (!obs.ok || !obs.visual?.dataUrl || !obs.renderSanity?.allPanelsValid) return null;
     const metrics = this._computeSceneDiagnostics();
-    return metrics ? { dataUrl: obs.visual.dataUrl, metrics, scorecardText: obs.scorecardText, scorecard: obs.scorecard } : null;
+    return metrics
+      ? {
+          dataUrl: obs.visual.dataUrl,
+          metrics,
+          scorecardText: obs.scorecardText,
+          scorecard: obs.scorecard,
+          framingSpec: obs.framingSpec || null,
+          width: obs.visual.width || 1024,
+          height: obs.visual.height || 1024,
+        }
+      : null;
   }
 
   /**
@@ -4295,7 +4550,7 @@ export class AICopilot {
     }
   }
 
-  async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null, turn = null } = {}) {
+  async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null, turn = null, source = 'auto' } = {}) {
     const activeTurn = turn || turnPlan?.turn || null;
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
 
@@ -4350,23 +4605,102 @@ export class AICopilot {
     if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
     const winRef = typeof window !== 'undefined' ? window : null;
     const baselineScorecard = snap.scorecard;
-    if (!baselineScorecard || baselineScorecard.incomplete) return { ok: false, reason: 'Incomplete baseline' };
+    if (!baselineScorecard || baselineScorecard.incomplete) {
+      return {
+        ok: false,
+        reason: 'Incomplete baseline',
+        _comparison: {
+          kind: 'dsl',
+          source,
+          status: 'SKIPPED_INCOMPLETE_MEASUREMENT',
+          canRevert: false,
+          includeVisual: true,
+          baselineScorecard: baselineScorecard || null,
+          finalScorecard: null,
+          reason: 'Baseline scorecard incomplete.',
+        },
+      };
+    }
+    let lastAfterScorecard = null;
     const validateCandidate = ({ root }) => {
       const afterSc = computeSceneQualityScorecardSync(root, {
         camera: winRef?.engine?.camera || null,
         renderer: winRef?.engine?.renderer || null,
         idRegistry: winRef?.agent?._identityLookup || null,
       });
+      lastAfterScorecard = afterSc;
       return evaluateCorrectionDelta(baselineScorecard, afterSc, { promptText: originalPrompt, mode: 'dsl_pass2' });
     };
+    let execMeta = null;
     const ok = await this.executeGeneratedCode(upgraded.code, {
       turn: activeTurn,
       skipHumanAnimation: true,
       selfCorrectionMode: true,
       validateCandidate,
+      suppressErrorMessage: true,
+      onExecutionResult: (meta) => { execMeta = meta; },
     });
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
-    if (!ok) return { ok: false, reason: this._lastExecutionError?.message || 'Pass 2 execution error' };
+    if (!ok) {
+      const errCode = this._lastExecutionError?.code || '';
+      const rejStatus = errCode === 'E_SELF_CORRECTION_DISALLOWED_EFFECT'
+        ? 'REJECTED_DISALLOWED_EFFECT'
+        : (errCode === 'E_TIMEOUT' ? 'ABORTED_TIMEOUT' : 'REGRESSED_ROLLED_BACK');
+      return {
+        ok: false,
+        reason: this._lastExecutionError?.message || 'Pass 2 execution error',
+        _comparison: {
+          kind: 'dsl',
+          source,
+          status: rejStatus,
+          canRevert: false,
+          includeVisual: true,
+          baselineScorecard,
+          finalScorecard: null,
+          reason: this._lastExecutionError?.message || '',
+        },
+      };
+    }
+    const smRef = winRef?.sceneManager || null;
+    const committedCmd = execMeta?.transaction || null;
+    const postEpoch = execMeta?.sceneEpoch ?? (smRef?._sceneEpoch ?? 0);
+    if (!committedCmd) {
+      this._lastDslSelfCorrection = null;
+      return { ok: false, status: 'NO_CHANGE', reason: 'Pass 2 không thay đổi cảnh.' };
+    }
+    this._lastDslSelfCorrection = {
+      command: committedCmd, checkUndoDrift: execMeta.checkUndoDrift, sceneEpoch: postEpoch,
+    };
+    let afterUrl = null;
+    let visualUnavailableReason = '';
+    const postCommitAllowed = () => this.settings.visualCritique !== false && this._visionEpoch === qaEpoch
+      && visionEpoch === this._conversationEpoch && !this._disposed
+      && admitted?.visualCritiqueEnabled !== false
+      && (!admitted?.model || modelSupportsVision(admitted.provider, admitted.model, this._serverCustomModels))
+      && (admitted?.authMode !== 'byok' || Boolean(admitted.credentialRef?.readKey?.()))
+      && (smRef?._sceneEpoch ?? 0) === postEpoch;
+    if (postCommitAllowed() && (!activeTurn || activeTurn.isActive())) {
+      try {
+        const afterObs = await this.observeCurrentScene({
+          includeVisual: true,
+          preset: 'overview_2x2',
+          framing: snap.framingSpec,
+          turn: activeTurn,
+          signal: activeTurn?.signal || admitted?.signal || null,
+        });
+        const topNow = Array.isArray(smRef?.undoStack) && smRef.undoStack.length > 0 ? smRef.undoStack[smRef.undoStack.length - 1] : null;
+        const stillOwned = postCommitAllowed()
+          && (!activeTurn || activeTurn.isActive())
+          && topNow === committedCmd;
+        if (stillOwned && afterObs?.ok && !afterObs.aborted && afterObs.visual?.dataUrl && afterObs.renderSanity?.allPanelsValid) {
+          afterUrl = afterObs.visual.dataUrl;
+        } else {
+          visualUnavailableReason = 'Không thể chụp ảnh Sau đồng khung; kết quả Pass 2 & hoàn tác vẫn hợp lệ.';
+        }
+      } catch (_) {
+        visualUnavailableReason = 'Không thể chụp ảnh Sau đồng khung; kết quả Pass 2 & hoàn tác vẫn hợp lệ.';
+      }
+    }
     try { window.engine?.fitShadowFrustumToScene?.(); } catch (_) {}
     const afterMetrics = this._computeSceneDiagnostics() || m;
     return {
@@ -4375,6 +4709,22 @@ export class AICopilot {
       explanation: upgraded.explanation,
       metrics: afterMetrics,
       _usedModel: upgraded._usedModel,
+      _comparison: {
+        kind: 'dsl',
+        source,
+        status: 'IMPROVED_ACCEPTED',
+        canRevert: true,
+        sceneEpoch: postEpoch,
+        includeVisual: true,
+        baselineScorecard,
+        finalScorecard: lastAfterScorecard,
+        visualUnavailableReason,
+        _dslCommand: committedCmd,
+        _beforeDataUrl: afterUrl ? snap.dataUrl : null,
+        _afterDataUrl: afterUrl,
+        _previewWidth: snap.width || 1024,
+        _previewHeight: snap.height || 1024,
+      },
     };
   }
 
@@ -4386,6 +4736,7 @@ export class AICopilot {
     this._userAborted = false;
     this._activeAbortController = turn.abortController;
     this._activeTurnPlan = null;
+    this._clearComparisonCards('new_refine');
     if (this.sendBtn) this.sendBtn.disabled = true;
     if (this.stopBtn) this.stopBtn.hidden = false;
     this._showThinking('🔍 <b>Vision Refine</b>: Đang chụp ảnh 3D hiện tại & gửi cho AI thẩm định nâng cấp chi tiết...');
@@ -4404,15 +4755,18 @@ export class AICopilot {
         previousCode,
         turnPlan,
         turn,
+        source: 'manual',
       });
       if (!turn.isActive()) return;
       this._hideThinking();
-      if (res?.ok && res.code) {
+      if (res?.status === 'NO_CHANGE') {
+        this._addBotMessage('Vision Refine giữ nguyên cảnh hiện tại.');
+      } else if (res?.ok && res.code) {
         const m = res.metrics;
         const badge = m ? `\n\n*(🔍 Vision Refine: ${m.width}×${m.height}×${m.depth}m · ${m.renderedTris.toLocaleString()} tris · ${m.drawCalls} draw calls · ${m.uniqueImages} texture maps)*` : '';
-        this._addBotMessage((res.explanation || '🎨 Đã nâng cấp chi tiết mô hình sau khi soi ảnh viewport 3D:') + badge, res.code);
+        this._addBotMessage((res.explanation || '🎨 Đã nâng cấp chi tiết mô hình sau khi soi ảnh viewport 3D:') + badge, res.code, res._comparison ? { comparison: res._comparison } : null);
       } else {
-        this._addBotMessage(`⚠️ Chưa thể nâng cấp Vision Refine: ${res?.reason || 'Không nhận được mã nâng cấp'}. Mô hình cũ vẫn được giữ nguyên.`);
+        this._addBotMessage(`⚠️ Chưa thể nâng cấp Vision Refine: ${res?.reason || 'Không nhận được mã nâng cấp'}. Mô hình cũ vẫn được giữ nguyên.`, null, res?._comparison ? { comparison: res._comparison } : null);
       }
     } catch (err) {
       if (!turn.isActive()) return;
@@ -4441,6 +4795,7 @@ export class AICopilot {
   }
 
   stopGeneration() {
+    this._clearComparisonCards('stop');
     this.voiceCoordinator?.stopPtt?.();
     this.liveVoiceCoordinator?.stopTurn?.();
     const prev = this._turnController.detachActive();
@@ -4806,7 +5161,7 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
     }, 2000);
   }
 
-  async executeGeneratedCode(code, { turn = null, skipHumanAnimation = false, selfCorrectionMode = false, validateCandidate = null } = {}) {
+  async executeGeneratedCode(code, { turn = null, skipHumanAnimation = false, selfCorrectionMode = false, validateCandidate = null, onExecutionResult = null, suppressErrorMessage = false } = {}) {
     if (turn && !turn.isActive()) return false;
     this._lastExecutionError = null;
     let runtime = null;
@@ -4892,6 +5247,15 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         try { result.stop?.(); } catch (_) {}
         return false;
       }
+      if (typeof onExecutionResult === 'function') {
+        try {
+          onExecutionResult({
+            transaction: result.transaction || null,
+            checkUndoDrift: result.checkUndoDrift || null,
+            sceneEpoch: sm._sceneEpoch ?? 0,
+          });
+        } catch (_) {}
+      }
 
       const newCreatedObjects = result.newObjects || [];
       const isTutorOrInteractiveMode = /studio\.tutor\.(?:guideSteps|command)|window\.editMode\b/.test(cleanCode)
@@ -4935,7 +5299,7 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         stack: err?.stack ? String(err.stack).slice(0, 600) : '',
       };
       console.error('[AICopilot 2.0] Execution failed:', err);
-      this._addBotMessage(`⚠️ Code execution error: ${err.message}`);
+      if (!suppressErrorMessage) this._addBotMessage(`⚠️ Code execution error: ${err.message}`);
       return false;
     }
   }

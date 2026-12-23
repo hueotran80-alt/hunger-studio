@@ -66,6 +66,11 @@ export function injectVoiceControlStyles() {
     .copilot-lv-plan-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
     .copilot-lv-error { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 10.5px; color: #fca5a5; background: rgba(127,29,29,0.35); border: 1px solid rgba(239,68,68,0.4); border-radius: 4px; padding: 4px 6px; }
     .copilot-lv-error[hidden] { display: none !important; }
+    .copilot-lv-verify-pill { font-size: 10px; padding: 3px 6px; border-radius: 4px; background: #22262c; border: 1px solid #363d49; color: #cbd5e1; line-height: 1.3; }
+    .copilot-lv-verify-pill[data-status="clean"] { border-color: rgba(16,185,129,0.45); color: #6ee7b7; }
+    .copilot-lv-verify-pill[data-status="issues_found"] { border-color: rgba(245,158,11,0.5); color: #fcd34d; }
+    .copilot-lv-verify-pill[data-status="incomplete"] { border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
+    .copilot-lv-verify-pill[hidden] { display: none !important; }
     .copilot-lv-share { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; background: #22262c; border: 1px solid #3b424d; border-radius: 6px; }
     #copilot-lv-share-ask[hidden], .copilot-lv-share-row[hidden], .copilot-lv-share[hidden], .copilot-lv-share-preview[hidden], .copilot-lv-share-status[hidden] { display: none !important; }
     .copilot-lv-share-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
@@ -101,6 +106,7 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
         <div class="copilot-lv-meter-fill" id="copilot-lv-meter-fill"></div>
       </div>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-undo" hidden title="Đề xuất hoàn tác lượt Voice gần nhất (cần xác nhận)">↩ Hoàn tác</button>
+      <button type="button" class="copilot-lv-btn" id="copilot-lv-verify" title="Kiểm tra nhanh chất lượng cảnh 3D (chỉ đọc, không sửa cảnh)">✓ Kiểm tra</button>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-share" disabled title="Chia sẻ 1 ảnh một lần vào phiên Live Voice">📸 Ảnh</button>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-mute" aria-label="Mute or resume microphone" title="Tắt/Bật mic">Tắt mic</button>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-stop" aria-label="Stop current voice response" title="Dừng phản hồi lượt hiện tại">Dừng</button>
@@ -147,6 +153,7 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
       </div>
     </div>
     <div class="copilot-lv-transcript" id="copilot-lv-transcript" hidden></div>
+    <div class="copilot-lv-verify-pill" id="copilot-lv-verify-pill" aria-live="polite" hidden></div>
     <div class="copilot-lv-error" id="copilot-lv-error" role="alert" hidden>
       <span id="copilot-lv-error-text"></span>
       <button type="button" class="copilot-lv-btn" id="copilot-lv-retry">Thử lại</button>
@@ -176,6 +183,8 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
   const meterEl = q('#copilot-lv-meter');
   const meterFill = q('#copilot-lv-meter-fill');
   const undoBtn = q('#copilot-lv-undo');
+  const verifyBtn = q('#copilot-lv-verify');
+  const verifyPill = q('#copilot-lv-verify-pill');
   const composer = createVoiceShareComposer(bar, handlers);
   const { closeShareComposer, validateShareSource } = composer;
   const muteBtn = q('#copilot-lv-mute');
@@ -223,6 +232,7 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
 
   modeBtn?.addEventListener('click', () => handlers.onToggleMode?.());
   undoBtn?.addEventListener('click', () => handlers.onRequestUndo?.());
+  verifyBtn?.addEventListener('click', () => handlers.onVerifyReadOnly?.());
   muteBtn?.addEventListener('click', () => handlers.onToggleMute?.());
   stopBtn?.addEventListener('click', () => handlers.onStopTurn?.());
   endBtn?.addEventListener('click', () => handlers.onEndSession?.());
@@ -287,6 +297,18 @@ export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
       const canUndo = Boolean(isActions && snap?.canUndoVoice && !['working', 'confirming', 'confirming_destructive'].includes(phase));
       undoBtn.hidden = !canUndo;
       setTxt(undoBtn, en ? `↩ Undo (${snap?.lastUndoStepCount || 1})` : `↩ Hoàn tác (${snap?.lastUndoStepCount || 1})`);
+    }
+    if (verifyBtn) {
+      verifyBtn.disabled = phase === 'working';
+      setTxt(verifyBtn, en ? '✓ Check' : '✓ Kiểm tra');
+    }
+    if (verifyPill) {
+      const v = active ? snap?.verification : null;
+      verifyPill.hidden = !v;
+      if (v) {
+        verifyPill.dataset.status = v.status || 'clean';
+        setTxt(verifyPill, v.summaryText || '');
+      }
     }
     composer.render(snap);
     if (muteBtn) {

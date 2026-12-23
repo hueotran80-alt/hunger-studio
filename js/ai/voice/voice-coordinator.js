@@ -16,6 +16,7 @@ import { VoicePreviewManager } from './voice-preview.js';
 import { VoiceTurnHistory } from './voice-turn-history.js';
 import { buildLiveSystemInstruction, sanitizeVoiceTranscript, mintGeminiRealtimeToken } from './voice-session-helpers.js';
 import { canCoordinatorShareImage, executeOneShotVoiceShare, supportsImageShare } from './voice-image-share.js';
+import { runVoiceReadOnlyVerification } from './voice-verification.js';
 
 export { buildLiveSystemInstruction, sanitizeVoiceTranscript };
 const DEFAULT_INACTIVITY_SLEEP_MS = 105_000;
@@ -50,6 +51,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
     this._batches = new Set(); this._opQueue = Promise.resolve(); this._execPauseState = null;
     this._listeners = new Set(); this._starting = false;
     this._connectedModel = ''; this._shareGen = 0; this._lastImageSharedAt = 0; this._sharingImageInFlight = false; this._lastSharedImageSummary = '';
+    this._lastVerification = null;
     this._disposed = false;
     this._stats = { pcmFramesSent: 0, pcmChunksPlayed: 0, toolCallsHandled: 0, bargeIns: 0, turnsCompleted: 0, plansExecuted: 0, imagesShared: 0 };
   }
@@ -81,6 +83,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
   }
 
   getSnapshot() {
+    if (this._lastVerification && !this._verificationCurrent()) this._clearVerification();
     const p = this._planManager.activePlan;
     const pendingDestStep = p && p.pendingDestructiveStepIndex != null
       ? p.steps.find((s) => s.stepIndex === p.pendingDestructiveStepIndex) || null
@@ -101,6 +104,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
         pendingDestructiveStep: pendingDestStep ? { stepIndex: pendingDestStep.stepIndex, toolId: pendingDestStep.toolId, summary: pendingDestStep.summary, targetName: pendingDestStep.targetName, requiresUiOnly: Boolean(p.uiOnly) } : null,
       } : null,
       error: this._error, stats: { ...this._stats },
+      verification: this._lastVerification ? { ...this._lastVerification, counts: { ...this._lastVerification.counts } } : null,
     };
   }
 
@@ -430,6 +434,55 @@ export class LiveVoiceCoordinator extends VoicePlanController {
   }
   shareImageOnce(opts) { return executeOneShotVoiceShare({ ...opts, coordinator: this }); }
 
+  /**
+   * Local-only read-only scene check triggered by the user (Track 4.10C).
+   * Never mutates scene, never captures images, never sends WS context, never changes 1A/2C/3B.
+   */
+  verifyCurrentSceneReadOnly() {
+    if (this._planManager.state === 'EXECUTING') {
+      return { ok: false, code: 'E_BUSY', verification: this._lastVerification };
+    }
+    const verification = this._measureScene();
+    this._notify();
+    return { ok: true, verification };
+  }
+
+  _clearVerification() {
+    this._releaseVerification?.();
+    this._releaseVerification = null;
+    this._verificationCurrent = null;
+    this._lastVerification = null;
+  }
+
+  _measureScene() {
+    this._clearVerification();
+    const sm = this._getSceneManager();
+    const eng = this._getEngine();
+    const ag = this._getAgent();
+    const root = sm?.rootContainer || sm?.scene || eng?.scene || null;
+    const verification = runVoiceReadOnlyVerification({
+      root,
+      camera: eng?.camera || null,
+      engine: eng,
+      idRegistry: ag?._identityLookup || null,
+      lang: this._copilot?.settings?.voiceLang || 'vi-VN',
+      secrets: this._activeSecrets || [],
+    });
+    const epoch = sm?._sceneEpoch;
+    const revision = sm?.revision;
+    const invalidate = () => {
+      this._clearVerification();
+      this._notify();
+    };
+    const offScene = sm?.on?.('sceneInvalidated', invalidate);
+    const offHistory = sm?.on?.('historyChanged', invalidate);
+    this._releaseVerification = () => { offScene?.(); offHistory?.(); };
+    this._verificationCurrent = () => sm === this._getSceneManager()
+      && sm?._sceneEpoch === epoch && sm?.revision === revision;
+    this._lastVerification = verification;
+    return verification;
+  }
+
   _syncSceneContextIfChanged(sessionId) {
     if (!this._isCurrentSession(sessionId) || !this._client?.isReady) return false;
     try {
@@ -473,6 +526,7 @@ export class LiveVoiceCoordinator extends VoicePlanController {
     if (!preserveMode) this._actionMode = 'readonly';
     this._activeSessionId = 0; this._sessionSeq += 1; this._starting = false;
     this._connectedModel = ''; this._invalidateImageShare(); this._lastImageSharedAt = 0; this._lastSharedImageSummary = '';
+    this._clearVerification();
     this._clearInactivityTimer();
     if (this._mintAbort) { try { this._mintAbort.abort(); } catch (_) {} this._mintAbort = null; }
     this._detachAndCancelTurn();
