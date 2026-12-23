@@ -77,7 +77,7 @@ const MUTATIONS = [
     (hit) => `if (effectivePolicy?.readOnly) { (${hit}); }`),
 
   esm('M-433-08', 'js/ai/agent-observation.js', 'SLICE-05', /Image observation must (be compact|strip raw base64)/,
-    /const img = summarizeDataUrl\(data\);\n\s*return img \|\| data;/,
+    /const img = summarizeDataUrl\(data\);\n\s*return img \|\| redactImageUrls\(data\);/,
     (hit) => `(${hit}); return data;`),
 
   esm('M-433-09', 'js/ai/agent-orchestrator.js', 'SLICE-01', /undoLastAgentTurn must revert all 3 steps|HeroSphere must be removed/,

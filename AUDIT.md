@@ -8,6 +8,12 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **23/12/2026 — Track 4.10A · Quan sát đa góc và đánh giá scene** trên nền main@7b12227. Ảnh 2×2 được đo trước khi vẽ nhãn. Chụp ảnh không gán ID, không cập nhật OrbitControls và dọn canvas kể cả khi cấp phát hoặc render lỗi. Scorecard phân biệt seam với lỗi topology, áp dụng ngân sách từ mesh đầu tiên, báo dữ liệu thiếu. Vision Refine giữ ảnh người dùng, so sánh theo vai trò ảnh phù hợp đầu tiên, chỉ cho phép tool đọc trong khi xin đề xuất. Nếu tắt Vision QA, đổi scene hoặc thu hồi quyền thì bỏ ảnh cũ. Lượt tự sửa có rollback và UI so sánh vẫn thuộc 4.10B/C.
+>
+> **Kiểm chứng cục bộ** · Chạy `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track410a_observation_scorecard.mjs` **15/15 PASS**, `tests/test_track410a_mutation_gate.mjs` **15/15 killed** và `tests/test_track410a_browser.mjs` trên Chromium dev/dist. Kiểm tra pixel từng góc và cả hai ảnh đến endpoint loopback, thu hồi giữa lượt, giữ 4 ảnh tham chiếu, chọn đúng bản vẽ bên phải sau mẫu vật liệu, hủy khi xóa hội thoại. Không gọi dịch vụ AI trả phí.
+
+> **23/12/2026 — Review kế hoạch 4.10 trên main@7b12227**. Chưa triển khai. Probe Node với SceneManager, Agent và CommandRegistry cùng transport giả lập cho thấy Vision Refine có thể nhận kết quả chỉ gồm tool đã commit, Undo nhiều bước có thể dừng giữa chừng và một lượt model có thể phát nhiều lệnh. Cần khóa phạm vi thay đổi và bằng chứng phục hồi trước khi cho phép tự sửa.
+
 > **23/12/2026 — Track 4.9B · Chú thích ảnh và chia sẻ một lần qua Live Voice** trên nền `main@9cdc325`. Kiểm tra độc lập phát hiện một frame vẫn đến WSS khi xóa hội thoại trong lúc giải mã dù 10 mutation ban đầu đều bị bắt. Đã bổ sung hủy theo phiên, nguồn và phiên bản ảnh, kiểm lại quyền video ngay trước khi gửi, bỏ cache URL toàn cục, sửa tải tệp, chọn ảnh, khôi phục bản gốc, Undo và thông báo khi chỉ truyền được ảnh.
 >
 > **Kiểm chứng cục bộ** · Chạy `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track49b_annotation_and_voice_share.mjs` PASS 5/5 và `tests/test_track49b_mutation_gate.mjs` PASS 15/15. Chromium `tests/test_track49b_multimodal_browser.mjs --dev` và `--dist` sau `npm run build` dùng micro giả lập và WSS cục bộ. Đếm frame sau hủy, kiểm pixel ảnh và thử yêu cầu tạo vật thể thật qua luồng chờ duyệt. Hồi quy 4.8A/B, 4.9A, mutation 4.3.1A1/D và `.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` (72/72) PASS. Không gọi dịch vụ Gemini trả phí.
@@ -159,6 +165,10 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 23/12/2026 — Nghiệm thu 4.10A và kiểm tra hồi quy. Giữ nguyên bộ đếm vì không đóng thêm mục kiểm toán.
+
+> 23/12/2026 — Chỉ đánh giá kế hoạch 4.10, giữ nguyên trạng thái các mục kiểm toán.
+
 > 23/12/2026 — 4.9B đã bổ sung kiểm tra hồi quy. Giữ nguyên bộ đếm vì không thay đổi trạng thái các mục kiểm toán hiện có.
 
 > 22/12/2026 — Kiểm tra 4.9A, giữ nguyên bộ đếm vì không đóng thêm mục AUDIT.

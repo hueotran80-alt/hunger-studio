@@ -35,6 +35,9 @@ import { extractSceneGraphSnapshot } from '../core/scene-intelligence.js';
 import { analyzeSceneSpatialGraph } from '../core/scene-spatial-analysis.js';
 import { escapeHtml } from '../core/escape-html.js';
 import { undoAgentTurnTrace } from './agent-orchestrator.js';
+import { computeSceneQualityScorecard, formatScorecardForPrompt } from './scene-quality-scorecard.js';
+import { bindSceneRevision } from './agent-observation.js';
+import { captureMultiViewObservation, mapReferenceRoleToView } from './scene-observation-capture.js';
 import {
   AI_PROVIDER_CATALOG,
   LEGACY_STORAGE_KEYS,
@@ -213,6 +216,9 @@ export class AICopilot {
     this._byokMemCache = new Map();
     this._activeTurnPlan = null;
     this._turnController = createTurnEpochController();
+    this._observationEpoch = 0;
+    this._activeObservationControllers = new Set();
+    this._lastObservationSummary = null;
 
     this._loadSettings();
 
@@ -1867,7 +1873,7 @@ export class AICopilot {
     const btnToggleVision = this.panel.querySelector('#btn-toggle-vision-qa');
     if (btnToggleVision) {
       btnToggleVision.addEventListener('click', () => {
-        this.settings.visualCritique = this.settings.visualCritique === false;
+        this._setVisionQa(this.settings.visualCritique === false);
         this._updateVisionQaToggleBtn();
         this._saveSettings();
         const label = this.settings.visualCritique !== false
@@ -2014,9 +2020,21 @@ export class AICopilot {
     this._renderAttachmentsTray();
   }
 
+  _cancelActiveObservations() {
+    this._observationEpoch = (this._observationEpoch || 0) + 1;
+    if (this._activeObservationControllers) {
+      for (const ac of this._activeObservationControllers) {
+        try { ac.abort(Object.assign(new Error('Observation cancelled.'), { code: 'E_CANCELLED' })); } catch (_) {}
+      }
+      this._activeObservationControllers.clear();
+    }
+    this._lastObservationSummary = null;
+  }
+
   dispose() {
     this._disposed = true;
     this._conversationEpoch = (this._conversationEpoch || 0) + 1;
+    this._cancelActiveObservations();
     this.stopGeneration();
     this._clearTransientImages();
     this.voiceCoordinator?.stopPtt?.();
@@ -2027,6 +2045,7 @@ export class AICopilot {
     this._conversationEpoch = (this._conversationEpoch || 0) + 1;
     this._cancelActiveBuildAnimation();
     if (this._activeTurnHasImages) this.stopGeneration();
+    this._cancelActiveObservations();
     const studioInst = this.studio || (typeof window !== 'undefined' ? window.studio : null);
     if (studioInst && typeof studioInst.clearScene === 'function') {
       studioInst.clearScene();
@@ -2048,6 +2067,7 @@ export class AICopilot {
     this._conversationEpoch = (this._conversationEpoch || 0) + 1;
     this._cancelActiveBuildAnimation();
     if (this._activeTurnHasImages) this.stopGeneration();
+    this._cancelActiveObservations();
     this.conversationContext.turns = [];
     this._invalidateStaleChatImageControls();
     this._clearTransientImages();
@@ -2489,7 +2509,7 @@ export class AICopilot {
     if (selLiveModel?.value) this.settings.voiceLiveModel = selLiveModel.value;
     if (selVoiceName?.value) this.settings.voiceName = selVoiceName.value;
     if (chkAutoRun) this.settings.autoRunCode = chkAutoRun.checked;
-    if (chkVision) this.settings.visualCritique = chkVision.checked;
+    if (chkVision) this._setVisionQa(chkVision.checked);
     if (chkHumanMode) this.settings.humanConstructionMode = chkHumanMode.checked;
     if (selSpeed) this.settings.constructionSpeed = parseInt(selSpeed.value, 10) || 130;
 
@@ -3671,6 +3691,28 @@ export class AICopilot {
           if (turn.isCurrent()) this._hideThinking();
           return buildAbortedReturn();
         }
+        let observationSummary = null;
+        if (Array.isArray(result.committedTxIds) && result.committedTxIds.length > 0 && isContextCurrent()) {
+          try {
+            const postObs = await this.observeCurrentScene({
+              includeVisual: false,
+              turn,
+              signal: turn.signal,
+            });
+            if (postObs?.ok && !postObs.aborted && turn.isActive() && isContextCurrent()) {
+              observationSummary = {
+                scorecard: postObs.scorecard,
+                scorecardText: postObs.scorecardText,
+              };
+            }
+          } catch (_) {
+            observationSummary = null;
+          }
+          if (!turn.isActive() || !isContextCurrent()) {
+            if (turn.isCurrent()) this._hideThinking();
+            return buildAbortedReturn();
+          }
+        }
         this._hideThinking();
         this._addBotMessage(result.explanation);
         commitCompletedTurn(this.conversationContext, turnsRef, pendingTurn, {
@@ -3688,6 +3730,7 @@ export class AICopilot {
           toolCommitId: result.toolCommitId,
           ...(Array.isArray(result.committedTxIds) && result.committedTxIds.length ? { committedTxIds: result.committedTxIds } : {}),
           ...(result.turnTrace ? { turnTrace: result.turnTrace } : {}),
+          ...(observationSummary ? { observationSummary } : {}),
         };
       }
 
@@ -3823,6 +3866,14 @@ export class AICopilot {
     }
   }
 
+  _setVisionQa(enabled) {
+    this.settings.visualCritique = enabled;
+    if (enabled) return;
+    this._visionEpoch = (this._visionEpoch || 0) + 1;
+    this._cancelActiveObservations();
+    if (this._activeTurnHasImages && this.isGenerating) this.stopGeneration();
+  }
+
   _shouldRunAutoVisualCritique(promptText = '', code = '', images = []) {
     if (this.settings.visualCritique === false) return false;
     if (typeof window === 'undefined' || !window.engine?.renderer?.domElement) return false;
@@ -3892,106 +3943,177 @@ export class AICopilot {
     };
   }
 
-  /**
-   * Captures a temporary 3/4 diagnostic JPEG of the hero bounding box and immediately
-   * restores the user's exact camera & OrbitControls target (zero camera hijacking).
-   */
-  _captureDiagnosticSnapshot() {
-    if (typeof window === 'undefined' || !window.engine?.renderer?.domElement || !window.engine?.camera) {
-      return null;
-    }
-    const eng = window.engine;
+  async _captureDiagnosticSnapshot(options) {
+    const obs = await this.observeCurrentScene({ ...options, includeVisual: true, preset: 'overview_2x2' });
+    if (obs.aborted) return obs;
+    if (!obs.ok || !obs.visual?.dataUrl || !obs.renderSanity?.allPanelsValid) return null;
     const metrics = this._computeSceneDiagnostics();
-    if (!metrics) return null;
+    return metrics ? { dataUrl: obs.visual.dataUrl, metrics, scorecardText: obs.scorecardText } : null;
+  }
 
-    const cam = eng.camera;
-    const controls = eng.controls;
-    const savedPos = cam.position.clone();
-    const savedQuat = cam.quaternion.clone();
-    const savedTarget = controls?.target ? controls.target.clone() : null;
-    let dataUrl = null;
+  /**
+   * Read-only multi-view & deterministic Scorecard observation (Track 4.10A).
+   * Cancellable by Clear/Stop even for Geometry-only runs (_activeTurnHasImages === false).
+   * Never mutates scene, userData.agentId, selection, or Undo history; never caches base64.
+   */
+  async observeCurrentScene({
+    includeVisual = true,
+    referenceImages = [],
+    preset = 'overview_2x2',
+    framing = null,
+    signal = null,
+    turn = null,
+  } = {}) {
+    const sceneCurrent = bindSceneRevision();
+    const startObsEpoch = this._observationEpoch || 0;
+    const startConvEpoch = this._conversationEpoch || 0;
+    const obsAc = new AbortController();
+    const parentSignal = signal || turn?.signal || null;
+    const onParentAbort = () => {
+      try { obsAc.abort(parentSignal?.reason || Object.assign(new Error('Observation cancelled.'), { code: 'E_CANCELLED' })); } catch (_) {}
+    };
+    if (parentSignal?.aborted) onParentAbort();
+    else parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
+    this._activeObservationControllers?.add(obsAc);
+
+    const isCancelled = () => Boolean(
+      this._disposed
+      || !sceneCurrent()
+      || obsAc.signal.aborted
+      || (this._observationEpoch || 0) !== startObsEpoch
+      || (this._conversationEpoch || 0) !== startConvEpoch
+      || (turn && !turn.isActive())
+    );
+    const assertActive = () => {
+      if (isCancelled()) {
+        throw Object.assign(new Error('Observation cancelled.'), { code: 'E_CANCELLED' });
+      }
+    };
+
     try {
-      const [cx, cy, cz] = metrics.center;
-      const dist = Math.max(2.4, metrics.diag * 1.18);
-      cam.position.set(cx + dist * 0.62, cy + dist * 0.36, cz + dist * 0.82);
-      cam.lookAt(cx, cy, cz);
-      if (controls?.target) {
-        controls.target.set(cx, cy, cz);
-        controls.update();
+      if (isCancelled()) return { ok: false, aborted: true, code: 'E_CANCELLED' };
+
+      const win = typeof window !== 'undefined' ? window : null;
+      const sm = win?.sceneManager || null;
+      const eng = win?.engine || this.studio?.engine || null;
+      const root = sm?.rootContainer || sm?.scene || eng?.scene || null;
+      if (!root) return { ok: false, aborted: false, code: 'E_UNAVAILABLE', reason: 'Scene unavailable' };
+
+      let visual = null;
+      if (includeVisual && eng?.renderer?.domElement && eng?.camera) {
+        const refImg = Array.isArray(referenceImages) ? referenceImages.find((img) => img?.dataUrl && mapReferenceRoleToView(img.role).eligible) || null : null;
+        const cap = await captureMultiViewObservation({
+          engine: eng,
+          sceneManager: sm,
+          app: win?.app || { engine: eng },
+          preset,
+          framing,
+          referenceImage: refImg,
+          signal: obsAc.signal,
+        });
+        if (cap?.aborted || isCancelled()) return { ok: false, aborted: true, code: 'E_CANCELLED' };
+        if (cap?.ok) visual = cap;
       }
-      eng.renderer.render(eng.scene, cam);
-      const glCanvas = eng.renderer.domElement;
-      const maxDim = 896;
-      const scale = Math.min(1, maxDim / Math.max(glCanvas.width || 1, glCanvas.height || 1));
-      const outW = Math.max(64, Math.round((glCanvas.width || 640) * scale));
-      const outH = Math.max(64, Math.round((glCanvas.height || 480) * scale));
-      if (typeof document !== 'undefined') {
-        const tmp = document.createElement('canvas');
-        tmp.width = outW;
-        tmp.height = outH;
-        const ctx2d = tmp.getContext('2d');
-        if (ctx2d) {
-          ctx2d.drawImage(glCanvas, 0, 0, outW, outH);
-          dataUrl = tmp.toDataURL('image/jpeg', 0.84);
-        }
+
+      const domEl = eng?.renderer?.domElement || null;
+      const viewport = domEl && (domEl.clientWidth || domEl.width)
+        ? { width: domEl.clientWidth || domEl.width, height: domEl.clientHeight || domEl.height }
+        : null;
+      const idRegistry = win?.agent?._identityLookup || null;
+      const scorecard = await computeSceneQualityScorecard(root, {
+        camera: eng?.camera || null,
+        viewport,
+        renderer: eng?.renderer || null,
+        idRegistry,
+        signal: obsAc.signal,
+        assertActive,
+        renderSanity: visual?.renderSanity || null,
+        comparison: visual?.comparison || null,
+      });
+      if (isCancelled()) return { ok: false, aborted: true, code: 'E_CANCELLED' };
+
+      const scorecardText = formatScorecardForPrompt(scorecard);
+      // Store ONLY base64-free summary metadata (zero dataUrl persisted in instance state)
+      this._lastObservationSummary = {
+        scorecard,
+        scorecardText,
+        renderSanity: visual?.renderSanity || null,
+        framingSpec: visual?.framingSpec || null,
+        observedAt: Date.now(),
+      };
+      return {
+        ok: true,
+        aborted: false,
+        scorecard,
+        scorecardText,
+        visual,
+        renderSanity: visual?.renderSanity || null,
+        framingSpec: visual?.framingSpec || null,
+        comparison: visual?.comparison || null,
+      };
+    } catch (err) {
+      if (isCancelled() || err?.code === 'E_CANCELLED' || err?.code === 'E_TIMEOUT') {
+        return { ok: false, aborted: true, code: err?.code || 'E_CANCELLED' };
       }
-      if (!dataUrl && typeof glCanvas.toDataURL === 'function') {
-        dataUrl = glCanvas.toDataURL('image/jpeg', 0.84);
-      }
-    } catch (_) {
-      dataUrl = null;
+      return { ok: false, aborted: false, code: err?.code || 'E_OBSERVE_FAILED', reason: err?.message || String(err) };
     } finally {
-      cam.position.copy(savedPos);
-      cam.quaternion.copy(savedQuat);
-      if (controls?.target && savedTarget) {
-        controls.target.copy(savedTarget);
-        controls.update();
-      }
-      try { eng.renderer.render(eng.scene, cam); } catch (_) {}
+      this._activeObservationControllers?.delete(obsAc);
+      parentSignal?.removeEventListener?.('abort', onParentAbort);
     }
-    return dataUrl ? { dataUrl, metrics } : null;
   }
 
   async refineCurrentSceneWithVision({ originalPrompt = '', referenceImages = [], previousCode = '', turnPlan = null, turn = null } = {}) {
     const activeTurn = turn || turnPlan?.turn || null;
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
-    const snap = this._captureDiagnosticSnapshot();
+
+    const visionEpoch = this._conversationEpoch;
+    const qaEpoch = this._visionEpoch;
+    const sceneCurrent = bindSceneRevision();
+    const admitted = turnPlan || this._activeTurnPlan;
+    const allowed = () => this.settings.visualCritique !== false && this._visionEpoch === qaEpoch
+      && visionEpoch === this._conversationEpoch && !this._disposed && sceneCurrent()
+      && admitted?.visualCritiqueEnabled !== false
+      && (!admitted?.model || modelSupportsVision(admitted.provider, admitted.model, this._serverCustomModels))
+      && (admitted?.authMode !== 'byok' || Boolean(admitted.credentialRef?.readKey?.()));
+    if (!allowed()) return { ok: false, reason: 'Vision QA unavailable' };
+    const snap = await this._captureDiagnosticSnapshot({
+      referenceImages, turn: activeTurn, signal: activeTurn?.signal || admitted?.signal || null,
+    });
+    if (snap?.aborted || !allowed() || (activeTurn && !activeTurn.isActive())) {
+      return { ok: false, aborted: true, reason: 'Observation no longer current' };
+    }
     if (!snap?.dataUrl) return { ok: false, reason: 'Viewport snapshot unavailable' };
     const m = snap.metrics;
-    const warnings = [];
-    if (Math.abs(m.minY) > 0.08) warnings.push(`Grounding flaw: minY=${m.minY}m (base should rest cleanly on y=0.0).`);
-    if (m.uniqueImages === 0) warnings.push('Zero procedural PBR textures applied — surfaces look like flat untextured clay; apply `await studio.applyProceduralPBR(...)` to primary architectural/hero materials.');
-    if (m.renderedTris < 1800) warnings.push(`Low geometric richness (${m.renderedTris} tris) — add real architectural/mechanical sub-assemblies (recessed openings, cornices/sweeps, moldings, bevels, instanced micro-details).`);
+    const scorecardBlock = snap.scorecardText ? `${snap.scorecardText}\n` : '';
 
     const visionImages = [
-      ...(Array.isArray(referenceImages) ? referenceImages.slice(0, 2) : []),
+      ...(Array.isArray(referenceImages) ? referenceImages : []),
       { id: 'viewport_qa', name: 'current_3d_viewport.jpg', type: 'image/jpeg', dataUrl: snap.dataUrl },
     ];
     const hasRef = Array.isArray(referenceImages) && referenceImages.length > 0;
     const critiquePrompt =
       `[VISION SELF-CRITIQUE PASS — ACT AS A SENIOR 3D ART DIRECTOR]\n` +
       `Original user request: "${originalPrompt}"\n` +
-      `${hasRef ? 'First image(s) = target reference photo; LAST image = your actual current 3D render in Hunger Studio.' : 'Attached image = your actual current 3D render in Hunger Studio.'}\n` +
+      `${hasRef ? 'First image(s) = user attachments; LAST image = your actual current 3D multi-angle render in Hunger Studio.' : 'Attached image = your actual current 3D multi-angle render in Hunger Studio.'}\n` +
       `Measured 3D Scene Telemetry: bbox=${m.width}m(W) × ${m.height}m(H) × ${m.depth}m(D), minY=${m.minY}m, meshes=${m.meshCount}, tris=${m.renderedTris}, drawCalls=${m.drawCalls}, materials=${m.uniqueMaterials}, textures=${m.uniqueImages}.\n` +
-      `${warnings.length ? 'Automated Diagnostics:\n- ' + warnings.join('\n- ') + '\n' : ''}` +
+      scorecardBlock +
+      'Respect attachment roles and the original brief. Treat approximate findings and style hints as advisory. Do not use structured tools to change the scene.\n' +
       `Current code snippet (Pass 1):\n\`\`\`javascript\n${String(previousCode || '').slice(0, 5000)}\n\`\`\`\n` +
-      `Critique what looks blocky, misaligned, floating, untextured, or under-detailed in the attached 3D viewport render, then output ONE complete upgraded \`\`\`javascript ... \`\`\` script starting with \`studio.clearScene();\` that significantly elevates silhouette accuracy, CAD curvature/recesses (\`addExtrude\` with \`holes\`, \`addSweep\`, \`addLoft\`, \`addLathe\`, \`addInstancedMesh\`), procedural PBR (\`await studio.applyProceduralPBR(...)\`), grounding at \`y=0\`, and 4K lighting (\`studio.setupSunLight\`).`;
+      `Critique what looks blocky, misaligned, floating, untextured, or under-detailed in the attached 3D viewport render, then output ONE complete upgraded \`\`\`javascript ... \`\`\` script starting with \`studio.clearScene();\` only when the proposed change is supported by the request and the evidence. Preserve intentional materials, styles and placement. If no change is warranted, explain why without code.`;
 
-    const plan = turnPlan || this._activeTurnPlan || this._createTurnExecutionPlan(visionImages);
-    const visionPolicy = plan?.execPolicy || resolveCopilotExecutionPolicy(this);
-    if (!visionPolicy.allowCodeExecution) {
+    const sourcePlan = admitted || this._createTurnExecutionPlan(visionImages);
+    if (!(sourcePlan.execPolicy || resolveCopilotExecutionPolicy(this)).allowCodeExecution) {
       return { ok: false, reason: 'Code execution is disabled in read-only mode' };
     }
-    if (activeTurn && !plan.turn) {
-      plan.turn = activeTurn;
-      plan.signal = activeTurn.signal;
-    }
-    // Text-only builds become image turns when automatic QA submits the viewport.
-    const visionEpoch = this._conversationEpoch;
+    // Pass 2 may propose DSL. Structured tools must not write before the proposal is checked.
+    const plan = {
+      ...sourcePlan, turn: activeTurn, signal: activeTurn?.signal || sourcePlan.signal,
+      execPolicy: resolveCopilotExecutionPolicy(this, { readOnly: true }), allowAutoFailover: false,
+    };
     if (activeTurn) this._activeTurnHasImages = true;
     const upgraded = await this._callWithFailover(plan.provider, critiquePrompt, visionImages, null, plan);
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
-    if (visionEpoch !== this._conversationEpoch) return { ok: false, aborted: true, reason: 'Context cleared' };
+    if (!allowed()) return { ok: false, aborted: true, reason: 'Observation no longer current' };
     if (!upgraded?.code) return { ok: false, reason: 'No upgraded code returned' };
     const ok = await this.executeGeneratedCode(upgraded.code, { turn: activeTurn, skipHumanAnimation: true });
     if (activeTurn && !activeTurn.isActive()) return { ok: false, aborted: true, reason: 'Aborted by user' };
@@ -4080,6 +4202,7 @@ export class AICopilot {
     this._userAborted = true;
     this._activeTurnHasImages = false;
     this._cancelActiveBuildAnimation();
+    this._cancelActiveObservations();
     if (this._activeAbortController === capturedAbort) this._activeAbortController = null;
     if (this._activeTurnPlan === capturedPlan) this._activeTurnPlan = null;
     this.isGenerating = false;
@@ -4955,6 +5078,7 @@ ${skillsSection}
       failoverUsed: false,
       failoverTarget,
       execPolicy,
+      visualCritiqueEnabled: this.settings.visualCritique !== false,
       streamStarted: false,
       toolDispatched: false,
     };

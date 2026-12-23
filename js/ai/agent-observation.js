@@ -8,6 +8,19 @@ export const DEFAULT_MAX_OBSERVATION_CHARS = 8000;
 const MAX_OBSERVATION_DEPTH = 6;
 const DATA_URL_IMAGE_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/;
 
+export function bindSceneRevision() {
+  const manager = globalThis.window?.sceneManager;
+  const epoch = manager?._sceneEpoch;
+  const revision = manager?.revision;
+  const root = manager?.rootContainer;
+  return () => manager === globalThis.window?.sceneManager && manager?._sceneEpoch === epoch
+    && manager?.revision === revision && manager?.rootContainer === root;
+}
+
+export function redactImageUrls(text) {
+  return text.replace(/data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=\r\n]+/gi, '[image omitted]');
+}
+
 function safeToString(value) {
   if (typeof value === 'string') return value;
   if (typeof value === 'bigint') return value.toString();
@@ -43,7 +56,7 @@ function compactObservationData(data, depth = 0, seen = new WeakSet()) {
   if (data === null || data === undefined) return null;
   if (typeof data === 'string') {
     const img = summarizeDataUrl(data);
-    return img || data;
+    return img || redactImageUrls(data);
   }
   if (typeof data === 'boolean') return data;
   if (typeof data === 'number') return Number.isFinite(data) ? data : safeToString(data);
@@ -77,6 +90,48 @@ function compactObservationData(data, depth = 0, seen = new WeakSet()) {
     }
   }
   return safeToString(data);
+}
+
+const FORWARDABLE_VISUAL_TOOLS = new Set([
+  'observe.screenshot',
+  'observe.inspectSheet',
+]);
+
+/**
+ * Extracts a raw base64 image data URL ONLY from explicitly approved observation tools
+ * matching their production contracts:
+ *  - observe.screenshot -> data is a `data:image/...;base64,...` string
+ *  - observe.inspectSheet -> data is an object containing `dataUrl`
+ */
+export function extractForwardableObservationImage(toolId, result) {
+  const id = typeof toolId === 'string' ? toolId.trim() : '';
+  if (!FORWARDABLE_VISUAL_TOOLS.has(id) || result?.ok !== true) return null;
+  if (id === 'observe.screenshot') {
+    const raw = typeof result.data === 'string' ? result.data.trim() : '';
+    if (!raw || !DATA_URL_IMAGE_RE.test(raw)) return null;
+    return { toolId: id, dataUrl: raw, preset: null };
+  }
+  const raw = typeof result?.data?.dataUrl === 'string' ? result.data.dataUrl.trim() : '';
+  if (!raw || !DATA_URL_IMAGE_RE.test(raw)) return null;
+  return {
+    toolId: id,
+    dataUrl: raw,
+    preset: typeof result.data.preset === 'string' ? result.data.preset : null,
+  };
+}
+
+/**
+ * Returns a sanitized observation clone with all embedded `data:image/...` strings
+ * replaced by compact summaries so base64 never leaks into history, trace, events, or errors.
+ */
+export function stripImageDataFromObservation(result) {
+  if (!result || typeof result !== 'object') return result;
+  const { data, error, ...meta } = result;
+  return {
+    ...compactObservationData(meta),
+    data: compactObservationData(data ?? null),
+    error: compactObservationData(error ?? null),
+  };
 }
 
 function normalizeErrorPayload(error, maxErrMsgChars = 512) {

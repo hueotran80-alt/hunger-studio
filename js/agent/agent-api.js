@@ -21,7 +21,7 @@ import { createVideoLookDevTools } from './agent-video-lookdev.js';
 import { createCloudExportTools } from './agent-cloud-export.js';
 import { createTutorialTools } from './agent-tutorial.js';
 import { createSculptTools } from './agent-sculpt-tools.js';
-import { createInspectTools } from './agent-inspect.js';
+import { createInspectTools, isCaptureOverlay } from './agent-inspect.js';
 import { createObjectTools } from './agent-object-tools.js';
 import { calibratePBR, validatePBRMaterial } from '../core/pbr-calibrator.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
@@ -899,21 +899,46 @@ export async function createAgent(app) {
   ctx.screenshot = async ({ width, height, format = 'png', viewportOnly = true } = {}) => {
     if (!viewportOnly) throw new AgentError('E_UNSUPPORTED', 'Full DOM screenshots require the browser tool.', 'Use viewportOnly:true or a browser screenshot.');
     assertArg(['png', 'jpeg', 'webp'].includes(format), 'format must be png, jpeg or webp.');
-    const renderer = app.engine.renderer;
-    app.engine.scene.updateMatrixWorld(true);
-    app.engine.markShadowDirty?.();
-    if (app.engine.rasterRenderer && app.engine.rasterRenderer.preset !== 'fast' && app.engine.rasterRenderer.postProcessing?.enabled) {
-      app.engine.rasterRenderer.renderFrame({ scene: app.engine.scene, camera: app.engine.camera, hideHelpers: true });
-    } else {
-      renderer.setRenderTarget?.(null);
-      if (renderer.autoClear === false) renderer.clear?.();
-      renderer.render(app.engine.scene, app.engine.camera);
-    }
+    const { engine } = app;
+    const { renderer, scene, camera, rasterRenderer } = engine;
     const source = renderer.domElement;
     const w = width ?? source.width, h = height ?? Math.round(w * source.height / source.width);
     assertArg(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= 4096 && h <= 4096, 'Screenshot dimensions must be 1–4096.');
-    const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h; canvas.getContext('2d').drawImage(source, 0, 0, w, h);
-    return canvas.toDataURL(`image/${format}`, .88);
+    const canvas = document.createElement('canvas');
+    const viewport = renderer.getViewport?.(new THREE.Vector4());
+    const scissor = renderer.getScissor?.(new THREE.Vector4());
+    const clipped = renderer.getScissorTest?.();
+    const target = renderer.getRenderTarget?.();
+    const hidden = [];
+    try {
+      scene.traverse(obj => {
+        if (obj.visible && isCaptureOverlay(obj)) { hidden.push(obj); obj.visible = false; }
+      });
+      scene.updateMatrixWorld(true);
+      engine.markShadowDirty?.();
+      const dpr = renderer.getPixelRatio?.() || 1;
+      renderer.setRenderTarget?.(null);
+      renderer.setScissorTest?.(false);
+      renderer.setViewport?.(0, 0, source.width / dpr, source.height / dpr);
+      if (rasterRenderer && rasterRenderer.preset !== 'fast' && rasterRenderer.postProcessing?.enabled) {
+        rasterRenderer.renderFrame({ scene, camera, hideHelpers: true });
+      } else {
+        if (renderer.autoClear === false) renderer.clear?.();
+        renderer.render(scene, camera);
+      }
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext('2d').drawImage(source, 0, 0, w, h);
+      return canvas.toDataURL('image/' + format, .88);
+    } finally {
+      canvas.width = canvas.height = 0;
+      for (const obj of hidden) obj.visible = true;
+      if (target !== undefined) renderer.setRenderTarget(target);
+      if (viewport) renderer.setViewport(viewport);
+      if (scissor) renderer.setScissor(scissor);
+      if (clipped !== undefined) renderer.setScissorTest(clipped);
+      engine.requestRender?.();
+    }
   };
   const observe = namespace('observe', {
     screenshot: ctx.screenshot,
