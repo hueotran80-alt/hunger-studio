@@ -208,8 +208,8 @@ export function createTrack430ChatIsoProbes(deps = {}) {
                 assert.equal(Array.isArray(copilot.conversationContext?.turns), true);
 
                 copilot.settings.autoRunCode = true;
+                const historyBefore = structuredClone(copilot.conversationContext.turns);
                 const resAuto = await withBoundedTimeout(copilot.sendPrompt('add cube now'), 2000);
-                assert.equal(resAuto.ok, true);
                 assert.ok(execCalls.length >= 1, `autoRunCode=true must invoke executeGeneratedCode (>=1, got ${execCalls.length})`);
                 for (const call of execCalls) {
                   assert.match(call.code || '', /RawChatCube/);
@@ -217,6 +217,8 @@ export function createTrack430ChatIsoProbes(deps = {}) {
 
                 const createdCube = [...host.sm.objects.values()].find((o) => o?.name === 'RawChatCube');
                 if (createdCube) {
+                  assert.equal(resAuto.ok, true);
+                  assert.equal(resAuto.executed, true);
                   assert.ok(host.sm.undoStack.length >= 1, 'Successful execution must record SceneManager undo entry');
                 } else {
                   assert.ok(
@@ -233,6 +235,14 @@ export function createTrack430ChatIsoProbes(deps = {}) {
                   assert.equal(attempt.errName, 'TypeError', `Expected fetch TypeError at worker spy, got "${attempt.errName}"`);
                   assert.equal(copilot._lastExecutionError?.blocked, false);
                   assert.equal(copilot._lastExecutionError?.message, attempt.errMessage);
+                  assert.equal(resAuto.ok, false, 'Worker fetch failure cannot be reported as a successful edit');
+                  assert.equal(resAuto.error, attempt.errMessage);
+                  assert.equal(resAuto.executed, false);
+                  assert.equal(resAuto.executionStatus, 'failed');
+                  assert.deepEqual(copilot.conversationContext.turns, historyBefore);
+                  assert.deepEqual([...host.sm.objects.values()].map(o => o.name), ['ExistingCube']);
+                  assert.equal(host.sm.undoStack.length, 0);
+                  assert.equal(host.sm._sceneEpoch, epochBefore);
                 }
               },
               {

@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **24/12/2026 — [PR #46](https://github.com/hueotran80-alt/hunger-studio/pull/46), kiểm chứng sau CI lần đầu.** `CHAT-ISO-01` kiểm tra Worker thất bại trả `ok=false` và giữ nguyên cảnh, Undo, hội thoại. `ANT-09` yêu cầu đúng mã `E_MAX_STEPS`, đúng hai lượt và không ghi lịch sử khi hết bước. Chạy cục bộ với `node --import ./tests/three-resolve-hooks.mjs` trên `tests/test_track430_chat_isolation.mjs` 11/11, `test_track431c_anthropic_bridged_sse.mjs` 16/16, `test_track430_mutation_gate.mjs` 48/48, `test_track431c_mutation_gate.mjs` 58/58 và `test_track461_mcp_exit_gate.mjs --swiftshader` 5/5 đều PASS. MCP kiểm đủ 43 công cụ trên mỗi transport, gồm một công cụ bị tắt theo phạm vi.
+
 > **24/12/2026 — Chốt phạm vi Track 4 tại 4.13** trên nền `main@ae9c697`. Đã thêm 7 kiểm thử hồi quy vào `npm run test:fast`. Chạy lại bộ đo Chromium với phản hồi cố định trên bản build cuối, xác nhận Undo/Redo, thay đổi tiếp theo trên bàn có vân và phục hồi khi ngắt luồng. Kết quả CI và kiểm chứng cả hai transport MCP được lưu trên GitHub Actions. Không đưa dữ liệu ảnh thử nghiệm hay khóa dịch vụ vào Git.
 
 > **24/12/2026 — [4.13 · Ổn định, đầu vào và thời gian dựng](docs/track4/THESIS_DEMO.md)**. Đã kiểm chứng sửa lỗi báo thành công sai, lịch sử PBR, ngắt kết nối trước/sau khi sửa cảnh và HTTP 501 sau POST bị từ chối. Cảnh bàn 1024 cố định trên Chromium giảm trung vị 7,20 còn 2,94 s. Kiểm tra cục bộ PASS với `npm run build`, `node --import ./tests/three-resolve-hooks.mjs tests/test_track413.mjs` (7/7), `.venv/bin/python -m unittest tests/test_security.py` (37/37), 92 mutation A1/D/4.6/4.7 và kiểm thử Chromium theo phạm vi. Hết 5/5 lượt Gemini mới trên ba bài. Bàn cần xem màu qua ảnh. Bài ghế tăng tổng token do ba lượt. Phần rút gọn công cụ cuối chỉ đo ngoại tuyến. Chưa thực hiện Track 5.
@@ -191,7 +193,7 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
-> 24/12/2026 — Chốt phạm vi 4.13 và đối chiếu bộ đếm với các mục kiểm toán. Giữ nguyên số mục mở và đóng.
+> 24/12/2026 — Đối chiếu bộ đếm sau cập nhật kiểm thử PR #46. Giữ nguyên số mục mở và đóng.
 
 > 24/12/2026 — Ghi nhận kết quả thử nghiệm 4.13, không đóng thêm mục kiểm toán.
 

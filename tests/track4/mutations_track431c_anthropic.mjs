@@ -169,7 +169,7 @@ export function buildTrack431cMutations() {
       (hit, full) => full.replace('assertNotAborted();', '(' + hit + ');')
         .replace('executor.execute(call, { signal })', 'executor.execute(call)')
         .replace('if (signal?.aborted)', 'if (false)')),
-    esm('M-C-09c', BR, 'ANT-09', /E_MAX_STEPS must NOT return ok=true/,
+    esm('M-C-09c', BR, 'ANT-09', /^Tool loop must report E_MAX_STEPS before parsing or executing the last call/,
       /if \(loop\.error === 'E_MAX_STEPS'\) \{/,
       (hit) => `if (loop.error === 'E_MAX_STEPS') { (${hit}); } if (false) {`),
 
