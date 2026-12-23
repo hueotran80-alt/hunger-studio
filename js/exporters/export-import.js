@@ -339,9 +339,12 @@ export class StudioExporter {
       try { rigSys.disableWeightPaintMode(); } catch (_) {}
     }
 
+    const previewRestorers = [];
     if (typeof window !== 'undefined') {
       try {
-        window.dispatchEvent(new CustomEvent('blender:beforeExport', { detail: { target: root, mode } }));
+        window.dispatchEvent(new CustomEvent('blender:beforeExport', {
+          detail: { target: root, mode, onRestore: fn => previewRestorers.push(fn) },
+        }));
       } catch (_) {}
     }
 
@@ -403,6 +406,9 @@ export class StudioExporter {
         if (mesh.userData?.__originalMaterial && mesh.material === mesh.userData.__originalMaterial) mesh.material = matcapMat;
       }
       for (const item of hiddenItems) item.visible = true;
+      for (const resume of previewRestorers) {
+        try { resume(); } catch (err) { console.warn('Could not restore preview after export', err); }
+      }
       if (savedWeightPaint && rigSys?.enableWeightPaintMode) {
         try { rigSys.enableWeightPaintMode(savedWeightPaint.mesh, savedWeightPaint.bone); } catch (_) {}
       }

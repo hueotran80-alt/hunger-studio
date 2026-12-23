@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **23/12/2026 — Hồi quy phát hiện khi chạy CI 4.10C** · Fixture Vision Refine 4.3.1A1 và 4.3.1D xác minh lệnh đã commit. Lưu tự động từng tắt Checker 3D giữa hai khung hình. Ép `exportProjectData()` lúc đang xem UV tái hiện 47/48 trước sửa. Khôi phục preview cùng mesh sau khi lưu, không ghi texture tạm vào file. `node tests/run_browser_suites.mjs interaction chaos-ui` PASS 55/55. `node --import ./tests/three-resolve-hooks.mjs tests/test_wave1_bleeding_fixes.mjs` PASS 11/11.
+
 > **23/12/2026 — Track 4.10C · Before/After, Revert và hậu kiểm Voice** trên nền `220e0a5`. Phản chứng trước sửa tái hiện ghi đè metadata khi Undo DSL, bỏ qua Y thay đổi trong lúc chờ registry, sai thẻ sau Redo hoặc Pass 2 không thay đổi và giữ kết quả Voice của cảnh cũ. Đã sửa, dọn thẻ khi dừng và tách fixture X, roughness để diệt hai mutant sống sót.
 >
 > **Kiểm chứng** · `npm run build` PASS. `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track410c_ux_revert_voice.mjs` 8/8, `tests/test_track410c_mutation_gate.mjs` 12/12 killed. Chromium dev và dist PASS cho `tests/test_track410c_browser.mjs`, `tests/test_track410b_browser.mjs` và `tests/test_track48b_voice_actions_browser.mjs` với Worker, input CDP và WSS loopback.

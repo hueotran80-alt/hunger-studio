@@ -2030,6 +2030,15 @@
       // 6. Toggle 3D Checker Preview ON & restore OFF cleanly
       const preCheckerMap = cube.material.map;
       win.document.getElementById('btn-uv-checker-3d').click();
+      // Autosave calls exportProjectData every 20s. Force the overlap instead of
+      // relying on whether the timer happens to fire between these frames.
+      const preview = cube.material.map;
+      if (!preview || preview === preCheckerMap) throw new Error('Checker map missing before autosave');
+      const snapshot = win.app.exporter.exportProjectData();
+      if (JSON.stringify(snapshot).includes(preview.uuid)) throw new Error('Checker texture leaked into project data');
+      if (!uvEditor.checker3DEnabled || cube.material.map !== preview) {
+        throw new Error('Project autosave disabled the active UV Checker 3D preview');
+      }
       await frames(win, 2);
       if (!uvEditor.checker3DEnabled || !cube.material.map || cube.material.map === preCheckerMap) {
         throw new Error('3D Checker Preview did not apply checker map onto 3D mesh material');
