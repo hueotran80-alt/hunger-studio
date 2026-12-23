@@ -241,6 +241,7 @@ export function createTrack431a1FallbackResetProbes(deps = {}) {
             assert.equal(execCalls.length, 2);
             assert.deepEqual(copilot.conversationContext.turns, snap1,
               'repair-failed code must not be committed');
+            assert.equal(res2.ok, false);
             assert.equal(res2.executed, false);
             assert.equal(res2.executionStatus, 'failed');
 

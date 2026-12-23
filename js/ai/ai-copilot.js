@@ -4259,6 +4259,9 @@ export class AICopilot {
               explanation: null,
               code: null,
             };
+          } else if (['E_LIMIT', 'E_TX_CONFLICT', 'E_BUSY', 'E_CANCELLED'].includes(this._lastExecutionError?.code)) {
+            executionStatus = 'failed';
+            executionError = this._lastExecutionError.message;
           } else if (this._lastExecutionError) {
             // Tự sửa lỗi runtime 1 lượt nếu code không vi phạm bảo mật nhưng gặp lỗi JS/API
             this._updateThinkingStep(`🔧 <b>Auto-Repair</b>: Phát hiện lỗi (${this._escapeHTML(this._lastExecutionError.message)}). Đang nhờ AI tự sửa...`, 78);
@@ -4388,6 +4391,11 @@ export class AICopilot {
         }
         this._hideThinking();
 
+        if (executionStatus === 'failed') {
+          // The model wrote its summary before execution. Do not display its
+          // success claim after a failed transaction.
+          finalExplanation = 'Không áp dụng được mã vào cảnh. Hãy kiểm tra lỗi trước khi chạy lại.';
+        }
         this._addBotMessage(finalExplanation, finalCode, {
           ...(autoDslComparison ? { comparison: autoDslComparison } : {}),
           ...(cloudBadgeOpts || {}),
@@ -4402,7 +4410,8 @@ export class AICopilot {
         }
         this._updateContextBadge();
         return {
-          ok: true,
+          ok: executionStatus !== 'failed',
+          ...(executionStatus === 'failed' ? { error: executionError || 'Code execution failed' } : {}),
           explanation: finalExplanation,
           code: finalCode,
           executed,
@@ -4512,6 +4521,16 @@ export class AICopilot {
         if (turn.isCurrent()) this._hideThinking();
         return buildAbortedReturn(err);
       }
+      if (err?.partialSideEffects) {
+        this._hideThinking();
+        const message = 'Một số thay đổi đã được áp dụng trước khi AI dừng. Kiểm tra cảnh hoặc Hoàn tác trước khi gửi lại.';
+        this._addBotMessage(message);
+        return {
+          ok: false, error: message, errorCode: err.code, partialSideEffects: true,
+          committedTxIds: err.committedTxIds || [], executed: false, executionStatus: 'failed',
+          explanation: null, code: null,
+        };
+      }
       // Local fallbacks are strictly forbidden for BYOK turns, post-tool/post-stream failures,
       // uncertain transport/network/timeout failures, or auth/validation/quota/policy errors.
       const allowLocalFallback = !this.isLocalOnlyMode()
@@ -4608,7 +4627,8 @@ export class AICopilot {
       console.error('[AICopilot Error]', safeErrMsg);
       this._addBotMessage(
         `❌ **Không thể tạo phản hồi AI**:\n\n> \`${safeErrMsg}\`\n\n` +
-        (turnPlan?.routeScope === 'local' ? 'Kiểm tra kết nối và model trong cài đặt Local AI.' :
+        (err?.category === 'upstream_stream_error' ? 'Phản hồi chưa hoàn tất. Mã nhận dở chưa được chạy.' :
+        turnPlan?.routeScope === 'local' ? 'Kiểm tra kết nối và model trong cài đặt Local AI.' :
         `💡 Hãy thử lại sau vài giây hoặc mở **⚙️ Cài đặt** để chuyển sang model nhanh/ổn định như **gemini-3.5-flash-lite** hoặc **gpt-4o-mini**.`)
       );
       return {
@@ -5539,7 +5559,7 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
     const baseSpeed = Math.max(40, this.settings.constructionSpeed || 130);
 
     try {
-      // 3. Step A: Announce and highlight Groups
+      // 3. Step A: Announce groups without changing the user selection per part
       for (const grp of groups) {
         if (skipRequested || isCancelled()) break;
         stepIndex++;
@@ -5548,10 +5568,6 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         if (hudSub) hudSub.textContent = `Linking coordinate transform & hierarchy`;
         
         this._updateThinkingStep(`📦 <b>[Step ${stepIndex}/${totalSteps}]</b> Creating Group: <code>${this._escapeHTML(grpName)}</code>...`, Math.round((stepIndex / totalSteps) * 100));
-
-        if (sm && typeof sm.select === 'function') {
-          try { sm.select(grp, false); } catch (_) {}
-        }
 
         await new Promise(r => setTimeout(r, Math.min(80, baseSpeed * 0.6)));
         if (isCancelled()) break;
@@ -5584,27 +5600,12 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
 
         // Update HUD and Thinking Status
         if (hudTitle) hudTitle.textContent = `🔨 [Mesh ${i + 1}/${meshes.length}] Sculpting: "${blockName}"`;
-        if (typeof window !== 'undefined') {
-          if (!window.__hudHistory) window.__hudHistory = [];
-          window.__hudHistory.push({
-            step: i + 1,
-            total: meshes.length,
-            name: blockName,
-            title: hudTitle ? hudTitle.textContent : '',
-            sub: hudSub ? hudSub.textContent : ''
-          });
-        }
         if (hudSub) {
           const pos = mesh.position;
           hudSub.textContent = `Position: [${pos.x.toFixed(1)}, ${pos.y.toFixed(1)}, ${pos.z.toFixed(1)}] • ${matInfo}`;
         }
 
         this._updateThinkingStep(`🔨 <b>[${i + 1}/${meshes.length}]</b> Sculpting & aligning <code>${this._escapeHTML(blockName)}</code>...`, Math.round((stepIndex / totalSteps) * 100));
-
-        // Visual selection highlight: Attach gizmo to current mesh being sculpted!
-        if (sm && typeof sm.select === 'function') {
-          try { sm.select(mesh, false); } catch (_) {}
-        }
 
         // Reveal and animate spring pop-in
         mesh.visible = true;
@@ -5892,9 +5893,6 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
 
   _getSystemPrompt({ userPrompt = '', images = [] } = {}) {
     const ctx = this.conversationContext;
-    const prefabText = (typeof prefabLibrary !== 'undefined' && prefabLibrary)
-      ? prefabLibrary.describeForAI()
-      : '';
     const liveSceneText = this._describeLiveScene();
     this._lastLiveSceneText = liveSceneText;
     const selectedSkills = this.selectSkills(userPrompt, {
@@ -5903,28 +5901,9 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
     });
     this.lastSkillReport = formatCopilotSkillsWithReport(selectedSkills, { maxChars: 3400 });
     const skillsSection = this.lastSkillReport.text;
-    return `You are Hunger AI Copilot — a Principal 3D Technical Artist & Parametric CAD Engineer for Hunger 3D Studio (Three.js web-native 3D editor).
-
-=== 1. LIVE SCENE & MULTI-TURN CONTEXT ===
-${liveSceneText}
-- Last generated: "${ctx.lastModelType || 'None'}" | Outliner objects: [${ctx.createdObjects.join(', ')}]
-- To read/inspect the scene, use LIVE SCENE DIGEST above (or JSON tool scene.tree/scene.info if agentId/details are needed).
-- When modifying/recoloring/adding to existing models, DO NOT call studio.clearScene() — target existing meshes via studio.getObject(nameOrUuid) or scene.getObjectByName(...) or sceneManager.getActiveObject().
-- When asked to clear/empty the scene, output ONE \`\`\`javascript\`\`\` block calling \`studio.clearScene();\` (NEVER bare \`THREE.Scene.clear()\` if avoiding wrapper).
-
-=== 2. 3D CRAFTSMANSHIP & QUALITY BAR (CRITICAL) ===
-- NEVER build hero architecture, vehicles, products, furniture, or characters out of 5–15 stacked bare cubes/cones!
-- For any new hero 3D creation, write a rich, modular, production-grade script (typically 120–280 lines with shared dimension constants & helper functions) that delivers:
-  1. **Exact Math Grounding (\`y = 0\`)**: Compute every elevation from shared constants (\`const plinthH = ...; const wallY = plinthH;\`) so zero parts float, sink, or z-fight (offset layered trims/glass >= 0.005m). Orient front facade toward \`+Z\`.
-  2. **Parametric CAD First**: Use \`studio.addExtrude\` (with pierced \`holes\` via \`sampleContour({ op: 'twoCenterArc' | 'roundedRect' | 'circle' | 'regularPolygon' | 'rosette', ... })\`), \`studio.addSweep\` (mitered cornices/moldings/pipes/frames), \`studio.addLoft\` (tapered/curved hulls & spires), \`studio.addLathe\` (domes, columns, balusters, vases), \`studio.addSurfaceGrid\` (vaults/canopies), and \`studio.addInstancedMesh\` / \`scatterOnCurve\` for >=4 repeated parts.
-  3. **Layered Secondary & Micro Detail**: Include plinths, recessed doors/windows with mullions & frames, overhanging eaves/cornices, steps, railings, wheel arches/rims, trims, and interior volume when hollow.
-  4. **Real PBR & Fitted 4K Lighting**: Share canonical materials, run \`await studio.applyProceduralPBR(target, { pattern, resolution: 1024, ... })\` on primary surfaces (avoid untextured plastic clay), call \`studio.setupSunLight({ elevation: 38, azimuth: 140, intensity: 2.2, shadowMapSize: 4096, withSky: true })\`, and set \`castShadow = false\` on large ground planes (>100m).
-
-=== 3. RAPID STUDIO DSL & WORKER TOOLKIT ===
-${prefabText}
-
-Global \`studio\` & \`THREE\` inside isolated Worker (NO import/export, NO DOM/fetch/storage, NO new Scene/Camera/WebGLRenderer):
-- Parametric CAD, Sweep, Loft, Curves, Boolean & GPU Instancing (USE THESE FIRST):
+    const has = id => this.lastSkillReport.includedIds.includes(id);
+    const tools = [];
+    if (has('cad-modeling')) tools.push(`- Parametric CAD, Sweep, Loft, Curves, Boolean & GPU Instancing:
   studio.sampleContour({op:'twoCenterArc'|'roundedRect'|'rect'|'circle'|'regularPolygon'|'rosette', centerX, centerY, springY, baseY, width, height, radius, sides, lobes}, segments),
   studio.addExtrude({contour,holes,depth,bevelSize,bevelSegments,uvScale,creaseAngleDeg,x,y,z,parent,name,...mat}),
   studio.addSweep({profile,path,planeNormal,closedPath,miterLimit,scaleStart,scaleEnd,x,y,z,parent,name,...mat}),
@@ -5936,22 +5915,31 @@ Global \`studio\` & \`THREE\` inside isolated Worker (NO import/export, NO DOM/f
   studio.boolean('subtract'|'union'|'intersect',targetA,targetB),
   studio.mergeMeshes(parts,{removeSources:true,recomputeCreaseNormals:true,vertexAO:true,name,...mat}),
   studio.addInstancedMesh(protoMeshOrGeom,instances,{removeSource:true,name,...mat}) [instances accept {x,y,z,rx,ry,rz,sx,sy,sz} or {position,rotation,scale}],
-  studio.boxProjectUV(target,{metersPerTile:2.0,worldSpace:true}), studio.computeCreaseNormals(target,32), studio.bakeVertexAO(target),
-  studio.inspectSceneBudget(targetOrTier,{tier:'mobile'|'product'|'architecture'}),
-  await studio.exportModel({binary:true,optimize:true,textureFormat:'auto',lossyDataMaps:false,maxTextureSize:1024,download:true}),
-  studio.modifyGeometry(mesh,'mirror'|'array'|'solidify'|'taper'|'twist'|'crease_normals'|'box_uv'|'vertex_ao',params).
-- Primitives & Groups (auto-synced to Viewport + Outliner; curved primitives default smooth):
-  studio.addCube({x,y,z,width,height,depth,color,roughness,metalness,emissive,emissiveIntensity,transparent,opacity,parent,rotationX,rotationY,rotationZ,scale,name}),
-  studio.addSphere, studio.addIcoSphere, studio.addCylinder, studio.addCone, studio.addTorus, studio.addPlane, studio.addGrid, studio.addCircle, studio.addCapsule,
-  studio.addGroup(name,{parent,x,y,z}), studio.addLight({type:'point'|'directional'|'spot'|'ambient',x,y,z,color,intensity,distance,name}), studio.addCamera({name,x,y,z,targetX,targetY,targetZ,fov,focalLength}),
-  studio.createStaircase(...), studio.createBuilding(...), studio.createTree(...), studio.repeatRadial(...), studio.repeatGrid(...), studio.clearScene().
-- Characters (async — ALWAYS await): await studio.placePrefab(id,{x,y,z,height,scale,rotationY,name}), await studio.loadHumanWithAnimation({animation:'Walk'|'Idle'|'Run'|'TPose',showSkeleton:true,keepScene:true,x,y,z}), studio.playCharacterAnimation(model,clip), studio.createArticulatedActor({...}).
-- PBR, 1K/2K Procedural Textures & Look-Dev: studio.createPBRMaterial(presetId,overrides), studio.applyMaterialPreset(target,preset), await studio.applyProceduralPBR(target,{pattern:'weathered_concrete'|'clay_roof_tiles'|'mullioned_glass'|'ashlar_stone'|'stucco_plaster'|'roof_slates'|'wood_grain'|'checkered_marble'|'stained_mosaic'|'brushed'|'carbon'|'noise'|'voronoi',resolution:1024,repeat:[u,v],normalScale:0.85,useDiffuseMap:true,useRoughnessMap:true,color1,color2,tint,slotIndex}), studio.setupSunLight({elevation:42,azimuth:138,intensity:2.2,shadowMapSize:4096,withSky:true}), studio.setRenderQuality('studio'|'cinematic'|'fast'), studio.setColor(mesh,color), studio.setEmissive(mesh,color,intensity), studio.setupProStudio({withBackdrop:false,withTurntable:false}), studio.setShadingMode('wireframe'|'solid'|'rendered'), studio.setMatCap(style), studio.restoreMaterials().
-- Animation & Rig: studio.animate(mesh,(t,dt,mesh)=>{...}) [runs immediately], studio.insertKeyframe(obj,frame,channels), studio.playAnimation(), studio.pauseAnimation(), studio.seekFrame(f), studio.createHumanoidArmature/createRiggedMannequin/autoSkinMesh/setPose/setIKEnabled/applyMotionPreset.
-- Edit Mode & Modifiers: studio.enterEditMode(mesh), studio.setEditSelectionMode('vertex'|'edge'|'face'), studio.selectFace(i), studio.selectEdge(i), extrude(d), inset(o), subdivide(), bevel(w), deleteSelection(), exitEditMode();
-  studio.modifiers.add(type,params,mesh) / window.Modifiers.applyModifier(mesh, type, params) ['bevel','subdivision','solidify','displace','smooth','array','mirror','wireframe','decimate','screw','remesh','weld'], window.Modifiers.applyBoolean(a,b,'union'|'subtract'|'intersect').
-- Physics & Video: window.simulationManager?.setConfig(mesh,{body:'dynamic'|'fixed'|'kinematic',collider:'auto'|'box'|'sphere'|'cylinder'|'capsule'|'convex',mass,friction,restitution}), await studio.renderVideo({fps,durationSec,width,height,preset}).
-- THREE helpers: THREE.CatmullRomCurve3, TubeGeometry, LatheGeometry, Shape+ExtrudeGeometry. Always use studio.add*(...) (or scene.add inside code block) so objects sync to Scene/Outliner.
+  studio.boxProjectUV(target,{metersPerTile:2.0,worldSpace:true}), studio.computeCreaseNormals(target,32), studio.bakeVertexAO(target),`);
+    if (has('surface-pbr') || has('camera-lighting')) tools.push(`- PBR, Procedural Textures & Look-Dev: studio.createPBRMaterial(presetId,overrides), studio.applyMaterialPreset(target,preset), await studio.applyProceduralPBR(target,{pattern:'weathered_concrete'|'clay_roof_tiles'|'mullioned_glass'|'ashlar_stone'|'stucco_plaster'|'roof_slates'|'wood_grain'|'checkered_marble'|'stained_mosaic'|'brushed'|'carbon'|'noise'|'voronoi',resolution:512,repeat:[u,v],normalScale:0.85,useDiffuseMap:true,useRoughnessMap:true,color1,color2,tint,slotIndex}), studio.setupSunLight({elevation:42,azimuth:138,intensity:2.2,shadowMapSize:1024,withSky:true}), studio.setRenderQuality('studio'|'cinematic'|'fast'), studio.setColor(mesh,color), studio.setEmissive(mesh,color,intensity), studio.setupProStudio({withBackdrop:false,withTurntable:false}), studio.setShadingMode('wireframe'|'solid'|'rendered'), studio.setMatCap(style), studio.restoreMaterials().`);
+    if (has('character-mocap')) tools.push(prefabLibrary?.describeForAI() || '', `- Characters (async — ALWAYS await): await studio.placePrefab(id,{x,y,z,height,scale,rotationY,name}), await studio.loadHumanWithAnimation({animation:'Walk'|'Idle'|'Run'|'TPose',showSkeleton:true,keepScene:true,x,y,z}), studio.playCharacterAnimation(model,clip), studio.createArticulatedActor({...}).`);
+    if (has('character-mocap') || has('timeline-nla')) tools.push(
+      'studio.animate(mesh,(t,dt,mesh)=>{...}), studio.insertKeyframe(obj,frame,channels), studio.playAnimation(), studio.pauseAnimation(), studio.seekFrame(f).');
+    if (has('edit-modifiers')) tools.push('studio.modifiers.add(type,params,mesh), studio.modifyGeometry(mesh,type,params).');
+    if (has('runtime-budget') || has('budget-export')) tools.push(
+      "studio.inspectSceneBudget(targetOrTier,{tier:'mobile'|'product'|'architecture'}), await studio.exportModel({binary:true,optimize:true,download:true}).");
+    return `You are Hunger AI Copilot — a Principal 3D Technical Artist & Parametric CAD Engineer for Hunger 3D Studio (Three.js web-native 3D editor).
+
+=== 1. LIVE SCENE & MULTI-TURN CONTEXT ===
+${liveSceneText}
+- Last generated: "${ctx.lastModelType || 'None'}" | Outliner objects: [${ctx.createdObjects.join(', ')}]
+- To read/inspect the scene, use LIVE SCENE DIGEST above (or JSON tool scene.tree/scene.info if agentId/details are needed).
+- When modifying/recoloring/adding to existing models, DO NOT call studio.clearScene() — target existing meshes via studio.getObject(nameOrUuid) or scene.getObjectByName(...) or sceneManager.getActiveObject().
+- When asked to clear/empty the scene, output ONE \`\`\`javascript\`\`\` block calling \`studio.clearScene();\` (NEVER bare \`THREE.Scene.clear()\` if avoiding wrapper).
+
+=== 2. 3D CRAFTSMANSHIP & QUALITY BAR (CRITICAL) ===
+- Follow the exact requested dimensions, part count, colors and scope. Use world bounds, +Y up, floor y=0. Keep unrelated content, lighting and settings intact.
+- For detailed builds use shared dimensions, layered details, fitted joints, reusable materials and instancing where appropriate. For wood grain apply once per group: await studio.applyProceduralPBR(group,{pattern:'wood_grain',resolution:512}). Increase detail only as needed.
+
+=== 3. RAPID STUDIO DSL & WORKER TOOLKIT ===
+Isolated Worker with studio and THREE. No DOM, window, network, imports, new Scene/Camera/WebGLRenderer.
+- studio.addGroup(name,{parent,x,y,z}), studio.addCube({name,parent,x,y,z,width,height,depth,color,roughness,metalness,rotationX,rotationY,rotationZ}), studio.addSphere({name,parent,x,y,z,radius,color}), studio.addCylinder, studio.addCone, studio.addTorus, studio.addPlane, studio.setColor(mesh,color).
+${tools.join('\n')}
 
 === 4. ACTIVE SPECIALIST SKILLS ===
 ${skillsSection}
@@ -5966,7 +5954,7 @@ ${skillsSection}
 
 === OUTPUT FORMAT ===
 - NEVER include '<think>' tags.
-- For any 3D creation/modification/clear request, reply with a concise Vietnamese/English summary AND ONE complete runnable \`\`\`javascript ... \`\`\` block (NEVER reply claiming "Đã thêm/xoá" without code or a JSON tool call).`;
+- Follow the agent tool protocol when present. For a scripted change, give a brief summary in the user's language and ONE complete runnable \`\`\`javascript block. Never claim a change without code or a successful tool call.`;
   }
 
   _buildOpenAIMessages(userPrompt, images = [], options = null) {

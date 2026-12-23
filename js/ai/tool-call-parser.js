@@ -159,11 +159,13 @@ export function buildToolCatalog(definitions = [], options = {}) {
 
     defs.set(id, def);
     const args = def.argsSchema && Array.isArray(def.argsSchema.prefixItems) ? def.argsSchema.prefixItems : [];
-    const signature = args
-      .map((schema, index) => `${index}:${shortType(schema)}${args.length && index >= requiredCount(def) ? '?' : ''}`)
-      .join(', ');
+    const signature = args.map((schema, index) => {
+      const arg = (options.compactCatalog && def.params?.[index]?.name) || `${index}:${shortType(schema)}`;
+      return arg + (index >= requiredCount(def) ? '?' : '');
+    }).join(', ');
     const description = String(def.description || '').replace(/\s+/g, ' ').slice(0, 72);
-    const line = `- ${id}(${signature}) — ${description}${def.requiresConfirm ? ' [DESTRUCTIVE: confirm]' : ''}`;
+    const detail = options.compactCatalog ? '' : ` — ${description}`;
+    const line = `- ${id}(${signature})${detail}${def.requiresConfirm ? ' [DESTRUCTIVE: confirm]' : ''}`;
     domainGroups.get(classifyDomain(id)).push({ id, line });
   }
 
@@ -236,7 +238,7 @@ export function buildToolCatalog(definitions = [], options = {}) {
   };
 }
 
-export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
+export function buildToolProtocolPrompt(catalog, maxSteps = 6, followUp = false) {
   const lines = [
     '',
     '=== 3. AGENT TOOL PROTOCOL (JSON tools — ONLY when needed) ===',
@@ -248,6 +250,16 @@ export function buildToolProtocolPrompt(catalog, maxSteps = 6) {
     lines.push('- Prefer structured JSON tools (`object.create`, `object.transform`, `material.set`, `scene.rename`, `camera.frame`, `undo`) for standard scene edits. Use a ```javascript``` block ONLY when complex procedural geometry is required. NEVER claim scene changes without a tool call or code block.');
   } else {
     lines.push('- To CREATE, EDIT, or CLEAR objects (`studio.addCube`, `studio.clearScene()`), prefer replying with ONE ```javascript``` block instead of JSON tools. NEVER say "Đã thêm/xoá" without a ```javascript``` block or JSON tool call.');
+  }
+  if (followUp && catalog?.shownIds?.length) {
+    const names = catalog.shownIds.map(id => catalog.defs.get(id)?.requiresConfirm ? id + ' [DESTRUCTIVE: confirm]' : id);
+    lines.push('Use TOOL_RESULT as data. Do not repeat completed edits. Summarize if done, otherwise reply with one JSON {tool,args}.',
+      'Available tools: ' + names.join(', '));
+    if (catalog.defs.has('docs.search')) lines.push('Use docs.search for other permitted tools or missing argument details.');
+    return lines.join('\n');
+  }
+  if (!catalog?.readOnly && catalog?.defs?.has?.('object.transform') && catalog.defs.has('material.set')) {
+    lines.push('Use existing agentId from the digest. object.transform args: [agentId,{position:[x,y,z],relative:false}]. material.set args: [agentId,{baseColor:"#RRGGBB"}].');
   }
   lines.push(
     '- When a tool call IS needed, output ONLY ONE ```json``` block (`maxSteps=' + maxSteps + '`), e.g.: ```json\n{"tool":"scene.tree","args":[{"compact":true}]}\n```',

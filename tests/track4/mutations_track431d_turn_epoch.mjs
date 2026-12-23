@@ -114,7 +114,9 @@ export function buildTrack431dMutations() {
     esm('M-D-06e', BR, 'CONC-D-06d', /Aborted scene\.delete after await scene\.info must (return null|call sm\.removeObject 0 times)/,
       /if \(signal\?\.aborted \|\| !obj\) return null;/,
       (hit) => `if (signal?.aborted) { (${hit}); } if (!obj) return null;`),
-    esm('M-D-06f', BR, 'CONC-D-06a', /Public sendPrompt must preserve partialSideEffects=true|Hop #2 must issue 0 fetch/,
+    // A missing loop signal still breaks the late-resolving hop after a real commit.
+    // A rejected transport can now recover the commit metadata independently.
+    esm('M-D-06f', BR, 'CONC-D-06a', /^late_resolve: Hop 2 abort after committed Hop 1 must preserve partialSideEffects=true/,
       /onEvent: guardedOnEvent,\n\s*signal,\n\s*streamHooks,/,
       (hit) => `onEvent: guardedOnEvent, signal: ((${hit}), null), streamHooks,`),
     esm('M-D-06g', BR, 'CONC-D-06a', /reject: Hop 2 abort after committed Hop 1 must preserve partialSideEffects=true/,

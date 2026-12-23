@@ -216,7 +216,6 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
           res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
           let txt = '';
           if (phase === 0) {
-            // 2 valid tools in one round
             txt = '```json\n{"tool_calls":[{"tool":"scene.tree","args":[{}]},{"tool":"scene.rename","args":["CubeA","Box2"]}]}\n```';
             phase = 1;
           } else if (phase === 1) {
@@ -226,9 +225,6 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
             // Batch with 1 valid tool + 1 forbidden exec tool -> validate ALL up front -> 0 side effects!
             txt = '```json\n{"tool_calls":[{"tool":"scene.rename","args":["Box2","ShouldNotRun"]},{"tool":"exec","args":["alert(1)"]}]}\n```';
             phase = 3;
-          } else if (phase === 3) {
-            txt = 'Blocked cleanly.';
-            phase = 4;
           } else {
             // Infinite tool loop -> E_MAX_STEPS must fail closed (ok=false, 0 history commit)
             txt = '```json\n{"tool":"scene.tree","args":[{}]}\n```';
@@ -252,11 +248,14 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
                 assert.equal(r2.ok, false, 'invalid batch with forbidden tool must fail closed');
                 assert.equal(log.length, beforeBad, 'pre-validation failure must execute 0 tools in the batch');
 
-                phase = 4;
-                const turnsBeforeMax = copilot.conversationContext.turns.length;
+                const turnsBeforeMax = structuredClone(copilot.conversationContext.turns);
+                const requestsBeforeMax = srv.requests.length;
                 const r3 = await copilot.sendPrompt('Lặp vô hạn');
                 assert.equal(r3.ok, false, 'E_MAX_STEPS must NOT return ok=true fake success');
-                assert.equal(copilot.conversationContext.turns.length, turnsBeforeMax, 'E_MAX_STEPS must not commit fake assistant turn');
+                assert.equal(r3.errorCode, 'E_MAX_STEPS', 'Tool loop must report E_MAX_STEPS before parsing or executing the last call');
+                assert.equal(srv.requests.length - requestsBeforeMax, 2, 'Exactly two model steps, no repair');
+                assert.deepEqual(log.slice(beforeBad).map(x => x.tool), ['scene.tree', 'scene.tree']);
+                assert.deepEqual(copilot.conversationContext.turns, turnsBeforeMax, 'E_MAX_STEPS must not commit fake assistant turn');
               });
             } finally { uninstallBridge(copilot); }
           });

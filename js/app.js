@@ -749,7 +749,8 @@ class BlenderApp {
             agent: window.agent,
             commandRegistry: this.commandRegistry,
             maxSteps: 5,
-            maxCatalogChars: 12000,
+            maxCatalogChars: 2600,
+            compactCatalog: true,
             approve: ({ tool, args }) => {
               if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
                 const preview = Array.isArray(args) && args.length ? JSON.stringify(args).slice(0, 120) : '';

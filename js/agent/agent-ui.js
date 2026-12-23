@@ -102,7 +102,23 @@ export class AgentUI {
   init() {
     this._injectStyle();
     this.tagAll();
-    this._observer = new MutationObserver(() => this._schedule());
+    // Streaming text and construction progress can change on every frame.
+    // Retag affected controls and labels instead of scanning the entire editor.
+    this._dirtyRoots = new Set();
+    this._observer = new MutationObserver(records => {
+      for (const {target, addedNodes, removedNodes} of records) {
+        this._dirtyRoots.add(target.closest(CONTROL_SELECTOR) ||
+          target.closest('.prop-row,.mp-row,.uv-row,.tl-row,.graph-row,.form-row') || target);
+        const label = target.closest('label');
+        if (label?.control) this._dirtyRoots.add(label.control);
+        if (target.matches('span,label') && target.nextElementSibling?.matches('input,select,textarea'))
+          this._dirtyRoots.add(target.nextElementSibling);
+        for (const node of [...addedNodes, ...removedNodes]) {
+          if (node.htmlFor) this._dirtyRoots.add(document.getElementById(node.htmlFor));
+        }
+      }
+      this._schedule();
+    });
     this._observer.observe(document.body, { childList: true, subtree: true });
     const onUser = (e) => {
       if (!e.isTrusted) return;
@@ -122,7 +138,17 @@ export class AgentUI {
     this._scheduled = true;
     requestAnimationFrame(() => {
       this._scheduled = false;
-      this.tagAll();
+      const roots = this._dirtyRoots;
+      for (const root of roots) {
+        if (!root?.isConnected) continue;
+        let parent = root.parentElement;
+        while (parent && !roots.has(parent)) parent = parent.parentElement;
+        if (parent) continue;
+        if (root.matches(CONTROL_SELECTOR)) this._tagControl(root);
+        root.querySelectorAll(CONTROL_SELECTOR).forEach(el => this._tagControl(el));
+      }
+      roots.clear();
+      this._dropDetached();
     });
   }
 
@@ -244,14 +270,19 @@ export class AgentUI {
     if (el.dataset.agentLabel !== label) el.dataset.agentLabel = label;
   }
 
+  _tagControl(el) {
+    if (el.closest('.agent-ui-root') && !el.dataset.agentControl && !el.matches('button,input')) return;
+    this.tagElement(el);
+  }
+
+  _dropDetached() {
+    this.idToEl.forEach((el, id) => { if (!el.isConnected) this.idToEl.delete(id); });
+  }
+
   tagAll(root = document) {
     const els = root.querySelectorAll(CONTROL_SELECTOR);
-    els.forEach(el => {
-      if (el.closest('.agent-ui-root') && !el.dataset.agentControl && !el.matches('button,input')) return;
-      this.tagElement(el);
-    });
-    // Drop references to elements that left the DOM so their IDs can be reused by re-renders.
-    this.idToEl.forEach((el, id) => { if (!el.isConnected) this.idToEl.delete(id); });
+    els.forEach(el => this._tagControl(el));
+    this._dropDetached();
     return els.length;
   }
 

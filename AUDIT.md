@@ -8,6 +8,16 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> **24/12/2026 — [PR #46](https://github.com/hueotran80-alt/hunger-studio/pull/46), kiểm chứng sau CI lần đầu.** `CHAT-ISO-01` kiểm tra Worker thất bại trả `ok=false` và giữ nguyên cảnh, Undo, hội thoại. `ANT-09` yêu cầu đúng mã `E_MAX_STEPS`, đúng hai lượt và không ghi lịch sử khi hết bước. Chạy cục bộ với `node --import ./tests/three-resolve-hooks.mjs` trên `tests/test_track430_chat_isolation.mjs` 11/11, `test_track431c_anthropic_bridged_sse.mjs` 16/16, `test_track430_mutation_gate.mjs` 48/48, `test_track431c_mutation_gate.mjs` 58/58 và `test_track461_mcp_exit_gate.mjs --swiftshader` 5/5 đều PASS. MCP kiểm đủ 43 công cụ trên mỗi transport, gồm một công cụ bị tắt theo phạm vi.
+
+> **24/12/2026 — Chốt phạm vi Track 4 tại 4.13** trên nền `main@ae9c697`. Đã thêm 7 kiểm thử hồi quy vào `npm run test:fast`. Chạy lại bộ đo Chromium với phản hồi cố định trên bản build cuối, xác nhận Undo/Redo, thay đổi tiếp theo trên bàn có vân và phục hồi khi ngắt luồng. Kết quả CI và kiểm chứng cả hai transport MCP được lưu trên GitHub Actions. Không đưa dữ liệu ảnh thử nghiệm hay khóa dịch vụ vào Git.
+
+> **24/12/2026 — [4.13 · Ổn định, đầu vào và thời gian dựng](docs/track4/THESIS_DEMO.md)**. Đã kiểm chứng sửa lỗi báo thành công sai, lịch sử PBR, ngắt kết nối trước/sau khi sửa cảnh và HTTP 501 sau POST bị từ chối. Cảnh bàn 1024 cố định trên Chromium giảm trung vị 7,20 còn 2,94 s. Kiểm tra cục bộ PASS với `npm run build`, `node --import ./tests/three-resolve-hooks.mjs tests/test_track413.mjs` (7/7), `.venv/bin/python -m unittest tests/test_security.py` (37/37), 92 mutation A1/D/4.6/4.7 và kiểm thử Chromium theo phạm vi. Hết 5/5 lượt Gemini mới trên ba bài. Bàn cần xem màu qua ảnh. Bài ghế tăng tổng token do ba lượt. Phần rút gọn công cụ cuối chỉ đo ngoại tuyến. Chưa thực hiện Track 5.
+
+> **24/12/2026 — [4.13 · Đánh giá AI và demo](docs/track4/THESIS_DEMO.md)** trên `ae9c697`. Gemini cho kết quả đúng ở 3/5 bài lượt đầu, tính cả kiểm tra trực quan. Một luồng bị ngắt và một ca chưa kết luận. OpenAI bị chặn do hết tín dụng. PASS bộ chấm ngoại tuyến `.venv/bin/python tests/bench_track413.py` và 8 bộ Chromium đối chứng. Không tính đối chứng thành kết quả mô hình thật.
+
+> **24/12/2026 — Chốt phạm vi Track 4.12**. Giữ 4.12A đã merge tại `ae9c697`. Chủ dự án bỏ 4.12B và 4.12C. [Lộ trình Track 4](docs/track4/ARCHITECTURE_AND_ROADMAP.md) chuyển thẳng sang 4.13. Chỉ cập nhật tài liệu.
+
 > **24/12/2026 — [PR #45](https://github.com/hueotran80-alt/hunger-studio/pull/45) · tương thích mutation lịch sử hội thoại**. Tham số `safeScope` làm hai mutation A1 không còn khớp vòng lặp. Giữ bộ lọc phạm vi khi mô phỏng bỏ nhầm câu hỏi lặp lại và mất lịch sử. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track431a1_mutation_gate.mjs` (41/41), A1 baseline (32/32), 4.12A (14/14, 17/17 mutation). Không thay đổi mã ứng dụng.
 
 > **24/12/2026 — Track 4.12A · Review độc lập Local AI Companion & Hybrid Routing** trên nền `main@ab0be9b`, nhánh `feat/track412a-local-ai-routing`. Đã sửa mất cờ model từ xa qua alias Ollama, quyền Hybrid/BYOK thay đổi trong lúc chờ, gửi nhầm qua Bridge, thực thi DSL khi fallback hỏi đáp, nhận phản hồi rỗng/cụt và phân loại lệnh tiếng Việt. PASS `node --import ./tests/three-resolve-hooks.mjs` với `tests/test_track412a_hybrid_router.mjs` (14/14), `tests/test_track412a_mutation_gate.mjs` (17/17 bị phát hiện đúng nguyên nhân), `npm run build`, Chromium dev/dist cho 4.12A, 4.8A và 4.10C, smoke 4.3.1A2 (3/3), `.venv/bin/python -m unittest tests/test_security.py` (36/36). Dùng dịch vụ mô phỏng và khóa giả. Chưa đo suy luận model thật hoặc quyền mạng từ tên miền triển khai. CI theo dõi qua GitHub Actions.
@@ -183,6 +193,12 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 24/12/2026 — Đối chiếu bộ đếm sau cập nhật kiểm thử PR #46. Giữ nguyên số mục mở và đóng.
+
+> 24/12/2026 — Ghi nhận kết quả thử nghiệm 4.13, không đóng thêm mục kiểm toán.
+
+> 24/12/2026 — Điều chỉnh lộ trình 4.12A → 4.13, giữ nguyên bộ đếm kiểm toán.
+
 > 24/12/2026 — Đã kiểm chứng 4.12A và cập nhật hai mutation A1 trên PR #45. Không đóng thêm mục kiểm toán, giữ nguyên bộ đếm.
 
 > 24/12/2026 — Review thiết kế 4.12A, giữ nguyên bộ đếm.

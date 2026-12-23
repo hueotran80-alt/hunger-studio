@@ -617,6 +617,7 @@ export async function runToolLoop({
   };
 
   const history = cloneMessages(messages);
+  const initialSystem = history[0]?.role === 'system' ? history[0].content : '';
   const protocol = buildToolProtocolPrompt(catalog || { text: '' }, maxSteps);
   if (history[0] && history[0].role === 'system') {
     history[0] = { ...history[0], content: `${history[0].content}\n${protocol}` };
@@ -641,6 +642,10 @@ export async function runToolLoop({
     while (step < maxSteps) {
       assertNotAborted();
       step += 1;
+      if (step === 2 && catalog?.shownIds?.length) {
+        // Keep the original instructions, policy and results, skip repeated tool descriptions.
+        history[0] = { ...history[0], content: initialSystem + '\n' + buildToolProtocolPrompt(catalog, maxSteps, true) };
+      }
       let stepEmittedText = false;
       const emitStepText = (chunk) => {
         if (!chunk) return;
@@ -742,6 +747,14 @@ export async function runToolLoop({
     }
 
     return { text, steps: step, toolCalls, observations, error: 'E_MAX_STEPS' };
+  } catch (err) {
+    if (observations.some(isCommittedResult) && !signal?.aborted) {
+      if (!(err instanceof Error) || !Object.isExtensible(err)) err = new Error('Incomplete tool turn', { cause: err });
+      err.partialSideEffects = true;
+      err.retryableSafe = false;
+      err.committedTxIds = observations.filter(o => o.ok && o.committedTxId).map(o => String(o.committedTxId));
+    }
+    throw err;
   } finally {
     ephemeralVisionSlots.length = 0;
   }
@@ -947,6 +960,9 @@ export async function installToolCalling(copilot, options = {}) {
       visionForwarding,
     });
 
+    const committedTxIds = loop.observations
+      .filter((obs) => obs.ok === true && obs.committedTxId)
+      .map((obs) => String(obs.committedTxId));
     if (loop.error === 'E_MAX_STEPS') {
       throw Object.assign(
         new Error('Vòng lặp công cụ AI đã chạm giới hạn số bước tối đa mà chưa có câu trả lời hoàn chỉnh.'),
@@ -956,16 +972,14 @@ export async function installToolCalling(copilot, options = {}) {
           retryableSafe: false,
           toolCalls: loop.toolCalls,
           observations: loop.observations,
-          partialSideEffects: loop.observations.some((obs) => obs.ok === true && obs.committedTxId),
+          committedTxIds,
+          partialSideEffects: committedTxIds.length > 0 || loop.observations.some(o => o.ok && (o.data?.deleted || o.data?.cleared)),
         },
       );
     }
     const parsed = typeof copilot._parseLLMResponse === 'function'
       ? copilot._parseLLMResponse(loop.text)
       : { explanation: stripThinkingTags(loop.text), code: null };
-    const committedTxIds = loop.observations
-      .filter((obs) => obs.ok === true && obs.committedTxId)
-      .map((obs) => String(obs.committedTxId));
     const turnTrace = orchestrator
       ? orchestrator.finalizeTurnTrace({
           steps: loop.steps,

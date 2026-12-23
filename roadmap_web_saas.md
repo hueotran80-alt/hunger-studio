@@ -33,11 +33,13 @@
 - Bản vá ngày 14/12/2026 bổ sung kiểm tra hủy khi đóng gói, đọc và gửi video, khôi phục engine và cấm fallback. Mở Track 4 khi cả 4 job CI trên [PR #16](https://github.com/hueotran80-alt/hunger-studio/pull/16/checks) đều PASS trên commit chứa bản vá.
 
 ## Track 4 — External MCP Server, Agent Skills và trợ lý AI trong ứng dụng
-- **Quyết định của chủ dự án ngày 24/12/2026** — Tạm hoãn 4.11 (Generative 3D) để sau này tích hợp mô hình tự huấn luyện. Bỏ qua 4.11 trong lộ trình hiện tại, đi theo thứ tự 4.10C → 4.12 → 4.13.
+- **Quyết định của chủ dự án ngày 24/12/2026** — Tạm hoãn 4.11 (Generative 3D) để sau này tích hợp mô hình tự huấn luyện. Lộ trình hiện tại là 4.10C → 4.12A → 4.13.
+- **Kết thúc 4.12 tại 4.12A.** Giữ Local AI Companion tùy chọn, mặc định dùng Cloud. Theo [quyết định về phạm vi Track 4](docs/track4/ARCHITECTURE_AND_ROADMAP.md), bỏ 4.12B và 4.12C.
 - Theo [lộ trình Track 4, mục 3](docs/track4/ARCHITECTURE_AND_ROADMAP.md), hoàn thiện tính toàn vẹn hội thoại ở 4.3.1A1 trước khi chỉnh provider, SSE và cơ chế hủy. Agent đa phương thức dùng chung Command Registry với MCP.
 - Giữ từng đường thực thi cũ cho đến khi chức năng thay thế đã qua kiểm thử tương đương và không còn nơi gọi cũ. Cổng nghiệm thu MCP gốc chuyển sang 4.6.1.
 - Vá sạch `studio_mcp.py` (`AUD-AGT-01`..`07`, `09, 10, 13`) nối vào 1 Command Registry duy nhất + bổ sung đủ 12 mảng `.agents/skills/` chuẩn Progressive Disclosure (`AUD-AGT-14`).
 - **Cổng ra Track 4:** External Agent (Antigravity/Claude/Cursor) gọi thành công toàn bộ công cụ MCP đang bật trên cảnh thật. Với `studio_generate_3d`, kiểm tra cả hai transport trả đúng `E_DISABLED` trong thời gian hoãn 4.11.
+- **Chốt Track 4 tại [4.13](docs/track4/THESIS_DEMO.md).** Kiểm thử hồi quy ngoại tuyến chạy trong CI. Thử nghiệm tính phí chạy riêng khi có ngân sách được duyệt. Chuyển sang Track 5 sau khi PR 4.13 và CI trên `main` đều đạt.
 
 ## Track 5 — Pro UI chuẩn Blender/Maya, Cá nhân hóa, Add-ons SDK & Mở Billing GA
 - Di trú dần UI shell sang **React + TypeScript + Zustand + Radix UI + Dockview** (xóa sạch `AUD-UI-01`..`14`, inline CSS, Vanilla monoliths `AUD-HYG-07`).

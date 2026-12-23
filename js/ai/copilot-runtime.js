@@ -441,6 +441,18 @@ function captureDescriptor(object) {
   };
 }
 
+// Live commands swap resource references. Serializing a material here would
+// encode every texture again for each mesh, even for a shared material.
+function sameDescriptor(a, b) {
+  return a.geometry === b.geometry && sameData(a.material, b.material)
+    && a.position.equals(b.position) && a.quaternion.equals(b.quaternion) && a.scale.equals(b.scale)
+    && a.name === b.name && a.visible === b.visible && a.castShadow === b.castShadow
+    && a.receiveShadow === b.receiveShadow && a.renderOrder === b.renderOrder
+    && a.frustumCulled === b.frustumCulled && sameData(a.userData, b.userData)
+    && a.animations.length === b.animations.length
+    && a.animations.every((clip, i) => sameData(clip.toJSON(), b.animations[i].toJSON()));
+}
+
 function cloneDescriptor(descriptor) {
   return {
     ...descriptor,
@@ -936,7 +948,7 @@ async function dispatchLiveCommands(commands, context, objects) {
         }
         for (const { object, before } of targets) {
           const after = captureDescriptor(object);
-          if (JSON.stringify(before) === JSON.stringify(after)) continue;
+          if (sameDescriptor(before, after)) continue;
           const commandRecord = new CopilotObjectCommand(object, before, after, object.parent, object.parent);
           if (!applied) {
             commandRecord.undo();
