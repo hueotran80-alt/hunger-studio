@@ -69,6 +69,82 @@ function collectMaterialAndGeoRefs(root) {
   return { geos, mats };
 }
 
+// Mirror the descriptor written by applyDescriptor. Keep resource references, not
+// image/vertex buffers. Compare plain metadata by value, including nested arrays.
+function sameData(a, b, seen = new WeakMap()) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (seen.has(a)) return seen.get(a) === b;
+  seen.set(a, b);
+  if (ArrayBuffer.isView(a)) return a.constructor === b.constructor && a.length === b.length
+    && a.every((v, i) => Object.is(v, b[i]));
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (!Array.isArray(a) && ![Object.prototype, null].includes(Object.getPrototypeOf(a))) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length
+    && keys.every(k => Object.hasOwn(b, k) && sameData(a[k], b[k], seen));
+}
+
+function materialState(mat) {
+  if (!mat) return null;
+  // Enumerate the actual material, including physical/custom properties. Calling
+  // Material.toJSON() here would also encode the source images of texture maps.
+  const state = {};
+  for (const [key, value] of Object.entries(mat)) {
+    if (key === '_listeners' || key === 'version') continue;
+    state[key] = value?.isColor || value?.isVector2 || value?.isVector3 || value?.isVector4
+      || value?.isMatrix3 || value?.isMatrix4 || value?.isEuler ? value.toArray() : value;
+  }
+  return state;
+}
+
+function watchedState(obj) {
+  const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+  return {
+    parent: obj.parent, children: obj.children.slice(), name: obj.name,
+    position: obj.position.toArray(), quaternion: obj.quaternion.toArray(), scale: obj.scale.toArray(),
+    visible: obj.visible, castShadow: obj.castShadow, receiveShadow: obj.receiveShadow,
+    renderOrder: obj.renderOrder, frustumCulled: obj.frustumCulled,
+    geometry: obj.geometry, userData: obj.userData,
+    animations: obj.animations.map(clip => clip.toJSON()),
+    material: obj.material, properties: mats.map(materialState),
+  };
+}
+
+function createDslUndoDriftChecker(transaction, rootContainer) {
+  const objects = new Map();
+  const textures = new Map();
+  const unsafe = () => ({ drifted: true, reason: 'unverifiable_command' });
+  const remember = obj => {
+    if (!objects.has(obj)) objects.set(obj, cloneData(watchedState(obj)));
+  };
+  try {
+    for (const cmd of transaction.commands || [transaction]) {
+      if (cmd instanceof CopilotAddObjectCommand) cmd.object.traverse(remember);
+      else if (cmd instanceof CopilotObjectCommand) remember(cmd.object);
+      else if (cmd instanceof CopilotTextureCommand) textures.set(cmd.texture, captureTextureState(cmd.texture));
+      else return unsafe;
+    }
+  } catch { return unsafe; }
+  if (!objects.size && !textures.size) return unsafe;
+  return () => {
+    try {
+      for (const [obj, saved] of objects) {
+        if (!isAttachedToSceneRoot(obj, rootContainer) || !sameData(saved, watchedState(obj))) {
+          return { drifted: true, reason: 'object_changed' };
+        }
+      }
+      for (const [texture, saved] of textures) {
+        if (TEXTURE_STATE_KEYS.some(k => saved[k]?.isVector2
+          ? !saved[k].equals(texture[k]) : !Object.is(saved[k], texture[k]))) {
+          return { drifted: true, reason: 'texture_changed' };
+        }
+      }
+      return { drifted: false };
+    } catch { return unsafe(); }
+  };
+}
+
 function runtimeError(code, message) {
   return Object.assign(new Error(message), { code });
 }
@@ -1270,6 +1346,7 @@ export class CopilotRuntime {
     let worker;
     let timer;
     let transaction = null;
+    let dslUndoDriftChecker = null;
     const assets = new Map();
     let beforeSelection = [];
     let beforeSelectedObjs = [];
@@ -1623,6 +1700,9 @@ export class CopilotRuntime {
         transaction = sm.endBatch();
         batchOpen = false;
         txOwnerActive = false;
+        if (selfCorrectionMode && transaction) {
+          dslUndoDriftChecker = createDslUndoDriftChecker(transaction, sm.rootContainer);
+        }
       } catch (error) {
         if (batchOpen) {
           txOwnerActive = false;
@@ -1709,6 +1789,8 @@ export class CopilotRuntime {
         newObjects,
         commandResults,
         hasAnimations,
+        transaction: transaction || null,
+        checkUndoDrift: dslUndoDriftChecker,
         resume() {
           animationReady = true;
           if (latestAnimation && !session.stopped) worker.onmessage?.({ data: { kind: 'animation', nodes: latestAnimation } });

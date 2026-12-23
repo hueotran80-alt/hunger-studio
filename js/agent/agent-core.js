@@ -1691,9 +1691,21 @@ export class TxManager {
     tx.changes = { empty: !committed, modified: committed ? edits.length : 0 };
     this._record(tx);
     if (committed) {
+      const checkUndoConflict = () => {
+        for (const { object, before, after } of edits) {
+          if (!object?.parent) return { conflict: true, reason: 'object_detached' };
+          for (let axis = 0; axis < 3; axis += 1) {
+            if (before[axis] !== after[axis] && object.position.getComponent(axis) !== after[axis]) {
+              return { conflict: true, reason: `axis_${axis}_modified` };
+            }
+          }
+        }
+        return { conflict: false, reason: null };
+      };
       this._origExecute({
         description: 'Agent: ' + tx.label, isAgentCommand: true, txId: tx.txId,
         bytes: 128 * edits.length,
+        checkUndoConflict,
         execute: () => replay('before', 'after'),
         undo: () => replay('after', 'before'),
       });
@@ -1773,6 +1785,9 @@ export class TxManager {
     const top = sm.undoStack.at(-1);
     if (expectedTxId !== undefined && (!top?.isAgentCommand || top.txId !== expectedTxId)) {
       throw new AgentError('E_HISTORY_DRIFT', 'The next undo command no longer belongs to this turn.', '', 'undo');
+    }
+    if (expectedTxId !== undefined && top.checkUndoConflict?.().conflict) {
+      throw new AgentError('E_HISTORY_DRIFT', 'A corrected coordinate has changed since commit.', '', 'undo');
     }
     const desc = top?.description || null;
     this._origUndo();

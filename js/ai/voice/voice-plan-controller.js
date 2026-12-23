@@ -85,11 +85,22 @@ export class VoicePlanController extends VoiceApprovalGate {
     });
   }
 
+  _runPostPlanVerificationOnce(plan, status) {
+    if (!plan || plan._verifiedOnce || (status !== 'COMPLETED' && status !== 'PARTIAL')) return null;
+    plan._verifiedOnce = true;
+    try { return this._measureScene(); } catch { return null; }
+  }
+
+  _canSendVerificationContext(sessionId) {
+    return Boolean(this._isCurrentSession(sessionId) && this.isActive && this._credentialCurrent() && this._client?.isReady);
+  }
+
   _handlePlanExpired(plan) {
-    this._keepCommittedPrefix(plan);
+    const partial = this._keepCommittedPrefix(plan);
     this._revokeSession(this._activeSessionId);
     this._preview.clear();
     this._execPauseState = null;
+    if (partial?.status === 'PARTIAL') this._runPostPlanVerificationOnce(plan, 'PARTIAL');
     if (this.isActive) this._setPhase(this._muted ? 'muted' : 'listening');
     this._onTranscriptEntry?.({ role: 'assistant', text: 'Yêu cầu xác nhận đã hết thời hạn và tự hủy.' });
   }
@@ -149,6 +160,7 @@ export class VoicePlanController extends VoiceApprovalGate {
     this._planManager.clearPlan(outcome.status);
     this._preview.clear();
     if (outcome.status === 'COMPLETED' || outcome.status === 'PARTIAL') this._stats.plansExecuted += 1;
+    const verification = this._runPostPlanVerificationOnce(plan, outcome.status);
     this._syncSceneContextIfChanged(sessionId);
     this._setPhase(this._muted ? 'muted' : 'listening');
     const okCount = outcome.observations.filter((o) => o.ok).length;
@@ -157,8 +169,11 @@ export class VoicePlanController extends VoiceApprovalGate {
       ? `Đã hoàn thành ${okCount}/${total} bước.`
       : (outcome.status === 'PARTIAL' ? `Hoàn thành một phần (${okCount}/${total} bước).` : `Kế hoạch không thể thực thi (${outcome.code || outcome.status}).`);
     this._onTranscriptEntry?.({ role: 'assistant', text: msg });
-    this._client?.sendClientContextText?.(`Executed voice plan (${outcome.status}, ${okCount}/${total} succeeded, committedTxIds=${(outcome.committedTxIds || []).length}). Report result concisely.`, { turnComplete: false });
-    return { ok: outcome.status === 'COMPLETED', ...outcome };
+    if (this._canSendVerificationContext(sessionId)) {
+      const verifyNote = verification?.modelContextLine ? ` ${verification.modelContextLine}` : '';
+      this._client?.sendClientContextText?.(`Executed voice plan (${outcome.status}, ${okCount}/${total} succeeded, committedTxIds=${(outcome.committedTxIds || []).length}).${verifyNote} Report result concisely.`, { turnComplete: false });
+    }
+    return { ok: outcome.status === 'COMPLETED', ...outcome, ...(verification ? { verification } : {}) };
   }
 
   revisePendingPlan({ note = '' } = {}) {
@@ -184,14 +199,20 @@ export class VoicePlanController extends VoiceApprovalGate {
     if (!plan) return false;
     if (plan.state === 'EXECUTING') return this.stopTurn();
     if (plan.state === 'AWAITING_DESTRUCTIVE_APPROVAL' && this._execPauseState) {
+      const sessionId = this._activeSessionId;
       const partial = this._keepCommittedPrefix(plan);
       this._abortActivePlan(partial?.status || 'CANCELLED', false, reason);
+      const verification = partial?.status === 'PARTIAL' ? this._runPostPlanVerificationOnce(plan, 'PARTIAL') : null;
+      if (verification) this._notify();
       const summaryMsg = partial?.status === 'PARTIAL'
         ? `Đã từ chối thao tác phá hủy; giữ ${partial.okCount}/${partial.total} bước trước đó và bỏ qua các bước còn lại.`
         : 'Đã hủy thao tác phá hủy.';
       this._onTranscriptEntry?.({ role: 'assistant', text: summaryMsg });
-      this._client?.sendClientContextText?.(`Destructive step rejected (${partial?.status || 'CANCELLED'}, committed=${partial?.committedTxIds?.length || 0}). Remaining dependent steps skipped.`, { turnComplete: false });
-      return partial || { ok: false, status: 'CANCELLED' };
+      if (this._canSendVerificationContext(sessionId)) {
+        const verifyNote = verification?.modelContextLine ? ` ${verification.modelContextLine}` : '';
+        this._client?.sendClientContextText?.(`Destructive step rejected (${partial?.status || 'CANCELLED'}, committed=${partial?.committedTxIds?.length || 0}). Remaining dependent steps skipped.${verifyNote}`, { turnComplete: false });
+      }
+      return partial ? { ...partial, ...(verification ? { verification } : {}) } : { ok: false, status: 'CANCELLED' };
     }
     this._abortActivePlan('CANCELLED', true, reason);
     return true;

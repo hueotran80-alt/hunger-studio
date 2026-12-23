@@ -329,6 +329,18 @@ async function runBrowserMode(mode, rootDir, tls) {
     assert.equal(committed.y, 1, `${mode}: box must sit at y=1`);
     assert.equal(committed.previewVis, false, `${mode}: preview must clear after commit`);
     assert.equal(committed.undoHidden, false, `${mode}: Undo chip must appear after real commit`);
+    // Track 4.10C: the existing execution summary carries one check. A manual
+    // check must not start another model turn, transmit an image or push Undo.
+    const executionReports = () => mockWs.wire.filter(m => JSON.stringify(m.clientContent || {}).includes('Executed voice plan'));
+    await waitFor(() => executionReports().length, 'voice execution summary');
+    assert.equal(JSON.stringify(executionReports()).match(/Read-only check/g)?.length, 1);
+    const beforeCheck = mockWs.wire.length;
+    const undoDepth = await browser.evalAsync('window.sceneManager.undoStack.length');
+    await cdpTrustedClick(browser, '#copilot-lv-verify');
+    await browser.evalAsync('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+    assert.equal(await browser.evalAsync("document.querySelector('#copilot-lv-verify-pill').hidden"), false);
+    assert.equal(await browser.evalAsync('window.sceneManager.undoStack.length'), undoDepth);
+    assert.ok(!mockWs.wire.slice(beforeCheck).some(m => m.clientContent || m.realtimeInput?.video), 'Local check sent context or video');
     await saveShot(browser, 'track48b_06_completed.png');
 
     // 6. Stage scene_clear (UI-only destructive!) -> verify untrusted .click() AND voice BOTH rejected!
