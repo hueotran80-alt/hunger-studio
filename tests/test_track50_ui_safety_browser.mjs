@@ -94,8 +94,14 @@ async function safety() {
   await check('menu synthetic',"!q('#menu-file.open')");
   await check('clean boot', '!ps.dirty && !unload()');
   await check('tabs VI','q("#workspace-tabs").scrollWidth<=q("#workspace-tabs").clientWidth');
-  // Three resets frame statistics. Inspect the actual canvas center, excluding
-  // surrounding panels, overlays and the corner navigation gizmo.
+  // Three resets frame statistics. Wait for the post-captureStill frame to finish
+  // presenting on WebGPU/SwiftShader, then inspect the canvas center.
+  await ev(`(async()=>{
+    engine.requestRender?.();
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    await engine.renderer.backend?.device?.queue?.onSubmittedWorkDone?.();
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+  })()`);
   const clip=await ev(`(()=>{const r=engine.renderer.domElement.getBoundingClientRect();
     return {x:r.x+r.width*.3,y:r.y+r.height*.25,width:r.width*.4,height:r.height*.5,scale:1}})()`);
   const {data}=await b.call('Page.captureScreenshot',{format:'png',clip});
