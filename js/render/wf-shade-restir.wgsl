@@ -547,9 +547,11 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (decoupledSvgf && (flags & SVGF_NEED_TSPEC) != 0u) {
     svSetEffTspec(svBase, accumHitDist);
   }
+  // A curved pane must keep one history representation across viewing angles.
+  let smoothTransmission = trans > 0.5 && rough <= 0.055;
   let isDeltaForAov = select(
     (trans >= 0.5 && rough < 0.15) || (metal > 0.85 && rough < 0.12),
-    (trans > 0.5 && rough <= 0.055),
+    smoothTransmission,
     decoupledSvgf
   );
   if (!aovDone && (!isDeltaForAov || isVolPrimaryAov || bounce >= maxBounces)) {
@@ -707,7 +709,7 @@ fn wfShadeMain(@builtin(global_invocation_id) gid: vec3<u32>) {
     wfPool[8u * C + slotIdx * 4u + 3u].y = 0.0;
     if (decoupledSvgf && isPrimaryHit) {
       svSetAlpha(svBase, 1.0);
-      if (trans > 0.5 && rough <= 0.055) {
+      if (smoothTransmission) {
         nextSvgLobeBits = SVGF_LOBE_CLEAN;
       } else {
         nextSvgLobeBits = SVGF_LOBE_SPECULAR | SVGF_NEED_TSPEC;
@@ -2332,6 +2334,15 @@ fn wfAccumGbufMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sg1 = textureLoad(srcGbuf1Tex, coord, 0);
   let sg2 = textureLoad(srcGbuf2Tex, coord, 0);
   let ssa = textureLoad(srcSpecAlbTex, coord, 0);
+  // Multiple materials in a pixel: retain the sampled coverage instead
+  // of demodulating their combined radiance by the first material.
+  if (isDecoupled && (sg2.w == -4.0 || (sg2.w >= 0.0 && abs(curMatId - sg2.w) >= 0.5))) {
+    textureStore(dstGbuf0Tex, coord, sg0);
+    textureStore(dstGbuf1Tex, coord, sg1);
+    textureStore(dstGbuf2Tex, coord, vec4<f32>(sg2.xyz, -4.0));
+    textureStore(dstSpecAlbTex, coord, ssa);
+    return;
+  }
   if (sg1.w < 0.0 || sg2.w < -0.5) {
     textureStore(dstGbuf0Tex, coord, vec4<f32>(curDiffAlb, curZ));
     textureStore(dstGbuf1Tex, coord, vec4<f32>(curN, curRough));

@@ -15,7 +15,7 @@
  */
 
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
-import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
 
 // Chiều cao "thật" quy ước (mét) dùng auto-scale: asset được normalize về
 // chiều cao này khi `height` không chỉ định rõ.

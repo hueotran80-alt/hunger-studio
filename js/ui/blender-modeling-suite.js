@@ -463,6 +463,21 @@ export class BlenderModelingSuite {
     }
 
     const mesh = new THREE.Mesh(geom, mat);
+    const baseNames = {
+      cube: 'Cube', plane: 'Plane', grid: 'Grid', circle: 'Circle',
+      uv_sphere: 'UV Sphere', ico_sphere: 'Ico Sphere', cylinder: 'Cylinder',
+      cone: 'Cone', torus: 'Torus', capsule: 'Capsule', pipe: 'Pipe', monkey: 'Suzanne',
+    };
+    const baseName = baseNames[type] || 'Mesh';
+    const existingNames = new Set();
+    this.sceneManager?.traverseObjects?.((o) => { if (o?.name) existingNames.add(o.name); });
+    let meshName = baseName;
+    if (existingNames.has(meshName)) {
+      let n = 1;
+      while (existingNames.has(`${baseName}.${String(n).padStart(3, '0')}`)) n++;
+      meshName = `${baseName}.${String(n).padStart(3, '0')}`;
+    }
+    mesh.name = meshName;
     mesh.position.set(params.x, params.y, params.z);
     mesh.rotation.set(
       (params.rx || 0) * DEG2RAD,
@@ -3258,9 +3273,7 @@ export class BlenderModelingSuite {
     // Sync Left Toolbar & Viewport Header when switching between Object / Edit / Sculpt mode
     const updateModeUI = (mode) => {
       const isEdit = mode === 'edit' || !!this.editMode?.isActive;
-      const objGroup = document.getElementById('toolbar-group-object');
       const editGroup = document.getElementById('toolbar-group-edit');
-      if (objGroup) objGroup.style.display = isEdit ? 'none' : 'flex';
       if (editGroup) editGroup.style.display = isEdit ? 'flex' : 'none';
 
       const vpObjBtn = document.getElementById('btn-vp-object');
@@ -3377,13 +3390,13 @@ export class BlenderModelingSuite {
     // - Alt + Z: Toggle X-Ray
     // - F9: Toggle Adjust Last Operation panel
     window.addEventListener('keydown', (e) => {
-      if (shouldBlockViewportShortcut()) return;
+      if (e.defaultPrevented || e.isComposing || shouldBlockViewportShortcut()) return;
       const key = e.key.toLowerCase();
 
-      if (key === 'c' && e.shiftKey && !e.ctrlKey) {
+      if (key === 'c' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !window.sculptMode?.isActive) {
         e.preventDefault();
         this.setCursorPosition(0, 0, 0);
-      } else if (key === 'n' && e.shiftKey) {
+      } else if (key === 'n' && e.shiftKey && !e.altKey && !e.metaKey) {
         // Shift+N = Recalculate Normals Outside, Shift+Ctrl+N = Inside
         e.preventDefault();
         this.recalculateSelectedNormals(e.ctrlKey);
@@ -3398,8 +3411,7 @@ export class BlenderModelingSuite {
         if (this.lastOpPanel) {
           if (this.lastOpPanel.style.display === 'none') {
             this.lastOpPanel.style.display = 'block';
-            this.lastOpCollapsed = false;
-            this.lastOpPanel.querySelector('#b-op-header-toggle')?.click();
+            if (this.lastOpCollapsed) this.lastOpPanel.querySelector('#b-op-header-toggle')?.click();
           } else {
             this.lastOpPanel.querySelector('#b-op-header-toggle')?.click();
           }

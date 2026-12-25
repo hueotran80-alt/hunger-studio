@@ -230,13 +230,13 @@
         },
       },
       {
-        name: 'MocapUI có bộ chọn engine + ô Foot-Lock và truyền đúng option',
+        name: 'MocapUI dùng WASM cục bộ + ô Foot-Lock và truyền đúng option',
         async run(win) {
           const modeEl = win.document.getElementById('mocap-engine-mode');
           const lockEl = win.document.getElementById('mocap-foot-lock');
           if (!modeEl) throw new Error('thiếu #mocap-engine-mode');
           if (!lockEl) throw new Error('thiếu #mocap-foot-lock');
-          if (modeEl.value !== 'browser') throw new Error(`engine mặc định là ${modeEl.value}`);
+          if (!modeEl.readOnly || !modeEl.value.includes('WASM')) throw new Error(`engine mặc định là ${modeEl.value}`);
           if (!lockEl.checked) throw new Error('foot-lock mặc định tắt');
           const opts = win.mocapUI._getRetargetOptionsFromUI();
           if (opts.footLock !== true) throw new Error('retarget không nhận footLock');

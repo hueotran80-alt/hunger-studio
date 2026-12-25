@@ -15,15 +15,15 @@ import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUnifo
 import { TransformCommand, MultiTransformCommand, RemoveObjectsCommand } from './scene-manager.js';
 import { applyCameraProjectionForAspect } from './camera-manager.js';
 import { dataBlockRegistry } from './data-blocks.js';
-import { PoseChangeCommand, EditArmatureCommand } from '../animation/rig-system.js';
+import { PoseChangeCommand, EditArmatureCommand } from '../animation/rig-commands.js';
 import { isInteractiveTarget, shouldBlockViewportShortcut } from './interaction-guard.js';
 import { RasterRenderer } from '../render/raster-renderer.js';
 import { resolveEditableMesh, resolveRigTarget, syncViewportModeOptions } from './mode-resolver.js';
-import { initMeshKernel } from './mesh-kernel-bridge.js';
 import { LODManager } from './lod-manager.js';
+import { OrbitShadows } from './orbit-shadows.js';
 import { ViewportGovernor } from './viewport-governor.js';
 import { InstancingSystem } from './instancing-system.js';
-import { collectVRMRoots, updateVRMRuntime, setVRMNodeMaterialClass } from '../animation/vrm-adapter.js';
+import { collectVRMRoots, updateVRMRuntime } from '../animation/vrm-runtime.js';
 import { installBVHRaycast } from './bvh-accelerator.js';
 installBVHRaycast();
 
@@ -107,7 +107,10 @@ export class Engine {
     // Animation / Render loop (smart on-demand + capped 60 FPS active budget)
     this.isRunning = false;
     this.maxFPS = Number.isFinite(options.maxFPS) ? Math.max(0, options.maxFPS) : 60;
+    this._continuousFrame = false;
     this._lastRenderTime = 0;
+    this._gpuInFlight = 0;
+    this._orbitShadows = new OrbitShadows();
     this.animationFrameId = null;
     this.renderCallbacks = new Set();
     this._renderCallbackMeta = new Map();
@@ -131,6 +134,18 @@ export class Engine {
     this._boundOnKeyDown = this._onKeyDown.bind(this);
     this._boundOnResize = this.onResize.bind(this);
     this._boundOnWindowBlur = this._onWindowBlur.bind(this);
+    this._viewportPointers = new Map();
+    this._trackPointer = event => {
+      this._viewportPointers.set(event.pointerId, event.pointerType);
+    };
+    this._finishPointer = event => {
+      if (!this._viewportPointers.delete(event.pointerId)) return;
+      if (event.type === 'pointercancel' || event.target !== this.domElement) {
+        this.isPointerDown = false;
+        this._pointerDownOnGizmo = false;
+        if (this.transformControls?.dragging) this.transformControls.pointerUp(null);
+      }
+    };
     this.resizeObserver = null;
 
     // Initialize engine
@@ -155,9 +170,8 @@ export class Engine {
     // Rust WASM Auto-LOD, Fast Orbit Governor & GPU Instancing / Foliage Scatter
     this.lodManager = new LODManager({ engine: this });
     this.viewportGovernor = new ViewportGovernor({ engine: this });
-    this.viewportGovernor.attach();
+
     this.instancingSystem = new InstancingSystem({ engine: this, lodManager: this.lodManager });
-    initMeshKernel().catch(() => {});
 
     this.start();
   }
@@ -178,7 +192,7 @@ export class Engine {
 
     this.camera = new THREE.PerspectiveCamera(this.options.fov, aspect, this.options.near, this.options.far);
     // Blender-like default isometric-style perspective angle
-    this.camera.position.set(7, 5, 8);
+    this.camera.position.set(8, 5, 7);
     this.camera.lookAt(0, 0, 0);
     this.perspectiveCamera = this.camera;
     const orthoNear = -Math.max(200, (this.options.far || 2000) * 0.5);
@@ -453,6 +467,7 @@ export class Engine {
   }
 
   markShadowDirty() {
+    this._orbitShadows?.invalidate();
     if (this.renderer?.shadowMap) {
       this.renderer.shadowMap.needsUpdate = true;
     }
@@ -645,13 +660,27 @@ export class Engine {
     this._rendererReady = !this.renderer.isWebGPURenderer;
     this.rendererReadyPromise = (async () => {
       try {
-        const vrmNodes = await import('@pixiv/three-vrm/nodes').catch(() => null);
-        if (vrmNodes?.MToonNodeMaterial) setVRMNodeMaterialClass(vrmNodes.MToonNodeMaterial);
-        if (typeof this.renderer.init === 'function') {
-          await this.renderer.init();
+        // VRM node material is registered lazily on first GLTF/VRM load.
+        await this.renderer.init?.();
+        // The environment is needed for the first frame. Avoid waiting behind
+        // optional editor panels while still yielding to pending input.
+        await globalThis.scheduler?.yield?.();
+        try { await this.environmentStudio?.onRendererReady?.(); }
+        catch (error) { console.warn('[Engine] Environment unavailable', error); }
+        // Three splits async pipeline compilation across tasks. Precompile both the
+        // main scene and the corner ViewHelper so the first real frame stays under budget.
+        if (this.renderer.backend?.isWebGPUBackend && this.renderer.compileAsync) {
+          try {
+            await globalThis.scheduler?.yield?.();
+            await this.renderer.compileAsync(this.scene, this.camera);
+            if (this.viewHelper && this._viewHelperOrthoCam) {
+              await globalThis.scheduler?.yield?.();
+              await this.renderer.compileAsync(this.viewHelper, this._viewHelperOrthoCam);
+            }
+          }
+          catch (error) { console.warn('[Engine] Falling back to on-demand compilation', error); }
         }
         this._rendererReady = true;
-        this.environmentStudio?.onRendererReady?.();
         this.requestRender();
       } catch (err) {
         console.error('[Engine] WebGPURenderer.init() failed:', err);
@@ -671,6 +700,7 @@ export class Engine {
     // High-fidelity raster renderer pipeline
     try {
       this.rasterRenderer = new RasterRenderer({
+        engine: this,
         renderer: this.renderer,
         scene: this.scene,
         camera: this.camera,
@@ -1247,6 +1277,9 @@ export class Engine {
     this.domElement.addEventListener('wheel', (e) => this._syncPaneUnderCursor(e, true), { capture: true, passive: true });
     this.domElement.addEventListener('pointermove', (e) => this._syncPaneUnderCursor(e, false), true);
 
+    this.domElement.addEventListener('pointerdown', this._trackPointer, true);
+    window.addEventListener('pointerup', this._finishPointer, true);
+    window.addEventListener('pointercancel', this._finishPointer, true);
     this.domElement.addEventListener('pointerdown', this._boundOnPointerDown);
     this.domElement.addEventListener('pointermove', this._boundOnPointerMove);
     this.domElement.addEventListener('pointerup', this._boundOnPointerUp);
@@ -1272,9 +1305,16 @@ export class Engine {
     window.addEventListener('blender:mode-changed', requestShadowRedraw);
     window.addEventListener('blender:objectTransformed', requestShadowRedraw);
 
-    // ResizeObserver for reliable container size tracking
+    // ResizeObserver for reliable container size tracking (rAF-coalesced to avoid observer loops)
     if (window.ResizeObserver) {
-      this.resizeObserver = new ResizeObserver(() => this.onResize());
+      this._resizeRafId = 0;
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this._resizeRafId) return;
+        this._resizeRafId = requestAnimationFrame(() => {
+          this._resizeRafId = 0;
+          this.onResize();
+        });
+      });
       this.resizeObserver.observe(this.container);
     }
   }
@@ -1286,11 +1326,13 @@ export class Engine {
   _onWindowBlur() {
     this.isPointerDown = false;
     this._pointerDownOnGizmo = false;
-    try {
-      if (this.domElement && typeof PointerEvent !== 'undefined') {
-        this.domElement.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, cancelable: true }));
-      }
-    } catch (_) {}
+    // OrbitControls releases capture by ID. Cancelling an invented ID throws
+    // on idle blur and leaves the actual gesture alive on the next focus.
+    for (const [pointerId, pointerType] of this._viewportPointers) {
+      this.domElement.dispatchEvent(new PointerEvent('pointercancel', {
+        bubbles: true, pointerId, pointerType,
+      }));
+    }
     if (this.controls) {
       const wasEnabled = this.controls.enabled;
       this.controls.enabled = false;
@@ -1474,7 +1516,7 @@ export class Engine {
   // ==========================================
 
   _onKeyDown(event) {
-    if (shouldBlockViewportShortcut()) return;
+    if (event.defaultPrevented || event.isComposing || shouldBlockViewportShortcut()) return;
     if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) {
       this.requestRender();
     }
@@ -1571,20 +1613,26 @@ export class Engine {
         return;
       }
     }
-    if (key === 'g' && plainKey) {
-      event.preventDefault();
-      this.setTransformMode('translate');
-      return;
-    }
-    if (key === 'r' && plainKey) {
-      event.preventDefault();
-      this.setTransformMode('rotate');
-      return;
-    }
-    if (key === 's' && plainKey) {
-      event.preventDefault();
-      this.setTransformMode('scale');
-      return;
+    // When ModalTransformManager (app.js) is present, it is the single owner of plain G/R/S
+    // so engine.js never calls preventDefault() ahead of Blender modal Grab/Rotate/Scale.
+    const hasModalTransformOwner = typeof window !== 'undefined' && Boolean(window.modalTransformManager);
+    const inPaintBrushMode = typeof window !== 'undefined' && Boolean(window.paintMode?.isActive || window.rigSystem?.isWeightPaintMode);
+    if (!hasModalTransformOwner && !inPaintBrushMode) {
+      if (key === 'g' && plainKey) {
+        event.preventDefault();
+        this.setTransformMode('translate');
+        return;
+      }
+      if (key === 'r' && plainKey) {
+        event.preventDefault();
+        this.setTransformMode('rotate');
+        return;
+      }
+      if (key === 's' && plainKey) {
+        event.preventDefault();
+        this.setTransformMode('scale');
+        return;
+      }
     }
 
     // Shift + D: Duplicate Active Selection
@@ -1880,18 +1928,24 @@ export class Engine {
    * Toggles between Object Mode and Edit Mode
    */
   toggleEditMode() {
-    if (!this.editMode) return;
+    if (!this.editMode || this.editMode.cancelPendingEntry?.()) return;
     const rigSystem = typeof window !== 'undefined' ? window.rigSystem : null;
 
-    // Leave Sculpt, Paint, or Weight Paint modes before toggling Edit Mode
+    // Leave Sculpt, Paint, or Weight Paint back to Object Mode on Tab (matching Blender)
     if (typeof window !== 'undefined' && window.sculptMode?.isActive) {
       window.sculptMode.exit();
+      syncViewportModeOptions(this.sceneManager?.getActiveObject?.(), this.sceneManager, rigSystem);
+      return;
     }
     if (typeof window !== 'undefined' && window.paintMode?.isActive) {
       window.paintMode.exit();
+      syncViewportModeOptions(this.sceneManager?.getActiveObject?.(), this.sceneManager, rigSystem);
+      return;
     }
     if (rigSystem?.isWeightPaintMode) {
       rigSystem.disableWeightPaintMode();
+      syncViewportModeOptions(this.sceneManager?.getActiveObject?.(), this.sceneManager, rigSystem);
+      return;
     }
 
     if (this.editMode.isActive) {
@@ -1912,6 +1966,8 @@ export class Engine {
     const active = this.sceneManager ? this.sceneManager.getActiveObject() : null;
     const mesh = resolveEditableMesh(active, this.sceneManager);
     if (mesh) {
+      const pending = this.editMode.prepareEntry?.(mesh);
+      if (pending) return pending.then(ready => ready && this.editMode.enter(mesh));
       this.editMode.enter(mesh);
       syncViewportModeOptions(active, this.sceneManager, rigSystem);
       return;
@@ -2212,6 +2268,7 @@ export class Engine {
   }
 
   stop() {
+    this._continuousFrame = false;
     this.isRunning = false;
     if (this.animationFrameId !== null) {
       cancelAnimationFrame(this.animationFrameId);
@@ -2235,6 +2292,8 @@ export class Engine {
       return;
     }
     this._needsRender = true;
+    // Renderer initialization requests the first draw when it completes.
+    if (this.renderer.isWebGPURenderer && !this._rendererReady) return;
     if (!this.isRunning || typeof requestAnimationFrame !== 'function') {
       this._render();
       return;
@@ -2257,6 +2316,14 @@ export class Engine {
     if (!this.isRunning) return;
     if (typeof document !== 'undefined' && document.hidden) return;
 
+    // Don't build a backlog of obsolete poses behind a busy WebGPU device.
+    // Keep the pending draw (including the final pointer-up), and leave
+    // immediate renders, capture and WebGL outside the interactive limit.
+    if (this._gpuInFlight >= 3) {
+      this.animationFrameId = requestAnimationFrame(this._boundTick);
+      return;
+    }
+
     const now = Number.isFinite(nowArg) ? nowArg : (typeof performance !== 'undefined' ? performance.now() : Date.now());
     const minInterval = this.maxFPS > 0 ? (1000 / this.maxFPS) - 1.5 : 0;
     const elapsed = now - this._lastRenderTime;
@@ -2270,8 +2337,25 @@ export class Engine {
     this._lastRenderTime = now;
     this._needsRender = false;
 
+    this.frameIntervalMs = this._continuousFrame && elapsed > 0 ? elapsed : 0;
+    if (this.frameIntervalMs) this.viewportGovernor?.recordFrame?.(this.frameIntervalMs / 1000);
     const movingBefore = this._sampleControlsMotion();
+    const submitStart = performance.now();
     this._render();
+    if (this.viewportGovernor) this.viewportGovernor._draws++;
+    const queue = this.renderer?.backend?.device?.queue;
+    if (queue?.onSubmittedWorkDone) {
+      const submitted = performance.now();
+      const governor = this.viewportGovernor;
+      const gesture = governor?.gesture;
+      const done = queue.onSubmittedWorkDone();
+      this._gpuInFlight++;
+      const depth = this._gpuInFlight;
+      done.then(() => {
+        this._gpuInFlight--;
+        governor?.recordQueue?.(gesture, submitted - submitStart, performance.now() - submitted, depth);
+      }, () => { this._gpuInFlight--; });
+    }
     const movingAfter = this._sampleControlsMotion();
 
     if (movingBefore || movingAfter) {
@@ -2280,7 +2364,8 @@ export class Engine {
       this._dampingGrace--;
     }
 
-    if (this._shouldContinueRendering()) {
+    this._continuousFrame = this.animationFrameId !== null || this._shouldContinueRendering();
+    if (this.animationFrameId === null && this._continuousFrame) {
       this.animationFrameId = requestAnimationFrame(this._boundTick);
     }
   }
@@ -2453,6 +2538,7 @@ export class Engine {
     const activeLodBias = this.viewportGovernor ? this.viewportGovernor.getEffectiveLodBias() : 1.0;
 
     if (!this._renderOverrideSize && this.areaManager && !this.areaManager.isSingleFullViewport()) {
+      this._orbitShadows?.invalidate();
       this._renderMultiAreas(delta, activeLodBias);
     } else {
       this.lodManager?.update?.(this.camera, activeLodBias);
@@ -2473,16 +2559,13 @@ export class Engine {
       this.renderer.setScissorTest(false);
       this.renderer.setViewport(0, 0, Math.max(1, cw), Math.max(1, ch));
       this.renderer.autoClear = false;
-      this.renderer.clear();
 
-      // Render 3D Scene
+      // RasterRenderer owns the clear for its scene pass.
       if (this.rasterRenderer) {
-        this.rasterRenderer.renderFrame({
-          scene: this.scene,
-          camera: this.camera,
-          delta,
-        });
+        this._orbitShadows.render(this, hasActiveSceneMotion, () =>
+          this.rasterRenderer.renderFrame({ scene: this.scene, camera: this.camera, delta }));
       } else {
+        this.renderer.clear();
         this.renderer.render(this.scene, this.camera);
       }
 
@@ -2512,13 +2595,13 @@ export class Engine {
 
     const renderElapsedSec = ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - renderT0) / 1000;
     this.lastRenderMs = renderElapsedSec * 1000;
-    this.viewportGovernor?.recordFrame?.(renderElapsedSec);
 
     if (this._afterRenderCallbacks?.size > 0) {
       this._afterRenderCallbacks.forEach((cb) => {
         try { cb(delta); } catch (_) {}
       });
     }
+    this.frameIntervalMs = 0;
     this._vrmUpdatedThisTick.clear();
   }
 
@@ -2563,7 +2646,7 @@ export class Engine {
     }
 
     this.renderer.clearDepth();
-    this.renderer.setViewport(vx + vw - dim, vy, dim, dim);
+    this.renderer.setViewport(vx + vw - dim, this.renderer.isWebGPURenderer ? vy + vh - dim : vy, dim, dim);
     this.renderer.render(vhObj, this._viewHelperOrthoCam);
   }
 
@@ -2594,7 +2677,9 @@ export class Engine {
         const vx = Math.max(0, Math.round(r.left - canvasRect.left));
         const vw = Math.max(1, Math.round(r.width));
         const vh = Math.max(1, Math.round(r.height));
-        const vy = Math.max(0, Math.round(canvasRect.bottom - r.bottom));
+        // Three's common renderer takes top-left coordinates, including its WebGL fallback.
+        const y = this.renderer.isWebGPURenderer ? r.top - canvasRect.top : canvasRect.bottom - r.bottom;
+        const vy = Math.max(0, Math.round(y));
 
         let renderCam = pane.camera;
         let camEntry = null;
@@ -2712,7 +2797,8 @@ export class Engine {
     if (options && (options.passive || typeof options.isActive === 'function')) {
       this._renderCallbackMeta.set(callback, options);
     }
-    this.requestRender();
+    const activeNow = !options?.passive && (typeof options?.isActive !== 'function' || Boolean(options.isActive()));
+    if (activeNow) this.requestRender();
     return () => {
       this.renderCallbacks.delete(callback);
       this._renderCallbackMeta.delete(callback);
@@ -2814,12 +2900,16 @@ export class Engine {
     }
 
     const pr = this._getViewportPixelRatio();
-    this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(pr);
-    if (this.rasterRenderer) {
-      this.rasterRenderer.setSize(width, height, pr);
+    const size = this.renderer.getSize?.(new THREE.Vector2());
+    const ratioChanged = this.renderer.getPixelRatio?.() !== pr;
+    const sizeChanged = size?.x !== width || size?.y !== height;
+    if (sizeChanged) this.renderer.setSize(width, height);
+    if (ratioChanged) this.renderer.setPixelRatio(pr);
+    if (sizeChanged || ratioChanged) this.rasterRenderer?.setSize(width, height, pr);
+    const isMultiArea = Boolean(this.areaManager && !this.areaManager.isSingleFullViewport());
+    if (sizeChanged || ratioChanged || isMultiArea || !this._rendererReady || !(this.lastRenderMs > 0)) {
+      this.requestRender();
     }
-    this.requestRender();
   }
 
   /**
@@ -2865,6 +2955,9 @@ export class Engine {
 
     // Remove event listeners
     if (this.domElement) {
+      this.domElement.removeEventListener('pointerdown', this._trackPointer, true);
+      window.removeEventListener('pointerup', this._finishPointer, true);
+      window.removeEventListener('pointercancel', this._finishPointer, true);
       this.domElement.removeEventListener('pointerdown', this._boundOnPointerDown);
       this.domElement.removeEventListener('pointermove', this._boundOnPointerMove);
       this.domElement.removeEventListener('pointerup', this._boundOnPointerUp);

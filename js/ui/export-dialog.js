@@ -159,7 +159,7 @@ export class ExportOptionsDialog {
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-label', 'Export glTF / GLB Options');
-    overlay.style.cssText = 'position:fixed;inset:0;background:var(--backdrop-scrim, rgba(10,12,16,0.68));z-index:9990;display:flex;align-items:center;justify-content:center;font-family:Inter,system-ui,sans-serif;';
+    overlay.style.cssText = 'position:fixed;inset:0;background:var(--backdrop-scrim, rgba(10,12,16,0.68));z-index:var(--z-modal, 10050);display:flex;align-items:center;justify-content:center;font-family:Inter,system-ui,sans-serif;';
     overlay.innerHTML = `
       <div style="width:460px;max-width:94vw;background:var(--surface-1, #23252b);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:8px;box-shadow:var(--shadow-modal, 0 20px 50px rgba(0,0,0,0.55));overflow:hidden;">
         <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:var(--surface-0, #1b1d22);border-bottom:1px solid var(--border-base, #323640);">

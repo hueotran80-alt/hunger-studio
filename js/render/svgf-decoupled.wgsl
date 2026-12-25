@@ -137,7 +137,7 @@ fn temporalMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sa = textureLoad(curSpecAlbTex, coord, 0);
 
   let hasSurf = (g1.w >= 0.0) && (g2.w >= -0.5);
-  let curCleanVal = clampFiniteRgb(cClean.rgb, 65000.0);
+  let curCleanVal = clampFiniteRgb(cClean.rgb + select(vec3<f32>(0.0), cDiff.rgb + cSpec.rgb, g2.w == -4.0), 65000.0);
   if (!hasSurf) {
     textureStore(outDiffTex, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     textureStore(outSpecTex, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
@@ -899,7 +899,50 @@ fn recombineMain(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hasSurf = (g1.w >= 0.0) && (g2.w >= -0.5);
   let diffAlb = max(g0.rgb, vec3<f32>(0.03));
   let specAlb = max(sa.rgb, vec3<f32>(0.03));
-  let surf = select(clean, diff * diffAlb + spec * specAlb + clean, hasSurf);
+  // Resolve residual glossy noise after reconstruction. A pixel-wide
+  // neighborhood may cross a silhouette, a reflection or a hard normal.
+  var reflected = spec * specAlb;
+  if (hasSurf && g1.w > 0.04 && g1.w < 0.16 && dot(reflected, reflected) > 0.0) {
+    var sum = reflected;
+    var weights = 1.0;
+    let center = lumaRec709(reflected);
+    var peak = 0.0;
+    var peers = 0u;
+    for (var y = -1; y <= 1; y++) {
+      for (var x = -1; x <= 1; x++) {
+        let q = coord + vec2<i32>(x, y);
+        if ((x == 0 && y == 0) || any(q < vec2<i32>(0)) || any(q >= vec2<i32>(i32(w), i32(h)))) { continue; }
+        let other = textureLoad(curGbuf2Tex, q, 0);
+        if (other.w != g2.w || abs(dot(other.xyz - g2.xyz, g1.xyz)) > 0.004 + abs(g0.w) * 0.035) { continue; }
+        let normal = textureLoad(curGbuf1Tex, q, 0);
+        if (abs(normal.w - g1.w) >= 0.02) { continue; }
+        let slope = normal.xyz - g1.xyz;
+        let lobe = g1.w * g1.w;
+        let nWeight = lobe * lobe / (lobe * lobe + dot(slope, slope));
+        let rgb = textureLoad(finalSpecTex, q, 0).rgb * max(textureLoad(curSpecAlbTex, q, 0).rgb, vec3<f32>(0.03));
+        let lum = lumaRec709(rgb);
+        if (dot(slope, slope) < 0.0025) {
+          peak = max(peak, lum);
+          peers += 1u;
+        }
+        let edge = abs(center-lum) / (0.01 + center + lum);
+        let weight = nWeight * (1.0 - smoothstep(0.22, 0.60, edge)) / f32(x*x + y*y);
+        sum += weight * rgb;
+        weights += weight;
+      }
+    }
+    reflected = mix(sum / weights, reflected, smoothstep(0.08, 0.16, g1.w));
+    // Keep connected highlights and geometric edges. Limit only an isolated
+    // glossy impulse far above every compatible neighbor in scene-linear RGB.
+    let limit = 4.0 * peak + 0.04;
+    let blendedLuma = lumaRec709(reflected);
+    // Alpha stores history length. Preserve persistent subpixel reflections.
+    let history = textureLoad(finalSpecTex, coord, 0).a;
+    if (history <= 1.0 && peers >= 6u && blendedLuma > limit) {
+      reflected *= limit / blendedLuma;
+    }
+  }
+  let surf = select(clean, diff * diffAlb + reflected + clean, hasSurf);
 
   let hasVol = D.flags.x != 0u;
   let tVol = clampFiniteScalar(vol.a, 0.0, 1.0);

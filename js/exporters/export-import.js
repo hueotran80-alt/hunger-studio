@@ -1,3 +1,4 @@
+import {toast} from '../ui/notices.js';
 /**
  * Web Blender Studio - Exporters & Importers Module
  * File: js/exporters/export-import.js
@@ -23,6 +24,7 @@ import {
   hydrateProjectBlobs,
 } from '../core/project-migrator.js';
 import { computeBlobRef, blobStore } from '../core/blob-store.js';
+import { validateProject, disposePrepared } from './project-validation.js';
 import { dataBlockRegistry } from '../core/data-blocks.js';
 import { serializeScenePaintStacksSync, restoreScenePaintStacksSync } from '../core/paint-layers.js';
 import { hydrateMaterialShaderGraphs } from '../core/shader-compiler-three.js';
@@ -32,11 +34,11 @@ import {
   collectVRMRoots,
   prepareVRMExportMaterials,
   bakeVRMNormalizedToRawTrack,
-} from '../animation/vrm-adapter.js';
+} from '../animation/vrm-runtime.js';
 import {
   withGLTFLoader,
   finalizeLoadedGLTF,
-} from '../core/gltf-loader-factory.js';
+} from '../core/gltf-lazy-loader.js';
 import { ThreeMFExporter } from './threemf-exporter.js';
 import { ensureBVH } from '../core/bvh-accelerator.js';
 import { indexGeometry } from '../core/geometry/parametric-cad.js';
@@ -1555,6 +1557,60 @@ export class StudioExporter {
     return await this.importProjectJSON(hydrated, options);
   }
 
+  _prepareLegacyMesh(item) {
+    let geom;
+    const geomParams = item.geometry ? item.geometry.parameters || {} : {};
+    const geomType = item.geometry ? item.geometry.type : 'BoxGeometry';
+
+    switch (geomType) {
+      case 'BoxGeometry':
+        geom = new THREE.BoxGeometry(geomParams.width || 1, geomParams.height || 1, geomParams.depth || 1);
+        break;
+      case 'SphereGeometry':
+        geom = new THREE.SphereGeometry(geomParams.radius || 0.5, geomParams.widthSegments || 32, geomParams.heightSegments || 24);
+        break;
+      case 'CylinderGeometry':
+        geom = new THREE.CylinderGeometry(geomParams.radiusTop || 0.5, geomParams.radiusBottom || 0.5, geomParams.height || 1, geomParams.radialSegments || 32);
+        break;
+      case 'ConeGeometry':
+        geom = new THREE.ConeGeometry(geomParams.radius || 0.5, geomParams.height || 1, geomParams.radialSegments || 32);
+        break;
+      case 'TorusGeometry':
+        geom = new THREE.TorusGeometry(geomParams.radius || 0.7, geomParams.tube || 0.2, geomParams.radialSegments || 24, geomParams.tubularSegments || 48);
+        break;
+      case 'PlaneGeometry':
+        geom = new THREE.PlaneGeometry(geomParams.width || 2, geomParams.height || 2);
+        break;
+      default:
+        geom = new THREE.BoxGeometry(1, 1, 1);
+        break;
+    }
+
+    // Material reconstruction
+    const matInfo = item.material || {};
+    const mat = new THREE.MeshStandardMaterial({
+      color: matInfo.color ? new THREE.Color(matInfo.color) : 0x3498db,
+      roughness: matInfo.roughness !== undefined ? matInfo.roughness : 0.45,
+      metalness: matInfo.metalness !== undefined ? matInfo.metalness : 0.15,
+      wireframe: !!matInfo.wireframe,
+      opacity: matInfo.opacity !== undefined ? matInfo.opacity : 1.0,
+      transparent: !!matInfo.transparent,
+      emissive: matInfo.emissive ? new THREE.Color(matInfo.emissive) : 0x000000,
+      emissiveIntensity: matInfo.emissiveIntensity !== undefined ? matInfo.emissiveIntensity : 1.0
+    });
+
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.name = item.name || 'ImportedMesh';
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+
+    if (Array.isArray(item.position)) mesh.position.set(item.position[0], item.position[1], item.position[2]);
+    if (Array.isArray(item.rotation)) mesh.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
+    if (Array.isArray(item.scale)) mesh.scale.set(item.scale[0], item.scale[1], item.scale[2]);
+
+    return mesh;
+  }
+
   /**
    * Import project from JSON text, `.wbs` package, File/Blob, or Object
    * @param {string|File|Blob|Uint8Array|ArrayBuffer|Object} input 
@@ -1596,6 +1652,11 @@ export class StudioExporter {
       console.warn('[StudioExporter] Project file does not match expected format metadata. Attempting best-effort recovery.');
     }
 
+    // Migration fills missing legacy arrays. Validate the original envelope first.
+    const flat = Array.isArray(rawData.objects) && rawData.objects.every(item =>
+      item && typeof item === 'object' && !Array.isArray(item));
+    if (!rawData.sceneGraph && !flat) throw new Error('Invalid project: no scene graph or legacy objects.');
+    validateProject(rawData);
     const migration = migrateProjectData(rawData);
     for (const warning of migration.warnings) {
       console.warn(`[StudioExporter] ${warning}`);
@@ -1610,12 +1671,6 @@ export class StudioExporter {
 
     const scene = this.scene;
     const sm = this.sceneManager;
-    if (this._engine) {
-      const cameraManager = this._engine.cameraManager ||
-        (typeof window !== 'undefined' ? window.cameraManager : null);
-      cameraManager?.exitCameraView?.();
-    }
-
     // Parse the saved scene graph BEFORE touching the live scene: a truncated or
     // corrupt project file must never destroy the work currently on screen.
     let preloadedGraph = null;
@@ -1623,6 +1678,11 @@ export class StudioExporter {
       try {
         const loader = new THREE.ObjectLoader();
         const graph = this._decodeSceneGraphBinary(data.sceneGraph);
+        const root = graph?.object;
+        if (!['Group', 'Scene', 'Object3D'].includes(root?.type) || !root.uuid ||
+            (root.children !== undefined && !Array.isArray(root.children))) {
+          throw new Error('Invalid scene root.');
+        }
         preloadedGraph = await loader.parseAsync(graph);
         // Restore sheenColorMap & sheenRoughnessMap if Three ObjectLoader did not attach them automatically
         if (preloadedGraph && Array.isArray(graph?.materials) && Array.isArray(graph?.textures)) {
@@ -1658,6 +1718,79 @@ export class StudioExporter {
       }
     }
 
+    const loaded = preloadedGraph;
+    if (loaded) {
+      this._rehydrateUserDataTypes(loaded);
+      // Older files may contain viewport light gizmos; the live scene
+      // regenerates them on selection.
+      const stray = [];
+      loaded.traverse((node) => {
+        if (node.userData && node.userData.isLightHelper) stray.push(node);
+      });
+      stray.forEach((node) => node.parent && node.parent.remove(node));
+    }
+    const children = loaded ? [...loaded.children] : [];
+    let count = 0;
+    let hasRestoredPbrTextures = false;
+    const TEX_SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'emissiveMap', 'bumpMap'];
+    children.forEach((child) => {
+      child.traverse((node) => {
+        if (!node.isMesh) return;
+        count += 1;
+        if (!node.isSkinnedMesh) ensureBVH(node);
+        if (node.material) {
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
+          for (const m of mats) {
+            if (!m) continue;
+            for (const slot of TEX_SLOTS) {
+              if (m[slot]) {
+                m[slot].needsUpdate = true;
+                hasRestoredPbrTextures = true;
+              }
+            }
+            if (!m.userData?.isDefaultClay && !m.isMeshMatcapMaterial) {
+              hasRestoredPbrTextures = true;
+            }
+            m.needsUpdate = true;
+          }
+          node.userData = node.userData || {};
+          if (!node.userData.__importedMaterial && mats.some((m) => m && !m.userData?.isDefaultClay && !m.isMeshMatcapMaterial)) {
+            node.userData.__importedMaterial = Array.isArray(node.material)
+              ? node.material.map((m) => m?.clone?.() || m)
+              : (node.material.clone?.() || node.material);
+          }
+        }
+      });
+    });
+
+    const legacyMeshes = [];
+    const nodes = loaded ? children : legacyMeshes;
+    const instSys = this._engine?.instancingSystem || globalThis.window?.instancingSystem;
+    let staged, groups;
+    try {
+      if (!loaded) for (const item of data.objects) legacyMeshes.push(this._prepareLegacyMesh(item));
+      if (clearExisting && sm?.prepareReplacement) {
+        staged = sm.prepareReplacement(nodes, data);
+        if (data.paintStacks) restoreScenePaintStacksSync(staged.rootContainer, data.paintStacks, { dataBlockRegistry: staged.registry });
+        hydrateMaterialShaderGraphs(staged.rootContainer);
+        if (loaded && instSys?.publishGroups) {
+          groups = instSys.rehydrateScene(staged.rootContainer, data.scatterGroups, { prepareOnly: true });
+        }
+      }
+      if (clearExisting && options.beforeReplace && !await options.beforeReplace()) {
+        disposePrepared(nodes);
+        return { success: false, cancelled: true };
+      }
+    } catch (err) {
+      disposePrepared(nodes);
+      throw err;
+    }
+    if (this._engine) {
+      const cameraManager = this._engine.cameraManager ||
+        (typeof window !== 'undefined' ? window.cameraManager : null);
+      cameraManager?.exitCameraView?.();
+    }
+
     // Clear existing objects if requested
     if (clearExisting) {
       if (typeof window !== 'undefined' && window.studio && typeof window.studio.clearScene === 'function') {
@@ -1680,6 +1813,8 @@ export class StudioExporter {
         });
       }
     }
+
+    if (staged) sm.publishReplacement(staged);
 
     // Restore Environment & HDRI Studio State
     if (data.environment && data.environment.backgroundColor) {
@@ -1741,49 +1876,7 @@ export class StudioExporter {
     // v3: full Three.js scene graph (hierarchy, skins, materials, textures,
     // lights, cameras, per-object animation clips).
     if (data.sceneGraph) {
-      const loaded = preloadedGraph;
-      if (loaded) {
-        this._rehydrateUserDataTypes(loaded);
-        // Older files may contain viewport light gizmos; the live scene
-        // regenerates them on selection.
-        const stray = [];
-        loaded.traverse((node) => {
-          if (node.userData && node.userData.isLightHelper) stray.push(node);
-        });
-        stray.forEach((node) => node.parent && node.parent.remove(node));
-      }
-      const children = loaded ? [...loaded.children] : [];
-      let count = 0;
-      let hasRestoredPbrTextures = false;
-      const TEX_SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'emissiveMap', 'bumpMap'];
-      children.forEach((child) => {
-        child.traverse((node) => {
-          if (!node.isMesh) return;
-          count += 1;
-          if (!node.isSkinnedMesh) ensureBVH(node);
-          if (node.material) {
-            const mats = Array.isArray(node.material) ? node.material : [node.material];
-            for (const m of mats) {
-              if (!m) continue;
-              for (const slot of TEX_SLOTS) {
-                if (m[slot]) {
-                  m[slot].needsUpdate = true;
-                  hasRestoredPbrTextures = true;
-                }
-              }
-              if (!m.userData?.isDefaultClay && !m.isMeshMatcapMaterial) {
-                hasRestoredPbrTextures = true;
-              }
-              m.needsUpdate = true;
-            }
-            node.userData = node.userData || {};
-            if (!node.userData.__importedMaterial && mats.some((m) => m && !m.userData?.isDefaultClay && !m.isMeshMatcapMaterial)) {
-              node.userData.__importedMaterial = Array.isArray(node.material)
-                ? node.material.map((m) => m?.clone?.() || m)
-                : (node.material.clone?.() || node.material);
-            }
-          }
-        });
+      if (!staged) children.forEach((child) => {
         if (sm && typeof sm.addObject === 'function') {
           sm.addObject(child, null, false, false);
         } else {
@@ -1839,7 +1932,9 @@ export class StudioExporter {
             if (typeof tc.loop === 'boolean') timeline.loop = tc.loop;
             if (typeof tc.defaultInterpolation === 'string') timeline.defaultInterpolation = tc.defaultInterpolation;
             if (Number.isFinite(tc.currentFrame)) timeline.currentFrame = tc.currentFrame;
-            timeline.emit?.('rangeChanged', { startFrame: timeline.startFrame, endFrame: timeline.endFrame, fps: timeline.fps });
+            timeline.emit?.('frameRangeChanged', { start: timeline.startFrame, end: timeline.endFrame });
+            timeline.emit?.('fpsChanged', { fps: timeline.fps });
+            timeline.emit?.('frameChanged', { frame: Math.round(timeline.currentFrame), subframe: timeline.currentFrame, isPlaying: false });
           }
           // Children were re-parented into rootContainer, so `loaded` is empty
           // by now. Resolve ids against the live scene instead.
@@ -1883,19 +1978,19 @@ export class StudioExporter {
         }
 
       const restoreRoot = (sm && sm.rootContainer) || scene;
-      dataBlockRegistry.fromJSON(data.dataBlocks || null, restoreRoot);
-      if (data.collectionsData && sm?.collectionManager) {
-        sm.collectionManager.fromJSON(data.collectionsData);
+      if (!staged) {
+        dataBlockRegistry.fromJSON(data.dataBlocks || null, restoreRoot);
+        if (data.collectionsData && sm?.collectionManager) {
+          sm.collectionManager.fromJSON(data.collectionsData);
+        }
+        if (data.paintStacks) {
+          restoreScenePaintStacksSync(restoreRoot, data.paintStacks, { dataBlockRegistry });
+        }
+        hydrateMaterialShaderGraphs(restoreRoot);
       }
-      if (data.paintStacks) {
-        restoreScenePaintStacksSync(restoreRoot, data.paintStacks, { dataBlockRegistry });
-      }
-      hydrateMaterialShaderGraphs(restoreRoot);
 
-      const instSys = this._engine?.instancingSystem || (typeof window !== 'undefined' ? window.instancingSystem : null);
-      if (instSys) {
-        instSys.rehydrateScene(restoreRoot, data.scatterGroups || null);
-      }
+      if (groups) instSys.publishGroups(groups);
+      else instSys?.rehydrateScene(restoreRoot, data.scatterGroups || null);
 
       const simRestore = this._engine?.simulationManager || (typeof window !== 'undefined' ? window.simulationManager : null);
       if (simRestore) {
@@ -1917,7 +2012,10 @@ export class StudioExporter {
         }
       }
 
-      sm?.clearHistory?.();
+      if (clearExisting) {
+        sm?.clearHistory?.();
+        options.afterReplace?.();
+      }
       if (typeof window !== 'undefined') {
         window.outliner?.render?.();
         window.dispatchEvent(new CustomEvent('blender:sceneUpdated'));
@@ -1941,71 +2039,21 @@ export class StudioExporter {
     }
 
     // Legacy v2 path: flat mesh/lights arrays.
-    let importedCount = 0;
-    if (Array.isArray(data.objects)) {
-      for (const item of data.objects) {
-        let geom;
-        const geomParams = item.geometry ? item.geometry.parameters || {} : {};
-        const geomType = item.geometry ? item.geometry.type : 'BoxGeometry';
-
-        switch (geomType) {
-          case 'BoxGeometry':
-            geom = new THREE.BoxGeometry(geomParams.width || 1, geomParams.height || 1, geomParams.depth || 1);
-            break;
-          case 'SphereGeometry':
-            geom = new THREE.SphereGeometry(geomParams.radius || 0.5, geomParams.widthSegments || 32, geomParams.heightSegments || 24);
-            break;
-          case 'CylinderGeometry':
-            geom = new THREE.CylinderGeometry(geomParams.radiusTop || 0.5, geomParams.radiusBottom || 0.5, geomParams.height || 1, geomParams.radialSegments || 32);
-            break;
-          case 'ConeGeometry':
-            geom = new THREE.ConeGeometry(geomParams.radius || 0.5, geomParams.height || 1, geomParams.radialSegments || 32);
-            break;
-          case 'TorusGeometry':
-            geom = new THREE.TorusGeometry(geomParams.radius || 0.7, geomParams.tube || 0.2, geomParams.radialSegments || 24, geomParams.tubularSegments || 48);
-            break;
-          case 'PlaneGeometry':
-            geom = new THREE.PlaneGeometry(geomParams.width || 2, geomParams.height || 2);
-            break;
-          default:
-            geom = new THREE.BoxGeometry(1, 1, 1);
-            break;
-        }
-
-        // Material reconstruction
-        const matInfo = item.material || {};
-        const mat = new THREE.MeshStandardMaterial({
-          color: matInfo.color ? new THREE.Color(matInfo.color) : 0x3498db,
-          roughness: matInfo.roughness !== undefined ? matInfo.roughness : 0.45,
-          metalness: matInfo.metalness !== undefined ? matInfo.metalness : 0.15,
-          wireframe: !!matInfo.wireframe,
-          opacity: matInfo.opacity !== undefined ? matInfo.opacity : 1.0,
-          transparent: !!matInfo.transparent,
-          emissive: matInfo.emissive ? new THREE.Color(matInfo.emissive) : 0x000000,
-          emissiveIntensity: matInfo.emissiveIntensity !== undefined ? matInfo.emissiveIntensity : 1.0
-        });
-
-        const mesh = new THREE.Mesh(geom, mat);
-        mesh.name = item.name || 'ImportedMesh';
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-
-        if (Array.isArray(item.position)) mesh.position.set(item.position[0], item.position[1], item.position[2]);
-        if (Array.isArray(item.rotation)) mesh.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
-        if (Array.isArray(item.scale)) mesh.scale.set(item.scale[0], item.scale[1], item.scale[2]);
-
-        if (sm && typeof sm.addObject === 'function') {
-          sm.addObject(mesh, null, false, true);
-        } else {
-          scene.add(mesh);
-        }
-        importedCount++;
+    const importedCount = legacyMeshes.length;
+    if (!staged) for (const mesh of legacyMeshes) {
+      if (sm && typeof sm.addObject === 'function') {
+        sm.addObject(mesh, null, false, !clearExisting);
+      } else {
+        scene.add(mesh);
       }
     }
     this._restoreViewportCamera(data.camera);
     dataBlockRegistry.syncFromScene((sm && sm.rootContainer) || scene);
 
-    // Trigger Outliner & Inspector UI refresh events if available
+    if (clearExisting) {
+      sm?.clearHistory?.();
+      options.afterReplace?.();
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('blender:project-imported', {
         detail: { count: importedCount, schema: data.meta?.schemaVersion || 2, migratedFrom: migration.migrated ? migration.sourceVersion : null }
@@ -3792,7 +3840,7 @@ export class StudioExporter {
    * (e.g. `plant.obj` + `plant.mtl` + `textures/*.jpg`, `scene.gltf` + `scene.bin` + `textures/*`,
    * `model.fbx` + `textures/*`, `model.3ds` + `*.jpg`), resolving all companion textures automatically.
    */
-  async importBundle(filesOrArchive, options = {}) {
+  async importBundle(filesOrArchive, options = this.userImportOptions?.() ?? {}) {
     const { VirtualAssetVFS, importDccWithRustWasm, RUST_DCC_EXTENSIONS, TEXTURE_EXTENSIONS } = await this._loadDccBundle();
     const vfs = new VirtualAssetVFS();
     let archiveName = options.name || 'Asset_Bundle';
@@ -3819,12 +3867,11 @@ export class StudioExporter {
         const unzipped = unzipSync(rawBytes);
         // Check if this ZIP is actually a `.wbs` project archive
         if (unzipped['manifest.json']) {
-          try {
-            const mf = JSON.parse(strFromU8(unzipped['manifest.json']));
-            if (mf?.meta?.format === 'web-blender-studio-project' || mf?.sceneGraph) {
-              return await this.importProjectPackage(rawBytes, options);
-            }
-          } catch (_) {}
+          let mf;
+          try { mf = JSON.parse(strFromU8(unzipped['manifest.json'])); } catch (_) {}
+          if (mf?.meta?.format === 'web-blender-studio-project' || mf?.sceneGraph) {
+            return await this.importProjectPackage(rawBytes, options);
+          }
         }
         for (const [entryPath, entryBytes] of Object.entries(unzipped)) {
           vfs.addBytes(entryPath, entryBytes);
@@ -3936,7 +3983,7 @@ export class StudioExporter {
    * Universal Model Importer: routes automatically by file extension
    * @param {File} file
    */
-  async importUniversal(file, options = {}) {
+  async importUniversal(file, options = this.userImportOptions?.() ?? {}) {
     if (!file || !file.name) {
       throw new Error('Invalid file provided to importUniversal');
     }
@@ -4533,37 +4580,7 @@ export class StudioExporter {
   }
 
   showToast(message, type = 'info') {
-    if (typeof document === 'undefined') return;
-    let container = document.getElementById('blender-toast-container');
-    if (!container) {
-      container = document.createElement('div');
-      container.id = 'blender-toast-container';
-      container.className = 'blender-toast-container';
-      document.body.appendChild(container);
-    }
-
-    const toast = document.createElement('div');
-    toast.className = `blender-toast blender-toast-${type}`;
-    const icon = type === 'success' ? '✓' : (type === 'error' || type === 'warning' || type === 'warn') ? '⚠' : 'ℹ';
-    const iconSpan = document.createElement('span');
-    iconSpan.className = 'toast-icon';
-    iconSpan.textContent = icon;
-    const textSpan = document.createElement('span');
-    textSpan.className = 'toast-text';
-    textSpan.textContent = String(message ?? '');
-    toast.append(iconSpan, textSpan);
-    container.appendChild(toast);
-
-    setTimeout(() => {
-      toast.classList.add('visible');
-    }, 10);
-
-    setTimeout(() => {
-      toast.classList.remove('visible');
-      setTimeout(() => {
-        if (toast.parentNode) toast.parentNode.removeChild(toast);
-      }, 300);
-    }, 4000);
+    toast(message, type);
   }
 
   // =========================================================================
@@ -4602,7 +4619,7 @@ export class StudioExporter {
         const file = e.target.files && e.target.files[0];
         if (!file) return resolve(null);
         try {
-          const res = await this.importProjectJSON(file);
+          const res = await this.importProjectJSON(file, this.userImportOptions?.());
           resolve(res);
         } catch (err) {
           reject(err);

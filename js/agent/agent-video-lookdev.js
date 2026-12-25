@@ -9,13 +9,6 @@ import {
   invalidArg, assertWritable, requireObject, requireString, requireBool,
   requireStrictInt, requireFiniteNum, requireEnum, normalizeDomainError,
 } from './agent-validators.js';
-import {
-  VideoExportManager,
-  VIDEO_BUDGET,
-  getVideoExportLockState,
-} from '../render/video-export.js';
-import { VideoEncoderClient } from '../render/video-encoder.js';
-import { isVideoKernelReady } from '../render/video-kernel-bridge.js';
 import { LOOKDEV_PRESETS } from '../core/lookdev-contract.js';
 
 export const VIDEO_ARTIFACT_LIMITS = Object.freeze({
@@ -169,6 +162,9 @@ export function createVideoLookDevTools(ctx, { getStudio }) {
     status: async (reqCtx) => {
       const toolId = 'video.status';
       try {
+        const [{ VIDEO_BUDGET, getVideoExportLockState }, { isVideoKernelReady }] = await Promise.all([
+          import('../render/video-export.js'), import('../render/video-kernel-bridge.js'),
+        ]);
         const eng = reqCtx.engine || null;
         const lock = getVideoExportLockState({ engineInstance: eng, renderer: eng?.renderer, scene: eng?.scene });
         const art = artifacts.summary();
@@ -195,6 +191,8 @@ export function createVideoLookDevTools(ctx, { getStudio }) {
         const width = requireStrictInt(opts.width, 'width', 16, 3840, toolId, 1280);
         const height = requireStrictInt(opts.height, 'height', 16, 3840, toolId, 720);
         const fps = requireStrictInt(opts.fps, 'fps', 1, 120, toolId, 30);
+        const { VideoEncoderClient } = await import('../render/video-encoder.js');
+        reqCtx.execCtx?.signal?.throwIfAborted?.();
         const caps = await VideoEncoderClient.probeCapabilities(width, height, fps);
         return { width, height, fps, ...caps };
       } catch (err) {
@@ -238,6 +236,8 @@ export function createVideoLookDevTools(ctx, { getStudio }) {
         if (!eng?.renderer || !eng?.scene) {
           throw new AgentError('E_UNSUPPORTED', 'Engine renderer/scene is not initialized.', '', toolId);
         }
+        const { VideoExportManager } = await import('../render/video-export.js');
+        reqCtx.execCtx?.signal?.throwIfAborted?.();
         const camera = resolveCameraObject(reqCtx, cameraAgentId);
         const exporter = new VideoExportManager({
           renderer: eng.renderer,

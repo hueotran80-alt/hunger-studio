@@ -74,7 +74,7 @@
 
     const requiredGlobals = [
       'app', 'sceneManager', 'studio', 'outliner', 'inspector', 'uvEditor',
-      'shaderEditor', 'paintMode', 'rigSystem', 'poseShelf', 'physicsPanel',
+      'paintMode', 'rigSystem', 'poseShelf', 'physicsPanel',
       'simulationManager', 'editMode', 'sculptMode', 'exporter', 'engine', 'blenderProTools',
     ];
     const w = await waitFor(
@@ -150,6 +150,7 @@
 
     // 3. Shader Node Editor UI: preset node graphs compile & bind to active mesh material
     await test('ShaderNodeEditorUI: áp dụng đồ thị nút Procedural Stone & Fresnel Rim không lỗi biên dịch shader', async () => {
+      await w.app.ensureShaderEditor();
       assert(w.shaderEditor, 'window.shaderEditor không tồn tại');
       const mesh = w.studio.addSphere({ name: 'ShaderBall' });
       w.sceneManager.setSelection([mesh]);

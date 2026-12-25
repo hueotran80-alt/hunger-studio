@@ -18,10 +18,10 @@ import {
   computeCameraOrbitPose,
 } from '../animation/camera-framing.js';
 import { closestFrameIndexByTime, POSE_BONE_CONNECTIONS } from '../animation/mocap-math.js';
+import { supportsBrowserMocap } from '../animation/mocap-support.js';
 import { MocapRetargeter } from '../animation/mocap-retargeter.js';
-import { BrowserMocapEngine } from '../animation/browser-mocap.js';
 import { initMocapKernel } from '../animation/mocap-kernel-bridge.js';
-import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
 import { shouldBlockViewportShortcut } from '../core/interaction-guard.js';
 import { listMotionTemplates, getMotionTemplate } from '../animation/motion-templates.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
@@ -50,10 +50,10 @@ export class MocapUI {
     this.showOverlay = true;
     this._isRendering = false;
     this._lastAppliedTarget = null;
+    this._sourceEpoch = 0;
     this._applySeq = 0;
     this._reapplyTimer = null;
     this._rafSyncId = null;
-    this._progressPollTimer = null;
     this._trackAbort = null;
     this.browserEngine = null;
     this._mediaInitialized = false;
@@ -111,8 +111,8 @@ export class MocapUI {
           <div class="mocap-video-transport">
             <button id="btn-mocap-play" class="mp-btn mp-btn--play" title="Play / Pause (Space)">▶ Play</button>
             <button id="btn-mocap-rewind" class="mp-btn mp-btn--icon" title="Jump to start (00:00)">⏮</button>
-            <button id="btn-mocap-prev-frame" class="mp-btn mp-btn--icon" title="Previous Frame (←)">◀</button>
-            <button id="btn-mocap-next-frame" class="mp-btn mp-btn--icon" title="Next Frame (→)">▶|</button>
+            <button id="btn-mocap-prev-frame" class="mp-btn mp-btn--icon" aria-label="Previous frame" title="Previous Frame (←)"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M2 2h2v12H2z M14 2 5 8l9 6z"/></svg></button>
+            <button id="btn-mocap-next-frame" class="mp-btn mp-btn--icon" aria-label="Next frame" title="Next Frame (→)"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M12 2h2v12h-2z M2 2l9 6-9 6z"/></svg></button>
             <div class="mocap-scrubber-wrap">
               <input type="range" id="mocap-scrubber" min="0" max="100" value="0" step="0.05">
             </div>
@@ -257,10 +257,7 @@ export class MocapUI {
               <div class="mp-grid-2">
                 <div>
                   <label class="mp-label" for="mocap-engine-mode">Inference Engine</label>
-                  <select id="mocap-engine-mode" class="mp-field" title="Browser: MediaPipe WASM runs locally in browser with zero server GPU cost. Server: Python engine (requires mediapipe + opencv).">
-                    <option value="browser" selected>Browser (WASM · Zero Server Cost)</option>
-                    <option value="server">Server (Python MediaPipe)</option>
-                  </select>
+                  <input id="mocap-engine-mode" class="mp-field" readonly value="Browser · WASM">
                 </div>
                 <div>
                   <label class="mp-label" for="mocap-model-tier">AI Model Accuracy</label>
@@ -513,9 +510,6 @@ export class MocapUI {
 
     this.videoElement = document.getElementById('mocap-video');
     this.canvasElement = document.getElementById('mocap-canvas');
-    if (this.canvasElement) {
-      this.ctx = this.canvasElement.getContext('2d');
-    }
 
     this._initRenderFormats();
   }
@@ -523,7 +517,7 @@ export class MocapUI {
   _ensureMediaInitialized() {
     if (this._mediaInitialized) return;
     this._mediaInitialized = true;
-    initMocapKernel().catch(() => {});
+    // Analysis and retargeting await the kernel themselves. Playback needs only the video.
     this._loadAvailableSamples();
     this.loadVideo(this.currentVideoPath);
     this._checkMocapHealth();
@@ -536,6 +530,8 @@ export class MocapUI {
       const res = await fetch('/api/mocap/samples');
       const data = await res.json();
       if (data.success && Array.isArray(data.samples) && data.samples.length > 0) {
+        // A local file may have been picked while the sample list was loading.
+        const local = select.querySelector('option[data-local-upload]');
         const currentVal = select.value || this.currentVideoPath;
         select.innerHTML = '';
         for (const s of data.samples) {
@@ -544,6 +540,10 @@ export class MocapUI {
           opt.textContent = s.name;
           if (s.file === currentVal) opt.selected = true;
           select.appendChild(opt);
+        }
+        if (local) {
+          select.appendChild(local);
+          select.value = currentVal;
         }
       }
     } catch (_) {
@@ -572,32 +572,13 @@ export class MocapUI {
     select.value = hasWebCodecs ? 'auto' : 'webm-vp9';
   }
 
-  async _checkMocapHealth() {
+  _checkMocapHealth() {
     const pill = document.getElementById('mocap-ai-status');
     if (!pill) return;
-    try {
-      const res = await fetch('/api/mocap/health');
-      const data = await res.json();
-      if (data.available) {
-        pill.textContent = 'AI Ready';
-        pill.className = 'mocap-pill mocap-pill--ok';
-        pill.title = data.model ? `MediaPipe: ${data.model}` : 'MediaPipe ready';
-      } else if (BrowserMocapEngine.isSupported()) {
-        pill.textContent = 'AI Ready (WASM)';
-        pill.className = 'mocap-pill mocap-pill--ok';
-        pill.title = 'Server does not have MediaPipe, so the browser will run the WASM model locally.';
-        this._log(`ℹ️ Backend lacks MediaPipe/OpenCV (${data.error || 'unknown error'}) — running AI locally in the browser (WASM).`, '#00b4ff');
-      } else {
-        pill.textContent = 'Missing MediaPipe';
-        pill.className = 'mocap-pill mocap-pill--err';
-        pill.title = data.error || data.hint || '';
-        this._log(`⚠️ Backend lacks MediaPipe/OpenCV: ${data.error || 'unknown error'}. ${data.hint || ''}`, '#e67e22');
-      }
-    } catch (e) {
-      pill.textContent = 'AI Unknown';
-      pill.className = 'mocap-pill mocap-pill--warn';
-      pill.title = e.message;
-    }
+    const supported = supportsBrowserMocap();
+    pill.textContent = supported ? 'Browser · WASM' : 'WASM unavailable';
+    pill.className = 'mocap-pill ' + (supported ? 'mocap-pill--ok' : 'mocap-pill--err');
+    pill.title = supported ? 'Local analysis. The model loads on demand.' : 'WebAssembly is required for local analysis.';
   }
 
   _bindEvents() {
@@ -845,6 +826,7 @@ export class MocapUI {
     // Timeline & Overlay checkboxes
     syncCheckbox?.addEventListener('change', (e) => {
       this.isSyncWithTimeline = e.target.checked;
+      this._timelineDrivesVideo = false;
     });
     overlayCheckbox?.addEventListener('change', (e) => {
       this.showOverlay = e.target.checked;
@@ -853,17 +835,15 @@ export class MocapUI {
 
     // Video element listeners + 60fps RAF sync loop
     if (this.videoElement) {
+      this.videoElement.addEventListener('seeked', () => this._flushTimelineSeek());
       this.videoElement.addEventListener('timeupdate', () => this._onVideoTimeUpdate());
       this.videoElement.addEventListener('loadedmetadata', () => this._onVideoMetadataLoaded());
       this.videoElement.addEventListener('loadeddata', () => {
-        // Seek slightly past 0.00s black fade-in on initial load so user sees the dancer right away
-        if (this.videoElement.paused && this.videoElement.currentTime < 0.05 && (this.videoElement.duration || 0) > 1.0) {
-          this.videoElement.currentTime = 0.35;
-        }
         this._syncCanvasSize();
         this._drawOverlay();
       });
       this.videoElement.addEventListener('play', () => {
+        this._timelineDrivesVideo = false;
         this._updatePlayUIState(true);
         if (!this._isRendering) {
           if (this.app?.timelineEngine?.isPlaying) {
@@ -936,14 +916,18 @@ export class MocapUI {
     // Hook Studio Timeline manual scrubbing (only when timeline is NOT playing)
     if (this.app?.timelineEngine) {
       this.app.timelineEngine.on('frameChanged', ({ frame, fps, isPlaying }) => {
-        if (!isPlaying && this.isSyncWithTimeline && this.videoElement && this.videoElement.paused && !this.videoElement.seeking) {
-          const targetTime = frame / (fps || 30);
-          if (targetTime <= (this.videoElement.duration || 0) && Math.abs(this.videoElement.currentTime - targetTime) > 0.05) {
-            this.videoElement.currentTime = targetTime;
-            this.retargeter.seek(targetTime);
-            this._drawOverlay();
-          }
-        }
+        const video = this.videoElement;
+        this._pendingTimelineTime = null;
+        if (isPlaying || !this.isSyncWithTimeline || !video?.paused || this._isRendering) return;
+        this._timelineDrivesVideo = true;
+        this._lastSeekTarget = null;
+        const targetTime = frame / (fps || this.app.timelineEngine.fps || 30);
+        if (!(targetTime >= 0 && targetTime <= video.duration)) return;
+        this._pendingTimelineTime = targetTime;
+        this._flushTimelineSeek();
+        this._updateVideoProgress(targetTime, video.duration || 1);
+        this.retargeter.seek(targetTime);
+        if (this.showOverlay && this.mocapData?.landmarks2D?.length) this._drawOverlay(targetTime);
       });
     }
 
@@ -952,6 +936,39 @@ export class MocapUI {
       sm.on('objectRemoved', () => {
         this.refreshTargetList();
       });
+    }
+  }
+
+  // Keep only the latest target while the decoder is busy. Never retry a
+  // non-seekable source or let a late seeked event take control from playback.
+  _flushTimelineSeek() {
+    const video = this.videoElement;
+    const time = this._pendingTimelineTime;
+    if (time == null || video?.seeking) return;
+    this._pendingTimelineTime = null;
+    if (!video?.paused || !this._timelineDrivesVideo || !this.isSyncWithTimeline || this._isRendering) return;
+    if (Math.abs(video.currentTime - time) < 0.00001) return;
+    const ranges = video.seekable;
+    for (let i = 0; i < ranges?.length; i++) {
+      if (time >= ranges.start(i) && time <= ranges.end(i)) {
+        video.currentTime = time;
+        break;
+      }
+    }
+  }
+
+  _updateVideoProgress(cur, dur) {
+    const timeCur = document.getElementById('mocap-time-current');
+    const label = this._formatTime(cur);
+    if (timeCur && timeCur.textContent !== label) timeCur.textContent = label;
+
+    const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
+    const scrubber = document.getElementById('mocap-scrubber');
+    if (scrubber) {
+      if (!scrubber.matches(':active')) {
+        scrubber.value = String(pct);
+      }
+      scrubber.style.setProperty('--progress', `${pct}%`);
     }
   }
 
@@ -991,23 +1008,13 @@ export class MocapUI {
       return;
     }
 
-    const timeCur = document.getElementById('mocap-time-current');
-    if (timeCur) timeCur.textContent = this._formatTime(cur);
+    this._updateVideoProgress(cur, dur);
 
-    const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
-    const scrubber = document.getElementById('mocap-scrubber');
-    if (scrubber) {
-      if (!scrubber.matches(':active')) {
-        scrubber.value = String(pct);
-      }
-      scrubber.style.setProperty('--progress', `${pct}%`);
-    }
-
-    // Update top dock header Frame counter when synced
     if (this.isSyncWithTimeline) {
       const fps = this.mocapData?.fps || this.app?.timelineEngine?.fps || 30;
       const frameEl = document.getElementById('timeline-current-frame');
-      if (frameEl) frameEl.textContent = String(Math.round(cur * fps));
+      const value = String(Math.round(cur * fps));
+      if (frameEl && frameEl.textContent !== value) frameEl.textContent = value;
     }
 
     // Lock 3D character pose to exact video timestamp
@@ -1252,10 +1259,7 @@ export class MocapUI {
 
   /** Releases the WASM landmarker (model lives in GPU/WASM memory) and revokes Blob URLs. */
   dispose() {
-    try {
-      if (this._trackAbort) this._trackAbort.abort();
-    } catch (_) {}
-    this._trackAbort = null;
+    this._invalidateMotion();
     if (this._uploadedObjectUrl) {
       try { URL.revokeObjectURL(this._uploadedObjectUrl); } catch (_) {}
       this._uploadedObjectUrl = null;
@@ -1269,7 +1273,7 @@ export class MocapUI {
       this.browserEngine.dispose();
       this.browserEngine = null;
     }
-    this._stopProgressPolling();
+    this._finishProgress();
   }
 
   onShow() {
@@ -1286,7 +1290,8 @@ export class MocapUI {
   _log(msg, color = '#aaa') {
     const box = document.getElementById('mocap-log-box');
     if (!box) return;
-    const time = new Date().toLocaleTimeString();
+    // Local 24-hour log timestamps without initializing Intl on first video load.
+    const time = new Date().toTimeString().slice(0, 8);
     const div = document.createElement('div');
     div.style.color = String(color || '#aaa');
     div.style.marginBottom = '2px';
@@ -1413,7 +1418,14 @@ export class MocapUI {
   // Video Loading & Overlay
   // ---------------------------------------------------------------- //
 
+  _invalidateMotion() {
+    this._sourceEpoch++;
+    this._applySeq++;
+    this._trackAbort?.abort();
+  }
+
   loadVideo(videoPath, options = {}) {
+    this._invalidateMotion();
     if (!this.videoElement) return;
     this._stopSyncLoop();
     this._lastSeekTarget = null;
@@ -1427,6 +1439,8 @@ export class MocapUI {
     this.currentVideoPath = videoPath;
     this._uploadedFile = options.file || null;
     this.mocapData = null;
+    this._drawOverlay();
+    this._finishProgress();
 
     const applyBtn = document.getElementById('btn-mocap-apply');
     if (applyBtn) {
@@ -1450,6 +1464,7 @@ export class MocapUI {
     if (prompt) prompt.style.display = 'none';
 
     const resolvedVideoSrc = options.isObjectUrl ? videoPath : resolveCdnAssetUrl(videoPath);
+    this._timelineDrivesVideo = false;
     this.videoElement.src = resolvedVideoSrc;
     this.videoElement.load();
     this._log(`Loading source video: ${videoPath}...`, '#3498db');
@@ -1521,18 +1536,19 @@ export class MocapUI {
     }
 
     this.loadVideo(tpl.videoUrl);
+    const epoch = this._sourceEpoch;
     telemetry.track('template_selected', { templateId: tpl.id, exportTarget: tpl.exportTarget });
     this._log(`Loaded template "${tpl.name}" (${tpl.badge})`, '#f97316');
 
     try {
       await this._loadPresetCharacter(tpl.characterUrl, tpl.characterName, { autoApply: false });
     } catch (_) {
-      if (tpl.fallbackCharacterUrl && tpl.fallbackCharacterUrl !== tpl.characterUrl) {
+      if (epoch === this._sourceEpoch && tpl.fallbackCharacterUrl && tpl.fallbackCharacterUrl !== tpl.characterUrl) {
         await this._loadPresetCharacter(tpl.fallbackCharacterUrl, 'Mannequin_CC0', { autoApply: false }).catch(() => {});
       }
     }
 
-    if (autoRun) {
+    if (autoRun && epoch === this._sourceEpoch) {
       await this.runFullVideoPipeline();
     }
     return tpl;
@@ -1585,8 +1601,9 @@ export class MocapUI {
     if (!this.videoElement || !this.canvasElement) return;
     const rect = this.videoElement.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
-      this.canvasElement.width = rect.width;
-      this.canvasElement.height = rect.height;
+      const width = Math.trunc(rect.width), height = Math.trunc(rect.height);
+      if (this.canvasElement.width !== width) this.canvasElement.width = width;
+      if (this.canvasElement.height !== height) this.canvasElement.height = height;
       this.canvasElement.style.width = `${rect.width}px`;
       this.canvasElement.style.height = `${rect.height}px`;
       this.canvasElement.style.left = `${this.videoElement.offsetLeft}px`;
@@ -1621,6 +1638,7 @@ export class MocapUI {
   }
 
   seek(time) {
+    this._timelineDrivesVideo = false;
     if (!this.videoElement) return;
     const dur = this.videoElement.duration || 1;
     const clamped = Math.max(0, Math.min(dur, time));
@@ -1631,6 +1649,8 @@ export class MocapUI {
 
   _onVideoTimeUpdate() {
     if (!this.videoElement || this._isRendering) return;
+    // A delayed seek notification must not overwrite a newer timeline frame.
+    if (this.isSyncWithTimeline && this._timelineDrivesVideo) return;
     // When paused/scrubbing, update immediately; when playing, _startSyncLoop handles 60fps updates
     if (this.videoElement.paused) {
       this._syncPlaybackFrame();
@@ -1650,10 +1670,10 @@ export class MocapUI {
   }
 
   _drawOverlay(overrideTime = null) {
-    if (!this.ctx || !this.canvasElement || !this.videoElement) return;
+    if (!this.canvasElement || !this.videoElement) return;
     const cw = this.canvasElement.width;
     const ch = this.canvasElement.height;
-    this.ctx.clearRect(0, 0, cw, ch);
+    this.ctx?.clearRect(0, 0, cw, ch);
 
     if (!this.showOverlay || !this.mocapData || !this.mocapData.landmarks2D || this.mocapData.landmarks2D.length === 0) {
       return;
@@ -1668,6 +1688,8 @@ export class MocapUI {
     const frameLandmarks = this.mocapData.landmarks2D[frameIndex];
     if (!frameLandmarks || frameLandmarks.length === 0) return;
 
+    this.ctx ??= this.canvasElement.getContext('2d');
+    if (!this.ctx) return;
     const vw = this.mocapData.videoWidth || this.videoElement.videoWidth || 1280;
     const vh = this.mocapData.videoHeight || this.videoElement.videoHeight || 720;
     const videoAspect = vw / Math.max(1, vh);
@@ -1746,6 +1768,7 @@ export class MocapUI {
    */
   async runFullVideoPipeline() {
     if (this.isTracking) return;
+    const epoch = this._sourceEpoch;
 
     const maxFramesSelect = document.getElementById('mocap-max-frames');
     if (maxFramesSelect) maxFramesSelect.value = '0';
@@ -1761,57 +1784,20 @@ export class MocapUI {
       }
     }
 
+    if (epoch !== this._sourceEpoch) return;
     const ok = await this.runTracking({ forceFullVideo: true });
-    if (ok && this.mocapData) {
+    if (ok && epoch === this._sourceEpoch && this.mocapData) {
       await this.applyRetargeting();
     }
   }
 
-  _startProgressPolling() {
-    this._stopProgressPolling();
-    const wrap = document.getElementById('mocap-track-progress-wrap');
-    const bar = document.getElementById('mocap-track-progress');
-    const txt = document.getElementById('mocap-track-progress-text');
-    if (wrap) wrap.style.display = 'flex';
-    if (bar) bar.style.width = '2%';
-    if (txt) txt.textContent = 'Starting MediaPipe AI...';
-
-    this._progressPollTimer = setInterval(async () => {
-      try {
-        const res = await fetch('/api/mocap/progress');
-        if (!res.ok) return;
-        const p = await res.json();
-        if (!p.active && p.percent >= 100) return;
-        const pct = Math.max(2, Math.min(99, Number(p.percent) || 0));
-        if (bar) bar.style.width = `${pct}%`;
-        if (txt && p.total > 0) {
-          const eta = p.etaSec > 0 ? ` • ~${Math.ceil(p.etaSec)}s remaining` : '';
-          const fpsInfo = p.fps > 0 ? ` • ${p.fps} fps` : '';
-          txt.textContent = `Tracking: ${p.processed}/${p.total} frames (${pct.toFixed(0)}%)${fpsInfo}${eta}`;
-        }
-      } catch (_) {
-        // Ignore poll error
-      }
-    }, 350);
-  }
-
-  _stopProgressPolling(finalText = '') {
-    if (this._progressPollTimer) {
-      clearInterval(this._progressPollTimer);
-      this._progressPollTimer = null;
-    }
+  _finishProgress(finalText = '') {
     const wrap = document.getElementById('mocap-track-progress-wrap');
     const bar = document.getElementById('mocap-track-progress');
     const txt = document.getElementById('mocap-track-progress-text');
     if (bar) bar.style.width = finalText ? '100%' : '0%';
     if (txt && finalText) txt.textContent = finalText;
     if (!finalText && wrap) wrap.style.display = 'none';
-  }
-
-  /** 'browser' = MediaPipe WASM on this machine (no server GPU), 'server' = Python MediaPipe. */
-  _engineMode() {
-    const el = document.getElementById('mocap-engine-mode');
-    return el && el.value === 'server' ? 'server' : 'browser';
   }
 
   _showProgress(text, percent = 2) {
@@ -1823,28 +1809,18 @@ export class MocapUI {
     if (txt) txt.textContent = text;
   }
 
-  async _trackOnServer({ maxFrames, frameStep }) {
-    const resp = await fetch('/api/mocap/track', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        videoPath: this.currentVideoPath,
-        maxFrames,
-        frameStep,
-      }),
-    });
-    const data = await resp.json();
-    if (!resp.ok || !data.success) throw new Error(data.error || 'Server returned tracking error');
-    return data;
-  }
-
   /** Full pose tracking inside the browser: zero upload, zero server GPU. */
   async _trackInBrowser({ maxFrames, frameStep }) {
     if (!this.videoElement) throw new Error('No video loaded to analyze.');
-    if (!BrowserMocapEngine.isSupported()) {
-      throw new Error('This browser does not support WebAssembly — please switch to Server mode.');
+    if (!supportsBrowserMocap()) {
+      throw new Error('This browser does not support WebAssembly.');
     }
-    if (!this.browserEngine) this.browserEngine = new BrowserMocapEngine();
+    const epoch = this._sourceEpoch;
+    if (!this.browserEngine) {
+      const { BrowserMocapEngine } = await import('../animation/browser-mocap.js');
+      if (epoch !== this._sourceEpoch) return;
+      this.browserEngine = new BrowserMocapEngine();
+    }
     this._trackAbort = typeof AbortController === 'function' ? new AbortController() : null;
     const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this._showProgress('Loading MediaPipe model (WASM)...', 3);
@@ -1869,7 +1845,7 @@ export class MocapUI {
         trackHands,
         trackFace,
         compensateCamera,
-        onProgress: (p) => this._onBrowserProgress(p, started),
+        onProgress: (p) => { if (epoch === this._sourceEpoch) this._onBrowserProgress(p, started); },
       });
     } finally {
       this._trackAbort = null;
@@ -1890,16 +1866,18 @@ export class MocapUI {
 
   cancelTracking() {
     if (!this.isTracking) return false;
-    try {
-      if (this._trackAbort) this._trackAbort.abort();
-    } catch (_) {}
-    this._stopProgressPolling('Analysis cancelled.');
+    this._invalidateMotion();
+    this._finishProgress('Analysis cancelled.');
+    const pill = document.getElementById('mocap-status-pill');
+    if (pill) pill.textContent = 'Cancelled';
     return true;
   }
 
   async runTracking(opts = {}) {
     if (this.isTracking) return false;
     this.isTracking = true;
+    const epoch = this._sourceEpoch;
+    this._applySeq++;
 
     const fullBtn = document.getElementById('btn-mocap-full-pipeline');
     const trackBtn = document.getElementById('btn-mocap-track');
@@ -1926,18 +1904,13 @@ export class MocapUI {
     }
 
     const modeLabel = maxFrames <= 0 ? 'FULL VIDEO (100%)' : `${maxFrames} frames`;
-    const useBrowser = this._engineMode() === 'browser';
-    const engineLabel = useBrowser ? 'Browser (MediaPipe WASM)' : 'Server (Python MediaPipe)';
-    this._log(`🚀 Starting AI analysis · ${engineLabel}: ${this.currentVideoPath} (${modeLabel}, Step: ${frameStep})...`, '#e67e22');
-    if (useBrowser) this._showProgress('Loading MediaPipe model (WASM)...', 2);
-    else this._startProgressPolling();
+    this._log(`🚀 Starting AI analysis · Browser (MediaPipe WASM): ${this.currentVideoPath} (${modeLabel}, Step: ${frameStep})...`, '#e67e22');
+    this._showProgress('Loading MediaPipe model (WASM)...', 2);
 
     let succeeded = false;
     try {
-      const data = useBrowser
-        ? await this._trackInBrowser({ maxFrames, frameStep })
-        : await this._trackOnServer({ maxFrames, frameStep });
-
+      const data = await this._trackInBrowser({ maxFrames, frameStep });
+      if (epoch !== this._sourceEpoch) return false;
       this.mocapData = data;
       this._syncCanvasSize();
       this._drawOverlay();
@@ -1963,7 +1936,7 @@ export class MocapUI {
         badge.className = 'mocap-pill mocap-pill--ok';
       }
 
-      this._stopProgressPolling(`Completed: ${frameCount} frames (${dur.toFixed(2)}s • ${covPct}% of video)`);
+      this._finishProgress(`Completed: ${frameCount} frames (${dur.toFixed(2)}s • ${covPct}% of video)`);
       const locked = data.footLockFrames
         ? ` • Foot-Lock: ${data.footLockFrames.left + data.footLockFrames.right} frames`
         : '';
@@ -1973,12 +1946,12 @@ export class MocapUI {
       const crowd = data.multiPersonStats && (data.multiPersonStats.maxPeopleDetected > 1 || data.multiPersonStats.blockedIntruders > 0)
         ? ` • 1-Subject Lock (${data.multiPersonStats.maxPeopleDetected} people in frame${blockedTxt})`
         : '';
-      const engineInfo = data.engine === 'browser-wasm' ? 'in browser (WASM)' : 'on server (Python)';
-      this._log(`✅ Analyzed ${frameCount} frames @ ${data.fps || 30}fps (${dur.toFixed(2)}s — ${covPct}% video coverage) · ${engineInfo}${locked}${crowd}!`, '#2ecc71');
+      this._log(`✅ Analyzed ${frameCount} frames @ ${data.fps || 30}fps (${dur.toFixed(2)}s — ${covPct}% video coverage) · in browser (WASM)${locked}${crowd}!`, '#2ecc71');
       succeeded = true;
 
     } catch (err) {
-      this._stopProgressPolling();
+      if (epoch !== this._sourceEpoch) return false;
+      this._finishProgress();
       if (err && err.name === 'AbortError') {
         if (pill) {
           pill.textContent = 'Cancelled';
@@ -1993,12 +1966,7 @@ export class MocapUI {
           pill.style.background = '#e74c3c';
           pill.style.color = '#fff';
         }
-        const hint = useBrowser
-          ? ' Try switching "AI Compute Backend" to Server if the browser blocks WASM models.'
-          : (/mediapipe|opencv|not initialized|chưa sẵn sàng/i.test(err.message)
-            ? ' Check backend: run .venv/bin/python server.py.'
-            : '');
-        this._log(`❌ Motion tracking error: ${err.message}.${hint}`, '#e74c3c');
+        this._log(`❌ Motion tracking error: ${err.message}`, '#e74c3c');
       }
     } finally {
       this.isTracking = false;
@@ -2040,6 +2008,7 @@ export class MocapUI {
   }
 
   async applyRetargeting(options = {}) {
+    if (this.isTracking) return false;
     if (!this.mocapData) {
       this._log('Please run Analyze AI before applying retargeting.', '#e74c3c');
       return false;
@@ -2053,7 +2022,7 @@ export class MocapUI {
     if (!target) {
       this._log('🤖 No rigged character in scene — auto-loading Mannequin_CC0.glb...', '#3498db');
       try {
-        target = await this._loadPresetCharacter('models/Mannequin_CC0.glb', 'Mannequin_CC0', { autoApply: false });
+        target = await this._loadPresetCharacter('models/Mannequin_CC0.glb', 'Mannequin_CC0', { autoApply: false, applySeq: mySeq });
       } catch (e) {
         this._log('⚠️ No rigged character found in the 3D scene! Please click "+ Mannequin CC0" or "+ Bot CC0".', '#e74c3c');
         return false;
@@ -2693,6 +2662,7 @@ export class MocapUI {
     }
     try {
       const { renderer, camera, controls, viewportGovernor } = engine;
+      viewportGovernor?.prepareCapture?.(camera);
       const size = renderer.getSize(new THREE.Vector2());
       const ratio = renderer.getPixelRatio();
       const override = engine._renderOverrideSize;
@@ -2703,6 +2673,7 @@ export class MocapUI {
       const playing = this.retargeter.isPlaying;
       const time = this.retargeter.action?.time || 0;
       const button = document.getElementById('btn-mocap-render');
+      const savedLOD = engine.lodManager?.forceLOD0?.();
       this._isRendering = true;
       try {
         this._stopSyncLoop();
@@ -2714,6 +2685,7 @@ export class MocapUI {
         return await run(lock);
       } finally {
         this._isRendering = false;
+        engine.lodManager?.restoreLODs?.(savedLOD);
         engine._renderOverrideSize = override;
         if (viewportGovernor) viewportGovernor.enabled = governorEnabled;
         if (controls) controls.enabled = enabled;
@@ -3894,7 +3866,8 @@ export class MocapUI {
     return res;
   }
 
-  async _loadPresetCharacter(url, defaultName, { autoApply = true } = {}) {
+  async _loadPresetCharacter(url, defaultName, { autoApply = true, applySeq } = {}) {
+    const epoch = this._sourceEpoch;
     this._log(`Loading 3D rigged character: ${defaultName} (${url})...`, '#3498db');
     const sm = this.app?.sceneManager || window.sceneManager;
     const engine = this.app?.engine || window.studioEngine;
@@ -3907,6 +3880,10 @@ export class MocapUI {
       });
       if (!root) {
         throw new Error(`No 3D scene found in ${defaultName}`);
+      }
+      if (epoch !== this._sourceEpoch || (applySeq !== undefined && applySeq !== this._applySeq)) {
+        sm?.disposeObjectHierarchy?.(root);
+        return null;
       }
       root.name = defaultName;
       root.position.set(0, 0, 0);
@@ -3959,54 +3936,20 @@ export class MocapUI {
     if (!file) return;
 
     // Client-side WASM mode processes local files straight from memory / Blob URL (zero server upload)
-    if (this._engineMode() === 'browser') {
-      const blobUrl = URL.createObjectURL(file);
-      const presetSelect = document.getElementById('mocap-video-preset');
-      if (presetSelect) {
-        let localOpt = presetSelect.querySelector('option[data-local-upload="1"]');
-        if (!localOpt) {
-          localOpt = document.createElement('option');
-          localOpt.dataset.localUpload = '1';
-          presetSelect.appendChild(localOpt);
-        }
-        localOpt.value = blobUrl;
-        localOpt.textContent = `Local: ${file.name}`;
-        presetSelect.value = blobUrl;
+    const blobUrl = URL.createObjectURL(file);
+    const presetSelect = document.getElementById('mocap-video-preset');
+    if (presetSelect) {
+      let localOpt = presetSelect.querySelector('option[data-local-upload="1"]');
+      if (!localOpt) {
+        localOpt = document.createElement('option');
+        localOpt.dataset.localUpload = '1';
+        presetSelect.appendChild(localOpt);
       }
-      this.loadVideo(blobUrl, { file, isObjectUrl: true });
-      this._log(`✅ Loaded local video (offline zero-upload): ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB).`, '#2ecc71');
-      return;
+      localOpt.value = blobUrl;
+      localOpt.textContent = `Local: ${file.name}`;
+      presetSelect.value = blobUrl;
     }
-
-    this._log(`Uploading custom video: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)...`, '#3498db');
-
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      try {
-        const base64Data = e.target.result;
-        const resp = await fetch('/api/mocap/upload', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileName: file.name,
-            fileData: base64Data
-          })
-        });
-
-        const data = await resp.json();
-        if (resp.ok && data.success) {
-          this._log(`✅ Video uploaded: ${data.videoPath}. Click "Analyze & Apply Full Video" to begin!`, '#2ecc71');
-          await this._loadAvailableSamples();
-          const presetSelect = document.getElementById('mocap-video-preset');
-          if (presetSelect) presetSelect.value = data.videoPath;
-          this.loadVideo(data.videoPath, { file });
-        } else {
-          throw new Error(data.error || 'Upload error');
-        }
-      } catch (err) {
-        this._log(`❌ Video upload error: ${err.message}`, '#e74c3c');
-      }
-    };
-    reader.readAsDataURL(file);
+    this.loadVideo(blobUrl, { file, isObjectUrl: true });
+    this._log(`✅ Loaded local video (offline zero-upload): ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB).`, '#2ecc71');
   }
 }

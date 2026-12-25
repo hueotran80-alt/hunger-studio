@@ -5,7 +5,7 @@
 import { CloudApiError } from '../cloud/cloud-client.js';
 import { mergeCommunityItems } from '../cloud/community-seed.js';
 import { telemetry } from '../core/telemetry.js';
-import { applyTranslations, onLangChange } from '../core/i18n.js';
+import { applyTranslations, getLang, onLangChange } from '../core/i18n.js';
 import { iconSvg } from './icons.js';
 
 const STYLE_ID = 'studio-cloud-styles';
@@ -14,7 +14,18 @@ const COST_LABELS = {
   save_project: 'save project',
   upload_asset: 'upload GLB to Cloud'
 };
-const COMMUNITY_CAT_LABELS = {
+const COMMUNITY_CAT_LABELS_EN = {
+  all: 'All',
+  materials: 'Materials',
+  environments: 'Environments & Backdrops',
+  vegetation: 'Vegetation & Foliage',
+  nature: 'Nature & Wildlife',
+  architecture: 'Architecture',
+  characters: 'Characters & Rigs',
+  props: 'Props',
+  scenes: 'Full Scenes'
+};
+const COMMUNITY_CAT_LABELS_VI = {
   all: 'Tất cả',
   materials: 'Chất liệu (Materials)',
   environments: 'Phong cảnh & Bối cảnh',
@@ -25,6 +36,11 @@ const COMMUNITY_CAT_LABELS = {
   props: 'Đồ vật (Props)',
   scenes: 'Toàn cảnh (Scenes)'
 };
+
+function getCommunityCatLabel(category) {
+  const dict = getLang() === 'vi' ? COMMUNITY_CAT_LABELS_VI : COMMUNITY_CAT_LABELS_EN;
+  return dict[category] || category || 'GLB';
+}
 
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
@@ -44,7 +60,8 @@ function formatVnd(value) {
 function formatDate(value) {
   if (!value) return '';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('vi-VN');
+  const locale = getLang() === 'vi' ? 'vi-VN' : 'en-US';
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString(locale);
 }
 
 function injectStyles() {
@@ -53,86 +70,86 @@ function injectStyles() {
   style.id = STYLE_ID;
   style.textContent = `
     .cp-backdrop {
-      position: fixed; inset: 0; z-index: 10070; display: flex; align-items: center; justify-content: center;
-      background: rgba(0,0,0,.64); backdrop-filter: blur(3px); padding: 20px;
-      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #e6e6e6;
+      position: fixed; inset: 0; z-index: var(--z-modal, 10050); display: flex; align-items: center; justify-content: center;
+      background: var(--backdrop-scrim, rgba(0,0,0,.64)); backdrop-filter: blur(3px); padding: 16px;
+      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: var(--text-primary, #e6e6e6);
     }
     .cp-backdrop[hidden], .cp-backdrop [hidden] { display: none !important; }
     .cp-panel {
-      width: min(880px, 100%); max-height: calc(100vh - 40px); display: flex; flex-direction: column;
-      background: #1f1f1f; border: 1px solid #3a3a3a; border-radius: 10px;
-      box-shadow: 0 24px 70px rgba(0,0,0,.65); overflow: hidden;
+      width: min(880px, 100%); max-height: calc(100dvh - 32px); display: flex; flex-direction: column;
+      background: var(--surface-1, #1f1f1f); border: 1px solid var(--border-strong, #3a3a3a); border-radius: 10px;
+      box-shadow: var(--shadow-modal, 0 24px 70px rgba(0,0,0,.65)); overflow: hidden;
     }
-    .cp-head { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid #333; }
-    .cp-head h2 { margin: 0; font-size: 15px; font-weight: 600; color: #fff; }
+    .cp-head { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--border-base, #333); }
+    .cp-head h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary, #fff); }
     .cp-chip {
       font-size: 10px; text-transform: uppercase; letter-spacing: .06em; padding: 2px 8px;
-      border-radius: 999px; border: 1px solid #444; color: #bbb; background: #2a2a2a;
+      border-radius: 999px; border: 1px solid var(--border-strong, #444); color: var(--text-secondary, #bbb); background: var(--surface-2, #2a2a2a);
     }
-    .cp-chip.on { border-color: #2ecc71; color: #8ef0b0; }
+    .cp-chip.on { border-color: var(--semantic-ok, #2ecc71); color: var(--semantic-ok, #8ef0b0); }
     .cp-head .cp-close {
-      margin-left: auto; width: 30px; height: 30px; border-radius: 6px; border: 1px solid #3d3d3d;
-      background: #2a2a2a; color: #ddd; font-size: 18px; line-height: 1; cursor: pointer;
+      margin-left: auto; width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--border-strong, #3d3d3d);
+      background: var(--surface-2, #2a2a2a); color: var(--text-primary, #ddd); font-size: 18px; line-height: 1; cursor: pointer;
     }
-    .cp-head .cp-close:hover { background: #383838; }
-    .cp-tabs { display: flex; gap: 4px; padding: 8px 16px 0; border-bottom: 1px solid #333; }
+    .cp-head .cp-close:hover { background: var(--surface-3, #383838); }
+    .cp-tabs { display: flex; gap: 4px; padding: 8px 16px 0; border-bottom: 1px solid var(--border-base, #333); overflow-x: auto; }
     .cp-tab {
       padding: 7px 12px; border: 0; border-bottom: 2px solid transparent; background: transparent;
-      color: #9aa0a6; cursor: pointer; font: inherit;
+      color: var(--text-muted, #9aa0a6); cursor: pointer; font: inherit; white-space: nowrap;
     }
-    .cp-tab.active { color: #fff; border-bottom-color: #f0a04b; }
+    .cp-tab.active { color: var(--text-primary, #fff); border-bottom-color: var(--accent-primary, #f0a04b); }
     .cp-body { padding: 14px 16px; overflow: auto; }
-    .cp-section-title { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #8b9096; margin: 4px 0 8px; }
-    .cp-card { border: 1px solid #343434; border-radius: 8px; background: #242424; padding: 11px 12px; margin-bottom: 10px; }
+    .cp-section-title { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted, #8b9096); margin: 4px 0 8px; }
+    .cp-card { border: 1px solid var(--border-base, #343434); border-radius: 8px; background: var(--surface-2, #242424); padding: 11px 12px; margin-bottom: 10px; }
     .cp-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .cp-row.between { justify-content: space-between; }
-    .cp-muted { color: #9aa0a6; font-size: 12px; }
-    .cp-good { color: #8ef0b0; }
-    .cp-warn { color: #e7c48c; }
-    .cp-bad { color: #ff9b90; }
+    .cp-muted { color: var(--text-secondary, #9aa0a6); font-size: 12px; }
+    .cp-good { color: var(--semantic-ok, #8ef0b0); }
+    .cp-warn { color: var(--semantic-warn, #e7c48c); }
+    .cp-bad { color: var(--semantic-danger, #ff9b90); }
     .cp-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
     .cp-btn {
-      padding: 6px 11px; border-radius: 6px; border: 1px solid #4a4a4a; background: #2c2c2c;
-      color: #eee; cursor: pointer; font: inherit;
+      padding: 6px 11px; border-radius: 6px; border: 1px solid var(--border-strong, #4a4a4a); background: var(--surface-2, #2c2c2c);
+      color: var(--text-primary, #eee); cursor: pointer; font: inherit;
     }
-    .cp-btn:hover:not(:disabled) { background: #3a3a3a; border-color: #5d5d5d; }
-    .cp-btn.primary { background: #a8641f; border-color: #c88136; color: #fff; }
-    .cp-btn.primary:hover:not(:disabled) { background: #bd7526; }
-    .cp-btn.danger { border-color: #6f2c27; color: #ffb4ab; }
+    .cp-btn:hover:not(:disabled) { background: var(--surface-3, #3a3a3a); border-color: var(--accent-primary, #5d5d5d); }
+    .cp-btn.primary { background: var(--accent-primary, #a8641f); border-color: var(--accent-hover, #c88136); color: var(--text-on-accent, #fff); }
+    .cp-btn.primary:hover:not(:disabled) { background: var(--accent-hover, #bd7526); }
+    .cp-btn.danger { border-color: var(--semantic-danger-border, #6f2c27); color: var(--semantic-danger, #ffb4ab); }
     .cp-btn:disabled { opacity: .45; cursor: default; }
     .cp-input {
-      width: 100%; background: #161616; color: #ddd; border: 1px solid #3a3a3a; border-radius: 6px;
+      width: 100%; background: var(--surface-input, #161616); color: var(--text-primary, #ddd); border: 1px solid var(--border-strong, #3a3a3a); border-radius: 6px;
       padding: 7px 9px; font: inherit; margin-top: 4px;
     }
-    .cp-input:focus { outline: 1px solid #f0a04b; border-color: #f0a04b; }
-    .cp-field { display: block; font-size: 12px; color: #b9bec4; margin: 0 0 10px; }
+    .cp-input:focus { outline: 1px solid var(--accent-primary, #f0a04b); border-color: var(--accent-primary, #f0a04b); }
+    .cp-field { display: block; font-size: 12px; color: var(--text-secondary, #b9bec4); margin: 0 0 10px; }
     .cp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
-    .cp-plan { border: 1px solid #3a3a3a; border-radius: 8px; padding: 11px; background: #242424; }
-    .cp-plan h4 { margin: 0 0 2px; font-size: 13px; }
-    .cp-plan .cp-price { font-size: 16px; color: #fff; margin: 4px 0; }
-    .cp-badge { font-size: 10px; color: #f0a04b; border: 1px solid #6a4b1f; border-radius: 999px; padding: 1px 7px; }
+    .cp-plan { border: 1px solid var(--border-base, #3a3a3a); border-radius: 8px; padding: 11px; background: var(--surface-2, #242424); }
+    .cp-plan h4 { margin: 0 0 2px; font-size: 13px; color: var(--text-primary); }
+    .cp-plan .cp-price { font-size: 16px; color: var(--text-primary, #fff); margin: 4px 0; }
+    .cp-badge { font-size: 10px; color: var(--accent-primary, #f0a04b); border: 1px solid var(--semantic-warn-border, #6a4b1f); border-radius: 999px; padding: 1px 7px; }
     .cp-list { display: flex; flex-direction: column; gap: 6px; }
-    .cp-item { border: 1px solid #333; border-radius: 7px; padding: 9px 10px; background: #212121; }
-    .cp-item .cp-name { font-weight: 600; word-break: break-word; }
-    .cp-item .cp-meta { color: #8b9096; font-size: 11px; margin-top: 2px; }
-    .cp-empty { border: 1px dashed #3a3a3a; border-radius: 7px; padding: 16px; text-align: center; color: #888; }
+    .cp-item { border: 1px solid var(--border-base, #333); border-radius: 7px; padding: 9px 10px; background: var(--surface-0, #212121); }
+    .cp-item .cp-name { font-weight: 600; word-break: break-word; color: var(--text-primary); }
+    .cp-item .cp-meta { color: var(--text-muted, #8b9096); font-size: 11px; margin-top: 2px; }
+    .cp-empty { border: 1px dashed var(--border-strong, #3a3a3a); border-radius: 7px; padding: 16px; text-align: center; color: var(--text-muted, #888); }
     .cp-setup pre {
-      background: #141414; border: 1px solid #333; border-radius: 6px; padding: 10px;
-      color: #cfd8dc; font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--surface-input, #141414); border: 1px solid var(--border-base, #333); border-radius: 6px; padding: 10px;
+      color: var(--text-secondary, #cfd8dc); font: 12px/1.55 var(--b-font-main, system-ui, sans-serif);
       white-space: pre-wrap; word-break: break-word; margin: 0;
     }
-    .cp-tag { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #2d2d2d; color: #bbb; }
+    .cp-tag { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--surface-3, #2d2d2d); color: var(--text-secondary, #bbb); }
     .cp-qr { display: block; width: 190px; max-width: 100%; border-radius: 8px; background: #fff; padding: 6px; margin: 8px 0; }
     .cp-ledger { display: flex; flex-direction: column; gap: 3px; max-height: 180px; overflow: auto; }
-    .cp-ledger-row { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: #aaa; }
-    .cp-ledger-row strong { color: #ddd; font-weight: 500; }
-    .cp-pay { border: 1px solid #4b3b1d; background: #241d10; border-radius: 8px; padding: 11px; margin-top: 10px; }
+    .cp-ledger-row { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-secondary, #aaa); }
+    .cp-ledger-row strong { color: var(--text-primary, #ddd); font-weight: 500; }
+    .cp-pay { border: 1px solid var(--semantic-warn-border, #4b3b1d); background: var(--semantic-warn-bg, #241d10); border-radius: 8px; padding: 11px; margin-top: 10px; }
     .cp-foot {
       display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-      padding: 9px 16px; border-top: 1px solid #333; color: #8b9096; font-size: 11px;
+      padding: 9px 16px; border-top: 1px solid var(--border-base, #333); color: var(--text-muted, #8b9096); font-size: 11px;
     }
-    .cp-status.ok { color: #8ef0b0; }
-    .cp-status.err { color: #ff9b90; }
+    .cp-status.ok { color: var(--semantic-ok, #8ef0b0); }
+    .cp-status.err { color: var(--semantic-danger, #ff9b90); }
     .cp-busy { opacity: .65; pointer-events: none; }
     .cp-comm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
     .cp-comm-card { border: 1px solid var(--border-base, #343434); border-radius: 8px; background: var(--surface-1, #212228); overflow: hidden; display: flex; flex-direction: column; }
@@ -245,7 +262,7 @@ export class CloudPanel {
           <section data-panel="account">
             <div id="cp-setup" class="cp-setup" hidden>
               <div class="cp-card">
-                <div class="cp-row between"><strong>Cloud is not enabled</strong><span class="cp-tag">server-side</span></div>
+                <div class="cp-row between"><strong>${getLang() === 'vi' ? 'Đồng bộ Cloud chưa được bật' : 'Cloud Sync is not enabled'}</strong><span class="cp-tag">${getLang() === 'vi' ? 'Cục bộ' : 'Local mode'}</span></div>
                 <p class="cp-muted" id="cp-setup-error"></p>
                 <pre id="cp-setup-steps"></pre>
               </div>
@@ -425,7 +442,7 @@ export class CloudPanel {
         </div>
         <div class="cp-foot">
           <span id="cp-status" class="cp-status"></span>
-          <span>Service key server-side · <a href="/TERMS.md" target="_blank" rel="noopener noreferrer" style="color:#9eb8d8">Terms</a> · <a href="/PRIVACY.md" target="_blank" rel="noopener noreferrer" style="color:#9eb8d8">Privacy</a> · <a href="/THIRD_PARTY_LICENSES.md" target="_blank" rel="noopener noreferrer" style="color:#9eb8d8">Licenses</a></span>
+          <span><a href="/TERMS.md" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary, #9eb8d8)">Terms</a> · <a href="/PRIVACY.md" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary, #9eb8d8)">Privacy</a> · <a href="/THIRD_PARTY_LICENSES.md" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary, #9eb8d8)">Licenses</a></span>
         </div>
       </div>
     `;
@@ -738,23 +755,20 @@ export class CloudPanel {
   }
 
   _showSetup(status) {
+    const vi = getLang() === 'vi';
     this._els.setup.hidden = false;
     this._els.auth.hidden = true;
     this._els.account.hidden = true;
-    this._els.setupError.textContent = status.error || 'Cloud is disabled.';
-    this._els.setupSteps.textContent = [
-      '1) Configure Cloudflare Edge worker & bindings in cloudflare.config.ts',
-      '2) Apply cloudflare/supabase_schema.sql in Supabase SQL Editor',
-      '   (includes public bucket "shared-models" & RLS policies)',
-      '3) Bind server secrets (`SUPABASE_SERVICE_KEY`, `STUDIO_BRIDGE_TOKEN`) via `npx cf secrets`',
-      '4) Deploy Edge Worker: `npm run deploy:staging` (or `npm run deploy:prod`)',
-      '',
-      'Never expose the service key in client code or browser.'
-    ].join('\n');
-    const warnings = status.warnings || [];
-    if (warnings.length) {
-      this._els.setupSteps.textContent += '\n\nWarnings:\n- ' + warnings.join('\n- ');
-    }
+    const rawErr = String(status?.error || '');
+    const isHtmlOrHttpDump = /<!DOCTYPE|<html|<head|Error code:\s*404|File not found/i.test(rawErr);
+    this._els.setupError.textContent = (!rawErr || isHtmlOrHttpDump)
+      ? (vi
+        ? 'Cloud Studio hiện đang ở chế độ ngoại tuyến trên phiên bản này.'
+        : 'Cloud Studio is currently offline on this environment.')
+      : rawErr;
+    this._els.setupSteps.textContent = vi
+      ? 'Bạn vẫn có thể dựng hình, chỉnh sửa vật liệu, gắn xương, chạy AI Mocap và lưu/mở tệp dự án (.blend.json / .wbs / .glb) hoàn toàn trên máy.\n\nKhi quản trị viên bật dịch vụ Cloud Sync, tài khoản và thư viện dự án trực tuyến sẽ khả dụng tại đây.'
+      : 'You can continue modeling, shading, rigging, running AI Mocap, and saving/opening local project files (.blend.json / .wbs / .glb) with zero interruptions.\n\nOnce Cloud Sync is enabled for this deployment, sign-in and online projects will appear here.';
   }
 
   _syncAuthProviderControls() {
@@ -1038,7 +1052,7 @@ export class CloudPanel {
         placeholder.className = 'cp-comm-thumb-empty';
         placeholder.innerHTML = iconSvg(item.rigged ? 'layers' : 'sparkles', { size: 18 });
         const placeholderText = document.createElement('span');
-        placeholderText.textContent = `3D · ${COMMUNITY_CAT_LABELS[item.category] || item.category || 'GLB'}`;
+        placeholderText.textContent = `3D · ${getCommunityCatLabel(item.category)}`;
         placeholder.appendChild(placeholderText);
         card.appendChild(placeholder);
       }
@@ -1082,7 +1096,7 @@ export class CloudPanel {
       const meta = document.createElement('div');
       meta.className = 'cp-meta';
       const metaPrefix = document.createTextNode(
-        `${COMMUNITY_CAT_LABELS[item.category] || item.category} · ${item.authorName || 'Creator'} · `
+        `${getCommunityCatLabel(item.category)} · ${item.authorName || 'Creator'} · `
       );
       const sizeSpan = document.createElement('span');
       sizeSpan.className = 'cp-tabular';
@@ -1178,7 +1192,7 @@ export class CloudPanel {
       Number(this.status?.costs?.save_project ?? 1) === 0 &&
       Number(this.status?.costs?.upload_asset ?? 5) === 0
     );
-    this._els.balance.textContent = freeMode ? 'Miễn phí' : credits.toLocaleString('en-US');
+    this._els.balance.textContent = freeMode ? (getLang() === 'vi' ? 'Miễn phí' : 'Free') : credits.toLocaleString('en-US');
     const costs = this.status?.costs || {};
     this._els.costs.textContent = freeMode
       ? 'Lưu dự án & đăng cộng đồng miễn phí (SePay / LemonSqueezy chưa kích hoạt)'
@@ -1205,7 +1219,7 @@ export class CloudPanel {
       price.textContent = formatVnd(plan.priceVnd);
       const amount = document.createElement('div');
       amount.className = 'cp-muted';
-      amount.textContent = `+${Number(plan.credits).toLocaleString('vi-VN')} credit`;
+      amount.textContent = `+${Number(plan.credits).toLocaleString(getLang() === 'vi' ? 'vi-VN' : 'en-US')} credit`;
       const actions = document.createElement('div');
       actions.className = 'cp-actions';
       if (providers.sepay) {
@@ -1430,11 +1444,14 @@ export class CloudPanel {
     const json = this.app.exporter.exportProjectJSON({ download: false });
     const data = JSON.parse(json);
     const id = forceNew ? '' : this.currentProjectId;
-    const result = await this.client.saveProject(name, data, id, id ? {
-      overwrite: true, expectedUpdatedAt: this.currentProjectRevision,
-    } : {});
-    this.currentProjectId = result.project.id;
-    this.currentProjectRevision = result.project.updatedAt;
+    let result;
+    const current = await this.app.projectSession.saveCloud(async () => {
+      result = await this.client.saveProject(name, data, id, id ? {
+        overwrite: true, expectedUpdatedAt: this.currentProjectRevision,
+      } : {});
+      return result;
+    });
+    if (!current) return;
     const msg = this.status?.freeMode
       ? `Saved private project "${result.project.name}" to Supabase.`
       : `Saved "${result.project.name}" · ${result.project.credits} credits remaining.`;
@@ -1444,8 +1461,14 @@ export class CloudPanel {
 
   async _openProject(projectId) {
     this._setStatus('Opening project…');
+    const options = this.app.projectSession.openOptions(false, true);
     const result = await this.client.getProject(projectId);
-    await this.app.exporter.importProjectJSON(result.project.data);
+    const opened = await this.app.exporter.importProjectJSON(result.project.data, options);
+    if (opened?.cancelled) {
+      this._setStatus('Open cancelled.');
+      return;
+    }
+    if (!opened?.success) throw new Error('Could not open Cloud project.');
     this.currentProjectId = result.project.id;
     this.currentProjectRevision = result.project.updatedAt;
     this._els.projectName.value = result.project.name;

@@ -19,13 +19,22 @@
     "deploy:prod": "node scripts/check_publication.mjs && STUDIO_R2_CDN=1 HUNGER_ENV=production cf deploy -m production",
     "test": "bash tests/run_all.sh",
     "test:fast": "bash tests/run_all.sh --fast",
-    "test:browser": "node tests/run_browser_suites.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_agent_execution_integrity_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_cloud_export_browser.mjs && node tests/test_track46_skills_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track47_scene_intel_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track49b_multimodal_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track410a_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track410b_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track410c_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_browser.mjs --dev",
-    "test:dist": "node tests/test_dist_production.mjs --build && node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track49b_multimodal_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track410a_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track410b_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track410c_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_browser.mjs --dist",
-    "test:track3:gpu": "REQUIRE_HARDWARE_GPU=1 node tests/test_track3_p0_gpu.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_pbr.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_abi_color.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_webgpu_tsl.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_video_4k.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_lifetime_scale.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_embed_e2e.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_visual_qa.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track39_regressions.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track392_closeout.mjs"
+    "test:ui50:mutations": "node tests/test_track50_ui_safety_browser.mjs --software --mutations",
+    "test:browser": "node tests/run_browser_suites.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_agent_execution_integrity_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track45d2_video_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track45d3_cloud_export_browser.mjs && node tests/test_track46_skills_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track47_scene_intel_browser.mjs && node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track49b_multimodal_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track410a_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track410b_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track410c_browser.mjs --dev && node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_browser.mjs --dev && node tests/test_track50_ui_safety_browser.mjs --software --dev && NO_SHOTS=1 node tests/test_track52_shell.mjs dev && node tests/test_track52_frontend.mjs dev",
+    "test:dist": "node tests/test_dist_production.mjs --build && node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track49b_multimodal_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track410a_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track410b_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track410c_browser.mjs --dist && node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_browser.mjs --dist && node tests/test_track50_ui_safety_browser.mjs --software --dist && NO_SHOTS=1 node tests/test_track52_shell.mjs dist && node tests/test_track52_frontend.mjs dist",
+    "test:track3:gpu": "REQUIRE_HARDWARE_GPU=1 node tests/test_track3_p0_gpu.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_pbr.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_abi_color.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_webgpu_tsl.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_video_4k.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_lifetime_scale.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_embed_e2e.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track3_visual_qa.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track39_regressions.mjs && REQUIRE_HARDWARE_GPU=1 node tests/test_track392_closeout.mjs",
+    "dev": "vite --host 127.0.0.1",
+    "check:ui": "tsc --noEmit",
+    "ui:static": "node scripts/build-shell.mjs",
+    "prepare": "node -e \"if(require('fs').existsSync('scripts/build-shell.mjs') && require('fs').existsSync('node_modules/esbuild')) import('./scripts/build-shell.mjs')\""
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
     "cf": "1.0.0-rc.6",
+    "esbuild": "0.27.7",
+    "typescript": "5.9.3",
     "vite": "^7.3.8"
   },
   "dependencies": {
@@ -34,10 +43,16 @@
     "@gltf-transform/functions": "^4.5.1",
     "@nasedkinpv/opensubdiv-wasm": "^0.3.0",
     "@pixiv/three-vrm": "^3.6.1",
+    "@radix-ui/react-focus-scope": "1.3.5",
+    "@radix-ui/react-tabs": "1.2.6",
     "assimpjs": "^0.0.10",
+    "dockview-core": "8.11.1",
     "manifold-3d": "^4.0.0",
     "meshoptimizer": "^1.3.0",
     "occt-wasm": "^5.27.0",
-    "xatlas-wasm": "^0.2.0"
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "xatlas-wasm": "^0.2.0",
+    "zustand": "5.1.1"
   }
 }

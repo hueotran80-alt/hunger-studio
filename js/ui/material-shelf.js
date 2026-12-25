@@ -25,11 +25,11 @@ export class MaterialShelf {
       <div class="shelf-header">
         <div class="shelf-title" role="tablist" aria-label="Material Shelf Categories" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <span>PBR Materials</span>
-          <button type="button" role="tab" aria-selected="true" class="shelf-tab-btn active" data-tab="presets" style="font-size:10px;padding:2px 6px;border-radius:3px;border:1px solid #444;background:#2f3542;color:#e5e7eb;cursor:pointer;">Presets (24)</button>
-          <button type="button" role="tab" aria-selected="false" class="shelf-tab-btn" data-tab="procedural" style="font-size:10px;padding:2px 6px;border-radius:3px;border:1px solid #444;background:#1c1f26;color:#9ca3af;cursor:pointer;">Arch Procedural (9)</button>
-          <span id="shelf-slot-wrap" style="display:none;align-items:center;gap:4px;font-size:10px;color:#93c5fd;">
+          <button type="button" role="tab" aria-selected="true" class="shelf-tab-btn active" data-tab="presets">Presets (24)</button>
+          <button type="button" role="tab" aria-selected="false" class="shelf-tab-btn" data-tab="procedural">Arch Procedural (9)</button>
+          <span id="shelf-slot-wrap" style="display:none;align-items:center;gap:4px;font-size:10px;color:var(--b-accent-blue, #93c5fd);">
             <label for="shelf-slot-select">Slot</label>
-            <select id="shelf-slot-select" aria-label="Target Material Slot" style="font-size:10px;padding:1px 4px;background:#1c1f26;color:#e5e7eb;border:1px solid #444;border-radius:3px;"></select>
+            <select id="shelf-slot-select" aria-label="Target Material Slot"></select>
           </span>
         </div>
         <div class="shelf-actions">
@@ -50,8 +50,6 @@ export class MaterialShelf {
           const active = b.dataset.tab === this.activeTab;
           b.classList.toggle('active', active);
           b.setAttribute('aria-selected', active ? 'true' : 'false');
-          b.style.background = active ? '#2f3542' : '#1c1f26';
-          b.style.color = active ? '#e5e7eb' : '#9ca3af';
         });
         this.renderPresets();
       });
@@ -288,7 +286,19 @@ export class MaterialShelf {
       });
     }
     if (typeof window !== 'undefined') {
-      window.addEventListener('blender:material-changed', () => this._syncSlotAndHighlight());
+      this._onMaterialChanged = () => this._syncSlotAndHighlight();
+      window.addEventListener('blender:material-changed', this._onMaterialChanged);
+    }
+  }
+
+  onShow() {
+    this._syncSlotAndHighlight();
+  }
+
+  dispose() {
+    if (typeof window !== 'undefined' && this._onMaterialChanged) {
+      window.removeEventListener('blender:material-changed', this._onMaterialChanged);
+      this._onMaterialChanged = null;
     }
   }
 }

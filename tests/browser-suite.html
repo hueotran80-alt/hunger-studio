@@ -1304,6 +1304,7 @@
           win.paintMode.exit();
 
           // 3) Shader Node Editor procedural preset renders in live WebGL without GLSL error
+          await win.app.ensureShaderEditor();
           if (!win.shaderEditor) throw new Error('ShaderNodeEditorUI chưa khởi tạo');
           win.shaderEditor.syncFromSelection();
           win.shaderEditor.applyPresetGraph('procedural_stone');
@@ -1467,12 +1468,16 @@
           sm.select(rawMesh);
 
           // 1. Switch Inspector -> armature tab, verify Bone Heat solver default & click Auto-Bind
-          const clickTab = (name) => {
+          const clickTab = async (name) => {
+            if (inspector.openTabAndWait) {
+              await inspector.openTabAndWait(name);
+              return;
+            }
             const btn = win.document.querySelector(`.prop-tab-btn[data-tab="${name}"]`);
             if (!btn) throw new Error(`Không tìm thấy tab Inspector "${name}"`);
             btn.click();
           };
-          clickTab('armature');
+          await clickTab('armature');
           await new Promise((r) => setTimeout(r, 30));
           const modeSel = win.document.getElementById('sel-insp-skin-mode');
           const bindBtn = win.document.getElementById('btn-inspector-auto-skin');
@@ -1485,7 +1490,7 @@
           if (!skinned?.isSkinnedMesh) throw new Error('Auto-Bind Bone Heat không tạo SkinnedMesh');
 
           // 2. Switch Inspector -> data tab, verify Vertex Groups synced & Add new group button works
-          clickTab('data');
+          await clickTab('data');
           await new Promise((r) => setTimeout(r, 30));
           const vgBefore = win.document.querySelectorAll('.vg-list-row').length;
           const addVgBtn = win.document.getElementById('btn-vg-add');
@@ -1496,7 +1501,7 @@
           if (vgAfter !== 5) throw new Error(`Click + Vertex Group không thêm nhóm mới (${vgAfter})`);
 
           // 3. Armature tab: Edit Bone -> use_connect, Bone Collection visibility, IK/FK snap
-          clickTab('armature');
+          await clickTab('armature');
           await new Promise((r) => setTimeout(r, 30));
           rig.enterEditBoneMode(arm);
           rig.selectBone(lFore);
@@ -1948,9 +1953,13 @@
           mesh.geometry.addGroup(18, 18, 1);
           mesh.material = [m0, m1];
           sceneManager.select(mesh);
-          doc.querySelector('.prop-tab-btn[data-tab="material"]')?.click();
-          inspector.render();
-          await sleep(80);
+          if (inspector.openTabAndWait) {
+            await inspector.openTabAndWait('material');
+          } else {
+            doc.querySelector('.prop-tab-btn[data-tab="material"]')?.click();
+            inspector.render();
+            await sleep(80);
+          }
 
           // Apply preset on slot 1 via MaterialShelf
           const slotSelect = doc.getElementById('shelf-slot-select');

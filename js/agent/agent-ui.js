@@ -100,8 +100,33 @@ export class AgentUI {
   }
 
   init() {
+    if (this._initialized) return;
+    this._initialized = true;
+    const onUser = (e) => {
+      if (!e.isTrusted) return;
+      if (!this.ctx.events?.handlers?.get('user:action')?.size) return;
+      this._ensureObserver();
+      let el = e.target?.closest?.('[data-agent-id]');
+      if (!el && e.target?.closest) {
+        const ctrl = e.target.closest(CONTROL_SELECTOR);
+        if (ctrl && !ctrl.closest('.agent-ui-root')) {
+          this.tagElement(ctrl);
+          el = ctrl;
+        }
+      }
+      if (!el || el.closest('.agent-ui-root')) return;
+      this.ctx.events.emit('user:action', {
+        event: e.type, id: el.dataset.agentId, type: el.dataset.agentType,
+        label: el.dataset.agentLabel, panel: el.dataset.agentPanel, value: this._value(el), ts: Date.now()
+      });
+    };
+    document.addEventListener('click', onUser, true);
+    document.addEventListener('change', onUser, true);
+  }
+
+  _ensureObserver() {
+    if (this._observer) return;
     this._injectStyle();
-    this.tagAll();
     // Streaming text and construction progress can change on every frame.
     // Retag affected controls and labels instead of scanning the entire editor.
     this._dirtyRoots = new Set();
@@ -120,17 +145,6 @@ export class AgentUI {
       this._schedule();
     });
     this._observer.observe(document.body, { childList: true, subtree: true });
-    const onUser = (e) => {
-      if (!e.isTrusted) return;
-      const el = e.target?.closest?.('[data-agent-id]');
-      if (!el || el.closest('.agent-ui-root')) return;
-      this.ctx.events.emit('user:action', {
-        event: e.type, id: el.dataset.agentId, type: el.dataset.agentType,
-        label: el.dataset.agentLabel, panel: el.dataset.agentPanel, value: this._value(el), ts: Date.now()
-      });
-    };
-    document.addEventListener('click', onUser, true);
-    document.addEventListener('change', onUser, true);
   }
 
   _schedule() {
@@ -193,7 +207,7 @@ export class AgentUI {
     if (el.tagName === 'CANVAS') return el === this.ctx.engine?.renderer?.domElement ? '3D Viewport' : clean(el.id);
     if (el.matches('input,select,textarea')) {
       if (el.id) {
-        const lab = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const lab = this._labels ? this._labels.get(el.id) : document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
         if (lab) return clean(lab.textContent);
       }
       const wrapLabel = el.closest('label');
@@ -215,7 +229,7 @@ export class AgentUI {
     if (el === this.ctx.engine?.renderer?.domElement) return 'viewport';
     const id = el.id;
     if (id && !DYNAMIC_ID.test(id)) {
-      const dup = document.querySelectorAll(`[id="${CSS.escape(id)}"]`).length > 1;
+      const dup = this._duplicates ? this._duplicates.has(id) : document.querySelectorAll(`[id="${CSS.escape(id)}"]`).length > 1;
       return dup ? `${panel}.${id}` : id;
     }
     const row = el.closest('.outliner-item');
@@ -280,8 +294,23 @@ export class AgentUI {
   }
 
   tagAll(root = document) {
+    this._ensureObserver();
     const els = root.querySelectorAll(CONTROL_SELECTOR);
-    els.forEach(el => this._tagControl(el));
+    // Build indexes only for this synchronous pass. Dynamic retagging must
+    // keep using the current document, even after panel replacement.
+    if (root === document) {
+      this._labels = new Map();
+      this._duplicates = new Set();
+      const seen = new Set();
+      for (const node of document.querySelectorAll('[id],label[for]')) {
+        if (node.htmlFor && !this._labels.has(node.htmlFor)) this._labels.set(node.htmlFor, node);
+        if (!node.id) continue;
+        if (seen.has(node.id)) this._duplicates.add(node.id);
+        seen.add(node.id);
+      }
+    }
+    try { els.forEach(el => this._tagControl(el)); }
+    finally { this._labels = this._duplicates = null; }
     this._dropDetached();
     return els.length;
   }
@@ -472,7 +501,14 @@ export class AgentUI {
     }
     const app = window.app;
     switch (p.kind) {
-      case 'dock': document.querySelector(`.dock-tab[data-pane="${p.pane}"]`)?.click(); break;
+      case 'dock': {
+        if (app?.dockviewWorkspace?.isActive) {
+          app.blenderProTools?.toggleBottomDock(false);
+          app.dockviewWorkspace.api?.getPanel('bottom-dock')?.api?.setActive?.();
+        }
+        document.querySelector(`.dock-tab[data-pane="${p.pane}"]`)?.click();
+        break;
+      }
       case 'workspace': document.querySelector(`.workspace-tab[data-workspace="${p.ws}"]`)?.click(); break;
       case 'menu': {
         const m = document.getElementById(panelId);
@@ -485,9 +521,9 @@ export class AgentUI {
         break;
       }
       case 'sidebar': {
-        const sb = document.getElementById('sidebar-right');
-        if (sb && sb.style.display === 'none') sb.style.display = 'flex';
-        app?.engine?.onResize?.();
+        if (!app?._openSidebar?.(panelId)) {
+          throw new AgentError('E_DISCONNECTED', 'Panel unavailable', panelId, 'ui.openPanel');
+        }
         break;
       }
       case 'toolbar': {
@@ -496,10 +532,34 @@ export class AgentUI {
         break;
       }
       case 'inspector-tab': {
-        const sb = document.getElementById('sidebar-right');
-        if (sb && sb.style.display === 'none') sb.style.display = 'flex';
+        if (!app?._openSidebar?.('inspector')) {
+          throw new AgentError('E_DISCONNECTED', 'Panel unavailable', panelId, 'ui.openPanel');
+        }
         const btn = document.querySelector(`.prop-tab-btn[data-tab="${p.tab}"]`);
         if (!btn) throw new AgentError('E_NOT_FOUND', `Inspector tab '${p.tab}' is not available`, 'Select an object first: agent.scene.select([agentId]).', 'ui.openPanel');
+        const inspector = app?.inspector || window.inspector;
+        if (inspector?.openTabAndWait) {
+          const expectedUuid = inspector.targetObject?.uuid || null;
+          let readiness;
+          try {
+            readiness = await inspector.openTabAndWait(p.tab, { objectUuid: expectedUuid });
+          } catch (err) {
+            const reason = err?.code || 'E_LOAD_FAILED';
+            const agentCode = reason === 'E_SELECTION_CHANGED' ? 'E_CONFLICT'
+              : (reason === 'E_TAB_SUPERSEDED' || reason === 'E_ABORTED') ? 'E_CANCELLED'
+              : reason === 'E_TIMEOUT' ? 'E_TIMEOUT'
+              : reason === 'E_NOT_FOUND' ? 'E_NOT_FOUND'
+              : 'E_DISCONNECTED';
+            throw new AgentError(
+              agentCode,
+              `[${reason}] Inspector tab '${p.tab}' failed readiness: ${err?.message || err}`,
+              'Ensure the Inspector panel stays open, selection does not change mid-load, and retry.',
+              'ui.openPanel'
+            );
+          }
+          this.tagAll();
+          return { panel: panelId, active: this.activePanel(), readiness };
+        }
         btn.click();
         break;
       }
@@ -517,7 +577,17 @@ export class AgentUI {
     switch (p.kind) {
       case 'menu': document.getElementById(panelId)?.classList.remove('open'); break;
       case 'popover': if (this._popoverOpen()) (document.getElementById('btn-popover-close') || document.getElementById('btn-shading-popover'))?.click(); break;
-      case 'sidebar': { const sb = document.getElementById('sidebar-right'); if (sb) sb.style.display = 'none'; window.app?.engine?.onResize?.(); break; }
+      case 'sidebar': {
+        const host = window.app?.dockviewWorkspace;
+        if (host?.isActive) host.api.getPanel(panelId)?.api.close();
+        else {
+          const sb = document.getElementById('sidebar-right');
+          if (document.body.classList.contains('mobile-sidebar-open')) document.getElementById('btn-drawer-sidebar')?.click();
+          else if (sb) sb.style.display = 'none';
+          window.app?.engine?.onResize?.();
+        }
+        break;
+      }
       case 'toolbar': { const tb = document.querySelector('.blender-toolbar'); if (tb) tb.style.display = 'none'; break; }
       case 'copilot': (window.app?.aiCopilot || window.aiCopilot)?.hide?.(); break;
       case 'dock':
@@ -611,6 +681,7 @@ export class AgentUI {
   }
 
   highlight(id, ms = 1200) {
+    this._injectStyle();
     let el = this.idToEl.get(id) || this.resolve(id, 'ui.highlight');
     let target = el;
     while (target && !this._visible(target)) target = target.parentElement;
@@ -622,6 +693,7 @@ export class AgentUI {
   }
 
   status(text, { tone = 'info', ttl = 0 } = {}) {
+    this._injectStyle();
     if (!this._statusEl) {
       const el = document.createElement('div');
       el.className = 'agent-ui-root agent-status';
@@ -648,6 +720,7 @@ export class AgentUI {
 
   /** User-facing confirmation; only a trusted (real) click resolves `true`. */
   confirm({ title = 'Confirm', message = '', danger = false, timeoutMs = 120000, signal = null } = {}) {
+    this._injectStyle();
     if (signal?.aborted) return Promise.resolve(false);
     if (this.autoConfirm && !danger) return Promise.resolve(true);
     if (this.autoConfirm && danger && this.autoConfirmDanger) return Promise.resolve(true);

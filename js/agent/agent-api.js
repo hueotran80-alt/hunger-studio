@@ -4,7 +4,7 @@ import { AgentError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventB
 import { acquireSceneWriteLease, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSync } from '../core/mutation-guard.js';
 import { verifyAndConsumeVoiceApproval } from '../ai/voice/voice-approval-authority.js';
 import { AgentUI } from './agent-ui.js';
-import { AgentManifest, SHORTCUTS } from './agent-manifest.js';
+import { AgentManifest, API_TOOL_DEFS, SHORTCUTS } from './agent-manifest.js';
 import { createAssetTools } from './agent-assets.js';
 import { createUvDecalTools } from './agent-uv-decal.js';
 import { createCadTools } from './agent-cad.js';
@@ -1316,6 +1316,12 @@ export async function createAgent(app) {
   });
   Object.defineProperty(agent, '_identityLookup', { value: Object.freeze({ get: id => ctx.ids.get(id) }) });
   Object.defineProperty(agent, '_tx', { value: tx, enumerable: false });
+  // Bootstrap the registry without enumerating live controls and generating
+  // hundreds of UI docs. Keep docs.all() intact for interactive discovery.
+  Object.defineProperty(agent, '_registryDefinitions', {
+    value: () => API_TOOL_DEFS.map(({ id, kind, description, params, agentCallable, browserOnly, requiresConfirm }) =>
+      ({ id, kind, description, params: structuredClone(params), agentCallable, browserOnly, requiresConfirm })),
+  });
   ctx.ui.init();
   for (const key of ['log', 'info', 'warn', 'error', 'debug']) {
     const original = console[key].bind(console);

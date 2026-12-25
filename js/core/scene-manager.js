@@ -5,7 +5,7 @@
 
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { dataBlockRegistry, forEachMaterialTexture } from './data-blocks.js';
+import { DataBlockRegistry, dataBlockRegistry, forEachMaterialTexture } from './data-blocks.js';
 import { CollectionManager } from './collection-manager.js';
 import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
 import { computeCommandBytes } from './history-bus.js';
@@ -202,6 +202,9 @@ export class RemoveObjectCommand extends ObjectHistoryCommand {
     }
     if (this.timelineTracks.length) {
       this.sceneManager.restoreTimelineTracks(this.object, this.timelineTracks);
+    }
+    if (typeof this.sceneManager.select === 'function') {
+      this.sceneManager.select(this.object);
     }
   }
 }
@@ -443,8 +446,10 @@ export class SceneManager extends EventEmitter {
   /**
    * @param {THREE.Scene} threeScene Reference to Three.js scene
    */
-  constructor(threeScene) {
+  constructor(threeScene, options) {
     super();
+    // Legacy callers may pass a camera or engine as the second argument.
+    this.registry = options?.stagedRegistry ?? dataBlockRegistry;
     this.scene = threeScene;
 
     // Registry of user objects (excluding internal helpers, lights, grids)
@@ -464,13 +469,43 @@ export class SceneManager extends EventEmitter {
     this._disposedObjects = new WeakSet();
 
     // Nested Collections & View Layers
-    this.collectionManager = new CollectionManager(this);
+    this.collectionManager = new CollectionManager(this, this.registry);
 
     // Default object container in scene if desired
     this.rootContainer = new THREE.Group();
     this.rootContainer.name = 'Scene_Collection';
     this.rootContainer.userData.isSystemObject = true;
     this.scene.add(this.rootContainer);
+  }
+
+  // Run registration against an isolated root. Nothing here may clear the
+  // active document, publish events to its listeners or touch its registry.
+  prepareReplacement(nodes, data) {
+    const staged = new SceneManager(new THREE.Scene(), { stagedRegistry: new DataBlockRegistry() });
+    for (const node of nodes) {
+      if (node.userData.id && staged.objects.has(node.userData.id)) throw new Error('Duplicate project object ID.');
+      this.addObject.call(staged, node, null, false, false);
+    }
+    staged.registry.fromJSON(data.dataBlocks, staged.rootContainer);
+    if (data.collectionsData) {
+      this.collectionManager.fromJSON.call(staged.collectionManager, data.collectionsData, { silent: true });
+    }
+    return staged;
+  }
+
+  publishReplacement(staged) {
+    const { collections, viewLayers, activeCollectionId, activeViewLayerId } = staged.collectionManager;
+    Object.assign(this.collectionManager, { collections, viewLayers, activeCollectionId, activeViewLayerId });
+    Object.assign(this.registry, staged.registry);
+    for (const [id, node] of staged.objects) {
+      this.rootContainer.add(node);
+      this.objects.set(id, node);
+    }
+    this.markEdited();
+    for (const object of staged.objects.values()) {
+      this._restoreRigHelpersForAddedObject(object);
+      this.emit('objectAdded', { object, parent: this.rootContainer });
+    }
   }
 
   // Staged objects are not part of the document until publication.
@@ -556,10 +591,10 @@ export class SceneManager extends EventEmitter {
 
     // Register in map (incremental O(subtree) instead of O(N²) full scene scan)
     this.objects.set(object.userData.id, object);
-    if (typeof dataBlockRegistry.registerObject === 'function') {
-      dataBlockRegistry.registerObject(object);
+    if (typeof this.registry.registerObject === 'function') {
+      this.registry.registerObject(object);
     } else {
-      dataBlockRegistry.syncFromScene(this.rootContainer);
+      this.registry.syncFromScene(this.rootContainer);
     }
     this.markEdited();
 
@@ -571,7 +606,7 @@ export class SceneManager extends EventEmitter {
     this.collectionManager?.ensureObjectTracked(object);
 
     // Restore any detached SkeletonHelper / IK helper & rig state AFTER collection membership is tracked
-    this._restoreRigHelpersForAddedObject(object);
+    if (this.registry === dataBlockRegistry) this._restoreRigHelpersForAddedObject(object);
 
     this.emit('objectAdded', { object, parent: targetParent });
 
@@ -2555,8 +2590,6 @@ export class SceneManager extends EventEmitter {
         this._disposeHelperSubtree(rigSystem.skeletonHelper, ctx.disposedGeos, ctx.disposedMats);
         rigSystem.skeletonHelper = null;
       }
-      const modeIndicator = typeof document !== 'undefined' ? document.getElementById('mode-indicator-text') : null;
-      if (modeIndicator) modeIndicator.textContent = 'Object Mode';
     }
     const studio = this._getRapidStudio();
     if (studio) {

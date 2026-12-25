@@ -27,7 +27,7 @@ const SOCKET_COLORS = {
 
 export class ShaderNodeEditorUI {
   constructor(container, options = {}) {
-    this.container = typeof container === 'string' ? document.querySelector(container) : container;
+    const host = typeof container === 'string' ? document.querySelector(container) : container;
     this.sceneManager = options.sceneManager || null;
     this.engine = options.engine || null;
 
@@ -48,18 +48,24 @@ export class ShaderNodeEditorUI {
     this._nodeEls = new Map();
     this._committedGraphByMat = new WeakMap();
 
-    this._initDOM();
-    this._bindEvents();
+    // Explicit null supports material synchronization without an editor surface.
+    // A missing selector is still an error for the interactive editor.
+    if (container !== null) {
+      this._initDOM(host);
+      this._bindEvents();
+    }
     this.syncFromSelection();
   }
 
-  _initDOM() {
-    if (!this.container) return;
-    this.container.innerHTML = '';
+  get container() { return this.rootEl?.parentElement ?? null; }
+
+  _initDOM(host) {
+    if (!host) throw new Error('Shader editor container missing');
+    host.innerHTML = '';
 
     const root = document.createElement('div');
     root.id = 'shader-node-editor';
-    root.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;background:#18191d;color:#ddd;font-size:11px;position:relative;user-select:none;';
+    root.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;background:var(--b-bg-darker, #18191d);color:var(--b-text-primary, #ddd);font-size:11px;position:relative;user-select:none;';
 
     const nodeOptions = Object.entries(SHADER_NODE_DEFS)
       .filter(([k]) => k !== 'MaterialOutput')
@@ -67,15 +73,15 @@ export class ShaderNodeEditorUI {
       .join('');
 
     root.innerHTML = `
-      <div class="sg-toolbar" style="display:flex;align-items:center;gap:6px;padding:5px 10px;background:#24262c;border-bottom:1px solid #353842;flex-wrap:wrap;">
-        <span style="font-weight:600;color:#fff;">Shader Nodes</span>
-        <span id="sg-active-mat-name" style="padding:2px 6px;border-radius:3px;background:#1a1c22;border:1px solid #3b3f4c;color:#93c5fd;">No Material</span>
-        <select id="sg-slot-select" aria-label="Material Slot" style="display:none;height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;"></select>
-        <select id="sg-add-node-select" aria-label="Add Shader Node" style="height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;">
+      <div class="sg-toolbar" style="display:flex;align-items:center;gap:6px;padding:5px 10px;background:var(--b-bg-header, #24262c);border-bottom:1px solid var(--b-border-dark, #353842);flex-wrap:wrap;">
+        <span style="font-weight:600;color:var(--b-text-highlight, #fff);">Shader Nodes</span>
+        <span id="sg-active-mat-name" style="padding:2px 6px;border-radius:3px;background:var(--b-bg-input, #1a1c22);border:1px solid var(--b-border-base, #3b3f4c);color:var(--b-accent-blue, #93c5fd);">No Material</span>
+        <select id="sg-slot-select" aria-label="Material Slot" style="display:none;height:22px;background:var(--b-bg-input, #1c1e24);color:var(--b-text-primary, #eee);border:1px solid var(--b-border-base, #3f4451);border-radius:3px;padding:0 4px;"></select>
+        <select id="sg-add-node-select" aria-label="Add Shader Node" style="height:22px;background:var(--b-bg-input, #1c1e24);color:var(--b-text-primary, #eee);border:1px solid var(--b-border-base, #3f4451);border-radius:3px;padding:0 4px;">
           <option value="">+ Add Node…</option>
           ${nodeOptions}
         </select>
-        <select id="sg-preset-select" aria-label="Shader Graph Presets" style="height:22px;background:#1c1e24;color:#eee;border:1px solid #3f4451;border-radius:3px;padding:0 4px;">
+        <select id="sg-preset-select" aria-label="Shader Graph Presets" style="height:22px;background:var(--b-bg-input, #1c1e24);color:var(--b-text-primary, #eee);border:1px solid var(--b-border-base, #3f4451);border-radius:3px;padding:0 4px;">
           <option value="">Presets…</option>
           <option value="procedural_stone">Noise + ColorRamp + Bump</option>
           <option value="fresnel_rim">Fresnel + Voronoi Coated</option>
@@ -84,13 +90,13 @@ export class ShaderNodeEditorUI {
         <button type="button" id="sg-btn-frame" class="uv-btn" title="Reset Pan & Zoom">Frame</button>
         <button type="button" id="sg-btn-delete" class="uv-btn" title="Delete Selected Node (Del)">Delete</button>
       </div>
-      <div id="sg-stage" tabindex="0" role="application" aria-label="Shader Node Graph Stage — Arrow keys pan or move selected node, Enter on socket connects" style="position:relative;flex:1;overflow:hidden;background-image:radial-gradient(circle,#2f323b 1px,transparent 1px);background-size:20px 20px;cursor:default;">
+      <div id="sg-stage" tabindex="0" role="application" aria-label="Shader Node Graph Stage — Arrow keys pan or move selected node, Enter on socket connects" style="position:relative;flex:1;overflow:hidden;background-image:radial-gradient(circle,var(--b-border-base, #2f323b) 1px,transparent 1px);background-size:20px 20px;cursor:default;">
         <svg id="sg-wire-svg" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;"></svg>
         <div id="sg-world" style="position:absolute;left:0;top:0;transform-origin:0 0;"></div>
       </div>
     `;
 
-    this.container.appendChild(root);
+    host.appendChild(root);
     this.rootEl = root;
     this.stageEl = root.querySelector('#sg-stage');
     this.worldEl = root.querySelector('#sg-world');
@@ -275,6 +281,22 @@ export class ShaderNodeEditorUI {
         }
       });
     }
+    if (typeof ResizeObserver !== 'undefined' && this.stageEl) {
+      this._resizeObserver = new ResizeObserver(() => {
+        if (this.stageEl?.clientWidth > 0) this._renderWires();
+      });
+      this._resizeObserver.observe(this.stageEl);
+    }
+  }
+
+  onShow() {
+    this.syncFromSelection();
+    this._renderWires();
+  }
+
+  dispose() {
+    this._resizeObserver?.disconnect?.();
+    this._resizeObserver = null;
   }
 
   _readCommittedJson(mat) {
@@ -386,7 +408,8 @@ export class ShaderNodeEditorUI {
     if (mat) {
       this._committedGraphByMat.set(mat, existingGraph ? JSON.stringify(existingGraph.toJSON()) : null);
     }
-    this.graph = existingGraph || (mat ? ShaderGraph.createDefault() : null);
+    const matColorHex = mat?.color?.isColor ? `#${mat.color.getHexString()}` : null;
+    this.graph = existingGraph || (mat ? ShaderGraph.createDefault(matColorHex) : null);
     this._pendingKeyboardWire = null;
     if (this.matBadgeEl) {
       this.matBadgeEl.textContent = mat ? (mat.name || `Slot ${slotIdx + 1}`) : 'No Material';
@@ -494,11 +517,11 @@ export class ShaderNodeEditorUI {
     el.tabIndex = 0;
     el.setAttribute('role', 'group');
     el.setAttribute('aria-label', `${def.label} shader node`);
-    el.style.cssText = `position:absolute;left:${node.x}px;top:${node.y}px;width:190px;background:#25272e;border:1px solid ${isSel ? '#f59e0b' : '#3d414d'};border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,0.45);overflow:visible;`;
+    el.style.cssText = `position:absolute;left:${node.x}px;top:${node.y}px;width:190px;background:var(--b-bg-panel, #25272e);color:var(--b-text-primary, #ddd);border:1px solid ${isSel ? '#f59e0b' : 'var(--b-border-base, #3d414d)'};border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,0.28);overflow:visible;`;
     el.addEventListener('focus', () => {
       this.selectedNodeId = node.id;
       this.worldEl?.querySelectorAll('.sg-node').forEach((n) => {
-        n.style.borderColor = n.dataset.nodeId === node.id ? '#f59e0b' : '#3d414d';
+        n.style.borderColor = n.dataset.nodeId === node.id ? '#f59e0b' : 'var(--b-border-base, #3d414d)';
       });
     });
 
@@ -511,7 +534,7 @@ export class ShaderNodeEditorUI {
       el.focus?.({ preventScroll: true });
       this._dragNode = { nodeId: node.id, startX: e.clientX, startY: e.clientY, origX: node.x, origY: node.y };
       this.worldEl.querySelectorAll('.sg-node').forEach((n) => {
-        n.style.borderColor = n.dataset.nodeId === node.id ? '#f59e0b' : '#3d414d';
+        n.style.borderColor = n.dataset.nodeId === node.id ? '#f59e0b' : 'var(--b-border-base, #3d414d)';
       });
     });
     el.appendChild(hdr);
@@ -634,7 +657,7 @@ export class ShaderNodeEditorUI {
       addSlider('Random', 'randomness', 0, 1, 0.05);
     } else if (node.type === 'Mix') {
       const sel = document.createElement('select');
-      sel.style.cssText = 'background:#1b1d22;color:#ddd;border:1px solid #3c404d;border-radius:3px;font-size:10px;';
+      sel.style.cssText = 'background:var(--b-bg-input, #1b1d22);color:var(--b-text-primary, #ddd);border:1px solid var(--b-border-base, #3c404d);border-radius:3px;font-size:10px;';
       ['MIX', 'MULTIPLY', 'ADD', 'SCREEN'].forEach((m) => {
         const opt = document.createElement('option');
         opt.value = m; opt.textContent = m;
@@ -649,7 +672,7 @@ export class ShaderNodeEditorUI {
       body.appendChild(sel);
     } else if (node.type === 'Math') {
       const sel = document.createElement('select');
-      sel.style.cssText = 'background:#1b1d22;color:#ddd;border:1px solid #3c404d;border-radius:3px;font-size:10px;';
+      sel.style.cssText = 'background:var(--b-bg-input, #1b1d22);color:var(--b-text-primary, #ddd);border:1px solid var(--b-border-base, #3c404d);border-radius:3px;font-size:10px;';
       ['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'POWER', 'SINE', 'MIN', 'MAX', 'SMOOTH_MIN', 'LESS_THAN', 'MULTIPLY_ADD'].forEach((m) => {
         const opt = document.createElement('option');
         opt.value = m; opt.textContent = m;
@@ -667,7 +690,7 @@ export class ShaderNodeEditorUI {
       wrap.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:10px;color:#b0b5c0;';
       wrap.innerHTML = '<span>Channel</span>';
       const sel = document.createElement('select');
-      sel.style.cssText = 'background:#1b1d22;color:#ddd;border:1px solid #3c404d;border-radius:3px;font-size:10px;';
+      sel.style.cssText = 'background:var(--b-bg-input, #1b1d22);color:var(--b-text-primary, #ddd);border:1px solid var(--b-border-base, #3c404d);border-radius:3px;font-size:10px;';
       [0, 1].forEach((ch) => {
         const opt = document.createElement('option');
         opt.value = String(ch);
@@ -733,7 +756,7 @@ export class ShaderNodeEditorUI {
       ni.type = 'number';
       ni.step = '0.05';
       ni.value = String(val);
-      ni.style.cssText = 'width:46px;height:16px;background:#181a1f;color:#eee;border:1px solid #3c404d;border-radius:3px;font-size:10px;padding:0 3px;';
+      ni.style.cssText = 'width:46px;height:16px;background:var(--b-bg-input, #181a1f);color:var(--b-text-primary, #eee);border:1px solid var(--b-border-base, #3c404d);border-radius:3px;font-size:10px;padding:0 3px;';
       ni.addEventListener('input', () => {
         const num = parseFloat(ni.value);
         if (Number.isFinite(num)) {
@@ -774,10 +797,13 @@ export class ShaderNodeEditorUI {
       return `<path d="M${x0},${y0} C${x0 + dx},${y0} ${x1 - dx},${y1} ${x1},${y1}" stroke="${color}" stroke-width="2.2" fill="none" stroke-linecap="round"/>`;
     };
 
+    const wireColor = (typeof getComputedStyle === 'function' && this.rootEl)
+      ? (getComputedStyle(this.rootEl).getPropertyValue('--b-text-secondary')?.trim() || '#94a3b8')
+      : '#e2e8f0';
     for (const l of this.graph.links) {
       const p0 = socketPos(l.fromNode, 'out', l.fromSocket);
       const p1 = socketPos(l.toNode, 'in', l.toSocket);
-      if (p0 && p1) paths.push(bezier(p0.x, p0.y, p1.x, p1.y, '#e2e8f0'));
+      if (p0 && p1) paths.push(bezier(p0.x, p0.y, p1.x, p1.y, wireColor));
     }
 
     if (this._wireDrag) {

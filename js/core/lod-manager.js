@@ -451,6 +451,8 @@ export class LODManager {
         const prevGeom = node.geometry;
         const prevTier = node.userData._autoLodTier;
         const prevCastShadow = node.castShadow;
+        // A render-time subdivision or an edit may have installed a newer mesh.
+        if (!node.userData._autoLodGeoms.includes(prevGeom)) return;
         if (g0 && (prevGeom !== g0 || prevTier !== 0)) {
           saved.push([node, prevGeom, prevTier, prevCastShadow]);
           node.geometry = g0;

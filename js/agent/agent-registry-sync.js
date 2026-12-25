@@ -15,7 +15,9 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
 
   let raw = [];
   try {
-    if (typeof agent.docs?.all === 'function') {
+    if (typeof agent._registryDefinitions === 'function') {
+      raw = agent._registryDefinitions();
+    } else if (typeof agent.docs?.all === 'function') {
       const res = await agent.docs.all();
       raw = Array.isArray(res) ? res : (Array.isArray(res?.data) ? res.data : []);
     }
@@ -33,6 +35,11 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
   };
 
   let registered = 0;
+  const yieldSlice = () => (
+    globalThis.scheduler?.postTask
+      ? globalThis.scheduler.postTask(() => {}, { priority: 'background' })
+      : new Promise(resolve => setTimeout(resolve, 0))
+  );
   for (const def of raw) {
     if (def?.kind && def.kind !== 'api') continue;
     const id = def?.toolId || def?.id;
@@ -66,6 +73,9 @@ export async function syncAgentToolsToRegistry({ commandRegistry, sceneManager =
       },
     }, { replace: true, trustedReadOnly: true });
     registered += 1;
+    if (registered % 35 === 0 && typeof window !== 'undefined') {
+      await yieldSlice();
+    }
   }
   return registered;
 }

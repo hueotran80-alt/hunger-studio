@@ -62,10 +62,10 @@ export class PhysicsPanel {
   _build() {
     if (!this.container) return;
     this.container.innerHTML = `
-      <div style="display:flex; flex-direction:column; height:100%; gap:8px; padding:10px 12px; overflow:auto; color:#ddd; font-size:12px;">
+      <div style="display:flex; flex-direction:column; height:100%; gap:8px; padding:10px 12px; overflow:auto; color:var(--b-text-primary, #ddd); font-size:12px;">
         <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-          <b style="color:#8ab4f8;">Rigid Body Physics</b>
-          <span id="phys-status" style="color:#999;"></span>
+          <b style="color:var(--b-accent-blue, #8ab4f8);">Rigid Body Physics</b>
+          <span id="phys-status" style="color:var(--b-text-muted, #999);"></span>
           <div style="flex:1"></div>
           ${this._button('phys-play', '▶ Play')}
           ${this._button('phys-pause', '⏸ Pause')}
@@ -79,14 +79,14 @@ export class PhysicsPanel {
           <label style="display:flex; gap:6px; align-items:center;" title="Show Rapier collider and joint wireframe">
             <input type="checkbox" id="phys-debug-wire"> Wireframe 3D
           </label>
-          <label style="display:flex; gap:4px; align-items:center; color:#aaa;">
-            Gravity Y: <input id="phys-gravity-y" type="number" step="0.5" value="-9.81" style="width:58px; background:#2a2a2a; color:#fff; border:1px solid #444; border-radius:3px; padding:2px 4px;"> m/s²
+          <label style="display:flex; gap:4px; align-items:center; color:var(--b-text-secondary, #aaa);">
+            Gravity Y: <input id="phys-gravity-y" type="number" step="0.5" value="-9.81" style="width:58px; background:var(--b-bg-input, #2a2a2a); color:var(--b-text-primary, #fff); border:1px solid var(--b-border-base, #444); border-radius:3px; padding:2px 4px;"> m/s²
           </label>
           <div style="flex:1"></div>
-          <label>Bake frames: <input id="phys-bake-frames" type="number" min="1" max="5000" value="120" style="width:64px; background:#2a2a2a; color:#fff; border:1px solid #444; border-radius:3px; padding:2px 4px;"></label>
+          <label>Bake frames: <input id="phys-bake-frames" type="number" min="1" max="5000" value="120" style="width:64px; background:var(--b-bg-input, #2a2a2a); color:var(--b-text-primary, #fff); border:1px solid var(--b-border-base, #444); border-radius:3px; padding:2px 4px;"></label>
           ${this._button('phys-bake', 'Bake → Timeline')}
         </div>
-        <div id="phys-editor" style="border-top:1px solid #333; padding-top:8px;"></div>
+        <div id="phys-editor" style="border-top:1px solid var(--b-border-dark, #333); padding-top:8px;"></div>
       </div>
     `;
 
@@ -177,17 +177,17 @@ export class PhysicsPanel {
 
   _numberField(id, label, value, step = 0.1) {
     value = Number.isFinite(value) ? value : 0;
-    return `<label style="display:flex; flex-direction:column; gap:2px; color:#aaa;">
+    return `<label style="display:flex; flex-direction:column; gap:2px; color:var(--b-text-secondary, #aaa);">
       ${label}
       <input id="${id}" type="number" step="${step}" value="${value}"
-        style="width:80px; background:#2a2a2a; color:#fff; border:1px solid #444; border-radius:3px; padding:3px 5px;">
+        style="width:80px; background:var(--b-bg-input, #2a2a2a); color:var(--b-text-primary, #fff); border:1px solid var(--b-border-base, #444); border-radius:3px; padding:3px 5px;">
     </label>`;
   }
 
   _selectField(id, label, options, value, labels = {}) {
-    return `<label style="display:flex; flex-direction:column; gap:2px; color:#aaa;">
+    return `<label style="display:flex; flex-direction:column; gap:2px; color:var(--b-text-secondary, #aaa);">
       ${label}
-      <select id="${id}" style="background:#2a2a2a; color:#fff; border:1px solid #444; border-radius:3px; padding:3px 5px;">
+      <select id="${id}" style="background:var(--b-bg-input, #2a2a2a); color:var(--b-text-primary, #fff); border:1px solid var(--b-border-base, #444); border-radius:3px; padding:3px 5px;">
         ${options.map((option) => `<option value="${option}" ${option === value ? 'selected' : ''}>${labels[option] || option}</option>`).join('')}
       </select>
     </label>`;
@@ -324,11 +324,11 @@ export class PhysicsPanel {
         const active = this.sim.jointEntries.some((entry) => entry.spec === spec);
         const row = document.createElement('div');
         row.dataset.jointRow = '';
-        row.style.cssText = 'margin-top:8px; padding:8px; border:1px solid #444; border-radius:4px; background:#252525;';
+        row.style.cssText = 'margin-top:8px; padding:8px; border:1px solid var(--b-border-base, #444); border-radius:4px; background:var(--b-bg-panel, #252525);';
         const header = document.createElement('div');
         header.style.cssText = 'display:flex; flex-wrap:wrap; gap:8px; align-items:center;';
         const label = document.createElement('span');
-        label.style.cssText = 'overflow-wrap:anywhere; flex:1; min-width:120px; color:#ddd;';
+        label.style.cssText = 'overflow-wrap:anywhere; flex:1; min-width:120px; color:var(--b-text-primary, #ddd);';
         label.textContent = `${spec.type}: ${owner.name || owner.type} → ${target?.name || target?.type || 'missing object'}${active ? '' : ' (inactive)'}`;
         const remove = document.createElement('button');
         remove.className = 'timeline-btn';
@@ -430,6 +430,10 @@ export class PhysicsPanel {
     // refresh from current state instead of syncing the now-detached input.
     this.refresh();
     this.setStatus('Applied motor / angle limits; press Ctrl+Z to undo.');
+  }
+
+  onShow() {
+    this.refresh();
   }
 
   dispose() {

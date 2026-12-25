@@ -1,0 +1,196 @@
+/* ==========================================================================
+   Hunger 3D Studio — Hybrid Dockview Workspace Theme & Single-Owner Layout
+   Maps Dockview CSS variables to design-tokens.css across all 4 studio themes.
+   ========================================================================== */
+
+#studio-dockview-host {
+  display: none;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  isolation: isolate;
+  z-index: 1;
+  background: var(--surface-canvas, #181a1e);
+}
+
+body.dockview-active:not(.workspace-motion) #studio-dockview-host {
+  display: block;
+}
+
+/* Single layout owner: when Dockview manages desktop outer layout, hide legacy static containers & resizers */
+body.dockview-active:not(.workspace-motion) .blender-center-area,
+body.dockview-active:not(.workspace-motion) #sidebar-right,
+body.dockview-active:not(.workspace-motion) #resizer-sidebar,
+body.dockview-active:not(.workspace-motion) #resizer-bottom-dock,
+body.dockview-active:not(.workspace-motion) #resizer-inspector {
+  display: none !important;
+}
+
+/* Dockview token bridge (inherits all 4 themes: studio-graphite, blender-classic, obsidian-high-contrast, daylight-studio) */
+.dockview-theme-studio {
+  --dv-paneview-active-outline-color: var(--accent-primary);
+  --dv-tabs-and-actions-container-font-size: 11px;
+  --dv-tabs-and-actions-container-height: 24px;
+  --dv-drag-over-background-color: var(--semantic-info-bg, rgba(56, 189, 248, 0.14));
+  --dv-drag-over-border-color: var(--accent-primary);
+  --dv-drag-over-border: 2px solid var(--accent-primary);
+  --dv-tabs-container-scrollbar-color: var(--border-strong);
+  --dv-icon-hover-background-color: var(--surface-3);
+  --dv-floating-box-shadow: var(--shadow-modal);
+  --dv-overlay-z-index: 90;
+  --dv-group-view-background-color: var(--surface-0);
+  --dv-tabs-and-actions-container-background-color: var(--surface-1);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--surface-2);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--surface-1);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--surface-2);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--surface-1);
+  --dv-tab-divider-color: var(--border-base);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-separator-border: var(--border-base);
+  --dv-paneview-header-border-color: var(--border-base);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--accent-primary);
+  --dv-active-sash-transition-duration: 0.08s;
+  --dv-active-sash-transition-delay: 0.04s;
+  --dv-tab-font-size: 11px;
+  --dv-tab-margin: 0;
+  --dv-floating-titlebar-background-color: var(--surface-2);
+  --dv-floating-titlebar-border-color: var(--border-strong);
+  width: 100%;
+  height: 100%;
+}
+
+/* Keep Dockview internal floating groups & drop-targets cleanly below app modals/popovers */
+#studio-dockview-host .dv-floating-overlay-host {
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+#studio-dockview-host .dv-drop-target-container {
+  z-index: 95;
+}
+#studio-dockview-host .dv-resize-container {
+  z-index: 60;
+}
+#studio-dockview-host .dv-resize-container .dv-resize-handle-top,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-bottom,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-left,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-right,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-topleft,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-topright,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-bottomleft,
+#studio-dockview-host .dv-resize-container .dv-resize-handle-bottomright {
+  z-index: 1200 !important;
+  pointer-events: auto !important;
+}
+#studio-dockview-host .dv-resize-container .dv-resize-handle-top { height: 8px; top: -6px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-bottom { height: 8px; bottom: -6px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-left { width: 8px; left: -6px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-right { width: 8px; right: -6px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-topleft { width: 14px; height: 14px; top: -7px; left: -7px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-topright { width: 14px; height: 14px; top: -7px; right: -7px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-bottomleft { width: 14px; height: 14px; bottom: -7px; left: -7px; }
+#studio-dockview-host .dv-resize-container .dv-resize-handle-bottomright { width: 14px; height: 14px; bottom: -7px; right: -7px; }
+#studio-dockview-host .dv-floating-titlebar { cursor: grab; }
+#studio-dockview-host .dv-floating-titlebar:active { cursor: grabbing; }
+
+/* Panel content hosts fill their Dockview slot with zero scroll leaks */
+.dv-studio-panel-host {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-0);
+}
+
+/* Preserve CSS container query @container sidebar-right (...) for docked & floating Inspector/Outliner */
+.dv-studio-sidebar-panel {
+  container-name: sidebar-right;
+  container-type: inline-size;
+}
+
+.dv-studio-panel-host > .blender-viewport-container,
+.dv-studio-panel-host > #bottom-dock,
+.dv-studio-panel-host > #outliner-panel,
+.dv-studio-panel-host > #inspector-panel {
+  width: 100% !important;
+  height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  max-width: none !important;
+  flex: 1 1 auto !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+/* Avoid redundant duplicate header title inside Dockview panels that already have Dockview tabs */
+.dv-studio-panel-host > #outliner-panel > .panel-header .panel-header-title,
+.dv-studio-panel-host > #inspector-panel > .panel-header {
+  display: none;
+}
+
+.dv-studio-panel-host > #outliner-panel > .panel-header {
+  justify-content: flex-end;
+  min-height: 24px;
+  padding: 2px 6px;
+}
+
+/* Header action buttons (Float / Dock / Reset) inside Dockview group bars */
+.dv-studio-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  height: 100%;
+}
+
+.dv-studio-action-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.dv-studio-action-btn:hover {
+  background: var(--surface-3);
+  color: var(--text-primary);
+  border-color: var(--border-base);
+}
+
+.dv-studio-action-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -1px;
+}
+
+/* Custom studio tab renderer */
+.dv-studio-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  height: 100%;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+}
+
+/* Mobile / narrow responsive layout (<= 860px) always suspends Dockview and uses native drawers */
+@media (max-width: 860px) {
+  body.dockview-active #studio-dockview-host {
+    display: none !important;
+  }
+}

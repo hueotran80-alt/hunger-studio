@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
-import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
 import { prefabLibrary } from './prefab-library.js';
 import * as ModifierStack from '../core/modifier-stack.js';
 import { executeModifier } from '../core/modifiers.js';
@@ -3735,6 +3735,7 @@ export class RapidStudio {
 
     const camera = engine.camera;
     const glCanvas = engine.renderer.domElement;
+    engine.viewportGovernor?.prepareCapture?.(camera);
     const prevRatio = engine.renderer.getPixelRatio();
     const prevW = glCanvas.clientWidth || glCanvas.width || 800;
     const prevH = glCanvas.clientHeight || glCanvas.height || 600;
@@ -3749,6 +3750,7 @@ export class RapidStudio {
     let stream = null;
     let recorder = null;
     let encoder = null;
+    const savedLOD = engine.lodManager?.forceLOD0?.();
 
     try {
       if (prevEngineRunning && typeof engine.stop === 'function') engine.stop();
@@ -4005,6 +4007,7 @@ export class RapidStudio {
       try { encoder?.dispose(); } catch (_) {}
       try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch (_) {}
       try { stream?.getTracks().forEach((track) => track.stop()); } catch (_) {}
+      engine.lodManager?.restoreLODs?.(savedLOD);
       try { if (engine.viewportGovernor && prevGovEnabled !== null) engine.viewportGovernor.enabled = prevGovEnabled; } catch (_) {}
       try { if (engine.controls) engine.controls.enabled = prevControlsEnabled; } catch (_) {}
       try { engine.renderer.setPixelRatio(prevRatio); } catch (_) {}

@@ -7,7 +7,6 @@
 
 import * as THREE from 'three';
 import { BAKE_MODE, RenderKernel, RenderPool, loadKernelBytes, splitRows } from './rust-render-bridge.js';
-import { packSceneForRust } from './scene-abi-adapter.js';
 import { ensurePaintLayerStack } from '../core/paint-layers.js';
 import { smartUVProjectGeometry, applyUVGeometryUpdate } from '../core/geometry/uv-unwrap.js';
 
@@ -226,7 +225,10 @@ export async function bakeMeshTexture({
     dummyCam.position.set(0, 0, 5);
     const effectiveCage = highPolyMesh && !(cageOffset > 0) ? 0.25 : cageOffset;
 
-    const bytes = externalKernel ? null : await loadKernelBytes(wasmSource);
+    const [{ packSceneForRust }, bytes] = await Promise.all([
+      import('./scene-abi-adapter.js'),
+      externalKernel ? null : loadKernelBytes(wasmSource),
+    ]);
     if (signal?.aborted) throw makeBakeAbortError(signal);
     let main = externalKernel || (!useThreads ? (ownedMain = await RenderKernel.create(bytes)) : null);
     if (signal?.aborted) throw makeBakeAbortError(signal);

@@ -1,3 +1,4 @@
+import {keepTabInside} from './shell-focus.js';
 /**
  * @file history-panel.js
  * @description Unified Undo History modal (#hunger-history-modal) with domain filters,
@@ -54,13 +55,13 @@ function ensureStyles() {
     .hunger-history-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 12050;
+      z-index: var(--z-modal);
       display: flex;
       align-items: center;
       justify-content: center;
       padding: clamp(12px, 2.5dvh, 28px) clamp(12px, 2.5dvw, 28px);
       background: var(--backdrop-scrim, rgba(10, 12, 16, 0.68));
-      backdrop-filter: blur(4px);
+
     }
     .hunger-history-backdrop[hidden] {
       display: none !important;
@@ -423,6 +424,7 @@ export class HistoryPanelUI {
 
   _createModal() {
     const backdrop = document.createElement('div');
+    keepTabInside(backdrop);
     backdrop.id = 'hunger-history-modal';
     backdrop.className = 'hunger-history-backdrop';
     backdrop.setAttribute('role', 'dialog');

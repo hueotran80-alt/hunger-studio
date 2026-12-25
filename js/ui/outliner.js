@@ -5,6 +5,7 @@
  */
 
 import { escapeHtml } from '../core/escape-html.js';
+import { getLang } from '../core/i18n.js';
 
 export class Outliner {
   /**
@@ -83,6 +84,7 @@ export class Outliner {
     if (this.treeRoot) {
       this.treeRoot.tabIndex = 0;
       this.treeRoot.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.defaultPrevented) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault();
           const objs = this._renderedNodes.filter((n) => !n.isCollection);
@@ -121,7 +123,7 @@ export class Outliner {
     menu.className = 'menu-dropdown';
     menu.style.display = 'block';
     menu.style.position = 'fixed';
-    menu.style.zIndex = '9999';
+    menu.style.zIndex = 'var(--z-popover, 1000)';
     const r = anchorEl.getBoundingClientRect();
     menu.style.left = `${Math.max(8, Math.min(window.innerWidth - 170, r.left - 110))}px`;
     menu.style.top = `${r.bottom + 4}px`;
@@ -135,7 +137,7 @@ export class Outliner {
       ['collection', 'Collections Only'],
     ];
     menu.innerHTML = opts.map(([key, label]) => `
-      <div class="dropdown-item" data-filter="${key}" style="font-weight:${this.filterType === key ? '700' : '400'}; color:${this.filterType === key ? '#60a5fa' : ''};">
+      <div class="dropdown-item" data-filter="${key}" style="font-weight:${this.filterType === key ? '700' : '400'}; color:${this.filterType === key ? 'var(--b-accent-blue)' : ''};">
         <span>${this.filterType === key ? '✓ ' : ''}${label}</span>
       </div>`).join('');
     menu.addEventListener('click', (ev) => {
@@ -411,7 +413,7 @@ export class Outliner {
     const li = document.createElement('li');
     li.className = `outliner-item${node.isCollection && node.isActiveCollection ? ' active-collection' : ''}`;
     if (node.isCollection && node.isActiveCollection) {
-      li.style.borderLeft = '2px solid #e58c2c';
+      li.style.borderLeft = '2px solid var(--b-accent-orange, #e58c2c)';
     }
     li.dataset.uuid = node.uuid || node.id;
     li.dataset.id = node.id;
@@ -458,7 +460,7 @@ export class Outliner {
       const badgeSpan = document.createElement('span');
       const cnt = Number(node.rawObject.userData.instanceCount ?? 0);
       badgeSpan.className = 'outliner-scatter-badge';
-      badgeSpan.style.cssText = 'font-size:10px;color:#55efc4;background:rgba(85,239,196,0.12);border:1px solid rgba(85,239,196,0.28);border-radius:3px;padding:0 4px;margin-left:4px;white-space:nowrap;';
+      badgeSpan.style.cssText = 'font-size:10px;color:var(--status-ok, #55efc4);background:rgba(85,239,196,0.12);border:1px solid rgba(85,239,196,0.28);border-radius:3px;padding:0 4px;margin-left:4px;white-space:nowrap;';
       badgeSpan.textContent = `🌿 ${cnt.toLocaleString()}`;
       li.appendChild(badgeSpan);
     }
@@ -749,32 +751,34 @@ export class Outliner {
     menu.className = 'menu-dropdown';
     menu.style.display = 'block';
     menu.style.position = 'fixed';
-    menu.style.left = `${e.clientX}px`;
-    menu.style.top = `${e.clientY}px`;
-    menu.style.zIndex = '9999';
+    menu.style.top = `${Math.max(8, Math.min(window.innerHeight - 260, e.clientY))}px`;
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - 210, e.clientX))}px`;
+    menu.style.zIndex = 'var(--z-popover, 1000)';
+    const vi = getLang() === 'vi';
 
     const cm = this.sceneManager?.collectionManager;
     if (node.isCollection && cm) {
       const colId = node.id === 'scene-collection' ? cm.rootId : node.id;
       const canDelete = colId !== cm.rootId;
       menu.innerHTML = `
-        <div class="dropdown-item" data-action="activate-col"><span>Set Active Collection</span></div>
-        <div class="dropdown-item" data-action="new-col"><span>New Sub-Collection</span></div>
-        <div class="dropdown-item" data-action="toggle-col-vis"><span>${node.visible ? 'Hide Collection' : 'Show Collection'}</span></div>
-        <div class="dropdown-item" data-action="toggle-col-render"><span>${node.renderable === false ? 'Enable Render' : 'Disable Render'}</span></div>
-        <div class="dropdown-item" data-action="toggle-col-holdout"><span>${node.holdout ? 'Disable Holdout' : 'Enable Holdout'}</span></div>
-        ${canDelete ? `<div class="dropdown-divider"></div><div class="dropdown-item" data-action="delete-col" style="color:#ff6b6b;"><span>Delete Collection</span></div>` : ''}
+        <div class="dropdown-item" data-action="activate-col"><span>${vi ? 'Đặt làm bộ sưu tập chính' : 'Set Active Collection'}</span></div>
+        <div class="dropdown-item" data-action="new-col"><span>${vi ? 'Tạo bộ sưu tập con' : 'New Sub-Collection'}</span></div>
+        <div class="dropdown-item" data-action="toggle-col-vis"><span>${node.visible ? (vi ? 'Ẩn bộ sưu tập' : 'Hide Collection') : (vi ? 'Hiện bộ sưu tập' : 'Show Collection')}</span></div>
+        <div class="dropdown-item" data-action="toggle-col-render"><span>${node.renderable === false ? (vi ? 'Bật kết xuất' : 'Enable Render') : (vi ? 'Tắt kết xuất' : 'Disable Render')}</span></div>
+        <div class="dropdown-item" data-action="toggle-col-holdout"><span>${node.holdout ? (vi ? 'Tắt Holdout' : 'Disable Holdout') : (vi ? 'Bật Holdout' : 'Enable Holdout')}</span></div>
+        ${canDelete ? `<div class="dropdown-divider"></div><div class="dropdown-item" data-action="delete-col" style="color:var(--semantic-danger, #ff6b6b);"><span>${vi ? 'Xóa bộ sưu tập' : 'Delete Collection'}</span></div>` : ''}
       `;
     } else {
       menu.innerHTML = `
-        <div class="dropdown-item" data-action="focus"><span>Focus View</span><span class="shortcut">Numpad .</span></div>
-        <div class="dropdown-item" data-action="hide"><span>${node.visible ? 'Hide' : 'Unhide'}</span><span class="shortcut">H</span></div>
-        <div class="dropdown-item" data-action="lock"><span>${node.locked ? 'Unlock' : 'Lock'}</span></div>
-        <div class="dropdown-item" data-action="new-col"><span>New Sub-Collection</span></div>
-        <div class="dropdown-item" data-action="move-active-col"><span>Move to Collection…</span><span class="shortcut">M</span></div>
+        <div class="dropdown-item" data-action="rename"><span>${vi ? 'Đổi tên' : 'Rename'}</span><span class="shortcut">F2</span></div>
+        <div class="dropdown-item" data-action="focus"><span>${vi ? 'Canh khung đối tượng' : 'Focus View'}</span><span class="shortcut">F</span></div>
+        <div class="dropdown-item" data-action="hide"><span>${node.visible ? (vi ? 'Ẩn' : 'Hide') : (vi ? 'Hiện' : 'Unhide')}</span><span class="shortcut">H</span></div>
+        <div class="dropdown-item" data-action="lock"><span>${node.locked ? (vi ? 'Mở khóa' : 'Unlock') : (vi ? 'Khóa' : 'Lock')}</span></div>
+        <div class="dropdown-item" data-action="new-col"><span>${vi ? 'Tạo bộ sưu tập con' : 'New Sub-Collection'}</span></div>
+        <div class="dropdown-item" data-action="move-active-col"><span>${vi ? 'Di chuyển vào bộ sưu tập…' : 'Move to Collection…'}</span><span class="shortcut">M</span></div>
         <div class="dropdown-divider"></div>
-        <div class="dropdown-item" data-action="duplicate"><span>Duplicate</span><span class="shortcut">Shift+D</span></div>
-        <div class="dropdown-item" data-action="delete" style="color: #ff6b6b;"><span>Delete</span><span class="shortcut">X</span></div>
+        <div class="dropdown-item" data-action="duplicate"><span>${vi ? 'Nhân bản' : 'Duplicate'}</span><span class="shortcut">Shift+D</span></div>
+        <div class="dropdown-item" data-action="delete" style="color: var(--semantic-danger, #ff6b6b);"><span>${vi ? 'Xóa' : 'Delete'}</span><span class="shortcut">X</span></div>
       `;
     }
 
@@ -802,6 +806,11 @@ export class Outliner {
       } else if (action === 'delete-col' && cm) {
         cm.removeCollection(node.id);
         this.render();
+      } else if (action === 'rename') {
+        const row = this.treeRoot?.querySelector(`.outliner-row[data-id="${CSS.escape(String(node.uuid || node.id))}"] .outliner-name`)
+          || this.treeRoot?.querySelector(`.outliner-item[data-id="${CSS.escape(String(node.uuid || node.id))}"] .outliner-name`)
+          || this.treeRoot?.querySelector('.outliner-item.active .outliner-name, .outliner-row.active .outliner-name');
+        if (row) this.startInlineRename(row, node);
       } else if (action === 'hide') {
         this.toggleVisibility(node);
       } else if (action === 'lock') {
@@ -836,12 +845,16 @@ export class Outliner {
     document.body.appendChild(menu);
 
     const closeMenu = (ev) => {
-      if (!menu.contains(ev.target)) {
-        menu.remove();
-        document.removeEventListener('pointerdown', closeMenu);
-      }
+      if (ev.type === 'keydown' && ev.key !== 'Escape') return;
+      if (ev.type === 'pointerdown' && menu.contains(ev.target)) return;
+      menu.remove();
+      document.removeEventListener('pointerdown', closeMenu);
+      document.removeEventListener('keydown', closeMenu);
     };
-    setTimeout(() => document.addEventListener('pointerdown', closeMenu), 0);
+    setTimeout(() => {
+      document.addEventListener('pointerdown', closeMenu);
+      document.addEventListener('keydown', closeMenu);
+    }, 0);
   }
 
   /**
@@ -869,7 +882,7 @@ export class Outliner {
     menu.style.left = `${Math.max(12, Math.min((window.innerWidth || 800) - 210, cx))}px`;
     menu.style.top = `${Math.max(12, Math.min((window.innerHeight || 600) - 240, cy))}px`;
 
-    const header = `<div style="padding:4px 10px; font-size:10px; text-transform:uppercase; color:#9aa3b2; border-bottom:1px solid #333;">Move ${objects.length} Object(s) to Collection</div>`;
+    const header = `<div style="padding:4px 10px; font-size:10px; text-transform:uppercase; color:var(--b-text-secondary); border-bottom:1px solid var(--b-border-dark);">Move ${objects.length} Object(s) to Collection</div>`;
     const rows = Array.from(cm.collections.values()).map((col) => `
       <div class="dropdown-item" data-col-id="${escapeHtml(col.id)}">
         <span>${col.id === cm.activeCollectionId ? '★ ' : ''}${escapeHtml(col.name)}</span>
@@ -897,12 +910,16 @@ export class Outliner {
 
     document.body.appendChild(menu);
     const closeMenu = (ev) => {
-      if (!menu.contains(ev.target)) {
-        menu.remove();
-        document.removeEventListener('pointerdown', closeMenu);
-      }
+      if (ev.type === 'keydown' && ev.key !== 'Escape') return;
+      if (ev.type === 'pointerdown' && menu.contains(ev.target)) return;
+      menu.remove();
+      document.removeEventListener('pointerdown', closeMenu);
+      document.removeEventListener('keydown', closeMenu);
     };
-    setTimeout(() => document.addEventListener('pointerdown', closeMenu), 0);
+    setTimeout(() => {
+      document.addEventListener('pointerdown', closeMenu);
+      document.addEventListener('keydown', closeMenu);
+    }, 0);
     return true;
   }
 

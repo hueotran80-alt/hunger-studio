@@ -1,3 +1,5 @@
+import {t as translate} from '../core/i18n.js';
+import {requestDecision} from './decision.js';
 /**
  * Web Blender Studio - Pose & Rigging Shelf Component
  * Provides Pose Mode toggling, Two-Bone IK toggling, Weight Paint visualization,
@@ -556,8 +558,10 @@ export class PoseShelf {
     });
 
     // Save Custom Pose
-    this.panel.querySelector('#btn-save-current-pose')?.addEventListener('click', () => {
-      const name = prompt('Enter name for new character pose:', 'My Warrior Pose');
+    this.panel.querySelector('#btn-save-current-pose')?.addEventListener('click', async () => {
+      const original = this.rigSystem?.activeCharacter || this.sceneManager?.getActiveObject();
+      const name = await requestDecision(translate('shell.pose'), {initial:'My Warrior Pose'});
+      if (original !== (this.rigSystem?.activeCharacter || this.sceneManager?.getActiveObject())) return;
       if (name && this.rigSystem) {
         let target = this.rigSystem.activeCharacter || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
         const key = this.rigSystem.saveCustomPose(name, target);

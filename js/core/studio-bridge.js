@@ -350,68 +350,67 @@ export class StudioBridge {
             border-radius: 12px;
             font-size: 11px;
             font-weight: 500;
-            margin-left: 10px;
-            background: #2a2a2a;
-            border: 1px solid #3d3d3d;
-            color: #888;
+            margin-left: 6px;
+            background: var(--surface-2, #2a2a2a);
+            border: 1px solid var(--border-base, #3d3d3d);
+            color: var(--text-secondary, #888);
             cursor: pointer;
             user-select: none;
+            white-space: nowrap;
             transition: all 0.25s ease;
           }
           .bridge-badge .badge-dot {
             width: 7px;
             height: 7px;
             border-radius: 50%;
-            background: #e74c3c;
+            background: var(--semantic-danger, #e74c3c);
           }
           .bridge-badge.connected {
-            background: rgba(46, 204, 113, 0.12);
-            border-color: rgba(46, 204, 113, 0.4);
-            color: #2ecc71;
+            background: var(--semantic-ok-bg, rgba(46, 204, 113, 0.12));
+            border-color: var(--semantic-ok-border, rgba(46, 204, 113, 0.4));
+            color: var(--semantic-ok, #2ecc71);
           }
           .bridge-badge.connected .badge-dot {
-            background: #2ecc71;
-            box-shadow: 0 0 6px #2ecc71;
+            background: var(--semantic-ok, #2ecc71);
           }
           .bridge-popover {
             position: fixed;
-            top: 38px;
-            left: 180px;
-            z-index: 100001;
-            width: 440px;
-            max-width: calc(100vw - 24px);
-            background: #1e2024;
-            border: 1px solid #3c4048;
+            top: 40px;
+            left: 16px;
+            z-index: var(--z-popover, 1000);
+            width: min(440px, calc(100vw - 24px));
+            background: var(--surface-1, #1e2024);
+            border: 1px solid var(--border-strong, #3c4048);
             border-radius: 8px;
-            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+            box-shadow: var(--shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.55));
             padding: 12px 14px;
-            color: #e4e7ec;
-            font-family: system-ui, -apple-system, sans-serif;
+            color: var(--text-primary, #e4e7ec);
+            font-family: var(--b-font-main, system-ui, -apple-system, sans-serif);
             font-size: 12px;
           }
-          .bridge-popover h4 { margin: 0 0 8px; font-size: 13px; color: #fff; display: flex; justify-content: space-between; align-items: center; }
+          .bridge-popover h4 { margin: 0 0 8px; font-size: 13px; color: var(--text-primary, #fff); display: flex; justify-content: space-between; align-items: center; }
           .bridge-popover pre {
             margin: 4px 0 8px;
             padding: 8px;
-            background: #121417;
-            border: 1px solid #2f333a;
+            background: var(--surface-input, #121417);
+            border: 1px solid var(--border-base, #2f333a);
             border-radius: 6px;
             overflow-x: auto;
             font-size: 11px;
-            color: #9cdcfe;
+            color: var(--text-primary, #9cdcfe);
             user-select: all;
           }
           .bridge-popover .bp-row { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
           .bridge-popover button {
-            background: #2d323b;
-            color: #f2f4f8;
-            border: 1px solid #454c59;
+            background: var(--surface-2, #2d323b);
+            color: var(--text-primary, #f2f4f8);
+            border: 1px solid var(--border-strong, #454c59);
             border-radius: 5px;
             padding: 4px 9px;
             font-size: 11px;
             cursor: pointer;
           }
-          .bridge-popover button:hover { background: #3b4250; }
+          .bridge-popover button:hover { background: var(--surface-3, #3b4250); }
         `;
         document.head.appendChild(style);
       }

@@ -6,8 +6,9 @@
  */
 
 import * as THREE from 'three';
+import { t } from '../core/i18n.js';
 import { raycastMeshAccelerated, ensureBVH } from '../core/bvh-accelerator.js';
-import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
 import { prefabLibrary } from '../scripting/prefab-library.js';
 import { ShaderGraph, evalFbmNoiseCPU } from '../core/shader-graph.js';
 import { applyShaderGraphToMaterial } from '../core/shader-compiler-three.js';
@@ -576,7 +577,7 @@ export class AssetBrowserUI {
   async _pickLocalDirectory() {
     const status = this.rootEl?.querySelector('#ab-status');
     if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
-      if (status) status.textContent = 'Trình duyệt không hỗ trợ File System Access — mở hộp chọn file để thêm vào Local.';
+      if (status) status.textContent = 'File System Access API not supported — opening file picker for Local assets.';
       this.rootEl?.querySelector('#ab-local-file-input')?.click();
       return;
     }
@@ -587,9 +588,9 @@ export class AssetBrowserUI {
       for (const it of this.localItems) {
         if (it.handle) this._localHandleMap.set(it.id, it.handle);
       }
-      if (status) status.textContent = `Thư mục cục bộ: ${this.localItems.length} file hợp lệ (.glb/.gltf/.vrm/.fbx/.obj). Double-click hoặc kéo thả để import.`;
+      if (status) status.textContent = `Local folder: ${this.localItems.length} supported file(s) (.glb/.gltf/.vrm/.fbx/.obj). Double-click or drag to import.`;
     } catch (err) {
-      if (status && err && err.name !== 'AbortError') status.textContent = `Không mở được thư mục: ${err.message}`;
+      if (status && err && err.name !== 'AbortError') status.textContent = `Failed to open folder: ${err.message}`;
     }
     this.render();
   }
@@ -601,7 +602,7 @@ export class AssetBrowserUI {
     pop = document.createElement('div');
     pop.id = 'ab-credits-pop';
     pop.style.cssText = 'position:absolute;right:10px;top:34px;z-index:60;max-width:420px;max-height:260px;overflow:auto;'
-      + 'background:#16181d;border:1px solid #3d424e;border-radius:6px;padding:10px;color:#ddd;font-size:11px;white-space:pre-wrap;';
+      + 'background:var(--b-bg-panel, #16181d);border:1px solid var(--b-border-base, #3d424e);border-radius:6px;padding:10px;color:var(--b-text-primary, #ddd);font-size:11px;white-space:pre-wrap;';
     pop.textContent = `Attribution / Credits:\n${formatCredits(root)}\n\n${FAB_LICENSE_NOTE}`;
     this.rootEl.style.position = 'relative';
     this.rootEl.appendChild(pop);
@@ -609,12 +610,12 @@ export class AssetBrowserUI {
 
   async _importUserFile(file, item) {
     const exporter = (typeof window !== 'undefined' ? window.app?.exporter : null) || this.exporter;
-    if (!exporter) throw new Error('Exporter chưa sẵn sàng');
+    if (!exporter) throw new Error('Exporter is not ready');
     const placed = await importAssetFile(file, { exporter });
     recordCredit(this.sceneManager?.rootContainer, {
       id: item?.id || `file_${file.name}`,
       name: item?.name || file.name,
-      author: item?.author || 'Người dùng tự acquire (Fab / tự tạo)',
+      author: item?.author || 'User-acquired (Fab / Custom)',
       license: item?.license || 'User-owned',
       source: item?.kind === 'online' ? (item.source || 'online') : (item?.kind || 'local'),
       url: item?.url || null,
@@ -629,16 +630,16 @@ export class AssetBrowserUI {
 
     const root = document.createElement('div');
     root.id = 'asset-browser-root';
-    root.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;background:#1b1d22;color:#ddd;font-size:11px;';
+    root.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;background:var(--b-bg-darker, #1b1d22);color:var(--b-text-primary, #ddd);font-size:11px;';
 
     const catButtons = STUDIO_CATEGORIES.map(
       (c, i) => `<button type="button" class="uv-btn${i === 0 ? ' active' : ''}" data-cat="${c.id}" style="font-size:10px;padding:2px 7px;">${c.label}</button>`
     ).join('');
 
     root.innerHTML = `
-      <div style="display:flex;align-items:center;gap:6px;padding:6px 10px;background:#242730;border-bottom:1px solid #353945;flex-wrap:wrap;">
-        <span style="font-weight:600;color:#fff;">Asset Browser</span>
-        <input id="ab-search-input" type="search" placeholder="Search materials, landscapes, trees, props…" style="width:190px;height:22px;background:#16181d;color:#eee;border:1px solid #3d424e;border-radius:3px;padding:0 6px;font-size:11px;">
+      <div style="display:flex;align-items:center;gap:6px;padding:6px 10px;background:var(--b-bg-header, #242730);border-bottom:1px solid var(--b-border-dark, #353945);flex-wrap:wrap;">
+        <span style="font-weight:600;color:var(--b-text-highlight, #fff);">${t('dock.assetBrowser', 'Asset Browser')}</span>
+        <input id="ab-search-input" type="search" placeholder="${t('ab.search', 'Search materials, landscapes, trees, props…')}" style="width:190px;height:22px;background:var(--b-bg-input, #16181d);color:var(--b-text-primary, #eee);border:1px solid var(--b-border-base, #3d424e);border-radius:3px;padding:0 6px;font-size:11px;">
         <div id="ab-kind-tabs" style="display:flex;gap:3px;flex-wrap:wrap;">
           <button type="button" class="uv-btn active" data-kind="all">All</button>
           <button type="button" class="uv-btn" data-kind="materials">Materials</button>
@@ -652,20 +653,20 @@ export class AssetBrowserUI {
           <button type="button" class="uv-btn" data-kind="local">Local</button>
           <button type="button" class="uv-btn" data-kind="fab">Fab ↗</button>
         </div>
-        <label style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="Bật để xoay đồ vật/primitive nghiêng theo pháp tuyến bề mặt khi kéo thả">
-          <input type="checkbox" id="ab-align-normal"> Align Drop to Normal
+        <label style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="${t('ab.alignNormalTip', 'Align dropped props/primitives to the surface normal')}">
+          <input type="checkbox" id="ab-align-normal"> ${t('ab.alignNormal', 'Align Drop to Normal')}
         </label>
-        <button type="button" id="ab-local-btn" class="uv-btn" title="Trỏ vào thư mục chứa file bạn đã tải (Fab…) — import một click, không chuyển tab">📁 Thư mục cục bộ</button>
-        <button type="button" id="ab-import-btn" class="uv-btn" title="Import trực tiếp nhiều file 3D từ máy (fallback cho Safari/Firefox)">📥 Import…</button>
-        <button type="button" id="ab-credits-btn" class="uv-btn" title="Attribution bắt buộc cho asset CC-BY và điều khoản Fab">Credits</button>
+        <button type="button" id="ab-local-btn" class="uv-btn" title="${t('ab.localFolderTip', 'Pick a local folder containing downloaded 3D assets for 1-click import')}">📁 ${t('ab.localFolder', 'Local Folder')}</button>
+        <button type="button" id="ab-import-btn" class="uv-btn" title="${t('ab.importTip', 'Import one or more 3D files directly from disk')}">📥 ${t('ab.import', 'Import…')}</button>
+        <button type="button" id="ab-credits-btn" class="uv-btn" title="${t('ab.creditsTip', 'CC-BY attributions and Fab license terms')}">Credits</button>
         <button type="button" id="ab-refresh-btn" class="uv-btn">Refresh</button>
       </div>
-      <div id="ab-cat-tabs" style="display:flex;align-items:center;gap:4px;padding:4px 10px;background:#1e2129;border-bottom:1px solid #2b2f3a;flex-wrap:wrap;">
-        <span style="color:#8b9096;font-size:10px;margin-right:2px;">Danh mục:</span>
+      <div id="ab-cat-tabs" style="display:flex;align-items:center;gap:4px;padding:4px 10px;background:var(--b-bg-panel, #1e2129);border-bottom:1px solid var(--b-border-dark, #2b2f3a);flex-wrap:wrap;">
+        <span style="color:var(--b-text-muted, #8b9096);font-size:10px;margin-right:2px;">${t('ab.category', 'Category:')}</span>
         ${catButtons}
-        <span id="ab-count" style="margin-left:auto;color:#9ca3af;font-size:10px;"></span>
+        <span id="ab-count" style="margin-left:auto;color:var(--b-text-secondary, #9ca3af);font-size:10px;"></span>
       </div>
-      <div id="ab-status" style="padding:3px 10px;color:#9ca3af;font-size:10px;border-bottom:1px solid #2b2f3a;"></div>
+      <div id="ab-status" style="padding:3px 10px;color:var(--b-text-secondary, #9ca3af);font-size:10px;border-bottom:1px solid var(--b-border-dark, #2b2f3a);"></div>
       <input type="file" id="ab-user-file-input" accept="${LOCAL_EXTENSIONS.map((e) => `.${e}`).join(',')}" style="display:none;">
       <input type="file" id="ab-local-file-input" multiple accept="${LOCAL_EXTENSIONS.map((e) => `.${e}`).join(',')}" style="display:none;">
       <div id="ab-grid" style="flex:1;overflow-y:auto;padding:8px 10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px;align-content:start;"></div>
@@ -722,12 +723,12 @@ export class AssetBrowserUI {
       if (files.length === 1 && items[0]) {
         try {
           await this._importUserFile(files[0], items[0]);
-          if (status) status.textContent = `Đã import ${files[0].name}.`;
+          if (status) status.textContent = `Imported ${files[0].name}.`;
         } catch (err) {
-          if (status) status.textContent = `Import thất bại: ${err.message}`;
+          if (status) status.textContent = `Import failed: ${err.message}`;
         }
       } else if (status) {
-        status.textContent = `Đã thêm ${items.length} file vào mục Local.`;
+        status.textContent = `Added ${items.length} file(s) to Local.`;
       }
       this.render();
     });
@@ -739,16 +740,18 @@ export class AssetBrowserUI {
       const status = root.querySelector('#ab-status');
       try {
         await this._importUserFile(file, this._pendingFabItem || null);
-        if (status) status.textContent = `Đã import ${file.name} (file của bạn).`;
+        if (status) status.textContent = `Imported ${file.name}.`;
       } catch (err) {
-        if (status) status.textContent = `Import thất bại: ${err.message}`;
+        if (status) status.textContent = `Import failed: ${err.message}`;
       }
       this._pendingFabItem = null;
     });
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('blender:textureUpdated', () => this.render());
-      window.addEventListener('blender:communityUpdated', () => this._loadCommunity());
+      this._onTextureUpdated = () => this.render();
+      this._onCommunityUpdated = () => this._loadCommunity();
+      window.addEventListener('blender:textureUpdated', this._onTextureUpdated);
+      window.addEventListener('blender:communityUpdated', this._onCommunityUpdated);
     }
   }
 
@@ -864,14 +867,14 @@ export class AssetBrowserUI {
     const visible = list.slice(0, this.visibleLimit);
     const countEl = this.rootEl?.querySelector('#ab-count');
     if (countEl) {
-      countEl.textContent = `${visible.length} / ${list.length} mục`;
+      countEl.textContent = `${visible.length} / ${list.length}`;
     }
 
     const status = this.rootEl?.querySelector('#ab-status');
     if (status && !status.textContent) {
       status.textContent = this.onlineError
-        ? `Catalog online offline: ${this.onlineError}. Mục Local/Fab vẫn dùng được.`
-        : 'Click đúp hoặc kéo thả vào Viewport để dùng ngay (Chất liệu PBR, Cây cỏ, Phong cảnh HDRI, Cộng đồng). Fab ↗ mở trang Epic để bạn tự tải về.';
+        ? t('ab.statusOffline', `Online catalog unavailable: ${this.onlineError}. Local/Fab assets remain usable.`)
+        : t('ab.statusHint', 'Double-click or drag onto the 3D Viewport to apply or spawn (PBR Materials, Foliage, HDRI, Community).');
     }
 
     this.gridEl.innerHTML = '';
@@ -883,13 +886,13 @@ export class AssetBrowserUI {
       card.title = item.kind === 'fab'
         ? `${item.name} — ${FAB_LICENSE_NOTE}`
         : `${item.name} (${item.studioCategory || item.kind}) — Double-click or Drag onto 3D Viewport`;
-      card.style.cssText = 'display:flex;flex-direction:column;align-items:center;padding:6px;background:#23262f;border:1px solid #343845;border-radius:5px;cursor:grab;text-align:center;gap:4px;';
+      card.style.cssText = 'display:flex;flex-direction:column;align-items:center;padding:6px;background:var(--b-bg-panel, #23262f);border:1px solid var(--b-border-base, #343845);border-radius:5px;cursor:grab;text-align:center;gap:4px;';
 
       if (item.thumb) {
         const img = document.createElement('img');
         img.src = item.thumb;
         img.loading = 'lazy';
-        img.style.cssText = 'width:56px;height:56px;border-radius:4px;pointer-events:none;object-fit:cover;background:#161922;';
+        img.style.cssText = 'width:56px;height:56px;border-radius:4px;pointer-events:none;object-fit:cover;background:var(--b-bg-input, #161922);';
         img.addEventListener('error', () => {
           img.replaceWith(this._createLightweightThumbElement(item));
         }, { once: true });
@@ -900,14 +903,14 @@ export class AssetBrowserUI {
 
       const title = document.createElement('div');
       title.textContent = item.name;
-      title.style.cssText = 'font-size:10.5px;color:#eee;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;';
+      title.style.cssText = 'font-size:10.5px;color:var(--b-text-primary, #eee);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;';
       card.appendChild(title);
 
       const badge = document.createElement('div');
       badge.textContent = item.phType
         ? `${item.phType.toUpperCase()} · ${item.license || 'CC0'}`
         : (item.license || item.kind);
-      badge.style.cssText = 'font-size:9px;color:#9ca3af;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;';
+      badge.style.cssText = 'font-size:9px;color:var(--b-text-muted, #9ca3af);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%;';
       card.appendChild(badge);
 
       if (item.kind === 'fab') {
@@ -946,7 +949,7 @@ export class AssetBrowserUI {
 
       card.addEventListener('dblclick', () => {
         this.applyOrSpawnAsset(item).catch((err) => {
-          this._setStatus(`Lỗi nạp "${item.name}": ${err?.message || err}`);
+          this._setStatus(`Failed to load "${item.name}": ${err?.message || err}`);
         });
       });
       this.gridEl.appendChild(card);
@@ -958,7 +961,7 @@ export class AssetBrowserUI {
       const moreBtn = document.createElement('button');
       moreBtn.type = 'button';
       moreBtn.className = 'uv-btn';
-      moreBtn.textContent = `Xem thêm (+${Math.min(this.pageSize, list.length - visible.length)} / còn ${list.length - visible.length})`;
+      moreBtn.textContent = `Load More (+${Math.min(this.pageSize, list.length - visible.length)} / ${list.length - visible.length} left)`;
       moreBtn.addEventListener('click', () => {
         this.visibleLimit += this.pageSize;
         this.render();
@@ -1443,14 +1446,14 @@ export class AssetBrowserUI {
     if (host._hasAssetDropBind) return;
     host._hasAssetDropBind = true;
 
-    host.addEventListener('dragover', (e) => {
+    this._dropHost = host;
+    this._onViewportDragOver = (e) => {
       if (e.dataTransfer?.types?.includes('application/x-wbs-asset')) {
         e.preventDefault();
         e.dataTransfer.dropEffect = 'copy';
       }
-    });
-
-    host.addEventListener('drop', (e) => {
+    };
+    this._onViewportDrop = (e) => {
       const raw = e.dataTransfer?.getData('application/x-wbs-asset');
       if (!raw) return;
       e.preventDefault();
@@ -1474,12 +1477,35 @@ export class AssetBrowserUI {
         );
         this.applyOrSpawnAsset(item, dropInfo).catch((err) => {
           console.warn('[AssetBrowser] Viewport drop apply failed:', err);
-          this._setStatus(`Lỗi nạp "${item.name}": ${err?.message || err}`);
+          this._setStatus(`Failed to load "${item.name}": ${err?.message || err}`);
         });
       } catch (err) {
         console.warn('[AssetBrowser] Viewport drop failed:', err);
       }
-    });
+    };
+    host.addEventListener('dragover', this._onViewportDragOver);
+    host.addEventListener('drop', this._onViewportDrop);
+  }
+
+  onShow() {
+    if (typeof this.activate === 'function') this.activate();
+    else this.render();
+  }
+
+  dispose() {
+    if (typeof window !== 'undefined') {
+      if (this._onTextureUpdated) window.removeEventListener('blender:textureUpdated', this._onTextureUpdated);
+      if (this._onCommunityUpdated) window.removeEventListener('blender:communityUpdated', this._onCommunityUpdated);
+    }
+    this._onTextureUpdated = null;
+    this._onCommunityUpdated = null;
+    if (this._dropHost) {
+      if (this._onViewportDragOver) this._dropHost.removeEventListener('dragover', this._onViewportDragOver);
+      if (this._onViewportDrop) this._dropHost.removeEventListener('drop', this._onViewportDrop);
+    }
+    this._dropHost = null;
+    this._onViewportDragOver = null;
+    this._onViewportDrop = null;
   }
 }
 

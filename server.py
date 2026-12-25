@@ -26,6 +26,7 @@ import time
 from datetime import datetime, timedelta, timezone
 import json
 import gzip
+import zlib
 import shutil
 import socket
 import threading
@@ -2489,6 +2490,27 @@ def _static_cache_control(req_path):
     return 'no-cache'
 
 
+def _precompressed_asset(fs_path, raw):
+    # Never serve an old or damaged sidecar, even when the filename matches.
+    if len(raw) < 65536 or not fs_path.endswith(('.js', '.css')):
+        return None
+    if os.path.dirname(fs_path) != os.path.join(BASE_DIR, 'dist', 'assets'):
+        return None
+    name = os.path.basename(fs_path)
+    if not _HASHED_ASSET_RE.search(name):
+        return None
+    try:
+        with open(os.path.join(BASE_DIR, '.dist-gzip', name + '.gz'), 'rb') as f:
+            encoded = f.read(len(raw))
+        stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        if (len(encoded) < len(raw) and stream.decompress(encoded, len(raw) + 1) == raw
+                and stream.eof and not stream.unused_data):
+            return encoded
+    except (OSError, zlib.error):
+        pass
+    return None
+
+
 class _StaticAssetCache:
     """Thread-safe bounded LRU cache for static files and their gzip payloads."""
 
@@ -2534,7 +2556,7 @@ class _StaticAssetCache:
         gz_bytes = None
         gz_checked = False
         if want_gzip and compressible:
-            compressed = gzip.compress(raw_copy, compresslevel=5)
+            compressed = _precompressed_asset(fs_path, raw_copy) or gzip.compress(raw_copy, compresslevel=5)
             gz_bytes = compressed if len(compressed) < len(raw_copy) else None
             gz_checked = True
 

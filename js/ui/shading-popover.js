@@ -126,6 +126,16 @@ export class ShadingPopoverUI {
    * @private
    */
   _bindEvents() {
+    this.triggerBtn?.setAttribute('aria-controls','viewport-shading-popover');
+    this.triggerBtn?.setAttribute('aria-expanded','false');
+    this.popoverEl?.addEventListener('keydown', e=>{
+      if(e.key==='Escape'){
+        e.preventDefault();
+        e.stopPropagation();
+        this.closePopover();
+        this.triggerBtn?.focus();
+      }
+    });
     // Toggle popover visibility
     this.triggerBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -249,6 +259,7 @@ export class ShadingPopoverUI {
     this.inputLoadHdri?.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
       if (file && this.environmentStudio) {
+        e.target.value = '';
         this.environmentStudio.loadHDRFile(file);
       }
     });
@@ -485,42 +496,30 @@ export class ShadingPopoverUI {
       this._matcapThumbnailsBuilt = true;
     }
     if (this.popoverEl) {
+      // Keep the original controls and listeners, outside the header stacking context.
+      if (this.popoverEl.parentElement !== document.body) document.body.append(this.popoverEl);
       this.popoverEl.classList.add('visible');
       this.popoverEl.style.display = 'block';
-
-      // Anchor under the trigger, clamped inside the viewport so the panel
-      // stays reachable on narrow windows instead of overflowing off-screen.
-      const margin = 8;
-      const triggerRect = this.triggerBtn?.getBoundingClientRect();
-      const width = this.popoverEl.offsetWidth || 250;
-      let left = triggerRect ? triggerRect.right - width : margin;
-      let top = triggerRect ? triggerRect.bottom + 6 : 60;
-      left = Math.max(margin, Math.min(left, window.innerWidth - width - margin));
-      top = Math.max(margin, Math.min(top, window.innerHeight - margin - 160));
-      this.popoverEl.style.position = 'fixed';
-      this.popoverEl.style.boxSizing = 'border-box';
-      this.popoverEl.style.left = `${left}px`;
-      this.popoverEl.style.right = 'auto';
-      this.popoverEl.style.top = `${top}px`;
-
-      // `position: fixed` is relative to a transformed ancestor in some layouts,
-      // so correct using the real painted rect before capping the height.
-      const rect = this.popoverEl.getBoundingClientRect();
-      if (rect.right > window.innerWidth - margin) left -= rect.right - (window.innerWidth - margin);
-      if (rect.left < margin) left += margin - rect.left;
-      if (rect.bottom > window.innerHeight - margin) top -= rect.bottom - (window.innerHeight - margin);
-      if (rect.top < margin) top += margin - rect.top;
-      this.popoverEl.style.left = `${left}px`;
-      this.popoverEl.style.top = `${top}px`;
-
-      const finalRect = this.popoverEl.getBoundingClientRect();
-      this.popoverEl.style.maxHeight = `${Math.max(160, window.innerHeight - finalRect.top - margin)}px`;
-      this.popoverEl.style.overflowY = 'auto';
+      const place = () => {
+        const rect = this.triggerBtn?.getBoundingClientRect();
+        const left = (rect?.right ?? 258) - this.popoverEl.offsetWidth;
+        const top = Math.max(8, Math.min((rect?.bottom ?? 54) + 6, innerHeight - 168));
+        this.popoverEl.style.left = Math.max(8, Math.min(left, innerWidth - this.popoverEl.offsetWidth - 8)) + 'px';
+        this.popoverEl.style.top = top + 'px';
+        this.popoverEl.style.maxHeight = Math.max(0, innerHeight - top - 8) + 'px';
+      };
+      place();
+      this._place ??= place;
+      window.addEventListener('resize',this._place);
+      this.closeBtn?.focus({preventScroll:true});
     }
+    this.triggerBtn?.setAttribute('aria-expanded','true');
     this.triggerBtn?.classList.add('active');
   }
 
   closePopover() {
+    this.triggerBtn?.setAttribute('aria-expanded','false');
+    if(this._place)window.removeEventListener('resize',this._place);
     this.isOpen = false;
     if (this.popoverEl) {
       this.popoverEl.classList.remove('visible');
@@ -530,6 +529,7 @@ export class ShadingPopoverUI {
   }
 
   dispose() {
+    this.closePopover();
     if (this._onDocPointerDown) {
       document.removeEventListener('pointerdown', this._onDocPointerDown);
       this._onDocPointerDown = null;
