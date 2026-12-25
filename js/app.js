@@ -887,6 +887,9 @@ class BlenderApp {
           !this.codeEditor || !this.areaManager || !this.blenderProTools) {
         throw new Error('Workspace initialization incomplete');
       }
+      if (this.dockviewWorkspace?.isActive && this.inspector && !this.inspector._isPanelVisible?.()) {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
       this._advancedLoaded = true;
       return true;
     })().finally(() => { this._advancedPromise = null; });

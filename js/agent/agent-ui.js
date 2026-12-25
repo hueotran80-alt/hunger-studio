@@ -539,6 +539,10 @@ export class AgentUI {
         if (!btn) throw new AgentError('E_NOT_FOUND', `Inspector tab '${p.tab}' is not available`, 'Select an object first: agent.scene.select([agentId]).', 'ui.openPanel');
         const inspector = app?.inspector || window.inspector;
         if (inspector?.openTabAndWait) {
+          if (app?.dockviewWorkspace?.isActive && !inspector._isPanelVisible?.() &&
+              app.dockviewWorkspace.api?.getPanel('inspector')?.api?.isVisible) {
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          }
           const expectedUuid = inspector.targetObject?.uuid || null;
           let readiness;
           try {
