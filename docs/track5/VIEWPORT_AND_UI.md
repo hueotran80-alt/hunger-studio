@@ -159,3 +159,25 @@ Chrome có cửa sổ, Intel Gen-9, 1265×713 @1x. Dữ liệu local ở `bench_
 Lượt xấu nhất trên bản sửa ở cả hai bộ là 80 ms pointerdown, P95 18,69 ms, hoàn tất GPU 921 ms. So với bản trước ở 350 ms, chênh theo cặp +4 ms [−8, +8] và P95 +0,01 ms [−0,38, +0,36]. Mẫu nhỏ, chưa chứng minh tương đương. Thiếu một mẫu click Event Timing, không thay bằng 0. Đủ mọi mẫu pointerdown. Kiểm tra ảnh riêng có pixel cảnh hợp lệ ở 1.185,46 ms. Không suy rộng sang cảnh khác.
 
 `test_track52_startup_paths.mjs` bắt lỗi background và edit trên index-mMwWrMlw.js. Bản sửa qua cả hai cùng tình huống chuyển sang nền ở dev và dist. Dùng `node tests/test_track52_startup_paths.mjs . background transition edit` cho dev. Phép thử visible đo riêng trên dist. Không mở rộng sang render 4K.
+
+## Track 5.4 · UI/UX Redesign, Blender Statistics & Fluid Mobile/Tablet
+
+Track 5.0–5.3 đã hợp nhất vào `main` qua PR #47 (`ba78bd9`, CI 4/4 xanh). Nhánh `feat/track54-ui-redesign` bổ sung lớp giao diện Screen 1 & Screen 3 (`css/studio-redesign.css` nạp sau `css/blender-theme.css`, không sửa `css/blender-theme.css`, giữ 4 WCAG themes và 3 densities):
+
+- **Blender-style Statistics (`js/ui/viewport-stats.js`, 347L):** Tính đỉnh/cạnh/mặt/tam giác hàn điểm có `WeakMap` cache (Cube `8/12/6/12`, Plane `4/4/1/2`, fast-path `> 15.000` tam giác), đếm object từ `sceneManager.objects.values()` (loại node con `Camera.Data`), cập nhật trực tiếp `selected/total` trong Edit Mode. Hiển thị song song ở 5 dòng HTML tĩnh `#viewport-stats-overlay` (bật/tắt qua `#check-viewport-stats` trong Shading popover, lưu `localStorage`) và `#status-bar-stats` (compact `V:8 · E:12 · F:6 · T:12` trên `<= 600px`).
+- **Fluid Mobile & Tablet (zero fixed frames):** Dùng `clamp()`/`min()`/`dvh`/`env(safe-area-inset-*)`, header điện thoại 2 hàng `57px` (ẩn `#mcp-bridge-badge` & `#stat-budget-chip` ở `<= 600px`), `.viewport-header` 1 hàng cuộn ngang `34px`, vùng nhìn 3D không bị che đạt `86,6%` (`731/844 px`) trên `390×844` và `85,9%` trên `360×800`, nút `Tools` mở rail trái thu gọn (đẩy Camera/Stats né rail), AI Copilot docked bên phải trên desktop và slide-up sheet trên `<= 860px`, `.script-toolbar` tự xuống dòng trong sheet điện thoại.
+- **Tối ưu Frame 0:** Loại `opacity: 0.94`, `box-shadow` toolbar, `display: contents` và `transition` dư; thêm `contain: layout style paint` cho `#viewport-stats-overlay` và `#studio-status-bar`.
+
+### Kiểm chứng & Benchmark A/B GPU thật v3 (`phase2_realgpu_vs_main_v3.jsonl`)
+
+Chrome 159, Intel Gen-9 WebGPU thật, 1265×713 @1x, 4 cặp AB/BA ở mốc `350 ms` (`CPU_Speed_Limit = 100->100` mọi lượt sau khi làm mát từ `56`), so sánh `dist/` (`index-D-NGwN2A.js`) với `main@ba78bd9` (`index-C98nvIEN.js`):
+
+| Chỉ số | `main@ba78bd9` (med / max) | Track 5.4 (med / max) | Ghi chú |
+|---|---:|---:|---|
+| JS giải nén (Layout) | `6.367.374 B` | `6.375.757 B` | `-468 B` so với mốc Track 5.2 (`6.376.225 B`); Motion `3.912.911 B` |
+| Event Timing `pointerdown` | `112 / 136 ms` | `116 / 136 ms` | Tiệm cận `main` (`+4 ms`), cả 2 lượt sau đợt chạy 72 ảnh |
+| DOM mở menu | `15,98 / 35,67 ms` | `17,06 / 22,87 ms` | Cực đại thấp hơn `main` |
+| P95 của 60 khoảng rAF | `32,99 / 33,56 ms` | `32,59 / 33,13 ms` | 4/4 lượt `<= 33,3 ms`, tốt hơn `main` |
+| GPU hoàn tất khung đầu | `874,5 / 980 ms` | `881,5 / 956 ms` | 4/4 lượt `<= 1.500 ms` |
+
+Suite hồi quy trên `index-D-NGwN2A.js`: `check:ui`, `ui:static`, `build`, `test_track54_redesign_stats_mobile.mjs dist`, `test_track51_preview.mjs --screens-only` (72/72), `test_track50_ui_safety_browser.mjs --software --dist`, `test_track52_shell.mjs dist`, `test_track52_frontend.mjs dist` (`p95 = 3,59 ms`), 4 suite `test_track53_* dist`, `test_track53_mutations.mjs` (9/9 KILLED), `test_dist_production.mjs` (11/11 PASS) và live interactive Browser QA (0 console/page/network errors). Ghi chú tiếp theo: lời chào mặc định của AI Copilot vẫn là tiếng Việt khi đổi UI sang `EN`, và phím `A` trong Edit Mode chỉ tự chọn vertex theo cơ chế hiện hữu của `edit-mode.js`.

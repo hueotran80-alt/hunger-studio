@@ -817,6 +817,7 @@ export class EditMode {
     this._notifyStatsChanged();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('blender:mode-changed', { detail: { mode: 'object' } }));
+      window.dispatchEvent(new CustomEvent('blender:editSelectionChanged'));
     }
 
     console.log('[EditMode] Exited Edit Mode.');
@@ -2149,6 +2150,10 @@ export class EditMode {
 
     // 3. Face Glow Highlight Overlay
     this._updateFaceHighlights();
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('blender:editSelectionChanged'));
+    }
   }
 
   _updateVertexMarkers() {

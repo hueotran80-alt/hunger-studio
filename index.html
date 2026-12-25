@@ -111,6 +111,7 @@
   <link rel="stylesheet" href="css/vendor-dockview.css">
   <link rel="stylesheet" href="css/dockview-studio.css">
   <link rel="stylesheet" href="css/blender-theme.css?v=20261031_0200">
+  <link rel="stylesheet" href="css/studio-redesign.css">
 
   <!-- Three.js Import Map -->
   <script type="importmap">
@@ -523,9 +524,11 @@
         <div class="header-stat" title="Viewport frames per second during active rendering">FPS: <span class="header-stat-val" id="stat-fps">—</span></div>
         <div class="header-stat" title="Average interval between active viewport frames">Frame: <span class="header-stat-val" id="stat-ms">—</span></div>
         <button type="button" class="header-action-btn" id="btn-cmd-palette" data-i18n="shell.find" title="Command Palette &amp; Quick Search (Ctrl+K / Cmd+K)">Search <kbd style="opacity:0.75;font-size:10px;">Ctrl+K</kbd></button>
+        <button type="button" class="header-action-btn header-copilot-btn" id="btn-header-copilot" data-i18n="header.copilot" title="AI Copilot 3D (Ctrl+Space)">AI Copilot</button>
         <button type="button" class="header-action-btn" id="btn-open-preferences" data-i18n="shell.prefs" data-i18n-aria="shell.prefs" title="User Preferences, Theme, Keymap &amp; Layout (Ctrl+,)" aria-label="Preferences">Preferences</button>
         <button type="button" class="header-lang-toggle" id="btn-lang-toggle" data-lang="en" title="Switch Language (English / Vietnamese)" aria-label="Switch Language"><span data-lang-opt="en" class="active">EN</span><span class="lang-sep">/</span><span data-lang-opt="vi">VI</span></button>
         <button type="button" class="header-feedback-btn" id="btn-beta-feedback" title="Send Beta Feedback or Report a Bug">Feedback</button>
+        <button type="button" class="header-export-cta" id="btn-header-export" data-i18n="header.export" title="Export 3D Model (.glb / .fbx / .obj / .usdz)">Export</button>
       </div>
     </header>
 
@@ -853,6 +856,13 @@
                       <span class="b-slider"></span>
                     </label>
                   </div>
+                  <div class="popover-toggle-row" style="margin-top: 6px; justify-content: space-between;" title="Show Blender-style vertex, edge, face, and triangle counts in the viewport">
+                    <span style="font-size: 11px; color: var(--b-text-primary);" data-i18n="stats.overlayToggle">Viewport Statistics</span>
+                    <label class="b-switch">
+                      <input type="checkbox" id="check-viewport-stats" checked>
+                      <span class="b-slider"></span>
+                    </label>
+                  </div>
                   <div class="popover-toggle-row" style="margin-top: 6px; justify-content: space-between;" title="Diagnostic AgX False Color exposure EV heatmap for Path Tracing look-dev">
                     <span style="font-size: 11px; color: var(--b-text-primary);" data-i18n="shell.exposure">Path Trace Exposure</span>
                     <button type="button" class="popover-btn" id="btn-shading-false-color" style="flex: 0 0 auto; padding: 3px 8px;" aria-pressed="false">False Color EV</button>
@@ -1037,6 +1047,13 @@
             <div class="viewport-info-tag">
               <div><strong>Camera:</strong> <span id="vp-camera-name">User Perspective</span> <span id="viewport-local-view-badge" style="display:none; background:#e67e22; color:#fff; padding:1px 5px; border-radius:3px; font-size:10px; font-weight:700; margin-left:4px;">LOCAL VIEW (/)</span></div>
               <div id="vp-selection-info">No Selection</div>
+            </div>
+            <div class="viewport-stats-overlay tabular-nums" id="viewport-stats-overlay" aria-live="off">
+              <div class="vp-stat-row"><span data-i18n="stats.objects">Objects</span><strong id="vp-stat-objects">0/0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.verts">Vertices</span><strong id="vp-stat-verts">0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.edges">Edges</span><strong id="vp-stat-edges">0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.faces">Faces</span><strong id="vp-stat-faces">0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.tris">Triangles</span><strong id="vp-stat-tris">0</strong></div>
             </div>
             <button type="button" id="viewport-fullscreen-restore" class="viewport-fullscreen-restore-btn" title="Exit Pure Fullscreen (Ctrl+Alt+Space)">⤡ Exit Fullscreen (Ctrl+Alt+Space)</button>
           </div>
@@ -1365,8 +1382,13 @@
     <input type="file" id="file-input-dae" accept=".dae,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-blend" accept=".blend" style="display: none;">
     <!-- Responsive Drawer Toggle Pills (visible <= 1024px) -->
+    <button type="button" class="mobile-drawer-toggle mobile-tools-toggle" id="btn-mobile-tools" data-i18n="mobile.tools" aria-label="Toggle Tools">Tools</button>
     <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" style="bottom: 12px; left: calc(50% + 4px);" aria-label="Toggle Inspector Sidebar">Inspector</button>
     <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" style="bottom: 12px; right: calc(50% + 4px);" aria-label="Toggle Bottom Dock">Dock Panels</button>
+    <footer class="studio-status-bar" id="studio-status-bar" role="status" aria-live="off">
+      <div class="status-bar-hints" id="status-bar-hints">LMB Select · MMB Orbit · G/R/S Transform · Tab Edit</div>
+      <div class="status-bar-stats tabular-nums" id="status-bar-stats">Objects: 0/0 | Verts: 0 | Edges: 0 | Faces: 0 | Tris: 0</div>
+    </footer>
   </div>
 
   <!-- Main Application Script (ES Module) -->

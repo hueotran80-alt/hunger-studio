@@ -18,6 +18,7 @@ import { EnvironmentStudio } from './core/environment-studio.js';
 import { ShadingPopoverUI } from './ui/shading-popover.js';
 import { Outliner } from './ui/outliner.js';
 import { ViewportBudgetHUD } from './ui/viewport-budget-hud.js';
+import { ViewportStatsController } from './ui/viewport-stats.js';
 import { studio } from './scripting/rapid-api.js';
 import * as Modifiers from './core/modifiers.js';
 import { StudioBridge } from './core/studio-bridge.js';
@@ -1756,15 +1757,32 @@ class BlenderApp {
     document.getElementById('btn-cmd-palette')?.addEventListener('click', () => {
       this.openCommandPalette().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     });
+    document.getElementById('btn-header-export')?.addEventListener('click', () => {
+      document.getElementById('btn-export-glb-options')?.click();
+    });
+    document.getElementById('btn-header-copilot')?.addEventListener('click', async () => {
+      if (!this.aiCopilot) await this._ensureAdvancedSubsystems();
+      this.aiCopilot?.toggle?.();
+    });
 
+    const mobileToolsBtn = document.getElementById('btn-mobile-tools');
     const drawerSidebarBtn = document.getElementById('btn-drawer-sidebar');
     const drawerDockBtn = document.getElementById('btn-drawer-dock');
+    mobileToolsBtn?.addEventListener('click', () => {
+      const next = !document.body.classList.contains('mobile-tools-open');
+      document.body.classList.toggle('mobile-tools-open', next);
+      if (next) document.body.classList.remove('mobile-sidebar-open', 'mobile-dock-open');
+      mobileToolsBtn.classList.toggle('active', next);
+      drawerSidebarBtn?.classList.remove('active');
+      drawerDockBtn?.classList.remove('active');
+    });
     drawerSidebarBtn?.addEventListener('click', () => {
       const next = !document.body.classList.contains('mobile-sidebar-open');
       document.body.classList.toggle('mobile-sidebar-open', next);
-      if (next) document.body.classList.remove('mobile-dock-open');
+      if (next) document.body.classList.remove('mobile-dock-open', 'mobile-tools-open');
       drawerSidebarBtn.classList.toggle('active', next);
       drawerDockBtn?.classList.remove('active');
+      mobileToolsBtn?.classList.remove('active');
       requestAnimationFrame(() => this.engine?.onResize?.());
     });
     drawerDockBtn?.addEventListener('click', () => {
@@ -1773,9 +1791,10 @@ class BlenderApp {
         this.blenderProTools?.toggleBottomDock?.(false);
       }
       document.body.classList.toggle('mobile-dock-open', next);
-      if (next) document.body.classList.remove('mobile-sidebar-open');
+      if (next) document.body.classList.remove('mobile-sidebar-open', 'mobile-tools-open');
       drawerDockBtn.classList.toggle('active', next);
       drawerSidebarBtn?.classList.remove('active');
+      mobileToolsBtn?.classList.remove('active');
       requestAnimationFrame(() => this.engine?.onResize?.());
     });
 
@@ -3097,69 +3116,16 @@ class BlenderApp {
   // REAL-TIME STATS TRACKER
   // =========================================================================
   _bindSceneStats() {
-    const statObjects = document.getElementById('stat-objects');
-    // VN and EN do not group counts below a thousand. Avoid cold Intl
-    // initialization in the first animation frame for small scenes.
-    const formatCount = n => n < 1000 ? String(n) : n.toLocaleString();
-    const statVerts = document.getElementById('stat-verts');
-    const statFaces = document.getElementById('stat-faces');
     const statFps = document.getElementById('stat-fps');
     const statMs = document.getElementById('stat-ms');
 
-    const updateStats = () => {
-      let totalObjects = 0;
-      let totalVerts = 0;
-      let totalFaces = 0;
-
-      this.sceneManager.traverseObjects((obj) => {
-        // Exclude rootContainer itself, scene, helpers, and internal system objects
-        if (!obj || obj === this.sceneManager.rootContainer || obj === this.engine?.scene) return;
-        if (obj.userData?.isSystemObject || obj.userData?.isHelper || obj.isTransformControls) return;
-        if (obj.name === 'GridHelper' || obj.name === 'Scene_Collection') return;
-
-        if (!obj.userData?.hideInOutliner) {
-          totalObjects++;
-        }
-        if (obj.isMesh && obj.visible && obj.geometry) {
-          const mult = obj.isInstancedMesh ? Math.max(0, Number(obj.count ?? 0)) : 1;
-          if (mult === 0) return;
-          const geo = obj.geometry;
-          if (geo.attributes && geo.attributes.position) {
-            totalVerts += geo.attributes.position.count * mult;
-          }
-          if (geo.index) {
-            totalFaces += (geo.index.count / 3) * mult;
-          } else if (geo.attributes && geo.attributes.position) {
-            totalFaces += (geo.attributes.position.count / 3) * mult;
-          }
-        }
-      });
-
-      if (statObjects) statObjects.innerText = totalObjects;
-      if (statVerts) statVerts.textContent = formatCount(totalVerts);
-      if (statFaces) statFaces.textContent = formatCount(Math.round(totalFaces));
-      if (!this.budgetHud) this.budgetHud = new ViewportBudgetHUD(this);
-      else this.budgetHud.refresh();
-    };
-
-    let statsRafId = 0;
-    const queueStatsUpdate = () => {
-      if (statsRafId) return;
-      statsRafId = requestAnimationFrame(() => {
-        statsRafId = 0;
-        updateStats();
-      });
-    };
-
-    this.sceneManager.on('objectAdded', queueStatsUpdate);
-    this.sceneManager.on('objectRemoved', queueStatsUpdate);
-    this.sceneManager.on('sceneCleared', updateStats);
-    this.sceneManager.on('hierarchyChanged', queueStatsUpdate);
-    window.addEventListener('blender:geometryChanged', queueStatsUpdate);
-    window.addEventListener('blender:sceneUpdated', queueStatsUpdate);
-
-    // Coalesce initial objects with the first stats update.
-    queueStatsUpdate();
+    this.viewportStats = new ViewportStatsController(this, {
+      onAfterUpdate: () => {
+        if (!this.budgetHud) this.budgetHud = new ViewportBudgetHUD(this);
+        else this.budgetHud.refresh();
+      },
+    });
+    window.viewportStats = this.viewportStats;
 
     // Count intervals in a continuous render loop. A long frame during
     // navigation is real work, while the first draw after idle has no rate.

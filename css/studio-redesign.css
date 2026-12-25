@@ -1,0 +1,219 @@
+/* ==========================================================================
+   Hunger 3D Studio — Track 5.4 UI/UX Redesign, Blender Statistics & Fluid Mobile
+   Loads AFTER css/blender-theme.css; preserves all 4 WCAG themes, 3 densities,
+   and blender-theme.css mutation anchors (never overrides #sidebar-right top).
+   ========================================================================== */
+
+:root {
+  --studio-status-h: 24px;
+  --studio-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --studio-safe-left: env(safe-area-inset-left, 0px);
+  --studio-safe-right: env(safe-area-inset-right, 0px);
+}
+
+/* 1. Header & Workspace Chrome (Screens 1 & 3) */
+.blender-header { background: var(--surface-0); border-bottom: 1px solid var(--border-base); min-height: 38px; }
+.blender-header-right .header-stat { display: none; }
+.blender-logo-text { font-weight: 700; letter-spacing: -0.02em; color: var(--text-primary); }
+.workspace-tab { border-radius: 5px 5px 0 0; border-bottom: 2px solid transparent; }
+.workspace-tab.active { background: var(--surface-2); color: var(--text-primary); border-bottom: 2px solid var(--accent-primary); }
+.header-copilot-btn {
+  background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--border-strong);
+  border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.header-copilot-btn:hover, .header-copilot-btn.active { border-color: var(--accent-primary); color: var(--accent-primary); background: var(--surface-3); }
+.header-export-cta {
+  background: var(--accent-primary); color: var(--text-on-accent); border: 1px solid var(--accent-active);
+  border-radius: 6px; padding: 3px 11px; font-size: 11px; font-weight: 700; line-height: 1.4;
+  white-space: nowrap; cursor: pointer;
+}
+.header-export-cta:hover { background: var(--accent-hover); }
+:root[data-theme="daylight-studio"] #mcp-bridge-badge.connected {
+  color: #0d6a36; border-color: rgba(13, 106, 54, 0.35); background: rgba(22, 163, 74, 0.12);
+}
+:root[data-theme="daylight-studio"] #mcp-bridge-badge.connected .badge-dot { background: #15803d; }
+
+/* 2. Viewport Sub-Header & Inset Tool Capsule */
+.viewport-header { background: var(--surface-0); border-bottom: 1px solid var(--border-base); min-height: 34px; }
+.blender-toolbar {
+  margin: 6px 0 6px 6px; border-radius: 8px; border: 1px solid var(--border-base);
+  background: var(--surface-1); padding: 4px; gap: 4px;
+}
+.blender-toolbar .tool-btn { border-radius: 6px; }
+.blender-toolbar .tool-btn.active { background: var(--accent-primary); color: var(--text-on-accent); }
+
+/* 3. Viewport Info Tag & Blender Statistics Overlay */
+/* Keep .viewport-info-tag strictly opaque RGB (test_track51_preview contrast check). */
+.viewport-info-tag {
+  background: var(--surface-0); color: var(--text-primary);
+  border: 1px solid var(--border-base); border-radius: 6px; padding: 4px 8px; font-size: 11px;
+}
+.viewport-stats-overlay {
+  position: absolute; top: 56px; left: 10px; z-index: 20; pointer-events: none;
+  display: flex; flex-direction: column; gap: 1px; contain: layout style paint;
+  min-width: 118px; padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border-base);
+  background: var(--surface-0); color: var(--text-primary); font-size: 11px; line-height: 1.42;
+}
+.viewport-stats-overlay[hidden],
+body.app-fullscreen-viewport .viewport-stats-overlay,
+body.workspace-motion .viewport-stats-overlay { display: none !important; }
+.vp-stat-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.vp-stat-row span { color: var(--text-secondary); }
+.vp-stat-row strong { text-align: right; font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+
+/* 4. Outliner & Inspector Polish (Screens 1 & 3) */
+.outliner-item.selected { border-left: 2px solid var(--accent-primary); }
+#inspector-panel .blender-properties-panel { flex-direction: column; }
+#inspector-panel .properties-category-tabs {
+  flex-direction: row; width: 100%; min-width: 0; height: auto; padding: 4px 6px; gap: 2px;
+  overflow-x: auto; overflow-y: hidden; border-right: none; border-bottom: 1px solid var(--border-base);
+  scrollbar-width: none; flex-shrink: 0; justify-content: flex-start; background: var(--surface-0);
+}
+#inspector-panel .properties-category-tabs::-webkit-scrollbar { display: none; }
+#inspector-panel .prop-tab-btn { border-radius: 5px; border-bottom: 2px solid transparent; }
+#inspector-panel .prop-tab-btn.active { background: var(--surface-2); color: var(--text-primary); border-bottom-color: var(--accent-primary); }
+.scrub-input-wrap { background: var(--surface-input); border: 1px solid var(--border-base); border-radius: 5px; overflow: hidden; }
+.scrub-badge.axis-x, .scrub-badge.x { border-left: 2px solid #ef4444; }
+.scrub-badge.axis-y, .scrub-badge.y { border-left: 2px solid #22c55e; }
+.scrub-badge.axis-z, .scrub-badge.z { border-left: 2px solid #3b82f6; }
+.prop-slider, .popover-slider-row input { accent-color: var(--accent-primary); }
+.prop-card { border-radius: 6px; border-color: var(--border-base); }
+
+/* 5. Slim Blender Bottom Status Bar */
+.blender-main-layout { min-height: 0; flex: 1 1 0; }
+.studio-status-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  height: calc(var(--studio-status-h) + var(--studio-safe-bottom));
+  padding: 0 10px var(--studio-safe-bottom);
+  background: var(--surface-0); border-top: 1px solid var(--border-base);
+  color: var(--text-secondary); font-size: 11px; line-height: 1; flex-shrink: 0; overflow: hidden; z-index: 40;
+  contain: layout style paint;
+}
+.status-bar-hints { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
+.status-bar-stats { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); font-weight: 500; }
+body.app-fullscreen-viewport .studio-status-bar { display: none; }
+
+/* 6. Docked / Sheet AI Copilot */
+@media (min-width: 861px) {
+  .blender-copilot-panel {
+    top: var(--b-header-actual-height, 40px) !important;
+    bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom)) !important;
+    right: 0 !important; left: auto !important;
+    width: clamp(300px, 26vw, 400px) !important; max-width: 94vw !important;
+    height: auto !important; max-height: none !important;
+    border-radius: 0 !important; border-right: none !important; border-bottom: none !important;
+  }
+  #viewport-canvas-host .copilot-fab-btn { left: 12px !important; right: auto !important; bottom: 12px !important; width: auto !important; }
+}
+
+/* 7. Fluid Tablet & Phone Layouts (Zero Fixed Frames) */
+.mobile-tools-toggle { display: none; }
+
+@media (max-width: 860px) {
+  .blender-copilot-panel {
+    top: auto !important; left: 0 !important; right: 0 !important;
+    bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom)) !important;
+    width: 100% !important; max-width: 100vw !important;
+    height: min(62dvh, calc(100dvh - var(--b-header-actual-height, 72px) - var(--studio-status-h) - 8px)) !important;
+    max-height: none !important; border-radius: 14px 14px 0 0 !important;
+    border-left: none !important; border-right: none !important; border-bottom: none !important;
+  }
+  /* Do NOT override #sidebar-right top (preserves drawer 860 mutation anchor). */
+  #sidebar-right { width: min(360px, 90dvw); bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom)); }
+  #bottom-dock {
+    bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom));
+    height: min(46dvh, calc(100dvh - var(--b-header-actual-height, 72px) - var(--studio-status-h)));
+  }
+  #btn-drawer-sidebar, #btn-drawer-dock { bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom) + 8px) !important; }
+  .viewport-header {
+    display: flex; flex-wrap: nowrap !important; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    min-height: 34px; max-height: 40px; padding: 2px 6px; gap: 6px;
+  }
+  .viewport-header::-webkit-scrollbar { display: none; }
+  .viewport-header-left, .viewport-header-right { display: flex; flex-wrap: nowrap !important; flex: 0 0 auto; gap: 4px; }
+  #viewport-canvas-host .copilot-fab-btn {
+    left: max(10px, var(--studio-safe-left)) !important;
+    right: auto !important;
+    bottom: 56px !important;
+    width: auto !important;
+  }
+  body .agent-status { bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom) + 102px) !important; }
+  .studio-sheet, .export-modal, .pt-dialog, .vr-dialog, .share-dialog, .cloud-modal, #project-discard {
+    max-width: min(94vw, 560px) !important; max-height: 86dvh !important;
+  }
+}
+
+@media (max-width: 600px) {
+  :root { --studio-status-h: 22px; }
+
+  /* Compact 2-row phone header (<= 78px, down from 173px) */
+  .blender-header {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+    gap: 2px 4px; min-height: 0;
+    padding: 3px max(6px, var(--studio-safe-right)) 3px max(6px, var(--studio-safe-left));
+  }
+  .blender-header-left { display: contents; }
+  .blender-header-left .blender-logo { display: none; }
+  .blender-header-left .blender-menu-bar {
+    grid-row: 1; grid-column: 1; display: flex; flex-wrap: nowrap;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; min-width: 0; gap: 0;
+  }
+  .blender-header-left .blender-menu-bar::-webkit-scrollbar { display: none; }
+  .blender-header-left .menu-btn { padding: 3px 6px; font-size: 11px; white-space: nowrap; }
+  .blender-header-right {
+    grid-row: 1; grid-column: 2; display: flex; flex-wrap: nowrap; align-items: center; gap: 3px; margin-left: 0;
+  }
+  .blender-header-right #btn-beta-feedback,
+  .blender-header-right #btn-cmd-palette,
+  #stat-budget-chip,
+  #mcp-bridge-badge { display: none !important; }
+  .blender-header-right #btn-open-preferences,
+  .blender-header-right #btn-header-copilot,
+  .blender-header-right #btn-header-export,
+  .blender-header-right #btn-lang-toggle { padding: 2px 6px; font-size: 10px; min-height: 26px; }
+  .blender-header-left .workspace-tabs {
+    grid-row: 2; grid-column: 1 / -1; display: flex; flex-wrap: nowrap !important;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; gap: 2px; min-width: 0;
+  }
+  .blender-header-left .workspace-tabs::-webkit-scrollbar { display: none; }
+  .workspace-tabs :is(.workspace-advanced-group, .workspace-custom-group) { display: inline-flex; flex-wrap: nowrap !important; flex: 0 0 auto; }
+  .workspace-tabs .workspace-tab { flex: 0 0 auto; white-space: nowrap; padding: 3px 8px; font-size: 11px; }
+
+  /* Single-row touch-scrollable viewport sub-bar (<= 38px) */
+  .viewport-header {
+    display: flex; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    min-height: 34px; max-height: 40px; padding: 2px 6px; gap: 6px;
+  }
+  .viewport-header::-webkit-scrollbar { display: none; }
+  .viewport-header-left, .viewport-header-right { display: flex; flex-wrap: nowrap !important; flex: 0 0 auto; gap: 4px; }
+
+  /* Collapsible phone left tool rail */
+  .blender-toolbar {
+    display: none; position: fixed; left: max(8px, var(--studio-safe-left));
+    top: calc(var(--b-header-actual-height, 68px) + 42px);
+    max-height: calc(100dvh - var(--b-header-actual-height, 68px) - var(--studio-status-h) - 108px);
+    overflow-y: auto; z-index: 910; margin: 0;
+  }
+  body.mobile-tools-open .blender-toolbar { display: flex; }
+  body.mobile-tools-open .viewport-info-tag,
+  body.mobile-tools-open .viewport-stats-overlay { left: calc(56px + var(--studio-safe-left)); }
+  .script-toolbar { height: auto; min-height: 0; flex-wrap: wrap; gap: 4px 8px; padding: 6px 8px; }
+  .script-toolbar-group { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+  .script-select { min-width: 0; max-width: 100%; }
+  .mobile-tools-toggle {
+    display: inline-flex !important;
+    left: max(8px, var(--studio-safe-left)) !important; right: auto !important;
+    bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom) + 8px) !important;
+  }
+  #btn-drawer-dock { left: 50% !important; right: auto !important; transform: translateX(-50%); }
+  #btn-drawer-sidebar { right: max(8px, var(--studio-safe-right)) !important; left: auto !important; }
+  .viewport-stats-overlay { top: 52px; left: 6px; padding: 3px 6px; font-size: 10px; column-gap: 8px; min-width: 96px; }
+  .studio-status-bar { justify-content: center; padding-inline: 8px; }
+  .status-bar-hints { display: none; }
+  .status-bar-stats { font-size: 10px; }
+}
+
+@media (pointer: coarse) {
+  .mobile-drawer-toggle { min-height: 40px; padding-inline: 12px; }
+  .blender-toolbar .tool-btn { width: 40px; height: 40px; }
+}
