@@ -1,13 +1,13 @@
 // Exercise real workspace hydration and splitter handlers without hardware GPU access.
 import {checkGloss} from './helpers/track50-gloss.mjs';
 import assert from 'node:assert/strict';
-import {launchCdpBrowser} from './helpers/chrome-cdp-harness.mjs';
+import { launchCdpBrowser, softwareBrowserOptions } from './helpers/chrome-cdp-harness.mjs';
 import {servePython} from './helpers/track50-runtime.mjs';
 
 const server = await servePython(process.argv[2] === 'dist' ? 'dist' : '.');
 let b;
 try {
-  b = await launchCdpBrowser({ extraArgs: ['--use-gl=angle', '--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'] });
+  b = await launchCdpBrowser(softwareBrowserOptions());
   await b.call('Network.enable');
   await b.call('Network.setBlockedURLs',{urls:['https://*','wss://*']});
   await b.call('Emulation.setDeviceMetricsOverride',{width:1265,height:713,deviceScaleFactor:1,mobile:false});
