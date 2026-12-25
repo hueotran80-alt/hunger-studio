@@ -7,7 +7,7 @@ import {servePython} from './helpers/track50-runtime.mjs';
 const server = await servePython(process.argv[2] === 'dist' ? 'dist' : '.');
 let b;
 try {
-  b = await launchCdpBrowser({extraArgs:['--use-angle=swiftshader','--use-webgpu-adapter=swiftshader','--enable-unsafe-swiftshader']});
+  b = await launchCdpBrowser({ extraArgs: ['--use-gl=angle', '--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'] });
   await b.call('Network.enable');
   await b.call('Network.setBlockedURLs',{urls:['https://*','wss://*']});
   await b.call('Emulation.setDeviceMetricsOverride',{width:1265,height:713,deviceScaleFactor:1,mobile:false});

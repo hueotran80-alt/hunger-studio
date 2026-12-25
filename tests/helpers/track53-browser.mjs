@@ -1,13 +1,11 @@
-import { launchCdpBrowser } from './chrome-cdp-harness.mjs';
+import { launchCdpBrowser, softwareBrowserOptions } from './chrome-cdp-harness.mjs';
 import { restForGpu } from './track50-cooldown.mjs';
 
 const nativeGpu = process.argv.includes('--real-gpu');
 
 export async function launchStudioBrowser() {
   if (nativeGpu) await restForGpu();
-  return launchCdpBrowser(nativeGpu ? {nativeGpu} : {
-    extraArgs: ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'],
-  });
+  return launchCdpBrowser(nativeGpu ? { nativeGpu } : softwareBrowserOptions());
 }
 
 export async function releaseScene(browser) {

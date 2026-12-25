@@ -2,7 +2,7 @@
 import {preferences,feedback} from './helpers/track52-checks.mjs';
 import assert from 'node:assert/strict';
 import {mkdirSync,writeFileSync} from 'node:fs';
-import {launchCdpBrowser} from './helpers/chrome-cdp-harness.mjs';
+import {launchCdpBrowser, softwareBrowserOptions} from './helpers/chrome-cdp-harness.mjs';
 import {servePython,wait} from './helpers/track50-runtime.mjs';
 import {createServer} from 'vite';
 
@@ -19,7 +19,7 @@ try{
     await vite.listen();
     url=vite.resolvedUrls.local[0].replace(/\/$/,'');
   }
-  b=await launchCdpBrowser({extraArgs:['--use-angle=swiftshader','--use-webgpu-adapter=swiftshader','--enable-unsafe-swiftshader']});
+  b = await launchCdpBrowser(softwareBrowserOptions());
   await b.call('Network.enable');
   await b.call('Network.setBlockedURLs',{urls:['https://*','wss://*']});
   const size=width=>b.call('Emulation.setDeviceMetricsOverride',{width,height:width===390?844:720,deviceScaleFactor:1,mobile:false});

@@ -7,13 +7,13 @@ import { zipSync, strToU8 } from '../vendor/three/addons/libs/fflate.module.js';
 import { decodePngRgbaNode, analyzeRgbaPixels, assertViewportImageValid } from './track4/visual_assertions.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { launchCdpBrowser, startStaticTestServer } from './helpers/chrome-cdp-harness.mjs';
+import { launchCdpBrowser, softwareBrowserOptions, startStaticTestServer } from './helpers/chrome-cdp-harness.mjs';
 
 const dist = process.argv.includes('--dist');
 const rootDir = path.resolve(dist ? 'dist' : '.');
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const software = process.argv.includes('--software');
-const b = await launchCdpBrowser(software ? {extraArgs: ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader']} : {});
+const b = await launchCdpBrowser(software ? softwareBrowserOptions() : {});
 const ev = s => b.evalAsync(s, 30000);
 const size = (width, height) => b.call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
 async function shot(name) {

@@ -97,6 +97,18 @@ export async function startStaticTestServer({ rootDir = ROOT, coopCoep = true, o
   };
 }
 
+export function softwareBrowserOptions() {
+  if (process.platform === 'linux') {
+    return {
+      webgpu: false,
+      extraArgs: ['--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--ignore-gpu-blocklist'],
+    };
+  }
+  return {
+    extraArgs: ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'],
+  };
+}
+
 export async function launchCdpBrowser({
   chromeBin = findChromeBinary(),
   prefix = 'wbs-cdp-',

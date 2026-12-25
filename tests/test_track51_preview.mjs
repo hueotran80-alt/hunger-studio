@@ -1,6 +1,6 @@
 // Real workspace screenshots, outside the shipping bundle.
 import {serve,wait} from './helpers/track50-runtime.mjs';
-import {launchCdpBrowser} from './helpers/chrome-cdp-harness.mjs';
+import {launchCdpBrowser, softwareBrowserOptions} from './helpers/chrome-cdp-harness.mjs';
 import assert from 'node:assert/strict';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
@@ -77,7 +77,7 @@ async function checkRenderControls(){
 
 for(const [name,dir] of Object.entries({dev:'.',dist:'dist'})){
   const server=await serve(path.resolve(dir));
-  const b=await launchCdpBrowser({extraArgs:['--use-angle=swiftshader','--use-webgpu-adapter=swiftshader','--enable-unsafe-swiftshader']});
+  const b = await launchCdpBrowser(softwareBrowserOptions());
   const out='bench_out/track5/preview/'+name;
   mkdirSync(out,{recursive:true});
   try{

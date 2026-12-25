@@ -1,9 +1,12 @@
 // Chromium executes real _tick, draw, HUD callback and device queue completion.
 // Control only the callback timestamps and when completed promises reach the engine.
 export async function scheduledFrames(holdQueue) {
-  const e=window.engine, queue=e.renderer.backend?.device?.queue;
-  if(!queue?.onSubmittedWorkDone)throw Error('WebGPU queue unavailable');
-  const actual=queue.onSubmittedWorkDone;
+  const e=window.engine, backend=e.renderer.backend, nativeQueue=backend?.device?.queue;
+  const hasNativeQueue=Boolean(nativeQueue?.onSubmittedWorkDone);
+  if(!hasNativeQueue && !backend?.isWebGLBackend)throw Error('WebGPU queue unavailable');
+  const hadDevice=Boolean(backend && Object.prototype.hasOwnProperty.call(backend,'device'));
+  const prevDevice=backend?.device;
+  const actual=hasNativeQueue ? nativeQueue.onSubmittedWorkDone : null;
   const frame=()=>new Promise(requestAnimationFrame);
   async function drain(){
     for(let i=0;i<200 && e._gpuInFlight;i++)await frame();
@@ -20,9 +23,15 @@ export async function scheduledFrames(holdQueue) {
     cancelAnimationFrame(e.animationFrameId);
   };
   try{
-    if(holdQueue)queue.onSubmittedWorkDone=function(){
-      return Promise.all([actual.call(this),gate]);
-    };
+    if(holdQueue){
+      if(hasNativeQueue){
+        nativeQueue.onSubmittedWorkDone=function(){
+          return Promise.all([actual.call(this),gate]);
+        };
+      }else{
+        backend.device={queue:{onSubmittedWorkDone:()=>gate}};
+      }
+    }
     e.start();
     let t=performance.now()+150;
     for(let i=0;i<4;i++){
@@ -41,7 +50,11 @@ export async function scheduledFrames(holdQueue) {
     release();
     off();
     e.stop();
-    if(holdQueue)delete queue.onSubmittedWorkDone;
+    if(holdQueue){
+      if(hasNativeQueue)delete nativeQueue.onSubmittedWorkDone;
+      else if(hadDevice)backend.device=prevDevice;
+      else delete backend.device;
+    }
     await drain();
     e.start();
   }
