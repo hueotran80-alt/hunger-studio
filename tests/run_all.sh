@@ -852,6 +852,7 @@ if [ "$FAST_MODE" != "1" ]; then
   node tests/test_track53_shortcuts_outliner.mjs dist || status=1
   node tests/test_track53_editors_lifecycle.mjs dist || status=1
   node tests/test_track53_mutations.mjs || status=1
+  node tests/test_track54_redesign_stats_mobile.mjs dist || status=1
 
   # Local profiling and visual comparisons require an explicit host and baseline.
   if [ "${STUDIO_TRACK5_VISUAL:-0}" = "1" ]; then
