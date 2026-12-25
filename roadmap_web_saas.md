@@ -42,6 +42,10 @@
 - **Chốt Track 4 tại [4.13](docs/track4/THESIS_DEMO.md).** Kiểm thử hồi quy ngoại tuyến chạy trong CI. Thử nghiệm tính phí chạy riêng khi có ngân sách được duyệt. Chuyển sang Track 5 sau khi PR 4.13 và CI trên `main` đều đạt.
 
 ## Track 5 — Pro UI chuẩn Blender/Maya, Cá nhân hóa, Add-ons SDK & Mở Billing GA
-- Di trú dần UI shell sang **React + TypeScript + Zustand + Radix UI + Dockview** (xóa sạch `AUD-UI-01`..`14`, inline CSS, Vanilla monoliths `AUD-HYG-07`).
+- **Track 5.3 (đã chốt & kiểm chứng local 1C–2C–3C ngày 25/12/2026):**
+  - **1C — Hybrid Workspace:** `dockview-core@8.11.1` (MIT) quản lý panel/tab/floating/resize ngoài; `WorkspaceAreaManager` (`area-bsp.js`) giữ quyền BSP split/join, Quad View và WebGPU scissor bên trong; 1 canvas duy nhất, schema v2 thống nhất (`workspace-schema.js`) giữ `areaTree` + `dockviewLayout` và tự suspend trong Motion / `<=1024px`.
+  - **2C — Progressive React:** tách `inspector.js` 7.037L → 22 file `<=500L` với lazy tabs (`material`/`modifier`/`armature`/`data`) + `src/ui/inspector-island.tsx` (React 19 + Radix Tabs) chỉ mount trong tab `'data'`; `agent-ui.js` chờ readiness thật (`openTabAndWait`) thay ngủ cố định 80 ms; giữ Three.js/WebGPU, Timeline, Graph, UV, Shader imperative.
+  - **3C — Browser-compatible & Customizable Keymap:** giữ phím Blender an toàn trình duyệt, chặn phím hệ thống (`Ctrl+N`, `Ctrl+W`, …), bind `Ctrl+O` tái dùng luồng xác nhận, sửa quyền sở hữu đơn (`P1-04`), hiển thị nhãn theo nền tảng.
+- Di trú dần các modal/dialog cũ còn lại sang **React + TypeScript + Zustand + Radix UI** và xử lý `AUD-UI-01`..`14` / `AUD-HYG-07` ở pha tiếp theo (5.4).
 - Mở **Add-ons SDK** cắm trực tiếp vào Command Registry đã dựng từ Track 0 để cộng đồng/bạn mở rộng tính năng không phình lõi.
 - Bật OAuth Google/GitHub, Reset Password, SePay/LemonSqueezy live (`freeMode: false`, vá `AUD-SEC-10`) & smoke check production GA.

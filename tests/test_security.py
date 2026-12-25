@@ -1,5 +1,6 @@
 """Phase-1 (P0) regression tests: secrets, origin/token guards, SSRF, uploads, bridge."""
 import base64
+import gzip
 import http.client
 import json
 import os
@@ -14,6 +15,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import helpers  # noqa: E402
 
 SERVER = helpers.load_server()
+
+
+class AssetCacheTests(unittest.TestCase):
+    def test_only_matching_single_gzip_stream_can_replace_runtime_compression(self):
+        raw = b'const a=1;\n' * 8000
+        valid = gzip.compress(raw, compresslevel=1, mtime=0)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(SERVER, 'BASE_DIR', tmp):
+            asset = Path(tmp, 'dist', 'assets', 'main-12345678.js')
+            asset.parent.mkdir(parents=True)
+            asset.write_bytes(raw)
+            side = Path(tmp, '.dist-gzip', asset.name + '.gz')
+            side.parent.mkdir()
+            for data in [None, b'bad', valid[:-1], valid + valid, gzip.compress(raw.upper()),
+                         gzip.compress(raw * 2), valid]:
+                if data is not None:
+                    side.write_bytes(data)
+                cache = SERVER._StaticAssetCache()
+                args = (str(asset), asset.stat(), 'application/javascript')
+                self.assertEqual(cache.get(*args, False)['raw'], raw)
+                with patch.object(SERVER.gzip, 'compress', wraps=gzip.compress) as encode:
+                    encoded = cache.get(*args, True)['gz']
+                    self.assertEqual(gzip.decompress(encoded), raw)
+                    self.assertEqual(cache.get(*args, True)['gz'], encoded)
+                    self.assertEqual(encode.call_count, int(data != valid))
+            self.assertFalse(SERVER._accepts_gzip({'Accept-Encoding': 'gzip;q=0'}))
 
 
 class ApiTestBase(unittest.TestCase):

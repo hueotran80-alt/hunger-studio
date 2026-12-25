@@ -1,3 +1,4 @@
+import { isTextEntryTarget, shouldBlockViewportShortcut } from './interaction-guard.js';
 import * as THREE from 'three';
 import { ensureBVH, refitBVH } from './bvh-accelerator.js';
 import {
@@ -303,6 +304,7 @@ export class SculptMode {
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('pointerup', this._onPointerUp);
+      window.addEventListener('pointercancel', this._onPointerUp);
       window.addEventListener('keydown', this._onKeyDown);
       window.addEventListener('keyup', this._onKeyUp);
     }
@@ -329,6 +331,7 @@ export class SculptMode {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointerup', this._onPointerUp);
+      window.removeEventListener('pointercancel', this._onPointerUp);
       window.removeEventListener('keydown', this._onKeyDown);
       window.removeEventListener('keyup', this._onKeyUp);
     }
@@ -1973,10 +1976,8 @@ export class SculptMode {
   _onKeyDown(e) {
     if (!this.isActive) return;
 
-    const tag = e.target?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) {
-      return;
-    }
+    if (e.isComposing) return;
+    if (e.defaultPrevented || shouldBlockViewportShortcut() || isTextEntryTarget(e.target)) return;
 
     const isCtrl = e.ctrlKey || e.metaKey;
     const lower = e.key.toLowerCase();
@@ -1992,8 +1993,8 @@ export class SculptMode {
       return;
     }
 
-    // Undo / Redo while in Sculpt Mode (engine.js passes key ownership here)
-    if (isCtrl && lower === 'z') {
+    // Undo / Redo while in Sculpt Mode (engine.js passes key ownership here; leave Ctrl+Alt+Z for Undo History)
+    if (isCtrl && !e.altKey && lower === 'z') {
       e.preventDefault();
       if (this.sceneManager) {
         if (e.shiftKey) this.sceneManager.redo();

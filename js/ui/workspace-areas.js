@@ -13,521 +13,48 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ViewHelper } from 'three/addons/helpers/ViewHelper.js';
+import { sanitizeAreaLayout } from '../core/workspace-schema.js';
+import {
+  EDITOR_TYPES,
+  VIEWPORT_PRESET_OPTIONS,
+  collectNodeIds,
+  syncIdCounterFromTree,
+  generateUniqueId,
+  clampRatio,
+  createLeafArea,
+  cloneAreaTree,
+  findLeafNode,
+  listLeafNodes,
+  computeNormalizedRects,
+  splitLeafInTree,
+  canJoinLeaves,
+  joinLeavesInTree,
+  updateSplitRatio,
+  swapLeavesInTree,
+  classifyCornerDrag,
+  findFirstJoinableNeighbor,
+} from './area-bsp.js';
 
-export const EDITOR_TYPES = [
-  { id: 'viewport3d', label: '3D Viewport', short: '3D View' },
-  { id: 'uv-editor', label: 'UV Editor', short: 'UV' },
-  { id: 'timeline', label: 'Timeline', short: 'Timeline' },
-  { id: 'graph-editor', label: 'Graph Editor', short: 'Graph' },
-  { id: 'scripting', label: 'Scripting (DSL)', short: 'Script' },
-  { id: 'materials', label: 'PBR Materials', short: 'Materials' },
-  { id: 'shader-editor', label: 'Shader Node Editor', short: 'Shader' },
-  { id: 'asset-browser', label: 'Asset Browser', short: 'Assets' },
-  { id: 'physics', label: 'Physics (Rapier)', short: 'Physics' },
-  { id: 'outliner', label: 'Outliner', short: 'Outliner' },
-  { id: 'inspector', label: 'Properties', short: 'Props' },
-];
-
-export const VIEWPORT_PRESET_OPTIONS = [
-  { id: 'persp', label: 'Persp' },
-  { id: 'front', label: 'Front' },
-  { id: 'back', label: 'Back' },
-  { id: 'right', label: 'Right' },
-  { id: 'left', label: 'Left' },
-  { id: 'top', label: 'Top' },
-  { id: 'bottom', label: 'Bottom' },
-  { id: 'camera', label: 'Camera' },
-];
-
-let _nextIdCounter = 1;
-function _genId(prefix = 'area') {
-  return `${prefix}-${_nextIdCounter++}`;
-}
-
-export function clampRatio(ratio, min = 0.12, max = 0.88) {
-  const n = Number(ratio);
-  if (!Number.isFinite(n)) return 0.5;
-  return Math.max(min, Math.min(max, n));
-}
-
-export function createLeafArea(options = {}) {
-  return {
-    id: options.id || _genId('area'),
-    type: 'leaf',
-    editorType: options.editorType || 'viewport3d',
-    cameraPreset: options.cameraPreset || 'persp',
-    shadingMode: options.shadingMode || 'inherit',
-    showGrid: options.showGrid !== false,
-    showGizmo: options.showGizmo !== false,
-    label: options.label || null,
-  };
-}
-
-export function cloneAreaTree(node) {
-  if (!node) return null;
-  if (node.type === 'leaf') {
-    return { ...node };
-  }
-  return {
-    id: node.id,
-    type: 'split',
-    direction: node.direction,
-    ratio: node.ratio,
-    a: cloneAreaTree(node.a),
-    b: cloneAreaTree(node.b),
-  };
-}
-
-export function findLeafNode(root, leafId) {
-  if (!root) return null;
-  if (root.type === 'leaf') return root.id === leafId ? root : null;
-  return findLeafNode(root.a, leafId) || findLeafNode(root.b, leafId);
-}
-
-export function listLeafNodes(root, out = []) {
-  if (!root) return out;
-  if (root.type === 'leaf') {
-    out.push(root);
-    return out;
-  }
-  listLeafNodes(root.a, out);
-  listLeafNodes(root.b, out);
-  return out;
-}
-
-export function computeNormalizedRects(root, box = { x: 0, y: 0, w: 1, h: 1 }, out = new Map()) {
-  if (!root) return out;
-  if (root.type === 'leaf') {
-    out.set(root.id, {
-      x: box.x,
-      y: box.y,
-      w: box.w,
-      h: box.h,
-      right: box.x + box.w,
-      bottom: box.y + box.h,
-    });
-    return out;
-  }
-  const r = clampRatio(root.ratio);
-  if (root.direction === 'vertical') {
-    const wA = box.w * r;
-    const wB = box.w - wA;
-    computeNormalizedRects(root.a, { x: box.x, y: box.y, w: wA, h: box.h }, out);
-    computeNormalizedRects(root.b, { x: box.x + wA, y: box.y, w: wB, h: box.h }, out);
-  } else {
-    const hA = box.h * r;
-    const hB = box.h - hA;
-    computeNormalizedRects(root.a, { x: box.x, y: box.y, w: box.w, h: hA }, out);
-    computeNormalizedRects(root.b, { x: box.x, y: box.y + hA, w: box.w, h: hB }, out);
-  }
-  return out;
-}
-
-/**
- * Splits `leafId` in the BSP tree into a vertical (Left|Right) or horizontal (Top|Bottom) split.
- */
-export function splitLeafInTree(root, leafId, direction = 'vertical', ratio = 0.5, insertNewFirst = false, newLeafOptions = {}) {
-  if (!root) return null;
-  const dir = direction === 'horizontal' ? 'horizontal' : 'vertical';
-  const clamped = clampRatio(ratio);
-
-  function walk(node) {
-    if (node.type === 'leaf') {
-      if (node.id !== leafId) return { node, newLeaf: null };
-      const newLeaf = createLeafArea({
-        editorType: newLeafOptions.editorType || node.editorType || 'viewport3d',
-        cameraPreset: newLeafOptions.cameraPreset || node.cameraPreset || 'persp',
-        shadingMode: newLeafOptions.shadingMode || 'inherit',
-        showGrid: node.showGrid,
-        showGizmo: node.showGizmo,
-        ...newLeafOptions,
-      });
-      const splitNode = {
-        id: _genId('split'),
-        type: 'split',
-        direction: dir,
-        ratio: clamped,
-        a: insertNewFirst ? newLeaf : node,
-        b: insertNewFirst ? node : newLeaf,
-      };
-      return { node: splitNode, newLeaf };
-    }
-    const leftRes = walk(node.a);
-    if (leftRes.newLeaf) {
-      return { node: { ...node, a: leftRes.node }, newLeaf: leftRes.newLeaf };
-    }
-    const rightRes = walk(node.b);
-    if (rightRes.newLeaf) {
-      return { node: { ...node, b: rightRes.node }, newLeaf: rightRes.newLeaf };
-    }
-    return { node, newLeaf: null };
-  }
-
-  return walk(root);
-}
-
-/**
- * Finds the path [ancestorSplit, ...] from root to leafId, along with branch keys ('a'|'b').
- */
-function findPathToLeaf(root, leafId, path = []) {
-  if (!root) return null;
-  if (root.type === 'leaf') return root.id === leafId ? path : null;
-  const left = findPathToLeaf(root.a, leafId, [...path, { node: root, branch: 'a' }]);
-  if (left) return left;
-  return findPathToLeaf(root.b, leafId, [...path, { node: root, branch: 'b' }]);
-}
-
-/**
- * Checks whether two leaves share an aligned common edge of matching perpendicular span,
- * and returns join relationship metadata or null.
- */
-export function canJoinLeaves(root, leafAId, leafBId, eps = 1e-4) {
-  if (!root || !leafAId || !leafBId || leafAId === leafBId) return null;
-  const rects = computeNormalizedRects(root);
-  const ra = rects.get(leafAId);
-  const rb = rects.get(leafBId);
-  if (!ra || !rb) return null;
-
-  // Touching horizontally: A right === B left OR B right === A left, and same vertical [y, bottom]
-  const sameY = Math.abs(ra.y - rb.y) < eps && Math.abs(ra.bottom - rb.bottom) < eps;
-  if (sameY && Math.abs(ra.right - rb.x) < eps) {
-    return { direction: 'vertical', order: 'ab' };
-  }
-  if (sameY && Math.abs(rb.right - ra.x) < eps) {
-    return { direction: 'vertical', order: 'ba' };
-  }
-
-  // Touching vertically: A bottom === B top OR B bottom === A top, and same horizontal [x, right]
-  const sameX = Math.abs(ra.x - rb.x) < eps && Math.abs(ra.right - rb.right) < eps;
-  if (sameX && Math.abs(ra.bottom - rb.y) < eps) {
-    return { direction: 'horizontal', order: 'ab' };
-  }
-  if (sameX && Math.abs(rb.bottom - ra.y) < eps) {
-    return { direction: 'horizontal', order: 'ba' };
-  }
-  return null;
-}
-
-/**
- * Joins `removeLeafId` into `keepLeafId` in the BSP tree (both direct sibling merges and
- * same-axis chain merges such as 3 vertical panes side-by-side).
- */
-export function joinLeavesInTree(root, keepLeafId, removeLeafId) {
-  if (!root || root.type === 'leaf') return null;
-  const rel = canJoinLeaves(root, keepLeafId, removeLeafId);
-  if (!rel) return null;
-
-  const rects = computeNormalizedRects(root);
-  const pathKeep = findPathToLeaf(root, keepLeafId);
-  const pathRem = findPathToLeaf(root, removeLeafId);
-  if (!pathKeep || !pathRem) return null;
-
-  // Find lowest common ancestor split node
-  let lcaIdx = 0;
-  while (
-    lcaIdx < pathKeep.length &&
-    lcaIdx < pathRem.length &&
-    pathKeep[lcaIdx].node === pathRem[lcaIdx].node
-  ) {
-    lcaIdx++;
-  }
-  const lcaIndex = lcaIdx - 1;
-  if (lcaIndex < 0) return null;
-
-  const lcaEntry = pathKeep[lcaIndex];
-  const lcaNode = lcaEntry.node;
-
-  const keepNode = findLeafNode(root, keepLeafId);
-  if (!keepNode) return null;
-
-  // Case 1: Direct siblings under lcaNode
-  const keepDirect = lcaIndex === pathKeep.length - 1;
-  const remDirect = lcaIndex === pathRem.length - 1;
-  if (keepDirect && remDirect) {
-    return replaceNodeInTree(root, lcaNode.id, keepNode);
-  }
-
-  // Case 2: One is direct child of LCA (`directLeaf`) and the other is nested along the same axis
-  if (lcaNode.direction === rel.direction) {
-    const rKeep = rects.get(keepLeafId);
-    const rRem = rects.get(removeLeafId);
-    const axisSpan = rel.direction === 'vertical' ? 'w' : 'h';
-    const lcaTotal =
-      (computeSubtreeSpan(lcaNode.a, rects, axisSpan)) +
-      (computeSubtreeSpan(lcaNode.b, rects, axisSpan));
-
-    if (keepDirect && !remDirect) {
-      // Remove `removeLeafId` by collapsing its parent to its sibling, and expand LCA keep branch
-      const remParent = pathRem[pathRem.length - 1].node;
-      const remBranch = pathRem[pathRem.length - 1].branch;
-      const remSibling = remBranch === 'a' ? remParent.b : remParent.a;
-      let nextRoot = replaceNodeInTree(root, remParent.id, remSibling);
-      const mergedSpan = rKeep[axisSpan] + rRem[axisSpan];
-      const nextRatio = clampRatio(mergedSpan / lcaTotal, 0.05, 0.95);
-      nextRoot = updateSplitRatio(nextRoot, lcaNode.id, lcaEntry.branch === 'a' ? nextRatio : 1 - nextRatio);
-      return nextRoot;
-    }
-
-    if (!keepDirect && remDirect) {
-      // Collapse `keepLeafId`'s parent? No: expand `keep`'s edge to replace `removeLeafId`:
-      // Since keep & remove are only separated by lcaNode, replacing lcaNode's direct remove child
-      // happens only if keep's branch reduces cleanly when keep has a single edge-touching parent.
-      const keepParent = pathKeep[pathKeep.length - 1].node;
-      const keepBranch = pathKeep[pathKeep.length - 1].branch;
-      const keepSibling = keepBranch === 'a' ? keepParent.b : keepParent.a;
-      // Keep replaces `remove` inside LCA, while `keep`'s old parent collapses to `keepSibling`!
-      const remBranch = pathRem[pathRem.length - 1].branch;
-      let nextRoot = replaceChildOnSplit(root, lcaNode.id, remBranch, keepNode);
-      nextRoot = replaceNodeInTree(nextRoot, keepParent.id, keepSibling);
-      const remainingOnKeepSide = Math.max(0.05, lcaTotal - (rKeep[axisSpan] + rRem[axisSpan]));
-      const mergedSpan = rKeep[axisSpan] + rRem[axisSpan];
-      const lcaNextRatio = remBranch === 'a'
-        ? clampRatio(mergedSpan / lcaTotal, 0.05, 0.95)
-        : clampRatio(remainingOnKeepSide / lcaTotal, 0.05, 0.95);
-      nextRoot = updateSplitRatio(nextRoot, lcaNode.id, lcaNextRatio);
-      return nextRoot;
-    }
-
-    // Case 3a: Both keep & remove are nested along the same chain axis (e.g. [A1|A2] + [B1|B2])
-    if (!keepDirect && !remDirect && pathRem.length === lcaIndex + 2 && pathKeep.length === lcaIndex + 2) {
-      const keepParent = pathKeep[pathKeep.length - 1].node;
-      const keepBranch = pathKeep[pathKeep.length - 1].branch;
-      const remParent = pathRem[pathRem.length - 1].node;
-      const remBranch = pathRem[pathRem.length - 1].branch;
-      if (keepParent.direction === rel.direction && remParent.direction === rel.direction) {
-        const remSibling = remBranch === 'a' ? remParent.b : remParent.a;
-        const keepSpanOld = computeSubtreeSpan(keepParent, rects, axisSpan);
-        const keepSpanNew = keepSpanOld + rRem[axisSpan];
-        const keepOther = keepBranch === 'a' ? keepParent.b : keepParent.a;
-        const keepOtherSpan = computeSubtreeSpan(keepOther, rects, axisSpan);
-        const newKeepParentRatio = keepBranch === 'a'
-          ? clampRatio((keepSpanNew - keepOtherSpan) / Math.max(1e-6, keepSpanNew), 0.05, 0.95)
-          : clampRatio(keepOtherSpan / Math.max(1e-6, keepSpanNew), 0.05, 0.95);
-        let nextRoot = replaceNodeInTree(root, remParent.id, remSibling);
-        nextRoot = updateSplitRatio(nextRoot, keepParent.id, newKeepParentRatio);
-        const nextLcaRatio = lcaEntry.branch === 'a'
-          ? clampRatio(keepSpanNew / Math.max(1e-6, lcaTotal), 0.05, 0.95)
-          : clampRatio((lcaTotal - keepSpanNew) / Math.max(1e-6, lcaTotal), 0.05, 0.95);
-        nextRoot = updateSplitRatio(nextRoot, lcaNode.id, nextLcaRatio);
-        return nextRoot;
-      }
-    }
-  }
-
-  // Case 3b: Quad-view / 4-pane symmetrical grid join across orthogonal split (e.g. TL + TR over [BL | BR])
-  if (!keepDirect && !remDirect && pathKeep.length === lcaIndex + 2 && pathRem.length === lcaIndex + 2) {
-    const keepEntry = pathKeep[pathKeep.length - 1];
-    const remEntry = pathRem[pathRem.length - 1];
-    const keepParent = keepEntry.node;
-    const remParent = remEntry.node;
-    if (
-      lcaNode.direction === rel.direction &&
-      keepParent.direction !== lcaNode.direction &&
-      remParent.direction === keepParent.direction &&
-      keepEntry.branch === remEntry.branch &&
-      Math.abs(keepParent.ratio - remParent.ratio) < 1e-3
-    ) {
-      const keepOther = keepEntry.branch === 'a' ? keepParent.b : keepParent.a;
-      const remOther = remEntry.branch === 'a' ? remParent.b : remParent.a;
-      const leftOther = lcaEntry.branch === 'a' ? keepOther : remOther;
-      const rightOther = lcaEntry.branch === 'a' ? remOther : keepOther;
-      const pairedOther = {
-        type: 'split',
-        id: remParent.id,
-        direction: lcaNode.direction,
-        ratio: lcaNode.ratio,
-        a: leftOther,
-        b: rightOther,
-      };
-      const restructured = keepEntry.branch === 'a'
-        ? { type: 'split', id: lcaNode.id, direction: keepParent.direction, ratio: keepParent.ratio, a: keepNode, b: pairedOther }
-        : { type: 'split', id: lcaNode.id, direction: keepParent.direction, ratio: keepParent.ratio, a: pairedOther, b: keepNode };
-      return replaceNodeInTree(root, lcaNode.id, restructured);
-    }
-  }
-
-  return null;
-}
-
-function computeSubtreeSpan(node, rects, axisSpan) {
-  if (node.type === 'leaf') return rects.get(node.id)?.[axisSpan] || 0;
-  const leaves = listLeafNodes(node);
-  if (node.direction === (axisSpan === 'w' ? 'vertical' : 'horizontal')) {
-    return computeSubtreeSpan(node.a, rects, axisSpan) + computeSubtreeSpan(node.b, rects, axisSpan);
-  }
-  return rects.get(leaves[0]?.id)?.[axisSpan] || 0;
-}
-
-function replaceNodeInTree(root, targetId, replacement) {
-  if (!root) return root;
-  if (root.id === targetId) return replacement;
-  if (root.type === 'leaf') return root;
-  return {
-    ...root,
-    a: replaceNodeInTree(root.a, targetId, replacement),
-    b: replaceNodeInTree(root.b, targetId, replacement),
-  };
-}
-
-function replaceChildOnSplit(root, splitId, branch, replacement) {
-  if (!root || root.type === 'leaf') return root;
-  if (root.id === splitId) {
-    return branch === 'a' ? { ...root, a: replacement } : { ...root, b: replacement };
-  }
-  return {
-    ...root,
-    a: replaceChildOnSplit(root.a, splitId, branch, replacement),
-    b: replaceChildOnSplit(root.b, splitId, branch, replacement),
-  };
-}
-
-export function updateSplitRatio(root, splitId, nextRatio) {
-  if (!root || root.type === 'leaf') return root;
-  const clamped = clampRatio(nextRatio, 0.08, 0.92);
-  if (root.id === splitId) {
-    return { ...root, ratio: clamped };
-  }
-  return {
-    ...root,
-    a: updateSplitRatio(root.a, splitId, clamped),
-    b: updateSplitRatio(root.b, splitId, clamped),
-  };
-}
-
-export function swapLeavesInTree(root, idA, idB) {
-  if (!root || !idA || !idB || idA === idB) return root;
-  const leafA = findLeafNode(root, idA);
-  const leafB = findLeafNode(root, idB);
-  if (!leafA || !leafB) return root;
-
-  function walk(node) {
-    if (node.type === 'leaf') {
-      if (node.id === idA) return leafB;
-      if (node.id === idB) return leafA;
-      return node;
-    }
-    return { ...node, a: walk(node.a), b: walk(node.b) };
-  }
-  return walk(root);
-}
-
-/**
- * Classifies a corner-drag gesture at current client coordinates relative to leaf pixel rects.
- * Returns:
- * - `{ action: 'none' }` when drag distance < threshold
- * - `{ action: 'join', keepLeafId, removeLeafId, arrow }` when dragging outward into an aligned neighbor
- * - `{ action: 'close-bottom-dock', arrow: 'down' }` when dragging bottom corner down into visible #bottom-dock
- * - `{ action: 'split', leafId, direction, ratio, insertNewFirst }` when dragging inward
- */
-export function classifyCornerDrag({
-  root,
-  sourceLeafId,
-  corner, // 'tl' | 'tr' | 'bl' | 'br'
-  startX,
-  startY,
-  curX,
-  curY,
-  domRects, // Map<leafId, { left, top, right, bottom, width, height }>
-  bottomDockRect = null, // optional visible #bottom-dock rect
-  threshold = 16,
-}) {
-  const dx = curX - startX;
-  const dy = curY - startY;
-  if (Math.hypot(dx, dy) < threshold) {
-    return { action: 'none' };
-  }
-
-  const srcRect = domRects.get(sourceLeafId);
-  if (!srcRect) return { action: 'none' };
-
-  const pad = 6;
-  const insideSource =
-    curX >= srcRect.left - pad &&
-    curX <= srcRect.right + pad &&
-    curY >= srcRect.top - pad &&
-    curY <= srcRect.bottom + pad;
-
-  // 1. Outward drag into an adjacent area -> Join
-  if (!insideSource) {
-    for (const [candidateId, candRect] of domRects.entries()) {
-      if (candidateId === sourceLeafId) continue;
-      if (
-        curX >= candRect.left &&
-        curX <= candRect.right &&
-        curY >= candRect.top &&
-        curY <= candRect.bottom
-      ) {
-        const rel = canJoinLeaves(root, sourceLeafId, candidateId);
-        if (rel) {
-          let arrow = 'right';
-          if (rel.direction === 'vertical') {
-            arrow = candRect.left >= srcRect.right - 6 ? 'right' : 'left';
-          } else {
-            arrow = candRect.top >= srcRect.bottom - 6 ? 'down' : 'up';
-          }
-          return {
-            action: 'join',
-            keepLeafId: sourceLeafId,
-            removeLeafId: candidateId,
-            arrow,
-          };
-        }
-      }
-    }
-
-    // Bottom corner pulled straight down into #bottom-dock -> collapse bottom dock like Blender Join
-    if (
-      bottomDockRect &&
-      bottomDockRect.height > 20 &&
-      (corner === 'bl' || corner === 'br') &&
-      curY > srcRect.bottom + 14 &&
-      curY >= bottomDockRect.top &&
-      curX >= bottomDockRect.left &&
-      curX <= bottomDockRect.right
-    ) {
-      return { action: 'close-bottom-dock', arrow: 'down' };
-    }
-  }
-
-  // 2. Inward drag (or horizontal/vertical split inside source) -> Split
-  const horizIntent = Math.abs(dx) >= Math.abs(dy);
-  if (horizIntent) {
-    const ratio = clampRatio((curX - srcRect.left) / Math.max(1, srcRect.width));
-    const insertNewFirst = corner === 'tl' || corner === 'bl';
-    return {
-      action: 'split',
-      leafId: sourceLeafId,
-      direction: 'vertical',
-      ratio,
-      insertNewFirst,
-      guidePos: srcRect.left + srcRect.width * ratio,
-    };
-  }
-
-  const ratio = clampRatio((curY - srcRect.top) / Math.max(1, srcRect.height));
-  const insertNewFirst = corner === 'tl' || corner === 'tr';
-  return {
-    action: 'split',
-    leafId: sourceLeafId,
-    direction: 'horizontal',
-    ratio,
-    insertNewFirst,
-    guidePos: srcRect.top + srcRect.height * ratio,
-  };
-}
-
-/**
- * Finds the best adjacent leaf that can join with `leafId` (used for context menu Join action).
- */
-export function findFirstJoinableNeighbor(root, leafId) {
-  const leaves = listLeafNodes(root);
-  for (const other of leaves) {
-    if (other.id !== leafId && canJoinLeaves(root, leafId, other.id)) {
-      return other.id;
-    }
-  }
-  return null;
-}
+export {
+  EDITOR_TYPES,
+  VIEWPORT_PRESET_OPTIONS,
+  collectNodeIds,
+  syncIdCounterFromTree,
+  generateUniqueId,
+  clampRatio,
+  createLeafArea,
+  cloneAreaTree,
+  findLeafNode,
+  listLeafNodes,
+  computeNormalizedRects,
+  splitLeafInTree,
+  canJoinLeaves,
+  joinLeavesInTree,
+  updateSplitRatio,
+  swapLeavesInTree,
+  classifyCornerDrag,
+  findFirstJoinableNeighbor,
+};
 
 // ---------------------------------------------------------------------------
 // WorkspaceAreaManager (Runtime + DOM + Multi-Viewport Cameras/Controls)
@@ -539,6 +66,7 @@ export class WorkspaceAreaManager {
     this.engine = app?.engine || null;
     this.sceneManager = app?.sceneManager || null;
     this.cameraManager = app?.cameraManager || null;
+    this.onLayoutPersist = null;
 
     this.root = createLeafArea({
       id: 'area-main',
@@ -614,13 +142,22 @@ export class WorkspaceAreaManager {
 
     window.addEventListener('pointermove', this._onPointerMoveBound);
     window.addEventListener('pointerup', this._onPointerUpBound);
+    window.addEventListener('pointercancel', this._onPointerUpBound);
+    window.addEventListener('blur', this._onPointerUpBound);
     window.addEventListener('keydown', this._onKeyDownBound, true);
     window.addEventListener('pointerdown', this._onWindowClickBound, true);
   }
 
   dispose() {
+    if (this._splitterDrag) {
+      cancelAnimationFrame(this._splitterDrag.frame);
+      this._splitterDrag = null;
+      document.body.classList.remove('is-resizing-split');
+    }
     window.removeEventListener('pointermove', this._onPointerMoveBound);
     window.removeEventListener('pointerup', this._onPointerUpBound);
+    window.removeEventListener('pointercancel', this._onPointerUpBound);
+    window.removeEventListener('blur', this._onPointerUpBound);
     window.removeEventListener('keydown', this._onKeyDownBound, true);
     window.removeEventListener('pointerdown', this._onWindowClickBound, true);
     for (const cleanup of this._dockCornerCleanups) cleanup();
@@ -743,7 +280,7 @@ export class WorkspaceAreaManager {
 
   joinLeaves(keepLeafId, removeLeafId) {
     const nextTree = joinLeavesInTree(this.root, keepLeafId, removeLeafId);
-    if (!nextTree) return false;
+    if (!nextTree || !listLeafNodes(nextTree).some(l => l.editorType === 'viewport3d')) return false;
     this.maximizedLeafId = null;
     this._preQuadSnapshot = null;
 
@@ -797,6 +334,18 @@ export class WorkspaceAreaManager {
     this.renderLayout();
     this._dispatchLayoutChanged('swap', leafIdA);
     return true;
+  }
+
+  setMotionMode(enabled) {
+    if (enabled) {
+      if (this._motionLayout) return;
+      this._motionLayout = this.exportLayout();
+      if (!this.isSingleFullViewport()) this.resetToSingleViewport();
+    } else if (this._motionLayout) {
+      const saved = this._motionLayout;
+      this._motionLayout = null;
+      this.importLayout(saved, { silent: true });
+    }
   }
 
   resetToSingleViewport() {
@@ -874,19 +423,21 @@ export class WorkspaceAreaManager {
       this._restoreEditorToHome(editorType);
     }
 
-    const tl = createLeafArea({ id: 'quad-top', editorType: 'viewport3d', cameraPreset: 'top' });
-    const bl = createLeafArea({ id: 'quad-front', editorType: 'viewport3d', cameraPreset: 'front' });
-    const tr = createLeafArea({ id: 'area-main', editorType: 'viewport3d', cameraPreset: 'persp' });
-    const br = createLeafArea({ id: 'quad-right', editorType: 'viewport3d', cameraPreset: 'right' });
+    const usedIds = new Set(['quad-top', 'quad-front', 'area-main', 'quad-right']);
+    const tl = createLeafArea({ id: 'quad-top', editorType: 'viewport3d', cameraPreset: 'top' }, usedIds);
+    const bl = createLeafArea({ id: 'quad-front', editorType: 'viewport3d', cameraPreset: 'front' }, usedIds);
+    const tr = createLeafArea({ id: 'area-main', editorType: 'viewport3d', cameraPreset: 'persp' }, usedIds);
+    const br = createLeafArea({ id: 'quad-right', editorType: 'viewport3d', cameraPreset: 'right' }, usedIds);
 
     this.root = {
-      id: _genId('split'),
+      id: generateUniqueId('split', usedIds),
       type: 'split',
       direction: 'vertical',
       ratio: 0.5,
-      a: { id: _genId('split'), type: 'split', direction: 'horizontal', ratio: 0.5, a: tl, b: bl },
-      b: { id: _genId('split'), type: 'split', direction: 'horizontal', ratio: 0.5, a: tr, b: br },
+      a: { id: generateUniqueId('split', usedIds), type: 'split', direction: 'horizontal', ratio: 0.5, a: tl, b: bl },
+      b: { id: generateUniqueId('split', usedIds), type: 'split', direction: 'horizontal', ratio: 0.5, a: tr, b: br },
     };
+    syncIdCounterFromTree(this.root);
 
     const src = this.panes.get('area-main');
     for (const leaf of [tl, bl, tr, br]) {
@@ -930,6 +481,11 @@ export class WorkspaceAreaManager {
     const leaf = findLeafNode(this.root, leafId);
     if (!leaf || leaf.editorType === editorType) return;
 
+    if (leaf.editorType === 'viewport3d' && editorType !== 'viewport3d' &&
+        !listLeafNodes(this.root).some(l => l !== leaf && l.editorType === 'viewport3d')) {
+      this.renderLayout();
+      return false;
+    }
     const prevType = leaf.editorType;
     if (prevType !== 'viewport3d') {
       this._restoreEditorToHome(prevType);
@@ -1060,7 +616,7 @@ export class WorkspaceAreaManager {
       persp.quaternion.copy(srcCam.quaternion);
       persp.up.copy(srcCam.up);
     } else {
-      persp.position.set(7, 5, 8);
+      persp.position.set(8, 5, 7);
       persp.lookAt(0, 0, 0);
     }
 
@@ -1193,11 +749,12 @@ export class WorkspaceAreaManager {
       this.overlayRoot.appendChild(this._buildNodeElement(this.root, isSingle));
     }
 
-    // Refresh splitter quick UI buttons if present
+    // Refresh splitter quick UI buttons if present (Quad and Split are mutually exclusive indicators)
+    const isQuad = Boolean(this._preQuadSnapshot);
     const splitBtn = document.getElementById('btn-split-viewport');
-    if (splitBtn) splitBtn.classList.toggle('active', !isSingle);
+    if (splitBtn) splitBtn.classList.toggle('active', !isSingle && !isQuad);
     const quadBtn = document.getElementById('btn-quad-view');
-    if (quadBtn) quadBtn.classList.toggle('active', Boolean(this._preQuadSnapshot));
+    if (quadBtn) quadBtn.classList.toggle('active', isQuad);
 
     requestAnimationFrame(() => {
       this.engine?.onResize?.();
@@ -1559,7 +1116,14 @@ export class WorkspaceAreaManager {
 
   _onWindowPointerMove(event) {
     if (this._splitterDrag) {
-      this._updateSplitterDrag(event);
+      const drag = this._splitterDrag;
+      if (event.pointerId !== drag.pointerId) return;
+      drag.lastMove = event;
+      drag.frame ??= requestAnimationFrame(() => {
+        drag.frame = null;
+        this._updateSplitterDrag(drag.lastMove);
+        drag.lastMove = null;
+      });
       return;
     }
     if (!this._dragState) return;
@@ -1624,16 +1188,24 @@ export class WorkspaceAreaManager {
     }
   }
 
-  _onWindowPointerUp() {
-    if (this._splitterDrag) {
+  _onWindowPointerUp(event) {
+    const drag = this._splitterDrag;
+    if (drag) {
+      if (event?.pointerId != null && event.pointerId !== drag.pointerId) return;
+      if (drag.frame != null) {
+        cancelAnimationFrame(drag.frame);
+        this._updateSplitterDrag(drag.lastMove);
+      }
       this._splitterDrag = null;
       document.body.classList.remove('is-resizing-split');
-      this.engine?.onResize?.();
       this._refreshMountedEditors();
-      if (typeof window !== 'undefined') window.dispatchEvent(new Event('resize'));
       return;
     }
     if (!this._dragState) return;
+    if (event?.type === 'blur' || event?.type === 'pointercancel') {
+      this._cancelCornerDrag();
+      return;
+    }
 
     const st = this._dragState;
     const res = st.lastResult || { action: 'none' };
@@ -1661,11 +1233,15 @@ export class WorkspaceAreaManager {
     if (e.key === 'Escape' && this._dragState) {
       e.preventDefault();
       e.stopPropagation();
-      this._dragState = null;
-      this._clearDragOverlays();
-      document.body.classList.remove('is-dragging-area-corner');
-      this.engine?.syncViewportPaneControls?.();
+      this._cancelCornerDrag();
     }
+  }
+
+  _cancelCornerDrag() {
+    this._dragState = null;
+    this._clearDragOverlays();
+    document.body.classList.remove('is-dragging-area-corner');
+    this.engine?.syncViewportPaneControls?.();
   }
 
   // -------------------------------------------------------------------------
@@ -1732,7 +1308,8 @@ export class WorkspaceAreaManager {
 
   _startSplitterDrag(splitNode, containerEl, slotA, slotB, event) {
     const rect = containerEl.getBoundingClientRect();
-    this._splitterDrag = { splitNode, rect, slotA, slotB };
+    if (this._splitterDrag) return;
+    this._splitterDrag = { splitNode, rect, slotA, slotB, pointerId: event.pointerId };
     document.body.classList.add('is-resizing-split');
   }
 
@@ -1959,6 +1536,9 @@ export class WorkspaceAreaManager {
 
     entry.leafId = leaf.id;
     destContainer.appendChild(entry.wrapperNode);
+    if (editorType === 'shader-editor' && !this.app?.shaderEditor) {
+      this.app?.ensureShaderEditor?.().catch(err => console.error('[ShaderEditor] Mount failed:', err));
+    }
   }
 
   _restoreEditorToHome(editorType) {
@@ -1990,53 +1570,112 @@ export class WorkspaceAreaManager {
   }
 
   _refreshMountedEditors() {
-    if (this._mountedEditors.has('uv-editor')) {
-      this.app?.uvEditor?.resizeCanvas?.();
-      this.app?.uvEditor?.render?.();
+    if (this._mountedEditors.has('uv-editor')) this.app?.uvEditor?.onShow?.();
+    if (this._mountedEditors.has('graph-editor')) this.app?.graphEditor?.onShow?.();
+    if (this._mountedEditors.has('shader-editor')) this.app?.shaderEditor?.onShow?.();
+    if (this._mountedEditors.has('timeline')) this.app?.timelineUI?.onShow?.();
+    if (this._mountedEditors.has('physics')) this.app?.physicsPanel?.onShow?.();
+    if (this._mountedEditors.has('scripting')) this.app?.codeEditor?.onShow?.();
+    if (this._mountedEditors.has('asset-browser')) this.app?.assetBrowser?.onShow?.();
+    if (this._mountedEditors.has('material-shelf')) this.app?.materialShelf?.onShow?.();
+    if (this._mountedEditors.has('mocap')) this.app?.mocapUI?.onShow?.();
+  }
+
+  exportLayout() {
+    return sanitizeAreaLayout({
+      version: 2,
+      activeLeafId: this.activeLeafId,
+      root: cloneAreaTree(this.root),
+    });
+  }
+
+  importLayout(payload, { silent = false } = {}) {
+    const clean = sanitizeAreaLayout(payload);
+    if (!clean) return false;
+
+    const leaves = listLeafNodes(clean.root);
+    if (leaves.length === 0) return false;
+
+    // Return any mounted 2D singleton editors cleanly before replacing the tree.
+    for (const editorType of Array.from(this._mountedEditors.keys())) {
+      this._restoreEditorToHome(editorType);
     }
-    if (this._mountedEditors.has('graph-editor')) {
-      this.app?.graphEditor?.resizeCanvas?.();
-      this.app?.graphEditor?.render?.();
+
+    const nextLeafIds = new Set(leaves.map((l) => l.id));
+    let primaryPane = this.panes.get('area-main') || this._primaryFallbackPane || null;
+    for (const [id, pane] of Array.from(this.panes.entries())) {
+      if (pane.isPrimary) primaryPane = pane;
+      if (!nextLeafIds.has(id)) {
+        if (pane.isPrimary) {
+          this._primaryFallbackPane = pane;
+          pane.isPrimary = false;
+        } else {
+          this._disposePaneRuntime(pane);
+        }
+        this.panes.delete(id);
+      }
     }
-    if (this._mountedEditors.has('timeline')) this.app?.timelineUI?.render?.();
-    if (this._mountedEditors.has('shader-editor')) {
-      this.app?.shaderEditor?.resize?.();
-      this.app?.shaderEditor?.render?.();
+
+    this.root = cloneAreaTree(clean.root);
+    this.maximizedLeafId = null;
+    this._preQuadSnapshot = null;
+    syncIdCounterFromTree(this.root);
+
+    // Ensure at least one 3D pane binds the primary engine runtime cleanly.
+    const firstViewportLeaf = leaves.find((l) => l.editorType === 'viewport3d') || null;
+    if (firstViewportLeaf && primaryPane && !this.panes.has(firstViewportLeaf.id)) {
+      primaryPane.id = firstViewportLeaf.id;
+      primaryPane.isPrimary = true;
+      this.panes.set(firstViewportLeaf.id, primaryPane);
     }
-    if (this._mountedEditors.has('asset-browser')) this.app?.assetBrowser?.render?.();
+
+    const sourcePane = primaryPane || this.panes.values().next().value || null;
+    for (const leaf of leaves) {
+      if (leaf.editorType === 'viewport3d') {
+        this._ensurePaneRuntime(leaf, sourcePane);
+        if (leaf.cameraPreset && leaf.cameraPreset !== 'persp') {
+          this.applyPaneCameraPreset(leaf.id, leaf.cameraPreset, true);
+        }
+      }
+    }
+
+    this.activeLeafId = findLeafNode(this.root, clean.activeLeafId) ? clean.activeLeafId : leaves[0].id;
+    this.renderLayout();
+    const activePane = this.panes.get(this.activeLeafId);
+    if (activePane) this.engine?.setActiveViewportPane?.(activePane);
+    this._dispatchLayoutChanged(silent ? 'restore' : 'import', this.activeLeafId);
+    return true;
   }
 
   saveLayout() {
+    const payload = this.exportLayout();
+    if (!payload) return false;
+    if (typeof this.onLayoutPersist === 'function') {
+      try {
+        this.onLayoutPersist(payload);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
     try {
       if (typeof localStorage === 'undefined') return false;
-      localStorage.setItem('wbs_workspace_layout_v1', JSON.stringify({
-        version: 1,
-        activeLeafId: this.activeLeafId,
-        root: this.root,
-      }));
+      localStorage.setItem('wbs_workspace_layout_v1', JSON.stringify(payload));
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  restoreLayout() {
+  restoreLayout(unifiedAreaTree = null) {
+    if (unifiedAreaTree) {
+      return this.importLayout(unifiedAreaTree, { silent: true });
+    }
     try {
       if (typeof localStorage === 'undefined') return false;
       const raw = localStorage.getItem('wbs_workspace_layout_v1');
       if (!raw) return false;
-      const data = JSON.parse(raw);
-      if (!data?.root || (data.root.type !== 'leaf' && data.root.type !== 'split')) return false;
-      const leaves = listLeafNodes(data.root);
-      if (leaves.length === 0) return false;
-      this.root = data.root;
-      this.activeLeafId = findLeafNode(this.root, data.activeLeafId) ? data.activeLeafId : leaves[0].id;
-      for (const leaf of leaves) {
-        if (leaf.editorType === 'viewport3d') this._ensurePaneRuntime(leaf, this.panes.get('area-main'));
-      }
-      this.renderLayout();
-      this._dispatchLayoutChanged('restore', this.activeLeafId);
-      return true;
+      return this.importLayout(JSON.parse(raw), { silent: true });
     } catch (_) {
       return false;
     }
@@ -2061,7 +1700,7 @@ export class WorkspaceAreaManager {
 
   _dispatchLayoutChanged(action, leafId) {
     this.engine?.syncViewportPaneControls?.();
-    if (action && action !== 'restore') {
+    if (action && action !== 'restore' && !this._motionLayout) {
       this.saveLayout();
     }
     if (typeof window === 'undefined') return;

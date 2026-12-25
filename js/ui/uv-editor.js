@@ -2426,6 +2426,12 @@ export class UVEditorUI {
     ctx.restore();
   }
 
+  onShow() {
+    if (!this.stageEl || this.stageEl.clientWidth <= 0) return;
+    this._updateCanvasSize();
+    this.render();
+  }
+
   dispose() {
     this.restoreChecker3DMaterial();
     this._checkerTextureCache?.dispose?.();

@@ -895,271 +895,9 @@ export class ScriptCodeEditor {
   }
 
   /**
-   * Inject dedicated Blender-compliant CSS styles
+   * Styles are loaded statically via css/blender-theme.css (Track 5.3 Wave 4).
    */
-  _injectStyles() {
-    if (document.getElementById('blender-scripting-styles')) return;
-
-    const style = document.createElement('style');
-    style.id = 'blender-scripting-styles';
-    style.textContent = `
-      .blender-script-panel {
-        display: flex;
-        flex-direction: column;
-        width: 100%;
-        height: 100%;
-        background-color: var(--b-bg-darker, #202020);
-        color: var(--b-text-primary, #e6e6e6);
-        font-family: var(--b-font-main, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-        overflow: hidden;
-      }
-
-      /* Toolbar */
-      .script-toolbar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        height: var(--b-header-height, 32px);
-        background-color: var(--b-bg-header, #303030);
-        border-bottom: 1px solid var(--b-border-dark, #161616);
-        padding: 0 8px;
-        gap: 12px;
-        flex-shrink: 0;
-      }
-
-      .script-toolbar-group {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-      }
-
-      .script-title-group {
-        font-weight: 600;
-        font-size: var(--b-font-size-md, 12px);
-        color: var(--b-text-highlight, #ffffff);
-      }
-
-      .script-icon {
-        color: var(--b-active-orange, #e28522);
-      }
-
-      .script-label {
-        font-size: var(--b-font-size-sm, 11px);
-        color: var(--b-text-secondary, #a3a3a3);
-      }
-
-      .script-select {
-        background-color: var(--b-bg-input, #1d1d1d);
-        border: 1px solid var(--b-border-base, #202020);
-        color: var(--b-text-primary, #e6e6e6);
-        font-size: var(--b-font-size-sm, 11px);
-        padding: 2px 8px;
-        border-radius: var(--b-radius-sm, 3px);
-        outline: none;
-        cursor: pointer;
-        max-width: 280px;
-      }
-
-      .script-select:focus {
-        border-color: var(--b-accent-blue, #4772b3);
-      }
-
-      /* Buttons */
-      .script-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        background-color: var(--b-bg-subtle, #383838);
-        border: 1px solid var(--b-border-light, #3d3d3d);
-        color: var(--b-text-primary, #e6e6e6);
-        font-size: var(--b-font-size-sm, 11px);
-        padding: 3px 8px;
-        border-radius: var(--b-radius-sm, 3px);
-        cursor: pointer;
-        user-select: none;
-        transition: background-color 0.15s, border-color 0.15s;
-      }
-
-      .script-btn:hover {
-        background-color: var(--b-bg-hover, #404040);
-        color: #ffffff;
-      }
-
-      .script-btn:active {
-        transform: translateY(1px);
-      }
-
-      .script-btn-primary {
-        background-color: var(--b-accent-blue, #4772b3);
-        border-color: #5884c7;
-        color: #ffffff;
-        font-weight: 500;
-      }
-
-      .script-btn-primary:hover {
-        background-color: #5884c7;
-      }
-
-      .script-btn-danger {
-        background-color: #c0392b;
-        border-color: #e74c3c;
-        color: #ffffff;
-      }
-
-      .script-btn-danger:hover {
-        background-color: #e74c3c;
-      }
-
-      .script-btn-icon {
-        background: none;
-        border: none;
-        color: var(--b-text-muted, #737373);
-        cursor: pointer;
-        padding: 3px;
-        border-radius: 2px;
-        display: inline-flex;
-        align-items: center;
-      }
-
-      .script-btn-icon:hover {
-        color: #ffffff;
-        background-color: var(--b-bg-hover, #404040);
-      }
-
-      /* Workspace split */
-      .script-editor-workspace {
-        display: flex;
-        flex-direction: column;
-        flex: 1;
-        overflow: hidden;
-      }
-
-      /* Editor container */
-      .script-editor-container {
-        display: flex;
-        flex: 1;
-        min-height: 160px;
-        background-color: #1a1a1a;
-        overflow: hidden;
-        position: relative;
-      }
-
-      .script-editor-gutter {
-        width: 42px;
-        padding: 10px 4px 10px 0;
-        background-color: #161616;
-        color: #555555;
-        font-family: var(--b-font-mono, Consolas, monospace);
-        font-size: 12px;
-        line-height: 19px;
-        text-align: right;
-        user-select: none;
-        border-right: 1px solid #262626;
-        overflow: hidden;
-        white-space: pre-wrap;
-      }
-
-      .script-code-area {
-        flex: 1;
-        background: transparent;
-        border: none;
-        color: #e0e0e0;
-        font-family: var(--b-font-mono, "JetBrains Mono", Consolas, monospace);
-        font-size: 12px;
-        line-height: 19px;
-        padding: 10px 12px;
-        resize: none;
-        outline: none;
-        white-space: pre;
-        tab-size: 2;
-        overflow-y: auto;
-        overflow-x: auto;
-      }
-
-      /* Console Panel */
-      .script-console-container {
-        height: 150px;
-        background-color: #181818;
-        border-top: 1px solid #282828;
-        display: flex;
-        flex-direction: column;
-        flex-shrink: 0;
-      }
-
-      .script-console-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 4px 10px;
-        background-color: #242424;
-        border-bottom: 1px solid #2d2d2d;
-        height: 24px;
-        font-size: 11px;
-      }
-
-      .script-console-title {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-weight: 500;
-        color: var(--b-text-secondary, #a3a3a3);
-      }
-
-      .script-badge {
-        background-color: #383838;
-        color: #ffffff;
-        font-size: 10px;
-        padding: 1px 6px;
-        border-radius: 10px;
-        font-weight: 600;
-      }
-
-      .script-console-output {
-        flex: 1;
-        overflow-y: auto;
-        padding: 6px 10px;
-        font-family: var(--b-font-mono, Consolas, monospace);
-        font-size: 11px;
-        line-height: 1.5;
-        background-color: #141414;
-      }
-
-      .console-line {
-        display: flex;
-        align-items: flex-start;
-        gap: 6px;
-        margin-bottom: 3px;
-        word-break: break-all;
-      }
-
-      .console-time {
-        color: #555555;
-        flex-shrink: 0;
-      }
-
-      .console-tag {
-        font-weight: 600;
-        flex-shrink: 0;
-      }
-
-      .console-msg {
-        flex: 1;
-        color: #d1d8e0;
-      }
-
-      .line-info .console-tag { color: #3498db; }
-      .line-success .console-tag { color: #2ecc71; }
-      .line-success .console-msg { color: #2ecc71; }
-      .line-warn .console-tag { color: #f1c40f; }
-      .line-warn .console-msg { color: #f39c12; }
-      .line-error .console-tag { color: #e74c3c; }
-      .line-error .console-msg { color: #ff6b6b; font-weight: 500; }
-      .line-print .console-tag { color: #00cec9; }
-      .line-print .console-msg { color: #ffffff; }
-    `;
-
-    document.head.appendChild(style);
-  }
+  _injectStyles() {}
 
   /**
    * Bind event listeners
@@ -1253,13 +991,23 @@ export class ScriptCodeEditor {
    */
   _updateGutter() {
     if (!this.codeArea || !this.gutter) return;
-    const lines = this.codeArea.value.split('\n').length;
+    const code = this.codeArea.value;
+    let lines = 1;
+    for (let i = code.indexOf('\n'); i !== -1; i = code.indexOf('\n', i + 1)) lines++;
+    // Scrolling has its own listener. Ordinary typing doesn't change line numbers.
+    if (lines === this._gutterLines) return;
+    this._gutterLines = lines;
     let numbers = '';
     for (let i = 1; i <= lines; i++) {
       numbers += i + '\n';
     }
     this.gutter.textContent = numbers;
-    this.gutter.scrollTop = this.codeArea.scrollTop;
+    if (this._gutterFrame == null) {
+      this._gutterFrame = requestAnimationFrame(() => {
+        this._gutterFrame = null;
+        this.gutter.scrollTop = this.codeArea.scrollTop;
+      });
+    }
   }
 
   /**
@@ -1431,7 +1179,12 @@ export class ScriptCodeEditor {
     row.append(timeEl, document.createTextNode(' '), tagEl, document.createTextNode(' '), msgEl);
 
     this.consoleOutput.appendChild(row);
-    this.consoleOutput.scrollTop = this.consoleOutput.scrollHeight;
+    if (this._consoleFrame == null) {
+      this._consoleFrame = requestAnimationFrame(() => {
+        this._consoleFrame = null;
+        this.consoleOutput.scrollTop = this.consoleOutput.scrollHeight;
+      });
+    }
 
     this.logs.push({ type, message, time });
     if (this.logs.length > this.maxLogs) {
@@ -1466,6 +1219,14 @@ export class ScriptCodeEditor {
       String(now.getMinutes()).padStart(2, '0'),
       String(now.getSeconds()).padStart(2, '0')
     ].join(':');
+  }
+
+  onShow() {
+    this._updateLineNumbers?.();
+  }
+
+  dispose() {
+    this.stopScript?.();
   }
 
   _escapeHTML(str) {

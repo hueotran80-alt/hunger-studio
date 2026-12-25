@@ -157,8 +157,6 @@ export class GraphEditorUI {
     this.btnSnap?.addEventListener('click', () => {
       this.snapEnabled = !this.snapEnabled;
       this.btnSnap.setAttribute('aria-pressed', this.snapEnabled ? 'true' : 'false');
-      this.btnSnap.style.background = this.snapEnabled ? '#4772b3' : '#333';
-      this.btnSnap.style.color = this.snapEnabled ? '#fff' : '#ccc';
       this._setStatus(`Snap ${this.snapEnabled ? 'ON (1 frame / 0.1 val)' : 'OFF'}`);
     });
 
@@ -234,35 +232,66 @@ export class GraphEditorUI {
     }
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('resize', () => {
+      this._onWindowResize = () => {
         if (this._isTabVisible()) {
           this.resize();
           this.render();
         }
+      };
+      window.addEventListener('resize', this._onWindowResize);
+    }
+
+    const resizeTarget = this.canvas?.parentElement || this.container;
+    if (typeof ResizeObserver !== 'undefined' && resizeTarget) {
+      this._resizeObserver = new ResizeObserver(() => {
+        if (!this._isTabVisible()) return;
+        this.resize();
+        this.render();
       });
+      this._resizeObserver.observe(resizeTarget);
     }
 
     if (typeof document !== 'undefined') {
       document.querySelectorAll('.dock-tab').forEach((tab) => {
         tab.addEventListener('click', () => {
           if (tab.dataset.pane === 'dock-graph-editor') {
-            setTimeout(() => {
-              this.resize();
-              this.updateBoneList();
-              if (!this._userViewportAdjusted) this.fitView();
-              this._syncToolbarFromSelection();
-              this.render();
-            }, 30);
+            cancelAnimationFrame(this._openFrame);
+            this._openFrame = requestAnimationFrame(() => {
+              if (!this._isTabVisible()) return;
+              this.onShow();
+            });
           }
         });
       });
     }
   }
 
+  onShow() {
+    if (!this._isTabVisible()) return;
+    this.resize();
+    this.updateBoneList();
+    if (!this._userViewportAdjusted) this.fitView();
+    this._syncToolbarFromSelection();
+    this.render();
+  }
+
+  dispose() {
+    if (typeof cancelAnimationFrame === 'function' && this._openFrame) {
+      cancelAnimationFrame(this._openFrame);
+      this._openFrame = 0;
+    }
+    this._resizeObserver?.disconnect?.();
+    this._resizeObserver = null;
+    if (typeof window !== 'undefined' && this._onWindowResize) {
+      window.removeEventListener('resize', this._onWindowResize);
+      this._onWindowResize = null;
+    }
+  }
+
   _isTabVisible() {
     if (typeof document === 'undefined') return false;
     const pane = document.getElementById('dock-graph-editor');
-    return Boolean(pane && pane.classList.contains('active'));
+    return Boolean(this.container?.closest?.('[data-mounted-editor]') || pane?.classList.contains('active'));
   }
 
   _getTargetObject() {
@@ -1065,24 +1094,27 @@ export class GraphEditorUI {
     if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
     if (e.key === 'Home') {
       e.preventDefault();
+      e.stopPropagation();
       this._userViewportAdjusted = false;
       this.fitView();
       this.render();
     } else if (e.key === 'x' || e.key === 'X' || e.key === 'Delete' || e.key === 'Backspace') {
-      if (this.selectedKeys.size > 0) {
-        e.preventDefault();
-        this.deleteSelectedKeyframes();
-      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.selectedKeys.size > 0) this.deleteSelectedKeyframes();
     } else if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
+      e.stopPropagation();
       this.insertKeyAtCurrentFrame();
     } else if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
+      e.stopPropagation();
       const cur = normalizeHandleType(this.handleSelect?.value);
       const next = HANDLE_TYPES[(HANDLE_TYPES.indexOf(cur) + 1) % HANDLE_TYPES.length];
       this.setSelectedHandleType(next);
     } else if ((e.key === 'e' || e.key === 'E') && e.shiftKey) {
       e.preventDefault();
+      e.stopPropagation();
       const cur = normalizeExtrapolation(this.extrapSelect?.value);
       const next = EXTRAPOLATION_MODES[(EXTRAPOLATION_MODES.indexOf(cur) + 1) % EXTRAPOLATION_MODES.length];
       this.setActiveExtrapolation(next);
@@ -1104,11 +1136,21 @@ export class GraphEditorUI {
 
     const ctx = this.ctx;
     const p = this._plotRect();
+    const cs = (typeof getComputedStyle === 'function' && this.container) ? getComputedStyle(this.container) : null;
+    const tok = (name, fb) => (cs?.getPropertyValue(name)?.trim() || fb);
+    const bgOuter = tok('--b-bg-darker', '#191919');
+    const bgPlot = tok('--b-bg-darkest', '#1f1f1f');
+    const gridMajor = tok('--b-border-light', '#323232');
+    const gridMinor = tok('--b-border-base', '#262626');
+    const gridZero = tok('--b-text-muted', '#4a4a4a');
+    const labelColor = tok('--b-text-secondary', '#888');
+    const legendBg = tok('--b-bg-panel', 'rgba(20, 20, 20, 0.72)');
+    const legendFg = tok('--b-text-primary', '#e0e0e0');
 
     // Background
-    ctx.fillStyle = '#191919';
+    ctx.fillStyle = bgOuter;
     ctx.fillRect(0, 0, p.totalW, p.totalH);
-    ctx.fillStyle = '#1f1f1f';
+    ctx.fillStyle = bgPlot;
     ctx.fillRect(p.left, p.top, p.width, p.height);
 
     // Time grid
@@ -1119,14 +1161,14 @@ export class GraphEditorUI {
     ctx.font = '10px monospace';
     for (let f = firstTickF; f <= this.viewMaxF; f += fStep) {
       const x = this.frameToX(f);
-      ctx.strokeStyle = f % (fStep * 5) === 0 ? '#323232' : '#262626';
+      ctx.strokeStyle = f % (fStep * 5) === 0 ? gridMajor : gridMinor;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(x, p.top);
       ctx.lineTo(x, p.top + p.height);
       ctx.stroke();
 
-      ctx.fillStyle = '#888';
+      ctx.fillStyle = labelColor;
       ctx.fillText(String(Math.round(f)), x - 6, p.totalH - 8);
     }
 
@@ -1137,14 +1179,14 @@ export class GraphEditorUI {
 
     for (let v = firstTickV; v <= this.viewMaxV + vStep * 0.01; v += vStep) {
       const y = this.valToY(v);
-      ctx.strokeStyle = Math.abs(v) < vStep * 0.01 ? '#4a4a4a' : '#282828';
+      ctx.strokeStyle = Math.abs(v) < vStep * 0.01 ? gridZero : gridMinor;
       ctx.lineWidth = Math.abs(v) < vStep * 0.01 ? 1.5 : 1;
       ctx.beginPath();
       ctx.moveTo(p.left, y);
       ctx.lineTo(p.left + p.width, y);
       ctx.stroke();
 
-      ctx.fillStyle = '#888';
+      ctx.fillStyle = labelColor;
       const label = Math.abs(v) < 1e-4 ? '0' : v.toFixed(vStep < 0.1 ? 2 : 1);
       ctx.fillText(label, 5, y + 3);
     }
@@ -1313,13 +1355,13 @@ export class GraphEditorUI {
 
     // Active channel legend pill in top-left corner of plot
     ctx.font = '10px sans-serif';
-    ctx.fillStyle = 'rgba(20, 20, 20, 0.72)';
+    ctx.fillStyle = legendBg;
     const legendText = `${target ? target.name : 'No Object'} · ${this.activeChannel}${this.activeBoneName !== 'auto' ? ` (${this.activeBoneName})` : ''}`;
     const lw = ctx.measureText(legendText).width + 14;
     ctx.fillRect(p.left + 6, p.top + 6, lw, 18);
     ctx.fillStyle = CHANNEL_COLORS[this.activeChannel] || '#e67e22';
     ctx.fillRect(p.left + 10, p.top + 11, 8, 8);
-    ctx.fillStyle = '#e0e0e0';
+    ctx.fillStyle = legendFg;
     ctx.fillText(legendText, p.left + 22, p.top + 19);
   }
 }

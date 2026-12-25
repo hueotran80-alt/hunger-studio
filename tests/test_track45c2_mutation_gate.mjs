@@ -15,6 +15,7 @@ const MUTATABLE_SUFFIXES = Object.freeze([
   '/js/agent/agent-validators.js',
   '/js/animation/rig-system.js',
   '/js/animation/vrm-adapter.js',
+  '/js/animation/vrm-runtime.js',
   '/cloudflare/mcp-motion-dispatch.js',
   '/cloudflare/mcp-endpoint.js',
 ]);
@@ -86,7 +87,7 @@ const MUTATIONS = [
     /rigSys\.customPoses = rs\.customPoses && typeof rs\.customPoses === 'object' \? rs\.customPoses : \{\};/,
     (hit) => `void (${hit}, rs.customPoses);`),
 
-  esm('M-45C2-07', 'js/animation/vrm-adapter.js', 'VRM-01', /updateVRMSpringBone must normalize gravityDir/,
+  esm('M-45C2-07', 'js/animation/vrm-runtime.js', 'VRM-01', /updateVRMSpringBone must normalize gravityDir/,
     /nextDir = \[arr\[0\] \/ len, arr\[1\] \/ len, arr\[2\] \/ len\];/,
     (hit) => `nextDir = ((${hit}), [arr[0], arr[1], arr[2]]);`),
 

@@ -32,6 +32,11 @@ import {
   cloneGeometrySnapshot
 } from './geometry/uv-unwrap.js';
 
+const DENSE_TRIANGLES = 12000;
+function triangleCount(geometry) {
+  return Math.floor((geometry?.index?.count ?? geometry?.attributes?.position?.count ?? 0) / 3);
+}
+
 /**
  * Undoable command for Mesh Geometry changes in Edit Mode
  */
@@ -139,7 +144,7 @@ export class EditMode {
     this.scene = engine.scene;
     this.sceneManager = options.sceneManager || engine.sceneManager || null;
 
-    // Rust WASM Mesh Kernel initializes lazily when entering Edit Mode (avoids boot WASM fetch).
+    this._pendingEntry = null;
 
     // State
     this.isActive = false;
@@ -648,12 +653,39 @@ export class EditMode {
   // ENTER / EXIT EDIT MODE
   // =========================================================================
 
+  cancelPendingEntry() {
+    if (!this._pendingEntry) return false;
+    this._pendingEntry();
+    return true;
+  }
+
+  // Only asynchronous entry points wait. The scripting API keeps its synchronous
+  // enter() contract. A failed load still permits the existing JS topology path.
+  prepareEntry(mesh) {
+    this.cancelPendingEntry();
+    const geometry = mesh?.geometry;
+    if (isMeshKernelReady() || triangleCount(geometry) <= DENSE_TRIANGLES) return null;
+    return new Promise(resolve => {
+      const finish = ok => {
+        if (this._pendingEntry !== cancel) return;
+        this._pendingEntry = null;
+        off?.();
+        resolve(ok && mesh.geometry === geometry);
+      };
+      const cancel = () => finish(false);
+      this._pendingEntry = cancel;
+      const off = this.sceneManager?.on?.('selectionChanged', cancel);
+      initMeshKernel().then(() => finish(true), () => finish(true));
+    });
+  }
+
   /**
    * Enters Edit Mode for the specified Mesh object
    * @param {THREE.Mesh} mesh
    * @returns {boolean}
    */
   enter(mesh) {
+    this.cancelPendingEntry();
     if (!mesh || !mesh.isMesh || !mesh.geometry) {
       console.warn('[EditMode] Cannot enter Edit Mode: target is not a valid Mesh.');
       return false;
@@ -725,6 +757,7 @@ export class EditMode {
    * Exits Edit Mode and returns to Object Mode
    */
   exit() {
+    this.cancelPendingEntry();
     if (!this.isActive) return;
 
     this.cancelKnifeMode?.();
@@ -833,12 +866,12 @@ export class EditMode {
     const uvAttr = geom.attributes.uv && geom.attributes.uv.count === pos.count ? geom.attributes.uv : null;
 
     const index = geom.index;
-    const numTris = index ? index.count / 3 : Math.floor(pos.count / 3);
+    const numTris = triangleCount(geom);
 
     // -----------------------------------------------------------------------
     // High-Performance Acceleration via Rust WASM Kernel (for dense sculpts > 12000 tris)
     // -----------------------------------------------------------------------
-    if (isMeshKernelReady() && pos.count >= 3 && numTris > 12000) {
+    if (isMeshKernelReady() && pos.count >= 3 && numTris > DENSE_TRIANGLES) {
       const wasmRes = weldAndExtractTopology(
         pos.array,
         index ? index.array : null,
@@ -880,7 +913,7 @@ export class EditMode {
 
         // For ultra-dense meshes (> 12000 triangles), skip coplanar quad search and
         // construct faces directly in O(N) in milliseconds.
-        if (numTris > 12000) {
+        if (numTris > DENSE_TRIANGLES) {
           const triCount = wIndices.length / 3;
           this.faces = new Array(triCount);
           for (let t = 0; t < triCount; t++) {

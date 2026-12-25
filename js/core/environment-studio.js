@@ -17,6 +17,7 @@
  */
 
 import * as THREE from 'three';
+import { preloadSoftbox, installSoftbox } from '../render/softbox.js';
 import { PMREMGenerator as WebGPUPMREMGenerator, MeshBasicNodeMaterial } from 'three/webgpu';
 import { Fn, uniform, float, vec3, positionWorld, normalize, dot, max, pow, mix, smoothstep, clamp } from 'three/tsl';
 import { createProceduralHdriTexture } from '../render/procedural-hdri.js';
@@ -196,7 +197,10 @@ export class EnvironmentStudio {
     this._initBackdropMesh();
 
     // Try initializing HDRI if renderer is already provided or available
-    this._tryInitHdri();
+    // Engine.onRendererReady owns initial lighting. The timer is only for
+    // standalone renderers without the engine's asynchronous startup hook.
+    if (!this.engine?.rendererReadyPromise) this._tryInitHdri();
+    else this._softbox = preloadSoftbox();
   }
 
   /**
@@ -224,7 +228,11 @@ export class EnvironmentStudio {
     return Boolean(rend && (!rend.isWebGPURenderer || rend._initialized));
   }
 
-  onRendererReady() {
+  async onRendererReady() {
+    const preload = this._softbox;
+    this._softbox = null;
+    const bytes = this.renderer?.backend?.isWebGPUBackend ? await preload?.take() : null;
+    if (!bytes) preload?.cancel();
     if (this.pmremGenerator) {
       try { this.pmremGenerator.dispose(); } catch (_) {}
       this.pmremGenerator = null;
@@ -242,7 +250,15 @@ export class EnvironmentStudio {
     } else if (this.hdriEnabled) {
       const preset = this._pendingHdriPreset || this.currentHdriPreset;
       this._pendingHdriPreset = null;
-      this.setHdriPreset(preset, true);
+      const cached = bytes && preset === 'studio-softbox' && !this._envMapCache.has(preset)
+        ? installSoftbox(this.renderer, bytes, THREE) : null;
+      if (cached) {
+        const {target: rt, source} = cached;
+        this._hdriHalfFloatCache.set(preset, source);
+        this._pmremTargetCache.set(preset, rt);
+        this._envMapCache.set(preset, rt.texture);
+      }
+      this.setHdriPreset(preset, !cached);
     }
     this._requestEngineRender(true);
   }
@@ -443,10 +459,8 @@ export class EnvironmentStudio {
     this.hdriEnabled = true;
 
     let halfFloatTex = this._hdriHalfFloatCache.get(normKey);
-    if (!halfFloatTex || forceRebuild) {
-      if (halfFloatTex) {
-        try { halfFloatTex.dispose(); } catch (_) {}
-      }
+    // Rebuild renderer-specific PMREM targets, reusing the same CPU pixels.
+    if (!halfFloatTex) {
       try {
         halfFloatTex = createProceduralHdriTexture({ preset: normKey, width: 512, height: 256, THREE });
         this._hdriHalfFloatCache.set(normKey, halfFloatTex);
@@ -1805,6 +1819,8 @@ export class EnvironmentStudio {
    * Disposes geometries, materials, and PMREM render targets
    */
   dispose() {
+    this._softbox?.cancel();
+    this._softbox = null;
     if (this._rotatedPmremTarget) {
       try { this._rotatedPmremTarget.dispose(); } catch (_) {}
       this._rotatedPmremTarget = null;

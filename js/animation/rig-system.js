@@ -59,61 +59,8 @@ export class WeightPaintCommand {
   }
 }
 
-/**
- * Undo/Redo command for skeleton bone poses (IK/FK gizmo drag or reset/pose).
- */
-export class PoseChangeCommand {
-  constructor(skeleton, beforeQuats, afterQuats, beforePositions, afterPositions, onUpdate, description = 'Bone Pose') {
-    this.skeleton = skeleton;
-    this.beforeQuats = beforeQuats.map(q => q.clone());
-    this.afterQuats = afterQuats.map(q => q.clone());
-    this.beforePositions = beforePositions.map(p => p.clone());
-    this.afterPositions = afterPositions.map(p => p.clone());
-    this.onUpdate = onUpdate;
-    this.description = description;
-    this.bytes = (this.beforeQuats.length * 7) * 8;
-  }
-
-  execute() {
-    this._apply(this.afterQuats, this.afterPositions);
-  }
-
-  undo() {
-    this._apply(this.beforeQuats, this.beforePositions);
-  }
-
-  _apply(quats, positions) {
-    const bones = this.skeleton?.bones || [];
-    for (let i = 0; i < bones.length; i++) {
-      if (quats[i]) bones[i].quaternion.copy(quats[i]);
-      if (positions[i]) bones[i].position.copy(positions[i]);
-      bones[i].updateMatrixWorld(true);
-    }
-    if (this.onUpdate) this.onUpdate(this.skeleton);
-  }
-}
-
-/**
- * Undo/Redo command for Edit Bone Mode hierarchy/rest edits (add/extrude/delete/reparent/move).
- */
-export class EditArmatureCommand {
-  constructor(rigSystem, skeleton, beforeSnap, afterSnap, description = 'Edit Armature') {
-    this.rigSystem = rigSystem;
-    this.skeleton = skeleton;
-    this.beforeSnap = beforeSnap;
-    this.afterSnap = afterSnap;
-    this.description = description;
-    this.bytes = (beforeSnap?.bones?.length || 1) * 128;
-  }
-
-  execute() {
-    this.rigSystem?._restoreArmatureSnapshot(this.skeleton, this.afterSnap);
-  }
-
-  undo() {
-    this.rigSystem?._restoreArmatureSnapshot(this.skeleton, this.beforeSnap);
-  }
-}
+import { PoseChangeCommand, EditArmatureCommand } from './rig-commands.js';
+export { PoseChangeCommand, EditArmatureCommand };
 
 /**
  * Undo/Redo command for Auto-Skin / Weight Transfer mesh replacement.
@@ -706,16 +653,6 @@ export class RigSystem {
       if (sel && opt) {
         opt.hidden = false;
         sel.value = mode;
-      }
-      const modeIndicator = document.getElementById('mode-indicator-text');
-      if (modeIndicator) {
-        const labels = {
-          'object': 'Object Mode',
-          'edit-bone': 'Edit Bone',
-          'weight-paint': 'Weight Paint',
-          'pose': 'Pose Mode',
-        };
-        if (labels[mode]) modeIndicator.textContent = labels[mode];
       }
     }
     if (emitEvent && typeof window !== 'undefined') {
@@ -5466,11 +5403,6 @@ export class RigSystem {
     const unwrapped = character?.armatureGroup?.isObject3D ? character.armatureGroup : character;
     if (unwrapped?.isObject3D) {
       this.activeCharacter = unwrapped;
-    }
-
-    const modeIndicator = typeof document !== 'undefined' ? document.getElementById('mode-indicator-text') : null;
-    if (modeIndicator) {
-      modeIndicator.textContent = this.isPoseMode ? 'Pose Mode' : 'Object Mode';
     }
 
     this._syncHelperVisibility();

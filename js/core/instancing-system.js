@@ -1718,9 +1718,9 @@ export class InstancingSystem {
   /**
    * Re-hydrates `InstancedScatterGroup`s after `importProjectJSON` / `.wbs` load.
    */
-  rehydrateScene(root, serializedGroups = null) {
+  rehydrateScene(root, serializedGroups = null, { prepareOnly = false } = {}) {
     if (!root || typeof root.traverse !== 'function') return;
-    this.groups.clear();
+    const groups = new Set();
 
     root.traverse((obj) => {
       if (!obj.userData?.isScatterGroup) return;
@@ -1797,13 +1797,19 @@ export class InstancingSystem {
       obj.userData._matrixVersion = 1;
       obj.userData._lastCullKey = '';
       obj.userData._activeTierCounts = [instanceCount, 0, 0];
-      this.groups.add(obj);
-
-      if (this.engine?.camera) {
-        this.updateGroup(obj, this.engine.camera, 1.0, true);
-      }
+      groups.add(obj);
     });
 
+    if (prepareOnly) return groups;
+    this.publishGroups(groups);
+  }
+
+  publishGroups(groups) {
+    this.groups.clear();
+    for (const obj of groups) {
+      this.groups.add(obj);
+      if (this.engine?.camera) this.updateGroup(obj, this.engine.camera, 1.0, true);
+    }
     this.engine?.markShadowDirty?.();
     this.engine?.requestRender?.();
   }

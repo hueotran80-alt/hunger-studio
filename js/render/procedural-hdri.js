@@ -45,7 +45,14 @@ export function toHalfFloat(val) {
  * Evaluates procedural HDR radiance for a 3D unit direction into a reusable 3-element array.
  */
 export function evaluateHdriRadianceInto(preset, dx, dy, dz, out) {
-  const normKey = String(preset || 'studio-softbox').toLowerCase().replace(/_/g, '-');
+  return sampleRadiance(normalizePreset(preset), dx, dy, dz, out);
+}
+
+function normalizePreset(preset) {
+  return String(preset || 'studio-softbox').toLowerCase().replace(/_/g, '-');
+}
+
+function sampleRadiance(normKey, dx, dy, dz, out) {
 
   switch (normKey) {
     case 'golden-sunset': {
@@ -208,7 +215,7 @@ export function evaluateHdriRadiance(preset, dx, dy, dz) {
  * @returns {{ width: number, height: number, format: string, data: Uint16Array|Float32Array }}
  */
 export function generateProceduralHdriData(options = {}) {
-  const preset = options.preset || 'studio-softbox';
+  const preset = normalizePreset(options.preset);
   const width = Math.max(64, Math.min(2048, options.width || 512));
   const height = Math.max(32, Math.min(1024, options.height || Math.floor(width / 2)));
   const format = options.format === 'float' ? 'float' : 'half-float';
@@ -236,7 +243,7 @@ export function generateProceduralHdriData(options = {}) {
       const dy = cosTheta;
       const dz = sinTheta * Math.sin(phi);
 
-      evaluateHdriRadianceInto(preset, dx, dy, dz, rgb);
+      sampleRadiance(preset, dx, dy, dz, rgb);
 
       const idx = (y * width + x) * 4;
       if (isHalf) {
@@ -271,7 +278,10 @@ export function createProceduralHdriTexture(options = {}) {
     throw new Error('THREE instance must be provided to createProceduralHdriTexture');
   }
 
-  const { width, height, data } = generateProceduralHdriData(options);
+  return hdriTextureFromPixels(THREE, options.preset, generateProceduralHdriData(options));
+}
+
+export function hdriTextureFromPixels(THREE, preset, {width, height, data}) {
 
   const texture = new THREE.DataTexture(
     data,
@@ -285,7 +295,7 @@ export function createProceduralHdriTexture(options = {}) {
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = false;
   texture.needsUpdate = true;
-  texture.name = `ProceduralHDRI_${options.preset || 'studio-softbox'}`;
+  texture.name = `ProceduralHDRI_${preset || 'studio-softbox'}`;
 
   return texture;
 }

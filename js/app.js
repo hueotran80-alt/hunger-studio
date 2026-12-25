@@ -1,3 +1,5 @@
+import {bindMenuKeys,keepTabInside} from './ui/shell-focus.js';
+import {requestDecision} from './ui/decision.js';
 /**
  * Web Blender Studio - Main Application Controller
  * Coordinates Three.js Engine, SceneManager, Outliner, Inspector,
@@ -17,7 +19,6 @@ import { ShadingPopoverUI } from './ui/shading-popover.js';
 import { Outliner } from './ui/outliner.js';
 import { ViewportBudgetHUD } from './ui/viewport-budget-hud.js';
 import { studio } from './scripting/rapid-api.js';
-import { ScriptCodeEditor } from './scripting/code-editor.js';
 import * as Modifiers from './core/modifiers.js';
 import { StudioBridge } from './core/studio-bridge.js';
 import { MaterialStudio } from './core/material-studio.js';
@@ -25,14 +26,15 @@ import { dataBlockRegistry } from './core/data-blocks.js';
 import { blobStore } from './core/blob-store.js';
 import { CameraManager } from './core/camera-manager.js';
 import { CloudClient } from './cloud/cloud-client.js';
-import { hasModalOverlay, isTextEntryTarget } from './core/interaction-guard.js';
+import { ProjectSession } from './ui/project-session.js';
+import { hasModalOverlay, isTextEntryTarget, hasGraphFocus, MODAL_SELECTOR } from './core/interaction-guard.js';
 import { modalTransformManager } from './core/modal-transform.js';
 import { resolveEditableMesh, syncViewportModeOptions, switchViewportMode } from './core/mode-resolver.js';
 import { bindLightHelpers } from './core/light-helper.js';
 import { getSharedVoiceCoordinator } from './ai/voice-wake-router.js';
 import { telemetry } from './core/telemetry.js';
 import { getLang, setLang, toggleLang, applyTranslations, onLangChange, t } from './core/i18n.js';
-import { userPreferences } from './core/user-preferences.js';
+import { userPreferences, keyEventToCombo, formatKeyComboForPlatform } from './core/user-preferences.js';
 import { resolveTemplateFromSearch } from './animation/motion-templates.js';
 import {
   saveDraft,
@@ -43,6 +45,18 @@ import {
   listCheckpoints,
   loadCheckpoint,
 } from './core/autosave.js';
+
+// Yield a task (including in background tabs) without blocking input or paint.
+function yieldToInput() {
+  return globalThis.scheduler?.postTask?.(() => {}, { priority: 'background' }) ?? new Promise(resolve => setTimeout(resolve, 0));
+}
+
+function sizeMotionDock() {
+  const dock = document.getElementById('bottom-dock');
+  if (!dock) return;
+  const height = Math.round(Math.min(window.innerHeight * 0.56, 480));
+  dock.style.height = (height < 420 ? Math.round(Math.min(window.innerHeight * 0.62, 560)) : height) + 'px';
+}
 
 class BlenderApp {
   constructor() {
@@ -80,6 +94,7 @@ class BlenderApp {
     this.currentWorkspace = 'layout';
     this.isPlaying = false;
     this.currentFrame = 0;
+    this._workspaceRequest = 0;
     this._advancedLoaded = false;
     this._advancedPromise = null;
 
@@ -108,6 +123,32 @@ class BlenderApp {
     const initialTemplate = resolveTemplateFromSearch(typeof window !== 'undefined' ? window.location.search : '');
     const startInMotionMode = requestedWorkspace === 'motion' || Boolean(initialTemplate);
     this.currentWorkspace = startInMotionMode ? 'motion' : 'layout';
+    if (startInMotionMode) {
+      // Size the first render target for Motion, before creating the renderer.
+      document.body.classList.add('workspace-motion');
+      sizeMotionDock();
+    }
+
+    // Fetch only this workspace's critical modules while the viewport initializes.
+    const coreModules = startInMotionMode
+      ? Promise.all([
+          import('./animation/timeline-engine.js'),
+          import('./animation/timeline-ui.js'),
+          import('./exporters/export-import.js'),
+          import('./animation/rig-system.js'),
+          import('./ui/mocap-ui.js'),
+        ])
+      : Promise.all([
+        import('./ui/inspector.js'),
+        import('./core/edit-mode.js'),
+        import('./animation/timeline-engine.js'),
+        import('./animation/timeline-ui.js'),
+        import('./simulation/simulation-manager.js'),
+        import('./exporters/export-import.js'),
+        import('./animation/rig-system.js'),
+        import('./ui/material-shelf.js'),
+        import('./scripting/code-editor.js'),
+      ]);
 
     try {
       telemetry.workspace = this.currentWorkspace;
@@ -117,11 +158,10 @@ class BlenderApp {
       window.hungerI18n = { getLang, setLang, toggleLang, applyTranslations, onLangChange, t };
       window.hungerTelemetry = telemetry;
       this._installStaleBundleBanner();
-      this.userPreferences.onChange((_prefs, changed) => {
-        if (changed?.sidebarSide || changed?.panelRatios || changed?.uiScale || changed?.density) {
-          requestAnimationFrame(() => this.engine?.onResize?.());
-        }
-      });
+      // Engine observes the viewport itself. Older browsers need an explicit resize.
+      if (!window.ResizeObserver) {
+        this.userPreferences.onChange(() => requestAnimationFrame(() => this.engine?.onResize?.()));
+      }
     } catch (_) {}
 
     // Expose THREE globally to window
@@ -135,6 +175,16 @@ class BlenderApp {
         container: viewportContainer,
         clearColor: 0x282828,
         fov: 50
+      });
+      const loading = document.getElementById('viewport-loading');
+      const stop = this.engine.onAfterRender(() => {
+        loading?.remove();
+        stop();
+      });
+      this.engine.rendererReadyPromise.then(() => {
+        if (loading && !this.engine._rendererReady) {
+          loading.textContent = getLang() === 'vi' ? 'Không thể mở khung nhìn 3D' : 'Could not start 3D view';
+        }
       });
       window.engine = this.engine;
       window.studioEngine = this.engine;
@@ -200,18 +250,7 @@ class BlenderApp {
     }
 
     try {
-      // 5. Initialize Scripting Code Editor
-      this.codeEditor = new ScriptCodeEditor('#dock-scripting', {
-        studio: studio,
-        defaultPresetIndex: 0
-      });
-      window.codeEditor = this.codeEditor;
-    } catch (e) {
-      console.error('[BlenderApp] CodeEditor init error:', e);
-    }
-
-    try {
-      // 6b. Cloud API client (CloudPanel UI chunk loads below)
+      // 6b. Cloud API client (CloudPanel UI loads on first use)
       this.cloud = new CloudClient();
       window.cloudClient = this.cloud;
     } catch (e) {
@@ -266,6 +305,16 @@ class BlenderApp {
       console.error('[BlenderApp] MaterialStudio init error:', e);
     }
 
+    // Create default Cube + Camera before awaiting coreModules so WebGPU compileAsync
+    // always compiles the real default scene instead of an empty scene on fast hardware GPUs.
+    let defaultSceneCreated = false;
+    if (!startInMotionMode && this.sceneManager) {
+      try {
+        this._createDefaultScene();
+        defaultSceneCreated = true;
+      } catch (e) { console.error('[BlenderApp] Default scene error:', e); }
+    }
+
     try {
       window.voiceCoordinator = getSharedVoiceCoordinator();
     } catch (_) {}
@@ -284,13 +333,7 @@ class BlenderApp {
           { StudioExporter },
           { RigSystem },
           { MocapUI },
-        ] = await Promise.all([
-          import('./animation/timeline-engine.js'),
-          import('./animation/timeline-ui.js'),
-          import('./exporters/export-import.js'),
-          import('./animation/rig-system.js'),
-          import('./ui/mocap-ui.js'),
-        ]);
+        ] = await coreModules;
 
         this.timelineEngine = new TimelineEngine({
           fps: 30,
@@ -376,16 +419,9 @@ class BlenderApp {
         { StudioExporter },
         { RigSystem },
         { MaterialShelf },
-      ] = await Promise.all([
-        import('./ui/inspector.js'),
-        import('./core/edit-mode.js'),
-        import('./animation/timeline-engine.js'),
-        import('./animation/timeline-ui.js'),
-        import('./simulation/simulation-manager.js'),
-        import('./exporters/export-import.js'),
-        import('./animation/rig-system.js'),
-        import('./ui/material-shelf.js'),
-      ]);
+        { ScriptCodeEditor },
+      ] = await coreModules;
+      this._initCodeEditor(ScriptCodeEditor);
 
       try {
         if (this.sceneManager) {
@@ -462,8 +498,9 @@ class BlenderApp {
       this._bindShortcuts();
       this._bindSceneStats();
 
+      applyTranslations(document);
       try {
-        this._createDefaultScene();
+        if (!defaultSceneCreated) this._createDefaultScene();
         syncViewportModeOptions(
           this.sceneManager?.getActiveObject?.(),
           this.sceneManager,
@@ -481,38 +518,30 @@ class BlenderApp {
         deferredPanels: true,
       });
 
-      // Pre-warm Track 2 WASM kernels in the background (non-blocking)
-      void (async () => {
-        try {
-          const [manifoldMod, osdMod, meshoptMod, xatlasMod] = await Promise.all([
-            import('./core/geometry/manifold-adapter.js'),
-            import('./core/geometry/opensubdiv-adapter.js'),
-            import('./core/geometry/meshopt-adapter.js'),
-            import('./core/geometry/xatlas-adapter.js'),
-          ]);
-          await Promise.allSettled([
-            manifoldMod.initManifold(),
-            osdMod.initOpenSubdiv(),
-            meshoptMod.initMeshopt(),
-            xatlasMod.initXatlas(),
-          ]);
-        } catch (_) { /* non-blocking warmup */ }
-      })();
-
-      // Stage 2: Hydrate Advanced DCC / UV / Pro Keymap / AI / STEM / Mocap panels in canonical listener order
+      // Let the first 3D frame and queued input complete before loading secondary
+      // editors/agents so network, shader compilation, and first-frame GPU submission
+      // do not contend with background chunks. Any explicit workspace/tab activation
+      // calls _ensureAdvancedSubsystems() directly without waiting.
+      await this._waitFirstViewportFrame();
+      await yieldToInput();
       await this._ensureAdvancedSubsystems();
+      if (this.projectSession && !this.sceneManager?.undoStack?.length && !this._timelineRevision) {
+        this.projectSession.saved = this.projectSession.revision;
+      }
     } catch (e) {
+      this.notify(t('shell.failed'), 'error');
       console.error('[BlenderApp] Secondary chunk loading error:', e);
       telemetry.captureException(e, { subsystem: 'app.init', fatal: false });
     }
 
     // Check URL parameters for direct workspace or tab activation
     try {
-      if (requestedWorkspace && ['viewport', 'modeling', 'scripting', 'ai'].includes(requestedWorkspace)) {
+      if (!this._workspaceRequest && requestedWorkspace && ['viewport', 'modeling', 'scripting', 'ai'].includes(requestedWorkspace)) {
         await this.setWorkspace(requestedWorkspace);
       }
     } catch (_) {}
 
+    await yieldToInput();
     try {
       // Initialize CLI & MCP Bridge last so ws.readyState === 1 implies full Studio readiness
       this.bridge = new StudioBridge();
@@ -524,10 +553,51 @@ class BlenderApp {
     console.log('[BlenderApp] Hunger 3D Studio ready!');
   }
 
+  _waitFirstViewportFrame() {
+    if (document.hidden || !this.engine || (this.engine._rendererReady && this.engine.lastRenderMs > 0)) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let off = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener('visibilitychange', onVisibility);
+        if (off) { try { off(); } catch (_) {} off = null; }
+        resolve();
+      };
+      // A background tab may never get a frame. Agent and Bridge must still start.
+      const onVisibility = () => { if (document.hidden) done(); };
+      document.addEventListener('visibilitychange', onVisibility);
+      if (typeof this.engine.onAfterRender === 'function') {
+        off = this.engine.onAfterRender(() => {
+          if (this.engine?._rendererReady) done();
+        });
+      }
+      this.engine.rendererReadyPromise?.then(() => {
+        if (!this.engine?._rendererReady) done();
+      }, done);
+    });
+  }
+
   /**
    * Idempotently lazy-loads Advanced 3D DCC subsystems (Inspector/Edit/Sculpt/Paint/UV/Graph/
    * Shader Nodes/Asset Browser/Physics/Cloud/AI Copilot/STEM/PathTrace/Agent) on demand.
    */
+  _initCodeEditor(ScriptCodeEditor) {
+    if (this.codeEditor) return;
+    try {
+      this.codeEditor = new ScriptCodeEditor('#dock-scripting', {
+        studio: studio,
+        defaultPresetIndex: 0
+      });
+      window.codeEditor = this.codeEditor;
+    } catch (e) {
+      console.error('[BlenderApp] CodeEditor init error:', e);
+    }
+  }
+
   async _ensureAdvancedSubsystems() {
     if (this._advancedLoaded) return true;
     if (this._advancedPromise) return this._advancedPromise;
@@ -539,18 +609,18 @@ class BlenderApp {
         { SculptMode },
         { PaintModeManager },
         { MaterialShelf },
-        { CloudPanel },
+        { ScriptCodeEditor },
         { AICopilot },
         { PhysicsPanel },
         { PoseShelf },
         { GraphEditorUI },
         { UVEditorUI },
         { MocapUI },
-        { ShaderNodeEditorUI },
         { AssetBrowserUI },
         { BlenderModelingSuite },
         { BlenderProTools },
         { WorkspaceAreaManager },
+        { DockviewWorkspaceHost },
         { PathTraceRenderManager },
         { createAgent },
         { installAgentOrchestrator, createConfirmedDestructiveHandler },
@@ -561,28 +631,60 @@ class BlenderApp {
         import('./core/sculpt-mode.js'),
         import('./core/paint-mode.js'),
         import('./ui/material-shelf.js'),
-        import('./ui/cloud-panel.js'),
+        import('./scripting/code-editor.js'),
         import('./ai/ai-copilot.js'),
         import('./ui/physics-panel.js'),
         import('./ui/pose-shelf.js'),
         import('./ui/graph-editor.js'),
         import('./ui/uv-editor.js'),
         import('./ui/mocap-ui.js'),
-        import('./ui/shader-node-editor.js'),
         import('./ui/asset-browser.js'),
         import('./ui/blender-modeling-suite.js'),
         import('./core/blender-pro-keymap.js'),
         import('./ui/workspace-areas.js'),
+        import('./ui/dockview-workspace.js'),
         import('./render/pathtrace-render.js'),
         import('./agent/agent-api.js'),
         import('./ai/agent-orchestrator.js'),
       ]);
+      // Mount Dockview FIRST while Inspector/CodeEditor/MaterialShelf/AICopilot are still empty shells
+      // so initial grid creation stays lightweight and never spikes frame 19-20.
+      try {
+        if (!this.dockviewWorkspace && DockviewWorkspaceHost) {
+          const savedLive = this.userPreferences?.getWorkspaceLayout?.() || null;
+          const dv = new DockviewWorkspaceHost(this, {
+            onPersist: (dockviewLayout) => {
+              this.userPreferences?.setWorkspaceLayout?.({ dockviewLayout });
+            },
+          });
+          dv.init({
+            initialLayout: savedLive?.dockviewLayout || null,
+            sidebarSide: this.userPreferences?.get?.('sidebarSide') || 'right',
+            panelRatios: this.userPreferences?.get?.('panelRatios') || null,
+            dockHidden: document.body.classList.contains('app-no-bottom-dock'),
+          });
+          this.dockviewWorkspace = dv;
+          window.dockviewWorkspace = dv;
+          this.userPreferences?.onChange?.((prefs) => {
+            this.dockviewWorkspace?.setSidebarSide?.(prefs.sidebarSide);
+          });
+          onLangChange(() => {
+            this.dockviewWorkspace?.refreshTitles?.();
+          });
+        }
+      } catch (e) { console.error('[BlenderApp] DockviewWorkspaceHost init error:', e); }
+      await yieldToInput();
 
+      this._initCodeEditor(ScriptCodeEditor);
       try {
         if (!this.inspector && this.sceneManager) {
           this.inspector = new Inspector('#inspector-container', this.sceneManager);
           window.inspector = this.inspector;
         }
+      } catch (e) { console.error('[BlenderApp] Inspector init error:', e); }
+      await yieldToInput();
+
+      try {
         if (!this.editMode && this.engine && this.sceneManager) {
           this.editMode = new EditMode(this.engine, { sceneManager: this.sceneManager });
           this.engine.setEditMode(this.editMode);
@@ -624,14 +726,9 @@ class BlenderApp {
           window.modalTransformManager = this.modalTransform;
         }
       } catch (e) { console.error('[BlenderApp] Advanced core init error:', e); }
+      await yieldToInput();
 
-      try {
-        if (!this.cloudPanel) {
-          this.cloudPanel = new CloudPanel(this);
-          window.cloudPanel = this.cloudPanel;
-          this._handleCloudDeepLink();
-        }
-      } catch (e) { console.error('[BlenderApp] CloudPanel init error:', e); }
+      this._handleCloudDeepLink().catch(err => console.error('[CloudPanel] Deep link failed:', err));
 
       try {
         if (!this.aiCopilot) {
@@ -643,6 +740,7 @@ class BlenderApp {
           window.aiCopilot = this.aiCopilot;
         }
       } catch (e) { console.error('[BlenderApp] AICopilot init error:', e); }
+      await yieldToInput();
 
       try {
         if (!this.physicsPanel && this.sceneManager && this.simulationManager) {
@@ -666,6 +764,10 @@ class BlenderApp {
             window.poseShelf = this.poseShelf;
           }
         }
+      } catch (e) { console.error('[BlenderApp] Secondary editors init error:', e); }
+      await yieldToInput();
+
+      try {
         if (!this.graphEditor) {
           this.graphEditor = new GraphEditorUI({
             timelineEngine: this.timelineEngine,
@@ -677,19 +779,13 @@ class BlenderApp {
           this.uvEditor = new UVEditorUI({ sceneManager: this.sceneManager });
           window.uvEditor = this.uvEditor;
         }
+      } catch (e) { console.error('[BlenderApp] Graph/UV editors init error:', e); }
+      await yieldToInput();
+
+      try {
         if (!this.mocapUI) {
           this.mocapUI = new MocapUI(this);
           window.mocapUI = this.mocapUI;
-        }
-        if (!this.shaderEditor) {
-          const sgContainer = document.getElementById('dock-shader-editor');
-          if (sgContainer) {
-            this.shaderEditor = new ShaderNodeEditorUI(sgContainer, {
-              sceneManager: this.sceneManager,
-              engine: this.engine,
-            });
-            window.shaderEditor = this.shaderEditor;
-          }
         }
         if (!this.assetBrowser) {
           const abContainer = document.getElementById('dock-asset-browser');
@@ -705,7 +801,8 @@ class BlenderApp {
             window.assetBrowser = this.assetBrowser;
           }
         }
-      } catch (e) { console.error('[BlenderApp] Secondary editors init error:', e); }
+      } catch (e) { console.error('[BlenderApp] Mocap/Asset editors init error:', e); }
+      await yieldToInput();
 
       try {
         if (!this.modelingSuite) {
@@ -716,20 +813,30 @@ class BlenderApp {
 
       try {
         if (!this.blenderProTools) {
-          this.blenderProTools = new BlenderProTools(this);
-          this.blenderProTools.init();
+          const instance = new BlenderProTools(this);
+          instance.init();
+          this.blenderProTools = instance;
           window.blenderProTools = this.blenderProTools;
         }
       } catch (e) { console.error('[BlenderApp] BlenderProTools init error:', e); }
+      await yieldToInput();
 
       try {
         if (!this.areaManager) {
-          this.areaManager = new WorkspaceAreaManager(this);
-          this.areaManager.init();
+          const instance = new WorkspaceAreaManager(this);
+          instance.onLayoutPersist = (areaTree) => {
+            this.userPreferences?.setWorkspaceLayout?.({ areaTree });
+          };
+          instance.init();
+          this.areaManager = instance;
           this.engine?.attachAreaManager?.(this.areaManager);
           window.areaManager = this.areaManager;
+          const saved = this.userPreferences?.getWorkspaceLayout?.()?.areaTree;
+          if (saved) instance.restoreLayout(saved);
+          if (document.body.classList.contains('workspace-motion')) instance.setMotionMode(true);
         }
       } catch (e) { console.error('[BlenderApp] WorkspaceAreaManager init error:', e); }
+      await yieldToInput();
 
       try {
         if (!this.pathTraceRender) {
@@ -738,12 +845,15 @@ class BlenderApp {
           this.pathTraceRender.bindUI();
         }
       } catch (e) { console.error('[BlenderApp] PathTraceRender init error:', e); }
+      await yieldToInput();
 
       try {
         if (!window.agent && this.engine && this.sceneManager) window.agent = await createAgent(this);
+        await yieldToInput();
         if (window.agent && this.commandRegistry) {
           await this._syncAgentToolsToRegistry(window.agent);
         }
+        await yieldToInput();
         if (window.agent && this.aiCopilot) {
           await installAgentOrchestrator(this.aiCopilot, {
             agent: window.agent,
@@ -751,12 +861,9 @@ class BlenderApp {
             maxSteps: 5,
             maxCatalogChars: 2600,
             compactCatalog: true,
-            approve: ({ tool, args }) => {
-              if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-                const preview = Array.isArray(args) && args.length ? JSON.stringify(args).slice(0, 120) : '';
-                return Boolean(window.confirm(`AI Copilot yêu cầu thực thi công cụ phá hủy "${tool}"${preview ? ` (${preview})` : ''}. Bạn có cho phép?`));
-              }
-              return false;
+            approve: ({ tool, args, signal }) => {
+              const preview = Array.isArray(args) && args.length ? JSON.stringify(args).slice(0, 120) : '';
+              return requestDecision(`AI Copilot · ${t('shell.destructive')} "${tool}" ${preview ? ` (${preview})` : ''}?`, { danger:true, signal });
             },
             onConfirmedDestructive: createConfirmedDestructiveHandler({
               sceneManager: this.sceneManager,
@@ -776,9 +883,16 @@ class BlenderApp {
         }
       } catch (e) { console.error('[BlenderApp] Agent initialization error:', e); }
 
+      if (!this.sceneManager || !this.engine || !this.inspector || !this.editMode ||
+          !this.codeEditor || !this.areaManager || !this.blenderProTools) {
+        throw new Error('Workspace initialization incomplete');
+      }
+      if (this.dockviewWorkspace?.isActive && this.inspector && !this.inspector._isPanelVisible?.()) {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
       this._advancedLoaded = true;
       return true;
-    })();
+    })().finally(() => { this._advancedPromise = null; });
     return this._advancedPromise;
   }
 
@@ -831,13 +945,11 @@ class BlenderApp {
     if (backdrop) backdrop.remove();
     backdrop = document.createElement('div');
     backdrop.id = 'wbs-info-dialog-backdrop';
-    backdrop.style.cssText = 'position:fixed;inset:0;z-index:100080;background:rgba(0,0,0,0.62);display:grid;place-items:center;padding:16px;';
     const card = document.createElement('div');
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-modal', 'true');
-    card.style.cssText = 'background:#1e2228;border:1px solid #3c424c;border-radius:8px;padding:18px 20px;width:460px;max-width:92vw;max-height:82vh;overflow:auto;color:#e6e9ef;font:13px/1.55 -apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,0.55);';
     const heading = document.createElement('div');
-    heading.style.cssText = 'display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;margin-bottom:10px;color:#fff;';
+    heading.style.cssText = 'display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;margin-bottom:10px;';
     if (logoSrc) {
       const img = document.createElement('img');
       img.src = logoSrc;
@@ -850,16 +962,19 @@ class BlenderApp {
     const titleSpan = document.createElement('span');
     titleSpan.textContent = title;
     heading.appendChild(titleSpan);
-    const pre = document.createElement('div');
-    pre.style.cssText = 'white-space:pre-wrap;color:#c9d1d9;margin-bottom:14px;';
+    const pre = document.createElement('pre');
     pre.textContent = bodyText;
     const footer = document.createElement('div');
     footer.style.cssText = 'display:flex;justify-content:flex-end;';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.textContent = 'Close';
-    closeBtn.style.cssText = 'padding:5px 14px;border-radius:4px;border:1px solid #4c5564;background:#2c323b;color:#fff;cursor:pointer;';
-    const close = () => backdrop.remove();
+    const previous = document.activeElement;
+    keepTabInside(backdrop);
+    const close = () => {
+      backdrop.remove();
+      if (previous?.isConnected) previous.focus({preventScroll:true});
+    };
     closeBtn.addEventListener('click', close);
     backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
     backdrop.addEventListener('keydown', (ev) => {
@@ -938,6 +1053,25 @@ class BlenderApp {
     if (notice) panel?.notice(notice, noticeTone);
   }
 
+  async ensureShaderEditor() {
+    if (this.shaderEditor) {
+      this.shaderEditor.syncFromSelection();
+      return this.shaderEditor;
+    }
+    const { ShaderNodeEditorUI } = await import('./ui/shader-node-editor.js');
+    // An area may have been mounted or restored while the chunk was loading.
+    if (!this.shaderEditor) {
+      const host = document.querySelector('[data-mounted-editor="shader-editor"]')
+        || document.getElementById('dock-shader-editor');
+      if (!host) throw new Error('Shader editor container missing');
+      this.shaderEditor = new ShaderNodeEditorUI(host, {
+        sceneManager: this.sceneManager, engine: this.engine,
+      });
+      window.shaderEditor = this.shaderEditor;
+    }
+    return this.shaderEditor;
+  }
+
   async _ensureCloudPanel() {
     if (this.cloudPanel) return this.cloudPanel;
     if (!this._cloudPanelPromise) {
@@ -979,7 +1113,7 @@ class BlenderApp {
   async _ensureShareDialog() {
     if (!this.shareDialog) {
       const { ShareDialog } = await import('./ui/share-dialog.js');
-      this.shareDialog = new ShareDialog(this);
+      this.shareDialog ??= new ShareDialog(this);
       window.shareDialog = this.shareDialog;
     }
     return this.shareDialog;
@@ -1010,9 +1144,12 @@ class BlenderApp {
   }
 
   _buildPaletteCommands() {
+    const fmt = (combo) => formatKeyComboForPlatform(combo);
     return [
-      { id: 'cmd.preferences', labelEn: 'Open Preferences & Habits', labelVi: 'Mở Cài đặt & Thói quen cá nhân', category: 'Studio', shortcut: 'Ctrl+,', run: () => this.openPreferences('appearance') },
-      { id: 'cmd.undoHistory', labelEn: 'Open Undo History', labelVi: 'Mở Lịch sử Hoàn tác (Undo History)', category: 'Studio', shortcut: 'Ctrl+Alt+Z', run: () => this.openHistoryPanel() },
+      { id: 'cmd.newProject', labelEn: 'New Project', labelVi: 'Tạo dự án mới', category: 'File', shortcut: fmt(this.userPreferences?.getEffectiveKeybinding?.('newProject') || ''), run: () => this.startNewProject() },
+      { id: 'cmd.openProject', labelEn: 'Open Project (.blend.json / .wbs)', labelVi: 'Mở dự án (.blend.json / .wbs)', category: 'File', shortcut: fmt(this.userPreferences?.getEffectiveKeybinding?.('openProject') || 'Ctrl+O'), run: () => this.openProjectFilePicker() },
+      { id: 'cmd.preferences', labelEn: 'Open Preferences & Habits', labelVi: 'Mở Cài đặt & Thói quen cá nhân', category: 'Studio', shortcut: fmt('Ctrl+,'), run: () => this.openPreferences('appearance') },
+      { id: 'cmd.undoHistory', labelEn: 'Open Undo History', labelVi: 'Mở Lịch sử Hoàn tác (Undo History)', category: 'Studio', shortcut: fmt('Ctrl+Alt+Z'), run: () => this.openHistoryPanel() },
       { id: 'cmd.focus', labelEn: 'Focus Selected Object', labelVi: 'Canh khung vật thể đang chọn', category: 'Viewport', shortcut: 'F', run: () => this.engine?.focusSelection?.() },
       { id: 'cmd.addCube', labelEn: 'Add Mesh: Cube', labelVi: 'Thêm khối: Lập phương (Cube)', category: 'Add', run: () => studio.addCube({ y: 1 }) },
       { id: 'cmd.addSphere', labelEn: 'Add Mesh: UV Sphere', labelVi: 'Thêm khối: Hình cầu (Sphere)', category: 'Add', run: () => studio.addSphere({ y: 1 }) },
@@ -1021,6 +1158,8 @@ class BlenderApp {
         const cur = this.userPreferences.get('sidebarSide') || 'right';
         this.userPreferences.update({ sidebarSide: cur === 'left' ? 'right' : 'left' });
       } },
+      { id: 'cmd.outliner', labelEn: 'Open Outliner', labelVi: 'Mở cây cảnh', category: 'Layout', run: () => this._openSidebar('outliner') },
+      { id: 'cmd.inspector', labelEn: 'Open Inspector', labelVi: 'Mở thuộc tính', category: 'Layout', run: () => this._openSidebar('inspector') },
       { id: 'cmd.toggleSidebar', labelEn: 'Toggle N-Panel Sidebar', labelVi: 'Ẩn / Hiện bảng Sidebar', category: 'Layout', shortcut: 'N', run: () => this.modelingSuite?.toggleNPanel?.() },
       { id: 'cmd.toggleDock', labelEn: 'Toggle Bottom Dock', labelVi: 'Ẩn / Hiện thanh Dock dưới', category: 'Layout', shortcut: 'Ctrl+\\', run: () => this.blenderProTools?.toggleBottomDock?.() },
       { id: 'cmd.toggleInspectorMode', labelEn: 'Toggle Inspector Simple / Pro', labelVi: 'Chuyển Inspector Cơ bản / Chuyên sâu', category: 'Inspector', run: () => {
@@ -1169,23 +1308,23 @@ class BlenderApp {
 
   async openPreferences(tab = 'appearance') {
     const dlg = await this._ensurePreferencesDialog();
-    dlg.open(tab);
+    return dlg.open(tab);
   }
 
   async openCommandPalette() {
     const cp = await this._ensureCommandPalette();
-    cp.openPalette();
+    return cp.openPalette();
   }
 
   async openQuickFavorites() {
     const cp = await this._ensureCommandPalette();
-    cp.openQuickFavorites();
+    return cp.openQuickFavorites();
   }
 
   async _ensureVideoRenderManager() {
     if (!this.videoRenderManager) {
       const { VideoRenderManager } = await import('./ui/video-render-dialog.js');
-      this.videoRenderManager = new VideoRenderManager(this);
+      this.videoRenderManager ??= new VideoRenderManager(this);
       window.videoRenderManager = this.videoRenderManager;
     }
     return this.videoRenderManager;
@@ -1196,17 +1335,102 @@ class BlenderApp {
     return mgr.openDialog(overrides);
   }
 
+  async _warmGeometry() {
+    if (this._geometryWarmPromise) return this._geometryWarmPromise;
+    this._geometryWarmPromise = (async () => {
+      for (const load of [
+        () => import('./core/geometry/manifold-adapter.js').then(m => m.initManifold()),
+        () => import('./core/geometry/opensubdiv-adapter.js').then(m => m.initOpenSubdiv()),
+        () => import('./core/geometry/meshopt-adapter.js').then(m => m.initMeshopt()),
+        () => import('./core/geometry/xatlas-adapter.js').then(m => m.initXatlas()),
+      ]) {
+        if (globalThis.requestIdleCallback) await new Promise(resolve => requestIdleCallback(resolve, { timeout: 250 }));
+        else await yieldToInput();
+        try { await load(); } catch (err) { console.warn('Geometry warmup skipped', err); }
+      }
+    })();
+    return this._geometryWarmPromise;
+  }
+
+  _saveProject(packaged = false) {
+    return this.projectSession.save(() => packaged
+      ? this.exporter.exportProjectPackage()
+      : this.exporter.exportProjectJSON()
+    ).then(saved => {
+      if (saved && this.cloudPanel?.currentProjectId && this.projectSession.dirty) {
+        this.notify(getLang() === 'vi' ? 'Đã tải bản cục bộ. Thay đổi chưa lưu lên Cloud.' :
+          'Local copy downloaded. Changes are still unsaved in Cloud.', 'warning');
+      }
+      return saved;
+    }).catch(err => this._showInfoDialog(getLang() === 'vi' ? 'Không thể lưu dự án' : 'Cannot save project', err.message));
+  }
+
   _bindMenus() {
+    const header = document.querySelector('.blender-header');
+    if (header && typeof ResizeObserver !== 'undefined') {
+      // --b-header-actual-height is only referenced under @media (max-width: 900px);
+      // avoid writing a :root CSS variable on desktop Frame #1 (invalidates 500+ elements).
+      const mobileMq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 860px)') : null;
+      let lastHeaderHeight = '';
+      let headerRafId = 0;
+      const syncHeaderHeight = (rawHeight) => {
+        if (mobileMq && !mobileMq.matches) return;
+        const next = Math.round(rawHeight ?? header.offsetHeight) + 'px';
+        if (next === lastHeaderHeight) return;
+        lastHeaderHeight = next;
+        document.documentElement.style.setProperty('--b-header-actual-height', next);
+      };
+      new ResizeObserver(([entry]) => {
+        const h = entry.borderBoxSize?.[0]?.blockSize ?? header.offsetHeight;
+        if (headerRafId) return;
+        headerRafId = requestAnimationFrame(() => {
+          headerRafId = 0;
+          syncHeaderHeight(h);
+        });
+      }).observe(header);
+      mobileMq?.addEventListener?.('change', () => {
+        if (mobileMq.matches) syncHeaderHeight(header.offsetHeight);
+      });
+    }
     // Menu Dropdown toggle
     document.querySelectorAll('.menu-item').forEach(item => {
       const btn = item.querySelector('.menu-btn');
-      btn.addEventListener('click', (e) => {
+      const toggle = () => {
+        const open = document.querySelector('.menu-item.open');
+        open?.classList.remove('open');
+        if (open !== item) item.classList.add('open');
+      };
+      // Desktop menus open on press. Touch, keyboard and programmatic
+      // activation still use click, so scrolling over a button is safe.
+      bindMenuKeys(item,btn,toggle);
+      let pressed = false;
+      btn.addEventListener('pointerdown', e => {
+        pressed = e.pointerType === 'mouse' && e.button === 0 && !e.ctrlKey;
+        if (pressed) toggle();
+      });
+      btn.addEventListener('pointercancel', () => {
+        if (pressed) item.classList.remove('open');
+        pressed = false;
+      });
+      btn.addEventListener('click', e => {
         e.stopPropagation();
-        const isOpen = item.classList.contains('open');
-        document.querySelectorAll('.menu-item').forEach(m => m.classList.remove('open'));
-        if (!isOpen) item.classList.add('open');
+        if (!pressed || !e.detail) toggle();
+        pressed = false;
       });
     });
+
+    // Dismiss open top menus on capture-phase pointerdown outside the menu so the click
+    // never passes through to the 3D canvas and accidentally deselects the active object.
+    document.addEventListener('pointerdown', (e) => {
+      const openMenus = document.querySelectorAll('.menu-item.open');
+      if (!openMenus.length) return;
+      if (e.target.closest('.menu-item')) return;
+      openMenus.forEach((m) => m.classList.remove('open'));
+      if (e.target.closest('#viewport-canvas-host')) {
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    }, { capture: true });
 
     document.addEventListener('click', (e) => {
       // Clicking a submenu parent (Import/Export) must keep the menu open so
@@ -1239,43 +1463,48 @@ class BlenderApp {
     document.addEventListener('click', (e) => {
       if (e.detail <= 0) return;
       if (e.target.closest('input, select, textarea, [contenteditable], .cm-editor, .CodeMirror')) return;
-      if (e.target.closest('.ss-backdrop, .cp-backdrop, .modal-backdrop, dialog, [role="dialog"]')) return;
-      const inPanel = e.target.closest('.blender-header, .blender-sidebar, #sidebar-right, .outliner-panel, .inspector-panel, #outliner-container, #inspector-container, .dock-body, .blender-dock, #outliner-tree');
+      if (e.target.closest(MODAL_SELECTOR + ', .modal-backdrop, dialog, [role="dialog"]')) return;
+      const inPanel = e.target.closest('.blender-header, .blender-sidebar, #sidebar-right, .outliner-panel, .inspector-panel, #outliner-container, #inspector-container, .dock-body, .blender-dock, #outliner-tree, .dv-tabs-and-actions-container, .dv-studio-header-actions');
       if (!inPanel) return;
       const ctrl = e.target.closest('button, a, summary, [role="button"]');
-      if (!ctrl || ctrl.matches('.top-menu-btn, [aria-haspopup="true"]')) return;
+      if (!ctrl || ctrl.matches('.menu-btn, .top-menu-btn, [aria-haspopup], #btn-open-preferences, #btn-cmd-palette')) return;
       queueMicrotask(() => returnFocusToCanvas(ctrl));
     }, { capture: true });
 
-    // File Actions
-    document.getElementById('btn-file-new')?.addEventListener('click', () => {
-      if (confirm('Create a new project? Unsaved changes will be cleared.')) {
+    // File Actions (shared helpers reused by File menu, Ctrl+O shortcut & Command Palette)
+    this.startNewProject = async () => {
+      if (await this.projectSession.openOptions().beforeReplace()) {
         studio.clearScene();
         this._createDefaultScene();
+        this.projectSession.replaced();
       }
-    });
+    };
+    this.openProjectFilePicker = () => {
+      const input = document.getElementById('file-input-project');
+      input?.click();
+    };
+    document.getElementById('btn-file-new')?.addEventListener('click', () => this.startNewProject());
 
     const fileInput = document.getElementById('file-input-project');
-    document.getElementById('btn-file-open')?.addEventListener('click', () => {
-      fileInput.click();
-    });
+    document.getElementById('btn-file-open')?.addEventListener('click', () => this.openProjectFilePicker());
 
-    fileInput?.addEventListener('change', (e) => {
+    fileInput?.addEventListener('change', async (e) => {
       const file = e.target.files[0];
-      if (file) {
-        this.exporter.importProjectJSON(file);
-      }
       fileInput.value = '';
+      if (!file) return;
+      try {
+        await this.exporter.importProjectJSON(file, this.projectSession.openOptions());
+      } catch (err) {
+        this._showInfoDialog(getLang() === 'vi' ? 'Không thể mở dự án' : 'Cannot open project', err.message);
+      }
     });
 
     document.getElementById('btn-file-save')?.addEventListener('click', () => {
-      this.exporter.exportProjectJSON();
+      this._saveProject();
     });
 
     document.getElementById('btn-file-save-wbs')?.addEventListener('click', () => {
-      this.exporter.exportProjectPackage().catch((err) => {
-        console.error('[Save .wbs Error]', err);
-      });
+      this._saveProject(true);
     });
 
     document.getElementById('btn-file-share')?.addEventListener('click', async () => {
@@ -1510,12 +1739,22 @@ class BlenderApp {
 
     const openPrefs = () => {
       document.querySelectorAll('.menu-item.open').forEach((m) => m.classList.remove('open'));
-      this.openPreferences('appearance').catch((err) => console.error('[Preferences] Failed to open:', err));
+      this.openPreferences('appearance').catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     };
     document.getElementById('btn-open-preferences')?.addEventListener('click', openPrefs);
     document.getElementById('btn-help-preferences')?.addEventListener('click', openPrefs);
+    document.getElementById('btn-window-outliner')?.addEventListener('click', () => this._openSidebar('outliner'));
+    document.getElementById('btn-window-inspector')?.addEventListener('click', () => this._openSidebar('inspector'));
+    document.getElementById('btn-window-toggle-dock')?.addEventListener('click', () => this.blenderProTools?.toggleBottomDock?.());
+    document.getElementById('btn-window-reset-layout')?.addEventListener('click', () => {
+      if (this.dockviewWorkspace?.isActive) this.dockviewWorkspace.resetLayout();
+      else {
+        this.blenderProTools?.toggleBottomDock?.(false);
+        this.areaManager?.restoreSingleViewport?.();
+      }
+    });
     document.getElementById('btn-cmd-palette')?.addEventListener('click', () => {
-      this.openCommandPalette().catch((err) => console.error('[CommandPalette] Failed to open:', err));
+      this.openCommandPalette().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     });
 
     const drawerSidebarBtn = document.getElementById('btn-drawer-sidebar');
@@ -1530,6 +1769,9 @@ class BlenderApp {
     });
     drawerDockBtn?.addEventListener('click', () => {
       const next = !document.body.classList.contains('mobile-dock-open');
+      if (next && document.body.classList.contains('app-no-bottom-dock')) {
+        this.blenderProTools?.toggleBottomDock?.(false);
+      }
       document.body.classList.toggle('mobile-dock-open', next);
       if (next) document.body.classList.remove('mobile-sidebar-open');
       drawerDockBtn.classList.toggle('active', next);
@@ -1538,13 +1780,13 @@ class BlenderApp {
     });
 
     window.addEventListener('hunger:open-preferences', (ev) => {
-      this.openPreferences(ev?.detail?.tab || 'appearance').catch(() => {});
+      this.openPreferences(ev?.detail?.tab || 'appearance').catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     });
     window.addEventListener('hunger:open-command-palette', () => {
-      this.openCommandPalette().catch(() => {});
+      this.openCommandPalette().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     });
     window.addEventListener('hunger:open-quick-favorites', () => {
-      this.openQuickFavorites().catch(() => {});
+      this.openQuickFavorites().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     });
 
     // Add -> Foliage / GPU Scatter quick launcher
@@ -1790,7 +2032,7 @@ class BlenderApp {
     });
 
     // Update Viewport Selection Info tag and mode selector options
-    this.sceneManager.on('selectionChanged', ({ active }) => {
+    const syncSelectionInfo = (active) => {
       const tag = document.getElementById('vp-selection-info');
       if (tag) {
         if (active) {
@@ -1803,7 +2045,15 @@ class BlenderApp {
         }
       }
       syncViewportModeOptions(active, this.sceneManager, this.rigSystem);
+    };
+    this.sceneManager.on('selectionChanged', ({ active }) => syncSelectionInfo(active));
+    window.addEventListener('blender:objectRenamed', (ev) => {
+      const active = this.sceneManager.getActiveObject?.();
+      if (active && (!ev?.detail?.uuid || active.uuid === ev.detail.uuid)) {
+        syncSelectionInfo(active);
+      }
     });
+    syncSelectionInfo(this.sceneManager.getActiveObject?.() || null);
   }
 
   _setMeshWireframeState(obj, enabled) {
@@ -1946,7 +2196,9 @@ class BlenderApp {
     }
 
     const tabs = document.querySelectorAll('.dock-tab');
+    let pendingDockFrame;
     const activateTab = (tab) => {
+      cancelAnimationFrame(pendingDockFrame);
       tabs.forEach(t => {
         const isTarget = t === tab;
         t.classList.toggle('active', isTarget);
@@ -1987,38 +2239,33 @@ class BlenderApp {
       tab.addEventListener('click', () => {
         const paneId = activateTab(tab);
 
-        if (paneId === 'dock-timeline' && this.timelineUI) {
-          setTimeout(() => {
-            this.timelineUI._drawRuler();
-            this.timelineUI._updateTrackView();
-            this.timelineUI._updatePlayheadPosition();
-          }, 50);
+        if (paneId === 'dock-timeline' && this.timelineUI && !window.ResizeObserver) {
+          pendingDockFrame = requestAnimationFrame(() => {
+            if (tab.classList.contains('active')) this.timelineUI._updateTrackView();
+          });
         } else if (paneId === 'dock-graph-editor' && this.graphEditor) {
           const dock = document.getElementById('bottom-dock');
           const dockH = dock ? dock.getBoundingClientRect().height : 0;
           if (dock && dockH < 280) {
-            dock.style.height = `${Math.round(Math.min(window.innerHeight * 0.44, 300))}px`;
-            this.engine.onResize();
+            const targetH = Math.round(Math.min(window.innerHeight * 0.44, 300));
+            if (!this.dockviewWorkspace?.setBottomDockHeight?.(targetH)) {
+              dock.style.height = `${targetH}px`;
+              this.engine.onResize();
+            }
           }
-          setTimeout(() => {
-            this.graphEditor.resize();
-            this.graphEditor.render();
-          }, 40);
+          this.graphEditor.onShow();
         } else if (paneId === 'dock-uv-editor' && this.uvEditor) {
           const dock = document.getElementById('bottom-dock');
           const dockH = dock ? dock.getBoundingClientRect().height : 0;
           if (dock && dockH < 320) {
-            dock.style.height = `${Math.round(Math.min(window.innerHeight * 0.48, 380))}px`;
-            this.engine.onResize();
+            const targetH = Math.round(Math.min(window.innerHeight * 0.48, 380));
+            if (!this.dockviewWorkspace?.setBottomDockHeight?.(targetH)) {
+              dock.style.height = `${targetH}px`;
+              this.engine.onResize();
+            }
           }
-          setTimeout(() => {
-            this.uvEditor._updateCanvasSize?.();
-            this.uvEditor.render();
-          }, 40);
-        } else if (paneId === 'dock-shader-editor' && this.shaderEditor) {
-          setTimeout(() => {
-            this.shaderEditor.syncFromSelection();
-          }, 30);
+        } else if (paneId === 'dock-shader-editor') {
+          this.ensureShaderEditor().catch(err => console.error('[ShaderEditor] Open failed:', err));
         } else if (paneId === 'dock-asset-browser' && this.assetBrowser) {
           if (typeof this.assetBrowser.activate === 'function') {
             this.assetBrowser.activate();
@@ -2026,18 +2273,26 @@ class BlenderApp {
             this.assetBrowser.render();
           }
         } else if (paneId === 'dock-physics' && this.physicsPanel) {
-          this.simulationManager?.ensureInit?.().then(() => this.physicsPanel?.refresh?.()).catch(() => {});
-          setTimeout(() => this.physicsPanel.refresh(), 30);
+          const refresh = () => {
+            if (tab.classList.contains('active')) this.physicsPanel.refresh();
+          };
+          pendingDockFrame = requestAnimationFrame(refresh);
+          if (!this.simulationManager.ready) {
+            this.simulationManager.ensureInit().then(() => {
+              if (tab.classList.contains('active')) this.physicsPanel.refreshStatus();
+            }).catch(error => console.warn('[Physics] Initialization failed', error));
+          }
         } else if (paneId === 'dock-mocap' && this.mocapUI) {
           const dock = document.getElementById('bottom-dock');
-          const dockH = dock ? dock.getBoundingClientRect().height : 0;
-          if (dock && dockH < 420) {
-            dock.style.height = `${Math.round(Math.min(window.innerHeight * 0.62, 560))}px`;
-            this.engine.onResize();
+          if (this.currentWorkspace !== 'motion' && dock && dock.getBoundingClientRect().height < 420) {
+            const targetH = Math.round(Math.min(window.innerHeight * 0.62, 560));
+            if (!this.dockviewWorkspace?.setBottomDockHeight?.(targetH)) {
+              dock.style.height = `${targetH}px`;
+              this.engine.onResize();
+            }
           }
-          setTimeout(() => {
-            this.mocapUI.onShow();
-          }, 60);
+          // Video ResizeObserver follows later size changes.
+          this.mocapUI.onShow();
         }
       });
     });
@@ -2060,10 +2315,10 @@ class BlenderApp {
       }
 
       const updateTabNavState = () => {
-        const overflow = dockTabsEl.scrollWidth > dockTabsEl.clientWidth + 2;
-        navWrap.classList.toggle('has-overflow', overflow);
-        if (prevBtn) prevBtn.disabled = dockTabsEl.scrollLeft <= 1;
-        if (nextBtn) nextBtn.disabled = dockTabsEl.scrollLeft + dockTabsEl.clientWidth >= dockTabsEl.scrollWidth - 2;
+        const { scrollWidth, clientWidth, scrollLeft } = dockTabsEl;
+        navWrap.classList.toggle('has-overflow', scrollWidth > clientWidth + 2);
+        if (prevBtn) prevBtn.disabled = scrollLeft <= 1;
+        if (nextBtn) nextBtn.disabled = scrollLeft + clientWidth >= scrollWidth - 2;
       };
 
       const closeOverflowMenu = () => {
@@ -2074,6 +2329,7 @@ class BlenderApp {
       const renderOverflowMenu = () => {
         overflowMenu.innerHTML = '';
         tabs.forEach((tab) => {
+          if (tab.hidden || window.getComputedStyle(tab).display === 'none') return;
           const item = document.createElement('button');
           item.type = 'button';
           item.className = 'dock-overflow-item' + (tab.classList.contains('active') ? ' active' : '');
@@ -2130,45 +2386,86 @@ class BlenderApp {
         updateTabNavState();
       });
       if (window.ResizeObserver) {
-        new ResizeObserver(updateTabNavState).observe(dockTabsEl);
+        let tabNavRaf = 0;
+        new ResizeObserver(() => {
+          if (tabNavRaf) return;
+          tabNavRaf = requestAnimationFrame(() => {
+            tabNavRaf = 0;
+            updateTabNavState();
+          });
+        }).observe(dockTabsEl);
+      } else {
+        requestAnimationFrame(updateTabNavState);
       }
-      requestAnimationFrame(updateTabNavState);
     }
   }
 
   // =========================================================================
   // WORKSPACE SWITCHER (Clean Motion Workspace + Advanced DCC Toggle)
   // =========================================================================
+  _openSidebar(id) {
+    if (this.dockviewWorkspace?.isActive) return this.dockviewWorkspace.openSidebar(id);
+    const sidebar = document.getElementById('sidebar-right');
+    if (sidebar) sidebar.style.removeProperty('display');
+    if (window.matchMedia('(max-width: 860px)').matches && !document.body.classList.contains('mobile-sidebar-open')) {
+      document.getElementById('btn-drawer-sidebar')?.click();
+    }
+    const el = document.getElementById(id + '-panel');
+    return Boolean(el?.offsetWidth && el.offsetHeight);
+  }
+
   async setWorkspace(ws) {
+    this.editMode?.cancelPendingEntry?.();
+    const request = ++this._workspaceRequest;
     const targetWs = String(ws || 'layout').toLowerCase();
     const tabs = document.querySelectorAll('.workspace-tab');
     const bottomDock = document.getElementById('bottom-dock');
 
     if (targetWs === 'motion') {
+      if (this.editMode?.isActive) this.editMode.exit();
+      if (window.sculptMode?.isActive) window.sculptMode.exit();
       document.body.classList.add('workspace-motion');
+      this.areaManager?.setMotionMode(true);
+      this.dockviewWorkspace?.setMotionMode?.(true);
       this.currentWorkspace = 'motion';
       tabs.forEach((t) => t.classList.toggle('active', t.dataset.workspace === 'motion'));
       if (this.blenderProTools?.isBottomDockHidden?.()) {
         this.blenderProTools.toggleBottomDock(false);
       }
-      if (bottomDock) {
-        bottomDock.style.height = `${Math.round(Math.min(window.innerHeight * 0.56, 480))}px`;
-      }
+      sizeMotionDock();
       document.querySelector('.dock-tab[data-pane="dock-mocap"]')?.click();
-      this.mocapUI?.onShow?.();
       telemetry.setWorkspace('motion');
       this.engine?.onResize?.();
       return;
     }
 
     // Leaving Motion mode (Advanced / Layout / Modeling / Scripting / AI / Viewport)
-    const wasMotion = document.body.classList.contains('workspace-motion');
-    document.body.classList.remove('workspace-motion');
-    if (wasMotion || !this._advancedLoaded) {
-      await this._ensureAdvancedSubsystems();
+    // Keep the current layout intact until the requested workspace can commit.
+    if (!this._advancedLoaded) {
+      try {
+        await this._ensureAdvancedSubsystems();
+      } catch (error) {
+        if (request === this._workspaceRequest) {
+          console.warn('[Workspace] Load failed', error);
+          this.notify(getLang() === 'vi' ? 'Không tải được không gian làm việc. Hãy thử lại.' : 'Workspace failed to load. Please try again.', 'error');
+        }
+        return false;
+      }
+      if (request !== this._workspaceRequest) return false;
     }
+    if (targetWs === 'ai' && !this.aiCopilot) {
+      this.notify(t('shell.failed'), 'error');
+      return false;
+    }
+    document.body.classList.remove('workspace-motion');
+    this.dockviewWorkspace?.setMotionMode?.(false);
+    this.areaManager?.setMotionMode(false);
 
     const effectiveWs = targetWs === 'advanced' ? 'layout' : targetWs;
+    if (effectiveWs !== 'modeling') {
+      if (this.editMode?.isActive) this.editMode.exit();
+      if (window.sculptMode?.isActive) window.sculptMode.exit();
+    }
     this.currentWorkspace = effectiveWs;
     tabs.forEach((t) => t.classList.toggle('active', t.dataset.workspace === effectiveWs));
     telemetry.setWorkspace(targetWs === 'advanced' ? 'advanced' : effectiveWs);
@@ -2202,6 +2499,8 @@ class BlenderApp {
         }
       }
       if (targetMesh && this.editMode) {
+        const pending = this.editMode.prepareEntry?.(targetMesh);
+        if (pending && !(await pending)) return false;
         this.editMode.enter(targetMesh);
       } else {
         console.warn('[Workspace] Modeling requires a mesh in the scene.');
@@ -2216,11 +2515,9 @@ class BlenderApp {
     this.engine?.onResize?.();
   }
 
-  _promptSaveCustomWorkspace() {
+  async _promptSaveCustomWorkspace() {
     const suggested = `Custom ${(this.userPreferences?.get('savedWorkspaces')?.length || 0) + 1}`;
-    const rawName = (typeof window !== 'undefined' && typeof window.prompt === 'function')
-      ? window.prompt('Custom workspace name:', suggested)
-      : suggested;
+    const rawName = await requestDecision(t('shell.workspace'), { initial:suggested });
     if (!rawName || !rawName.trim()) return null;
     const activeDockTab = document.querySelector('.dock-tab.active');
     const saved = this.userPreferences.saveCustomWorkspace({
@@ -2229,7 +2526,8 @@ class BlenderApp {
       dockHidden: Boolean(this.blenderProTools?.isBottomDockHidden?.()),
       activeDockPane: activeDockTab?.dataset?.pane || 'dock-scripting',
       sidebarSide: this.userPreferences.get('sidebarSide') || 'right',
-      panelRatios: { ...(this.userPreferences.get('panelRatios') || { sidebarVw: 23, dockDvh: 25 }) },
+      panelRatios: { ...(this.userPreferences.get('panelRatios') || { sidebarVw: 21, dockDvh: 21 }) },
+      dockviewLayout: this.dockviewWorkspace?.exportLayout?.() || null,
       areaTree: this.areaManager?.exportLayout?.() || null,
     });
     this._renderCustomWorkspaces();
@@ -2238,11 +2536,17 @@ class BlenderApp {
 
   async _applyCustomWorkspace(ws) {
     if (!ws) return;
+    const switching = this.setWorkspace(ws.baseWorkspace || 'layout');
+    const request = this._workspaceRequest;
+    if (await switching === false) return;
+    if (request !== this._workspaceRequest) return;
     this.userPreferences.update({
       sidebarSide: ws.sidebarSide === 'left' ? 'left' : 'right',
-      panelRatios: ws.panelRatios || { sidebarVw: 23, dockDvh: 25 },
+      panelRatios: ws.panelRatios || { sidebarVw: 21, dockDvh: 21 },
     });
-    await this.setWorkspace(ws.baseWorkspace || 'layout');
+    if (ws.dockviewLayout && this.dockviewWorkspace?.importLayout) {
+      this.dockviewWorkspace.importLayout(ws.dockviewLayout);
+    }
     if (typeof ws.dockHidden === 'boolean') {
       this.blenderProTools?.toggleBottomDock?.(ws.dockHidden);
     }
@@ -2269,10 +2573,10 @@ class BlenderApp {
       btn.dataset.customWsId = ws.id;
       btn.textContent = ws.name;
       btn.title = `${ws.name} (Click to load · Right-click to remove)`;
-      btn.addEventListener('click', () => this._applyCustomWorkspace(ws));
-      btn.addEventListener('contextmenu', (e) => {
+      btn.addEventListener('click', () => this._applyCustomWorkspace(ws).catch(err => this.notify(err.message, 'error')));
+      btn.addEventListener('contextmenu', async (e) => {
         e.preventDefault();
-        if (confirm(`Delete custom workspace "${ws.name}"?`)) {
+        if (await requestDecision(`${t('shell.remove')} "${ws.name}"?`, {danger:true})) {
           this.userPreferences.deleteCustomWorkspace(ws.id);
           this._renderCustomWorkspaces();
         }
@@ -2286,8 +2590,9 @@ class BlenderApp {
     tabs.forEach((tab) => {
       tab.addEventListener('click', () => {
         const ws = tab.dataset.workspace;
-        document.querySelectorAll('.custom-workspace-tab').forEach((el) => el.classList.remove('active'));
-        this.setWorkspace(ws);
+        this.setWorkspace(ws).then(ok => {
+          if (ok !== false) document.querySelectorAll('.custom-workspace-tab').forEach(el => el.classList.remove('active'));
+        }).catch(err => this.notify(err.message, 'error'));
       });
     });
     document.getElementById('btn-save-custom-workspace')?.addEventListener('click', () => {
@@ -2306,6 +2611,7 @@ class BlenderApp {
     let isDraggingDock = false;
 
     resizerDock?.addEventListener('mousedown', () => {
+      if (this.dockviewWorkspace?.isActive) return;
       isDraggingDock = true;
       resizerDock.classList.add('resizing');
       document.body.style.cursor = 'row-resize';
@@ -2317,6 +2623,7 @@ class BlenderApp {
     let isDraggingSidebar = false;
 
     resizerSidebar?.addEventListener('mousedown', () => {
+      if (this.dockviewWorkspace?.isActive) return;
       isDraggingSidebar = true;
       resizerSidebar.classList.add('resizing');
       document.body.style.cursor = 'col-resize';
@@ -2328,13 +2635,19 @@ class BlenderApp {
     let isDraggingInspector = false;
 
     resizerInspector?.addEventListener('mousedown', (e) => {
+      if (this.dockviewWorkspace?.isActive) return;
       e.preventDefault();
       isDraggingInspector = true;
       resizerInspector.classList.add('resizing');
       document.body.style.cursor = 'row-resize';
     });
 
-    window.addEventListener('mousemove', (e) => {
+    let moveFrame = null;
+    let lastMove;
+    const applyMove = () => {
+      moveFrame = null;
+      const e = lastMove;
+      lastMove = null;
       if (isDraggingDock && bottomDock) {
         const newHeight = window.innerHeight - e.clientY;
         const minH = 148;
@@ -2343,18 +2656,18 @@ class BlenderApp {
           const dvh = Math.max(14, Math.min(65, (newHeight / Math.max(1, window.innerHeight)) * 100));
           document.documentElement.style.setProperty('--user-dock-vh', `${dvh.toFixed(2)}dvh`);
           bottomDock.style.height = '';
-          this.engine.onResize();
+          if (!this.engine.resizeObserver) this.engine.onResize();
         }
       }
       if (isDraggingSidebar && sidebarRight) {
         const isLeft = document.body.dataset.sidebarSide === 'left';
-        const toolbarW = document.querySelector('.blender-toolbar')?.getBoundingClientRect?.().width || 44;
+        const toolbarW = isLeft ? (document.querySelector('.blender-toolbar')?.getBoundingClientRect?.().width || 44) : 0;
         const newWidth = isLeft ? (e.clientX - toolbarW) : (window.innerWidth - e.clientX);
         if (newWidth >= 240 && newWidth <= 520) {
           const vw = Math.max(14, Math.min(42, (newWidth / Math.max(1, window.innerWidth)) * 100));
           document.documentElement.style.setProperty('--user-sidebar-vw', `${vw.toFixed(2)}vw`);
           sidebarRight.style.width = '';
-          this.engine.onResize();
+          if (!this.engine.resizeObserver) this.engine.onResize();
         }
       }
       if (isDraggingInspector && outlinerPanel && sidebarRight) {
@@ -2363,10 +2676,19 @@ class BlenderApp {
         const newOutlinerH = Math.max(100, Math.min(maxH, e.clientY - sbRect.top));
         outlinerPanel.style.height = `${newOutlinerH}px`;
       }
-    });
+    };
 
-    window.addEventListener('mouseup', () => {
+    window.addEventListener('mousemove', e => {
+      if (!isDraggingDock && !isDraggingSidebar && !isDraggingInspector) return;
+      lastMove = e;
+      if (moveFrame === null) moveFrame = requestAnimationFrame(applyMove);
+    });
+    const finish = () => {
       if (isDraggingDock || isDraggingSidebar || isDraggingInspector) {
+        if (moveFrame !== null) {
+          cancelAnimationFrame(moveFrame);
+          applyMove();
+        }
         const wasDockOrSidebar = isDraggingDock || isDraggingSidebar;
         isDraggingDock = false;
         isDraggingSidebar = false;
@@ -2386,9 +2708,10 @@ class BlenderApp {
             },
           });
         }
-        this.engine.onResize();
       }
-    });
+    };
+    window.addEventListener('mouseup', finish);
+    window.addEventListener('blur', finish);
   }
 
   // =========================================================================
@@ -2401,23 +2724,39 @@ class BlenderApp {
         return;
       }
 
-      // Dialogs own the keyboard completely (save included).
-      if (hasModalOverlay()) {
+      // Dialogs, IME composition, and already-handled events own the keyboard completely.
+      if (e.defaultPrevented || e.isComposing || hasModalOverlay()) {
         return;
       }
 
-      // Ctrl/Cmd + K: Command Palette (fuzzy search across all studio tools)
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        this.openCommandPalette().catch(() => {});
-        return;
-      }
+      const pressedCombo = keyEventToCombo(e);
+      const typing = isTextEntryTarget();
 
-      // Ctrl/Cmd + ,: User Preferences & Habits
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ',') {
-        e.preventDefault();
-        this.openPreferences('appearance').catch(() => {});
-        return;
+      // Rebindable global shortcuts (single-owner: if blenderProTools is active, capture phase
+      // already handled/swallowed them; here we cover Motion/early boot without ghost-firing old defaults).
+      if (!typing && pressedCombo) {
+        if (pressedCombo === userPreferences.getEffectiveKeybinding('commandPalette')) {
+          e.preventDefault();
+          this.openCommandPalette().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
+          return;
+        }
+        if (pressedCombo === userPreferences.getEffectiveKeybinding('preferences')) {
+          e.preventDefault();
+          this.openPreferences('appearance').catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
+          return;
+        }
+        const openKey = userPreferences.getEffectiveKeybinding('openProject');
+        if (openKey && pressedCombo === openKey) {
+          e.preventDefault();
+          this.openProjectFilePicker?.();
+          return;
+        }
+        const newKey = userPreferences.getEffectiveKeybinding('newProject');
+        if (newKey && pressedCombo === newKey) {
+          e.preventDefault();
+          this.startNewProject?.();
+          return;
+        }
       }
 
       // Ctrl/Cmd + Alt + Z: Open Unified Undo History panel
@@ -2428,9 +2767,9 @@ class BlenderApp {
       }
 
       // Ctrl/Cmd + S: save the project and refresh the local autosave.
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (this.exporter) this.exporter.exportProjectJSON();
+        if (this.exporter) this._saveProject();
         if (typeof this.saveAutosaveNow === 'function') {
           this.saveAutosaveNow().catch(() => {});
         }
@@ -2438,7 +2777,7 @@ class BlenderApp {
       }
 
       // Don't trigger shortcuts while typing in inputs, textareas, or editors.
-      if (isTextEntryTarget()) {
+      if (typing || (hasGraphFocus() && !e.ctrlKey && !e.metaKey)) {
         return;
       }
 
@@ -2552,10 +2891,10 @@ class BlenderApp {
           e.preventDefault();
         }
       }
-      // Q: Quick Favorites personal menu (when not typing or in modal)
-      else if (key === 'q' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      // Q: Quick Favorites personal menu (honor user custom keybinding; never ghost-fire if rebound)
+      else if (pressedCombo && pressedCombo === userPreferences.getEffectiveKeybinding('quickFavorites')) {
         e.preventDefault();
-        this.openQuickFavorites().catch(() => {});
+        this.openQuickFavorites().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
       }
       // Z: Cycle Viewport Shading Mode (plain only — never swallow Cmd/Ctrl+Z)
       else if (key === 'z' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
@@ -2611,12 +2950,16 @@ class BlenderApp {
   _startAutosave() {
     if (!this.exporter || !this.sceneManager) return;
     this._timelineRevision = 0;
+    this.projectSession = new ProjectSession(this);
+    this.exporter.userImportOptions = () => this.projectSession.openOptions();
     if (this.timelineEngine && typeof this.timelineEngine.on === 'function') {
       const bumpTimeline = () => { this._timelineRevision += 1; };
-      this.timelineEngine.on('tracksChanged', bumpTimeline);
-      this.timelineEngine.on('keyframeAdded', bumpTimeline);
-      this.timelineEngine.on('keyframeRemoved', bumpTimeline);
-      this.timelineEngine.on('clipAttached', bumpTimeline);
+      // Playback and seeking alone must never create an unsaved edit.
+      for (const event of ['tracksChanged', 'keyframeAdded', 'keyframeRemoved', 'clipAttached',
+        'actionsChanged', 'nlaChanged', 'driversChanged', 'fpsChanged', 'frameRangeChanged',
+        'loopToggled', 'interpolationChanged']) {
+        this.timelineEngine.on(event, bumpTimeline);
+      }
     }
 
     this._stopAutosave = startAutosave(() => {
@@ -2627,8 +2970,8 @@ class BlenderApp {
       }
     }, {
       intervalMs: 20000,
-      initialRevision: (this.sceneManager?.revision ?? 0) + (this._timelineRevision || 0),
-      getRevision: () => (this.sceneManager?.revision ?? 0) + (this._timelineRevision || 0),
+      initialRevision: this.projectSession.revision,
+      getRevision: () => this.projectSession.revision,
     });
 
     beginAutosaveSession()
@@ -2716,6 +3059,7 @@ class BlenderApp {
 
     restore.onclick = async () => {
       try {
+        const options = this.projectSession.openOptions(true);
         let jsonToLoad = null;
         if (selectEl && selectEl.selectedIndex > 0) {
           const chosen = await loadCheckpoint(selectEl.value);
@@ -2726,10 +3070,13 @@ class BlenderApp {
           jsonToLoad = hydrated?.json || draft.json;
         }
         const file = new File([jsonToLoad], 'autosave.blend.json', { type: 'application/json' });
-        await this.exporter.importProjectJSON(file);
+        const result = await this.exporter.importProjectJSON(file, options);
+        if (result?.cancelled) return;
+        if (!result?.success) throw new Error(getLang() === 'vi' ? 'Bản nháp không hợp lệ.' : 'Invalid draft.');
         await clearDraft();
       } catch (error) {
-        console.error('[Autosave] Restore failed:', error);
+        this._showInfoDialog(getLang() === 'vi' ? 'Không thể khôi phục bản nháp' : 'Could not restore draft', error.message);
+        return;
       }
       banner.remove();
     };
@@ -2751,6 +3098,9 @@ class BlenderApp {
   // =========================================================================
   _bindSceneStats() {
     const statObjects = document.getElementById('stat-objects');
+    // VN and EN do not group counts below a thousand. Avoid cold Intl
+    // initialization in the first animation frame for small scenes.
+    const formatCount = n => n < 1000 ? String(n) : n.toLocaleString();
     const statVerts = document.getElementById('stat-verts');
     const statFaces = document.getElementById('stat-faces');
     const statFps = document.getElementById('stat-fps');
@@ -2786,10 +3136,10 @@ class BlenderApp {
       });
 
       if (statObjects) statObjects.innerText = totalObjects;
-      if (statVerts) statVerts.innerText = totalVerts.toLocaleString();
-      if (statFaces) statFaces.innerText = Math.round(totalFaces).toLocaleString();
+      if (statVerts) statVerts.textContent = formatCount(totalVerts);
+      if (statFaces) statFaces.textContent = formatCount(Math.round(totalFaces));
       if (!this.budgetHud) this.budgetHud = new ViewportBudgetHUD(this);
-      this.budgetHud.refresh();
+      else this.budgetHud.refresh();
     };
 
     let statsRafId = 0;
@@ -2808,49 +3158,26 @@ class BlenderApp {
     window.addEventListener('blender:geometryChanged', queueStatsUpdate);
     window.addEventListener('blender:sceneUpdated', queueStatsUpdate);
 
-    // Initial stats
-    setTimeout(updateStats, 200);
+    // Coalesce initial objects with the first stats update.
+    queueStatsUpdate();
 
-    // Event-driven FPS & GPU Frame-Time readout coupled to active Engine renders (ignores on-demand idle pauses)
-    let activeIntervals = 0;
-    let activeDtSum = 0;
-    let activeMsSum = 0;
-    let lastReportTs = performance.now();
-    let lastRenderTs = 0;
-    if (statFps && !statFps.innerText) statFps.innerText = '60';
-    if (statMs && !statMs.innerText) statMs.innerText = '1.0ms';
-    if (this.engine && typeof this.engine.onAfterRender === 'function') {
-      this.engine.onAfterRender(() => {
-        const now = performance.now();
-        const renderMs = Math.max(0.1, Number(this.engine.lastRenderMs || 1.0));
-        if (lastRenderTs === 0 || now - lastRenderTs > 120) {
-          lastRenderTs = now;
-          if (statMs && now - lastReportTs >= 250) {
-            statMs.innerText = `${renderMs.toFixed(1)}ms`;
-            lastReportTs = now;
-          }
-          return;
-        }
-        const dt = now - lastRenderTs;
-        if (dt < 4) return;
-        lastRenderTs = now;
-        activeIntervals++;
-        activeDtSum += dt;
-        activeMsSum += renderMs;
-        if (now - lastReportTs >= 350 && activeIntervals >= 2) {
-          const cap = this.engine?.maxFPS > 0 ? this.engine.maxFPS : 60;
-          const avgDt = activeDtSum / activeIntervals;
-          const avgMs = activeMsSum / activeIntervals;
-          const fps = Math.min(cap, Math.max(1, Math.round(1000 / avgDt)));
-          if (statFps) statFps.innerText = String(fps);
-          if (statMs) statMs.innerText = `${avgMs.toFixed(1)}ms`;
-          activeIntervals = 0;
-          activeDtSum = 0;
-          activeMsSum = 0;
-          lastReportTs = now;
-        }
-      });
-    }
+    // Count intervals in a continuous render loop. A long frame during
+    // navigation is real work, while the first draw after idle has no rate.
+    let frames = 0, elapsed = 0;
+    this.engine?.onAfterRender?.(() => {
+      const dt = this.engine.frameIntervalMs;
+      if (!dt) {
+        frames = elapsed = 0;
+        return;
+      }
+      elapsed += dt;
+      frames++;
+      if (elapsed < 350) return;
+      const mean = elapsed / frames;
+      if (statFps) statFps.textContent = String(Math.round(1000 / mean));
+      if (statMs) statMs.textContent = mean.toFixed(1) + 'ms';
+      frames = elapsed = 0;
+    });
   }
 }
 

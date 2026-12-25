@@ -53,7 +53,8 @@ try {
   };
   for (const key of ['vite.config.js','package.json','assets/runtime-policy.mjs','assets/asset-ship-policy.json',
     'assets/library/studio-catalog.json','scripts/upload_assets_to_r2.mjs', ...Object.keys(policy.runtimeSha256)]) copy(key);
-  for (const name of ['rapier','three-bvh-csg','three-mesh-bvh']) copy('vendor/'+name+'/LICENSE');
+  const notices = ['dockview-core','rapier','three-bvh-csg','three-mesh-bvh'].map(name => 'vendor/'+name+'/LICENSE');
+  for (const notice of notices) copy(notice);
   fs.symlinkSync(path.resolve('node_modules'),path.join(fixture,'node_modules'),'dir');
   const unknown = ['models/unknown.mp4','models/unknown.glb','models/Michelle.glb','vendor/mediapipe/unknown.js'];
   for (const key of unknown) fs.writeFileSync(path.join(fixture,key),'fixture');
@@ -72,6 +73,9 @@ try {
   const cfg = (await import(pathToFileURL(path.join(fixture,'vite.config.js')))).default;
   const plugin = cfg.plugins.find(p=>p?.name==='ship-runtime-assets');
   await plugin.closeBundle();
+  for (const notice of notices) {
+    assert.deepEqual(fs.readFileSync(path.join(fixture, 'dist', notice)), fs.readFileSync(notice), notice);
+  }
   for (const key of [...Object.keys(policy.runtimeSha256), ...unknown]) {
     const expected = !unknown.includes(key);
     assert.equal(fs.existsSync(path.join(fixture,'dist',key)),expected,key);

@@ -43,7 +43,7 @@ function injectStyles() {
   style.id = 'studio-share-styles';
   style.textContent = `
     .ss-backdrop {
-      position: fixed; inset: 0; z-index: 10060; display: flex; align-items: center; justify-content: center;
+      position: fixed; inset: 0; z-index: var(--z-modal, 10050); display: flex; align-items: center; justify-content: center;
       background: rgba(0,0,0,.62); backdrop-filter: blur(3px); padding: 24px;
       font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #e6e6e6;
     }

@@ -38,7 +38,7 @@ import {
   extractVRMHumanoidRig,
   applyFaceWeightsToVRM,
   bakeVRMNormalizedToRawTrack,
-} from './vrm-adapter.js';
+} from './vrm-runtime.js';
 import { exportClipToBVH } from './bvh-exporter.js';
 import { exportClipToFBX } from './fbx-exporter.js';
 

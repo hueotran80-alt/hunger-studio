@@ -11,6 +11,24 @@ export const PATHTRACE_CAPS = Object.freeze({
   HERO_FRAME_MAX_SAMPLES: 32,
 });
 
+// Clone synchronously, then release the live geometry before any GPU or worker wait.
+function captureScene(engine, sceneManager, camera) {
+  engine.viewportGovernor?.prepareCapture?.(camera || engine.camera);
+  const savedLOD = engine.lodManager?.forceLOD0?.();
+  try {
+    return buildTracingScene({
+      scene: engine.scene,
+      rootContainer: sceneManager?.rootContainer,
+      lightsGroup: engine.lights?.group,
+      maxTriangles: PATHTRACE_CAPS.MAX_TRIANGLES,
+      bakeShaderGraphs: false,
+      preserveInstancing: true,
+    });
+  } finally {
+    engine.lodManager?.restoreLODs?.(savedLOD);
+  }
+}
+
 const VALID_TONEMAPS = new Set(['auto', 'agx', 'aces', 'neutral', 'linear', 'false_color']);
 
 function resolveTonemapOption(tonemap, renderer) {
@@ -243,14 +261,7 @@ export class PathTraceRenderManager {
       }
       const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH, tracer.device?.limits || null);
 
-      snapshot = buildTracingScene({
-        scene: engine.scene,
-        rootContainer: this.app.sceneManager?.rootContainer,
-        lightsGroup: engine.lights?.group,
-        maxTriangles: PATHTRACE_CAPS.MAX_TRIANGLES,
-        bakeShaderGraphs: false,
-        preserveInstancing: true,
-      });
+      snapshot = captureScene(engine, this.app.sceneManager, camera);
       snapshot.prepareGeometry();
       if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
       const sourceCamera = camera || engine.camera;
@@ -374,14 +385,7 @@ export class PathTraceRenderManager {
         import('./rust-render-bridge.js'),
       ]);
       if (this._cancelled || signal?.aborted) return null;
-      snapshot = buildTracingScene({
-        scene: engine.scene,
-        rootContainer: this.app.sceneManager?.rootContainer,
-        lightsGroup: engine.lights?.group,
-        maxTriangles: PATHTRACE_CAPS.MAX_TRIANGLES,
-        bakeShaderGraphs: false,
-        preserveInstancing: true,
-      });
+      snapshot = captureScene(engine, this.app.sceneManager, camera);
       snapshot.prepareGeometry();
       if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
       const sourceCamera = camera || engine.camera;
@@ -519,7 +523,7 @@ export class PathTraceRenderManager {
     }
     const backdrop = document.createElement('div');
     backdrop.className = 'ss-backdrop pt-backdrop';
-    backdrop.style.cssText = 'position:fixed;inset:0;z-index:100060;background:rgba(0,0,0,.65);padding:16px;box-sizing:border-box;overflow:auto;';
+    backdrop.style.cssText = 'position:fixed;inset:0;z-index:var(--z-modal,100065);background:rgba(0,0,0,.65);padding:16px;box-sizing:border-box;overflow:auto;';
     backdrop.innerHTML = `
       <style>.pt-backdrop:not([hidden]) { display:grid;place-items:center; }.pt-backdrop[hidden] { display:none!important; }</style>
       <div role="dialog" aria-modal="true" aria-labelledby="pt-title" style="background:#1b1b1b;border:1px solid #3d3d3d;border-radius:10px;padding:18px 20px;width:420px;max-width:92vw;max-height:90vh;overflow:auto;color:#e6e6e6;font:13px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;">
@@ -530,7 +534,8 @@ export class PathTraceRenderManager {
             <option value="32" selected>32 (fast)</option><option value="64">64</option><option value="128">128</option><option value="256">256</option>
           </select></label>
           <label>Resolution <select id="pt-scale" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
-            <option value="0.5" selected>0.5×</option><option value="1">1×</option><option value="2">2×</option>
+            <option value="0.5">0.5× preview</option><option value="1" selected>1× viewport</option><option value="2">2× viewport</option>
+            <option value="uhd">4K UHD · 3840×2160 native</option>
           </select></label>
           <label>CPU Threads <select id="pt-threads" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
             <option value="0" selected>Auto</option><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option>
@@ -559,6 +564,12 @@ export class PathTraceRenderManager {
     }
     this._syncCameraOptions();
     const status = backdrop.querySelector('#pt-status');
+    const resolution = backdrop.querySelector('#pt-scale');
+    resolution.addEventListener('change', () => {
+      status.textContent = resolution.value === 'uhd'
+        ? 'Native 4K · 16:9 · 8.3 MP. Framing may change. Rendering can take several minutes.'
+        : 'Resolution relative to the viewport, subject to device limits.';
+    });
     const progress = backdrop.querySelector('#pt-progress');
     const preview = backdrop.querySelector('#pt-preview');
     const startBtn = backdrop.querySelector('#pt-start');
@@ -606,7 +617,9 @@ export class PathTraceRenderManager {
         const selectedCam = this._resolveSelectedCamera(cameraSelect?.value || 'viewport');
         const result = await this.render({
           samples: Number(backdrop.querySelector('#pt-samples').value),
-          scale: Number(backdrop.querySelector('#pt-scale').value),
+          ...(resolution.value === 'uhd'
+            ? { width: 3840, height: 2160, upscale: 'off' }
+            : { scale: Number(resolution.value) }),
           denoise: denoiseInput.checked,
           engine: backdrop.querySelector('#pt-engine')?.value || 'auto',
           threads: Number(backdrop.querySelector('#pt-threads')?.value || 0),

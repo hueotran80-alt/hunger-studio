@@ -107,12 +107,16 @@
   </script>
   
   <!-- Blender 4.x Dark Theme Stylesheet -->
+  <link rel="stylesheet" href="css/studio-shell.css">
+  <link rel="stylesheet" href="css/vendor-dockview.css">
+  <link rel="stylesheet" href="css/dockview-studio.css">
   <link rel="stylesheet" href="css/blender-theme.css?v=20261031_0200">
 
   <!-- Three.js Import Map -->
   <script type="importmap">
   {
     "imports": {
+      "dockview-core": "./vendor/dockview-core/dockview-core.esm.js",
       "three": "./vendor/three/three.module.js",
       "three/webgpu": "./vendor/three/three.webgpu.js",
       "three/tsl": "./vendor/three/three.tsl.js",
@@ -139,6 +143,19 @@
   </script>
 </head>
 <body>
+  <script>
+    // Reserve Motion's panel before the first paint, while modules load.
+    (() => {
+      const params = new URLSearchParams(location.search);
+      const mode = params.get('workspace') || params.get('mode') || '';
+      if (mode.trim().toLowerCase() === 'motion') document.body.classList.add('workspace-motion');
+      try {
+        if (/^vi(-|$)/i.test(params.get('lang') || localStorage.getItem('hunger_lang'))) {
+          document.documentElement.lang = 'vi';
+        }
+      } catch (_) {}
+    })();
+  </script>
   <a class="skip-link" href="#viewport-canvas-host">Skip to 3D Viewport</a>
   <div id="blender-app" class="blender-app">
     <!-- Top Header Bar -->
@@ -156,7 +173,6 @@
             <div class="menu-dropdown">
               <div class="dropdown-item" id="btn-file-new">
                 <span>New Project</span>
-                <span class="shortcut">Ctrl+N</span>
               </div>
               <div class="dropdown-divider"></div>
               <div class="dropdown-item" id="btn-file-open">
@@ -455,6 +471,18 @@
             </div>
           </div>
 
+          <!-- Window Menu -->
+          <div class="menu-item" id="menu-window">
+            <button class="menu-btn" data-i18n="menu.window">Window</button>
+            <div class="menu-dropdown">
+              <div class="dropdown-item" id="btn-window-outliner"><span data-i18n="win.restoreOutliner">Restore Outliner</span></div>
+              <div class="dropdown-item" id="btn-window-inspector"><span data-i18n="win.restoreInspector">Restore Properties</span></div>
+              <div class="dropdown-item" id="btn-window-toggle-dock"><span data-i18n="win.toggleDock">Toggle Bottom Dock</span><span class="shortcut">Ctrl+\</span></div>
+              <div class="dropdown-divider"></div>
+              <div class="dropdown-item" id="btn-window-reset-layout"><span data-i18n="win.resetLayout">Reset Workspace Layout</span></div>
+            </div>
+          </div>
+
           <!-- Help Menu -->
           <div class="menu-item" id="menu-help">
             <button class="menu-btn">Help</button>
@@ -492,10 +520,10 @@
         <div class="header-stat">Objects: <span class="header-stat-val" id="stat-objects">0</span></div>
         <div class="header-stat">Verts: <span class="header-stat-val" id="stat-verts">0</span></div>
         <div class="header-stat">Faces: <span class="header-stat-val" id="stat-faces">0</span></div>
-        <div class="header-stat" title="Frames per second (60 FPS target; 0% idle GPU)">FPS: <span class="header-stat-val" id="stat-fps">60</span></div>
-        <div class="header-stat" title="Frame render time (< 16.6ms for 60 FPS)">Frame: <span class="header-stat-val" id="stat-ms">1.0ms</span></div>
-        <button type="button" class="header-action-btn" id="btn-cmd-palette" title="Command Palette &amp; Quick Search (Ctrl+K / Cmd+K)">Search <kbd style="opacity:0.75;font-size:10px;">Ctrl+K</kbd></button>
-        <button type="button" class="header-action-btn" id="btn-open-preferences" title="User Preferences, Theme, Keymap &amp; Layout (Ctrl+,)" aria-label="Preferences">Preferences</button>
+        <div class="header-stat" title="Viewport frames per second during active rendering">FPS: <span class="header-stat-val" id="stat-fps">—</span></div>
+        <div class="header-stat" title="Average interval between active viewport frames">Frame: <span class="header-stat-val" id="stat-ms">—</span></div>
+        <button type="button" class="header-action-btn" id="btn-cmd-palette" data-i18n="shell.find" title="Command Palette &amp; Quick Search (Ctrl+K / Cmd+K)">Search <kbd style="opacity:0.75;font-size:10px;">Ctrl+K</kbd></button>
+        <button type="button" class="header-action-btn" id="btn-open-preferences" data-i18n="shell.prefs" data-i18n-aria="shell.prefs" title="User Preferences, Theme, Keymap &amp; Layout (Ctrl+,)" aria-label="Preferences">Preferences</button>
         <button type="button" class="header-lang-toggle" id="btn-lang-toggle" data-lang="en" title="Switch Language (English / Vietnamese)" aria-label="Switch Language"><span data-lang-opt="en" class="active">EN</span><span class="lang-sep">/</span><span data-lang-opt="vi">VI</span></button>
         <button type="button" class="header-feedback-btn" id="btn-beta-feedback" title="Send Beta Feedback or Report a Bug">Feedback</button>
       </div>
@@ -775,16 +803,16 @@
             <div class="viewport-header-right">
               <!-- Shading Mode Pills -->
               <div class="shading-pill-group">
-                <button class="shading-pill-btn" id="shading-wire" data-mode="wireframe" title="Wireframe (Z+4)">
+                <button class="shading-pill-btn" id="shading-wire" data-mode="wireframe" title="Wireframe (Z to cycle)">
                   <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"/></svg>
                 </button>
-                <button class="shading-pill-btn active" id="shading-solid" data-mode="solid" title="Solid (Z+6)">
+                <button class="shading-pill-btn active" id="shading-solid" data-mode="solid" title="Solid (Z to cycle)">
                   <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
                 </button>
-                <button class="shading-pill-btn" id="shading-material" data-mode="material" title="Material Preview (Z+2)">
+                <button class="shading-pill-btn" id="shading-material" data-mode="material" title="Material Preview (Z to cycle)">
                   <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>
                 </button>
-                <button class="shading-pill-btn" id="shading-rendered" data-mode="rendered" title="Rendered PBR (Z+8)">
+                <button class="shading-pill-btn" id="shading-rendered" data-mode="rendered" title="Rendered PBR (Z to cycle)">
                   <svg viewBox="0 0 24 24"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4-6.2-4.5-6.2 4.5 2.4-7.4L2 9.4h7.6z"/></svg>
                 </button>
                 <!-- Blender Viewport Shading Popover Trigger -->
@@ -796,13 +824,13 @@
               <!-- Viewport Shading Popover Panel (Blender 4.x Style) -->
               <div class="blender-shading-popover" id="viewport-shading-popover">
                 <div class="popover-header">
-                  <span>Viewport Shading</span>
+                  <span data-i18n="shell.view">Viewport Shading</span>
                   <button class="popover-close-btn" id="btn-popover-close">✕</button>
                 </div>
 
                 <!-- Lighting Mode Selector: Studio | MatCap | Flat -->
                 <div class="popover-section">
-                  <div class="popover-label">Lighting</div>
+                  <div class="popover-label" data-i18n="shell.lights">Lighting</div>
                   <div class="popover-btn-group" id="shading-lighting-type">
                     <button class="popover-btn active" data-type="studio">Studio</button>
                     <button class="popover-btn" data-type="matcap">MatCap</button>
@@ -812,21 +840,21 @@
 
                 <!-- Look-Dev Render Quality: Fast | Studio | Cinematic -->
                 <div class="popover-section">
-                  <div class="popover-label">Render Quality (Look-Dev)</div>
+                  <div class="popover-label" data-i18n="shell.quality">Render Quality (Look-Dev)</div>
                   <div class="popover-btn-group" id="shading-raster-preset">
-                    <button class="popover-btn active" data-preset="fast" title="High FPS, No Post-Processing">Fast</button>
+                    <button class="popover-btn active" data-preset="fast" title="High FPS, No Post-Processing" data-i18n="shell.fast">Fast</button>
                     <button class="popover-btn" data-preset="studio" title="Studio: Contact Shadows (AO) + Subtle Glow + AgX">Studio</button>
                     <button class="popover-btn" data-preset="cinematic" title="Cinematic: AO + Bloom + Depth of Field (Bokeh) + AgX">Cinematic</button>
                   </div>
                   <div class="popover-toggle-row" style="margin-top: 8px; justify-content: space-between;" title="Automatically drops Retina DPR and lowers LOD bias while orbiting/zooming, restoring full crispness 160ms after mouse stops">
-                    <span style="font-size: 11px; color: var(--b-text-primary);">Fast Orbit (Dynamic LOD / DPR)</span>
+                    <span style="font-size: 11px; color: var(--b-text-primary);" data-i18n="shell.orbit">Fast Orbit (Dynamic LOD / DPR)</span>
                     <label class="b-switch">
                       <input type="checkbox" id="check-fast-orbit" checked>
                       <span class="b-slider"></span>
                     </label>
                   </div>
                   <div class="popover-toggle-row" style="margin-top: 6px; justify-content: space-between;" title="Diagnostic AgX False Color exposure EV heatmap for Path Tracing look-dev">
-                    <span style="font-size: 11px; color: var(--b-text-primary);">Path Trace Exposure</span>
+                    <span style="font-size: 11px; color: var(--b-text-primary);" data-i18n="shell.exposure">Path Trace Exposure</span>
                     <button type="button" class="popover-btn" id="btn-shading-false-color" style="flex: 0 0 auto; padding: 3px 8px;" aria-pressed="false">False Color EV</button>
                   </div>
                 </div>
@@ -834,7 +862,7 @@
                 <!-- MatCap Palette Grid -->
                 <div class="popover-section" id="section-matcap-palette">
                   <div class="popover-label-row">
-                    <span class="popover-label">MatCap Style</span>
+                    <span class="popover-label" data-i18n="shell.material">MatCap Style</span>
                     <span class="popover-active-name" id="matcap-active-name">Blender Solid Gray</span>
                   </div>
                   <div class="matcap-grid" id="matcap-grid">
@@ -847,7 +875,7 @@
                 <!-- HDRI Image-Based Lighting (IBL) Section -->
                 <div class="popover-section" id="section-hdri-environment">
                   <div class="popover-toggle-row">
-                    <span class="popover-label">HDRI Environment (IBL)</span>
+                    <span class="popover-label" data-i18n="shell.environment">HDRI Environment (IBL)</span>
                     <label class="b-switch">
                       <input type="checkbox" id="check-hdri-environment" checked>
                       <span class="b-slider"></span>
@@ -873,34 +901,34 @@
 
                     <!-- Show as Viewport Background Toggle -->
                     <div class="popover-toggle-row" style="margin-top: 6px; justify-content: space-between;">
-                      <span style="font-size: 11px; color: var(--b-text-secondary);">HDRI as Viewport Background</span>
+                      <span style="font-size: 11px; color: var(--b-text-secondary);" data-i18n="shell.background">HDRI as Viewport Background</span>
                       <input type="checkbox" id="check-hdri-as-bg" style="cursor: pointer;">
                     </div>
 
                     <!-- Environment Intensity Slider -->
                     <div class="popover-slider-row">
-                      <span>Intensity:</span>
+                      <span data-i18n="shell.intensity">Intensity:</span>
                       <input type="range" id="slider-hdri-intensity" min="0" max="3.0" step="0.1" value="1.0">
                       <span class="slider-val" id="val-hdri-intensity">1.0</span>
                     </div>
 
                     <!-- Background Blur Slider -->
                     <div class="popover-slider-row">
-                      <span>Bg Blur:</span>
+                      <span data-i18n="shell.blur">Bg Blur:</span>
                       <input type="range" id="slider-hdri-blur" min="0" max="1.0" step="0.05" value="0.15">
                       <span class="slider-val" id="val-hdri-blur">0.15</span>
                     </div>
 
                     <!-- HDRI Rotation Slider -->
                     <div class="popover-slider-row">
-                      <span>Rotation:</span>
+                      <span data-i18n="shell.rotation">Rotation:</span>
                       <input type="range" id="slider-hdri-rotation" min="0" max="360" step="5" value="0">
                       <span class="slider-val" id="val-hdri-rotation">0°</span>
                     </div>
 
                     <!-- Custom HDRI Load Button (Task 4.1) -->
                     <div style="margin-top: 8px;">
-                      <button id="btn-load-hdri" class="popover-btn" style="width: 100%; justify-content: center; gap: 6px; padding: 5px 8px; font-size: 11px; background: #3a3a3a; border: 1px solid #555; color: #fff; border-radius: 4px; cursor: pointer;">
+                      <button id="btn-load-hdri" class="popover-btn" style="width: 100%; justify-content: center; gap: 6px; padding: 5px 8px; font-size: 11px; background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text-primary); border-radius: 4px; cursor: pointer;">
                         Load HDRI… (.hdr / .exr)
                       </button>
                       <input type="file" id="input-load-hdri" accept=".hdr,.exr" style="display: none;">
@@ -920,7 +948,7 @@
                     </label>
                   </div>
                   <div class="popover-toggle-row" style="margin-top: 6px;">
-                    <span class="popover-label" style="font-size: 11px; color: var(--b-text-secondary);">Shadow Catcher Floor</span>
+                    <span class="popover-label" style="font-size: 11px; color: var(--b-text-secondary);" data-i18n="shell.floor">Shadow Catcher Floor</span>
                     <label class="b-switch">
                       <input type="checkbox" id="check-shadow-catcher">
                       <span class="b-slider"></span>
@@ -942,7 +970,7 @@
                 <!-- Atmospheric Fog Section -->
                 <div class="popover-section">
                   <div class="popover-toggle-row">
-                    <span class="popover-label">Atmospheric Fog</span>
+                    <span class="popover-label" data-i18n="shell.fog">Atmospheric Fog</span>
                     <label class="b-switch">
                       <input type="checkbox" id="check-atmospheric-fog">
                       <span class="b-slider"></span>
@@ -959,7 +987,7 @@
                       </select>
                     </div>
                     <div class="popover-slider-row">
-                      <span>Distance:</span>
+                      <span data-i18n="shell.distance">Distance:</span>
                       <input type="range" id="slider-fog-distance" min="30" max="350" value="190">
                       <span class="slider-val" id="val-fog-distance">190</span>
                     </div>
@@ -971,7 +999,7 @@
                 <!-- Dynamic Sky Dome & Sun Section -->
                 <div class="popover-section">
                   <div class="popover-toggle-row">
-                    <span class="popover-label">Dynamic Sky & Sun</span>
+                    <span class="popover-label" data-i18n="shell.sky">Dynamic Sky & Sun</span>
                     <label class="b-switch">
                       <input type="checkbox" id="check-sky-dome">
                       <span class="b-slider"></span>
@@ -979,12 +1007,12 @@
                   </div>
                   <div class="popover-options-sub" id="sky-options" style="display: none;">
                     <div class="popover-slider-row">
-                      <span>Elevation:</span>
+                      <span data-i18n="shell.elevation">Elevation:</span>
                       <input type="range" id="slider-sun-elevation" min="0" max="90" value="35">
                       <span class="slider-val" id="val-sun-elevation">35°</span>
                     </div>
                     <div class="popover-slider-row">
-                      <span>Azimuth:</span>
+                      <span data-i18n="shell.azimuth">Azimuth:</span>
                       <input type="range" id="slider-sun-azimuth" min="0" max="360" value="180">
                       <span class="slider-val" id="val-sun-azimuth">180°</span>
                     </div>
@@ -1005,6 +1033,7 @@
 
           <!-- 3D Canvas Host Container -->
           <div class="viewport-canvas-host" id="viewport-canvas-host">
+            <div id="viewport-loading" role="status"><span lang="en">Loading 3D view…</span><span lang="vi">Đang tải khung nhìn 3D…</span></div>
             <div class="viewport-info-tag">
               <div><strong>Camera:</strong> <span id="vp-camera-name">User Perspective</span> <span id="viewport-local-view-badge" style="display:none; background:#e67e22; color:#fff; padding:1px 5px; border-radius:3px; font-size:10px; font-weight:700; margin-left:4px;">LOCAL VIEW (/)</span></div>
               <div id="vp-selection-info">No Selection</div>
@@ -1055,7 +1084,7 @@
             <div class="dock-tabs-nav" id="dock-tabs-nav">
               <button type="button" class="dock-nav-btn" id="btn-dock-tabs-prev" title="Scroll Tabs Left">‹</button>
               <button type="button" class="dock-nav-btn" id="btn-dock-tabs-next" title="Scroll Tabs Right">›</button>
-              <button type="button" class="dock-nav-btn dock-nav-all" id="btn-dock-tabs-menu" title="Show All Dock Panels" aria-haspopup="true" aria-expanded="false">Panels ▾</button>
+              <button type="button" class="dock-nav-btn dock-nav-all" id="btn-dock-tabs-menu" title="Show All Dock Panels" aria-haspopup="true" aria-expanded="false">Panels</button>
             </div>
 
             <div class="timeline-controls" id="timeline-controls-bar">
@@ -1081,7 +1110,7 @@
 
             <!-- Pane 4: Timeline -->
             <div class="dock-pane" id="dock-timeline">
-              <div class="timeline-track-view" style="display:flex; align-items:center; justify-content:center; color:#666;">
+              <div class="timeline-track-view">
                 Timeline & Keyframe Track (Animation Driver Active)
               </div>
             </div>
@@ -1091,14 +1120,14 @@
 
             <!-- Pane 5: Graph Editor (Bezier F-Curve Graph Editor) -->
             <div class="dock-pane" id="dock-graph-editor">
-              <div id="graph-editor" class="graph-editor-container" tabindex="0" style="display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; background: #1c1c1c; color: #ddd; position: relative; outline: none;">
-                <div class="graph-editor-toolbar" style="display: flex; align-items: center; gap: 5px; padding: 4px 8px; background: #262626; border-bottom: 1px solid #3d3d3d; font-size: 11px; flex-wrap: wrap; flex-shrink: 0;">
-                  <span style="font-weight: 600; color: var(--b-accent-blue, #4772b3);">Bone:</span>
-                  <select id="graph-bone-select" class="popover-select" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #fff; border: 1px solid #444; border-radius: 3px;">
+              <div id="graph-editor" class="graph-editor-container" tabindex="0">
+                <div class="graph-editor-toolbar">
+                  <span class="graph-editor-label graph-editor-label--accent">Bone:</span>
+                  <select id="graph-bone-select" class="popover-select">
                     <option value="auto">Active Bone / Object</option>
                   </select>
-                  <span style="font-weight: 600; color: var(--b-accent-blue, #4772b3);">Ch:</span>
-                  <select id="graph-channel-select" class="popover-select" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #fff; border: 1px solid #444; border-radius: 3px;">
+                  <span class="graph-editor-label graph-editor-label--accent">Ch:</span>
+                  <select id="graph-channel-select" class="popover-select">
                     <option value="rotation.x">Rot X</option>
                     <option value="rotation.y" selected>Rot Y</option>
                     <option value="rotation.z">Rot Z</option>
@@ -1109,49 +1138,49 @@
                     <option value="scale.y">Scale Y</option>
                     <option value="scale.z">Scale Z</option>
                   </select>
-                  <select id="graph-channel-filter" class="popover-select" title="Channel Filter" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #ddd; border: 1px solid #444; border-radius: 3px;">
+                  <select id="graph-channel-filter" class="popover-select" title="Channel Filter">
                     <option value="all" selected>Filter: All</option>
                     <option value="active">Active Only</option>
                     <option value="position">Location XYZ</option>
                     <option value="rotation">Rotation XYZ</option>
                     <option value="scale">Scale XYZ</option>
                   </select>
-                  <select id="graph-keyframe-select" class="popover-select" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #fff; border: 1px solid #444; border-radius: 3px;">
+                  <select id="graph-keyframe-select" class="popover-select">
                     <option value="selected">Selected</option>
                     <option value="all">All Keys</option>
                     <option value="current">Current</option>
                   </select>
-                  <select id="graph-interp-select" class="popover-select" title="Interpolation Mode" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #fff; border: 1px solid #444; border-radius: 3px;">
+                  <select id="graph-interp-select" class="popover-select" title="Interpolation Mode">
                     <option value="bezier">Bezier</option>
                     <option value="smooth">Auto Bezier</option>
                     <option value="linear">Linear</option>
                     <option value="constant">Constant</option>
                     <option value="easeInOut">Ease In-Out</option>
                   </select>
-                  <button id="btn-graph-apply-interp" class="b-btn" style="padding: 2px 6px; font-size: 11px; background: #444; border: 1px solid #555; color: #fff; border-radius: 3px; cursor: pointer;">Set</button>
-                  <span style="color:#666;">|</span>
-                  <span style="font-weight: 600; color: #aaa;">Handle:</span>
-                  <select id="graph-handle-select" class="popover-select" title="Bezier Handle Type (V)" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #ffd166; border: 1px solid #444; border-radius: 3px;">
+                  <button id="btn-graph-apply-interp" class="b-btn">Set</button>
+                  <span class="graph-editor-sep">|</span>
+                  <span class="graph-editor-label">Handle:</span>
+                  <select id="graph-handle-select" class="popover-select" title="Bezier Handle Type (V)">
                     <option value="auto_clamped">Auto Clamped</option>
                     <option value="aligned">Aligned</option>
                     <option value="free">Free</option>
                     <option value="vector">Vector</option>
                   </select>
-                  <span style="font-weight: 600; color: #aaa;">Extrap:</span>
-                  <select id="graph-extrap-select" class="popover-select" title="Curve Extrapolation (Shift+E)" style="width: auto; padding: 2px 5px; font-size: 11px; background: #333; color: #90e0ef; border: 1px solid #444; border-radius: 3px;">
+                  <span class="graph-editor-label">Extrap:</span>
+                  <select id="graph-extrap-select" class="popover-select" title="Curve Extrapolation (Shift+E)">
                     <option value="constant">Constant</option>
                     <option value="linear">Linear</option>
                     <option value="cycle">Cycle</option>
                     <option value="cycle_offset">Cycle+Offset</option>
                   </select>
-                  <button id="btn-graph-snap" class="b-btn" title="Snap Keyframe Frame & Value" aria-pressed="false" style="padding: 2px 6px; font-size: 11px; background: #333; border: 1px solid #555; color: #ccc; border-radius: 3px; cursor: pointer;">Snap</button>
-                  <button id="btn-graph-frame-all" class="b-btn" title="Frame All Curves (Home)" style="padding: 2px 6px; font-size: 11px; background: #333; border: 1px solid #555; color: #eee; border-radius: 3px; cursor: pointer;">Fit</button>
-                  <button id="btn-graph-insert-key" class="b-btn" title="Insert Keyframe on Active Channel (I)" style="padding: 2px 6px; font-size: 11px; background: #2f5d3a; border: 1px solid #3f7d4d; color: #fff; border-radius: 3px; cursor: pointer;">+Key</button>
-                  <button id="btn-graph-delete-key" class="b-btn" title="Delete Selected Keyframes (X / Del)" style="padding: 2px 6px; font-size: 11px; background: #6b2d2d; border: 1px solid #8c3b3b; color: #fff; border-radius: 3px; cursor: pointer;">Del</button>
-                  <span id="graph-status" style="color: #888; white-space: nowrap; margin-left: auto;">F-Curve Editor</span>
+                  <button id="btn-graph-snap" class="b-btn" title="Snap Keyframe Frame & Value" aria-pressed="false">Snap</button>
+                  <button id="btn-graph-frame-all" class="b-btn" title="Frame All Curves (Home)">Fit</button>
+                  <button id="btn-graph-insert-key" class="b-btn" title="Insert Keyframe on Active Channel (I)">+Key</button>
+                  <button id="btn-graph-delete-key" class="b-btn" title="Delete Selected Keyframes (X / Del)">Del</button>
+                  <span id="graph-status" class="graph-editor-status">F-Curve Editor</span>
                 </div>
-                <div style="flex: 1; min-height: 0; position: relative; overflow: hidden; width: 100%;">
-                  <canvas id="graph-editor-canvas" style="width: 100%; height: 100%; display: block; cursor: crosshair;"></canvas>
+                <div class="graph-editor-stage">
+                  <canvas id="graph-editor-canvas" class="graph-editor-canvas"></canvas>
                 </div>
               </div>
             </div>
@@ -1286,7 +1315,7 @@
               <span>Outliner</span>
             </div>
             <div class="panel-header-actions">
-              <select id="select-outliner-viewlayer" title="Active View Layer" style="height:18px;font-size:10px;background:#1c1e24;color:#ccc;border:1px solid #3c404d;border-radius:3px;max-width:74px;">
+              <select id="select-outliner-viewlayer" title="Active View Layer" style="height:18px;font-size:10px;background:var(--b-bg-input);color:var(--b-text-primary);border:1px solid var(--b-border-dark);border-radius:3px;max-width:74px;">
                 <option value="vl_main">ViewLayer</option>
               </select>
               <button class="icon-btn" id="btn-outliner-new-col" title="New Nested Collection (+)" style="font-weight:700;font-size:12px;">+</button>
@@ -1335,10 +1364,9 @@
     <input type="file" id="file-input-ply" accept=".ply" style="display: none;">
     <input type="file" id="file-input-dae" accept=".dae,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-blend" accept=".blend" style="display: none;">
-    <input type="file" id="file-input-universal" accept=".step,.stp,.brep,.igs,.iges,.zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.3ds,.vox,.usda,.usd,.usdz,.dxf,.3mf,.off,.stl,.ply,.dae,.blend,.wbs,.json,.blend.json,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <!-- Responsive Drawer Toggle Pills (visible <= 1024px) -->
-    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" style="bottom: 12px; right: 12px;" aria-label="Toggle Inspector Sidebar">Inspector</button>
-    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" style="bottom: 12px; left: 50%; transform: translateX(-50%);" aria-label="Toggle Bottom Dock">Dock Panels</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" style="bottom: 12px; left: calc(50% + 4px);" aria-label="Toggle Inspector Sidebar">Inspector</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" style="bottom: 12px; right: calc(50% + 4px);" aria-label="Toggle Bottom Dock">Dock Panels</button>
   </div>
 
   <!-- Main Application Script (ES Module) -->

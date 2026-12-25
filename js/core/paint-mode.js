@@ -606,6 +606,7 @@ export class PaintModeManager {
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('pointerup', this._onPointerUp);
+      window.addEventListener('pointercancel', this._onPointerUp);
       window.addEventListener('keydown', this._onKeyDown);
     }
 
@@ -624,6 +625,7 @@ export class PaintModeManager {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointerup', this._onPointerUp);
+      window.removeEventListener('pointercancel', this._onPointerUp);
       window.removeEventListener('keydown', this._onKeyDown);
     }
     if (this.brushCursor) this.brushCursor.visible = false;

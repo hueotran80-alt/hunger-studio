@@ -272,8 +272,6 @@ export class VideoExportManager {
     const prevControlsEnabled = engineInst?.controls ? engineInst.controls.enabled : null;
     const prevSuppressRender = engineInst ? Boolean(engineInst._suppressRender) : false;
     const prevGovEnabled = engineInst?.viewportGovernor ? Boolean(engineInst.viewportGovernor.enabled) : null;
-    const prevGovNavigating = engineInst?.viewportGovernor ? Boolean(engineInst.viewportGovernor.isNavigating) : null;
-    const prevGovLowFps = engineInst?.viewportGovernor ? Boolean(engineInst.viewportGovernor.lowFpsProtection) : null;
     const prevCamAspect = renderCamera?.isPerspectiveCamera ? renderCamera.aspect : undefined;
     const prevCamLeft = renderCamera?.isOrthographicCamera ? renderCamera.left : undefined;
     const prevCamRight = renderCamera?.isOrthographicCamera ? renderCamera.right : undefined;
@@ -292,6 +290,7 @@ export class VideoExportManager {
     let webgpuTracer = null;
     let stepPhysics = false;
     let simManager = null;
+    let savedLOD;
     let didMutateSharedState = false;
 
     try {
@@ -345,6 +344,28 @@ export class VideoExportManager {
             upscaleSharpness: options.upscaleSharpness ?? 0.35,
           }
         : null;
+      let fallbackReason = null;
+      const canUseRust = Math.max(width,height) <= VIDEO_BUDGET.MAX_DIM && width*height <= VIDEO_BUDGET.MAX_PIXELS;
+      if (engineKind === 'webgpu') {
+        const gpu = await import('./webgpu-pathtracer.js');
+        checkVideoAbort(signal);
+        try {
+          webgpuTracer = await gpu.WebGPUPathTracer.create({ offscreen: true });
+        } catch (err) {
+          fallbackReason = err?.message || 'webgpu-init-failed';
+        }
+        checkVideoAbort(signal);
+        if (webgpuTracer) {
+          const info = webgpuTracer.gpuInfo;
+          const cfg = gpu.resolveUpscaleConfig({ ...rustOpts, width, height, gpuTier: info?.tier || '' });
+          gpu.assertSafePathTraceSize(info, cfg.renderWidth, cfg.renderHeight);
+        } else {
+          if (!canUseRust) throw new Error('WebGPU unavailable. Video exceeds the Rust CPU resolution limit. Select 1080p or smaller.');
+          fallbackReason ||= 'webgpu-unavailable';
+          engineKind = 'rust';
+        }
+      }
+      engineInst?.viewportGovernor?.prepareCapture?.(renderCamera);
       const colorGrade = options.colorGrade || null;
       const metadataBurnIn = options.metadataBurnIn || false;
       const metadataPosition = (typeof metadataBurnIn === 'object' && metadataBurnIn?.position) || 'bottom';
@@ -422,12 +443,10 @@ export class VideoExportManager {
         if (engineInst.viewportGovernor) {
           engineInst.viewportGovernor.settleNow?.(false);
           engineInst.viewportGovernor.enabled = false;
-          engineInst.viewportGovernor.isNavigating = false;
-          engineInst.viewportGovernor.lowFpsProtection = false;
         }
         engineInst._renderOverrideSize = { width, height };
         if (engineInst.controls) engineInst.controls.enabled = false;
-        engineInst.lodManager?.update?.(renderCamera, 1.0);
+        savedLOD = engineInst.lodManager?.forceLOD0?.();
         engineInst.instancingSystem?.update?.(renderCamera, 1.0, 0);
       }
 
@@ -438,7 +457,6 @@ export class VideoExportManager {
       const allowUntaggedZeroCopy = options.allowUntaggedZeroCopy === true;
       const requireBt709I420 = !isPngSequence && !previewOnly && !transparent && !allowUntaggedZeroCopy && typeof VideoFrame !== 'undefined';
       const zeroCopyBypassReason = (zeroCopyRequested && requireBt709I420) ? 'bt709-color-contract' : null;
-      let fallbackReason = null;
       let rustYuvBuffer = null;
 
       return await runWithRenderSubdiv(this.scene, async () => {
@@ -592,23 +610,6 @@ export class VideoExportManager {
           try {
             if (engineKind === 'webgpu' && rustOpts) {
               if (!rustCache) rustCache = { pool: null, kernel: null, bytes: null, basePacked: null, refitCount: 0, webgpu: null };
-              if (!webgpuTracer) {
-                try {
-                  const { WebGPUPathTracer } = await import('./webgpu-pathtracer.js');
-                  const tracer = await WebGPUPathTracer.create({ offscreen: true });
-                  if (tracer) {
-                    webgpuTracer = tracer;
-                  } else {
-                    fallbackReason = 'webgpu-unavailable';
-                    console.warn('[VideoExport] WebGPU unavailable — falling back to Rust CPU Path Tracer.');
-                    engineKind = 'rust';
-                  }
-                } catch (err) {
-                  fallbackReason = err?.message || 'webgpu-init-failed';
-                  console.warn('[VideoExport] WebGPU init failed — falling back to Rust CPU Path Tracer:', fallbackReason);
-                  engineKind = 'rust';
-                }
-              }
               if (webgpuTracer) {
                 try {
                   const gpuCanvas = await this._renderWebGpuFrame({
@@ -658,7 +659,7 @@ export class VideoExportManager {
                     frameInput = gpuCanvas;
                   }
                 } catch (err) {
-                  if (err?.name === 'WebGPUDeviceLostError') {
+                  if (canUseRust && err?.name === 'WebGPUDeviceLostError') {
                     fallbackReason = err.message || 'webgpu-device-lost';
                     console.warn('[VideoExport] WebGPU device lost mid-render — seamlessly switching to Rust CPU Path Tracer:', err.message);
                     try { webgpuTracer.dispose(); } catch (_) {}
@@ -1016,12 +1017,11 @@ export class VideoExportManager {
           } catch (_) {}
         }
         if (engineInst) {
+          engineInst.lodManager?.restoreLODs?.(savedLOD);
           try { engineInst._suppressRender = prevSuppressRender; } catch (_) {}
           try {
             if (engineInst.viewportGovernor) {
               if (prevGovEnabled !== null) engineInst.viewportGovernor.enabled = prevGovEnabled;
-              if (prevGovNavigating !== null) engineInst.viewportGovernor.isNavigating = prevGovNavigating;
-              if (prevGovLowFps !== null) engineInst.viewportGovernor.lowFpsProtection = prevGovLowFps;
             }
           } catch (_) {}
           try { engineInst._renderOverrideSize = prevOverrideSize; } catch (_) {}

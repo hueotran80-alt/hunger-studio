@@ -25,7 +25,7 @@ import {
   evaluateNLATracks,
   compileDriverExpression,
 } from './nla-drivers.js';
-import { collectVRMRoots, updateVRMRuntime } from './vrm-adapter.js';
+import { collectVRMRoots, updateVRMRuntime } from './vrm-runtime.js';
 
 function cloneHandlesMap(handles) {
   if (!handles || typeof handles !== 'object') return undefined;

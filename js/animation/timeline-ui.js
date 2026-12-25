@@ -1,3 +1,4 @@
+import {requestDecision} from '../ui/decision.js';
 /**
  * Web Blender Studio - Interactive Timeline UI & Dope Sheet
  * Mounts to '#dock-timeline' and coordinates with TimelineEngine:
@@ -45,15 +46,17 @@ export class TimelineUI {
       return;
     }
 
+    // Hidden docks have no target size. Build their rows once, on first visibility.
+    if (typeof ResizeObserver !== 'undefined') this._rulerWidth = 0;
     this._renderHTML();
     this._bindEvents();
     this._bindHeaderSync();
     this._bindKeyboardShortcuts();
     this._updateTrackView();
-    this._updatePlayheadPosition();
 
     // Listen to engine events
-    this.engine.on('frameChanged', ({ frame, isPlaying }) => {
+    this.engine.on('frameChanged', ({ frame }) => {
+      if (this._rulerWidth === 0) return;
       this._updatePlayheadPosition();
       this._syncFrameDisplay(frame);
       if (this.viewMode === 'drivers') {
@@ -66,12 +69,10 @@ export class TimelineUI {
     });
 
     this.engine.on('tracksChanged', () => {
-      this._syncActionBar();
       this._updateTrackView();
     });
 
     this.engine.on('actionsChanged', () => {
-      this._syncActionBar();
       this._updateTrackView();
     });
 
@@ -120,11 +121,41 @@ export class TimelineUI {
       this._updateTrackView();
     });
 
-    // Handle container resize
-    window.addEventListener('resize', () => {
+    // Observe the panel itself. A hidden tab has zero width and must catch up
+    // immediately when shown, even without a window resize.
+    const refresh = () => {
       this._drawRuler();
       this._updatePlayheadPosition();
+      this._syncFrameDisplay(this.engine.currentFrame);
+      if (this.viewMode === 'drivers') this._refreshDriverReadouts();
+    };
+    this.engine.on('frameRangeChanged', ({ start, end }) => {
+      if (this.elements.inputStartFrame) this.elements.inputStartFrame.value = start;
+      if (this.elements.inputEndFrame) this.elements.inputEndFrame.value = end;
+      if (this._rulerWidth) refresh();
     });
+    this.engine.on('fpsChanged', ({ fps }) => {
+      if (this.elements.selectFps) this.elements.selectFps.value = fps;
+    });
+    if (typeof ResizeObserver !== 'undefined' && this.elements.rulerWrapper) {
+      const observer = new ResizeObserver(([entry]) => {
+        this._rulerWidth = entry.contentRect.width;
+        if (!this._rulerWidth) return;
+        if (this._tracksPending) {
+          this._updateTrackView();
+          this._syncFrameDisplay(this.engine.currentFrame);
+        } else refresh();
+      });
+      this._resizeObserver = observer;
+      observer.observe(this.elements.rulerWrapper);
+      this._onPageHide = (event) => {
+        if (!event.persisted) observer.disconnect();
+      };
+      window.addEventListener('pagehide', this._onPageHide);
+    } else {
+      this._onResizeRefresh = refresh;
+      window.addEventListener('resize', this._onResizeRefresh);
+    }
   }
 
   // =========================================================================
@@ -376,8 +407,6 @@ export class TimelineUI {
       nlaStripBar: this.container.querySelector('#tl-nla-strip-bar'),
       driversPanel: this.container.querySelector('#tl-drivers-panel'),
     };
-
-    this._drawRuler();
   }
 
   // =========================================================================
@@ -609,7 +638,7 @@ export class TimelineUI {
     }
 
     this.engine.on('frameChanged', ({ frame }) => {
-      if (frameIndicator) frameIndicator.innerText = frame;
+      if (frameIndicator && frameIndicator.textContent !== String(frame)) frameIndicator.textContent = String(frame);
     });
 
     this.engine.on('playStateChanged', ({ isPlaying }) => {
@@ -672,12 +701,12 @@ export class TimelineUI {
         return;
       }
 
-      if (shouldBlockViewportShortcut()) return;
+      if (e.defaultPrevented || shouldBlockViewportShortcut()) return;
 
       // Blender I: Insert Keyframe. In Edit Mode I is Inset, so the timeline
       // must not open its picker as well.
       const editActive = typeof window !== 'undefined' && !!window.editMode?.isActive;
-      if (key === 'i' && !e.ctrlKey && !e.metaKey && !editActive) {
+      if (key === 'i' && !e.ctrlKey && !e.metaKey && !editActive && !window.sculptMode?.isActive) {
         e.preventDefault();
         const active = this.sceneManager ? this.sceneManager.getActiveObject() : null;
         const rs = (typeof window !== 'undefined' ? window.rigSystem : null);
@@ -814,7 +843,7 @@ export class TimelineUI {
     const wrapper = this.elements.rulerWrapper;
     if (!playhead || !wrapper) return;
 
-    const width = wrapper.clientWidth || 800;
+    const width = this._rulerWidth || wrapper.clientWidth || 800;
     const start = this.engine.startFrame;
     const end = this.engine.endFrame;
     const current = this.engine.currentFrame;
@@ -909,6 +938,12 @@ export class TimelineUI {
   }
 
   _updateTrackView() {
+    // Drivers replace the ruler, so zero ruler width is normal in that mode.
+    if (this._rulerWidth === 0 && this.viewMode !== 'drivers') {
+      this._tracksPending = true;
+      return;
+    }
+    this._tracksPending = false;
     const channelRowsEl = this.elements.channelRows;
     const lanesContainerEl = this.elements.lanesContainer;
     if (!channelRowsEl || !lanesContainerEl) return;
@@ -1116,17 +1151,18 @@ export class TimelineUI {
       });
 
       // Right-click deletes keyframe
-      diamond.addEventListener('contextmenu', (e) => {
+      diamond.addEventListener('contextmenu', async (e) => {
         e.preventDefault();
         e.stopPropagation();
         const msg = isBone
           ? `Delete bone keyframe for [${boneName}] at frame ${kf.frame}?`
           : `Delete keyframe at frame ${kf.frame}?`;
-        if (confirm(msg)) {
+        const target = object || this.sceneManager?.getActiveObject();
+        const frame = kf.frame;
+        if (await requestDecision(msg, {danger:true}) && diamond.isConnected && kf.frame === frame) {
           if (isBone && boneName) {
             this.engine.deleteBoneKeyframe(object, boneName, kf.frame);
           } else {
-            const target = object || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
             if (target) {
               this.engine.deleteKeyframe(target, kf.frame);
             }
@@ -1423,5 +1459,26 @@ export class TimelineUI {
       const valEl = row?.querySelector('.tl-drv-val');
       if (valEl) valEl.textContent = `= ${(Number(d.lastValue) || 0).toFixed(4)}`;
     }
+  }
+
+  onShow() {
+    const w = this.elements.rulerWrapper?.clientWidth || 0;
+    if (w > 0) this._rulerWidth = w;
+    if (!this._rulerWidth) return;
+    this._updateTrackView();
+    this._drawRuler();
+    this._updatePlayheadPosition();
+    this._syncFrameDisplay(this.engine.currentFrame);
+  }
+
+  dispose() {
+    this._resizeObserver?.disconnect?.();
+    this._resizeObserver = null;
+    if (typeof window !== 'undefined') {
+      if (this._onPageHide) window.removeEventListener('pagehide', this._onPageHide);
+      if (this._onResizeRefresh) window.removeEventListener('resize', this._onResizeRefresh);
+    }
+    this._onPageHide = null;
+    this._onResizeRefresh = null;
   }
 }

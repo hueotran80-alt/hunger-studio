@@ -203,6 +203,7 @@ export function switchViewportMode(mode, {
     }
   };
 
+  editMode?.cancelPendingEntry?.();
   // Exit any other active mode first
   if (mode !== 'edit' && editMode?.isActive) editMode.exit();
   if (mode !== 'sculpt' && sculptMode?.isActive) sculptMode.exit();
@@ -223,6 +224,16 @@ export function switchViewportMode(mode, {
     }
   } else if (mode === 'edit') {
     const mesh = resolveEditableMesh(active, sceneManager);
+    const pending = mesh && editMode?.prepareEntry?.(mesh);
+    if (pending) {
+      return pending.then(ready => {
+        if (!ready) {
+          if (modeSelect?.value === 'edit' && !editMode.isActive && !editMode._pendingEntry) revertToObject();
+          return false;
+        }
+        return editMode.enter(mesh);
+      });
+    }
     if (mesh && editMode?.enter(mesh)) {
       ok = true;
     } else {

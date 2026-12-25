@@ -484,6 +484,21 @@ export function classifyGpuAdapterInfo(info = {}, isFallback = false) {
   };
 }
 
+// A Metal reset can occur before device.lost fires. MacIntel alone also
+// describes Apple Silicon, so prefer explicit GPU evidence when available.
+export function assertSafePathTraceSize(adapter, width, height) {
+  const platform = globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || '';
+  if (width * height <= 2 ** 21 || !/^mac/i.test(platform) || adapter?.tier !== 'integrated') return;
+  const id = [adapter.vendor, adapter.architecture, adapter.device, adapter.description].join(' ');
+  if (/intel|iris/i.test(id) || (!/apple|radeon|amd/i.test(id) && (!adapter.vendor || adapter.vendor === 'unknown'))) {
+    throw new WebGPURenderError(
+      'Native WebGPU resolution is unsafe on this Mac or its GPU is unidentified. Reduce internal resolution or select upscaling.',
+      { kind: 'unsupported', stage: 'adapter' }
+    );
+  }
+}
+
+
 // ─── Decoupled SVGF 2.0 + ReLAX (0/8 storage buffers) lives in js/render/svgf-decoupled.wgsl & .js ───
 
 // ─── Algorithm 6: Exact Blender 4.5 OCIO AgX / ACES / Khronos PBR Neutral / Linear Blit ───
@@ -2755,6 +2770,7 @@ export class WebGPUPathTracer {
     const rh = upCfg.renderHeight;
     const dw = upCfg.displayWidth;
     const dh = upCfg.displayHeight;
+    assertSafePathTraceSize(this.gpuInfo, rw, rh);
     this._ensureOutput(rw, rh, dw, dh, upCfg.active);
     if (upCfg.active) {
       await this._ensureUpscalerPipelines();
@@ -2874,10 +2890,15 @@ export class WebGPUPathTracer {
     );
 
     const useDenoise = Boolean(denoise);
-    wfWaveCap = computeWaveTileCap(nPix, maxSbb, _waveCapOverride, maxWgDim);
+    // The binding limit is not a time budget. On shared-memory GPUs bound
+    // each submit independently of output resolution and sample count.
+    const largeSharedFrame = gpuTier !== 'discrete' && nPix > 2 ** 21;
+    const waveLimit = _waveCapOverride || (largeSharedFrame ? 32768 : 0);
+    wfWaveCap = computeWaveTileCap(nPix, maxSbb, waveLimit, maxWgDim);
+    const bandBudget = largeSharedFrame ? Math.min(maxSbb, 32 * 1024 * 1024) : maxSbb;
     const svgfReserveBytes = useDenoise ? (5 * wfWaveCap * 16) : 0;
     const superPlan = restirDiActive
-      ? computeRestirSuperTilePlan(nPix, rw, rh, maxSbb, svgfReserveBytes, maxWgDim)
+      ? computeRestirSuperTilePlan(nPix, rw, rh, bandBudget, svgfReserveBytes, maxWgDim)
       : { tiled: false, maxSuperCount: 1, bands: [{ superStart: 0, superCount: nPix, y0: 0, y1: rh }] };
     const svgfSlotBase = restirDiActive ? (superPlan.maxSuperCount * 8) : 0;
     const restirPrevBytesNeeded = nPix * RESTIR_PREV_BYTES_PER_PIXEL;
@@ -2955,15 +2976,16 @@ export class WebGPUPathTracer {
       });
     }
 
+    // A separate fence for each tile bounds outstanding work on shared GPUs.
     const submitAndTime = async (enc) => {
       if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
       if (this._deviceLost) {
         throw new WebGPUDeviceLostError(this._deviceLostReason || 'WebGPU device lost mid-frame');
       }
-      const t0 = performance.now();
+      const start = performance.now();
       this.device.queue.submit([enc.finish()]);
       await this.device.queue.onSubmittedWorkDone();
-      return Math.max(0, performance.now() - t0);
+      return Math.max(0, performance.now() - start);
     };
 
     const hasLightBvh = Boolean(this._buffers?.lightTreeMega);
@@ -3035,10 +3057,13 @@ export class WebGPUPathTracer {
 
     const previewEvery = Math.max(1, Number(samplesPerChunk) || 8);
     let samplesDone = 0;
-    let nextChunkAt = previewEvery;
-    let nextPreviewAt = previewEvery;
+    const progressEvery = largeSharedFrame && restirDiActive ? 1 : previewEvery;
+    let nextChunkAt = progressEvery;
+    // Show the first expensive frame early, then resume normal preview cadence.
+    // Never encode a UHD PNG on every sample just to update the progress bar.
+    let nextPreviewAt = largeSharedFrame ? 1 : previewEvery;
     let chunkIndex = 0;
-    const estTotalChunks = Math.max(1, Math.ceil(samples / previewEvery));
+    const estTotalChunks = Math.max(1, Math.ceil(samples / progressEvery));
 
     while (samplesDone < samples) {
       if (signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
@@ -3110,8 +3135,7 @@ export class WebGPUPathTracer {
               writeGbufTex,
               svgfSlotBase,
             });
-            const dtA = await submitAndTime(tileEnc);
-            scheduler.recordTileBatch(1, dtA);
+            scheduler.recordTileBatch(1, await submitAndTime(tileEnc));
           }
 
           // Pass B: Tiled WF-ReSTIR DI temporal -> spatial -> shade -> unified 1D wfShadow
@@ -3231,13 +3255,13 @@ export class WebGPUPathTracer {
 
       if (typeof onChunkProgress === 'function' && (samplesDone >= nextChunkAt || samplesDone >= samples)) {
         chunkIndex += 1;
-        while (nextChunkAt <= samplesDone) nextChunkAt += previewEvery;
+        while (nextChunkAt <= samplesDone) nextChunkAt += progressEvery;
         try {
           onChunkProgress({ samplesDone, samplesTarget: samples, chunkIndex, chunkCount: estTotalChunks });
         } catch (_) {}
       }
       if (typeof onPreview === 'function' && samplesDone < samples && samplesDone >= nextPreviewAt) {
-        nextPreviewAt += previewEvery;
+        nextPreviewAt = (Math.floor(samplesDone / previewEvery) + 1) * previewEvery;
         const previewU = new ArrayBuffer(32);
         new Uint32Array(previewU, 0, 4).set([rw, rh, toneMode, 1]);
         new Float32Array(previewU, 16, 4).set([exposure, upCfg.active ? dw : 0, upCfg.active ? dh : 0, 0]);

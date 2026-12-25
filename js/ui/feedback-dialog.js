@@ -1,3 +1,4 @@
+import {keepTabInside} from './shell-focus.js';
 /**
  * File: js/ui/feedback-dialog.js
  * Lightweight, lazy-loaded Beta Feedback & Bug Report modal for Hunger Motion / Studio.
@@ -18,7 +19,7 @@ function injectStyles() {
     .fb-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 9500;
+      z-index: var(--z-modal, 100065);
       background: rgba(10, 12, 16, 0.72);
       display: flex;
       align-items: center;
@@ -28,9 +29,9 @@ function injectStyles() {
     .fb-backdrop[hidden] { display: none; }
     .fb-card {
       width: min(460px, 100%);
-      background: #23262d;
-      color: #e6e9ef;
-      border: 1px solid #3c424f;
+      background: var(--surface-1);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
       border-radius: 10px;
       box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
       font-family: inherit;
@@ -42,8 +43,8 @@ function injectStyles() {
       align-items: center;
       justify-content: space-between;
       padding: 12px 16px;
-      border-bottom: 1px solid #323743;
-      background: #1d2026;
+      border-bottom: 1px solid var(--border-strong);
+      background: var(--surface-0);
     }
     .fb-title {
       margin: 0;
@@ -53,14 +54,14 @@ function injectStyles() {
     .fb-close {
       background: transparent;
       border: 0;
-      color: #9aa3b2;
+      color: var(--text-secondary);
       font-size: 18px;
       line-height: 1;
       cursor: pointer;
       padding: 2px 6px;
       border-radius: 4px;
     }
-    .fb-close:hover { background: #303540; color: #fff; }
+    .fb-close:hover { background: var(--surface-3); color: var(--text-primary); }
     .fb-body {
       padding: 14px 16px;
       display: flex;
@@ -72,12 +73,12 @@ function injectStyles() {
       flex-direction: column;
       gap: 5px;
       font-size: 12px;
-      color: #b7c0ce;
+      color: var(--text-secondary);
     }
     .fb-select, .fb-textarea {
-      background: #171a1f;
-      color: #eef2f7;
-      border: 1px solid #3b414e;
+      background: var(--surface-input);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
       border-radius: 6px;
       padding: 8px 10px;
       font: inherit;
@@ -90,8 +91,8 @@ function injectStyles() {
       line-height: 1.45;
     }
     .fb-select:focus, .fb-textarea:focus {
-      outline: none;
-      border-color: #4d80d8;
+      outline: 2px solid var(--accent-primary);
+      outline-offset: 2px;
     }
     .fb-rating-row {
       display: flex;
@@ -102,54 +103,54 @@ function injectStyles() {
       width: 30px;
       height: 28px;
       border-radius: 5px;
-      border: 1px solid #3b414e;
-      background: #171a1f;
-      color: #cfd6e3;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-input);
+      color: var(--text-secondary);
       cursor: pointer;
       font-size: 12px;
       font-weight: 600;
     }
     .fb-rate-btn[aria-pressed="true"] {
-      background: #4772b3;
-      border-color: #6b97db;
-      color: #fff;
+      background: var(--accent-primary);
+      border-color: var(--border-strong);
+      color: var(--text-on-accent);
     }
     .fb-meta {
       font-size: 11px;
-      color: #8c96a7;
+      color: var(--text-secondary);
       line-height: 1.4;
     }
     .fb-status {
       font-size: 12px;
       min-height: 16px;
     }
-    .fb-status.ok { color: #67d391; }
-    .fb-status.err { color: #f07b7b; }
+    .fb-status.ok { color: var(--semantic-ok); }
+    .fb-status.err { color: var(--semantic-danger); }
     .fb-foot {
       display: flex;
       justify-content: flex-end;
       gap: 8px;
       padding: 10px 16px 14px;
-      border-top: 1px solid #323743;
-      background: #1d2026;
+      border-top: 1px solid var(--border-strong);
+      background: var(--surface-0);
     }
     .fb-btn {
       padding: 7px 14px;
       border-radius: 6px;
-      border: 1px solid #3f4654;
-      background: #2b303a;
-      color: #e6e9ef;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text-primary);
       cursor: pointer;
       font-size: 12px;
       font-weight: 500;
     }
-    .fb-btn:hover { background: #363c49; }
+    .fb-btn:hover { background: var(--surface-3); }
     .fb-btn.primary {
-      background: #4772b3;
-      border-color: #5a87cc;
-      color: #fff;
+      background: var(--accent-primary);
+      border-color: var(--border-strong);
+      color: var(--text-on-accent);
     }
-    .fb-btn.primary:hover { background: #5481c5; }
+    .fb-btn.primary:hover { background: var(--accent-hover); }
     .fb-btn:disabled { opacity: 0.55; cursor: not-allowed; }
   `;
   document.head.appendChild(style);
@@ -167,6 +168,7 @@ export class FeedbackDialog {
   _build() {
     injectStyles();
     const backdrop = document.createElement('div');
+    keepTabInside(backdrop);
     backdrop.className = 'fb-backdrop';
     backdrop.id = 'hunger-feedback-backdrop';
     backdrop.hidden = true;
@@ -282,12 +284,15 @@ export class FeedbackDialog {
       `workspace=${ctx.workspace}${ctx.templateId ? `, template=${ctx.templateId}` : ''}, release=${ctx.release}. ${t('fb.contextNote')}`;
     this._els.status.textContent = '';
     this._els.status.className = 'fb-status';
+    if (this._els.backdrop.hidden) this._previousFocus = document.activeElement;
     this._els.backdrop.hidden = false;
     this._els.message.focus();
   }
 
   close() {
     if (this._els?.backdrop) this._els.backdrop.hidden = true;
+    if (this._previousFocus?.isConnected) this._previousFocus.focus({ preventScroll: true });
+    this._previousFocus = null;
   }
 
   async _submit() {

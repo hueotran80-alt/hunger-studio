@@ -97,23 +97,35 @@ export async function startStaticTestServer({ rootDir = ROOT, coopCoep = true, o
   };
 }
 
+export function softwareBrowserOptions() {
+  if (process.platform === 'linux') {
+    return {
+      webgpu: false,
+      extraArgs: ['--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--ignore-gpu-blocklist'],
+    };
+  }
+  return {
+    extraArgs: ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'],
+  };
+}
+
 export async function launchCdpBrowser({
   chromeBin = findChromeBinary(),
   prefix = 'wbs-cdp-',
   webgpu = true,
+  nativeGpu = false,
   extraArgs = [],
   startupTimeoutMs = 20000,
 } = {}) {
   if (!chromeBin) throw new Error('Chrome/Chromium binary not found');
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const args = [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-gpu-sandbox',
+    ...(nativeGpu ? ['--no-first-run','--no-default-browser-check','--window-size=1280,820'] : [
+      '--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu-sandbox',
+    ]),
     '--remote-debugging-port=0',
     `--user-data-dir=${userDataDir}`,
-    ...(webgpu ? ['--enable-unsafe-webgpu', '--enable-webgpu-developer-features'] : []),
+    ...(webgpu && !nativeGpu ? ['--enable-unsafe-webgpu', '--enable-webgpu-developer-features'] : []),
     ...extraArgs,
     'about:blank',
   ];

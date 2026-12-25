@@ -16,7 +16,7 @@ import { VideoEncoderClient } from '../render/video-encoder.js';
 export const RESOLUTION_PRESETS = Object.freeze({
   '720p': { label: '1280×720 (HD 16:9)', width: 1280, height: 720 },
   '1080p': { label: '1920×1080 (Full HD 16:9)', width: 1920, height: 1080 },
-  '4k': { label: '3840×2160 (4K UHD · WebGPU TSR)', width: 3840, height: 2160 },
+  '4k': { label: '3840×2160 (4K UHD · WebGPU)', width: 3840, height: 2160 },
   'vertical-1080': { label: '1080 × 1920 (Vertical 9:16)', width: 1080, height: 1920 },
   'vertical-720': { label: '720×1280 (Vertical HD 9:16)', width: 720, height: 1280 },
   'square-1080': { label: '1080×1080 (Square 1:1)', width: 1080, height: 1080 },
@@ -340,7 +340,7 @@ export class VideoRenderManager {
     backdrop.innerHTML = `
       <style>
         .vr-backdrop {
-          position: fixed; inset: 0; z-index: 100065;
+          position: fixed; inset: 0; z-index: var(--z-modal, 100065);
           background: rgba(8, 10, 14, 0.76); backdrop-filter: blur(4px);
           padding: 16px; box-sizing: border-box; overflow: auto;
         }
@@ -569,8 +569,8 @@ export class VideoRenderManager {
                   <div class="vr-field">
                     <label for="vr-rust-samples">Samples (SPP)</label>
                     <select id="vr-rust-samples" class="vr-select">
-                      <option value="1">1 (Opt A1 · Kiến trúc 1080p→4K)</option>
-                      <option value="2">2 (Opt A3/A2 · Chất lượng 4K TSR)</option>
+                      <option value="1">1 (Draft · Architectural 1080p→4K)</option>
+                      <option value="2">2 (Quality · 4K TSR)</option>
                       <option value="4">4 (Ultra-Fast Draft)</option>
                       <option value="8" selected>8 (Fast + Temporal)</option>
                       <option value="16">16 (Standard)</option>
@@ -627,7 +627,7 @@ export class VideoRenderManager {
                   <label for="vr-4k-profile">WebGPU 4K Quick Profile (Tùy chọn iGPU / Kiến trúc / Studio)</label>
                   <select id="vr-4k-profile" class="vr-select" style="margin-bottom:6px;">
                     <option value="custom" selected>Tùy chỉnh thủ công (Custom)</option>
-                    <option value="opt_a3">Opt A3 — iGPU Mặc định (720p→4K 3× TSR · 2 spp)</option>
+                    <option value="opt_a3">Opt A3 — iGPU (720p→4K 3× TSR · 2 spp)</option>
                     <option value="opt_a1">Opt A1 — Kiến trúc Sắc nét (1080p→4K 2× TSR · 1 spp)</option>
                     <option value="opt_a2">Opt A2 — Studio Cao cấp M3/dGPU (1080p→4K 2× TSR · 2 spp)</option>
                   </select>
@@ -639,7 +639,7 @@ export class VideoRenderManager {
                     <option value="performance">Performance (0.50× TSR)</option>
                     <option value="balanced">Balanced (0.58× TSR)</option>
                     <option value="quality">Quality (0.67× TSR)</option>
-                    <option value="off">Native Off (1.00×)</option>
+                    <option value="off">Native · No upscaling (1.00×)</option>
                   </select>
                 </div>
               </div>
@@ -667,7 +667,7 @@ export class VideoRenderManager {
                   <select id="vr-res-preset" class="vr-select">
                     <option value="720p" selected>1280×720 (HD 16:9)</option>
                     <option value="1080p">1920×1080 (Full HD 16:9)</option>
-                    <option value="4k">3840×2160 (4K UHD · WebGPU TSR)</option>
+                    <option value="4k">3840×2160 (4K UHD · WebGPU)</option>
                     <option value="vertical-1080">1080 × 1920 (Vertical 9:16)</option>
                     <option value="vertical-720">720×1280 (9:16 Vertical HD)</option>
                     <option value="square-1080">1080×1080 (1:1 Square)</option>
@@ -875,7 +875,9 @@ export class VideoRenderManager {
           engSel.dispatchEvent(new Event('change'));
         }
         const upSel = this._q('#vr-upscale');
-        if (upSel) upSel.value = 'auto';
+        if (upSel) upSel.value = 'off';
+        this._q('#vr-4k-profile').value = 'custom';
+        this._q('#vr-scale-pct').value = '100';
       }
       if (key === 'viewport') {
         const canvas = this._getEngine()?.renderer?.domElement;
@@ -1171,6 +1173,8 @@ export class VideoRenderManager {
     const scalePercent = parseInt(this._q('#vr-scale-pct').value, 10) || 100;
     const { width, height } = computeScaledResolution(rawW, rawH, scalePercent, format, engine);
 
+    const pct = Math.max(10, Math.min(100, scalePercent)) / 100;
+    const exceedsBudget = Math.round(rawW*pct) > width+1 || Math.round(rawH*pct) > height+1;
     const startFrame = Math.max(0, parseInt(this._q('#vr-start').value, 10) || 0);
     const endFrame = Math.max(startFrame, parseInt(this._q('#vr-end').value, 10) || startFrame);
     const frameStep = Math.max(1, Math.min(30, parseInt(this._q('#vr-step').value, 10) || 1));
@@ -1201,6 +1205,7 @@ export class VideoRenderManager {
       rustTemporal: Boolean(this._q('#vr-rust-temporal').checked),
       rustShutter: parseFloat(this._q('#vr-rust-shutter').value) || 0,
       upscale,
+      exceedsBudget,
       exposure,
       width,
       height,
@@ -1306,6 +1311,10 @@ export class VideoRenderManager {
     }
 
     const opts = this._readOptionsFromUI();
+    if (opts.exceedsBudget) {
+      this._setStatus('Resolution exceeds the selected engine limit. Reduce dimensions or scale explicitly.', 'err');
+      return;
+    }
     const curFrame = tl ? Math.round(tl.currentFrame || 0) : opts.startFrame;
     const engLabel = this._engineLabel(opts.engine);
 
@@ -1400,6 +1409,10 @@ export class VideoRenderManager {
     }
 
     const opts = this._readOptionsFromUI();
+    if (opts.exceedsBudget) {
+      this._setStatus('Resolution exceeds the selected engine limit. Reduce dimensions or scale explicitly.', 'err');
+      return;
+    }
     if (opts.totalFrames > VIDEO_BUDGET.MAX_FRAMES) {
       this._setStatus(`Frame count ${opts.totalFrames} exceeds maximum budget (${VIDEO_BUDGET.MAX_FRAMES} frames). Increase Step or reduce range.`, 'err');
       return;

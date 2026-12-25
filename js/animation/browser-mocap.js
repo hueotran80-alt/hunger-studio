@@ -15,6 +15,7 @@
  */
 
 import { SKELETON_JOINTS, median as medianOf } from './mocap-math.js';
+import { supportsBrowserMocap } from './mocap-support.js';
 import { CameraMotionEstimator } from './camera-motion.js';
 import { openVideoFrameStream, isWebCodecsSupported } from './video-decoder.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
@@ -930,16 +931,7 @@ export class BrowserMocapEngine {
   }
 
   /** WebAssembly + Canvas are the only hard requirements (GPU delegate optional). */
-  static isSupported() {
-    if (typeof WebAssembly === 'undefined') return false;
-    if (typeof document === 'undefined') return false;
-    try {
-      const canvas = document.createElement('canvas');
-      return !!(canvas.getContext('2d') || canvas.getContext('webgl2'));
-    } catch (_) {
-      return false;
-    }
-  }
+  static isSupported() { return supportsBrowserMocap(); }
 
   /**
    * Converts MediaPipe world landmarks (meters, hip origin) into studio joints.

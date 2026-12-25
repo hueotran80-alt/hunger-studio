@@ -243,9 +243,11 @@ export class ShaderGraph {
     }
   }
 
-  static createDefault() {
+  static createDefault(initialBaseColor = null) {
     const g = new ShaderGraph();
-    const bsdf = g.addNode('PrincipledBSDF', 260, 120);
+    const bsdf = g.addNode('PrincipledBSDF', 260, 120,
+      typeof initialBaseColor === 'string' && /^#[0-9a-f]{6}$/i.test(initialBaseColor)
+        ? { baseColor: initialBaseColor } : {});
     const out = g.addNode('MaterialOutput', 540, 120);
     g.connect(bsdf.id, 'bsdf', out.id, 'surface');
     g.topologyRevision = 1;

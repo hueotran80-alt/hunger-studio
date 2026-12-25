@@ -329,6 +329,8 @@ await test('Selection never pollutes textured materials with blank gray ShaderGr
   sm.select(mesh);
   editor.syncFromSelection();
 
+  assert.equal(editor.targetMaterial, mesh.material, 'Headless sync must actually follow the selected material');
+  assert.ok(editor.graph, 'Selection must create an editable in-memory graph');
   assert.equal(getShaderGraphForMaterial(mesh.material), null, 'Selecting object must NOT attach a blank gray shaderGraphJson');
   assert.ok(mesh.material.map, 'Diffuse texture map remains intact after selection');
 });

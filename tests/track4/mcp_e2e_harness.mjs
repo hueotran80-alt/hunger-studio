@@ -160,7 +160,7 @@ export async function clickConfirmButton(cdp, selector, timeoutMs = 5000) {
 export async function waitStudioReady(cdp, timeoutMs = 30000) {
   const bootState = await cdp.evalAsync(`(async () => {
     for (let i = 0; i < 160; i++) {
-      if (window.app?.engine?._rendererReady && window.studioBridge?.ws?.readyState === 1 && window.commandRegistry?.snapshot().tools >= 50 && window.agent) {
+      if (window.app?.engine?._rendererReady && window.app?._advancedLoaded && window.app?.inspector?.contentBody?.dataset?.inspectorTabReady === 'true' && window.studioBridge?.ws?.readyState === 1 && window.commandRegistry?.snapshot().tools >= 50 && window.agent) {
         return { ok: true, backend: window.app.engine.renderer.backend.isWebGLBackend ? 'WebGL' : 'WebGPU' };
       }
       await new Promise(r => setTimeout(r, 150));
@@ -203,6 +203,10 @@ export async function captureBaselineSnapshot(cdp) {
  */
 export async function reloadAndVerifyCleanBaseline(cdp, pageUrl, initialBaseline = null) {
   await cdp.evalAsync(`(() => {
+    if (window.app?.projectSession) {
+      window.app.projectSession.saved = window.app.projectSession.revision;
+      window.app.projectSession.cloudSaved = window.app.projectSession.revision;
+    }
     try { localStorage.clear(); sessionStorage.clear(); } catch {}
     if (window.__track4EdgeTestSocket) { try { window.__track4EdgeTestSocket.close(); } catch {} delete window.__track4EdgeTestSocket; }
   })()`).catch(() => {});

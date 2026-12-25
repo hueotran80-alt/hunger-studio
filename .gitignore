@@ -53,3 +53,6 @@ models/uploaded_mocap.png
 # Node / Vite production build (additive; dev flow stays server.py)
 node_modules/
 dist/
+
+/.dist-gzip/
+/js/ui/shell.generated.js

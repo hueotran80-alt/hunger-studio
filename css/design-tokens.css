@@ -21,7 +21,7 @@ html[data-theme="studio-graphite"] {
   --text-secondary: #a2abb9;
   --text-muted: #96a0b0;
   --text-dim: #8892a3;
-  --text-on-accent: #ffffff;
+  --text-on-accent: #13100d;
 
   --accent-primary: #d97706;
   --accent-hover: #ea8a1a;
@@ -31,6 +31,7 @@ html[data-theme="studio-graphite"] {
   --semantic-ok: #10b981;
   --semantic-warn: #f59e0b;
   --semantic-danger: #ef4444;
+  --danger-action: #a42a25;
   --semantic-info: #38bdf8;
 
   --semantic-ok-bg: rgba(16, 185, 129, 0.14);
@@ -67,7 +68,7 @@ html[data-theme="blender-classic"] {
   --text-on-accent: #ffffff;
 
   --accent-primary: #4772b3;
-  --accent-hover: #5884c7;
+  --accent-hover: #4069a6;
   --accent-active: #3a609c;
   --accent-secondary: #e28522;
 }
@@ -147,6 +148,15 @@ html[data-theme="daylight-studio"] {
 
 /* Fluid Density & Scale Variables */
 :root {
+  --b-font-main: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --b-font-mono: "JetBrains Mono", Consolas, "Courier New", monospace;
+  --z-dock: 100;
+  --z-mobile-drawer: 890;
+  --z-copilot: 940;
+  --z-header: 980;
+  --z-popover: 1000;
+  --z-modal: 10050;
+  --z-toast: 10080;
   --ui-scale: 1;
   --density-pad-y: 4px;
   --density-pad-x: 8px;
@@ -191,13 +201,13 @@ html[data-density="spacious"] {
   font-size: 12px;
   font-weight: 600;
   text-decoration: none;
-  box-shadow: var(--shadow-popover);
   transition: top 0.12s ease;
 }
 
 .skip-link:focus,
 .skip-link:focus-visible {
   top: 10px;
+  box-shadow: var(--shadow-popover);
   outline: 2px solid var(--text-primary);
   outline-offset: 2px;
 }

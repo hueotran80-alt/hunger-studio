@@ -8,6 +8,8 @@ RUN npm ci
 
 COPY vite.config.js index.html embed.html motion.html robots.txt sitemap.xml manifest.webmanifest LICENSE THIRD_PARTY_LICENSES.md PRIVACY.md TERMS.md ./
 COPY css/ ./css/
+COPY src/ui/ ./src/ui/
+COPY tsconfig.json ./
 COPY js/ ./js/
 COPY vendor/ ./vendor/
 COPY models/ ./models/
@@ -34,6 +36,7 @@ COPY js/agent/catalog/material-render.json ./js/agent/catalog/material-render.js
 COPY scripts/blend_to_glb.py ./scripts/blend_to_glb.py
 COPY LICENSE THIRD_PARTY_LICENSES.md PRIVACY.md TERMS.md ./
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/.dist-gzip ./.dist-gzip
 
 RUN mkdir -p /app/cloud_data && chown -R studio:studio /app
 USER studio

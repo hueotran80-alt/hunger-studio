@@ -21,16 +21,20 @@ export function isTextEntryTarget(target = document.activeElement) {
   return role === 'textbox' || role === 'searchbox' || role === 'combobox' || role === 'spinbutton';
 }
 
+export const MODAL_SELECTOR = '.ss-backdrop, .cp-backdrop, .vr-backdrop, .wbs-modal-backdrop, ' +
+    '.fb-backdrop, .hunger-history-backdrop, #wbs-info-dialog-backdrop, ' +
+    '.agent-confirm-backdrop, .blender-kf-modal.is-open, dialog[open]';
+
 export function hasModalOverlay() {
   if (typeof document === 'undefined') return false;
-  const hit = document.querySelector(
-    '.ss-backdrop:not([hidden]), .cp-backdrop:not([hidden]), .vr-backdrop:not([hidden]), ' +
-    '.wbs-modal-backdrop:not([hidden]), ' +
-    '.agent-confirm-backdrop, .blender-kf-modal.is-open, dialog[open]'
-  );
-  if (!hit) return false;
-  if (hit.style && hit.style.display === 'none') return false;
-  return true;
+  const selector = MODAL_SELECTOR;
+  const hits = document.querySelectorAll?.(selector) ?? [document.querySelector(selector)];
+  for (const el of hits) {
+    if (!el || el.hidden || el.style?.display === 'none') continue;
+    if (el.checkVisibility?.({ visibilityProperty: true }) === false) continue;
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -46,8 +50,12 @@ export function isModalTransformActive() {
   );
 }
 
+export function hasGraphFocus() {
+  return !!globalThis.document?.activeElement?.closest?.('#graph-editor');
+}
+
 export function shouldBlockViewportShortcut() {
-  return isTextEntryTarget() || hasModalOverlay() || isModalTransformActive();
+  return hasGraphFocus() || isTextEntryTarget() || hasModalOverlay() || isModalTransformActive();
 }
 
 export function isInteractiveTarget(target = document.activeElement) {

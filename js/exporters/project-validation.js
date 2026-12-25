@@ -1,0 +1,75 @@
+import { forEachMaterialTexture } from '../core/data-blocks.js';
+
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+const named = item => record(item) && (item.name == null || typeof item.name === 'string');
+const table = (value, valid) => record(value) && Object.entries(value).every(([key, entry]) => valid(entry, key));
+const vector = (value, size) => Array.isArray(value) && value.length === size && value.every(Number.isFinite);
+
+export function validateProject(data) {
+  if (data.objects !== undefined && (!Array.isArray(data.objects) || !data.objects.every(item =>
+    named(item) && ['position', 'rotation', 'scale'].every(k => item[k] == null || vector(item[k], 3))))) {
+    throw new Error('Invalid project object or transform.');
+  }
+  if (data.sceneGraph) {
+    const ids = new Set();
+    const visit = node => {
+      if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
+          (node.userData != null && !record(node.userData)) ||
+          (node.matrix != null && !vector(node.matrix, 16)) ||
+          (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
+      ids.add(node.uuid);
+      node.children?.forEach(visit);
+    };
+    visit(data.sceneGraph.object);
+  }
+  if (data.dataBlocks != null && !table(data.dataBlocks, (entries, key) =>
+    key === 'version' ? Number.isInteger(entries) : table(entries, entry =>
+    record(entry) && (entry.users == null || Array.isArray(entry.users))))) throw new Error('Invalid data blocks.');
+  if (data.paintStacks != null && !table(data.paintStacks, stack => table(stack, slot =>
+    record(slot) && Array.isArray(slot.layers) && slot.layers.every(record)))) throw new Error('Invalid paint layers.');
+
+  if (data.scatterGroups != null && !table(data.scatterGroups, group => {
+    const field = group?.matrices;
+    if (Array.isArray(field) || field instanceof Float32Array) return field.length % 16 === 0 && field.every(Number.isFinite);
+    if (!field?.__f32 || typeof field.data !== 'string' || field.data.length % 4) return false;
+    const padding = field.data.endsWith('==') ? 2 : field.data.endsWith('=') ? 1 : 0;
+    return /^[A-Za-z0-9+/]*={0,2}$/.test(field.data) && (field.data.length / 4 * 3 - padding) % 64 === 0;
+  })) throw new Error('Invalid instance matrices.');
+
+  const tree = data.collectionsData;
+  if (tree == null) return;
+  const valid = (list, fields) => Array.isArray(list) && list.every(entry =>
+    named(entry) && typeof entry.id === 'string' && entry.id &&
+    fields.every(field => entry[field] == null ||
+      (Array.isArray(entry[field]) && entry[field].every(id => typeof id === 'string'))));
+  if (!valid(tree.collections, ['childIds', 'objectUuids']) ||
+      !valid(tree.viewLayers ?? [], ['excludedCollectionIds', 'holdoutCollectionIds'])) {
+    throw new Error('Invalid project collections or view layers.');
+  }
+  const byId = new Map(tree.collections.map(c => [c.id, c]));
+  if (byId.size !== tree.collections.length) throw new Error('Duplicate collection.');
+  for (const c of tree.collections) {
+    const path = new Set();
+    for (let node = c; node; node = byId.get(node.parentId)) {
+      if (path.has(node.id) || (node.parentId != null && !byId.has(node.parentId))) {
+        throw new Error('Invalid collection parent.');
+      }
+      path.add(node.id);
+    }
+    if (c.childIds?.some(id => byId.get(id)?.parentId !== c.id)) throw new Error('Invalid collection child.');
+  }
+}
+
+// Only for newly decoded, unpublished nodes. Shared textures are released once.
+export function disposePrepared(nodes) {
+  const resources = new Set();
+  for (const root of nodes) root.traverse(node => {
+    if (node.geometry) resources.add(node.geometry);
+    for (const m of [node.material, node.userData?.__importedMaterial].flat()) {
+      if (!m) continue;
+      resources.add(m);
+      forEachMaterialTexture(m, texture => resources.add(texture));
+    }
+  });
+  for (const resource of resources) resource.dispose?.();
+}

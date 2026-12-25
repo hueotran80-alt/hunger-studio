@@ -168,18 +168,12 @@ export class BlenderProTools {
     const shouldHide = forceHide === null ? !currentlyHidden : Boolean(forceHide);
 
     document.body.classList.toggle('app-no-bottom-dock', shouldHide);
+    this.app?.dockviewWorkspace?.setBottomDockVisible?.(!shouldHide);
 
-    // Sync workspace tab active indicator cleanly
+    // Only keep "Viewport (Full)" highlighted when explicitly switched via setWorkspace('viewport').
     const viewportTab = document.querySelector('.workspace-tab[data-workspace="viewport"]');
-    const allTabs = document.querySelectorAll('.workspace-tab');
-    if (shouldHide) {
-      const activeNonVp = Array.from(allTabs).find(t => t.classList.contains('active') && t.dataset.workspace !== 'viewport');
-      if (activeNonVp) this._lastDockWorkspace = activeNonVp.dataset.workspace || 'layout';
-      if (viewportTab) {
-        allTabs.forEach(t => t.classList.remove('active'));
-        viewportTab.classList.add('active');
-      }
-    } else if (viewportTab && viewportTab.classList.contains('active')) {
+    if (!shouldHide && viewportTab && viewportTab.classList.contains('active')) {
+      const allTabs = document.querySelectorAll('.workspace-tab');
       allTabs.forEach(t => t.classList.remove('active'));
       const restoreTab = document.querySelector(`.workspace-tab[data-workspace="${this._lastDockWorkspace || 'layout'}"]`);
       restoreTab?.classList.add('active');
@@ -207,6 +201,7 @@ export class BlenderProTools {
     const currentlyFull = document.body.classList.contains('app-fullscreen-viewport');
     const shouldFull = forceFull === null ? !currentlyFull : Boolean(forceFull);
     document.body.classList.toggle('app-fullscreen-viewport', shouldFull);
+    this.app?.dockviewWorkspace?.setFullscreenViewport?.(shouldFull);
 
     const btn = document.getElementById('btn-fullscreen-viewport');
     if (btn) {
@@ -600,6 +595,12 @@ export class BlenderProTools {
         } else if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('hunger:open-preferences'));
         }
+        return true;
+      case 'openProject':
+        this.app?.openProjectFilePicker?.();
+        return true;
+      case 'newProject':
+        this.app?.startNewProject?.();
         return true;
       default:
         return false;
@@ -1587,6 +1588,7 @@ export class BlenderProTools {
   // =========================================================================
 
   _onWindowKeyDown(event) {
+    if (event.defaultPrevented || event.isComposing || event.target?.closest?.('#graph-editor')) return;
     // Allow Screen 2 / Fullscreen toggle anywhere outside pure text typing (even during dialog/viewport)
     const tag = document.activeElement ? document.activeElement.tagName.toLowerCase() : '';
     const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select' || document.activeElement?.isContentEditable;
@@ -1619,15 +1621,31 @@ export class BlenderProTools {
 
     if (shouldBlockViewportShortcut()) return;
 
-    // Global Command Palette / Quick Favorites / Preferences (allow Ctrl or Cmd on macOS)
+    // Global Command Palette / Quick Favorites / Preferences / Open & New Project (Ctrl or Cmd on macOS)
     const pressedCombo = keyEventToCombo(event);
+    const customBindings = userPreferences.getAll().customKeybindings || {};
     if (!isTyping && pressedCombo && !this.modalTransform?.isActive && !this.editMode?._knifeSession) {
-      for (const globalAction of ['commandPalette', 'quickFavorites', 'preferences']) {
-        if (pressedCombo === userPreferences.getEffectiveKeybinding(globalAction)) {
+      const globalActions = ['commandPalette', 'quickFavorites', 'preferences', 'openProject', 'newProject'];
+      for (const globalAction of globalActions) {
+        const effective = userPreferences.getEffectiveKeybinding(globalAction);
+        if (effective && pressedCombo === effective) {
           event.preventDefault();
           event.stopImmediatePropagation();
           this._runRebindableAction(globalAction);
           return;
+        }
+      }
+      // Swallow stale defaults of rebound global actions so bubble listeners never ghost-fire old bindings
+      for (const globalAction of globalActions) {
+        if (customBindings[globalAction] && DEFAULT_KEYBINDINGS[globalAction] && pressedCombo === DEFAULT_KEYBINDINGS[globalAction]) {
+          const claimedByOther = Object.keys(DEFAULT_KEYBINDINGS).some(
+            (id) => id !== globalAction && userPreferences.getEffectiveKeybinding(id) === pressedCombo
+          );
+          if (!claimedByOther) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
         }
       }
     }
@@ -1637,7 +1655,6 @@ export class BlenderProTools {
     if (this.modalTransform?.isActive || this.editMode?._knifeSession) return;
 
     // Custom keybinding overrides for core actions
-    const customBindings = userPreferences.getAll().customKeybindings || {};
     if (!isTyping && pressedCombo) {
       const rebindableActions = ['move', 'rotate', 'scale', 'focus', 'toggleEdit', 'toggleSidebar', 'duplicate', 'deleteObj'];
       for (const actionId of rebindableActions) {

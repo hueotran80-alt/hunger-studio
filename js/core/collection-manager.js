@@ -8,7 +8,8 @@
 import { dataBlockRegistry } from './data-blocks.js';
 
 export class CollectionManager {
-  constructor(sceneManager = null) {
+  constructor(sceneManager = null, registry = dataBlockRegistry) {
+    this.registry = registry;
     this.sceneManager = sceneManager;
     this.collections = new Map(); // id -> { id, name, parentId, childIds: [], objectUuids: Set, visible, renderable, holdout, color }
     this.viewLayers = new Map();  // id -> { id, name, excludedCollectionIds: Set, holdoutCollectionIds: Set }
@@ -20,7 +21,7 @@ export class CollectionManager {
   }
 
   reset() {
-    for (const id of this.collections.keys()) dataBlockRegistry.removeCollection(id);
+    for (const id of this.collections.keys()) this.registry.removeCollection(id);
     this.collections.clear();
     this.viewLayers.clear();
     this.collections.set(this.rootId, {
@@ -84,7 +85,7 @@ export class CollectionManager {
     }
     parent.childIds = parent.childIds.filter((x) => x !== collectionId);
     this.collections.delete(collectionId);
-    dataBlockRegistry.removeCollection(collectionId);
+    this.registry.removeCollection(collectionId);
     for (const vl of this.viewLayers.values()) {
       vl.excludedCollectionIds.delete(collectionId);
       vl.holdoutCollectionIds.delete(collectionId);
@@ -292,7 +293,7 @@ export class CollectionManager {
 
   _syncDataBlocks() {
     for (const col of this.collections.values()) {
-      const record = dataBlockRegistry.register('collections', col.id, {
+      const record = this.registry.register('collections', col.id, {
         name: col.name,
         parentId: col.parentId,
       });
@@ -326,7 +327,7 @@ export class CollectionManager {
 
   fromJSON(data, { silent = false } = {}) {
     if (!data || !Array.isArray(data.collections)) return;
-    for (const id of this.collections.keys()) dataBlockRegistry.removeCollection(id);
+    for (const id of this.collections.keys()) this.registry.removeCollection(id);
     this.collections.clear();
     for (const c of data.collections) {
       this.collections.set(c.id, {

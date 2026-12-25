@@ -7,7 +7,6 @@
  */
 
 import * as THREE from 'three';
-import { executeProceduralGeneration } from './procedural-texture-worker.js';
 import { textureLeaseRegistry } from './texture-lease-registry.js';
 
 const PROCEDURAL_NON_PIXEL_OPTION_KEYS = new Set([
@@ -321,6 +320,7 @@ export class ProceduralTextureClient {
           }
         });
       } else {
+        const { executeProceduralGeneration } = await import('./procedural-texture-worker.js');
         const res = executeProceduralGeneration(type, width, height, options);
         rawData = {
           width: res.width,

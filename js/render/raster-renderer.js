@@ -96,6 +96,7 @@ export class RasterRenderer {
    * @param {string} [options.preset='studio']
    */
   constructor(options = {}) {
+    this.engine = options.engine;
     this.renderer = options.renderer;
     this.scene = options.scene;
     this.camera = options.camera;
@@ -127,7 +128,7 @@ export class RasterRenderer {
 
     // Shadow setup
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     // Viewport overlay preservation (ViewHelper gizmo, transform controls)
     this.renderer.autoClear = false;
@@ -270,8 +271,9 @@ export class RasterRenderer {
     );
 
     try {
-      if (target) {
-        this.renderer.setRenderTarget(target);
+      if (target || !this.postProcessing?.enabled || this.preset === POST_PRESETS.FAST) {
+        if (target) this.renderer.setRenderTarget(target);
+        // Clear in the WebGPU scene pass, then restore overlay state.
         if (this.renderer.isWebGPURenderer) {
           const prevAutoClear = this.renderer.autoClear;
           this.renderer.autoClear = true;
@@ -280,15 +282,9 @@ export class RasterRenderer {
           this.renderer.clear();
           this.renderer.render(sc, cam);
         }
-      } else if (this.postProcessing && this.postProcessing.enabled && this.preset !== POST_PRESETS.FAST) {
-        if (postSwapped) {
-          this.postProcessing.updateCameraAndScene(cam, sc);
-        }
-        this.postProcessing.render(delta);
       } else {
-        // autoClear is disabled for viewport overlays, so clear explicitly (stills/resize).
-        this.renderer.clear();
-        this.renderer.render(sc, cam);
+        if (postSwapped) this.postProcessing.updateCameraAndScene(cam, sc);
+        this.postProcessing.render(delta);
       }
     } finally {
       if (postSwapped && prevPostCam && prevPostScene) {
@@ -332,9 +328,7 @@ export class RasterRenderer {
     } = options;
 
     if (!this.renderer || !sc || !cam) return '';
-    if (this.engine?.viewportGovernor?.isNavigating && typeof this.engine.viewportGovernor.settleNow === 'function') {
-      this.engine.viewportGovernor.settleNow(false);
-    }
+    this.engine?.viewportGovernor?.prepareCapture?.(cam);
 
     const origSize = new THREE.Vector2();
     this.renderer.getSize(origSize);
@@ -355,6 +349,7 @@ export class RasterRenderer {
     const hasExplicitSize = Boolean(width || height);
     const needsResize = targetWidth !== origSize.x || targetHeight !== origSize.y || (hasExplicitSize && origPixelRatio !== 1);
 
+    const savedLOD = this.engine?.lodManager?.forceLOD0?.();
     try {
       if (preset && preset !== this.preset) {
         this.setPreset(preset);
@@ -398,6 +393,7 @@ export class RasterRenderer {
 
       return this.renderer.domElement.toDataURL(mimeType, quality);
     } finally {
+      this.engine?.lodManager?.restoreLODs?.(savedLOD);
       if (transparent) {
         sc.background = origBackground;
         this.postProcessing?.setDofSuppressed?.(false);
@@ -430,6 +426,7 @@ export class RasterRenderer {
       if (origPreset !== this.preset) {
         this.setPreset(origPreset);
       }
+      this.engine?.requestRender?.();
     }
   }
 

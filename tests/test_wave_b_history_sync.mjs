@@ -128,7 +128,11 @@ await test('History panel, inspector Thin-Walled Glass, and False Color controls
   assert.ok(appSrc.includes('cmd.undoHistory'));
   assert.ok(appSrc.includes('openHistoryPanel'));
 
-  const inspSrc = fs.readFileSync(path.join(ROOT, 'js/ui/inspector.js'), 'utf8');
+  const inspDir = path.join(ROOT, 'js/ui/inspector');
+  const inspSrc = [
+    fs.readFileSync(path.join(ROOT, 'js/ui/inspector.js'), 'utf8'),
+    ...fs.readdirSync(inspDir).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(inspDir, f), 'utf8')),
+  ].join('\n');
   assert.ok(inspSrc.includes('id="mat-thin-walled"'));
   assert.ok(inspSrc.includes('thinWalled'));
 

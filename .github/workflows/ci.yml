@@ -118,7 +118,15 @@ jobs:
           fi
           REQUIRE_NO_SKIPS=1 node tests/test_track392_closeout.mjs --swiftshader
           npm run test:browser
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            npm run test:ui50:mutations
+          fi
           npm run test:dist
+          node tests/test_track53_workspace_dockview.mjs dist
+          node tests/test_track53_inspector_agent.mjs dist
+          node tests/test_track53_shortcuts_outliner.mjs dist
+          node tests/test_track53_editors_lifecycle.mjs dist
+          node tests/test_track53_mutations.mjs
           node tests/test_track431a2_dist_worker_smoke.mjs
           node --import ./tests/three-resolve-hooks.mjs tests/test_track41_parity_e2e.mjs --swiftshader
           node --import ./tests/three-resolve-hooks.mjs tests/test_track461_mcp_exit_gate.mjs --swiftshader

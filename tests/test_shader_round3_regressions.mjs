@@ -808,8 +808,12 @@ await test('Round 4 #3 & #4: inspectSceneBudget("product") includes scene env VR
   assert.ok(bDefault.envVramMB >= 0.99, `default inspectSceneBudget('product') must count scene env VRAM, got ${bDefault.envVramMB}`);
   assert.strictEqual(bDefault.envVramMB, bScene.envVramMB, 'default rootContainer budget must match full scene env VRAM');
 
-  // Verify Inspector scalar controls bind coalesced undo/redo commands
-  const inspectorSrc = fs.readFileSync(new URL('../js/ui/inspector.js', import.meta.url), 'utf8');
+  // Verify Inspector scalar controls bind coalesced undo/redo commands across modular Inspector source
+  const inspectorDir = new URL('../js/ui/inspector/', import.meta.url);
+  const inspectorSrc = [
+    fs.readFileSync(new URL('../js/ui/inspector.js', import.meta.url), 'utf8'),
+    ...fs.readdirSync(inspectorDir).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(new URL(f, inspectorDir), 'utf8')),
+  ].join('\n');
   assert.ok(inspectorSrc.includes("bindUndoableControl(roughSlider, 'Roughness'"), 'Inspector roughness slider must record undo');
   assert.ok(inspectorSrc.includes("bindUndoableControl(colorInput, 'Base Color'"), 'Inspector color picker must record undo');
   assert.ok(inspectorSrc.includes("bindUndoableControl(transSlider, 'Transmission'"), 'Inspector physical sliders must record undo');
@@ -1651,7 +1655,11 @@ await test('Round 8 #1 & #4: Texture history liveness + Inspector undo/sync + UI
   sm.clearHistory();
   assert.strictEqual(sm._isTextureLiveInHistory(removedTex), false, 'removedTex must no longer be live after clearHistory');
 
-  const inspSrc = fs.readFileSync(new URL('../js/ui/inspector.js', import.meta.url), 'utf8');
+  const inspDir = new URL('../js/ui/inspector/', import.meta.url);
+  const inspSrc = [
+    fs.readFileSync(new URL('../js/ui/inspector.js', import.meta.url), 'utf8'),
+    ...fs.readdirSync(inspDir).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(new URL(f, inspDir), 'utf8')),
+  ].join('\n');
   assert.ok(inspSrc.includes("historyChanged") && inspSrc.includes("action === 'undo'") && inspSrc.includes("action === 'redo'"),
     'Inspector must re-render synchronously on undo/redo historyChanged');
   for (const selector of ['#mat-alpha-test', '#mat-user-normal-scale', '#mat-tile-u', '#mat-tex-rot']) {

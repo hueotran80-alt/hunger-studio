@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { AgentError, assertArg } from './agent-core.js';
-import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const TYPES = ['glb', 'gltf', 'vrm', 'fbx', 'obj', 'stl', 'ply', 'hdr', 'exr', 'texture'];

@@ -338,8 +338,12 @@
       w.sceneManager.select(plantGroup);
       w.inspector.activeTab = 'object';
       w.inspector.render();
-      w.inspector.activeTab = 'material';
-      w.inspector.render();
+      if (typeof w.inspector.openTabAndWait === 'function') {
+        await w.inspector.openTabAndWait('material');
+      } else {
+        w.inspector.activeTab = 'material';
+        w.inspector.render();
+      }
 
       assert(leavesMesh.material.map === leafDiffuse, 'Inspector overwrote imported diffuse map with procedural Perlin noise!');
       assert(leavesMesh.material.normalMap === leafNormal, 'Inspector overwrote imported normal map!');

@@ -601,8 +601,11 @@ else
 fi
 
 echo
-echo "== 58/68  WebGPU Cycles X GPU Suite (high-perf adapter, TDR chunks, Texture Atlas, HDRI MIS, SVGF, 720p MP4) =="
-if command -v node >/dev/null 2>&1; then
+echo "== 58/68  WebGPU Cycles X GPU Suite (includes 3840x2160 ReSTIR and upscaling) =="
+if [ "${STUDIO_NO_4K:-0}" = "1" ] && [ "$FAST_MODE" = "1" ] && [ -z "${CI:-}" ]; then
+  echo "SKIP: local STUDIO_NO_4K=1, excluding Cycles X hardware suite"
+  SKIPPED_GROUPS+=("58/68 WebGPU Cycles X (local no-4K)")
+elif command -v node >/dev/null 2>&1; then
   run_trackable "58/68 WebGPU Cycles X" node tests/test_webgpu_cycles_x.mjs
 else
   echo "FAIL: node not found"
@@ -700,6 +703,10 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_beta_motion_telemetry.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_skeleton_templates_and_rig_pro.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_shader_round3_regressions.mjs || status=1
+  npm run check:ui || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track52_edit_entry.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs --test tests/test_track50_adapter.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_track50_orbit.mjs || status=1
   node --test tests/test_svgf_decoupled.mjs || status=1
   node tests/test_wave_a_ux_seo.mjs || status=1
   node tests/test_command_registry.mjs || status=1
@@ -837,6 +844,27 @@ if [ "$FAST_MODE" != "1" ]; then
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
   node tests/test_dist_production.mjs --build || status=1
+  node tests/test_track50_ui_safety_browser.mjs --software --mutations || status=1
+  node tests/test_track52_shell.mjs dist || status=1
+  node tests/test_track52_frontend.mjs dist || status=1
+  node tests/test_track53_workspace_dockview.mjs dist || status=1
+  node tests/test_track53_inspector_agent.mjs dist || status=1
+  node tests/test_track53_shortcuts_outliner.mjs dist || status=1
+  node tests/test_track53_editors_lifecycle.mjs dist || status=1
+  node tests/test_track53_mutations.mjs || status=1
+
+  # Local profiling and visual comparisons require an explicit host and baseline.
+  if [ "${STUDIO_TRACK5_VISUAL:-0}" = "1" ]; then
+    node tests/test_track50_frames.mjs "${TRACK5_REFERENCE:?set TRACK5_REFERENCE to the reference dist}" || status=1
+    node tests/test_track50_lighting.mjs || status=1
+    node tests/test_track50_output.mjs || status=1
+    node tests/test_track50_quality.mjs dist || status=1
+    node tests/test_track50_shadow.mjs "$TRACK5_REFERENCE" || status=1
+    node tests/test_track51_preview.mjs --screens-only || status=1
+    node tests/test_track52_startup_paths.mjs dist || status=1
+  else
+    SKIPPED_GROUPS+=("Tier 3 Track 5 local visual comparisons (STUDIO_TRACK5_VISUAL=0)")
+  fi
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48a_voice_browser.mjs --dist || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track48b_voice_actions_browser.mjs --dist || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track49a_multimodal_browser.mjs --dist || status=1
@@ -883,6 +911,11 @@ if [ "${#SKIPPED_GROUPS[@]}" -gt 0 ]; then
         67/*|68/*)
           if [ "$FAST_MODE" != "1" ]; then
             echo "FAIL: browser/dist skip disallowed when FAST_MODE=0 ($grp)"; status=1
+          fi
+          ;;
+        "Tier 3 Track 5"*)
+          if [ "${STUDIO_TRACK5_VISUAL:-0}" = "1" ]; then
+            echo "FAIL: Track 5 visual checks skipped despite explicit opt-in"; status=1
           fi
           ;;
         "Tier 3"*)

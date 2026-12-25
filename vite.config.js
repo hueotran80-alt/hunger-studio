@@ -18,6 +18,7 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 import path from 'node:path';
 import { runtimeFiles } from './assets/runtime-policy.mjs';
 import fs from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -215,7 +216,7 @@ function shipRuntimeAssets() {
           fs.copyFileSync(abs, dest);
         }
       }
-      for (const name of ['rapier', 'three-bvh-csg', 'three-mesh-bvh']) {
+      for (const name of ['dockview-core', 'rapier', 'three-bvh-csg', 'three-mesh-bvh']) {
         const rel = 'vendor/' + name + '/LICENSE';
         fs.mkdirSync(path.dirname(path.join(outDir, rel)), {recursive: true});
         fs.copyFileSync(path.join(root, rel), path.join(outDir, rel));
@@ -327,6 +328,22 @@ function shipRuntimeAssets() {
         }
       };
       walkOut(outDir);
+      // Python/Docker cold starts. Keep these outside public assets and R2.
+      if (outDir === path.join(root, 'dist')) {
+        const cache = path.join(root, '.dist-gzip');
+        fs.mkdirSync(cache, {recursive: true});
+        const keep = new Set();
+        for (const {p, size} of files) {
+          if (size < 65536 || size > 6 * 1024 * 1024 || path.dirname(p) !== path.join(outDir, 'assets')) continue;
+          if (!/-[A-Za-z0-9_-]{8,}\.(js|css)$/.test(p)) continue;
+          const name = path.basename(p) + '.gz';
+          keep.add(name);
+          fs.writeFileSync(path.join(cache, name), gzipSync(fs.readFileSync(p), {level: 5}));
+        }
+        for (const name of fs.readdirSync(cache)) {
+          if (/-[A-Za-z0-9_-]{8,}\.(js|css)\.gz$/.test(name) && !keep.has(name)) fs.unlinkSync(path.join(cache, name));
+        }
+      }
       const total = files.reduce((sum, f) => sum + f.size, 0);
       const heavy = files.filter((f) => limit > 0 && f.size > limit).sort((a, b) => b.size - a.size);
       console.log(`[ship-assets] dist total: ${mb(total)} in ${files.length} files`);
@@ -360,6 +377,17 @@ const clientRollupOptions = {
 export default defineConfig({
   // Runtime code uses root-absolute URLs (/models, /vendor) -> serve at root.
   base: '/',
+  esbuild: { jsx:'automatic' },
+  server: {
+    host:'127.0.0.1',
+    cors:false,
+    fs:{deny:[
+      '.env','.env.*','*.{crt,pem,key}','**/.git/**','**/.studio_token',
+      '**/{cloud_data,cloud,cloudflare,supabase,scripts,crates,audit,temp,tmp,.agents,bench_out,.venv}/**',
+      '**/{ai_config,cloud_config*}.json','**/*.{py,pyc,sqlite,sqlite3,db,db-wal,db-shm}',
+    ]},
+    proxy:{ '/api':{target:'http://127.0.0.1:8080',ws:true} },
+  },
   publicDir: false, // assets are copied explicitly by copyRuntimeAssets
   resolve: {
     // Mirrors the browser import map in index.html (order matters).
@@ -408,6 +436,7 @@ export default defineConfig({
     : {}),
   build: {
     outDir: 'dist',
+    license: {fileName:'DEPENDENCY_LICENSES.md'},
     target: 'es2022', // geometry-worker.js uses top-level await
     sourcemap: false, // 0% source maps in commercial production builds
     ...(useCloudflarePlugin ? {} : { rollupOptions: clientRollupOptions }),

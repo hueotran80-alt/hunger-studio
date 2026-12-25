@@ -472,19 +472,19 @@ export class AICopilot {
         bottom: 50px;
         left: 60px;
         right: auto;
-        width: 440px;
-        max-width: calc(100vw - 48px);
-        height: 580px;
-        max-height: calc(100vh - 120px);
-        background-color: #242424;
-        border: 1px solid #444444;
+        width: min(440px, calc(100vw - 24px));
+        max-width: calc(100vw - 24px);
+        height: min(580px, calc(100dvh - 104px));
+        max-height: calc(100dvh - 90px);
+        background-color: var(--surface-1, #242424);
+        border: 1px solid var(--border-strong, #444444);
         border-radius: 8px;
-        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.05);
+        box-shadow: var(--shadow-modal, 0 16px 40px rgba(0, 0, 0, 0.65));
         display: flex;
         flex-direction: column;
-        z-index: 10000;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-        color: #e0e0e0;
+        z-index: var(--z-copilot, 940);
+        font-family: var(--b-font-main, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+        color: var(--text-primary, #e0e0e0);
         overflow: hidden;
         transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
       }
@@ -502,8 +502,8 @@ export class AICopilot {
       .copilot-header {
         height: 44px;
         flex-shrink: 0;
-        background: linear-gradient(180deg, #2f2f2f 0%, #282828 100%);
-        border-bottom: 1px solid #3c3c3c;
+        background: var(--surface-2, #282828);
+        border-bottom: 1px solid var(--border-base, #3c3c3c);
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -538,7 +538,7 @@ export class AICopilot {
       .copilot-title {
         font-size: 13px;
         font-weight: 600;
-        color: #f1f2f6;
+        color: var(--text-primary, #f1f2f6);
         white-space: nowrap;
         flex-shrink: 0;
       }
@@ -548,9 +548,9 @@ export class AICopilot {
         padding: 2px 6px;
         border-radius: 4px;
         font-weight: 500;
-        background-color: #383838;
-        color: #00cec9;
-        border: 1px solid rgba(0, 206, 201, 0.3);
+        background-color: var(--surface-3, #383838);
+        color: var(--semantic-info, #00cec9);
+        border: 1px solid var(--semantic-info-border, rgba(0, 206, 201, 0.3));
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -585,7 +585,7 @@ export class AICopilot {
         height: 26px;
         background: transparent;
         border: none;
-        color: #999;
+        color: var(--text-secondary, #999);
         border-radius: 4px;
         display: flex;
         align-items: center;
@@ -595,51 +595,49 @@ export class AICopilot {
       }
 
       .copilot-btn-icon:hover {
-        background-color: #3e3e3e;
-        color: #fff;
+        background-color: var(--surface-3, #3e3e3e);
+        color: var(--text-primary, #fff);
       }
 
       /* Quick Prompts Bar */
       .copilot-quick-prompts {
         display: flex;
+        flex-wrap: wrap;
         gap: 6px;
         padding: 8px 12px;
-        overflow-x: auto;
-        background-color: #1c1c1c;
-        border-bottom: 1px solid #333333;
-        scrollbar-width: thin;
-        scrollbar-color: #444 #1c1c1c;
+        overflow: visible;
+        background-color: var(--surface-0, #1c1c1c);
+        border-bottom: 1px solid var(--border-base, #333333);
         flex-shrink: 0;
       }
 
       .quick-chip {
         white-space: nowrap;
-        background-color: #2b2b2b;
-        color: #b2bec3;
+        background-color: var(--surface-2, #2b2b2b);
+        color: var(--text-secondary, #b2bec3);
         font-size: 11px;
         padding: 4px 10px;
         border-radius: 12px;
-        border: 1px solid #3c3c3c;
+        border: 1px solid var(--border-base, #3c3c3c);
         cursor: pointer;
         transition: all 0.15s ease;
         flex-shrink: 0;
       }
 
       .quick-chip:hover {
-        background-color: #3d3d3d;
-        color: #fff;
-        border-color: #e67e22;
-        transform: translateY(-1px);
+        background-color: var(--surface-3, #3d3d3d);
+        color: var(--text-primary, #fff);
+        border-color: var(--accent-primary, #e67e22);
       }
 
       .quick-chip.chip-edit {
-        border-color: rgba(0, 206, 201, 0.5);
-        color: #81ecec;
+        border-color: var(--semantic-info-border, rgba(0, 206, 201, 0.5));
+        color: var(--semantic-info, #81ecec);
       }
 
       .quick-chip.chip-edit:hover {
-        background-color: #006266;
-        color: #fff;
+        background-color: var(--semantic-info-bg, #006266);
+        color: var(--text-primary, #fff);
       }
 
       /* Chat Messages Scrollview */
@@ -651,7 +649,7 @@ export class AICopilot {
         display: flex;
         flex-direction: column;
         gap: 12px;
-        background-color: #1e1e1e;
+        background-color: var(--surface-0, #1e1e1e);
       }
 
       .copilot-msg {
@@ -683,24 +681,24 @@ export class AICopilot {
       }
 
       .copilot-msg.user .copilot-msg-bubble {
-        background-color: #1e3799;
-        color: #ffffff;
+        background-color: var(--accent-primary, #1e3799);
+        color: var(--text-on-accent, #ffffff);
         border-bottom-right-radius: 2px;
       }
 
       .copilot-msg.bot .copilot-msg-bubble {
-        background-color: #2c2c2c;
-        color: #dfe6e9;
-        border: 1px solid #3a3a3a;
+        background-color: var(--surface-1, #2c2c2c);
+        color: var(--text-primary, #dfe6e9);
+        border: 1px solid var(--border-base, #3a3a3a);
         border-bottom-left-radius: 2px;
       }
 
       .copilot-msg-bubble blockquote {
         margin: 6px 0;
         padding: 6px 10px;
-        border-left: 3px solid #54a0ff;
-        background-color: rgba(255, 255, 255, 0.06);
-        color: #e2e8f0;
+        border-left: 3px solid var(--accent-secondary, #54a0ff);
+        background-color: var(--surface-2, rgba(255, 255, 255, 0.06));
+        color: var(--text-primary, #e2e8f0);
         border-radius: 0 4px 4px 0;
         font-size: 12px;
       }
@@ -797,27 +795,27 @@ export class AICopilot {
       /* Input Bar */
       .copilot-input-area {
         padding: 8px 12px;
-        background-color: #242424;
-        border-top: 1px solid #333333;
+        background-color: var(--surface-1, #242424);
+        border-top: 1px solid var(--border-base, #333333);
         display: flex;
         gap: 8px;
-        align-items: center;
+        align-items: flex-end;
         flex-shrink: 0;
       }
 
       .copilot-textarea {
         flex: 1;
-        background-color: #181818;
-        border: 1px solid #3a3a3a;
+        background-color: var(--surface-input, #181818);
+        border: 1px solid var(--border-strong, #3a3a3a);
         border-radius: 6px;
         padding: 8px 10px;
-        color: #ffffff;
+        color: var(--text-primary, #ffffff);
         font-family: inherit;
-        font-size: 12px;
+        font-size: 12.5px;
         resize: none;
-        height: 36px;
-        min-height: 36px;
-        max-height: 90px;
+        height: auto;
+        min-height: 44px;
+        max-height: 112px;
         line-height: 18px;
         box-sizing: border-box;
         outline: none;
@@ -825,17 +823,17 @@ export class AICopilot {
       }
 
       .copilot-textarea:focus {
-        border-color: #e67e22;
+        border-color: var(--accent-primary, #e67e22);
       }
 
       /* Image Upload & Attachment Tray */
       .copilot-img-btn {
         width: 34px;
         height: 34px;
-        background-color: #2b2b2b;
-        border: 1px solid #3e3e3e;
+        background-color: var(--surface-2, #2b2b2b);
+        border: 1px solid var(--border-base, #3e3e3e);
         border-radius: 6px;
-        color: #e0e0e0;
+        color: var(--text-primary, #e0e0e0);
         cursor: pointer;
         display: flex;
         align-items: center;
@@ -846,8 +844,8 @@ export class AICopilot {
       }
 
       .copilot-img-btn:hover {
-        background-color: #3d3d3d;
-        border-color: #3498db;
+        background-color: var(--surface-3, #3d3d3d);
+        border-color: var(--accent-primary, #3498db);
         color: #fff;
         transform: scale(1.04);
       }
@@ -1128,9 +1126,9 @@ export class AICopilot {
         right: auto;
         height: 32px;
         padding: 0 13px;
-        background: linear-gradient(135deg, #e67e22, #d35400);
-        color: white;
-        border: 1px solid rgba(255, 255, 255, 0.25);
+        background: var(--surface-1);
+        color: var(--text-primary);
+        border: 1px solid var(--border-base);
         border-radius: 16px;
         font-weight: 600;
         font-size: 11.5px;
@@ -1138,14 +1136,12 @@ export class AICopilot {
         align-items: center;
         gap: 6px;
         cursor: pointer;
-        box-shadow: 0 6px 18px rgba(230, 126, 34, 0.35);
         z-index: 30;
-        transition: all 0.2s ease;
       }
 
-      .copilot-fab-btn:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 12px 28px rgba(230, 126, 34, 0.6);
+      .copilot-fab-btn:is(:hover, :focus-visible) {
+        border-color: var(--accent-primary);
+        background: var(--surface-2);
       }
 
       /* Settings Modal */
@@ -1438,9 +1434,9 @@ export class AICopilot {
       }
 
       .copilot-human-mode-toggle {
-        background: rgba(0, 206, 201, 0.15);
-        border: 1px solid #00cec9;
-        color: #00cec9;
+        background: var(--semantic-info-bg, rgba(0, 206, 201, 0.15));
+        border: 1px solid var(--semantic-info-border, #00cec9);
+        color: var(--semantic-info, #00cec9);
         font-size: 11px;
         font-weight: 600;
         padding: 2px 8px;
@@ -1455,9 +1451,9 @@ export class AICopilot {
       }
 
       .copilot-human-mode-toggle.disabled {
-        background: #2a2a2a;
-        border-color: #444;
-        color: #888;
+        background: var(--surface-2, #2a2a2a);
+        border-color: var(--border-strong, #444);
+        color: var(--text-muted, #888);
       }
 
       /* Modular Skill Router Bar */
@@ -1466,47 +1462,47 @@ export class AICopilot {
         align-items: center;
         gap: 6px;
         padding: 5px 10px 0;
-        background: #1b1d22;
+        background: var(--surface-0, #1b1d22);
       }
       .copilot-skills-bar {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
         gap: 4px;
         padding: 7px 10px;
-        background: #1b1d22;
-        border-bottom: 1px solid #2e3138;
+        background: var(--surface-0, #1b1d22);
+        border-bottom: 1px solid var(--border-base, #2e3138);
         max-height: min(144px, 24vh);
         overflow-y: auto;
         flex-shrink: 0;
       }
       .copilot-skill-pill {
-        background: #252830;
-        border: 1px solid #383c46;
-        color: #c7ced9;
+        background: var(--surface-2, #252830);
+        border: 1px solid var(--border-base, #383c46);
+        color: var(--text-secondary, #c7ced9);
         font-size: 11px;
         font-weight: 500;
-        padding: 3px 2px;
+        padding: 3px 4px;
         border-radius: 5px;
         cursor: pointer;
         white-space: nowrap;
         transition: background-color 0.15s ease, border-color 0.15s ease;
       }
       .copilot-skill-pill:focus-visible {
-        outline: 2px solid #9ed0ff;
+        outline: 2px solid var(--accent-primary, #9ed0ff);
       }
       .copilot-skill-pill:hover {
-        border-color: #e67e22;
-        color: #fff;
+        border-color: var(--accent-primary, #e67e22);
+        color: var(--text-primary, #fff);
       }
       .copilot-skill-pill.auto-active {
-        background: rgba(52, 152, 219, 0.16);
-        border-color: rgba(84, 160, 255, 0.65);
-        color: #9ed0ff;
+        background: var(--semantic-info-bg, rgba(52, 152, 219, 0.16));
+        border-color: var(--semantic-info-border, rgba(84, 160, 255, 0.65));
+        color: var(--semantic-info, #9ed0ff);
       }
       .copilot-skill-pill.pinned {
-        background: rgba(230, 126, 34, 0.22);
-        border-color: #e67e22;
-        color: #ffd3a6;
+        background: var(--semantic-warn-bg, rgba(230, 126, 34, 0.22));
+        border-color: var(--accent-primary, #e67e22);
+        color: var(--accent-primary, #ffd3a6);
         font-weight: 600;
       }
 
@@ -1524,7 +1520,7 @@ export class AICopilot {
     this.fabBtn = document.createElement('button');
     this.fabBtn.className = 'copilot-fab-btn';
     this.fabBtn.style.display = 'flex';
-    this.fabBtn.innerHTML = `<span>✨</span><span>Hunger AI Copilot</span>`;
+    this.fabBtn.innerHTML = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="var(--accent-primary)"><path d="M6 2Q7 8 12 9Q7 10 6 16Q5 10 0 9Q5 8 6 2M12 0Q13 3 16 4Q13 5 12 8Q11 5 8 4Q11 3 12 0"/></svg><span>Hunger AI Copilot</span>`;
     const vpHost = document.getElementById('viewport-canvas-host') || this.container;
     vpHost.appendChild(this.fabBtn);
 
@@ -1595,7 +1591,7 @@ export class AICopilot {
         <button class="copilot-img-btn" id="copilot-viewport-btn" title="Capture current 3D viewport for AI">📷</button>
         <button class="copilot-img-btn" id="copilot-sceneref-btn" title="Attach Reference Image Plane from 3D scene">📌</button>
         <button class="copilot-mic-btn" id="copilot-mic-btn" title="Voice Input (Web Speech API)">🎙️</button>
-        <textarea class="copilot-textarea" id="copilot-input" rows="1" placeholder="Ask AI, attach an image 🖼️, or speak 🎙️..."></textarea>
+        <textarea class="copilot-textarea" id="copilot-input" rows="2" placeholder="Ask AI, attach an image 🖼️, or speak 🎙️..."></textarea>
         <button class="copilot-send-btn" id="copilot-send-btn" title="Send Request">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="22" y1="2" x2="11" y2="13"></line>

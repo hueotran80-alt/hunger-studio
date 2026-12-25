@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { LoadingManager } from 'three';
-import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
+import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { RapidStudio } from '../scripting/rapid-api.js';
 import { prefabLibrary } from '../scripting/prefab-library.js';

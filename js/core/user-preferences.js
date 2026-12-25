@@ -8,7 +8,15 @@
  * 100% safe to import in plain Node.js environments without window/localStorage.
  */
 
+import {
+  WORKSPACE_SCHEMA_VERSION,
+  sanitizeWorkspaceEntry,
+  sanitizeLiveWorkspaceLayout,
+  sanitizeAreaLayout,
+} from './workspace-schema.js';
+
 export const STORAGE_KEY = 'hunger_user_prefs_v1';
+const LEGACY_AREA_LAYOUT_KEY = 'wbs_workspace_layout_v1';
 
 export const THEME_IDS = Object.freeze([
   'studio-graphite',
@@ -45,7 +53,46 @@ export const DEFAULT_KEYBINDINGS = Object.freeze({
   commandPalette: 'Ctrl+K',
   quickFavorites: 'Q',
   preferences: 'Ctrl+,',
+  openProject: 'Ctrl+O',
+  newProject: '',
 });
+
+/**
+ * Browser/OS reserved shortcuts that web apps cannot reliably intercept across
+ * Chrome/Safari/Edge/Firefox (e.g., new window, close tab, reload, quit).
+ */
+export const BROWSER_RESERVED_COMBOS = Object.freeze(new Set([
+  'Ctrl+N',
+  'Ctrl+Shift+N',
+  'Ctrl+T',
+  'Ctrl+Shift+T',
+  'Ctrl+W',
+  'Ctrl+Shift+W',
+  'Ctrl+Q',
+  'Ctrl+R',
+  'Ctrl+Shift+R',
+  'Ctrl+L',
+]));
+
+export function isBrowserReservedCombo(combo) {
+  const normalized = normalizeKeyCombo(combo);
+  return normalized ? BROWSER_RESERVED_COMBOS.has(normalized) : false;
+}
+
+export function isMacPlatform() {
+  if (typeof navigator === 'undefined') return false;
+  const plat = String(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '');
+  return /mac|iphone|ipad|ipod/i.test(plat);
+}
+
+export function formatKeyComboForPlatform(combo, isMac = isMacPlatform()) {
+  const normalized = normalizeKeyCombo(combo);
+  if (!normalized) return '';
+  if (!isMac) return normalized;
+  return normalized
+    .replace(/\bCtrl\+/g, 'Cmd+')
+    .replace(/\bAlt\+/g, 'Opt+');
+}
 
 const DEFAULT_QUICK_FAVORITES = Object.freeze([
   'cmd.focus',
@@ -214,6 +261,7 @@ export function keyEventToCombo(event) {
 
 export function createDefaultPreferences() {
   return {
+    schemaVersion: WORKSPACE_SCHEMA_VERSION,
     theme: 'studio-graphite',
     uiScale: 1.0,
     density: 'comfortable',
@@ -225,27 +273,8 @@ export function createDefaultPreferences() {
     quickFavorites: [...DEFAULT_QUICK_FAVORITES],
     customKeybindings: {},
     savedWorkspaces: [],
+    workspaceLayout: null,
     commandFrequency: {},
-  };
-}
-
-function sanitizeWorkspaceEntry(ws, index = 0) {
-  if (!ws || typeof ws !== 'object') return null;
-  const rawName = typeof ws.name === 'string' ? ws.name.trim() : '';
-  const name = rawName ? rawName.slice(0, 64) : `Workspace ${index + 1}`;
-  const rawId = typeof ws.id === 'string' && ws.id.trim() ? ws.id.trim().slice(0, 64) : `ws_${index + 1}`;
-  const ratios = ws.panelRatios && typeof ws.panelRatios === 'object' ? ws.panelRatios : {};
-  return {
-    id: rawId,
-    name,
-    baseWorkspace: typeof ws.baseWorkspace === 'string' && ws.baseWorkspace.trim() ? ws.baseWorkspace.trim().slice(0, 48) : 'layout',
-    dockHidden: Boolean(ws.dockHidden),
-    activeDockPane: typeof ws.activeDockPane === 'string' && ws.activeDockPane.trim() ? ws.activeDockPane.trim().slice(0, 64) : '',
-    sidebarSide: SIDEBAR_SIDES.includes(ws.sidebarSide) ? ws.sidebarSide : 'right',
-    panelRatios: {
-      sidebarVw: Math.round(clampNumber(ratios.sidebarVw, 14, 42, DEFAULT_PANEL_RATIOS.sidebarVw) * 10) / 10,
-      dockDvh: Math.round(clampNumber(ratios.dockDvh, 14, 65, DEFAULT_PANEL_RATIOS.dockDvh) * 10) / 10,
-    },
   };
 }
 
@@ -304,7 +333,7 @@ function sanitizePreferences(raw, base = createDefaultPreferences()) {
     for (const [actionId, combo] of Object.entries(src.customKeybindings)) {
       if (typeof actionId !== 'string' || !actionId.trim()) continue;
       const norm = normalizeKeyCombo(combo);
-      if (norm && norm !== DEFAULT_KEYBINDINGS[actionId]) {
+      if (norm && !isBrowserReservedCombo(norm) && norm !== DEFAULT_KEYBINDINGS[actionId]) {
         cleaned[actionId.trim()] = norm;
       }
     }
@@ -321,6 +350,9 @@ function sanitizePreferences(raw, base = createDefaultPreferences()) {
       }
     });
     next.savedWorkspaces = list;
+  }
+  if (src.workspaceLayout !== undefined) {
+    next.workspaceLayout = sanitizeLiveWorkspaceLayout(src.workspaceLayout);
   }
   if (src.commandFrequency && typeof src.commandFrequency === 'object' && !Array.isArray(src.commandFrequency)) {
     const freq = {};
@@ -364,12 +396,54 @@ export class UserPreferencesStore {
     if (!storage) return;
     try {
       const raw = storage.getItem(this.storageKey);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      this._prefs = sanitizePreferences(parsed, createDefaultPreferences());
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        this._prefs = sanitizePreferences(parsed, createDefaultPreferences());
+      }
+      // One-time legacy migration from standalone wbs_workspace_layout_v1 into unified schema v2.
+      if (!this._prefs.workspaceLayout?.areaTree) {
+        const legacyRaw = storage.getItem(LEGACY_AREA_LAYOUT_KEY);
+        if (legacyRaw) {
+          const migratedArea = sanitizeAreaLayout(JSON.parse(legacyRaw));
+          if (migratedArea) {
+            this._prefs = {
+              ...this._prefs,
+              workspaceLayout: sanitizeLiveWorkspaceLayout({
+                ...(this._prefs.workspaceLayout || {}),
+                areaTree: migratedArea,
+              }),
+            };
+          }
+        }
+      }
     } catch (_) {
       this._prefs = createDefaultPreferences();
     }
+  }
+
+  getWorkspaceLayout() {
+    return clonePlain(this._prefs.workspaceLayout || null);
+  }
+
+  setWorkspaceLayout(patch) {
+    if (patch === null) {
+      this._prefs = { ...this._prefs, workspaceLayout: null };
+      this._persist();
+      this._emit();
+      return null;
+    }
+    if (!patch || typeof patch !== 'object') return this.getWorkspaceLayout();
+    const merged = {
+      ...(this._prefs.workspaceLayout || {}),
+      ...patch,
+    };
+    this._prefs = {
+      ...this._prefs,
+      workspaceLayout: sanitizeLiveWorkspaceLayout(merged),
+    };
+    this._persist();
+    this._emit();
+    return this.getWorkspaceLayout();
   }
 
   _persist() {
@@ -482,7 +556,7 @@ export class UserPreferencesStore {
     if (typeof actionId !== 'string' || !actionId.trim()) return '';
     const key = actionId.trim();
     const normalized = normalizeKeyCombo(combo);
-    if (!normalized) return '';
+    if (!normalized || isBrowserReservedCombo(normalized)) return '';
 
     const nextBindings = { ...(this._prefs.customKeybindings || {}) };
     if (normalized === DEFAULT_KEYBINDINGS[key]) {

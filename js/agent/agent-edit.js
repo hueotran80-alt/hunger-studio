@@ -82,6 +82,17 @@ function editStatusSnapshot(ctx, em) {
   };
 }
 
+function prepareEditSession(ctx, em, agentId, reqCtx, toolId) {
+  if (!agentId) return null;
+  const mesh = ctx.mesh(agentId);
+  if (em.isActive && em.targetMesh === mesh) return null;
+  const pending = em.prepareEntry?.(mesh);
+  return pending?.then(ready => {
+    assertWritable(reqCtx, toolId);
+    if (!ready || ctx.mesh(agentId) !== mesh) invalid('Edit target changed while loading.', toolId);
+  });
+}
+
 function ensureActiveEditSession(ctx, em, agentId, toolId) {
   if (agentId) {
     const mesh = ctx.mesh(agentId);
@@ -299,6 +310,8 @@ export function createEditAndModifierTools(ctx) {
   const runEditMutation = async (reqCtx, toolId, agentId, fn) => {
     assertWritable(reqCtx, toolId);
     const em = ensureEditMode(ctx);
+    const pending = prepareEditSession(ctx, em, agentId, reqCtx, toolId);
+    if (pending) await pending;
     ensureActiveEditSession(ctx, em, agentId, toolId);
     return reqCtx.mutate(toolId, async () => {
       const prevSuppress = em._suppressUndo;
@@ -319,11 +332,13 @@ export function createEditAndModifierTools(ctx) {
       return editStatusSnapshot(ctx, ctx.app.editMode || null);
     },
 
-    enter(reqCtx, agentId) {
+    async enter(reqCtx, agentId) {
       assertWritable(reqCtx, 'edit.enter');
       if (!agentId) invalid('edit.enter requires agentId.', 'edit.enter');
       const mesh = ctx.mesh(agentId);
       const em = ensureEditMode(ctx);
+      const pending = prepareEditSession(ctx, em, agentId, reqCtx, 'edit.enter');
+      if (pending) await pending;
       if (em.isActive && em.targetMesh !== mesh) em.exit();
       const entered = em.enter(mesh);
       if (!entered) invalid(`Failed to enter Edit Mode for '${agentId}'.`, 'edit.enter');
@@ -333,6 +348,7 @@ export function createEditAndModifierTools(ctx) {
     exit(reqCtx) {
       assertWritable(reqCtx, 'edit.exit');
       const em = ctx.app.editMode;
+      em?.cancelPendingEntry?.();
       if (em?.isActive) em.exit();
       return editStatusSnapshot(ctx, em || null);
     },
@@ -354,6 +370,8 @@ export function createEditAndModifierTools(ctx) {
         invalid('edit.select requires an options object.', 'edit.select');
       }
       const em = ensureEditMode(ctx);
+      const pending = prepareEditSession(ctx, em, input.agentId, reqCtx, 'edit.select');
+      if (pending) await pending;
       ensureActiveEditSession(ctx, em, input.agentId, 'edit.select');
       if (input.selectionMode) {
         const sm = String(input.selectionMode).toLowerCase();
