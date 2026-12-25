@@ -203,6 +203,10 @@ export async function captureBaselineSnapshot(cdp) {
  */
 export async function reloadAndVerifyCleanBaseline(cdp, pageUrl, initialBaseline = null) {
   await cdp.evalAsync(`(() => {
+    if (window.app?.projectSession) {
+      window.app.projectSession.saved = window.app.projectSession.revision;
+      window.app.projectSession.cloudSaved = window.app.projectSession.revision;
+    }
     try { localStorage.clear(); sessionStorage.clear(); } catch {}
     if (window.__track4EdgeTestSocket) { try { window.__track4EdgeTestSocket.close(); } catch {} delete window.__track4EdgeTestSocket; }
   })()`).catch(() => {});
