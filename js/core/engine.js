@@ -1305,13 +1305,14 @@ export class Engine {
     window.addEventListener('blender:mode-changed', requestShadowRedraw);
     window.addEventListener('blender:objectTransformed', requestShadowRedraw);
 
-    // ResizeObserver for reliable container size tracking (rAF-coalesced to avoid observer loops)
+    // ResizeObserver for reliable container size tracking (microtask-coalesced before paint)
     if (window.ResizeObserver) {
-      this._resizeRafId = 0;
+      this._resizeQueued = false;
       this.resizeObserver = new ResizeObserver(() => {
-        if (this._resizeRafId) return;
-        this._resizeRafId = requestAnimationFrame(() => {
-          this._resizeRafId = 0;
+        if (this._resizeQueued) return;
+        this._resizeQueued = true;
+        queueMicrotask(() => {
+          this._resizeQueued = false;
           this.onResize();
         });
       });

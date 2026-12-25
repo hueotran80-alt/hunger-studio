@@ -122,22 +122,18 @@ export class DockviewWorkspaceHost {
     const next = host.nextSibling;
     const width = parent.clientWidth - (parent.querySelector('.blender-toolbar')?.offsetWidth || 0);
     const height = parent.clientHeight;
+    const vpEl = this._homes.get('viewport')?.el;
+    const vpSize = vpEl ? { vpW: vpEl.offsetWidth || 0, vpH: vpEl.offsetHeight || 0 } : null;
     host.remove();
-    try {
-      this._createGrid(host, width, height, initialLayout, panelRatios);
-    } catch (error) {
-      this._teardownApi();
-      this._restoreAllToStaticHomes();
-      throw error;
-    } finally {
-      parent.insertBefore(host, next);
-    }
+    try { this._createGrid(host, width, height, initialLayout, panelRatios, vpSize); }
+    catch (error) { this._teardownApi(); this._restoreAllToStaticHomes(); throw error; }
+    finally { parent.insertBefore(host, next); }
     clearMobileDrawerClasses();
     document.body.classList.add('dockview-active');
     this._scheduleResizeAndSync(false);
     return true;
   }
-  _createGrid(host, width, height, initialLayout, panelRatios) {
+  _createGrid(host, width, height, initialLayout, panelRatios, vpSize = null) {
     const api = createDockview(host, {
       theme: STUDIO_DOCKVIEW_THEME,
       defaultRenderer: 'always',
@@ -163,7 +159,7 @@ export class DockviewWorkspaceHost {
           api.clear();
         }
       }
-      if (!loaded) this._buildDefaultLayout(panelRatios, width, height);
+      if (!loaded) this._buildDefaultLayout(panelRatios, width, height, vpSize);
       if (this._bottomDockHidden) this._applyBottomDockVisibility(false);
       this._syncViewportGroupHeader();
     } finally {
@@ -191,12 +187,14 @@ export class DockviewWorkspaceHost {
       })
     );
   }
-  _buildDefaultLayout(panelRatios, width = this.hostEl.clientWidth, height = this.hostEl.clientHeight) {
+  _buildDefaultLayout(panelRatios, width = this.hostEl.clientWidth, height = this.hostEl.clientHeight, vpSize = null) {
     if (!this.api) return;
     const ratios = panelRatios || this.app?.userPreferences?.get?.('panelRatios') || { sidebarVw: 21, dockDvh: 21 };
     const totalH = Math.max(480, height);
-    const sidebarW = Math.round(Math.max(240, Math.min(520, (window.innerWidth * (ratios.sidebarVw || 21)) / 100)));
-    const dockH = Math.round(Math.max(150, Math.min(totalH * 0.65, (window.innerHeight * (ratios.dockDvh || 21)) / 100)));
+    const rawSideW = vpSize?.vpW > 0 ? width - vpSize.vpW : (window.innerWidth * (ratios.sidebarVw || 21)) / 100;
+    const rawDockH = vpSize?.vpH > 0 ? totalH - vpSize.vpH : (window.innerHeight * (ratios.dockDvh || 21)) / 100;
+    const sidebarW = Math.round(Math.max(200, Math.min(520, rawSideW)));
+    const dockH = Math.round(Math.max(120, Math.min(totalH * 0.65, rawDockH)));
     const outlinerH = Math.round(Math.max(160, totalH * 0.34));
     this.api.fromJSON(defaultDockLayout(width, totalH, sidebarW, dockH, outlinerH, this._sidebarSide));
     this._syncViewportGroupHeader();
@@ -219,16 +217,13 @@ export class DockviewWorkspaceHost {
       if (!this.isActive) return;
       if (!this.app?.engine?.resizeObserver) this.app?.engine?.onResize?.();
       this.app?.areaManager?._refreshMountedEditors?.();
-      this.app?.timelineUI?.onShow?.();
-      this.app?.graphEditor?.onShow?.();
-      this.app?.uvEditor?.onShow?.();
-      this.app?.shaderEditor?._renderWires?.();
+      if (!this._persistNext) return;
+      this._persistNext = false;
+      this.app?.timelineUI?.onShow?.(); this.app?.graphEditor?.onShow?.();
+      this.app?.uvEditor?.onShow?.(); this.app?.shaderEditor?._renderWires?.();
       this._syncRatiosFromDockview();
-      if (this._persistNext) {
-        this._persistNext = false;
-        clearTimeout(this._persistTimer);
-        this._persistTimer = setTimeout(() => { this._persistTimer = null; this._emitPersist(); }, 180);
-      }
+      clearTimeout(this._persistTimer);
+      this._persistTimer = setTimeout(() => { this._persistTimer = null; this._emitPersist(); }, 180);
     });
   }
   _syncRatiosFromDockview() {
@@ -251,9 +246,9 @@ export class DockviewWorkspaceHost {
         nextDockDvh = Math.round(Math.max(14, Math.min(65, (h / window.innerHeight) * 100)) * 10) / 10;
       }
     }
-    document.documentElement.style.setProperty('--user-sidebar-vw', `${nextSidebarVw}vw`);
-    document.documentElement.style.setProperty('--user-dock-vh', `${nextDockDvh}dvh`);
     if (nextSidebarVw !== cur.sidebarVw || nextDockDvh !== cur.dockDvh) {
+      document.documentElement.style.setProperty('--user-sidebar-vw', `${nextSidebarVw}vw`);
+      document.documentElement.style.setProperty('--user-dock-vh', `${nextDockDvh}dvh`);
       this.app.userPreferences.update({ panelRatios: { sidebarVw: nextSidebarVw, dockDvh: nextDockDvh } });
     }
   }

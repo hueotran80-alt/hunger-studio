@@ -647,13 +647,44 @@ class BlenderApp {
         import('./agent/agent-api.js'),
         import('./ai/agent-orchestrator.js'),
       ]);
-      this._initCodeEditor(ScriptCodeEditor);
+      // Mount Dockview FIRST while Inspector/CodeEditor/MaterialShelf/AICopilot are still empty shells
+      // so initial grid creation stays lightweight and never spikes frame 19-20.
+      try {
+        if (!this.dockviewWorkspace && DockviewWorkspaceHost) {
+          const savedLive = this.userPreferences?.getWorkspaceLayout?.() || null;
+          const dv = new DockviewWorkspaceHost(this, {
+            onPersist: (dockviewLayout) => {
+              this.userPreferences?.setWorkspaceLayout?.({ dockviewLayout });
+            },
+          });
+          dv.init({
+            initialLayout: savedLive?.dockviewLayout || null,
+            sidebarSide: this.userPreferences?.get?.('sidebarSide') || 'right',
+            panelRatios: this.userPreferences?.get?.('panelRatios') || null,
+            dockHidden: document.body.classList.contains('app-no-bottom-dock'),
+          });
+          this.dockviewWorkspace = dv;
+          window.dockviewWorkspace = dv;
+          this.userPreferences?.onChange?.((prefs) => {
+            this.dockviewWorkspace?.setSidebarSide?.(prefs.sidebarSide);
+          });
+          onLangChange(() => {
+            this.dockviewWorkspace?.refreshTitles?.();
+          });
+        }
+      } catch (e) { console.error('[BlenderApp] DockviewWorkspaceHost init error:', e); }
+      await yieldToInput();
 
+      this._initCodeEditor(ScriptCodeEditor);
       try {
         if (!this.inspector && this.sceneManager) {
           this.inspector = new Inspector('#inspector-container', this.sceneManager);
           window.inspector = this.inspector;
         }
+      } catch (e) { console.error('[BlenderApp] Inspector init error:', e); }
+      await yieldToInput();
+
+      try {
         if (!this.editMode && this.engine && this.sceneManager) {
           this.editMode = new EditMode(this.engine, { sceneManager: this.sceneManager });
           this.engine.setEditMode(this.editMode);
@@ -709,35 +740,6 @@ class BlenderApp {
           window.aiCopilot = this.aiCopilot;
         }
       } catch (e) { console.error('[BlenderApp] AICopilot init error:', e); }
-      await yieldToInput();
-
-      // Install the outer grid before constructing heavy editor subtrees.
-      // They can measure their final parents and do not require a second layout.
-      try {
-        if (!this.dockviewWorkspace && DockviewWorkspaceHost) {
-          const savedLive = this.userPreferences?.getWorkspaceLayout?.() || null;
-          const dv = new DockviewWorkspaceHost(this, {
-            onPersist: (dockviewLayout) => {
-              this.userPreferences?.setWorkspaceLayout?.({ dockviewLayout });
-            },
-          });
-          dv.init({
-            initialLayout: savedLive?.dockviewLayout || null,
-            sidebarSide: this.userPreferences?.get?.('sidebarSide') || 'right',
-            panelRatios: this.userPreferences?.get?.('panelRatios') || null,
-            dockHidden: document.body.classList.contains('app-no-bottom-dock'),
-          });
-          this.dockviewWorkspace = dv;
-          window.dockviewWorkspace = dv;
-          this.userPreferences?.onChange?.((prefs) => {
-            this.dockviewWorkspace?.setSidebarSide?.(prefs.sidebarSide);
-          });
-          onLangChange(() => {
-            this.dockviewWorkspace?.refreshTitles?.();
-          });
-        }
-      } catch (e) { console.error('[BlenderApp] DockviewWorkspaceHost init error:', e); }
-
       await yieldToInput();
 
       try {

@@ -283,7 +283,6 @@ export class RasterRenderer {
           this.renderer.render(sc, cam);
         }
       } else {
-        this.renderer.clear();
         if (postSwapped) this.postProcessing.updateCameraAndScene(cam, sc);
         this.postProcessing.render(delta);
       }
