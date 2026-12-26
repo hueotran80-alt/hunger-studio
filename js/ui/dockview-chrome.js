@@ -18,7 +18,7 @@ export function defaultDockLayout(width, height, sidebar, dock, outliner, side) 
   const leaf = (id, size) => {
     const meta = PANEL_META[id];
     panels[id] = { id, contentComponent: id, title: t(meta.titleKey, meta.fallback), renderer: 'always' };
-    return { type: 'leaf', size, data: { id, views: [id], activeView: id, hideHeader: id === 'viewport' } };
+    return { type: 'leaf', size, data: { id, views: [id], activeView: id, hideHeader: id === 'viewport' || id === 'bottom-dock' } };
   };
   const main = { type: 'branch', size: width - sidebar, data: [
     leaf('viewport', height - dock), leaf('bottom-dock', dock),
@@ -88,10 +88,12 @@ export function createDockviewChrome(host) {
 
       const syncButtons = () => {
         const isFloating = group.api.location.type === 'floating';
-        const hasViewport = group.panels.some((p) => p.id === 'viewport');
-        floatBtn.style.display = hasViewport ? 'none' : '';
-        floatBtn.textContent = isFloating ? '↩' : '⧉';
-        floatBtn.title = isFloating ? 'Dock Panel Back' : 'Float Panel';
+        const activeId = group.activePanel?.id || group.panels[0]?.id;
+        const inViewportGroup = group.panels.some((p) => p.id === 'viewport') && Boolean(activeId && activeId !== 'viewport');
+        const escapeMode = isFloating || inViewportGroup;
+        floatBtn.style.display = activeId === 'viewport' ? 'none' : '';
+        floatBtn.textContent = escapeMode ? '↩' : '⧉';
+        floatBtn.title = escapeMode ? 'Dock Panel Back' : 'Float Panel';
         floatBtn.setAttribute('aria-label', floatBtn.title);
 
         const isMax = group.api.isMaximized();
@@ -105,7 +107,8 @@ export function createDockviewChrome(host) {
         e.stopPropagation();
         if (!host.api) return;
         const panelId = group.activePanel?.id || group.panels[0]?.id;
-        if (group.api.location.type === 'floating') {
+        const inViewportGroup = group.panels.some((p) => p.id === 'viewport') && panelId && panelId !== 'viewport';
+        if (group.api.location.type === 'floating' || inViewportGroup) {
           host.dockPanelBack(panelId);
         } else {
           const rect = group.element.getBoundingClientRect();
@@ -130,16 +133,19 @@ export function createDockviewChrome(host) {
       el.append(floatBtn, maxBtn);
       let d1 = null;
       let d2 = null;
+      let d3 = null;
       return {
         element: el,
         init() {
           syncButtons();
           d1 = group.api.onDidLocationChange?.(syncButtons) || null;
           d2 = host.api?.onDidLayoutChange?.(syncButtons) || null;
+          d3 = group.api.onDidActivePanelChange?.(syncButtons) || null;
         },
         dispose() {
           d1?.dispose?.();
           d2?.dispose?.();
+          d3?.dispose?.();
         },
       };
     },

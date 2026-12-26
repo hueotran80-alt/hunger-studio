@@ -1,18 +1,3 @@
-// Existing panels keep their native listeners and identifiers while sharing
-// the same tab boundary as the new dialogs.
-export function keepTabInside(panel) {
-  panel.addEventListener('keydown', e => {
-    if (e.key !== 'Tab' || e.defaultPrevented) return;
-    const items = [...panel.querySelectorAll('button,input,select,textarea,a[href],[tabindex]')]
-      .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
-    const first = items[0], last = items.at(-1);
-    if (!first || !items.includes(e.target) || e.target === (e.shiftKey ? first : last)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first)?.focus();
-    }
-  });
-}
-
 export function bindMenuKeys(item, button, toggle) {
   const dropdown = item.querySelector('.menu-dropdown');
   if (!dropdown) return;

@@ -95,7 +95,6 @@ export class AgentUI {
     this.idToEl = new Map();
     this.autoConfirm = false;
     this._scheduled = false;
-    this._styleInjected = false;
     this._statusEl = null;
   }
 
@@ -126,7 +125,6 @@ export class AgentUI {
 
   _ensureObserver() {
     if (this._observer) return;
-    this._injectStyle();
     // Streaming text and construction progress can change on every frame.
     // Retag affected controls and labels instead of scanning the entire editor.
     this._dirtyRoots = new Set();
@@ -685,7 +683,6 @@ export class AgentUI {
   }
 
   highlight(id, ms = 1200) {
-    this._injectStyle();
     let el = this.idToEl.get(id) || this.resolve(id, 'ui.highlight');
     let target = el;
     while (target && !this._visible(target)) target = target.parentElement;
@@ -697,7 +694,6 @@ export class AgentUI {
   }
 
   status(text, { tone = 'info', ttl = 0 } = {}) {
-    this._injectStyle();
     if (!this._statusEl) {
       const el = document.createElement('div');
       el.className = 'agent-ui-root agent-status';
@@ -724,7 +720,6 @@ export class AgentUI {
 
   /** User-facing confirmation; only a trusted (real) click resolves `true`. */
   confirm({ title = 'Confirm', message = '', danger = false, timeoutMs = 120000, signal = null } = {}) {
-    this._injectStyle();
     if (signal?.aborted) return Promise.resolve(false);
     if (this.autoConfirm && !danger) return Promise.resolve(true);
     if (this.autoConfirm && danger && this.autoConfirmDanger) return Promise.resolve(true);
@@ -775,38 +770,5 @@ export class AgentUI {
       document.body.appendChild(root);
       root.querySelector('.agent-confirm-deny').focus();
     });
-  }
-
-  _injectStyle() {
-    if (this._styleInjected) return;
-    this._styleInjected = true;
-    const css = document.createElement('style');
-    css.id = 'agent-ui-style';
-    css.textContent = `
-      .agent-highlight { outline: 2px solid #4cc2ff !important; outline-offset: 2px; animation: agentPulse 0.9s ease-in-out infinite; }
-      @keyframes agentPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(76,194,255,.7); } 50% { box-shadow: 0 0 0 6px rgba(76,194,255,0); } }
-      .agent-status { position: fixed; left: 64px; bottom: 14px; z-index: 100000; max-width: 46vw; padding: 6px 12px; border-radius: 14px;
-        background: rgba(20,24,30,.92); color: #d8f1ff; border: 1px solid #2f7fb0; font: 12px/1.4 system-ui, sans-serif;
-        pointer-events: none; opacity: 0; transform: translateY(6px); transition: opacity .18s, transform .18s; }
-      .agent-status.visible { opacity: 1; transform: none; }
-      .agent-status[data-tone="warn"] { border-color: #c9892b; color: #ffe2b0; }
-      .agent-status[data-tone="error"] { border-color: #c0392b; color: #ffd0cb; }
-      .agent-confirm-backdrop { position: fixed; inset: 0; z-index: 100001; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; }
-      .agent-confirm { width: min(420px, 92vw); background: #2b2d31; color: #e6e6e6; border: 1px solid #4a4d55; border-radius: 8px; padding: 16px 18px;
-        font: 13px/1.5 system-ui, sans-serif; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
-      .agent-confirm.danger { border-color: #b8443a; }
-      .agent-confirm-title { font-weight: 700; font-size: 14px; margin-bottom: 8px; }
-      .agent-confirm-msg { white-space: pre-wrap; margin-bottom: 12px; color: #c9c9c9; }
-      .agent-confirm-auto { display: flex; gap: 6px; align-items: center; font-size: 12px; color: #aaa; margin-bottom: 12px; }
-      .agent-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
-      .agent-confirm-actions button { padding: 6px 14px; border-radius: 4px; border: 1px solid #555; background: #3a3d44; color: #eee; cursor: pointer; }
-      .agent-confirm-allow { background: #2d6fa3 !important; border-color: #3d8cc9 !important; }
-      .agent-confirm.danger .agent-confirm-allow { background: #a8392f !important; border-color: #c44b40 !important; }
-      .agent-filepick { position: fixed; right: 18px; bottom: 18px; z-index: 100001; background: #2b2d31; color: #eee; border: 1px solid #3d8cc9;
-        border-radius: 8px; padding: 12px 14px; font: 13px system-ui, sans-serif; box-shadow: 0 8px 30px rgba(0,0,0,.45); display: flex; gap: 8px; align-items: center; }
-      .agent-filepick button { padding: 5px 12px; border-radius: 4px; border: 1px solid #555; background: #3a3d44; color: #eee; cursor: pointer; }
-      .agent-filepick .agent-filepick-go { background: #2d6fa3; border-color: #3d8cc9; }
-    `;
-    document.head.appendChild(css);
   }
 }

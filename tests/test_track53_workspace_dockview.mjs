@@ -149,7 +149,7 @@ try {
     const helpAiHidden = getComputedStyle(document.getElementById('btn-help-ai')).display === 'none';
     const helpSettingsHidden = getComputedStyle(document.getElementById('btn-help-ai-settings')).display === 'none';
     document.getElementById('btn-dock-tabs-menu')?.click();
-    const overflowItems = [...document.querySelectorAll('#dock-tabs-overflow-menu .dock-overflow-item')].map(b => b.textContent.trim());
+    const overflowItems = [...document.querySelectorAll('#dock-tabs-overflow-menu .dock-overflow-item')].map(b => b.dataset.pane);
     document.getElementById('btn-dock-tabs-menu')?.click();
     return {
       dockviewActive: document.body.classList.contains('dockview-active'),
@@ -164,7 +164,7 @@ try {
   assert.equal(motionAudit.helpAiHidden, true, 'AUD-UI-05: #btn-help-ai must stay hidden in Motion');
   assert.equal(motionAudit.helpSettingsHidden, true, 'AUD-UI-05: #btn-help-ai-settings must stay hidden in Motion');
   assert.ok(
-    motionAudit.overflowItems.length > 0 && motionAudit.overflowItems.length <= 2,
+    motionAudit.overflowItems.length === 2 && motionAudit.overflowItems.includes('dock-mocap') && motionAudit.overflowItems.includes('dock-timeline'),
     `AUD-UI-05: Motion Panels menu leaked advanced tabs: ${JSON.stringify(motionAudit.overflowItems)}`
   );
   console.log('PASS Motion isolation + AUD-UI-05', { jsBytes: motionAudit.jsBytes, overflow: motionAudit.overflowItems });

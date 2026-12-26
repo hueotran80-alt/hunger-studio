@@ -1,3 +1,4 @@
+import { showPanel, hidePanel } from '../ui/panel-host.js';
 import * as THREE from 'three';
 import { buildTracingScene, cloneTracingCamera, getTracingSize } from './pathtrace-scene.js';
 import { runWithRenderSubdiv } from '../core/render-subdiv.js';
@@ -517,7 +518,7 @@ export class PathTraceRenderManager {
       if (tmSelect && this.app?.preferredPathTraceTonemap) {
         tmSelect.value = this.app.preferredPathTraceTonemap;
       }
-      this._backdrop.hidden = false;
+      showPanel(this._backdrop, () => this._backdrop.querySelector('#pt-close').click());
       this._backdrop.querySelector('#pt-start').focus();
       return;
     }
@@ -525,30 +526,29 @@ export class PathTraceRenderManager {
     backdrop.className = 'ss-backdrop pt-backdrop';
     backdrop.style.cssText = 'position:fixed;inset:0;z-index:var(--z-modal,100065);background:rgba(0,0,0,.65);padding:16px;box-sizing:border-box;overflow:auto;';
     backdrop.innerHTML = `
-      <style>.pt-backdrop:not([hidden]) { display:grid;place-items:center; }.pt-backdrop[hidden] { display:none!important; }</style>
-      <div role="dialog" aria-modal="true" aria-labelledby="pt-title" style="background:#1b1b1b;border:1px solid #3d3d3d;border-radius:10px;padding:18px 20px;width:420px;max-width:92vw;max-height:90vh;overflow:auto;color:#e6e6e6;font:13px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;">
+      <div role="dialog" aria-modal="true" aria-labelledby="pt-title" style="background:var(--surface-0);border:1px solid var(--border-base);border-radius:10px;padding:18px 20px;width:420px;max-width:92vw;max-height:90vh;overflow:auto;color:var(--text-primary);font:13px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;">
         <div id="pt-title" style="font-weight:600;font-size:14px;margin-bottom:10px;">Path Tracing — Render PNG</div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
-          <label>Engine <select id="pt-engine" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;"><option value="auto" selected>Auto (WebGPU → Rust fallback)</option><option value="webgpu">WebGPU (Cycles X Compute)</option><option value="rust">Rust CPU (WASM, Multi-threaded)</option></select></label>
-          <label>Samples <select id="pt-samples" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
+          <label>Engine <select id="pt-engine" style="background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);padding:3px 6px;"><option value="auto" selected>Auto (WebGPU → Rust fallback)</option><option value="webgpu">WebGPU (Cycles X Compute)</option><option value="rust">Rust CPU (WASM, Multi-threaded)</option></select></label>
+          <label>Samples <select id="pt-samples" style="background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);padding:3px 6px;">
             <option value="32" selected>32 (fast)</option><option value="64">64</option><option value="128">128</option><option value="256">256</option>
           </select></label>
-          <label>Resolution <select id="pt-scale" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
+          <label>Resolution <select id="pt-scale" style="background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);padding:3px 6px;">
             <option value="0.5">0.5× preview</option><option value="1" selected>1× viewport</option><option value="2">2× viewport</option>
             <option value="uhd">4K UHD · 3840×2160 native</option>
           </select></label>
-          <label>CPU Threads <select id="pt-threads" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
+          <label>CPU Threads <select id="pt-threads" style="background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);padding:3px 6px;">
             <option value="0" selected>Auto</option><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option>
           </select></label>
-          <label>Tone Map <select id="pt-tonemap" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;">
+          <label>Tone Map <select id="pt-tonemap" style="background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);padding:3px 6px;">
             <option value="auto" selected>Match Viewport</option><option value="agx">AgX</option><option value="aces">ACES</option><option value="neutral">Khronos Neutral</option><option value="linear">Linear</option><option value="false_color">AgX False Color (Exposure EV)</option>
           </select></label>
         </div>
         <label style="display:block;margin-bottom:10px;"><input id="pt-denoise" type="checkbox"> Denoise (SVGF / edge-preserving)</label>
-        <label style="display:block;margin-bottom:10px;">Camera <select id="pt-camera" style="background:#2a2a2a;color:#fff;border:1px solid #444;padding:3px 6px;max-width:100%;"></select></label>
+        <label style="display:block;margin-bottom:10px;">Camera <select id="pt-camera" style="background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);padding:3px 6px;max-width:100%;"></select></label>
         <div id="pt-status" role="status" style="color:#b0b6bd;margin-bottom:8px;">PBR still render (WebGPU Cycles X / Rust CPU WASM). Pause timeline to pick a frame.</div>
-        <div style="background:#2a2a2a;height:6px;margin-bottom:12px;"><div id="pt-progress" style="background:#00d2d3;height:6px;width:0%;"></div></div>
-        <img id="pt-preview" alt="Path tracing result" style="display:none;width:100%;max-height:35vh;object-fit:contain;border:1px solid #3d3d3d;margin-bottom:10px;" />
+        <div style="background:var(--surface-2);height:6px;margin-bottom:12px;"><div id="pt-progress" style="background:#00d2d3;height:6px;width:0%;"></div></div>
+        <img id="pt-preview" alt="Path tracing result" style="display:none;width:100%;max-height:35vh;object-fit:contain;border:1px solid var(--border-base);margin-bottom:10px;" />
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
           <button id="pt-cancel" disabled>Cancel Render</button>
           <button id="pt-download" hidden>Download PNG</button>
@@ -579,7 +579,7 @@ export class PathTraceRenderManager {
     const cameraSelect = backdrop.querySelector('#pt-camera');
     const close = () => {
       if (this.busy) { this.cancel(); status.textContent = 'Cancelling…'; this._closeWhenDone = true; }
-      else { backdrop.hidden = true; document.getElementById('btn-render-pathtrace')?.focus(); }
+      else { hidePanel(backdrop); }
     };
     backdrop.querySelector('#pt-close').addEventListener('click', close);
     backdrop.addEventListener('keydown', (event) => {
@@ -664,9 +664,10 @@ export class PathTraceRenderManager {
         backdrop.querySelector('#pt-tonemap').disabled = false;
         denoiseInput.disabled = false;
         if (cameraSelect) cameraSelect.disabled = false;
-        if (this._closeWhenDone) { backdrop.hidden = true; document.getElementById('btn-render-pathtrace')?.focus(); }
+        if (this._closeWhenDone) { hidePanel(backdrop); }
       }
     });
+    showPanel(backdrop, close);
     startBtn.focus();
   }
 }

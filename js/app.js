@@ -1,4 +1,5 @@
-import {bindMenuKeys,keepTabInside} from './ui/shell-focus.js';
+import {bindMenuKeys} from './ui/shell-focus.js';
+import {preparePanel, showPanel, hidePanel} from './ui/panel-host.js';
 import {requestDecision} from './ui/decision.js';
 /**
  * Web Blender Studio - Main Application Controller
@@ -18,6 +19,7 @@ import { EnvironmentStudio } from './core/environment-studio.js';
 import { ShadingPopoverUI } from './ui/shading-popover.js';
 import { Outliner } from './ui/outliner.js';
 import { ViewportBudgetHUD } from './ui/viewport-budget-hud.js';
+import { ViewportStatsController } from './ui/viewport-stats.js';
 import { studio } from './scripting/rapid-api.js';
 import * as Modifiers from './core/modifiers.js';
 import { StudioBridge } from './core/studio-bridge.js';
@@ -68,6 +70,7 @@ class BlenderApp {
     this.matcapStudio = null;
     this.environmentStudio = null;
     this.shadingPopover = null;
+    this.noShaderModeActive = false;
     this.outliner = null;
     this.inspector = null;
     this.codeEditor = null;
@@ -942,7 +945,7 @@ class BlenderApp {
   _showInfoDialog(title, bodyText, { logoSrc = '' } = {}) {
     if (typeof document === 'undefined') return;
     let backdrop = document.getElementById('wbs-info-dialog-backdrop');
-    if (backdrop) backdrop.remove();
+    if (backdrop) { hidePanel(backdrop); backdrop.remove(); }
     backdrop = document.createElement('div');
     backdrop.id = 'wbs-info-dialog-backdrop';
     const card = document.createElement('div');
@@ -968,13 +971,10 @@ class BlenderApp {
     footer.style.cssText = 'display:flex;justify-content:flex-end;';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.textContent = 'Close';
-    const previous = document.activeElement;
-    keepTabInside(backdrop);
-    const close = () => {
-      backdrop.remove();
-      if (previous?.isConnected) previous.focus({preventScroll:true});
-    };
+    closeBtn.textContent = t('shell.close', 'Close');
+    titleSpan.id = 'studio-info-title';
+    card.setAttribute('aria-labelledby', titleSpan.id);
+    const close = () => { hidePanel(backdrop); backdrop.remove(); };
     closeBtn.addEventListener('click', close);
     backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
     backdrop.addEventListener('keydown', (ev) => {
@@ -983,7 +983,7 @@ class BlenderApp {
     footer.appendChild(closeBtn);
     card.append(heading, pre, footer);
     backdrop.appendChild(card);
-    document.body.appendChild(backdrop);
+    showPanel(backdrop, close);
     closeBtn.focus();
   }
 
@@ -1076,7 +1076,8 @@ class BlenderApp {
     if (this.cloudPanel) return this.cloudPanel;
     if (!this._cloudPanelPromise) {
       this._cloudPanelPromise = import('./ui/cloud-panel.js')
-        .then(({ CloudPanel }) => {
+        .then(async ({ CloudPanel }) => {
+          await preparePanel('cloud');
           if (!this.cloudPanel) {
             this.cloudPanel = new CloudPanel(this);
             window.cloudPanel = this.cloudPanel;
@@ -1095,7 +1096,8 @@ class BlenderApp {
     if (this.feedbackDialog) return this.feedbackDialog;
     if (!this._feedbackDialogPromise) {
       this._feedbackDialogPromise = import('./ui/feedback-dialog.js')
-        .then(({ FeedbackDialog }) => {
+        .then(async ({ FeedbackDialog }) => {
+          await preparePanel('feedback');
           if (!this.feedbackDialog) {
             this.feedbackDialog = new FeedbackDialog(this);
             window.feedbackDialog = this.feedbackDialog;
@@ -1113,6 +1115,7 @@ class BlenderApp {
   async _ensureShareDialog() {
     if (!this.shareDialog) {
       const { ShareDialog } = await import('./ui/share-dialog.js');
+      await preparePanel('share');
       this.shareDialog ??= new ShareDialog(this);
       window.shareDialog = this.shareDialog;
     }
@@ -1178,6 +1181,7 @@ class BlenderApp {
       { id: 'cmd.shadeWire', labelEn: 'Shading: Wireframe', labelVi: 'Hiển thị: Khung dây (Wireframe)', category: 'Shading', run: () => this.setShadingMode('wireframe') },
       { id: 'cmd.shadeMaterial', labelEn: 'Shading: Material Preview', labelVi: 'Hiển thị: Xem vật liệu PBR', category: 'Shading', run: () => this.setShadingMode('material') },
       { id: 'cmd.shadeRendered', labelEn: 'Shading: Rendered', labelVi: 'Hiển thị: Kết xuất ánh sáng thật', category: 'Shading', run: () => this.setShadingMode('rendered') },
+      { id: 'cmd.noShader', labelEn: 'Shading: Toggle Solid Clay (No Shader)', labelVi: 'Hiển thị: Bật/Tắt Shader (Solid Clay nhẹ)', category: 'Shading', run: () => this.toggleNoShaderMode() },
       { id: 'cmd.exportGlb', labelEn: 'Export Scene as GLB', labelVi: 'Xuất cảnh thành tệp .GLB', category: 'Export', run: () => this.exporter?.exportGLTF?.(null, { binary: true }) },
       { id: 'cad.import_step', labelEn: 'CAD: Import STEP / BREP / IGES', labelVi: 'CAD: Nhập STEP / BREP / IGES', category: 'CAD', run: (input, options) => {
         if (input instanceof Blob || typeof input === 'string' || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
@@ -1282,7 +1286,8 @@ class BlenderApp {
     if (this.historyPanel) return this.historyPanel;
     if (!this._historyPanelPromise) {
       this._historyPanelPromise = import('./ui/history-panel.js')
-        .then(({ HistoryPanelUI }) => {
+        .then(async ({ HistoryPanelUI }) => {
+          await preparePanel('history');
           if (!this.historyPanel) {
             this.historyPanel = new HistoryPanelUI({
               historyBus: this.historyBus,
@@ -1324,6 +1329,7 @@ class BlenderApp {
   async _ensureVideoRenderManager() {
     if (!this.videoRenderManager) {
       const { VideoRenderManager } = await import('./ui/video-render-dialog.js');
+      await preparePanel('video');
       this.videoRenderManager ??= new VideoRenderManager(this);
       window.videoRenderManager = this.videoRenderManager;
     }
@@ -1512,7 +1518,7 @@ class BlenderApp {
         const dialog = await this._ensureShareDialog();
         dialog.open();
       } catch (err) {
-        console.error('[ShareDialog] Không mở được hộp thoại chia sẻ:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     });
 
@@ -1521,7 +1527,7 @@ class BlenderApp {
         const panel = await this._ensureCloudPanel();
         panel.open('account');
       } catch (err) {
-        console.error('[CloudPanel] Failed to open account panel:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     });
 
@@ -1530,7 +1536,7 @@ class BlenderApp {
         const panel = await this._ensureCloudPanel();
         panel.open('community');
       } catch (err) {
-        console.error('[CloudPanel] Failed to open community panel:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     });
 
@@ -1581,11 +1587,16 @@ class BlenderApp {
 
     document.getElementById('btn-export-glb-options')?.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (!this.exportOptionsDialog) {
-        const { ExportOptionsDialog } = await import('./ui/export-dialog.js');
-        this.exportOptionsDialog = new ExportOptionsDialog(this);
+      try {
+        if (!this.exportOptionsDialog) {
+          const { ExportOptionsDialog } = await import('./ui/export-dialog.js');
+          await preparePanel('export');
+          this.exportOptionsDialog ??= new ExportOptionsDialog(this);
+        }
+        this.exportOptionsDialog.open();
+      } catch (err) {
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
-      this.exportOptionsDialog.open();
     });
 
     document.getElementById('btn-export-gltf')?.addEventListener('click', (e) => {
@@ -1651,7 +1662,7 @@ class BlenderApp {
     document.getElementById('btn-edit-undo')?.addEventListener('click', () => this.sceneManager.undo());
     document.getElementById('btn-edit-redo')?.addEventListener('click', () => this.sceneManager.redo());
     document.getElementById('btn-edit-history')?.addEventListener('click', () => {
-      this.openHistoryPanel().catch(() => {});
+      this.openHistoryPanel().catch(err => this.notify(t('shell.failed') + ' · ' + err.message, 'error'));
     });
     document.getElementById('btn-edit-duplicate')?.addEventListener('click', () => {
       if (this.engine?.duplicateSelection()) this.engine.setTransformMode('translate');
@@ -1723,7 +1734,7 @@ class BlenderApp {
         const dialog = await this._ensureFeedbackDialog();
         dialog.open();
       } catch (err) {
-        console.error('[FeedbackDialog] Failed to open:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     };
     document.getElementById('btn-beta-feedback')?.addEventListener('click', openFeedback);
@@ -1756,15 +1767,32 @@ class BlenderApp {
     document.getElementById('btn-cmd-palette')?.addEventListener('click', () => {
       this.openCommandPalette().catch(err=>this._showInfoDialog(t('shell.failed'),err.message));
     });
+    document.getElementById('btn-header-export')?.addEventListener('click', () => {
+      document.getElementById('btn-export-glb-options')?.click();
+    });
+    document.getElementById('btn-header-copilot')?.addEventListener('click', async () => {
+      if (!this.aiCopilot) await this._ensureAdvancedSubsystems();
+      this.aiCopilot?.toggle?.();
+    });
 
+    const mobileToolsBtn = document.getElementById('btn-mobile-tools');
     const drawerSidebarBtn = document.getElementById('btn-drawer-sidebar');
     const drawerDockBtn = document.getElementById('btn-drawer-dock');
+    mobileToolsBtn?.addEventListener('click', () => {
+      const next = !document.body.classList.contains('mobile-tools-open');
+      document.body.classList.toggle('mobile-tools-open', next);
+      if (next) document.body.classList.remove('mobile-sidebar-open', 'mobile-dock-open');
+      mobileToolsBtn.classList.toggle('active', next);
+      drawerSidebarBtn?.classList.remove('active');
+      drawerDockBtn?.classList.remove('active');
+    });
     drawerSidebarBtn?.addEventListener('click', () => {
       const next = !document.body.classList.contains('mobile-sidebar-open');
       document.body.classList.toggle('mobile-sidebar-open', next);
-      if (next) document.body.classList.remove('mobile-dock-open');
+      if (next) document.body.classList.remove('mobile-dock-open', 'mobile-tools-open');
       drawerSidebarBtn.classList.toggle('active', next);
       drawerDockBtn?.classList.remove('active');
+      mobileToolsBtn?.classList.remove('active');
       requestAnimationFrame(() => this.engine?.onResize?.());
     });
     drawerDockBtn?.addEventListener('click', () => {
@@ -1773,9 +1801,10 @@ class BlenderApp {
         this.blenderProTools?.toggleBottomDock?.(false);
       }
       document.body.classList.toggle('mobile-dock-open', next);
-      if (next) document.body.classList.remove('mobile-sidebar-open');
+      if (next) document.body.classList.remove('mobile-sidebar-open', 'mobile-tools-open');
       drawerDockBtn.classList.toggle('active', next);
       drawerSidebarBtn?.classList.remove('active');
+      mobileToolsBtn?.classList.remove('active');
       requestAnimationFrame(() => this.engine?.onResize?.());
     });
 
@@ -1993,6 +2022,9 @@ class BlenderApp {
     });
 
     // Shading Modes
+    document.getElementById('btn-toggle-no-shader')?.addEventListener('click', () => {
+      this.toggleNoShaderMode();
+    });
     const shadingPills = document.querySelectorAll('.shading-pill-btn[data-mode]');
     shadingPills.forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2120,6 +2152,9 @@ class BlenderApp {
 
   _applyShadingMode(mode) {
     const lightingType = this.shadingPopover?.currentLightingType || 'studio';
+    if ((mode === 'material' || mode === 'rendered') && this.noShaderModeActive) {
+      this.toggleNoShaderMode(false, { restoreOnly: true });
+    }
     if (mode !== 'solid' || lightingType !== 'flat') {
       this._setMeshFlatLighting(false);
     }
@@ -2332,6 +2367,7 @@ class BlenderApp {
           if (tab.hidden || window.getComputedStyle(tab).display === 'none') return;
           const item = document.createElement('button');
           item.type = 'button';
+          item.dataset.pane = tab.dataset.pane;
           item.className = 'dock-overflow-item' + (tab.classList.contains('active') ? ' active' : '');
           const label = tab.querySelector('span:first-child')?.textContent?.trim() || tab.textContent.trim();
           const badge = tab.querySelector('.dock-tab-badge')?.textContent?.trim() || '';
@@ -2586,6 +2622,25 @@ class BlenderApp {
   }
 
   _bindWorkspaceTabs() {
+    const strip = document.getElementById('workspace-tabs');
+    if (strip) {
+      const reveal = () => {
+        const active = strip.querySelector('.active');
+        if (!active || !strip.clientWidth || strip.scrollWidth <= strip.clientWidth) return;
+        const rect = active.getBoundingClientRect();
+        const area = strip.getBoundingClientRect();
+        if (rect.left < area.left) strip.scrollLeft += rect.left - area.left;
+        else if (rect.right > area.right) strip.scrollLeft += rect.right - area.right;
+      };
+      const sync = () => {
+        for (const el of strip.querySelectorAll('[data-workspace],[data-custom-ws-id]'))
+          el.setAttribute('aria-pressed', String(el.classList.contains('active')));
+        reveal();
+      };
+      new MutationObserver(sync).observe(strip, {subtree:true,childList:true,attributes:true,attributeFilter:['class']});
+      new ResizeObserver(reveal).observe(strip);
+      sync();
+    }
     const tabs = document.querySelectorAll('.workspace-tab');
     tabs.forEach((tab) => {
       tab.addEventListener('click', () => {
@@ -2762,7 +2817,7 @@ class BlenderApp {
       // Ctrl/Cmd + Alt + Z: Open Unified Undo History panel
       if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        this.openHistoryPanel().catch(() => {});
+        this.openHistoryPanel().catch(err => this.notify(t('shell.failed') + ' · ' + err.message, 'error'));
         return;
       }
 
@@ -2924,6 +2979,64 @@ class BlenderApp {
         }
       }
     });
+  }
+
+  toggleNoShaderMode(forceState, { restoreOnly = false } = {}) {
+    const next = forceState !== undefined ? Boolean(forceState) : !this.noShaderModeActive;
+    const btn = typeof document !== 'undefined' ? document.getElementById('btn-toggle-no-shader') : null;
+    if (next === this.noShaderModeActive && !restoreOnly) {
+      if (btn) {
+        btn.classList.toggle('active', next);
+        btn.setAttribute('aria-pressed', String(next));
+      }
+      return next;
+    }
+    this.noShaderModeActive = next;
+    const shadowMap = this.engine?.renderer?.shadowMap;
+    const pp = this.engine?.rasterRenderer?.postProcessing;
+    if (next) {
+      this._setMeshFlatLighting(false);
+      this.sceneManager?.traverseObjects?.((obj) => this._setMeshWireframeState(obj, false));
+      if (shadowMap && this._savedNoShaderShadow === undefined) {
+        this._savedNoShaderShadow = shadowMap.enabled;
+        shadowMap.enabled = false;
+      }
+      if (pp && this._savedNoShaderPost === undefined) {
+        this._savedNoShaderPost = Boolean(pp.enabled);
+        pp.enabled = false;
+      }
+      if (this.shadingPopover) {
+        this.shadingPopover.currentLightingType = 'matcap';
+        this.shadingPopover.lightingButtons?.forEach?.((b) => b.classList.toggle('active', b.dataset.type === 'matcap'));
+      }
+      this.matcapStudio?.toggleMatCapMode(true, 'blender-solid');
+      this.currentShadingMode = 'solid';
+      if (typeof document !== 'undefined') {
+        document.querySelectorAll('.shading-pill-btn[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === 'solid'));
+      }
+    } else {
+      if (!restoreOnly) {
+        this.matcapStudio?.toggleMatCapMode(false);
+        if (this.shadingPopover) {
+          this.shadingPopover.currentLightingType = 'studio';
+          this.shadingPopover.lightingButtons?.forEach?.((b) => b.classList.toggle('active', b.dataset.type === 'studio'));
+        }
+      }
+      if (shadowMap && this._savedNoShaderShadow !== undefined) {
+        shadowMap.enabled = this._savedNoShaderShadow;
+        delete this._savedNoShaderShadow;
+      }
+      if (pp && this._savedNoShaderPost !== undefined) {
+        pp.enabled = this._savedNoShaderPost;
+        delete this._savedNoShaderPost;
+      }
+    }
+    if (btn) {
+      btn.classList.toggle('active', next);
+      btn.setAttribute('aria-pressed', String(next));
+    }
+    this.sceneManager?.requestRender?.();
+    return next;
   }
 
   setShadingMode(mode) {
@@ -3097,69 +3210,16 @@ class BlenderApp {
   // REAL-TIME STATS TRACKER
   // =========================================================================
   _bindSceneStats() {
-    const statObjects = document.getElementById('stat-objects');
-    // VN and EN do not group counts below a thousand. Avoid cold Intl
-    // initialization in the first animation frame for small scenes.
-    const formatCount = n => n < 1000 ? String(n) : n.toLocaleString();
-    const statVerts = document.getElementById('stat-verts');
-    const statFaces = document.getElementById('stat-faces');
     const statFps = document.getElementById('stat-fps');
     const statMs = document.getElementById('stat-ms');
 
-    const updateStats = () => {
-      let totalObjects = 0;
-      let totalVerts = 0;
-      let totalFaces = 0;
-
-      this.sceneManager.traverseObjects((obj) => {
-        // Exclude rootContainer itself, scene, helpers, and internal system objects
-        if (!obj || obj === this.sceneManager.rootContainer || obj === this.engine?.scene) return;
-        if (obj.userData?.isSystemObject || obj.userData?.isHelper || obj.isTransformControls) return;
-        if (obj.name === 'GridHelper' || obj.name === 'Scene_Collection') return;
-
-        if (!obj.userData?.hideInOutliner) {
-          totalObjects++;
-        }
-        if (obj.isMesh && obj.visible && obj.geometry) {
-          const mult = obj.isInstancedMesh ? Math.max(0, Number(obj.count ?? 0)) : 1;
-          if (mult === 0) return;
-          const geo = obj.geometry;
-          if (geo.attributes && geo.attributes.position) {
-            totalVerts += geo.attributes.position.count * mult;
-          }
-          if (geo.index) {
-            totalFaces += (geo.index.count / 3) * mult;
-          } else if (geo.attributes && geo.attributes.position) {
-            totalFaces += (geo.attributes.position.count / 3) * mult;
-          }
-        }
-      });
-
-      if (statObjects) statObjects.innerText = totalObjects;
-      if (statVerts) statVerts.textContent = formatCount(totalVerts);
-      if (statFaces) statFaces.textContent = formatCount(Math.round(totalFaces));
-      if (!this.budgetHud) this.budgetHud = new ViewportBudgetHUD(this);
-      else this.budgetHud.refresh();
-    };
-
-    let statsRafId = 0;
-    const queueStatsUpdate = () => {
-      if (statsRafId) return;
-      statsRafId = requestAnimationFrame(() => {
-        statsRafId = 0;
-        updateStats();
-      });
-    };
-
-    this.sceneManager.on('objectAdded', queueStatsUpdate);
-    this.sceneManager.on('objectRemoved', queueStatsUpdate);
-    this.sceneManager.on('sceneCleared', updateStats);
-    this.sceneManager.on('hierarchyChanged', queueStatsUpdate);
-    window.addEventListener('blender:geometryChanged', queueStatsUpdate);
-    window.addEventListener('blender:sceneUpdated', queueStatsUpdate);
-
-    // Coalesce initial objects with the first stats update.
-    queueStatsUpdate();
+    this.viewportStats = new ViewportStatsController(this, {
+      onAfterUpdate: () => {
+        if (!this.budgetHud) this.budgetHud = new ViewportBudgetHUD(this);
+        else this.budgetHud.refresh();
+      },
+    });
+    window.viewportStats = this.viewportStats;
 
     // Count intervals in a continuous render loop. A long frame during
     // navigation is real work, while the first draw after idle has no rate.

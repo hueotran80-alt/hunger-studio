@@ -27,69 +27,9 @@ const PRECISION_LABELS = Object.freeze({
   summary_only: { en: 'Summary only', vi: 'Tóm tắt kế hoạch' },
 });
 
-export function injectVoiceControlStyles() {
-  if (typeof document === 'undefined' || document.getElementById('wbs-live-voice-styles')) return;
-  const style = document.createElement('style');
-  style.id = 'wbs-live-voice-styles';
-  style.textContent = `
-    .copilot-live-voice-bar { display: flex; flex-direction: column; gap: 5px; padding: 6px 10px; background: #1b1e22; border-top: 1px solid #2e343a; border-bottom: 1px solid #2e343a; font-size: 11px; color: #d4d8dd; flex-shrink: 0; }
-    .copilot-live-voice-bar[hidden] { display: none !important; }
-    .copilot-lv-row { display: flex; align-items: center; gap: 5px; min-height: 24px; flex-wrap: wrap; }
-    .copilot-lv-dot { width: 8px; height: 8px; border-radius: 50%; background: #9ca3af; flex-shrink: 0; box-shadow: 0 0 0 2px rgba(255,255,255,0.06); }
-    .copilot-lv-status { font-weight: 600; white-space: nowrap; }
-    .copilot-lv-meter { flex: 1 1 auto; height: 6px; min-width: 36px; background: #2b3036; border-radius: 999px; overflow: hidden; }
-    .copilot-lv-meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #10b981, #f59e0b); border-radius: 999px; transition: width 60ms linear; }
-    .copilot-lv-badge { font-size: 9.5px; padding: 2px 6px; border-radius: 4px; background: rgba(56,189,248,0.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); white-space: nowrap; cursor: pointer; }
-    .copilot-lv-badge.actions { background: rgba(16,185,129,0.18); color: #6ee7b7; border-color: rgba(16,185,129,0.48); }
-    .copilot-lv-badge:disabled { opacity: 0.55; cursor: not-allowed; }
-    .copilot-lv-btn { background: #2a2f35; color: #e5e7eb; border: 1px solid #3f464e; border-radius: 4px; font-size: 10.5px; padding: 3px 6px; min-height: 24px; cursor: pointer; white-space: nowrap; }
-    .copilot-lv-btn:hover { background: #384049; border-color: #e67e22; color: #fff; }
-    .copilot-lv-btn:focus-visible, .copilot-lv-collapsed-pill:focus-visible, .copilot-lv-badge:focus-visible { outline: 2px solid #9ed0ff; outline-offset: 1px; }
-    .copilot-lv-btn.primary { background: rgba(16,185,129,0.22); border-color: #10b981; color: #a7f3d0; }
-    .copilot-lv-btn.primary:hover { background: #059669; color: #fff; }
-    .copilot-lv-btn.danger { background: rgba(185,28,28,0.28); border-color: rgba(239,68,68,0.6); color: #fca5a5; }
-    .copilot-lv-btn.danger:hover { background: #b91c1c; color: #fff; }
-    .copilot-lv-btn.active { background: rgba(234,179,8,0.22); border-color: #eab308; color: #fde047; }
-    .copilot-lv-transcript { font-size: 10.5px; color: #cbd5e1; line-height: 1.3; max-height: 36px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-    .copilot-lv-transcript[hidden] { display: none !important; }
-    .copilot-lv-transcript.interim { color: #94a3b8; font-style: italic; }
-    .copilot-lv-plan { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; background: #22262c; border: 1px solid #3b424d; border-radius: 6px; }
-    .copilot-lv-plan.destructive { border-color: rgba(239,68,68,0.65); background: rgba(127,29,29,0.26); }
-    .copilot-lv-plan[hidden] { display: none !important; }
-    .copilot-lv-plan-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; font-size: 10.5px; }
-    .copilot-lv-plan-meta { display: inline-flex; align-items: center; gap: 5px; font-size: 9.5px; color: #93c5fd; font-weight: 500; }
-    .copilot-lv-swatch { width: 10px; height: 10px; border-radius: 2px; border: 1px solid rgba(255,255,255,0.4); display: inline-block; }
-    .copilot-lv-swatch[hidden] { display: none !important; }
-    .copilot-lv-plan-steps { margin: 0; padding-left: 16px; max-height: 76px; overflow-y: auto; font-size: 10.5px; color: #e2e8f0; }
-    .copilot-lv-plan-steps li { margin: 1px 0; }
-    .copilot-lv-plan-warn { font-size: 10px; color: #fca5a5; }
-    .copilot-lv-plan-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-    .copilot-lv-error { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 10.5px; color: #fca5a5; background: rgba(127,29,29,0.35); border: 1px solid rgba(239,68,68,0.4); border-radius: 4px; padding: 4px 6px; }
-    .copilot-lv-error[hidden] { display: none !important; }
-    .copilot-lv-verify-pill { font-size: 10px; padding: 3px 6px; border-radius: 4px; background: #22262c; border: 1px solid #363d49; color: #cbd5e1; line-height: 1.3; }
-    .copilot-lv-verify-pill[data-status="clean"] { border-color: rgba(16,185,129,0.45); color: #6ee7b7; }
-    .copilot-lv-verify-pill[data-status="issues_found"] { border-color: rgba(245,158,11,0.5); color: #fcd34d; }
-    .copilot-lv-verify-pill[data-status="incomplete"] { border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
-    .copilot-lv-verify-pill[hidden] { display: none !important; }
-    .copilot-lv-share { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; background: #22262c; border: 1px solid #3b424d; border-radius: 6px; }
-    #copilot-lv-share-ask[hidden], .copilot-lv-share-row[hidden], .copilot-lv-share[hidden], .copilot-lv-share-preview[hidden], .copilot-lv-share-status[hidden] { display: none !important; }
-    .copilot-lv-share-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-    .copilot-lv-share-preview { display: flex; align-items: center; gap: 6px; }
-    .copilot-lv-share-thumb { width: 76px; height: 52px; display: block; cursor: zoom-in; object-fit: contain; background: #111418; border: 1px solid #3f464e; border-radius: 4px; flex-shrink: 0; }
-    .copilot-lv-share-note { flex: 1 1 120px; min-width: 90px; background: #16191e; color: #f1f5f9; border: 1px solid #3f464e; border-radius: 4px; padding: 3px 6px; font-size: 10.5px; }
-    .copilot-lv-share-status { font-size: 10px; color: #93c5fd; }
-    .copilot-lv-share-status.err { color: #fca5a5; }
-    .copilot-lv-collapsed-pill { position: absolute; left: 12px; bottom: 52px; z-index: 950; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: rgba(24,27,31,0.92); border: 1px solid #10b981; border-radius: 999px; color: #f3f4f6; font-size: 11px; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.45); }
-    .copilot-lv-collapsed-pill.pending { border-color: #f59e0b; }
-    .copilot-lv-collapsed-pill[hidden] { display: none !important; }
-    .copilot-btn-live-active { color: #10b981 !important; }
-  `;
-  document.head.appendChild(style);
-}
 
 export function createVoiceControlsUI({ panel, viewportHost, handlers = {} }) {
   if (typeof document === 'undefined' || !panel) return null;
-  injectVoiceControlStyles();
 
   const bar = document.createElement('div');
   bar.className = 'copilot-live-voice-bar';

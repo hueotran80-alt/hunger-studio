@@ -1,3 +1,6 @@
+import './panel-strings.js';
+import { applyTranslations, t } from '../core/i18n.js';
+import { showPanel, hidePanel } from './panel-host.js';
 /**
  * Web Blender Studio - Export Options Dialog (glTF / GLB Commercial Optimizer UI)
  * Opens from File -> Export -> glTF / GLB Options...
@@ -46,6 +49,11 @@ function formatExportBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function setExportLabel(button, busy) {
+  button.dataset.i18n = busy ? 'panel.exporting' : 'panel.exportModel';
+  button.textContent = t(button.dataset.i18n);
+}
+
 export class ExportOptionsDialog {
   constructor(app) {
     this.app = app;
@@ -54,7 +62,6 @@ export class ExportOptionsDialog {
   }
 
   open() {
-    this._prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (this.overlay) {
       this._refreshBudget();
       this.overlay.hidden = false;
@@ -68,12 +75,12 @@ export class ExportOptionsDialog {
     const statusHint = this.overlay?.querySelector('#exp-dlg-status');
     if (runBtn) {
       if (this.app?.exporter?._exportInProgress) {
-        runBtn.textContent = 'Exporting...';
+        setExportLabel(runBtn, true);
         runBtn.disabled = true;
         if (estBtn) estBtn.disabled = true;
         if (statusHint) statusHint.textContent = 'Previous export is finishing cleanup — button will re-enable automatically.';
       } else {
-        runBtn.textContent = 'Export Model';
+        setExportLabel(runBtn, false);
         runBtn.disabled = false;
         if (estBtn) estBtn.disabled = false;
         if (statusHint) statusHint.textContent = '';
@@ -85,7 +92,7 @@ export class ExportOptionsDialog {
         const eBtn = this.overlay?.querySelector('#exp-dlg-estimate');
         const hint = this.overlay?.querySelector('#exp-dlg-status');
         if (btn && !this._busy && !this.app?.exporter?._exportInProgress) {
-          btn.textContent = 'Export Model';
+          setExportLabel(btn, false);
           btn.disabled = false;
           if (eBtn) eBtn.disabled = false;
           if (hint) hint.textContent = '';
@@ -93,10 +100,8 @@ export class ExportOptionsDialog {
       };
       window.addEventListener('studio:exportSettled', this._boundSettled);
     }
-    if (!this._boundKeyDown) {
-      this._boundKeyDown = (e) => this._onDialogKeyDown(e);
-      window.addEventListener('keydown', this._boundKeyDown, true);
-    }
+    applyTranslations(this.overlay);
+    showPanel(this.overlay, () => this.close(), 'export');
     const focusFirst = this.overlay?.querySelector('#exp-dlg-preset, button, select, input');
     focusFirst?.focus?.();
   }
@@ -110,46 +115,13 @@ export class ExportOptionsDialog {
       const runBtn = this.overlay?.querySelector('#exp-dlg-run');
       const estBtn = this.overlay?.querySelector('#exp-dlg-estimate');
       if (runBtn && !this.app?.exporter?._exportInProgress) {
-        runBtn.textContent = 'Export Model';
+        setExportLabel(runBtn, false);
         runBtn.disabled = false;
         if (estBtn) estBtn.disabled = false;
       }
     }
-    if (this._boundKeyDown) {
-      window.removeEventListener('keydown', this._boundKeyDown, true);
-      this._boundKeyDown = null;
-    }
-    if (this.overlay) {
-      this.overlay.hidden = true;
-      this.overlay.style.display = 'none';
-    }
-    if (this._prevFocus && typeof this._prevFocus.focus === 'function' && document.contains(this._prevFocus)) {
-      this._prevFocus.focus();
-    }
-    this._prevFocus = null;
-  }
-
-  _onDialogKeyDown(e) {
-    if (!this.overlay || this.overlay.hidden) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      this.close();
-      return;
-    }
-    if (e.key === 'Tab') {
-      const focusables = [...this.overlay.querySelectorAll('button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')];
-      if (!focusables.length) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
+    hidePanel(this.overlay);
+    if (this.overlay) this.overlay.style.display = 'none';
   }
 
   _buildDom() {
@@ -161,51 +133,51 @@ export class ExportOptionsDialog {
     overlay.setAttribute('aria-label', 'Export glTF / GLB Options');
     overlay.style.cssText = 'position:fixed;inset:0;background:var(--backdrop-scrim, rgba(10,12,16,0.68));z-index:var(--z-modal, 10050);display:flex;align-items:center;justify-content:center;font-family:Inter,system-ui,sans-serif;';
     overlay.innerHTML = `
-      <div style="width:460px;max-width:94vw;background:var(--surface-1, #23252b);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:8px;box-shadow:var(--shadow-modal, 0 20px 50px rgba(0,0,0,0.55));overflow:hidden;">
-        <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:var(--surface-0, #1b1d22);border-bottom:1px solid var(--border-base, #323640);">
-          <strong style="font-size:13px;letter-spacing:0.2px;">Export glTF / GLB Options</strong>
-          <button id="exp-dlg-close" style="background:none;border:none;color:var(--text-secondary, #9ca3af);cursor:pointer;font-size:16px;">&times;</button>
+      <div style="width:460px;max-width:94vw;background:var(--surface-1);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:8px;box-shadow:var(--shadow-modal, 0 20px 50px rgba(0,0,0,0.55));overflow:hidden;">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:var(--surface-0);border-bottom:1px solid var(--border-base);">
+          <strong style="font-size:13px;letter-spacing:0.2px;" data-i18n="panel.export">Export glTF / GLB Options</strong>
+          <button id="exp-dlg-close" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:16px;">&times;</button>
         </div>
         <div style="padding:14px 16px;display:flex;flex-direction:column;gap:11px;font-size:12px;">
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span>Preset</span>
-            <select id="exp-dlg-preset" style="width:230px;background:var(--surface-input, #181a1f);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:4px;padding:5px 8px;">
+            <span data-i18n="panel.preset">Preset</span>
+            <select id="exp-dlg-preset" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="web_share">Web Share (Color JPEG + Data PNG, 1024px)</option>
               <option value="mobile_fast">Mobile / Fast Embed (512px)</option>
               <option value="dcc_lossless">DCC / Archive Lossless (All PNG, 2048px)</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span>Format</span>
-            <select id="exp-dlg-binary" style="width:230px;background:var(--surface-input, #181a1f);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:4px;padding:5px 8px;">
+            <span data-i18n="panel.format">Format</span>
+            <select id="exp-dlg-binary" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="glb">Binary glTF (.glb)</option>
               <option value="gltf">JSON glTF (.gltf)</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span>GLB Compression</span>
-            <select id="exp-dlg-compression" style="width:230px;background:var(--surface-input, #181a1f);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:4px;padding:5px 8px;">
+            <span data-i18n="panel.compression">GLB Compression</span>
+            <select id="exp-dlg-compression" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="none">None (Raw Float32)</option>
               <option value="quantize">Mesh Quantization (KHR)</option>
               <option value="quantize_webp" selected>Quantize + WebP (Smallest)</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span>Texture Encoding</span>
-            <select id="exp-dlg-texfmt" style="width:230px;background:var(--surface-input, #181a1f);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:4px;padding:5px 8px;">
+            <span data-i18n="panel.texture">Texture Encoding</span>
+            <select id="exp-dlg-texfmt" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="auto">Auto (JPEG Color + Lossless PNG Data)</option>
               <option value="png">Lossless PNG (All Maps)</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span>Max Texture Size</span>
-            <select id="exp-dlg-maxtex" style="width:230px;background:var(--surface-input, #181a1f);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #3c404b);border-radius:4px;padding:5px 8px;">
+            <span data-i18n="panel.maxTexture">Max Texture Size</span>
+            <select id="exp-dlg-maxtex" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="512">512 px</option>
               <option value="1024" selected>1024 px</option>
               <option value="2048">2048 px</option>
             </select>
           </label>
-          <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:var(--surface-0, #1b1d22);border-radius:5px;border:1px solid var(--border-base, #2e323c);">
+          <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:var(--surface-0);border-radius:5px;border:1px solid var(--border-base);">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
               <input id="exp-dlg-index" type="checkbox" checked />
               <span>Weld &amp; Index static geometries (preserves multi-material groups)</span>
@@ -219,17 +191,17 @@ export class ExportOptionsDialog {
               <span>Also download <code>export-report.json</code></span>
             </label>
           </div>
-          <div id="exp-dlg-budget" style="padding:8px 10px;background:var(--surface-input, #16181d);border-radius:5px;border:1px solid var(--border-base, #2d313b);line-height:1.5;color:var(--text-secondary, #cbd5e1);font-variant-numeric:tabular-nums;"></div>
-          <div id="exp-dlg-comp-summary" style="display:none;padding:7px 10px;background:var(--semantic-ok-bg, rgba(16,185,129,0.14));border:1px solid var(--semantic-ok-border, rgba(16,185,129,0.36));border-radius:5px;color:var(--text-primary, #e5e7eb);font-size:11.5px;font-variant-numeric:tabular-nums;"></div>
-          <div id="exp-dlg-status" style="font-size:11px;color:var(--semantic-warn, #fbbf24);min-height:14px;"></div>
-          <div style="font-size:11px;color:var(--text-muted, #94a3b8);">
+          <div id="exp-dlg-budget" style="padding:8px 10px;background:var(--surface-input);border-radius:5px;border:1px solid var(--border-base);line-height:1.5;color:var(--text-secondary);font-variant-numeric:tabular-nums;"></div>
+          <div id="exp-dlg-comp-summary" style="display:none;padding:7px 10px;background:var(--semantic-ok-bg, rgba(16,185,129,0.14));border:1px solid var(--semantic-ok-border, rgba(16,185,129,0.36));border-radius:5px;color:var(--text-primary);font-size:11.5px;font-variant-numeric:tabular-nums;"></div>
+          <div id="exp-dlg-status" style="font-size:11px;color:var(--semantic-warn);min-height:14px;"></div>
+          <div style="font-size:11px;color:var(--text-muted);">
             Normal, Roughness, Metalness &amp; AO maps are always exported as lossless PNG to preserve surface shading precision.
           </div>
         </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;background:var(--surface-0, #1b1d22);border-top:1px solid var(--border-base, #323640);">
-          <button id="exp-dlg-estimate" style="margin-right:auto;padding:6px 12px;background:var(--surface-2, #2b3039);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #444956);border-radius:4px;cursor:pointer;font-size:12px;">Estimate Size</button>
-          <button id="exp-dlg-cancel" style="padding:6px 14px;background:var(--surface-2, #2f333d);color:var(--text-primary, #e5e7eb);border:1px solid var(--border-strong, #444956);border-radius:4px;cursor:pointer;font-size:12px;">Cancel</button>
-          <button id="exp-dlg-run" style="padding:6px 16px;background:var(--accent-secondary, #3b82f6);color:var(--text-on-accent, #fff);border:none;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;">Export Model</button>
+        <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;background:var(--surface-0);border-top:1px solid var(--border-base);">
+          <button id="exp-dlg-estimate" style="margin-right:auto;padding:6px 12px;background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;cursor:pointer;font-size:12px;" data-i18n="panel.estimate">Estimate Size</button>
+          <button id="exp-dlg-cancel" style="padding:6px 14px;background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;cursor:pointer;font-size:12px;" data-i18n="panel.cancel">Cancel</button>
+          <button id="exp-dlg-run" style="padding:6px 16px;background:var(--accent-secondary);color:var(--text-on-accent);border:none;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;" data-i18n="panel.exportModel">Export Model</button>
         </div>
       </div>
     `;
@@ -331,7 +303,7 @@ export class ExportOptionsDialog {
       this._exportAbort = ac;
       const runBtn = $('#exp-dlg-run');
       const estBtn = $('#exp-dlg-estimate');
-      runBtn.textContent = 'Exporting...';
+      setExportLabel(runBtn, true);
       runBtn.disabled = true;
       estBtn.disabled = true;
       try {
@@ -367,7 +339,7 @@ export class ExportOptionsDialog {
         if (runGen === this._exportCancelGen) {
           this._busy = false;
           this._exportAbort = null;
-          runBtn.textContent = 'Export Model';
+          setExportLabel(runBtn, false);
           runBtn.disabled = false;
           estBtn.disabled = false;
         }
@@ -399,7 +371,7 @@ export class ExportOptionsDialog {
         <span>Geom RAM · Tex VRAM · Est. GLB:</span>
         <strong style="color:${color};">${b.uniqueGeomMB} MB · ${b.textureVRAM_MB} MB · ~${b.estimatedGlbMB} MB</strong>
       </div>
-      ${b.warnings.length ? `<div style="margin-top:5px;color:var(--semantic-warn, #fbbf24);font-size:11px;">Warning: ${b.warnings[0]}</div>` : ''}
+      ${b.warnings.length ? `<div style="margin-top:5px;color:var(--semantic-warn);font-size:11px;">Warning: ${b.warnings[0]}</div>` : ''}
     `;
   }
 }

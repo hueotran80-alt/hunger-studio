@@ -22,8 +22,7 @@ export function isTextEntryTarget(target = document.activeElement) {
 }
 
 export const MODAL_SELECTOR = '.ss-backdrop, .cp-backdrop, .vr-backdrop, .wbs-modal-backdrop, ' +
-    '.fb-backdrop, .hunger-history-backdrop, #wbs-info-dialog-backdrop, ' +
-    '.agent-confirm-backdrop, .blender-kf-modal.is-open, dialog[open]';
+    '.agent-confirm-backdrop, .blender-kf-modal.is-open, .blender-shading-popover.visible, dialog[open]';
 
 export function hasModalOverlay() {
   if (typeof document === 'undefined') return false;

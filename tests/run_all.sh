@@ -840,6 +840,8 @@ if [ "$FAST_MODE" != "1" ]; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track410b_browser.mjs --dev || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track410c_browser.mjs --dev || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track412a_browser.mjs --dev || status=1
+  node tests/test_track54_panels.mjs || status=1
+  node tests/test_track54_redesign_stats_mobile.mjs dev || status=1
 
   echo
   echo "== 68/68  Production Vite Bundle dist/ End-to-End Gate (build + Workers + WASM + Rapier + Embed) =="
@@ -852,6 +854,7 @@ if [ "$FAST_MODE" != "1" ]; then
   node tests/test_track53_shortcuts_outliner.mjs dist || status=1
   node tests/test_track53_editors_lifecycle.mjs dist || status=1
   node tests/test_track53_mutations.mjs || status=1
+  node tests/test_track54_redesign_stats_mobile.mjs dist || status=1
 
   # Local profiling and visual comparisons require an explicit host and baseline.
   if [ "${STUDIO_TRACK5_VISUAL:-0}" = "1" ]; then

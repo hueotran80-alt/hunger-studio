@@ -4086,7 +4086,7 @@ export class StudioExporter {
    */
   setupUniversalDragAndDrop(domContainer = null) {
     if (typeof document === 'undefined') return;
-    const container = domContainer || document.getElementById('viewport-container') || document.getElementById('viewport') || document.body;
+    const container = domContainer || document.getElementById('viewport-canvas-host') || document.body;
     if (!container || container._hasDndSetup) return;
     container._hasDndSetup = true;
 
@@ -4105,8 +4105,10 @@ export class StudioExporter {
     }
 
     let dragCounter = 0;
+    const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
 
     container.addEventListener('dragenter', (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
       dragCounter++;
@@ -4114,6 +4116,7 @@ export class StudioExporter {
     });
 
     container.addEventListener('dragover', (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
       e.dataTransfer.dropEffect = 'copy';
@@ -4121,9 +4124,10 @@ export class StudioExporter {
     });
 
     container.addEventListener('dragleave', (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      dragCounter--;
+      if (dragCounter > 0) dragCounter--;
       if (dragCounter <= 0) {
         dragCounter = 0;
         overlay.classList.remove('active');
@@ -4131,6 +4135,7 @@ export class StudioExporter {
     });
 
     container.addEventListener('drop', async (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
       dragCounter = 0;

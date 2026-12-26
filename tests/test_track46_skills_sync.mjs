@@ -22,11 +22,27 @@ const seen = new Set();
 const dirs = new Set(cards.COPILOT_SKILLS.map(s=>s.antigravitySkill));
 assert.equal(dirs.size,14);
 assert.deepEqual(dirs,new Set(fs.readdirSync(base).filter(n=>n.startsWith('hunger-') && n!=='hunger-harness-governor')));
+const guidePath = path.join(ROOT,'docs/track4/3D_WORKFLOW.md');
+const guide = read(guidePath);
+assert.ok(read(path.join(ROOT,'README.md')).includes('](docs/track4/3D_WORKFLOW.md)'));
+const table = [...guide.matchAll(/^\| `([\w-]+)` \| \[([\w-]+)\]\(([^)]+)\)/gm)]
+  .map(([,id,dir,link]) => [id,dir,path.resolve(path.dirname(guidePath),link)]);
+assert.deepEqual(table.sort(), cards.COPILOT_SKILLS.map(({id,antigravitySkill:dir})=>
+  [id,dir,path.join(base,dir,'SKILL.md')]).sort(), 'Each card must link to its own guide exactly once');
+for (const [tier,limits] of Object.entries(SCENE_BUDGET_TIERS)) {
+  const row=guide.split('\n').find(line=>line.startsWith('| `'+tier+'` · '));
+  assert.ok(row,'Missing guide budget '+tier);
+  const fields=row.split('|').slice(2,-1).map(n=>Number(n.trim().replaceAll('.','').replace(/ MB$/,'')));
+  assert.deepEqual(fields,[limits.maxRenderedTris,limits.maxDrawCalls,limits.maxTextureVramMB,limits.maxGlbMB],tier);
+}
+for (const [,link] of guide.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+  if (!/^https?:|^#/.test(link)) assert.ok(fs.existsSync(path.resolve(path.dirname(guidePath),link.split('#')[0])),link);
+}
 import {checkPriority, checkCompact, checkPinned, checkRoutes, checkScene, checkSculpt, checkDocTools} from './track4/skill-contracts.mjs';
 checkPriority(cards);
 checkCompact(cards);
 checkPinned(cards);
-checkRoutes(cards);
+const routeCount=checkRoutes(cards);
 await checkScene(AICopilot);
 checkSculpt(AICopilot);
 for (const dir of [...dirs,'hunger-harness-governor']) {
@@ -52,6 +68,11 @@ assert.match(read(path.join(base,'hunger-surface-pbr/SKILL.md')),/userData\.thin
 assert.match(publicTools.get('studio_render_pathtrace').inputSchema.properties.tonemap.description,/false_color/);
 
 const copilot = new AICopilot({studio:{}});
+copilot.setPinnedSkills(['timeline-nla','character-mocap']);
+const localText = copilot._buildOpenAIMessages('Chỉnh anim',[],{historyScope:'local'})[0].content;
+assert.match(localText,/read-only/i);
+assert.doesNotMatch(localText,/\[SKILL:/,'Local read-only prompts must not inherit pinned cards');
+copilot.setPinnedSkills([]);
 const covered = new Set();
 validateDomainEvals(matrix,SCENE_BUDGET_TIERS);
 for (const c of matrix.cases) {
@@ -122,4 +143,4 @@ await withDomStubs(async()=>{
   }
   for(const c of matrix.cases) assert.equal(registry.getTool(c.probe)?.readOnly,true,c.probe);
 });
-console.log('PASS 12 domains, 14 Copilot cards, '+matrix.cases.length+' routed prompts, 43 catalog entries, public method bindings and budget limits');
+console.log('PASS 12 domains, 14 Copilot cards, '+matrix.cases.length+' prompt builds, '+routeCount+' routing cases, 43 catalog entries, guide links and budget limits');
