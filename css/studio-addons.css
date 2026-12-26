@@ -1,0 +1,31 @@
+/* Preferences and user-defined form controls use the same Studio theme. */
+.addon-list, .addon-sheet { overflow-wrap:anywhere; }
+.addon-list article { padding-block:14px; border-block:1px solid var(--border-strong); margin-bottom:12px; }
+.addon-list p, .addon-list small { color:var(--text-secondary); line-height:1.5; margin-block:8px; }
+.addon-heading,.addon-tools,.addon-field { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.addon-heading { justify-content:space-between; }
+.addon-heading span { font-size:12px; color:var(--text-secondary); }
+.addon-list [data-status=active] .addon-heading span { color:var(--accent-primary); }
+.studio-sheet .addon-tools button:not(.studio-primary), .studio-sheet.addon-sheet form button:not(.studio-primary) {
+  border-color:var(--border-strong);
+}
+.addon-overlay { position:fixed; inset:0; background:rgb(3 7 14 / 58%); }
+.addon-sheet.studio-sheet { width:min(426px,calc(100vw - 24px)); }
+.addon-sheet form { padding:10px 18px 18px; }
+.addon-sheet form button { margin:10px 8px 0 0; }
+.addon-field { min-height:34px; padding:3px 0; }
+.addon-field span { flex:1 1 100px; }
+.addon-field output { font-variant-numeric:tabular-nums; }
+.addon-field input:not([type=checkbox]),.addon-field select { width:46%; min-width:0; }
+.addon-field select { padding:5px; background:var(--surface-2); color:var(--text-primary); border:1px solid var(--border-strong); }
+.addon-sheet hr { border:0; border-top:1px solid var(--border-strong); margin-block:10px; }
+.addon-list [role=alert],.addon-sheet [role=alert],.addon-sheet [data-variant=danger] {
+  color:var(--danger,var(--text-primary)); margin-block:6px;
+}
+/* Error toasts must never cover a trusted decision. */
+#studio-decision .studio-notices { display:none; }
+#studio-decision #studio-question { white-space:pre-line; overflow-wrap:anywhere; }
+#menu-file-export button[data-addon-export] {
+  width:100%; font:inherit; text-align:left; border:0; color:inherit; background:transparent;
+}
+#menu-file-export button[data-addon-export]:is(:hover,:focus-visible) { background:var(--surface-3); }

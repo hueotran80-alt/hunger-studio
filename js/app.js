@@ -528,6 +528,7 @@ class BlenderApp {
       await this._waitFirstViewportFrame();
       await yieldToInput();
       await this._ensureAdvancedSubsystems();
+      this._restoreAddons();
       if (this.projectSession && !this.sceneManager?.undoStack?.length && !this._timelineRevision) {
         this.projectSession.saved = this.projectSession.revision;
       }
@@ -1151,6 +1152,7 @@ class BlenderApp {
     return [
       { id: 'cmd.newProject', labelEn: 'New Project', labelVi: 'Tạo dự án mới', category: 'File', shortcut: fmt(this.userPreferences?.getEffectiveKeybinding?.('newProject') || ''), run: () => this.startNewProject() },
       { id: 'cmd.openProject', labelEn: 'Open Project (.blend.json / .wbs)', labelVi: 'Mở dự án (.blend.json / .wbs)', category: 'File', shortcut: fmt(this.userPreferences?.getEffectiveKeybinding?.('openProject') || 'Ctrl+O'), run: () => this.openProjectFilePicker() },
+      { id: 'cmd.addons', labelEn: 'Manage Add-ons', labelVi: 'Quản lý tiện ích', category: 'Studio', run: () => this.openPreferences('addons') },
       { id: 'cmd.preferences', labelEn: 'Open Preferences & Habits', labelVi: 'Mở Cài đặt & Thói quen cá nhân', category: 'Studio', shortcut: fmt('Ctrl+,'), run: () => this.openPreferences('appearance') },
       { id: 'cmd.undoHistory', labelEn: 'Open Undo History', labelVi: 'Mở Lịch sử Hoàn tác (Undo History)', category: 'Studio', shortcut: fmt('Ctrl+Alt+Z'), run: () => this.openHistoryPanel() },
       { id: 'cmd.focus', labelEn: 'Focus Selected Object', labelVi: 'Canh khung vật thể đang chọn', category: 'Viewport', shortcut: 'F', run: () => this.engine?.focusSelection?.() },
@@ -1309,6 +1311,24 @@ class BlenderApp {
   async openHistoryPanel() {
     const panel = await this._ensureHistoryPanel();
     panel.open();
+  }
+
+  _restoreAddons() {
+    const params = new URLSearchParams(location.search);
+    if (params.get('addons')==='off' || params.get('safemode')==='1') return;
+    try { if (localStorage.getItem('hunger_addons_enabled_v1')!=='1') return; }
+    catch { return; }
+    const restore = () => {
+      if (this.currentWorkspace==='motion') return;
+      this.getAddonManager().then(manager=>manager.hydrate()).catch(err=>this.notify(err.message,'error'));
+    };
+    if (window.requestIdleCallback) window.requestIdleCallback(restore,{timeout:3000});
+    else setTimeout(restore,0);
+  }
+
+  getAddonManager() {
+    return this._addonManager ??= Promise.all([import('./addons/addon-manager.js'),preparePanel('addons')])
+      .then(([m])=>m.createAddonManager(this)).catch(err=>{this._addonManager=null;throw err});
   }
 
   async openPreferences(tab = 'appearance') {
@@ -2502,7 +2522,9 @@ class BlenderApp {
       if (this.editMode?.isActive) this.editMode.exit();
       if (window.sculptMode?.isActive) window.sculptMode.exit();
     }
+    const leavingMotion = this.currentWorkspace === 'motion';
     this.currentWorkspace = effectiveWs;
+    if (leavingMotion) this._restoreAddons();
     tabs.forEach((t) => t.classList.toggle('active', t.dataset.workspace === effectiveWs));
     telemetry.setWorkspace(targetWs === 'advanced' ? 'advanced' : effectiveWs);
 

@@ -1,3 +1,4 @@
+import { consumeAddonApproval } from '../core/registry-policy.js';
 import * as THREE from 'three';
 import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
 import { AgentError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
@@ -144,6 +145,12 @@ export async function createAgent(app) {
     };
     reqCtx.requireConfirm = async (title, message, reqOpts = {}) => {
       reqCtx.assertActive();
+      if (trustedExec?.caller === 'addon') {
+        if (!consumeAddonApproval(execCtx.addonApproval, trustedExec.toolId)) {
+          throw new AgentError('E_CONFIRM_REQUIRED', 'Add-on action requires approval.');
+        }
+        return;
+      }
       if (trustedExec?.voiceApprovalProof) {
         const check = verifyAndConsumeVoiceApproval(trustedExec.voiceApprovalProof, {
           scope: 'destructive', sceneManager: sm, caller: trustedExec.caller, confirmed: trustedExec.confirmed,

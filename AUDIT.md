@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> 26/12/2026 · Track 5.5 trên `feat/track55-addons-sdk`, gốc `a8e1d47`. [Add-ons SDK 1.0](docs/track5/ADDONS_SDK.md) gồm gói cục bộ, Worker, phân quyền và xác nhận thao tác xoá, lệnh, panel khai báo, exporter, dữ liệu riêng và khôi phục. PASS `npm run check:ui`, `npm run ui:static`, `npm run build`, `.venv/bin/python -m unittest tests/test_security.py` (38), `node tests/test_cloudflare_worker.mjs` (19), `node --import ./tests/three-resolve-hooks.mjs tests/test_track55_addons_sdk.mjs`, `node tests/test_track55_mutations.mjs` (10/10, Motion và Embed không nạp SDK), `node tests/test_track55_addons_browser.mjs dev --cool` và `node tests/test_track55_addons_browser.mjs dist --cool`. Layout dist chưa bật gói tải 6.335.922 byte JS theo Resource Timing, không tải manager hoặc Worker. Đã thử tải tệp qua hai đường, từ chối và duyệt xoá, Undo, tự nạp, khởi động an toàn và dọn sau khi tắt. Kiểm thử chức năng dừng vẽ sau khung hình đầu. Máy còn giới hạn CPU ở 56% sau `restForGpu()`, chưa xác nhận P95, pointerdown hoặc thời gian hoàn tất GPU. Đã đăng ký các bài kiểm thử SDK trong CI.
+
 > 26/12/2026 · PR #48, Track 5.4. Tách giao diện Cloud, Video, Share và chuyển vòng đời dialog sang React/TS, Zustand, Radix FocusScope và top layer. PASS `npm run check:ui` và `node tests/test_track54_panels.mjs` trên Chromium tắt GPU. Đã tái hiện và sửa nhãn xác nhận xóa bị ghi đè khi đổi ngôn ngữ. `51922510565` là bằng chứng các luồng đã có trên `3a75c07`. Phải chạy lại CI trên đúng HEAD trước khi merge. Tách lõi cũ theo backlog AUD-HYG-07.
 
 > 26/12/2026 · TimelineEngine trên nhánh 5.4. Clip thường đủ trọng số ghi đúng kênh sau NLA/key khi tua lặp. Tại frame 124, kết quả 4/1/4 m trên `62633e1` trở thành 4/4/4 m. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_timeline_clip_playback.mjs` (20/20, cả 9 ca mới thất bại trên bản cũ). Hai GLB, 4 clip, 3.360 ma trận xương khớp mixer đối chứng. Đã kiểm tra pose lúc xuất và khôi phục playhead với bộ mã hóa PNG giả lập. PASS `test_wave4b_nla_drivers.mjs`, `test_track45c1_mutation_gate.mjs` (12/12) và 7 biến thể riêng trong bộ nhớ. Chạy Node, chưa nghiệm thu GPU.
@@ -303,6 +305,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 26/12/2026 · Track 5.5 bổ sung SDK tiện ích cục bộ và kiểm thử tích hợp. Không đóng dòng kiểm toán nào, giữ nguyên bộ đếm và trạng thái phát hành.
+
 > 26/12/2026 · Đóng 14 lỗi giao diện theo hành vi ở nhóm 1. AUD-HYG-07 còn mở cho lõi cũ. Đây không phải quyết định phát hành.
 
 > 26/12/2026 · Sửa xung đột key và clip trên Timeline, bổ sung kiểm thử hồi quy trong nhóm 13. Không đóng mục kiểm toán nào, giữ nguyên bộ đếm.

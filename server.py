@@ -3523,9 +3523,10 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
         is_dev_exec_worker = path in {
             '/js/agent/agent-exec-worker.js',
             '/js/ai/copilot-exec-worker.js',
+            '/js/addons/addon-sandbox-worker.js',
         }
         is_dist_exec_worker = bool(re.fullmatch(
-            r'/assets/(?:agent|copilot)-exec-worker-[A-Za-z0-9_-]+\.js', path
+            r'/assets/(?:(?:agent|copilot)-exec-worker|addon-sandbox-worker)-[A-Za-z0-9_-]+\.js', path
         ))
         if is_dev_exec_worker or is_dist_exec_worker:
             if is_dist_exec_worker:
@@ -3534,8 +3535,7 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                 if not os.path.isfile(worker_path):
                     worker_path = os.path.join(BASE_DIR, 'dist', 'assets', worker_name)
             else:
-                worker_subdir = 'ai' if is_dev_exec_worker and path.startswith('/js/ai/') else 'agent'
-                worker_name = 'copilot-exec-worker.js' if worker_subdir == 'ai' else 'agent-exec-worker.js'
+                _, _, worker_subdir, worker_name = path.split('/')
                 worker_path = os.path.join(self.directory, 'js', worker_subdir, worker_name)
                 if not os.path.isfile(worker_path):
                     worker_path = os.path.join(BASE_DIR, 'js', worker_subdir, worker_name)
@@ -3547,8 +3547,9 @@ class BlenderStudioHTTPRequestHandler(SimpleHTTPRequestHandler):
                     'code': 'E_NOT_FOUND', 'message': 'Exec worker is unavailable.', 'hint': ''}})
             self.send_response(200)
             self.send_header('Content-Type', 'text/javascript; charset=utf-8')
+            scripts = "'unsafe-eval'" if worker_name.startswith('addon-sandbox-worker') else "'self' 'unsafe-eval'"
             self.send_header('Content-Security-Policy',
-                             "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; "
+                             f"default-src 'none'; script-src {scripts}; connect-src 'none'; "
                              "worker-src 'none'; child-src 'none'; object-src 'none'; "
                              "base-uri 'none'; form-action 'none'")
             self._skip_default_csp = True

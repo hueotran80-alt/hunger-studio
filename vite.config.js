@@ -356,6 +356,20 @@ function shipRuntimeAssets() {
   };
 }
 
+// Vite preview does not interpret Cloudflare's _headers file.
+function addonWorkerPolicy(server, preview) {
+  server.middlewares.use((req,res,next)=>{
+    const url=req.url?.split('?')[0];
+    if (preview ? !/^\/assets\/addon-sandbox-worker-[A-Za-z0-9_-]+\.js$/.test(url)
+      : url!=='/js/addons/addon-sandbox-worker.js') return next();
+    res.setHeader('Content-Type','text/javascript; charset=utf-8');
+    res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
+    res.setHeader('Cache-Control','no-cache');
+    if(preview)return next();
+    res.end(fs.readFileSync(path.resolve(root,'js/addons/addon-sandbox-worker.js')));
+  });
+}
+
 const useCloudflarePlugin =
   process.env.CLOUDFLARE_VITE_FORCE_BUILD_OUTPUT === 'true' || process.env.STUDIO_CF_BUILD === '1';
 
@@ -416,6 +430,11 @@ export default defineConfig({
     ],
   },
   plugins: [
+    {
+      name: 'studio-addon-worker-policy',
+      configureServer(server) { addonWorkerPolicy(server,false); },
+      configurePreviewServer(server) { addonWorkerPolicy(server,true); },
+    },
     ...(useCloudflarePlugin ? [cloudflare()] : []),
     bundleDynamicAddons(),
     bundleGeometryWorker(),

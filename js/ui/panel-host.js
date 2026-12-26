@@ -1,6 +1,7 @@
 import { loadShell } from './shell-loader.js';
 
 const styles = {
+  addons: new URL('../../css/studio-addons.css?no-inline', import.meta.url),
   cloud: new URL('../../css/cloud-panel.css?no-inline', import.meta.url),
   share: new URL('../../css/share-dialog.css?no-inline', import.meta.url),
   feedback: new URL('../../css/feedback-dialog.css?no-inline', import.meta.url),

@@ -217,3 +217,7 @@ Theo chỉ đạo người dùng (bỏ ghép nối đa lớp, giữ đúng **1 c
 - Chạy `node tests/test_track54_panels.mjs` để kiểm tra trên Chromium không dựng cảnh. Bài kiểm này tách bố cục Embed khỏi kiểm thử GLB thật trong `npm run test:dist`.
 - Chạy `node tests/test_track54_redesign_stats_mobile.mjs dev` và lặp lại với `dist` sau build. Kiểm tra thống kê sau thay đổi mesh, nhãn trục, kéo tệp, Export, Shading, Copilot và giới hạn vùng hiển thị từ 360 đến 1440 px. Mutation kiểm tra chặn phím phải đi qua đúng host mới.
 - `AUD-HYG-07` theo dõi các file lõi cũ tách riêng khỏi phạm vi UI. Số liệu hiệu năng từng đợt ở trên chỉ áp dụng cho lần đo tương ứng.
+
+### Track 5.5 · Tiện ích cục bộ và Command Registry
+
+Mở [Add-ons SDK](ADDONS_SDK.md) để xem gói mẫu, cách cấp quyền, cơ chế Undo và chế độ khôi phục. Thẻ Add-ons dùng Preferences hiện có. Panel chỉ hiển thị cấu hình đã kiểm tra. Cả menu và Palette dùng cùng một lệnh tải tệp. Mã gói chạy trong Worker riêng và không được truyền đối tượng ứng dụng.

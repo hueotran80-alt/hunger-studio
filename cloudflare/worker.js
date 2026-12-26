@@ -20,6 +20,7 @@ import { handleBridgeRoute, handleMcpEndpoint } from './mcp-endpoint.js';
 export { StudioBridgeHub } from './bridge-do.js';
 
 const EXEC_WORKER_RE = /^\/(?:assets\/(?:agent|copilot)-exec-worker-[A-Za-z0-9_-]+\.js|js\/(?:agent\/agent|ai\/copilot)-exec-worker\.js)$/;
+const ADDON_WORKER_RE = /^\/(?:assets\/addon-sandbox-worker-[A-Za-z0-9_-]+\.js|js\/addons\/addon-sandbox-worker\.js)$/;
 const R2_PREFIXES = ['/models/', '/vendor/mediapipe/', '/assets/characters/', '/assets/environments/'];
 const NATIVE_API_PATHS = new Set(['/healthz', '/api/status', '/api/config', '/api/ai/chat', '/api/ai/realtime/session', '/api/telemetry/event', '/api/telemetry/summary', '/api/telemetry/feedback']);
 const LANDING_PATHS = new Set(['/motion', '/motion/', '/motion.html', '/landing', '/landing/']);
@@ -116,9 +117,10 @@ function applySecurityHeaders(response, pathname, env) {
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   headers.set('Permissions-Policy', 'camera=(), geolocation=()');
 
-  if (EXEC_WORKER_RE.test(pathname)) {
+  const addonWorker = ADDON_WORKER_RE.test(pathname);
+  if (addonWorker || EXEC_WORKER_RE.test(pathname)) {
     headers.set('Content-Type', 'text/javascript; charset=utf-8');
-    headers.set('Content-Security-Policy', EXEC_WORKER_CSP);
+    headers.set('Content-Security-Policy', addonWorker ? EXEC_WORKER_CSP.replace("'self' ", '') : EXEC_WORKER_CSP);
     headers.set('Cross-Origin-Resource-Policy', 'same-origin');
     headers.set('Cache-Control', 'no-cache');
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });

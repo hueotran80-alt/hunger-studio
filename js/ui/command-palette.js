@@ -72,7 +72,7 @@ export class CommandPaletteUI {
     }
   }
 
-  registerCommand({ id, labelEn, labelVi = '', category = 'General', shortcut = '', run } = {}) {
+  registerCommand({ id, labelEn, labelVi = '', category = 'General', shortcut = '', source = 'core', run } = {}) {
     if (!id || typeof id !== 'string') return;
     this._commands.set(id, {
       id,
@@ -80,6 +80,7 @@ export class CommandPaletteUI {
       labelVi: labelVi || labelEn || id,
       category: category || 'General',
       shortcut: shortcut || '',
+      source,
       run: typeof run === 'function' ? run : () => {},
     });
   }
@@ -111,7 +112,8 @@ export class CommandPaletteUI {
     this.closeQuickFavorites();
     this.userPreferences?.recordCommandUse?.(cmd.id);
     try {
-      cmd.run?.(this.app);
+      const result = cmd.source?.startsWith('addon:') ? cmd.run() : cmd.run?.(this.app);
+      result?.catch?.(err => this.app?.notify?.(err.message, 'error'));
     } catch (err) {
       if (typeof console !== 'undefined' && console.error) {
         console.error(`[CommandPaletteUI] Failed running command "${cmd.id}":`, err);
