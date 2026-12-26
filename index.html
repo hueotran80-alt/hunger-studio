@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="blender-classic">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Hunger 3D Studio — Web-Native 3D Modeling, Rigging, AI Mocap &amp; Path Tracing</title>
   <meta name="description" content="Hunger 3D Studio is a browser-native 3D modeling, parametric CAD, rigging, AI video-to-3D motion capture, and WebGPU Cycles path tracing studio. Zero install, zero server GPU.">
-  <meta name="theme-color" content="#181a1e">
+  <meta name="theme-color" content="#181818">
   <meta name="color-scheme" content="dark light">
   <link rel="canonical" href="https://hunger.id.vn/">
   <link rel="alternate" hreflang="en" href="https://hunger.id.vn/">
@@ -112,7 +112,6 @@
   <link rel="stylesheet" href="css/dockview-studio.css">
   <link rel="stylesheet" href="css/blender-theme.css?v=20261031_0200">
   <link rel="stylesheet" href="css/copilot.css">
-  <link rel="stylesheet" href="css/studio-redesign.css">
 
   <!-- Three.js Import Map -->
   <script type="importmap">
@@ -1385,8 +1384,8 @@
     <input type="file" id="file-input-blend" accept=".blend" style="display: none;">
     <!-- Responsive Drawer Toggle Pills (visible <= 1024px) -->
     <button type="button" class="mobile-drawer-toggle mobile-tools-toggle" id="btn-mobile-tools" data-i18n="mobile.tools" aria-label="Toggle Tools">Tools</button>
-    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" style="bottom: 12px; left: calc(50% + 4px);" aria-label="Toggle Inspector Sidebar">Inspector</button>
-    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" style="bottom: 12px; right: calc(50% + 4px);" aria-label="Toggle Bottom Dock">Dock Panels</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" aria-label="Toggle Inspector Sidebar">Inspector</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" aria-label="Toggle Bottom Dock">Dock Panels</button>
     <footer class="studio-status-bar" id="studio-status-bar" role="status" aria-live="off">
       <div class="status-bar-hints" id="status-bar-hints">LMB Select · MMB Orbit · G/R/S Transform · Tab Edit</div>
       <div class="status-bar-stats tabular-nums" id="status-bar-stats">Objects: 0/0 | Verts: 0 | Edges: 0 | Faces: 0 | Tris: 0</div>

@@ -468,11 +468,17 @@ export class AICopilot {
   _injectStyles() {}
 
   _createDOM() {
+    const ic = (d, s = 14) => `<svg aria-hidden="true" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+    this._icExpand = ic('<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>');
+    this._icCollapse = ic('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>');
+    this._icMin = ic('<path d="M5 12h14"/>');
+    this._icRestore = ic('<rect x="5" y="5" width="14" height="14" rx="2"/>');
+
     // 1. Floating Toggle Button (FAB) — mounted inside 3D Viewport so it never overlaps Bottom Dock
     this.fabBtn = document.createElement('button');
     this.fabBtn.className = 'copilot-fab-btn';
     this.fabBtn.style.display = 'flex';
-    this.fabBtn.innerHTML = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="var(--accent-primary)"><path d="M6 2Q7 8 12 9Q7 10 6 16Q5 10 0 9Q5 8 6 2M12 0Q13 3 16 4Q13 5 12 8Q11 5 8 4Q11 3 12 0"/></svg><span>Hunger AI Copilot</span>`;
+    this.fabBtn.innerHTML = `<svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M6 2Q7 8 12 9Q7 10 6 16Q5 10 0 9Q5 8 6 2M12 0Q13 3 16 4Q13 5 12 8Q11 5 8 4Q11 3 12 0"/></svg><span>Hunger AI Copilot</span>`;
     const vpHost = document.getElementById('viewport-canvas-host') || this.container;
     vpHost.appendChild(this.fabBtn);
 
@@ -483,51 +489,51 @@ export class AICopilot {
       <!-- Header -->
       <div class="copilot-header" id="copilot-drag-handle">
         <div class="copilot-title-group">
-          <div class="copilot-logo">🤖</div>
+          <div class="copilot-logo">${ic('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>', 13)}</div>
           <span class="copilot-title">AI Copilot 3D</span>
-          <span class="copilot-provider-badge cloud" id="copilot-badge">🚀 Cloud AI</span>
+          <span class="copilot-provider-badge cloud" id="copilot-badge">Cloud AI</span>
         </div>
         <div class="copilot-actions">
-          <button class="copilot-btn-icon" id="copilot-btn-undo" title="Hoàn tác thao tác 3D vừa dựng (Ctrl+Z)">↩</button>
-          <button class="copilot-btn-icon" id="copilot-btn-clear-chat" title="Làm mới khung chat (giữ nguyên cảnh 3D)">🧹</button>
-          <button class="copilot-btn-icon" id="copilot-btn-wake" title="Bật/tắt Push-To-Talk Voice (Alt+Shift+V)">🎧</button>
-          <button class="copilot-btn-icon" id="copilot-btn-live-voice" aria-label="Toggle Live Voice (Read-only Gemini Live)" aria-pressed="false" title="Live Voice hai chiều (Chỉ đọc · Gemini Live BYOK)">🔊</button>
-          <button class="copilot-btn-icon" id="copilot-btn-settings" title="AI Model &amp; Behavior Settings">⚙️</button>
-          <button class="copilot-btn-icon" id="copilot-btn-expand" title="Expand / Restore Fullscreen" aria-label="Expand AI Copilot" aria-pressed="false">⤢</button>
-          <button class="copilot-btn-icon" id="copilot-btn-minimize" title="Minimize">_</button>
-          <button class="copilot-btn-icon" id="copilot-btn-close" title="Close">✕</button>
+          <button class="copilot-btn-icon" id="copilot-btn-undo" title="Hoàn tác thao tác 3D vừa dựng (Ctrl+Z)">${ic('<path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>')}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-clear-chat" title="Làm mới khung chat (giữ nguyên cảnh 3D)">${ic('<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>')}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-wake" title="Bật/tắt Push-To-Talk Voice (Alt+Shift+V)">${ic('<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3v5zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3v5z"/>')}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-live-voice" aria-label="Toggle Live Voice (Read-only Gemini Live)" aria-pressed="false" title="Live Voice hai chiều (Chỉ đọc · Gemini Live BYOK)">${ic('<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/>')}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-settings" title="AI Model &amp; Behavior Settings">${ic('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>')}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-expand" title="Expand / Restore Fullscreen" aria-label="Expand AI Copilot" aria-pressed="false">${this._icExpand}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-minimize" title="Minimize">${this._icMin}</button>
+          <button class="copilot-btn-icon" id="copilot-btn-close" title="Close">${ic('<path d="M18 6L6 18M6 6l12 12"/>')}</button>
         </div>
       </div>
 
       <div class="copilot-local-notice">Chỉ hỏi đáp văn bản · Không chỉnh sửa cảnh, gửi ảnh hay dùng giọng nói</div>
       <div class="copilot-turn-options">
-          <button class="copilot-human-mode-toggle" id="btn-toggle-vision-qa" title="2-Pass Vision Self-Critique: AI chụp lại ảnh 3D vừa dựng, tự soi lỗi & nâng cấp chi tiết">🔍 Vision QA: ON</button>
-          <button class="copilot-human-mode-toggle" id="btn-toggle-human-mode" title="Toggle live visual build mode: AI sculpts and assembles objects step-by-step">🎬 Live Build: ON</button>
+          <button class="copilot-human-mode-toggle" id="btn-toggle-vision-qa" title="2-Pass Vision Self-Critique: AI chụp lại ảnh 3D vừa dựng, tự soi lỗi & nâng cấp chi tiết">Vision QA: ON</button>
+          <button class="copilot-human-mode-toggle" id="btn-toggle-human-mode" title="Toggle live visual build mode: AI sculpts and assembles objects step-by-step">Live Build: ON</button>
           <span class="copilot-context-pill" id="copilot-context-badge" title="Current model context" style="display:none;"></span>
       </div>
 
       <!-- Modular Skill Router Bar (Auto or User-Pinned Specialist Skills) -->
       <div class="copilot-skills-bar" id="copilot-skills-bar" role="group" aria-label="Copilot skills" title="Kỹ năng chuyên môn AI Copilot — Auto tự chọn theo yêu cầu hoặc bấm để ghim">
-        <button class="copilot-skill-pill pinned" data-skill="auto" title="Tự động chọn 1–3 kỹ năng phù hợp theo prompt & ảnh">✨ Auto</button>
-        ${getCopilotSkillCatalog().map((s) => `<button class="copilot-skill-pill" data-skill="${s.id}" title="${escapeHtml(s.title)} — ${escapeHtml(s.summary)}">${s.icon} ${escapeHtml(s.label)}</button>`).join('')}
+        <button class="copilot-skill-pill pinned" data-skill="auto" title="Tự động chọn 1–3 kỹ năng phù hợp theo prompt & ảnh">Auto</button>
+        ${getCopilotSkillCatalog().map((s) => `<button class="copilot-skill-pill" data-skill="${s.id}" title="${escapeHtml(s.title)} — ${escapeHtml(s.summary)}">${escapeHtml(s.label)}</button>`).join('')}
       </div>
 
       <!-- Quick Prompts Bar -->
       <div class="copilot-quick-prompts">
-        <button class="quick-chip" data-prompt="Create an aerodynamic red 3D sports supercar">🏎️ Sports Supercar</button>
-        <button class="quick-chip" data-prompt="Build a stone medieval castle with watchtowers and gatehouse">🏰 Medieval Castle</button>
-        <button class="quick-chip" data-prompt="Create a space exploration starship with plasma thrusters">🚀 Spaceship</button>
-        <button class="quick-chip" data-prompt="Create a modern villa swimming pool with clear blue water">🏊 Modern Pool</button>
-        <button class="quick-chip" data-prompt="Build a suspension bridge with twin towers and cables">🌉 Suspension Bridge</button>
-        <button class="quick-chip" data-prompt="Design a luxury living room interior with leather sofa and coffee table">🛋️ Luxury Living Room</button>
-        <button class="quick-chip" data-prompt="Create a modern garden house">🏡 Modern Garden House</button>
-        <button class="quick-chip chip-edit" data-prompt="Add a swimming pool in front of the house">➕ Add Front Pool</button>
-        <button class="quick-chip chip-edit" data-prompt="Make the roof blue">🎨 Blue Roof</button>
-        <button class="quick-chip chip-edit" data-prompt="Add 3 pine trees on the left">🌲 Add 3 Pine Trees</button>
-        <button class="quick-chip chip-edit" data-prompt="Rotate the selected object 45 degrees">🔄 Rotate 45°</button>
-        <button class="quick-chip" data-prompt="Create a cyberpunk city with neon lights">🏙️ Cyberpunk City</button>
-        <button class="quick-chip" data-prompt="Add a battle robot in the center">🤖 Battle Robot</button>
-        <button class="quick-chip" data-action="clear-scene" data-prompt="Clear all objects in scene">🗑️ Clear Scene</button>
+        <button class="quick-chip" data-prompt="Create an aerodynamic red 3D sports supercar">Sports Supercar</button>
+        <button class="quick-chip" data-prompt="Build a stone medieval castle with watchtowers and gatehouse">Medieval Castle</button>
+        <button class="quick-chip" data-prompt="Create a space exploration starship with plasma thrusters">Spaceship</button>
+        <button class="quick-chip" data-prompt="Create a modern villa swimming pool with clear blue water">Modern Pool</button>
+        <button class="quick-chip" data-prompt="Build a suspension bridge with twin towers and cables">Suspension Bridge</button>
+        <button class="quick-chip" data-prompt="Design a luxury living room interior with leather sofa and coffee table">Luxury Living Room</button>
+        <button class="quick-chip" data-prompt="Create a modern garden house">Modern Garden House</button>
+        <button class="quick-chip chip-edit" data-prompt="Add a swimming pool in front of the house">Add Front Pool</button>
+        <button class="quick-chip chip-edit" data-prompt="Make the roof blue">Blue Roof</button>
+        <button class="quick-chip chip-edit" data-prompt="Add 3 pine trees on the left">Add 3 Pine Trees</button>
+        <button class="quick-chip chip-edit" data-prompt="Rotate the selected object 45 degrees">Rotate 45°</button>
+        <button class="quick-chip" data-prompt="Create a cyberpunk city with neon lights">Cyberpunk City</button>
+        <button class="quick-chip" data-prompt="Add a battle robot in the center">Battle Robot</button>
+        <button class="quick-chip" data-action="clear-scene" data-prompt="Clear all objects in scene">Clear Scene</button>
       </div>
 
       <!-- Messages View -->
@@ -540,18 +546,18 @@ export class AICopilot {
       <!-- Input Area with Image Upload & Voice Microphone Button -->
       <div class="copilot-input-area" id="copilot-input-area">
         <input type="file" id="copilot-file-input" accept="image/png, image/jpeg, image/webp, image/gif" style="display:none;" multiple>
-        <button class="copilot-img-btn" id="copilot-img-btn" title="Attach Reference / Concept Art / Blueprint (PNG, JPG, WebP, GIF) or Drag &amp; Drop / Ctrl+V">🖼️</button>
-        <button class="copilot-img-btn" id="copilot-viewport-btn" title="Capture current 3D viewport for AI">📷</button>
-        <button class="copilot-img-btn" id="copilot-sceneref-btn" title="Attach Reference Image Plane from 3D scene">📌</button>
-        <button class="copilot-mic-btn" id="copilot-mic-btn" title="Voice Input (Web Speech API)">🎙️</button>
-        <textarea class="copilot-textarea" id="copilot-input" rows="2" placeholder="Ask AI, attach an image 🖼️, or speak 🎙️..."></textarea>
+        <button class="copilot-img-btn" id="copilot-img-btn" title="Attach Reference / Concept Art / Blueprint (PNG, JPG, WebP, GIF) or Drag &amp; Drop / Ctrl+V">${ic('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>')}</button>
+        <button class="copilot-img-btn" id="copilot-viewport-btn" title="Capture current 3D viewport for AI">${ic('<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>')}</button>
+        <button class="copilot-img-btn" id="copilot-sceneref-btn" title="Attach Reference Image Plane from 3D scene">${ic('<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>')}</button>
+        <button class="copilot-mic-btn" id="copilot-mic-btn" title="Voice Input (Web Speech API)">${ic('<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/>')}</button>
+        <textarea class="copilot-textarea" id="copilot-input" rows="2" placeholder="Ask AI, attach an image, or use voice..."></textarea>
         <button class="copilot-send-btn" id="copilot-send-btn" title="Send Request">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="22" y1="2" x2="11" y2="13"></line>
             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
           </svg>
         </button>
-        <button class="copilot-send-btn" id="copilot-stop-btn" title="Stop AI Generation" hidden style="background:#991b1b;">■</button>
+        <button class="copilot-send-btn" id="copilot-stop-btn" title="Stop AI Generation" hidden><svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg></button>
       </div>
 
       <!-- Settings Overlay Modal (Official Verified Providers & Behavior) -->
@@ -589,69 +595,69 @@ export class AICopilot {
         <div class="settings-row">
           <label class="settings-label">Nguồn AI (Cloud Provider)</label>
           <select class="settings-select" id="settings-provider">
-            <option value="gemini">✨ Google Gemini (Nhanh &amp; Multimodal)</option>
-            <option value="openai">🤖 OpenAI (GPT-4o / GPT-4.1)</option>
-            <option value="anthropic">🧠 Anthropic Claude (Sonnet 4.6 / Haiku 4.5 / Opus 4.6)</option>
-            <option value="custom" hidden disabled>🏢 Custom (Server OpenAI-Compatible)</option>
+            <option value="gemini">Google Gemini (Fast &amp; Multimodal)</option>
+            <option value="openai">OpenAI (GPT-4o / GPT-4.1)</option>
+            <option value="anthropic">Anthropic Claude (Sonnet 4.6 / Haiku 4.5 / Opus 4.6)</option>
+            <option value="custom" hidden disabled>Custom (OpenAI-Compatible Server)</option>
           </select>
         </div>
 
         <div class="settings-row" id="group-gemini-model">
-          <label class="settings-label" style="font-weight: 600; color: #4285f4; display: flex; justify-content: space-between;">
-            <span>✨ Chọn Model Gemini</span>
-            <span style="font-size: 11px; color: #888;">(Google AI)</span>
+          <label class="settings-label" style="font-weight: 600; display: flex; justify-content: space-between;">
+            <span>Chọn Model Gemini</span>
+            <span style="font-size: 11px; opacity: 0.7;">(Google AI)</span>
           </label>
-          <select class="settings-input" id="settings-gemini-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
-            <option value="gemini-3.5-flash-lite" selected style="color: #fff;">gemini-3.5-flash-lite (Khuyên dùng — Nhanh &amp; Vision)</option>
-            <option value="gemini-3.1-flash-lite" style="color: #fff;">gemini-3.1-flash-lite (Ổn định &amp; Vision)</option>
-            <option value="gemini-3.8-flash" style="color: #fff;">gemini-3.8-flash (Suy luận &amp; Vision)</option>
-            <option value="gemini-3-flash-preview" style="color: #fff;">gemini-3-flash-preview (Preview &amp; Vision)</option>
-            <option value="gemini-4-hydrogen" style="color: #fff;">gemini-4-hydrogen (Gemini 4 Hydrogen &amp; Vision)</option>
-            <option value="gemma-4-31b-it" style="color: #fff;">gemma-4-31b-it (Text only)</option>
+          <select class="settings-input" id="settings-gemini-model" style="cursor: pointer;">
+            <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Khuyên dùng — Nhanh &amp; Vision)</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Ổn định &amp; Vision)</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash (Suy luận &amp; Vision)</option>
+            <option value="gemini-3-flash-preview">gemini-3-flash-preview (Preview &amp; Vision)</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen (Gemini 4 Hydrogen &amp; Vision)</option>
+            <option value="gemma-4-31b-it">gemma-4-31b-it (Text only)</option>
           </select>
         </div>
 
         <div class="settings-row" id="group-openai-model" style="display: none;">
-          <label class="settings-label" style="font-weight: 600; color: #1abc9c; display: flex; justify-content: space-between;">
-            <span>🤖 Chọn Model OpenAI</span>
-            <span style="font-size: 11px; color: #888;">(OpenAI API)</span>
+          <label class="settings-label" style="font-weight: 600; display: flex; justify-content: space-between;">
+            <span>Chọn Model OpenAI</span>
+            <span style="font-size: 11px; opacity: 0.7;">(OpenAI API)</span>
           </label>
-          <select class="settings-input" id="settings-openai-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
-            <option value="gpt-4o-mini" selected style="color: #fff;">gpt-4o-mini (Khuyên dùng — Nhanh &amp; Vision)</option>
-            <option value="gpt-4.1-mini" style="color: #fff;">gpt-4.1-mini (1M Context &amp; Vision)</option>
-            <option value="gpt-4.1" style="color: #fff;">gpt-4.1 (Coding &amp; Vision)</option>
+          <select class="settings-input" id="settings-openai-model" style="cursor: pointer;">
+            <option value="gpt-4o-mini" selected>gpt-4o-mini (Khuyên dùng — Nhanh &amp; Vision)</option>
+            <option value="gpt-4.1-mini">gpt-4.1-mini (1M Context &amp; Vision)</option>
+            <option value="gpt-4.1">gpt-4.1 (Coding &amp; Vision)</option>
           </select>
         </div>
 
         <div class="settings-row" id="group-anthropic-model" style="display: none;">
-          <label class="settings-label" style="font-weight: 600; color: #d97757; display: flex; justify-content: space-between;">
-            <span>🧠 Chọn Model Anthropic Claude</span>
-            <span style="font-size: 11px; color: #888;">(Messages API)</span>
+          <label class="settings-label" style="font-weight: 600; display: flex; justify-content: space-between;">
+            <span>Chọn Model Anthropic Claude</span>
+            <span style="font-size: 11px; opacity: 0.7;">(Messages API)</span>
           </label>
-          <select class="settings-input" id="settings-anthropic-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;">
-            <option value="claude-sonnet-4-6" selected style="color: #fff;">claude-sonnet-4-6 (Khuyên dùng — Cân bằng &amp; Vision)</option>
-            <option value="claude-haiku-4-5-20251001" style="color: #fff;">claude-haiku-4-5-20251001 (Nhanh &amp; Vision)</option>
-            <option value="claude-opus-4-6" style="color: #fff;">claude-opus-4-6 (Suy luận sâu &amp; Vision)</option>
+          <select class="settings-input" id="settings-anthropic-model" style="cursor: pointer;">
+            <option value="claude-sonnet-4-6" selected>claude-sonnet-4-6 (Khuyên dùng — Cân bằng &amp; Vision)</option>
+            <option value="claude-haiku-4-5-20251001">claude-haiku-4-5-20251001 (Nhanh &amp; Vision)</option>
+            <option value="claude-opus-4-6">claude-opus-4-6 (Suy luận sâu &amp; Vision)</option>
           </select>
         </div>
 
         <div class="settings-row" id="group-custom-model" style="display: none;">
-          <label class="settings-label" style="font-weight: 600; color: #f39c12; display: flex; justify-content: space-between;">
-            <span>🏢 Chọn Model Custom (Quản trị viên cấu hình)</span>
+          <label class="settings-label" style="font-weight: 600; display: flex; justify-content: space-between;">
+            <span>Chọn Model Custom (Quản trị viên cấu hình)</span>
           </label>
-          <select class="settings-input" id="settings-custom-model" style="cursor: pointer; font-size: 13px; font-weight: 500; padding: 7px 8px; background: #26292b; color: #fff; border: 1px solid #3d4448;"></select>
+          <select class="settings-input" id="settings-custom-model" style="cursor: pointer;"></select>
           <div class="settings-hint">Chỉ dùng endpoint HTTPS &amp; khóa vận hành do quản trị viên cấu hình (không hỗ trợ BYOK).</div>
         </div>
 
         <div class="settings-row">
-          <label class="settings-label">🎙️ Ngôn ngữ nhận diện giọng nói</label>
+          <label class="settings-label">Ngôn ngữ nhận diện giọng nói</label>
           <select class="settings-select" id="settings-voice-lang">
-            <option value="vi-VN">🇻🇳 Tiếng Việt (vi-VN)</option>
-            <option value="en-US">🇺🇸 English (en-US)</option>
+            <option value="vi-VN">Tiếng Việt (vi-VN)</option>
+            <option value="en-US">English (en-US)</option>
           </select>
         </div>
         <div class="settings-row">
-          <label class="settings-label" for="settings-voice-live-model">🔊 Live Voice (4.8A · Gemini BYOK · Chỉ đọc)</label>
+          <label class="settings-label" for="settings-voice-live-model">Live Voice (4.8A · Gemini BYOK · Chỉ đọc)</label>
           <div style="display:flex;gap:6px;">
             <select class="settings-select" id="settings-voice-live-model" style="flex:1;">
               ${getRealtimeModels('gemini').map((m) => `<option value="${m.id}">${m.id}</option>`).join('')}
@@ -671,13 +677,13 @@ export class AICopilot {
         <div class="settings-row">
           <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="settings-visual-critique" checked />
-            🔍 Tự soi ảnh 3D &amp; nâng cấp chi tiết (2-Pass Vision QA)
+            Tự soi ảnh 3D &amp; nâng cấp chi tiết (2-Pass Vision QA)
           </label>
         </div>
         <div class="settings-row">
           <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="settings-human-mode" checked />
-            🎬 Hiệu ứng dựng hình từng bước (Live Build)
+            Hiệu ứng dựng hình từng bước (Live Build)
           </label>
         </div>
         <div class="settings-row">
@@ -691,11 +697,11 @@ export class AICopilot {
         <div class="settings-row">
           <label class="settings-label" style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="settings-allow-failover" />
-            🔄 Cho phép tự chuyển dự phòng OpenAI ↔ Gemini khi nguồn managed tạm bận (gửi nội dung gồm ảnh sang nguồn thứ hai; không áp dụng cho BYOK)
+            Cho phép tự chuyển dự phòng OpenAI ↔ Gemini khi nguồn managed tạm bận (gửi nội dung gồm ảnh sang nguồn thứ hai; không áp dụng cho BYOK)
           </label>
         </div>
         <div class="settings-row" id="group-byok-key">
-          <label class="settings-label" for="settings-byok-key">🔑 BYOK API Key (theo từng nguồn — miễn trừ credit, chỉ giữ trong phiên hiện tại)</label>
+          <label class="settings-label" for="settings-byok-key">BYOK API Key (theo từng nguồn — miễn trừ credit, chỉ giữ trong phiên hiện tại)</label>
           <div style="display: flex; gap: 6px;">
             <input class="settings-input" id="settings-byok-key" type="password" autocomplete="off" placeholder="Nhập key mới cho nguồn đang chọn (để trống để giữ nguyên)..." style="flex: 1;" />
             <button type="button" class="settings-btn" id="btn-clear-byok">Xóa key</button>
@@ -869,11 +875,11 @@ export class AICopilot {
         this.isMinimized = false;
         this.panel.classList.remove('minimized');
         const btnMinEl = this.panel.querySelector('#copilot-btn-minimize');
-        if (btnMinEl) btnMinEl.textContent = '_';
+        if (btnMinEl) btnMinEl.innerHTML = this._icMin;
       }
       this.panel.classList.toggle('copilot-expanded', this.isExpanded);
       if (btnExpand) {
-        btnExpand.textContent = this.isExpanded ? '⤡' : '⤢';
+        btnExpand.innerHTML = this.isExpanded ? this._icCollapse : this._icExpand;
         btnExpand.setAttribute('aria-pressed', String(this.isExpanded));
       }
     };
@@ -891,7 +897,7 @@ export class AICopilot {
     btnMin.addEventListener('click', () => {
       this.isMinimized = !this.isMinimized;
       this.panel.classList.toggle('minimized', this.isMinimized);
-      btnMin.textContent = this.isMinimized ? '▢' : '_';
+      btnMin.innerHTML = this.isMinimized ? this._icRestore : this._icMin;
       this._syncLiveVoiceUI();
     });
 
@@ -984,7 +990,7 @@ export class AICopilot {
     const btn = this.panel?.querySelector('#btn-toggle-vision-qa');
     if (!btn) return;
     const enabled = this.settings.visualCritique !== false;
-    btn.textContent = enabled ? '🔍 Vision QA: ON' : '🔍 Vision QA: OFF';
+    btn.textContent = enabled ? 'Vision QA: ON' : 'Vision QA: OFF';
     btn.classList.toggle('disabled', !enabled);
   }
 
@@ -1385,7 +1391,7 @@ export class AICopilot {
           this.isMinimized = false;
           this.panel?.classList?.remove?.('minimized');
           const minimize = this.panel.querySelector('#copilot-btn-minimize');
-          if (minimize) minimize.textContent = '_';
+          if (minimize) minimize.innerHTML = this._icMin;
           this._syncLiveVoiceUI();
           this.liveVoiceBtn?.focus();
         },
@@ -1437,19 +1443,12 @@ export class AICopilot {
   _updateHumanModeToggleBtn() {
     const btn = this.panel ? this.panel.querySelector('#btn-toggle-human-mode') : null;
     if (!btn) return;
-    if (this.settings.humanConstructionMode !== false) {
-      btn.textContent = '🎬 Live Build: ON';
-      btn.classList.remove('disabled');
-      btn.style.background = 'rgba(0, 206, 201, 0.15)';
-      btn.style.borderColor = '#00cec9';
-      btn.style.color = '#00cec9';
-    } else {
-      btn.textContent = '⚡ Instant Build';
-      btn.classList.add('disabled');
-      btn.style.background = '#2a2a2a';
-      btn.style.borderColor = '#555';
-      btn.style.color = '#888';
-    }
+    const enabled = this.settings.humanConstructionMode !== false;
+    btn.textContent = enabled ? 'Live Build: ON' : 'Instant Build';
+    btn.classList.toggle('disabled', !enabled);
+    btn.style.background = '';
+    btn.style.borderColor = '';
+    btn.style.color = '';
   }
 
   getAiRoutingMode() {
@@ -1571,7 +1570,7 @@ export class AICopilot {
       const preset = resolveLoopbackPreset(this.settings.localAiPreset);
       const model = this.settings.localAiModel || 'chưa chọn model';
       this.badge.title = `${preset?.label} · ${model}`;
-      this.badge.textContent = this.settings.localAiEnabled && this.settings.localAiModel ? '🔒 Local Only' : '🔒 Local · Chưa kết nối';
+      this.badge.textContent = this.settings.localAiEnabled && this.settings.localAiModel ? 'Local Only' : 'Local · Disconnected';
       this.badge.classList.remove('cloud');
       return;
     }
@@ -1579,20 +1578,20 @@ export class AICopilot {
       const preset = resolveLoopbackPreset(this.settings.localAiPreset);
       const model = this.settings.localAiModel || 'chưa chọn';
       this.badge.title = `${preset?.label} · ${model}`;
-      this.badge.textContent = '🔀 Hybrid';
+      this.badge.textContent = 'Hybrid';
       this.badge.classList.remove('cloud');
       return;
     }
     const p = this.settings.provider;
     const model = this._modelForProvider(p);
     if (p === 'gemini') {
-      this.badge.textContent = `✨ Gemini: ${model}`;
+      this.badge.textContent = `Gemini: ${model}`;
     } else if (p === 'openai') {
-      this.badge.textContent = `🤖 OpenAI: ${model}`;
+      this.badge.textContent = `OpenAI: ${model}`;
     } else if (p === 'anthropic') {
-      this.badge.textContent = `🧠 Claude: ${model}`;
+      this.badge.textContent = `Claude: ${model}`;
     } else {
-      this.badge.textContent = `🏢 Custom: ${model || 'Server'}`;
+      this.badge.textContent = `Custom: ${model || 'Server'}`;
     }
     this.badge.title = this.badge.textContent;
     this.badge.classList.add('cloud');
@@ -1601,21 +1600,21 @@ export class AICopilot {
   _updateContextBadge() {
     if (!this.contextBadge) return;
     if (this.conversationContext.lastModelType) {
-      const typeIcons = {
-        house: '🏡 House',
-        car: '🏎️ Car',
-        castle: '🏰 Castle',
-        spaceship: '🚀 Spaceship',
-        pool: '🏊 Pool',
-        bridge: '🌉 Suspension Bridge',
-        livingroom: '🛋️ Living Room',
-        portal: '🌀 Stargate',
-        windmill: '🌾 Windmill',
-        robot: '🤖 Robot',
-        city: '🏙️ City'
+      const typeLabels = {
+        house: 'House',
+        car: 'Car',
+        castle: 'Castle',
+        spaceship: 'Spaceship',
+        pool: 'Pool',
+        bridge: 'Suspension Bridge',
+        livingroom: 'Living Room',
+        portal: 'Stargate',
+        windmill: 'Windmill',
+        robot: 'Robot',
+        city: 'City'
       };
-      const label = typeIcons[this.conversationContext.lastModelType] || this.conversationContext.lastModelType;
-      this.contextBadge.textContent = `📍 ${label}`;
+      const label = typeLabels[this.conversationContext.lastModelType] || this.conversationContext.lastModelType;
+      this.contextBadge.textContent = label;
       this.contextBadge.style.display = 'inline-flex';
     } else {
       this.contextBadge.style.display = 'none';

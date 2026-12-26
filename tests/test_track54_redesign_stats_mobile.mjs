@@ -157,7 +157,8 @@ try {
     document.getElementById('copilot-btn-expand')?.click();
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const ex = panel?.getBoundingClientRect();
-    const expandedOk = Boolean(panel?.classList.contains('copilot-expanded') && ex && Math.abs(ex.width - window.innerWidth) <= 2 && ex.top >= 40);
+    const hdrH = document.querySelector('.blender-header')?.getBoundingClientRect()?.height || 0;
+    const expandedOk = Boolean(panel?.classList.contains('copilot-expanded') && ex && Math.abs(ex.width - window.innerWidth) <= 2 && ex.top >= 28 && Math.abs(ex.top - hdrH) <= 2);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const collapsedEsc = Boolean(!panel?.classList.contains('copilot-expanded'));

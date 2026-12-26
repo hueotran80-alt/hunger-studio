@@ -22,8 +22,7 @@ export class ViewportBudgetHUD {
     const chip = document.createElement('button');
     chip.id = 'stat-budget-chip';
     chip.type = 'button';
-    chip.className = 'header-stat';
-    chip.style.cssText = 'background:var(--surface-2);border:1px solid var(--border-base);border-radius:4px;padding:2px 7px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;color:var(--text-primary);font-size:11px;margin-left:4px;';
+    chip.className = 'header-stat stat-budget-chip';
     chip.title = 'Click to inspect Scene RAM, Texture VRAM, Draw Calls & Estimated GLB Budget';
     chip.innerHTML = `<span id="stat-budget-dot" style="width:7px;height:7px;border-radius:50%;background:#34d399;display:inline-block;"></span><span id="stat-budget-text">Budget</span>`;
     headerRight.appendChild(chip);
