@@ -27,6 +27,13 @@ export const SCENE_BUDGET_TIERS = Object.freeze({
     maxTextureVramMB: 96,
     maxGlbMB: 24,
   }),
+  studio: Object.freeze({
+    label: 'Studio (Desktop)',
+    maxRenderedTris: 2_000_000,
+    maxDrawCalls: 600,
+    maxTextureVramMB: 512,
+    maxGlbMB: 64,
+  }),
 });
 
 const DATA_MAP_SLOTS = new Set([
@@ -168,14 +175,15 @@ export function inspectSceneBudget(root, options = {}) {
     textureVramBytes += Math.round(w * h * 4 * 1.33);
     if (isData) {
       dataMapCount++;
-      // Lossless PNG data maps compress ~35-55% of raw RGB
-      estDataImgBytes += Math.round(w * h * 1.15);
+      // Compressed PNG/WebP data maps average ~0.45 bytes/pixel
+      estDataImgBytes += Math.round(w * h * 0.45);
     } else {
       colorMapCount++;
       // JPEG q92 color maps average ~0.18-0.25 bytes/pixel
       estColorImgBytes += Math.round(w * h * 0.22);
     }
   }
+  const assetTexVramBytes = textureVramBytes;
 
   // Account for scene environment / PMREM / HDRI raw source textures in GPU VRAM budget
   const seenEnvImgs = new Set();
@@ -223,6 +231,7 @@ export function inspectSceneBudget(root, options = {}) {
   const drawCalls = estimatedDrawCalls;
   const uniqueGeomMB = +(uniqueGeomBytes / 1048576).toFixed(2);
   const expandedGeomMB = +(expandedGeomBytes / 1048576).toFixed(2);
+  const assetTextureVRAM_MB = +(assetTexVramBytes / 1048576).toFixed(2);
   const envVramMB = +(envVramBytes / 1048576).toFixed(2);
   const textureVRAM_MB = +(textureVramBytes / 1048576).toFixed(2);
   const estimatedGlbMB = +((uniqueGeomBytes + instanceDataBytes + estColorImgBytes + estDataImgBytes + 65536) / 1048576).toFixed(2);
@@ -278,6 +287,7 @@ export function inspectSceneBudget(root, options = {}) {
     indexedGeoms,
     nonIndexedGeoms,
     uniqueMaterials: matSet.size,
+    assetTextureVRAM_MB,
     envVramMB,
     uniqueTextures: texSet.size,
     uniqueImages: imgMeta.size,

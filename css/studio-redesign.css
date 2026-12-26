@@ -35,6 +35,10 @@
 
 /* 2. Viewport Sub-Header & Inset Tool Capsule */
 .viewport-header { background: var(--surface-0); border-bottom: 1px solid var(--border-base); min-height: 34px; }
+#edit-mode-selector-group { min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap; scrollbar-width: none; }
+#edit-mode-selector-group::-webkit-scrollbar { display: none; }
+.shading-noshader-btn { font-weight: 600; white-space: nowrap; }
+.shading-noshader-btn.active { background: var(--accent-primary); color: var(--text-on-accent); border-color: var(--accent-active); }
 .blender-toolbar {
   margin: 6px 0 6px 6px; border-radius: 8px; border: 1px solid var(--border-base);
   background: var(--surface-1); padding: 4px; gap: 4px;
@@ -93,13 +97,52 @@ body.workspace-motion .viewport-stats-overlay { display: none !important; }
 .status-bar-stats { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); font-weight: 500; }
 body.app-fullscreen-viewport .studio-status-bar { display: none; }
 
-/* 6. Docked / Sheet AI Copilot */
+/* 6. Docked / Fullscreen / Sheet AI Copilot (Anti-clipping, Full-Width Composer, Crisp VI Font) */
+.blender-copilot-panel, .blender-copilot-panel .copilot-msg-bubble, .blender-copilot-panel .copilot-textarea {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+.blender-copilot-panel .copilot-header { padding: 0 8px !important; gap: 6px !important; }
+.blender-copilot-panel .copilot-title { overflow: hidden; text-overflow: ellipsis; font-size: 12.5px !important; flex-shrink: 1; }
+.blender-copilot-panel .copilot-actions { gap: 2px !important; flex-shrink: 0; }
+.blender-copilot-panel .copilot-btn-icon { width: 24px !important; height: 24px !important; font-size: 13px !important; }
+.blender-copilot-panel:not(.copilot-expanded) .copilot-provider-badge { display: none !important; }
+.blender-copilot-panel .copilot-msg-bubble { font-size: 13px !important; line-height: 1.55 !important; }
+.blender-copilot-panel:not(.copilot-expanded) :is(.copilot-skills-bar, .copilot-quick-prompts) {
+  display: flex !important; flex-wrap: nowrap !important; overflow-x: auto !important; overflow-y: hidden !important;
+  scrollbar-width: none; gap: 4px !important; padding: 5px 8px !important; max-height: none !important;
+}
+.blender-copilot-panel:not(.copilot-expanded) :is(.copilot-skills-bar, .copilot-quick-prompts)::-webkit-scrollbar { display: none; }
+.blender-copilot-panel .copilot-input-area {
+  display: grid !important; grid-template-columns: auto auto auto auto 1fr auto;
+  grid-template-rows: auto auto; gap: 6px !important; padding: 8px 10px !important; align-items: center !important;
+}
+.blender-copilot-panel .copilot-textarea {
+  grid-row: 1; grid-column: 1 / -1; width: 100% !important; min-height: 44px; max-height: 120px;
+  font-size: 13px !important; line-height: 1.45 !important;
+}
+.blender-copilot-panel #copilot-img-btn { grid-row: 2; grid-column: 1; }
+.blender-copilot-panel #copilot-viewport-btn { grid-row: 2; grid-column: 2; }
+.blender-copilot-panel #copilot-sceneref-btn { grid-row: 2; grid-column: 3; }
+.blender-copilot-panel #copilot-mic-btn { grid-row: 2; grid-column: 4; }
+.blender-copilot-panel :is(#copilot-send-btn, #copilot-stop-btn) { grid-row: 2; grid-column: 6; justify-self: end; }
+.blender-copilot-panel.copilot-expanded {
+  top: var(--copilot-top-offset, var(--b-header-actual-height, 56px)) !important;
+  bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom)) !important;
+  left: 0 !important; right: 0 !important; width: 100vw !important; max-width: 100vw !important;
+  height: auto !important; max-height: none !important; border-radius: 0 !important;
+  z-index: calc(var(--z-modal, 1050) - 5) !important;
+}
+.blender-copilot-panel.copilot-expanded :is(.copilot-messages, .copilot-input-area) {
+  max-width: 880px; width: 100%; margin-inline: auto; box-sizing: border-box;
+}
+.blender-copilot-panel.copilot-expanded .copilot-provider-badge { display: inline-flex !important; }
 @media (min-width: 861px) {
-  .blender-copilot-panel {
-    top: var(--b-header-actual-height, 40px) !important;
+  .blender-copilot-panel:not(.copilot-expanded) {
+    top: var(--copilot-top-offset, var(--b-header-actual-height, 56px)) !important;
     bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom)) !important;
     right: 0 !important; left: auto !important;
-    width: clamp(300px, 26vw, 400px) !important; max-width: 94vw !important;
+    width: clamp(360px, 30vw, 460px) !important; max-width: 94vw !important;
     height: auto !important; max-height: none !important;
     border-radius: 0 !important; border-right: none !important; border-bottom: none !important;
   }
@@ -110,7 +153,7 @@ body.app-fullscreen-viewport .studio-status-bar { display: none; }
 .mobile-tools-toggle { display: none; }
 
 @media (max-width: 860px) {
-  .blender-copilot-panel {
+  .blender-copilot-panel:not(.copilot-expanded) {
     top: auto !important; left: 0 !important; right: 0 !important;
     bottom: calc(var(--studio-status-h) + var(--studio-safe-bottom)) !important;
     width: 100% !important; max-width: 100vw !important;

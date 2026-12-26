@@ -90,6 +90,7 @@ const STRINGS = {
     'stats.hintsObject': 'LMB Select · MMB Orbit · G/R/S Transform · Tab Edit',
     'stats.hintsEdit': '1/2/3 Vert/Edge/Face · E Extrude · Ctrl+B Bevel · Tab Object',
     'mobile.tools': 'Tools',
+    'viewport.noShader': 'No Shader',
 
     // File menu items
     'file.new': 'New Project',
@@ -475,6 +476,7 @@ const STRINGS = {
     'stats.hintsObject': 'Chuột trái Chọn · Chuột giữa Xoay · G/R/S Biến đổi · Tab Sửa lưới',
     'stats.hintsEdit': '1/2/3 Đỉnh/Cạnh/Mặt · E Đùn khối · Ctrl+B Vát cạnh · Tab Vật thể',
     'mobile.tools': 'Công cụ',
+    'viewport.noShader': 'Tắt Shader',
 
     // File menu items
     'file.new': 'Dự án mới',

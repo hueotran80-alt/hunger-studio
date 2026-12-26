@@ -69,6 +69,7 @@ class BlenderApp {
     this.matcapStudio = null;
     this.environmentStudio = null;
     this.shadingPopover = null;
+    this.noShaderModeActive = false;
     this.outliner = null;
     this.inspector = null;
     this.codeEditor = null;
@@ -1179,6 +1180,7 @@ class BlenderApp {
       { id: 'cmd.shadeWire', labelEn: 'Shading: Wireframe', labelVi: 'Hiển thị: Khung dây (Wireframe)', category: 'Shading', run: () => this.setShadingMode('wireframe') },
       { id: 'cmd.shadeMaterial', labelEn: 'Shading: Material Preview', labelVi: 'Hiển thị: Xem vật liệu PBR', category: 'Shading', run: () => this.setShadingMode('material') },
       { id: 'cmd.shadeRendered', labelEn: 'Shading: Rendered', labelVi: 'Hiển thị: Kết xuất ánh sáng thật', category: 'Shading', run: () => this.setShadingMode('rendered') },
+      { id: 'cmd.noShader', labelEn: 'Shading: Toggle Solid Clay (No Shader)', labelVi: 'Hiển thị: Bật/Tắt Shader (Solid Clay nhẹ)', category: 'Shading', run: () => this.toggleNoShaderMode() },
       { id: 'cmd.exportGlb', labelEn: 'Export Scene as GLB', labelVi: 'Xuất cảnh thành tệp .GLB', category: 'Export', run: () => this.exporter?.exportGLTF?.(null, { binary: true }) },
       { id: 'cad.import_step', labelEn: 'CAD: Import STEP / BREP / IGES', labelVi: 'CAD: Nhập STEP / BREP / IGES', category: 'CAD', run: (input, options) => {
         if (input instanceof Blob || typeof input === 'string' || input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
@@ -2012,6 +2014,9 @@ class BlenderApp {
     });
 
     // Shading Modes
+    document.getElementById('btn-toggle-no-shader')?.addEventListener('click', () => {
+      this.toggleNoShaderMode();
+    });
     const shadingPills = document.querySelectorAll('.shading-pill-btn[data-mode]');
     shadingPills.forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2139,6 +2144,9 @@ class BlenderApp {
 
   _applyShadingMode(mode) {
     const lightingType = this.shadingPopover?.currentLightingType || 'studio';
+    if ((mode === 'material' || mode === 'rendered') && this.noShaderModeActive) {
+      this.toggleNoShaderMode(false, { restoreOnly: true });
+    }
     if (mode !== 'solid' || lightingType !== 'flat') {
       this._setMeshFlatLighting(false);
     }
@@ -2943,6 +2951,64 @@ class BlenderApp {
         }
       }
     });
+  }
+
+  toggleNoShaderMode(forceState, { restoreOnly = false } = {}) {
+    const next = forceState !== undefined ? Boolean(forceState) : !this.noShaderModeActive;
+    const btn = typeof document !== 'undefined' ? document.getElementById('btn-toggle-no-shader') : null;
+    if (next === this.noShaderModeActive && !restoreOnly) {
+      if (btn) {
+        btn.classList.toggle('active', next);
+        btn.setAttribute('aria-pressed', String(next));
+      }
+      return next;
+    }
+    this.noShaderModeActive = next;
+    const shadowMap = this.engine?.renderer?.shadowMap;
+    const pp = this.engine?.rasterRenderer?.postProcessing;
+    if (next) {
+      this._setMeshFlatLighting(false);
+      this.sceneManager?.traverseObjects?.((obj) => this._setMeshWireframeState(obj, false));
+      if (shadowMap && this._savedNoShaderShadow === undefined) {
+        this._savedNoShaderShadow = shadowMap.enabled;
+        shadowMap.enabled = false;
+      }
+      if (pp && this._savedNoShaderPost === undefined) {
+        this._savedNoShaderPost = Boolean(pp.enabled);
+        pp.enabled = false;
+      }
+      if (this.shadingPopover) {
+        this.shadingPopover.currentLightingType = 'matcap';
+        this.shadingPopover.lightingButtons?.forEach?.((b) => b.classList.toggle('active', b.dataset.type === 'matcap'));
+      }
+      this.matcapStudio?.toggleMatCapMode(true, 'blender-solid');
+      this.currentShadingMode = 'solid';
+      if (typeof document !== 'undefined') {
+        document.querySelectorAll('.shading-pill-btn[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === 'solid'));
+      }
+    } else {
+      if (!restoreOnly) {
+        this.matcapStudio?.toggleMatCapMode(false);
+        if (this.shadingPopover) {
+          this.shadingPopover.currentLightingType = 'studio';
+          this.shadingPopover.lightingButtons?.forEach?.((b) => b.classList.toggle('active', b.dataset.type === 'studio'));
+        }
+      }
+      if (shadowMap && this._savedNoShaderShadow !== undefined) {
+        shadowMap.enabled = this._savedNoShaderShadow;
+        delete this._savedNoShaderShadow;
+      }
+      if (pp && this._savedNoShaderPost !== undefined) {
+        pp.enabled = this._savedNoShaderPost;
+        delete this._savedNoShaderPost;
+      }
+    }
+    if (btn) {
+      btn.classList.toggle('active', next);
+      btn.setAttribute('aria-pressed', String(next));
+    }
+    this.sceneManager?.requestRender?.();
+    return next;
   }
 
   setShadingMode(mode) {

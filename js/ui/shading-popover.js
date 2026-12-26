@@ -399,6 +399,14 @@ export class ShadingPopoverUI {
     // Apply matcap
     this.matcapStudio.toggleMatCapMode(true, styleId);
     this._updateActiveMatCapUI(styleId);
+    this._syncNoShaderButton?.(styleId === 'blender-solid' && Boolean(this.app?.noShaderModeActive));
+  }
+
+  _syncNoShaderButton(active) {
+    const btn = typeof document !== 'undefined' ? document.getElementById('btn-toggle-no-shader') : null;
+    if (!btn) return;
+    btn.classList.toggle('active', Boolean(active));
+    btn.setAttribute('aria-pressed', String(Boolean(active)));
   }
 
   /**
@@ -407,6 +415,9 @@ export class ShadingPopoverUI {
    */
   setLightingType(type) {
     this.currentLightingType = type;
+    if (type !== 'matcap' && this.app?.noShaderModeActive) {
+      this.app.toggleNoShaderMode(false, { restoreOnly: true });
+    }
     const matcapSection = document.getElementById('section-matcap-palette');
 
     if (type === 'matcap') {
@@ -425,6 +436,7 @@ export class ShadingPopoverUI {
       this.matcapStudio?.toggleMatCapMode(false);
       this.app?._setMeshFlatLighting?.(true);
     }
+    this._syncNoShaderButton?.(type === 'matcap' && Boolean(this.app?.noShaderModeActive));
   }
 
   /**

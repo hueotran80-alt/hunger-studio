@@ -148,7 +148,19 @@ try {
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const panel = document.querySelector('.blender-copilot-panel');
     const pr = panel?.getBoundingClientRect();
-    const dockedRight = Boolean(panel && !panel.classList.contains('hidden') && pr.right >= window.innerWidth - 2 && pr.width >= 290 && pr.width <= 420);
+    const ta = document.getElementById('copilot-input')?.getBoundingClientRect();
+    const dockedRight = Boolean(panel && !panel.classList.contains('hidden') && pr.right >= window.innerWidth - 2 && pr.width >= 350 && pr.width <= 462);
+    const fullWidthComposer = Boolean(ta && pr && ta.width >= pr.width - 36);
+    const titleEl = panel?.querySelector('.copilot-title');
+    const actionsEl = panel?.querySelector('.copilot-actions');
+    const headerUnclipped = Boolean(titleEl && actionsEl && titleEl.getBoundingClientRect().right <= actionsEl.getBoundingClientRect().left + 1);
+    document.getElementById('copilot-btn-expand')?.click();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const ex = panel?.getBoundingClientRect();
+    const expandedOk = Boolean(panel?.classList.contains('copilot-expanded') && ex && Math.abs(ex.width - window.innerWidth) <= 2 && ex.top >= 40);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const collapsedEsc = Boolean(!panel?.classList.contains('copilot-expanded'));
     document.getElementById('btn-header-copilot').click();
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const closed = Boolean(panel?.classList.contains('hidden'));
@@ -158,10 +170,58 @@ try {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     document.querySelector('#hunger-export-options-overlay .exp-close, #hunger-export-options-overlay button[data-action="cancel"]')?.click();
     document.getElementById('hunger-export-options-overlay')?.remove();
-    return { dockedRight, closed, exportOpen };
+    return { dockedRight, fullWidthComposer, headerUnclipped, expandedOk, collapsedEsc, closed, exportOpen };
   })()`);
-  assert.deepEqual(ctaRes, { dockedRight: true, closed: true, exportOpen: true }, JSON.stringify(ctaRes));
-  console.log('PASS Desktop docked AI Copilot + Export CTA');
+  assert.deepEqual(ctaRes, {
+    dockedRight: true, fullWidthComposer: true, headerUnclipped: true,
+    expandedOk: true, collapsedEsc: true, closed: true, exportOpen: true,
+  }, JSON.stringify(ctaRes));
+  console.log('PASS Desktop docked/fullscreen AI Copilot + full-width composer + Export CTA');
+
+  // Verify Bugs 1, 2, and 4: Dockview viewport drop lock/escape, No-Shader clay toggle, and Studio budget default
+  const uxFixes = await ev(`(async () => {
+    const dv = window.dockviewWorkspace;
+    const vp = dv?.api?.getPanel('viewport');
+    const out = dv?.api?.getPanel('outliner');
+    let prevented = false;
+    dv?.api?.component?._onWillShowOverlay?.fire?.({
+      group: vp?.group, position: 'center', kind: 'tab',
+      preventDefault() { prevented = true; },
+    });
+    // Force legacy trapped panel inside viewport group and verify header visible + dockPanelBack escapes
+    let escapedOk = false;
+    if (vp && out) {
+      out.api.moveTo({ group: vp.group, position: 'center' });
+      const hdrVisible = !vp.group.header.hidden;
+      const escaped = dv.dockPanelBack('outliner');
+      escapedOk = hdrVisible && escaped && out.group !== vp.group;
+    }
+    // No-Shader clay toggle + restore on switching to material
+    const noBtn = document.getElementById('btn-toggle-no-shader');
+    noBtn.click();
+    const clayOn = Boolean(app.noShaderModeActive && matcapStudio.isMatCapActive && noBtn.getAttribute('aria-pressed') === 'true' && engine.renderer.shadowMap.enabled === false);
+    noBtn.click();
+    const clayOff = Boolean(!app.noShaderModeActive && !matcapStudio.isMatCapActive && noBtn.getAttribute('aria-pressed') === 'false');
+    noBtn.click();
+    app.setShadingMode('material');
+    const autoRestoredOnMaterial = Boolean(!app.noShaderModeActive && !matcapStudio.isMatCapActive);
+    app.setShadingMode('solid');
+    // Budget default tier = studio, green on default scene, Mesh Tex / HDRI breakdown visible
+    const bChip = document.getElementById('stat-budget-chip');
+    const tierDefault = app.budgetHud?.tier;
+    bChip?.click();
+    const popText = document.getElementById('viewport-budget-popover')?.textContent || '';
+    bChip?.click();
+    return {
+      prevented, escapedOk, clayOn, clayOff, autoRestoredOnMaterial,
+      tierDefault, hasBreakdown: popText.includes('Mesh Tex') && popText.includes('Env HDRI'),
+    };
+  })()`);
+  assert.deepEqual(uxFixes, {
+    prevented: true, escapedOk: true, clayOn: true, clayOff: true, autoRestoredOnMaterial: true,
+    tierDefault: 'studio', hasBreakdown: true,
+  }, JSON.stringify(uxFixes));
+  console.log('PASS Dockview viewport drop-lock/escape, No-Shader Clay toggle & Studio VRAM budget');
 
   // Fluid zero-fixed-frame responsiveness across 5 viewports
   const sizes = [[1440, 900], [1280, 800], [860, 720], [390, 844], [360, 800]];

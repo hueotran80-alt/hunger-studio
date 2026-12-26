@@ -165,7 +165,12 @@ export class DockviewWorkspaceHost {
     } finally {
       this._suppressEvents = false;
     }
+    const blockViewportMerge = (e) => {
+      if (e.group?.panels?.some((p) => p.id === 'viewport') && (e.position === 'center' || e.kind === 'tab' || e.kind === 'header_space')) e.preventDefault();
+    };
     this._disposables.push(
+      api.onWillShowOverlay(blockViewportMerge),
+      api.onWillDrop(blockViewportMerge),
       api.onDidLayoutChange(() => this._onLayoutChanged()),
       api.onDidMovePanel(() => this._syncViewportGroupHeader()),
       api.onDidAddPanel(() => this._syncViewportGroupHeader()),
