@@ -20,7 +20,7 @@ await import('./three-resolve-hooks.mjs');
 const THREE = await import('three');
 const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
 const { packSceneForRust, packSceneToRustAbi, packSceneGeometryForRefit } = await import('../js/render/scene-abi-adapter.js');
-const { RenderKernel, loadKernelBytes } = await import('../js/render/rust-render-bridge.js');
+const { RenderKernel, loadKernelBytes, renderRust } = await import('../js/render/rust-render-bridge.js');
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let passed = 0;
@@ -133,6 +133,37 @@ if (fs.existsSync(path.join(ROOT, 'tests/fixtures/vrm1_synthetic.vrm'))) {
 }
 kernel.free?.();
 
+// The camera sees only the front of the cube. A lamp directly above it
+// leaves that face black, so dimensions alone could pass on an empty image.
+function tracingFixture(THREE) {
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xdd3333 })));
+  const light = new THREE.PointLight(0xffffff, 8);
+  light.position.set(0, 3, 3);
+  scene.add(light);
+  const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100);
+  camera.position.set(0, 0, 5);
+  camera.updateMatrixWorld(true);
+  return { scene, camera };
+}
+
+function checkCube(center, corner) {
+  const [r, g, b, a] = center;
+  assert.ok(a > 240 && r > 25 && r > Math.max(g, b) + 10 && r > corner[0] + 10,
+    `Expected a lit red cube on a dark background, got center=${center}, corner=${corner}`);
+}
+
+// Exercise the same fixture on runners without hardware WebGPU.
+{
+  const width = 320, height = 180;
+  const packed = packSceneForRust({ ...tracingFixture(THREE), width, height });
+  const { rgba } = await renderRust(packed, { width, height, samples: 1, denoise: false, threads: 1 });
+  const mid = 4 * (width * (height / 2) + width / 2);
+  checkCube(rgba.slice(mid, mid + 4), rgba.slice(0, 4));
+  passed++;
+  console.log('ok   3.9.6 Rust 320x180 fixture — visible front face');
+}
+
 if (process.argv.includes('--offline')) {
   console.log(`\nALL ${passed} OFFLINE TRACK 3.9 CHECKS PASSED`);
   process.exit(0);
@@ -229,16 +260,22 @@ try {
     glFs.dispose(); glRenderer.dispose();
 
     // 3.9.6 Real PathTraceRenderManager 4K 1x resolution negotiation
-    const ptSc = new THREE.Scene();
-    ptSc.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xdd3333 })));
-    ptSc.add(new THREE.PointLight(0xffffff, 8).translateY(3));
-    const ptCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100); ptCam.position.set(0, 0, 5);
+    const { scene: ptSc, camera: ptCam } = (${tracingFixture.toString()})(THREE);
     const ptMgr = new PathTraceRenderManager({
       engine: { scene: ptSc, camera: ptCam, renderer: { getSize: (v) => v.set(3840, 2160), toneMapping: THREE.AgXToneMapping, toneMappingExposure: 1 } },
       sceneManager: { rootContainer: ptSc },
     });
-    const ptOut = await ptMgr.render({ engine: 'webgpu', scale: 1, samples: 1, denoise: false });
-    ptMgr.dispose();
+    let pt;
+    try {
+      const out = await ptMgr.render({ engine: 'webgpu', scale: 1, samples: 1, denoise: false });
+      const { width, height, renderWidth, renderHeight, upscaled, engine, canvas } = out;
+      const ctx = canvas.getContext('2d');
+      const pixel = (x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+      pt = { width, height, renderWidth, renderHeight, upscaled, engine,
+        center: pixel(width / 2, height / 2), corner: pixel(0, 0) };
+    } finally {
+      ptMgr.dispose();
+    }
 
     // 3.9.8 Director WebM repeated stress (cold portrait, warm landscape, orthographic, short & long) with animated moving target
     const app = window.app;
@@ -302,7 +339,7 @@ try {
     return {
       gpuOffMid: gpuOff.mid, gpuOnMid: gpuOn.mid, gridVisibleAfter: grid.visible,
       fastNear: fastBloom.near, studioNear: studioBloom.near, transCornerA: transOut.near[3],
-      glMid, ptWidth: ptOut.width, ptHeight: ptOut.height, dirRuns, rejectedEmpty,
+      glMid, pt, dirRuns, rejectedEmpty,
       frozenRes, tickingRes,
     };
   })()`, 180000);
@@ -316,9 +353,11 @@ try {
   passed++;
   console.log('ok   3.9.4 FrameSource helper hiding, stage preservation & WebGPU TSL Bloom parity');
 
-  assert.strictEqual(res.ptWidth, 3840); assert.strictEqual(res.ptHeight, 2160);
+  const { width, height, renderWidth, renderHeight, upscaled, engine, center, corner } = res.pt;
+  assert.deepEqual([width, height, renderWidth, renderHeight, upscaled, engine], [3840, 2160, 3840, 2160, false, 'webgpu']);
+  checkCube(center, corner);
   passed++;
-  console.log(`ok   3.9.6 PathTraceRenderManager 4K 1x resolved to ${res.ptWidth}x${res.ptHeight}`);
+  console.log(`ok   3.9.6 PathTraceRenderManager 4K 1x ${width}x${height}, center=${center}, corner=${corner}`);
 
   assert.strictEqual(res.rejectedEmpty, true, 'recordDirectorWebM must throw on 0-byte blob');
   assert.strictEqual(res.frozenRes, false, 'MocapUI._canRunLiveAudioContext must return false when currentTime stays 0');
