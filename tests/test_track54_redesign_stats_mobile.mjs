@@ -222,18 +222,41 @@ try {
     const bottomDockHeaderHidden = Boolean(bd?.group?.header?.hidden);
     const dropOverlay = document.getElementById('viewport-drop-overlay');
     const vpContainer = dropOverlay.parentElement;
-    const drag = (type, dataTransfer) => {
+    // Dockview cancels dragover in capture before the viewport sees it.
+    // Attribute cancellation to the actual listener and preserve native dispatch.
+    const drag = (type, dataTransfer, wantsFile) => {
       const event = new DragEvent(type, {bubbles:true, cancelable:true, dataTransfer});
-      vpContainer.dispatchEvent(event);
-      return event.defaultPrevented;
+      let handledAtHost=false, reachedParent=false;
+      const prevent=event.preventDefault;
+      event.preventDefault=function() {
+        if (this.currentTarget === vpContainer) handledAtHost=true;
+        return prevent.call(this);
+      };
+      const parent = () => { reachedParent = true; };
+      const outer = vpContainer.parentElement;
+      outer.addEventListener(type,parent);
+      try {
+        vpContainer.dispatchEvent(event);
+      } finally {
+        outer.removeEventListener(type,parent);
+      }
+      if (handledAtHost !== wantsFile || reachedParent === wantsFile) {
+        throw Error('Unexpected drag owner: '+JSON.stringify({type,wantsFile,handledAtHost,reachedParent}));
+      }
     };
     const text = new DataTransfer();
     text.setData('text/plain', 'Panel');
-    const ignoresNonFileDrag = !drag('dragenter',text) && !drag('dragover',text) && !dropOverlay.classList.contains('active');
+    drag('dragenter',text,false);
+    drag('dragover',text,false);
+    const ignoresNonFileDrag = !dropOverlay.classList.contains('active');
+    drag('dragleave',text,false);
     const files = new DataTransfer();
     files.items.add(new File(['mesh'], 'mesh.obj'));
-    const acceptsFiles = vpContainer.id === 'viewport-canvas-host' && drag('dragenter',files) && drag('dragover',files)
-      && dropOverlay.classList.contains('active') && drag('dragleave',files) && !dropOverlay.classList.contains('active');
+    drag('dragenter',files,true);
+    drag('dragover',files,true);
+    const shown = dropOverlay.classList.contains('active');
+    drag('dragleave',files,true);
+    const acceptsFiles = vpContainer.id === 'viewport-canvas-host' && shown && !dropOverlay.classList.contains('active');
     const hasLabeledAxisSprites = ['posX','posY','posZ'].every(type => {
       const label = engine.viewHelper.children.find(c => c.userData.type === type);
       const pixels = label.material.map.image.getContext('2d').getImageData(24,24,16,16).data;
