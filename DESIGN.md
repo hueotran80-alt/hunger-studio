@@ -73,10 +73,10 @@ Deprecated override layer `css/studio-redesign.css` (53 `!important` overrides) 
 - **Right Sidebar (Outliner & Properties):** Desktop (`>= 861px`) uses Blender's authentic **32px vertical left Properties icon rail** (`.properties-category-tabs`) and subtle `2px` X/Y/Z axis stripes on transform scrub fields. Outliner selected row carries a `2px` Blender Orange (`var(--accent-secondary)`) left indicator.
 - **Bottom Status Bar (`#studio-status-bar`):** Slim `22px` footer with interaction hints (desktop) and live topology stats (`contain: layout style paint`).
 - **AI Copilot (`.blender-copilot-panel`):**
-  - Desktop (`>= 861px`): docked right N-panel (`clamp(360px, 28vw, 440px)`).
+  - Desktop (`>= 861px`): sleek bottom-left floating panel (`left: 48px`, `bottom: 34px`, `clamp(360px, 28vw, 410px)`) — never covers Outliner, Properties, or right Bottom Dock.
   - Fullscreen (`.copilot-expanded`): full viewport below topbar and above status bar, centered `860px` reading & composer column.
   - Mobile/Tablet (`<= 860px`): slide-up sheet capped at `62dvh`.
-  - Unclipped `auto-fit` skill grid (`.copilot-skills-bar`), single horizontally scrollable quick-prompt row (`.copilot-quick-prompts`), 2-row CSS Grid composer with full-width textarea and monochrome icon actions.
+  - Unclipped 5×3 skill tag grid (`.copilot-skills-bar`), soft pill single-row quick prompts (`.copilot-quick-prompts`), unified rounded composer card with borderless textarea and quiet monochrome icon actions.
 
 ## 6. Iconography & Anti-Patterns
 

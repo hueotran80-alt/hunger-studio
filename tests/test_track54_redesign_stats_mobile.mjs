@@ -149,8 +149,9 @@ try {
     const panel = document.querySelector('.blender-copilot-panel');
     const pr = panel?.getBoundingClientRect();
     const ta = document.getElementById('copilot-input')?.getBoundingClientRect();
-    const dockedRight = Boolean(panel && !panel.classList.contains('hidden') && pr.right >= window.innerWidth - 2 && pr.width >= 350 && pr.width <= 462);
-    const fullWidthComposer = Boolean(ta && pr && ta.width >= pr.width - 36);
+    const outRect = document.getElementById('outliner-panel')?.getBoundingClientRect();
+    const floatingLeftClear = Boolean(panel && !panel.classList.contains('hidden') && pr.left >= 40 && (!outRect || pr.right <= outRect.left + 1) && pr.width >= 350 && pr.width <= 420);
+    const fullWidthComposer = Boolean(ta && pr && ta.width >= pr.width - 44);
     const titleEl = panel?.querySelector('.copilot-title');
     const actionsEl = panel?.querySelector('.copilot-actions');
     const headerUnclipped = Boolean(titleEl && actionsEl && titleEl.getBoundingClientRect().right <= actionsEl.getBoundingClientRect().left + 1);
@@ -171,13 +172,13 @@ try {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     document.querySelector('#hunger-export-options-overlay .exp-close, #hunger-export-options-overlay button[data-action="cancel"]')?.click();
     document.getElementById('hunger-export-options-overlay')?.remove();
-    return { dockedRight, fullWidthComposer, headerUnclipped, expandedOk, collapsedEsc, closed, exportOpen };
+    return { floatingLeftClear, fullWidthComposer, headerUnclipped, expandedOk, collapsedEsc, closed, exportOpen };
   })()`);
   assert.deepEqual(ctaRes, {
-    dockedRight: true, fullWidthComposer: true, headerUnclipped: true,
+    floatingLeftClear: true, fullWidthComposer: true, headerUnclipped: true,
     expandedOk: true, collapsedEsc: true, closed: true, exportOpen: true,
   }, JSON.stringify(ctaRes));
-  console.log('PASS Desktop docked/fullscreen AI Copilot + full-width composer + Export CTA');
+  console.log('PASS Desktop floating-left/fullscreen AI Copilot + sleek composer + Export CTA');
 
   // Verify Bugs 1, 2, and 4: Dockview viewport drop lock/escape, No-Shader clay toggle, and Studio budget default
   const uxFixes = await ev(`(async () => {
@@ -213,16 +214,29 @@ try {
     bChip?.click();
     const popText = document.getElementById('viewport-budget-popover')?.textContent || '';
     bChip?.click();
+    const bd = dv?.api?.getPanel('bottom-dock');
+    const bottomDockHeaderHidden = Boolean(bd?.group?.header?.hidden);
+    const vpContainer = document.querySelector('.blender-viewport-container') || document.getElementById('viewport-canvas-host');
+    const dropOverlay = document.getElementById('viewport-drop-overlay');
+    const nonFileDrag = new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() });
+    vpContainer?.dispatchEvent(nonFileDrag);
+    const nonFileDragOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() });
+    vpContainer?.dispatchEvent(nonFileDragOver);
+    const ignoresNonFileDrag = !dropOverlay?.classList.contains('active') && !nonFileDrag.defaultPrevented;
+    const vhSprites = (engine?.viewHelper?.children || []).filter((c) => c.isSprite);
+    const hasLabeledAxisSprites = vhSprites.length >= 6 && vhSprites.some((s) => s.material?.map?.image);
     return {
       prevented, escapedOk, clayOn, clayOff, autoRestoredOnMaterial,
       tierDefault, hasBreakdown: popText.includes('Mesh Tex') && popText.includes('Env HDRI'),
+      bottomDockHeaderHidden, ignoresNonFileDrag, hasLabeledAxisSprites,
     };
   })()`);
   assert.deepEqual(uxFixes, {
     prevented: true, escapedOk: true, clayOn: true, clayOff: true, autoRestoredOnMaterial: true,
     tierDefault: 'studio', hasBreakdown: true,
+    bottomDockHeaderHidden: true, ignoresNonFileDrag: true, hasLabeledAxisSprites: true,
   }, JSON.stringify(uxFixes));
-  console.log('PASS Dockview viewport drop-lock/escape, No-Shader Clay toggle & Studio VRAM budget');
+  console.log('PASS Dockview hidden Panels bar + file-only drop guard + XYZ ViewHelper + No-Shader + Studio VRAM');
 
   // Fluid zero-fixed-frame responsiveness across 5 viewports
   const sizes = [[1440, 900], [1280, 800], [860, 720], [390, 844], [360, 800]];

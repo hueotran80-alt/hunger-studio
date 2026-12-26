@@ -18,7 +18,7 @@ export function defaultDockLayout(width, height, sidebar, dock, outliner, side) 
   const leaf = (id, size) => {
     const meta = PANEL_META[id];
     panels[id] = { id, contentComponent: id, title: t(meta.titleKey, meta.fallback), renderer: 'always' };
-    return { type: 'leaf', size, data: { id, views: [id], activeView: id, hideHeader: id === 'viewport' } };
+    return { type: 'leaf', size, data: { id, views: [id], activeView: id, hideHeader: id === 'viewport' || id === 'bottom-dock' } };
   };
   const main = { type: 'branch', size: width - sidebar, data: [
     leaf('viewport', height - dock), leaf('bottom-dock', dock),
