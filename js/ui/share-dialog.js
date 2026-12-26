@@ -1,132 +1,10 @@
-/**
- * Share / Embed dialog.
- * Exports the scene to .glb, then produces either a self-contained link
- * (gzip+base64 in the URL fragment) or a ?glb= link for a hosted file.
- */
-import {
-  DEFAULT_OPTIONS,
-  MAX_SHARE_BYTES,
-  encodeSharePayload,
-  serializeEmbedOptions,
-  buildShareUrl,
-  buildHostedEmbedUrl,
-  buildIframeSnippet,
-  shareSizeVerdict,
-  payloadByteLength,
-  utf8ByteLength
-} from '../embed/embed-core.js';
-
-const OPTION_ROWS = [
-  ['autoplay', 'Autoplay', 'Play longest animation clip on open'],
-  ['loop', 'Loop', 'Repeat infinitely instead of stopping at the end'],
-  ['controls', 'Mouse Controls', 'Drag to orbit · scroll to zoom'],
-  ['ui', 'Toolbar', 'Play, reset, and fullscreen buttons'],
-  ['grid', 'Floor Grid', 'Show reference ground grid'],
-  ['shadow', 'Shadows', 'Cast soft shadows onto the floor'],
-  ['autorotate', 'Auto Rotate', 'Slowly orbit camera around the model'],
-  ['transparent', 'Transparent Background', 'Transparent canvas for web embeds'],
-  ['badge', 'Studio Badge', 'Show small Studio link in the corner']
-];
-
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0']);
-
-function formatBytes(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function injectStyles() {
-  if (document.getElementById('studio-share-styles')) return;
-  const style = document.createElement('style');
-  style.id = 'studio-share-styles';
-  style.textContent = `
-    .ss-backdrop {
-      position: fixed; inset: 0; z-index: var(--z-modal, 10050); display: flex; align-items: center; justify-content: center;
-      background: rgba(0,0,0,.62); backdrop-filter: blur(3px); padding: 24px;
-      font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #e6e6e6;
-    }
-    .ss-backdrop[hidden] { display: none !important; }
-    .ss-panel {
-      width: min(1080px, 100%); max-height: calc(100vh - 48px); display: flex; flex-direction: column;
-      background: #1f1f1f; border: 1px solid #3a3a3a; border-radius: 10px;
-      box-shadow: 0 24px 70px rgba(0,0,0,.65); overflow: hidden;
-    }
-    .ss-head { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; border-bottom: 1px solid #333; }
-    .ss-head h2 { margin: 0; font-size: 15px; font-weight: 600; color: #fff; }
-    .ss-head p { margin: 2px 0 0; color: #9aa0a6; font-size: 12px; }
-    .ss-head button {
-      margin-left: auto; width: 30px; height: 30px; border-radius: 6px; border: 1px solid #3d3d3d;
-      background: #2a2a2a; color: #ddd; font-size: 18px; line-height: 1; cursor: pointer;
-    }
-    .ss-head button:hover { background: #383838; }
-    .ss-body { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(320px, 1.05fr); gap: 0; overflow: auto; }
-    .ss-left { padding: 14px 16px; border-right: 1px solid #333; min-width: 0; }
-    .ss-right { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-    .ss-title { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #8b9096; margin: 4px 0 8px; }
-    .ss-options { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; margin-bottom: 10px; }
-    .ss-check { display: flex; align-items: flex-start; gap: 7px; padding: 3px 0; cursor: pointer; user-select: none; }
-    .ss-check input { margin: 2px 0 0; accent-color: #f0a04b; }
-    .ss-check small { display: block; color: #7f858b; font-size: 11px; line-height: 1.25; }
-    .ss-check span { display: block; }
-    .ss-color { display: flex; align-items: center; gap: 8px; color: #c8c8c8; margin: 2px 0 12px; font-size: 12px; }
-    .ss-color input { width: 34px; height: 22px; border: 1px solid #444; border-radius: 4px; background: #2a2a2a; padding: 1px; }
-    .ss-color input:disabled { opacity: .35; }
-    .ss-field { display: block; font-size: 12px; color: #b9bec4; margin: 0 0 8px; }
-    .ss-field textarea, .ss-hosted-row input {
-      width: 100%; margin-top: 4px; background: #161616; color: #dcdcdc; border: 1px solid #3a3a3a;
-      border-radius: 6px; padding: 7px 8px; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-      resize: vertical;
-    }
-    .ss-field textarea:focus, .ss-hosted-row input:focus { outline: 1px solid #f0a04b; border-color: #f0a04b; }
-    .ss-hosted-row { display: flex; gap: 6px; flex-wrap: wrap; }
-    .ss-hosted-row input { margin-top: 4px; flex: 1 1 180px; min-width: 0; }
-    .ss-hosted-row button {
-      margin-top: 4px; padding: 0 12px; border-radius: 6px; border: 1px solid #4a4a4a; background: #2c2c2c; color: #eee; cursor: pointer;
-    }
-    .ss-hosted-row button:hover { background: #383838; }
-    .ss-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
-    .ss-actions button, .ss-open {
-      padding: 6px 11px; border-radius: 6px; border: 1px solid #4a4a4a; background: #2c2c2c; color: #eee;
-      cursor: pointer; font: inherit;
-    }
-    .ss-actions button:hover:not(:disabled), .ss-open:hover { background: #3a3a3a; border-color: #5d5d5d; }
-    .ss-actions button.primary { background: #a8641f; border-color: #c88136; color: #fff; }
-    .ss-actions button.primary:hover:not(:disabled) { background: #bd7526; }
-    .ss-actions button:disabled { opacity: .45; cursor: default; }
-    .ss-status { min-height: 18px; margin: 2px 0 0; color: #9aa0a6; font-size: 12px; white-space: pre-wrap; }
-    .ss-status.ok { color: #8ef0b0; }
-    .ss-status.err { color: #ff9b90; }
-    .ss-warning {
-      margin: 0 0 10px; padding: 8px 10px; border-radius: 6px; border: 1px solid #6a4b1f;
-      background: #2a2113; color: #e7c48c; font-size: 12px;
-    }
-    .ss-warning.error { border-color: #6f2c27; background: #2a1614; color: #ffb4ab; }
-    .ss-preview {
-      position: relative; width: 100%; aspect-ratio: 16 / 9; min-height: 220px; border-radius: 8px;
-      border: 1px solid #333; background: #141414; overflow: hidden;
-    }
-    .ss-preview iframe { width: 100%; height: 100%; border: 0; display: block; }
-    .ss-preview-empty {
-      position: absolute; inset: 0; display: grid; place-items: center; color: #777; text-align: center; padding: 20px;
-    }
-    .ss-meta { color: #8b9096; font-size: 11px; white-space: pre-wrap; }
-    .ss-note { color: #8b9096; font-size: 11px; margin: 0; }
-    @media (max-width: 820px) {
-      .ss-backdrop { padding: 8px; }
-      .ss-body { grid-template-columns: 1fr; }
-      .ss-left { border-right: 0; border-bottom: 1px solid #333; }
-      .ss-options { grid-template-columns: 1fr 1fr; gap: 2px 10px; }
-      .ss-check small { display: none; }
-      .ss-head p { display: none; }
-    }
-    @media (max-width: 480px) {
-      .ss-options { grid-template-columns: 1fr; }
-    }
-  `;
-  document.head.appendChild(style);
-}
+// Share GLB and embed links. Keep upload, object URL ownership and teardown together.
+import './panel-strings.js';
+import { showPanel, hidePanel } from './panel-host.js';
+import { applyTranslations } from '../core/i18n.js';
+import { DEFAULT_OPTIONS, MAX_SHARE_BYTES, encodeSharePayload, serializeEmbedOptions, buildShareUrl, buildHostedEmbedUrl, buildIframeSnippet, shareSizeVerdict, payloadByteLength, utf8ByteLength } from '../embed/embed-core.js';
+import { LOCAL_HOSTS, formatBytes } from './share-options.js';
+import { shareViewMethods } from './share-view.js';
 
 export class ShareDialog {
   /** @param {any} app BlenderApp instance */
@@ -144,13 +22,6 @@ export class ShareDialog {
     this._previewObjectUrl = '';
     this._openedBlobUrls = new Set();
     this._regenTimer = null;
-    this._onKeyDown = (event) => {
-      if (event.key === 'Escape' && this.overlay && !this.overlay.hidden) {
-        event.preventDefault();
-        this.close();
-      }
-    };
-    document.addEventListener('keydown', this._onKeyDown);
   }
 
   _embedBaseUrl() {
@@ -158,165 +29,6 @@ export class ShareDialog {
     url.search = '';
     url.hash = '';
     return url.toString();
-  }
-
-  _buildDom() {
-    injectStyles();
-    const overlay = document.createElement('div');
-    overlay.className = 'ss-backdrop';
-    overlay.hidden = true;
-    overlay.innerHTML = `
-      <div class="ss-panel" role="dialog" aria-modal="true" aria-labelledby="ss-title">
-        <div class="ss-head">
-          <div>
-            <h2 id="ss-title">Share &amp; Embed 3D Model</h2>
-            <p id="ss-sub">Export the scene as .glb and generate a lightweight 3D viewer link.</p>
-          </div>
-          <button id="ss-close" type="button" aria-label="Close">×</button>
-        </div>
-        <div class="ss-body">
-          <div class="ss-left">
-            <div class="ss-title">Display Options</div>
-            <div class="ss-options" id="ss-options"></div>
-            <label class="ss-color">Background Color <input id="ss-bg" type="color" value="${DEFAULT_OPTIONS.bg}"></label>
-
-            <div class="ss-title">Hosted Source</div>
-            <label class="ss-field" for="ss-hosted">Public .glb URL (optional — for large models)
-              <div class="ss-hosted-row">
-                <input id="ss-hosted" type="url" placeholder="https://cdn.example.com/model.glb" autocomplete="off">
-                <button id="ss-hosted-apply" type="button">Apply</button>
-                <button id="ss-cloud-upload" type="button" title="Upload GLB to Cloud Studio for a short link">☁ Cloud</button>
-              </div>
-            </label>
-            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
-              <input id="ss-cloud-title" type="text" placeholder="Cloud Title (default: Shared 3D Scene)" autocomplete="off" style="flex:1 1 160px; background:#161616; color:#dcdcdc; border:1px solid #3a3a3a; border-radius:6px; padding:5px 8px; font-size:12px;">
-              <label class="ss-check" style="margin:0;"><input id="ss-cloud-public" type="checkbox"><span>List publicly in community gallery (Unlisted by default)</span></label>
-            </div>
-
-            <div id="ss-warning" class="ss-warning" hidden></div>
-
-            <div class="ss-actions">
-              <button id="ss-copy-link" type="button" class="primary" disabled>Copy Link</button>
-              <button id="ss-copy-iframe" type="button" disabled>Copy iframe</button>
-              <button id="ss-open" type="button" disabled>Open New Tab</button>
-              <button id="ss-download" type="button" disabled>Download .glb</button>
-            </div>
-
-            <label class="ss-field" for="ss-link">Share Link
-              <textarea id="ss-link" rows="3" readonly placeholder="Preparing…"></textarea>
-            </label>
-            <label class="ss-field" for="ss-iframe">Embed Code
-              <textarea id="ss-iframe" rows="3" readonly placeholder="Preparing…"></textarea>
-            </label>
-            <p id="ss-status" class="ss-status">Preparing…</p>
-          </div>
-          <div class="ss-right">
-            <div class="ss-title">Preview</div>
-            <div class="ss-preview" id="ss-preview">
-              <div class="ss-preview-empty" id="ss-preview-empty">No preview yet</div>
-            </div>
-            <div class="ss-meta" id="ss-meta"></div>
-            <p class="ss-note" id="ss-note"></p>
-          </div>
-        </div>
-      </div>
-    `;
-    document.body.appendChild(overlay);
-    this.overlay = overlay;
-    this._dom = {
-      close: overlay.querySelector('#ss-close'),
-      options: overlay.querySelector('#ss-options'),
-      bg: overlay.querySelector('#ss-bg'),
-      hosted: overlay.querySelector('#ss-hosted'),
-      hostedApply: overlay.querySelector('#ss-hosted-apply'),
-      cloudUpload: overlay.querySelector('#ss-cloud-upload'),
-      cloudTitle: overlay.querySelector('#ss-cloud-title'),
-      cloudPublic: overlay.querySelector('#ss-cloud-public'),
-      warning: overlay.querySelector('#ss-warning'),
-      copyLink: overlay.querySelector('#ss-copy-link'),
-      copyIframe: overlay.querySelector('#ss-copy-iframe'),
-      open: overlay.querySelector('#ss-open'),
-      download: overlay.querySelector('#ss-download'),
-      link: overlay.querySelector('#ss-link'),
-      iframe: overlay.querySelector('#ss-iframe'),
-      status: overlay.querySelector('#ss-status'),
-      preview: overlay.querySelector('#ss-preview'),
-      meta: overlay.querySelector('#ss-meta'),
-      note: overlay.querySelector('#ss-note')
-    };
-    this._buildOptionRows();
-    this._bindDom();
-  }
-
-  _buildOptionRows() {
-    const fragment = document.createDocumentFragment();
-    for (const [key, label, hint] of OPTION_ROWS) {
-      const row = document.createElement('label');
-      row.className = 'ss-check';
-      const input = document.createElement('input');
-      input.type = 'checkbox';
-      input.dataset.key = key;
-      input.checked = !!this.options[key];
-      input.addEventListener('change', () => {
-        this.options[key] = input.checked;
-        if (key === 'transparent') this._syncBgInput();
-        this._scheduleRegenerate();
-      });
-      const text = document.createElement('span');
-      text.textContent = label;
-      const small = document.createElement('small');
-      small.textContent = hint;
-      text.appendChild(small);
-      row.append(input, text);
-      fragment.appendChild(row);
-    }
-    this._dom.options.appendChild(fragment);
-    this._syncBgInput();
-  }
-
-  _syncBgInput() {
-    if (!this._dom) return;
-    this._dom.bg.disabled = !!this.options.transparent;
-  }
-
-  _bindDom() {
-    this._dom.close.addEventListener('click', () => this.close());
-    this.overlay.addEventListener('click', (event) => {
-      if (event.target === this.overlay) this.close();
-    });
-    this._dom.bg.addEventListener('input', () => {
-      this.options.bg = this._dom.bg.value;
-      this._scheduleRegenerate();
-    });
-    this._dom.hostedApply.addEventListener('click', () => this._applyHostedUrl());
-    this._dom.cloudUpload.addEventListener('click', () => this._uploadToCloud());
-    this._dom.hosted.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        this._applyHostedUrl();
-      }
-    });
-    this._dom.copyLink.addEventListener('click', () => this._copy(this.link, 'Link copied to clipboard.'));
-    this._dom.copyIframe.addEventListener('click', () => {
-      if (!this.link) return;
-      this._copy(buildIframeSnippet(this.link, { title: '3D Model — Hunger' }), 'Embed snippet copied to clipboard.');
-    });
-    this._dom.open.addEventListener('click', () => {
-      let target = this.link;
-      if (!target && this.glbBlob) {
-        const blobUrl = URL.createObjectURL(this.glbBlob);
-        this._openedBlobUrls.add(blobUrl);
-        const url = new URL(this._embedBaseUrl());
-        url.searchParams.set('glb', blobUrl);
-        for (const [key, value] of serializeEmbedOptions(this.options)) url.searchParams.set(key, value);
-        target = url.toString();
-      }
-      if (target) window.open(target, '_blank', 'noopener');
-    });
-    this._dom.download.addEventListener('click', () => {
-      if (!this.glbBlob) return;
-      this.app.exporter?.triggerDownload(this.glbBlob, 'web-blender-share.glb');
-    });
   }
 
   _applyHostedUrl() {
@@ -669,7 +381,8 @@ export class ShareDialog {
   open() {
     if (!this.overlay) this._buildDom();
     this._paintOptions();
-    this.overlay.hidden = false;
+    applyTranslations(this.overlay);
+    showPanel(this.overlay, () => this.close(), 'share');
     this.overlay.querySelector('#ss-close')?.focus?.();
     if (this.busy) return;
     this._prepare();
@@ -677,12 +390,12 @@ export class ShareDialog {
 
   close() {
     if (!this.overlay) return;
-    this.overlay.hidden = true;
+    hidePanel(this.overlay);
     clearTimeout(this._regenTimer);
     const frame = this._dom?.preview?.querySelector('iframe');
     if (frame) frame.src = 'about:blank';
     if (this._dom?.preview) {
-      this._dom.preview.innerHTML = '<div class="ss-preview-empty">No preview yet</div>';
+      this._dom.preview.innerHTML = '<div class="ss-preview-empty" data-i18n="panel.noPreview">No preview yet</div>';
     }
     this._revokePreviewBlob();
   }
@@ -695,8 +408,9 @@ export class ShareDialog {
       }
       this._openedBlobUrls.clear();
     }
-    document.removeEventListener('keydown', this._onKeyDown);
     this.overlay?.remove();
     this.overlay = null;
   }
 }
+
+Object.assign(ShareDialog.prototype, shareViewMethods);

@@ -1,16 +1,20 @@
 import matrix from '../.agents/skills/hunger-orchestrator/evals/domain-evals.json' with {type:'json'};
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {launchCdpBrowser,startStaticTestServer} from './helpers/chrome-cdp-harness.mjs';
 
 async function exercise() {
-  for(let i=0;i<300 && !window.agent;i++) await new Promise(r=>setTimeout(r,100));
   const cp = window.aiCopilot;
-  cp.show();
+  document.getElementById('btn-header-copilot').click();
+  await document.fonts.ready;
+  await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
   const pills = [...cp.skillsBar.querySelectorAll('[data-skill]')];
   const rect = cp.skillsBar.getBoundingClientRect();
   for(const pill of pills){
     const box = pill.getBoundingClientRect();
-    if(!box.width || box.left < rect.left || box.right > rect.right || box.bottom > rect.bottom || pill.scrollWidth > pill.clientWidth)
+    const hit = document.elementFromPoint(box.x + box.width/2, box.y + box.height/2);
+    if(!box.width || !box.height || !pill.contains(hit) || box.top < rect.top || box.left < rect.left ||
+       box.right > rect.right || box.bottom > rect.bottom || pill.scrollWidth > pill.clientWidth)
       throw Error('Hidden or clipped skill '+pill.dataset.skill);
   }
   const list = await cp.sendPrompt('/skill list');
@@ -21,15 +25,41 @@ async function exercise() {
   button.click();
   if (!actual.includes('JS Worker DSL has no sculpt brushes') || actual.includes('cannot be scripted'))
     throw Error('Contradictory Sculpt prompt');
-  const {GLTFLoader} = await import('three/addons/loaders/GLTFLoader.js');
-  const bot = await new GLTFLoader().loadAsync('/models/Bot_CC0.glb');
+  const pill = id=>pills.find(el=>el.dataset.skill===id);
+  const pressed = id=>pill(id).getAttribute('aria-pressed')==='true';
+  function checkMotionPins() {
+    const text=cp._buildOpenAIMessages('kiểm tra')[0].content;
+    const report=cp.lastSkillReport;
+    if (pressed('auto') || !pressed('timeline-nla') || !pressed('character-mocap') ||
+        report.includedIds.slice(0,2).join()!=='timeline-nla,character-mocap' ||
+        !text.includes('[SKILL: Timeline,') || !text.includes('[SKILL: Characters,') ||
+        !text.includes(report.text) || report.usedChars>3400 || report.truncatedIds.length)
+      throw Error('Time + Rig mismatch between UI and prompt');
+  }
+  const motion = await cp.sendPrompt('/skill timeline-nla character-mocap');
+  if (!motion.ok) throw Error('Cannot pin the animation workflow');
+  checkMotionPins();
+  pill('auto').click();
+  if (!pressed('auto') || cp.pinnedSkills.size) throw Error('Auto button did not reset pins');
+  pill('timeline-nla').click();
+  pill('character-mocap').click();
+  checkMotionPins();
+  const reset=await cp.sendPrompt('/skill auto');
+  if (!reset.ok || !pressed('auto') || cp.pinnedSkills.size) throw Error('/skill auto did not reset pins');
+  for (const prompt of ['Chỉnh anim','Chỉnh một key','Edit F-curve handles']) {
+    const autoText=cp._buildOpenAIMessages(prompt)[0].content;
+    if (cp.lastSkillReport.includedIds[0] !== 'timeline-nla' || !autoText.includes('[SKILL: Timeline,') ||
+        autoText.includes('[SKILL: Characters,') || !pill('timeline-nla').classList.contains('auto-active'))
+      throw Error('Wrong Auto card or prompt after unpinning: '+prompt);
+  }
+  // Use the app loader, including on dist where bare Three imports are unavailable.
+  const bot = await window.studio.loadGLTF('/models/Bot_CC0.glb');
   const sm = window.sceneManager;
-  sm.addObject(bot.scene, null, false, false);
-  sm.setSelection([bot.scene]);
-  if (sm.getActiveObject() !== bot.scene || !bot.scene.isGroup ||
+  sm.setSelection([bot]);
+  if (sm.getActiveObject() !== bot || !bot.isGroup ||
       !cp._describeLiveScene().includes('Active rig') || cp.selectSkills('hello')[0].id !== 'character-mocap')
-    throw Error(JSON.stringify([sm.getActiveObject() === bot.scene,bot.scene.type,cp._describeLiveScene(),cp.selectSkills('hello').map(s=>s.id)]));
-  sm.removeObject(bot.scene, false, true);
+    throw Error(JSON.stringify([sm.getActiveObject() === bot,bot.type,cp._describeLiveScene(),cp.selectSkills('hello').map(s=>s.id)]));
+  sm.removeObject(bot, false, true);
   const cube = await window.agent.object.create({type:'cube',name:'SyncMesh'});
   if(!cube.ok) throw Error(JSON.stringify(cube.error));
   const id = cube.data.agentId;
@@ -62,11 +92,25 @@ async function exercise() {
   return {changed,colors:colors.size,results,cube:cube.data,ui:[pills.length,list.ok,pin.ok,pinned,actual.includes('[SKILL: Sculpt,'),cp.pinnedSkills.size,cp.skillsBar.clientWidth,cp.panel.clientWidth]};
 }
 
-const server=await startStaticTestServer();
+const mode=process.argv[2] || 'dev';
+assert.ok(['dev','dist'].includes(mode),'Expected dev or dist');
+const server=await startStaticTestServer({rootDir:path.resolve(mode==='dist'?'dist':'.')});
 let browser;
 try {
-  browser=await launchCdpBrowser({webgpu:false,extraArgs:['--enable-unsafe-swiftshader']});
-  await browser.navigate(server.baseUrl+'/index.html',300);
+  browser=await launchCdpBrowser({webgpu:false,extraArgs:['--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-features=WebGPU']});
+  await browser.call('Network.enable');
+  await browser.call('Network.setBlockedURLs',{urls:['https://*','wss://*']});
+  await browser.call('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
+  await browser.navigate(server.baseUrl+'/index.html?workspace=layout',300);
+  const ready=await browser.evalAsync(`(async()=>{
+    for(let i=0;i<300;i++) {
+      if (window.agent && window.aiCopilot && window.app?._advancedLoaded) return true;
+      await new Promise(r=>setTimeout(r,100));
+    }
+    return false;
+  })()`,35000);
+  assert.ok(ready,'Studio did not initialize: '+JSON.stringify([...browser.pageErrors,...browser.consoleErrors].slice(0,3)));
+  console.log('Ready',mode,'Layout');
   const {results,ui,cube,changed,colors}=await browser.evalAsync('('+exercise.toString()+')()',60000);
   assert.ok(changed>100 && colors>3,'False Color must change the visible frame: '+changed+' pixels and '+colors+' colors');
   console.log('Rust CPU, changed pixels',changed,'diagnostic colors',colors);
@@ -95,7 +139,7 @@ try {
   assert.equal(r.caps.features.execStudioMethods.length,31);
   assert.ok(r['scene.tree'].some(n=>n.agentId===cube.agentId));
   assert.deepEqual(browser.pageErrors,[]);
-  console.log('PASS Chromium, 14 skills + Auto, pin, prompt, unpin and 19 registry reads on index.html');
+  console.log('PASS Chromium',mode,'14 skills + Auto, Time + Rig via commands and buttons, prompt, reset and 19 registry reads');
 } finally {
   await browser?.close();
   await server.close();

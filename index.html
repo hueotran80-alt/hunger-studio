@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="blender-classic">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Hunger 3D Studio — Web-Native 3D Modeling, Rigging, AI Mocap &amp; Path Tracing</title>
   <meta name="description" content="Hunger 3D Studio is a browser-native 3D modeling, parametric CAD, rigging, AI video-to-3D motion capture, and WebGPU Cycles path tracing studio. Zero install, zero server GPU.">
-  <meta name="theme-color" content="#181a1e">
+  <meta name="theme-color" content="#181818">
   <meta name="color-scheme" content="dark light">
   <link rel="canonical" href="https://hunger.id.vn/">
   <link rel="alternate" hreflang="en" href="https://hunger.id.vn/">
@@ -111,6 +111,9 @@
   <link rel="stylesheet" href="css/vendor-dockview.css">
   <link rel="stylesheet" href="css/dockview-studio.css">
   <link rel="stylesheet" href="css/blender-theme.css?v=20261031_0200">
+  <link rel="stylesheet" href="css/copilot.css">
+  <link rel="stylesheet" href="css/studio-overlays.css">
+  <link rel="stylesheet" href="css/copilot-tools.css">
 
   <!-- Three.js Import Map -->
   <script type="importmap">
@@ -208,7 +211,7 @@
                 </div>
                 <div class="submenu-flyout">
                   <div class="dropdown-item" id="btn-import-bundle">
-                    <span>Asset Pack / ZIP / Folder (.zip, .obj+.mtl+tex)</span>
+                    <span data-i18n="file.assetPack">Asset Pack / ZIP / Folder (.zip, .obj+.mtl+tex)</span>
                     <span class="shortcut">Auto PBR</span>
                   </div>
                   <div class="dropdown-divider"></div>
@@ -266,7 +269,7 @@
                     <span class="shortcut">UE5/Unity/Game</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-glb-options">
-                    <span>glTF / GLB Options…</span>
+                    <span data-i18n="file.gltfOptions">glTF / GLB Options…</span>
                     <span class="shortcut">Optimize + Budget</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-gltf">
@@ -283,7 +286,7 @@
                     <span>3D Print (.3mf)</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-gamepack">
-                    <span>Game Pack (.glb)</span>
+                    <span data-i18n="file.gamePack">Game Pack (.glb)</span>
                     <span class="shortcut">LOD+UCX+UV2</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-obj">
@@ -326,7 +329,7 @@
                 <span class="shortcut">Ctrl+Y</span>
               </div>
               <div class="dropdown-item" id="btn-edit-history">
-                <span>Undo History…</span>
+                <span data-i18n="edit.history">Undo History…</span>
                 <span class="shortcut">Ctrl+Alt+Z</span>
               </div>
               <div class="dropdown-divider"></div>
@@ -363,65 +366,65 @@
             <div class="menu-dropdown" data-canonical-dom="1">
               <div class="dropdown-submenu">
                 <div class="dropdown-item">
-                  <span>Mesh</span>
+                  <span data-i18n="add.mesh">Mesh</span>
                 </div>
                 <div class="submenu-flyout">
-                  <div class="dropdown-item" data-spawn-prim="plane"><span>Plane</span></div>
-                  <div class="dropdown-item" data-spawn-prim="cube"><span>Cube</span><span class="shortcut">Shift+A</span></div>
-                  <div class="dropdown-item" data-spawn-prim="circle"><span>Circle</span></div>
-                  <div class="dropdown-item" data-spawn-prim="uv_sphere"><span>UV Sphere</span></div>
-                  <div class="dropdown-item" data-spawn-prim="ico_sphere"><span>Ico Sphere</span></div>
-                  <div class="dropdown-item" data-spawn-prim="cylinder"><span>Cylinder</span></div>
-                  <div class="dropdown-item" data-spawn-prim="cone"><span>Cone</span></div>
-                  <div class="dropdown-item" data-spawn-prim="torus"><span>Torus</span></div>
+                  <div class="dropdown-item" data-spawn-prim="plane"><span data-i18n="add.plane">Plane</span></div>
+                  <div class="dropdown-item" data-spawn-prim="cube"><span data-i18n="add.cube">Cube</span><span class="shortcut">Shift+A</span></div>
+                  <div class="dropdown-item" data-spawn-prim="circle"><span data-i18n="add.circle">Circle</span></div>
+                  <div class="dropdown-item" data-spawn-prim="uv_sphere"><span data-i18n="add.uv.sphere">UV Sphere</span></div>
+                  <div class="dropdown-item" data-spawn-prim="ico_sphere"><span data-i18n="add.ico.sphere">Ico Sphere</span></div>
+                  <div class="dropdown-item" data-spawn-prim="cylinder"><span data-i18n="add.cylinder">Cylinder</span></div>
+                  <div class="dropdown-item" data-spawn-prim="cone"><span data-i18n="add.cone">Cone</span></div>
+                  <div class="dropdown-item" data-spawn-prim="torus"><span data-i18n="add.torus">Torus</span></div>
                   <div class="dropdown-divider"></div>
-                  <div class="dropdown-item" data-spawn-prim="grid"><span>Grid</span></div>
-                  <div class="dropdown-item" data-spawn-prim="capsule"><span>Capsule</span></div>
-                  <div class="dropdown-item" data-spawn-prim="pipe"><span>Pipe / Tube</span></div>
-                  <div class="dropdown-item" data-spawn-prim="monkey"><span>Monkey (Suzanne)</span></div>
+                  <div class="dropdown-item" data-spawn-prim="grid"><span data-i18n="add.grid">Grid</span></div>
+                  <div class="dropdown-item" data-spawn-prim="capsule"><span data-i18n="add.capsule">Capsule</span></div>
+                  <div class="dropdown-item" data-spawn-prim="pipe"><span data-i18n="add.pipe.tube">Pipe / Tube</span></div>
+                  <div class="dropdown-item" data-spawn-prim="monkey"><span data-i18n="add.monkey.suzanne">Monkey (Suzanne)</span></div>
                 </div>
               </div>
 
               <div class="dropdown-submenu">
                 <div class="dropdown-item">
-                  <span>Curve</span>
+                  <span data-i18n="add.curve">Curve</span>
                 </div>
                 <div class="submenu-flyout">
-                  <div class="dropdown-item" id="btn-add-curve-bezier"><span>Bezier Curve</span></div>
-                  <div class="dropdown-item" id="btn-add-curve-circle"><span>Bezier Circle</span></div>
-                  <div class="dropdown-item" id="btn-add-curve-path"><span>NURBS Path</span></div>
+                  <div class="dropdown-item" id="btn-add-curve-bezier"><span data-i18n="add.bezier.curve">Bezier Curve</span></div>
+                  <div class="dropdown-item" id="btn-add-curve-circle"><span data-i18n="add.bezier.circle">Bezier Circle</span></div>
+                  <div class="dropdown-item" id="btn-add-curve-path"><span data-i18n="add.nurbs.path">NURBS Path</span></div>
                 </div>
               </div>
 
               <div class="dropdown-item" id="btn-add-text3d">
-                <span>Text (3D)</span>
+                <span data-i18n="add.text.3d">Text (3D)</span>
               </div>
 
               <div class="dropdown-submenu">
                 <div class="dropdown-item">
-                  <span>Light</span>
+                  <span data-i18n="add.light">Light</span>
                 </div>
                 <div class="submenu-flyout">
-                  <div class="dropdown-item" id="btn-add-point-light"><span>Point Light</span></div>
-                  <div class="dropdown-item" id="btn-add-dir-light"><span>Sun Light</span></div>
-                  <div class="dropdown-item" id="btn-add-spot-light"><span>Spot Light</span></div>
-                  <div class="dropdown-item" id="btn-add-area-light"><span>Area Light</span></div>
+                  <div class="dropdown-item" id="btn-add-point-light"><span data-i18n="add.point.light">Point Light</span></div>
+                  <div class="dropdown-item" id="btn-add-dir-light"><span data-i18n="add.sun.light">Sun Light</span></div>
+                  <div class="dropdown-item" id="btn-add-spot-light"><span data-i18n="add.spot.light">Spot Light</span></div>
+                  <div class="dropdown-item" id="btn-add-area-light"><span data-i18n="add.area.light">Area Light</span></div>
                 </div>
               </div>
 
               <div class="dropdown-item" id="btn-add-camera">
-                <span>Camera</span>
+                <span data-i18n="add.camera">Camera</span>
                 <span class="shortcut">0 / Numpad 0</span>
               </div>
 
               <div class="dropdown-submenu">
                 <div class="dropdown-item">
-                  <span>Image</span>
+                  <span data-i18n="add.image">Image</span>
                 </div>
                 <div class="submenu-flyout">
-                  <div class="dropdown-item" id="btn-add-image-reference"><span>Reference</span></div>
-                  <div class="dropdown-item" id="btn-add-image-background"><span>Background</span></div>
-                  <div class="dropdown-item" id="btn-add-image-plane"><span>Mesh Plane</span></div>
+                  <div class="dropdown-item" id="btn-add-image-reference"><span data-i18n="add.reference">Reference</span></div>
+                  <div class="dropdown-item" id="btn-add-image-background"><span data-i18n="add.background">Background</span></div>
+                  <div class="dropdown-item" id="btn-add-image-plane"><span data-i18n="add.mesh.plane">Mesh Plane</span></div>
                 </div>
               </div>
 
@@ -429,31 +432,31 @@
 
               <div class="dropdown-submenu">
                 <div class="dropdown-item">
-                  <span>Character & Armature</span>
+                  <span data-i18n="add.character.armature">Character & Armature</span>
                 </div>
                 <div class="submenu-flyout">
-                  <div class="dropdown-item" id="btn-add-head-bust"><span>Human Head Bust</span></div>
-                  <div class="dropdown-item" id="btn-add-michelle"><span>Studio Athlete (CC0)</span></div>
-                  <div class="dropdown-item" id="btn-add-soldier"><span>Cyber Droid (CC0)</span></div>
-                  <div class="dropdown-item" id="btn-add-horse"><span>Mustang Horse — Gallop (CC0)</span></div>
-                  <div class="dropdown-item" id="btn-add-mannequin"><span>Articulated Mannequin</span></div>
+                  <div class="dropdown-item" id="btn-add-head-bust"><span data-i18n="add.human.head.bust">Human Head Bust</span></div>
+                  <div class="dropdown-item" id="btn-add-michelle"><span data-i18n="add.studio.athlete.cc0">Studio Athlete (CC0)</span></div>
+                  <div class="dropdown-item" id="btn-add-soldier"><span data-i18n="add.cyber.droid.cc0">Cyber Droid (CC0)</span></div>
+                  <div class="dropdown-item" id="btn-add-horse"><span data-i18n="add.mustang.horse.gallop.cc0">Mustang Horse — Gallop (CC0)</span></div>
+                  <div class="dropdown-item" id="btn-add-mannequin"><span data-i18n="add.articulated.mannequin">Articulated Mannequin</span></div>
                   <div class="dropdown-divider"></div>
-                  <div class="dropdown-item" id="btn-add-armature"><span>Humanoid Standard Rig (22 Bones)</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-humanoid-pro" data-skeleton-template="humanoid_pro"><span>Humanoid Pro Rig (56 Bones)</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-quadruped" data-skeleton-template="quadruped"><span>Quadruped Animal Rig (Dog/Cat/Horse)</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-bird" data-skeleton-template="bird"><span>Bird / Winged Creature Rig</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-fish" data-skeleton-template="fish"><span>Fish / Aquatic Swimmer Rig</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-serpent" data-skeleton-template="serpent"><span>Snake / Dragon Spine Rig</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-arachnid" data-skeleton-template="arachnid"><span>Spider / Multi-Legged Mech Rig</span></div>
-                  <div class="dropdown-item" id="btn-add-rig-vehicle" data-skeleton-template="vehicle"><span>Vehicle / Rover &amp; Turret Rig</span></div>
+                  <div class="dropdown-item" id="btn-add-armature"><span data-i18n="add.humanoid.standard.rig.22.bones">Humanoid Standard Rig (22 Bones)</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-humanoid-pro" data-skeleton-template="humanoid_pro"><span data-i18n="add.humanoid.pro.rig.56.bones">Humanoid Pro Rig (56 Bones)</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-quadruped" data-skeleton-template="quadruped"><span data-i18n="add.quadruped.animal.rig.dog.cat.horse">Quadruped Animal Rig (Dog/Cat/Horse)</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-bird" data-skeleton-template="bird"><span data-i18n="add.bird.winged.creature.rig">Bird / Winged Creature Rig</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-fish" data-skeleton-template="fish"><span data-i18n="add.fish.aquatic.swimmer.rig">Fish / Aquatic Swimmer Rig</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-serpent" data-skeleton-template="serpent"><span data-i18n="add.snake.dragon.spine.rig">Snake / Dragon Spine Rig</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-arachnid" data-skeleton-template="arachnid"><span data-i18n="add.spider.multi.legged.mech.rig">Spider / Multi-Legged Mech Rig</span></div>
+                  <div class="dropdown-item" id="btn-add-rig-vehicle" data-skeleton-template="vehicle"><span data-i18n="add.vehicle.rover.turret.rig">Vehicle / Rover &amp; Turret Rig</span></div>
                   <div class="dropdown-divider"></div>
-                  <div class="dropdown-item" id="btn-bind-armature"><span>Auto-Rig / Bind Armature to Mesh</span></div>
+                  <div class="dropdown-item" id="btn-bind-armature"><span data-i18n="add.auto.rig.bind.armature.to.mesh">Auto-Rig / Bind Armature to Mesh</span></div>
                 </div>
               </div>
 
               <div class="dropdown-divider"></div>
               <div class="dropdown-item" id="btn-add-foliage-scatter">
-                <span>Foliage / GPU Scatter…</span>
+                <span data-i18n="add.foliage.gpu.scatter">Foliage / GPU Scatter…</span>
                 <span class="shortcut">Rust LOD</span>
               </div>
             </div>
@@ -488,7 +491,7 @@
             <button class="menu-btn">Help</button>
             <div class="menu-dropdown">
               <div class="dropdown-item" id="btn-help-shortcuts"><span>Keyboard Shortcuts</span></div>
-              <div class="dropdown-item" id="btn-help-preferences"><span>Preferences &amp; Habits…</span><span class="shortcut">Ctrl+,</span></div>
+              <div class="dropdown-item" id="btn-help-preferences"><span data-i18n="help.preferences">Preferences &amp; Habits…</span><span class="shortcut">Ctrl+,</span></div>
               <div class="dropdown-item" id="btn-help-ai"><span>Open AI 3D Copilot</span></div>
               <div class="dropdown-item" id="btn-help-ai-settings"><span>AI Copilot Model Settings</span></div>
               <div class="dropdown-divider"></div>
@@ -501,14 +504,14 @@
 
         <!-- Workspaces -->
         <div class="workspace-tabs" id="workspace-tabs">
-          <div class="workspace-tab" data-workspace="motion" title="Hunger Motion — Clean Video-to-3D Mocap Workspace (Unity / VRM / Vertical 9:16)">Motion</div>
-          <div class="workspace-tab active" data-workspace="layout">Layout</div>
-          <div class="workspace-tab" data-workspace="viewport" title="Second Screen: Full Viewport without Bottom Dock (Alt+Space / Ctrl+\)">Viewport (Full)</div>
-          <div class="workspace-tab" data-workspace="advanced" id="tab-workspace-advanced" title="Toggle Advanced 3D DCC Tools (Modeling, Sculpt, UV, Shader Nodes, Scripting, AI)">Advanced</div>
+          <button type="button" class="workspace-tab" data-workspace="motion" title="Hunger Motion — Clean Video-to-3D Mocap Workspace (Unity / VRM / Vertical 9:16)">Motion</button>
+          <button type="button" class="workspace-tab active" data-workspace="layout">Layout</button>
+          <button type="button" class="workspace-tab" data-workspace="viewport" title="Second Screen: Full Viewport without Bottom Dock (Alt+Space / Ctrl+\)">Viewport (Full)</button>
+          <button type="button" class="workspace-tab" data-workspace="advanced" id="tab-workspace-advanced" title="Toggle Advanced 3D DCC Tools (Modeling, Sculpt, UV, Shader Nodes, Scripting, AI)">Advanced</button>
           <div class="workspace-advanced-group" id="workspace-advanced-group">
-            <div class="workspace-tab" data-workspace="modeling">Modeling</div>
-            <div class="workspace-tab" data-workspace="scripting">Scripting (DSL)</div>
-            <div class="workspace-tab" data-workspace="ai">AI 3D Studio</div>
+            <button type="button" class="workspace-tab" data-workspace="modeling">Modeling</button>
+            <button type="button" class="workspace-tab" data-workspace="scripting">Scripting (DSL)</button>
+            <button type="button" class="workspace-tab" data-workspace="ai">AI 3D Studio</button>
           </div>
           <div class="workspace-custom-group" id="custom-workspace-tabs" style="display:inline-flex;align-items:center;gap:2px;"></div>
           <button type="button" class="workspace-add-btn" id="btn-save-custom-workspace" title="Save current layout as custom workspace">+</button>
@@ -523,9 +526,11 @@
         <div class="header-stat" title="Viewport frames per second during active rendering">FPS: <span class="header-stat-val" id="stat-fps">—</span></div>
         <div class="header-stat" title="Average interval between active viewport frames">Frame: <span class="header-stat-val" id="stat-ms">—</span></div>
         <button type="button" class="header-action-btn" id="btn-cmd-palette" data-i18n="shell.find" title="Command Palette &amp; Quick Search (Ctrl+K / Cmd+K)">Search <kbd style="opacity:0.75;font-size:10px;">Ctrl+K</kbd></button>
+        <button type="button" class="header-action-btn header-copilot-btn" id="btn-header-copilot" data-i18n="header.copilot" title="AI Copilot 3D (Ctrl+Space)">AI Copilot</button>
         <button type="button" class="header-action-btn" id="btn-open-preferences" data-i18n="shell.prefs" data-i18n-aria="shell.prefs" title="User Preferences, Theme, Keymap &amp; Layout (Ctrl+,)" aria-label="Preferences">Preferences</button>
         <button type="button" class="header-lang-toggle" id="btn-lang-toggle" data-lang="en" title="Switch Language (English / Vietnamese)" aria-label="Switch Language"><span data-lang-opt="en" class="active">EN</span><span class="lang-sep">/</span><span data-lang-opt="vi">VI</span></button>
         <button type="button" class="header-feedback-btn" id="btn-beta-feedback" title="Send Beta Feedback or Report a Bug">Feedback</button>
+        <button type="button" class="header-export-cta" id="btn-header-export" data-i18n="header.export" title="Export 3D Model (.glb / .fbx / .obj / .usdz)">Export</button>
       </div>
     </header>
 
@@ -801,6 +806,7 @@
             </div>
 
             <div class="viewport-header-right">
+              <button type="button" class="viewport-nav-btn shading-noshader-btn" id="btn-toggle-no-shader" data-i18n="viewport.noShader" aria-pressed="false" title="Blender Solid Clay — Disable PBR/Node shaders &amp; shadows in Viewport to reduce GPU load (keeps original materials intact)">No Shader</button>
               <!-- Shading Mode Pills -->
               <div class="shading-pill-group">
                 <button class="shading-pill-btn" id="shading-wire" data-mode="wireframe" title="Wireframe (Z to cycle)">
@@ -822,9 +828,9 @@
               </div>
 
               <!-- Viewport Shading Popover Panel (Blender 4.x Style) -->
-              <div class="blender-shading-popover" id="viewport-shading-popover">
+              <div class="blender-shading-popover" id="viewport-shading-popover" role="dialog" aria-labelledby="shading-title">
                 <div class="popover-header">
-                  <span data-i18n="shell.view">Viewport Shading</span>
+                  <span id="shading-title" data-i18n="shell.view">Viewport Shading</span>
                   <button class="popover-close-btn" id="btn-popover-close">✕</button>
                 </div>
 
@@ -850,6 +856,13 @@
                     <span style="font-size: 11px; color: var(--b-text-primary);" data-i18n="shell.orbit">Fast Orbit (Dynamic LOD / DPR)</span>
                     <label class="b-switch">
                       <input type="checkbox" id="check-fast-orbit" checked>
+                      <span class="b-slider"></span>
+                    </label>
+                  </div>
+                  <div class="popover-toggle-row" style="margin-top: 6px; justify-content: space-between;" title="Show Blender-style vertex, edge, face, and triangle counts in the viewport">
+                    <span style="font-size: 11px; color: var(--b-text-primary);" data-i18n="stats.overlayToggle">Viewport Statistics</span>
+                    <label class="b-switch">
+                      <input type="checkbox" id="check-viewport-stats" checked>
                       <span class="b-slider"></span>
                     </label>
                   </div>
@@ -1037,6 +1050,13 @@
             <div class="viewport-info-tag">
               <div><strong>Camera:</strong> <span id="vp-camera-name">User Perspective</span> <span id="viewport-local-view-badge" style="display:none; background:#e67e22; color:#fff; padding:1px 5px; border-radius:3px; font-size:10px; font-weight:700; margin-left:4px;">LOCAL VIEW (/)</span></div>
               <div id="vp-selection-info">No Selection</div>
+            </div>
+            <div class="viewport-stats-overlay tabular-nums" id="viewport-stats-overlay" aria-live="off">
+              <div class="vp-stat-row"><span data-i18n="stats.objects">Objects</span><strong id="vp-stat-objects">0/0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.verts">Vertices</span><strong id="vp-stat-verts">0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.edges">Edges</span><strong id="vp-stat-edges">0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.faces">Faces</span><strong id="vp-stat-faces">0</strong></div>
+              <div class="vp-stat-row"><span data-i18n="stats.tris">Triangles</span><strong id="vp-stat-tris">0</strong></div>
             </div>
             <button type="button" id="viewport-fullscreen-restore" class="viewport-fullscreen-restore-btn" title="Exit Pure Fullscreen (Ctrl+Alt+Space)">⤡ Exit Fullscreen (Ctrl+Alt+Space)</button>
           </div>
@@ -1365,8 +1385,13 @@
     <input type="file" id="file-input-dae" accept=".dae,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-blend" accept=".blend" style="display: none;">
     <!-- Responsive Drawer Toggle Pills (visible <= 1024px) -->
-    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" style="bottom: 12px; left: calc(50% + 4px);" aria-label="Toggle Inspector Sidebar">Inspector</button>
-    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" style="bottom: 12px; right: calc(50% + 4px);" aria-label="Toggle Bottom Dock">Dock Panels</button>
+    <button type="button" class="mobile-drawer-toggle mobile-tools-toggle" id="btn-mobile-tools" data-i18n="mobile.tools" aria-label="Toggle Tools">Tools</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-sidebar" aria-label="Toggle Inspector Sidebar">Inspector</button>
+    <button type="button" class="mobile-drawer-toggle" id="btn-drawer-dock" aria-label="Toggle Bottom Dock">Dock Panels</button>
+    <footer class="studio-status-bar" id="studio-status-bar" role="status" aria-live="off">
+      <div class="status-bar-hints" id="status-bar-hints">LMB Select · MMB Orbit · G/R/S Transform · Tab Edit</div>
+      <div class="status-bar-stats tabular-nums" id="status-bar-stats">Objects: 0/0 | Verts: 0 | Edges: 0 | Faces: 0 | Tris: 0</div>
+    </footer>
   </div>
 
   <!-- Main Application Script (ES Module) -->

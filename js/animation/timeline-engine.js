@@ -27,6 +27,26 @@ import {
 } from './nla-drivers.js';
 import { collectVRMRoots, updateVRMRuntime } from './vrm-runtime.js';
 
+// Three r187 PropertyMixer.apply compares its two alternating sample slots, not
+// the scene. NLA, keys or another clip may have written since the last sample.
+// Refresh only the previous comparison slot. Never rebind or replace the
+// original pose used for blending and detach. Keep the Three internals here.
+function syncClipBindings(mixer, live) {
+  const previous = 1 + mixer._accuIndex;
+  for (let i = 0, n = mixer.stats.bindings.inUse; i < n; i++) {
+    const { binding, buffer, valueSize } = mixer._bindings[i];
+    // toArray may include extra data (e.g. Euler order). Bound the copy so
+    // that a shorter track cannot overwrite the next slot.
+    binding.getValue(live, 0);
+    const offset = previous * valueSize;
+    for (let j = 0; j < valueSize && j < live.length; j++) buffer[offset + j] = live[j];
+  }
+}
+
+function clipMuted(action) {
+  return !action.enabled || action.weight === 0;
+}
+
 function cloneHandlesMap(handles) {
   if (!handles || typeof handles !== 'object') return undefined;
   const out = {};
@@ -164,6 +184,8 @@ export class TimelineEngine extends EventEmitter {
     // AnimationClip gắn trên vật thể (mocap, .glb import) — Play/seek của
     // timeline phát chúng bằng AnimationMixer, không cần keyframe thủ công.
     this.clips = new Map();
+    this._clipScratch = [];
+    this._hadClipLayers = false;
 
     // Turntable 360 mode
     this.turntable = {
@@ -848,7 +870,7 @@ export class TimelineEngine extends EventEmitter {
    * Deep-clone mọi keyframe/bone track/clip dưới `root` (gồm cả root) theo uuid.
    * Undo cần bản chụp này vì xoá object sẽ huỷ toàn bộ track của nó.
    * @param {THREE.Object3D} root
-   * @returns {Array<{uuid:string,name:string,keyframes:Array,boneTracks:Array,clip:Object|null}>}
+   * @returns {Array<{uuid:string,name:string,keyframes:Array,boneTracks:Array,clip:Object|null,clipLoop:boolean}>}
    */
   captureTracks(root) {
     if (!root) return [];
@@ -870,7 +892,8 @@ export class TimelineEngine extends EventEmitter {
         if (!rotationTrack.length && !positionTrack.length) continue;
         boneTracks.push({ boneName: bone.boneName, rotationTrack, positionTrack });
       }
-      const clip = this.clips.get(uuid)?.clip || null;
+      const attached = this.clips.get(uuid);
+      const clip = attached?.clip || null;
       const activeActionId = this.activeActionByObject.get(uuid) || null;
       const nlaList = this.nlaTracks.get(uuid);
       const nlaTracks = Array.isArray(nlaList) && nlaList.length > 0
@@ -891,7 +914,8 @@ export class TimelineEngine extends EventEmitter {
             }))
         : [];
       if (!keyframes.length && !boneTracks.length && !clip && !activeActionId && !nlaTracks.length && !drivers.length) continue;
-      entries.push({ uuid, name: track?.name || object.name, keyframes, fcurveMeta, boneTracks, clip, activeActionId, nlaTracks, drivers });
+      const clipLoop = attached?.action.loop !== THREE.LoopOnce;
+      entries.push({ uuid, name: track?.name || object.name, keyframes, fcurveMeta, boneTracks, clip, clipLoop, activeActionId, nlaTracks, drivers });
     }
     return entries;
   }
@@ -965,7 +989,7 @@ export class TimelineEngine extends EventEmitter {
       }
       if (entry.clip && !this.clips.has(object.uuid)) {
         try {
-          this.attachClip(object, entry.clip, { syncRange: false, evaluate });
+          this.attachClip(object, entry.clip, { syncRange: false, evaluate, loop: entry.clipLoop });
         } catch (err) {
           console.warn('[TimelineEngine] Could not re-attach clip after undo:', err);
         }
@@ -1143,7 +1167,7 @@ export class TimelineEngine extends EventEmitter {
    * đứng yên dù đã có clip.
    * @param {THREE.Object3D} object
    * @param {THREE.AnimationClip} clip
-   * @param {{ syncRange?: boolean, evaluate?: boolean }} [options] syncRange: nới endFrame cho đủ clip
+   * @param {{ syncRange?: boolean, evaluate?: boolean, loop?: boolean }} [options] syncRange: nới endFrame cho đủ clip
    * @returns {Object|null} entry trong this.clips
    */
   attachClip(object, clip, options = {}) {
@@ -1242,11 +1266,28 @@ export class TimelineEngine extends EventEmitter {
   _evaluateClips(frame) {
     if (this.clips.size === 0) return;
     const time = Math.max(0, (frame - this.startFrame) / this.fps);
+    // A lone clip has no competing timeline writes. Reconcile once more
+    // after a layer is removed (e.g. a driver that ran after the clip).
+    const layered = this.tracks.size > 0 || this.nlaTracks.size > 0 || this.clips.size > 1 ||
+      this.turntable.active || this.driverManager?.drivers.length > 0;
+    const reconcile = layered || this._hadClipLayers;
+    this._hadClipLayers = layered;
 
     for (const entry of this.clips.values()) {
-      const obj = entry.object;
-      if (!obj || !obj.parent) continue;
-      entry.mixer.setTime(time);
+      const { object: obj, mixer, action, duration } = entry;
+      if (!obj?.parent || clipMuted(action)) continue;
+      if (reconcile) syncClipBindings(mixer, this._clipScratch);
+      // LoopOnce pauses at the last pose. setTime() resets even paused
+      // actions to zero, so hold the endpoint until a seek goes back inside.
+      const held = action.loop === THREE.LoopOnce && action.clampWhenFinished &&
+        action.paused && action.time === duration;
+      if (action.paused && (!held || time * mixer.timeScale * action.timeScale >= duration)) {
+        mixer.update(0);
+      } else {
+        if (held) action.paused = false;
+        mixer.setTime(time);
+      }
+      if (reconcile) obj.updateWorldMatrix(true, true);
       if (obj.skeleton && typeof obj.skeleton.update === 'function') {
         obj.skeleton.update();
       }
@@ -1293,6 +1334,12 @@ export class TimelineEngine extends EventEmitter {
     this._isEvaluating = true;
 
     try {
+      // A muted mixer releases its pose back to the bind values. Do that
+      // before the lower layers run so it cannot erase their animation.
+      for (const { object, action, mixer } of this.clips.values()) {
+        if (object.parent && clipMuted(action)) mixer.update(0);
+      }
+
       // 0. Sync any active Action records & evaluate NLA Tracks & Strips bottom-to-top
       for (const objUuid of this.nlaTracks.keys()) {
         const nlaList = this.nlaTracks.get(objUuid);
@@ -1313,6 +1360,8 @@ export class TimelineEngine extends EventEmitter {
           this.defaultInterpolation
         );
         if (!nlaPose) continue;
+        const clip = this.clips.get(objUuid);
+        const deferWorld = clip && !clipMuted(clip.action);
 
         if (nlaPose.position) {
           if (Number.isFinite(nlaPose.position.x)) obj.position.x = nlaPose.position.x;
@@ -1354,20 +1403,23 @@ export class TimelineEngine extends EventEmitter {
               if (Number.isFinite(bPose.rotation.z)) bone.rotation.z = bPose.rotation.z;
               boneDirty = true;
             }
-            bone.updateMatrixWorld(true);
+            if (!deferWorld) bone.updateMatrixWorld(true);
           }
-          if (boneDirty) {
+          if (boneDirty && !deferWorld) {
             obj.skeleton?.update?.();
             obj.userData?.skeleton?.update?.();
           }
         }
-        obj.updateMatrixWorld(true);
+        if (!deferWorld) obj.updateMatrixWorld(true);
       }
 
       // 1. Evaluate all active keyframed object tracks on top of NLA
       for (const track of this.tracks.values()) {
         const obj = track.object;
         if (!obj || !obj.parent) continue; // Skip detached objects
+        // Publish world transforms and skinning once, after this root's clip.
+        const clip = this.clips.get(obj.uuid);
+        const deferWorld = clip && !clipMuted(clip.action);
 
         const meta = track.fcurveMeta || {};
         const makePt = (k, val, chKey) => {
@@ -1445,7 +1497,7 @@ export class TimelineEngine extends EventEmitter {
             if (sz !== null) obj.scale.z = sz;
           }
 
-          obj.updateMatrixWorld(true);
+          if (!deferWorld) obj.updateMatrixWorld(true);
         }
 
         // 1.b Evaluate Skeletal Bone Tracks (Bezier Euler when handles/extrap authored, else Quaternion SLERP)
@@ -1527,10 +1579,10 @@ export class TimelineEngine extends EventEmitter {
               }
             }
 
-            bone.updateMatrixWorld(true);
+            if (!deferWorld) bone.updateMatrixWorld(true);
           }
 
-          if (hasUpdatedBones) {
+          if (hasUpdatedBones && !deferWorld) {
             if (obj.skeleton && typeof obj.skeleton.update === 'function') {
               obj.skeleton.update();
             }

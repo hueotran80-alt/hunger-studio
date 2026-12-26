@@ -666,6 +666,8 @@ export class WorkspaceAreaManager {
     } else if (this.engine?.domElement) {
       try {
         viewHelper = new ViewHelper(activeCam, this.engine.domElement);
+        viewHelper.setLabels?.('X', 'Y', 'Z');
+        viewHelper.setLabelStyle?.('bold 26px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif', '#111111', 15);
         if (controls) viewHelper.center = controls.target;
       } catch (_) {
         viewHelper = null;

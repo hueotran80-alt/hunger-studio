@@ -1179,6 +1179,8 @@ export class Engine {
     if (!camera || !this.domElement) return null;
     try {
       const vh = new ViewHelper(camera, this.domElement);
+      vh.setLabels?.('X', 'Y', 'Z');
+      vh.setLabelStyle?.('bold 26px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif', '#111111', 15);
       if (controls) {
         vh.center = controls.target;
         controls.addEventListener('start', () => {

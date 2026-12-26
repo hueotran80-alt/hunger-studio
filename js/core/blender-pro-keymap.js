@@ -1,3 +1,4 @@
+import { showPanel, hidePanel } from '../ui/panel-host.js';
 /**
  * @file blender-pro-keymap.js
  * @description Blender Pro Keymap, Screen 2 (No-Bottom-Dock Workspace),
@@ -2007,17 +2008,17 @@ export class BlenderProTools {
       this._shortcutsModal = this._buildShortcutsModal();
       document.body.appendChild(this._shortcutsModal);
     }
-    this._shortcutsModal.removeAttribute('hidden');
+    showPanel(this._shortcutsModal, () => this.closeShortcutsHelp());
     const search = this._shortcutsModal.querySelector('#b-shortcuts-search');
     if (search) {
       search.value = '';
       this._filterShortcutsList('');
-      setTimeout(() => search.focus(), 30);
+      search.focus();
     }
   }
 
   closeShortcutsHelp() {
-    this._shortcutsModal?.setAttribute('hidden', '');
+    hidePanel(this._shortcutsModal);
   }
 
   _buildShortcutsModal() {

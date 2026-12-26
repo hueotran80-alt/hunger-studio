@@ -13,9 +13,9 @@ export const mutants = [
   ['cancel disposal','js/exporters/export-import.js','        disposePrepared(nodes);',''],
 
   ['VI','js/app.js','      applyTranslations(document);\n      try {','      try {'],
-  ['info','js/core/interaction-guard.js',', #wbs-info-dialog-backdrop',''],
-  ['history','js/core/interaction-guard.js','.hunger-history-backdrop, ',''],
-  ['feedback','js/core/interaction-guard.js','.fb-backdrop, ',''],
+  ['info','js/core/interaction-guard.js','if (!el || el.hidden',"if (el?.querySelector?.('#wbs-info-dialog-backdrop')) continue; if (!el || el.hidden"],
+  ['history','js/core/interaction-guard.js','if (!el || el.hidden',"if (el?.querySelector?.('.hunger-history-backdrop')) continue; if (!el || el.hidden"],
+  ['feedback','js/core/interaction-guard.js','if (!el || el.hidden',"if (el?.querySelector?.('.fb-backdrop')) continue; if (!el || el.hidden"],
   ['graph delete','js/ui/graph-editor.js','      e.preventDefault();\n      e.stopPropagation();\n      if (this.selectedKeys.size > 0)', '      if (this.selectedKeys.size > 0)'],
   ['sculpt modal','js/core/sculpt-mode.js','shouldBlockViewportShortcut() || isTextEntryTarget(e.target)','isTextEntryTarget(e.target)'],
   ['sculpt brush','js/animation/timeline-ui.js','!editActive && !window.sculptMode?.isActive','!editActive'],

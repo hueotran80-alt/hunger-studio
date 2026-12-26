@@ -4,50 +4,6 @@
    ========================================================================== */
 
 :root,
-html[data-theme="studio-graphite"] {
-  --surface-canvas: #181a1e;
-  --surface-0: #1d2025;
-  --surface-1: #23272e;
-  --surface-2: #2b3039;
-  --surface-3: #343a46;
-  --surface-input: #16181d;
-
-  --border-dark: #121418;
-  --border-base: #2d323c;
-  --border-strong: #3e4553;
-  --border-subtle: rgba(255, 255, 255, 0.08);
-
-  --text-primary: #eceff4;
-  --text-secondary: #a2abb9;
-  --text-muted: #96a0b0;
-  --text-dim: #8892a3;
-  --text-on-accent: #13100d;
-
-  --accent-primary: #d97706;
-  --accent-hover: #ea8a1a;
-  --accent-active: #b45309;
-  --accent-secondary: #3b82f6;
-
-  --semantic-ok: #10b981;
-  --semantic-warn: #f59e0b;
-  --semantic-danger: #ef4444;
-  --danger-action: #a42a25;
-  --semantic-info: #38bdf8;
-
-  --semantic-ok-bg: rgba(16, 185, 129, 0.14);
-  --semantic-ok-border: rgba(16, 185, 129, 0.36);
-  --semantic-warn-bg: rgba(245, 158, 11, 0.14);
-  --semantic-warn-border: rgba(245, 158, 11, 0.36);
-  --semantic-danger-bg: rgba(239, 68, 68, 0.14);
-  --semantic-danger-border: rgba(239, 68, 68, 0.36);
-  --semantic-info-bg: rgba(56, 189, 248, 0.12);
-  --semantic-info-border: rgba(56, 189, 248, 0.34);
-
-  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.48);
-  --shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.62);
-  --backdrop-scrim: rgba(10, 12, 16, 0.68);
-}
-
 html[data-theme="blender-classic"] {
   --surface-canvas: #181818;
   --surface-0: #202020;
@@ -71,6 +27,50 @@ html[data-theme="blender-classic"] {
   --accent-hover: #4069a6;
   --accent-active: #3a609c;
   --accent-secondary: #e28522;
+
+  --semantic-ok: #10b981;
+  --semantic-warn: #f59e0b;
+  --semantic-danger: #ef4444;
+  --danger-action: #a42a25;
+  --semantic-info: #38bdf8;
+
+  --semantic-ok-bg: rgba(16, 185, 129, 0.14);
+  --semantic-ok-border: rgba(16, 185, 129, 0.36);
+  --semantic-warn-bg: rgba(245, 158, 11, 0.14);
+  --semantic-warn-border: rgba(245, 158, 11, 0.36);
+  --semantic-danger-bg: rgba(239, 68, 68, 0.14);
+  --semantic-danger-border: rgba(239, 68, 68, 0.36);
+  --semantic-info-bg: rgba(56, 189, 248, 0.12);
+  --semantic-info-border: rgba(56, 189, 248, 0.34);
+
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.62);
+  --backdrop-scrim: rgba(10, 12, 16, 0.68);
+}
+
+html[data-theme="studio-graphite"] {
+  --surface-canvas: #181a1e;
+  --surface-0: #1d2025;
+  --surface-1: #23272e;
+  --surface-2: #2b3039;
+  --surface-3: #343a46;
+  --surface-input: #16181d;
+
+  --border-dark: #121418;
+  --border-base: #2d323c;
+  --border-strong: #3e4553;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+
+  --text-primary: #eceff4;
+  --text-secondary: #a2abb9;
+  --text-muted: #96a0b0;
+  --text-dim: #8892a3;
+  --text-on-accent: #13100d;
+
+  --accent-primary: #d97706;
+  --accent-hover: #ea8a1a;
+  --accent-active: #b45309;
+  --accent-secondary: #3b82f6;
 }
 
 html[data-theme="obsidian-high-contrast"] {
@@ -146,10 +146,17 @@ html[data-theme="daylight-studio"] {
   --backdrop-scrim: rgba(15, 23, 42, 0.42);
 }
 
-/* Fluid Density & Scale Variables */
+/* Fluid Density, Radii & Scale Variables */
 :root {
-  --b-font-main: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --b-font-main: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --b-font-mono: "JetBrains Mono", Consolas, "Courier New", monospace;
+  --radius-widget: 3px;
+  --radius-popover: 4px;
+  --radius-dialog: 6px;
+  --studio-status-h: 22px;
+  --studio-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --studio-safe-left: env(safe-area-inset-left, 0px);
+  --studio-safe-right: env(safe-area-inset-right, 0px);
   --z-dock: 100;
   --z-mobile-drawer: 890;
   --z-copilot: 940;

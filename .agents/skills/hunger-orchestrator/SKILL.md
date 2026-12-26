@@ -1,45 +1,48 @@
 ---
 name: hunger-orchestrator
-description: End-to-end orchestration for building, texturing, lighting, optimizing, and exporting commercial 3D assets and hollow walkable scenes 100% natively inside Hunger 3D Studio (studio.* DSL, Copilot Worker, or Remote MCP).
+description: Plan Hunger 3D Studio work across modeling, scenes, animation edits, lighting and delivery. Select specialists by the requested change and preserve existing assets.
 ---
 
 # Hunger 3D Orchestrator
 
-Master orchestration workflow for any multi-phase 3D modeling, architectural visualization, industrial/product design, rigged character scene, or reference-locked asset production inside **Hunger 3D Studio** (100% web-native Three.js + Rust WASM + WebGL/WebGPU studio).
+Start with the deliverable and the smallest change that can achieve it. Read the [Vietnamese production guide](../../../docs/track4/3D_WORKFLOW.md) for routing examples, Copilot commands and concrete acceptance checks. Keep the project profile outside shared skills and engine code.
 
 ## 1. Execution Environment & Capability Preflight
 Before writing or running geometry code, identify the active execution target and respect its exact boundary:
 
 | Target | Entry Point | Capabilities & Hard Limits |
 | :--- | :--- | :--- |
-| **Browser Main DSL** | `window.studio.*` (in-browser script/console host) | Full `studio.*` CAD, procedural PBR, `createSignTexture` (DOM canvas), `exportModel`, `renderVideo`, `Modifiers`, `simulationManager`, `SceneManager` Undo/Redo. |
+| **Browser Main DSL** | `window.studio.*` (in-browser script/console host) | Probe for `studio.*` CAD, procedural PBR, `createSignTexture` (DOM canvas), `exportModel`, `renderVideo`, `Modifiers`, `simulationManager`, `SceneManager` Undo/Redo. |
 | **Copilot Worker** | `js/ai/copilot-exec-worker.js` via `CopilotRuntime` | Isolated CSP Worker (`connect-src 'none'`, `worker-src 'none'`), mirrored `THREE` + `studio.*` CAD/Instancing/Budget + allowlisted LIVE commands (`LIVE_COMMAND_META`). **No DOM (`createSignTexture`), no `fetch`, no storage.** |
-| **Agent Exec Worker** | `agent.exec()` / Remote MCP `studio_execute_dsl` & `studio_agent_call` | Isolated CSP Worker (`caps.features.execStudioMethods`) with `ALLOWED_NEW_NODE_TYPES` allowlist (`E_UNSUPPORTED` on unsupported `studio.*` methods or main-thread globals), UUID-keyed queued host commands (`applyProceduralPBR`, `boolean`, `exportModel`), early monotonic deadline. |
+| **Agent Exec Worker** | `agent.exec()` / Remote MCP `studio_execute_dsl` | Isolated CSP Worker (`caps.features.execStudioMethods`) with `ALLOWED_NEW_NODE_TYPES` allowlist (`E_UNSUPPORTED` on unsupported `studio.*` methods or main-thread globals), UUID-keyed queued host commands (`applyProceduralPBR`, `boolean`, `exportModel`), early monotonic deadline. |
+| **Structured Agent API** | `studio_agent_call` and domain MCP tools | Inspect live schemas, tool permissions and target IDs. Only `exec` enters the Agent Exec Worker. |
 | **Headless QA / CLI** | `bash tests/run_all.sh`, headless Chromium CDP, headless Blender/Godot | Always prefer headless/CLI execution for verification, builds, and DCC import checks; never launch desktop GUI tools unless explicitly requested. |
 
 ### Mandatory Preflight Rules
-1. Confirm target budget tier (`mobile`, `product`, or `architecture`) before modeling.
+1. Choose a delivery tier (`mobile`, `product`, or `architecture`) for the target device. The desktop HUD starts at `studio`, whereas `diag.budget()` defaults to `architecture`. Compare the same tier and roots. In the browser use `studio.inspectSceneBudget(root, {tier: 'studio'})` for a desktop subtree. Check the exposed schema before requesting a tier remotely.
 2. Verify all required external `.glb` or texture URLs exist and pass provenance/size checks before scene mutation.
 3. If a required capability or asset is unavailable, fail explicitly (`E_UNSUPPORTED`, `E_ASSET`, `E_PERMISSION`, `E_TX_CONFLICT`, `E_TIMEOUT`, `E_BUSY`) — **never** fabricate success or swallow required-asset errors in empty `catch (_) {}` blocks.
 4. Keep Antigravity skills (`.agents/skills/hunger-*`) synchronized with the in-app Copilot skill engine (`js/ai/copilot-skills.js`) whenever new `studio.*` capabilities ship.
 
-## 2. Six-Phase Production Pipeline (Strict Order)
-Delegate each phase to its dedicated specialist Hunger skill and verify exit criteria before advancing:
+## 2. Choose the entry point
 
-1. **Phase 1 — Contract & Proportions (`hunger-project-contract`)**
-   - Output a deterministic JSON contract (`units: "meters"`, `upAxis: "Y"`, `seed`, `budgetTier`, `dimensions`, `parts`, `materials`, `externalAssets`, `shotMatrix`).
-   - Measure W:H, D:H, bay/tier counts, and hollow cavity clearances directly from reference views when supplied.
-2. **Phase 2 — Parametric Modeling & Instancing (`hunger-parametric-cad`)**
-   - Author watertight CAD geometry (`addExtrude`, `addSweep`, `addLathe`, `addLoft`, `addSurfaceGrid`, `boolean`, `sampleCurve3D`, `scatterOnCurve`, `mergeMeshes`, `addInstancedMesh`) rather than stacking raw cubes.
-   - Consolidate static parts by material (`mergeMeshes({ removeSources: true, vertexAO: true })`) and instance repeated assemblies (`addInstancedMesh` / `scatterOnCurve`).
-3. **Phase 3 — Procedural PBR, UVs & Look-Dev (`hunger-surface-pbr`)**
-   - Share canonical materials; apply physical-scale `boxProjectUV`; run async `await studio.applyProceduralPBR(...)` using the 13 Worker patterns; verify `vertexColors` parity and `TextureLeaseRegistry` safety.
-4. **Phase 4 — Characters, Rigging & Motion (`hunger-character-mocap`)** *(when scene includes actors/characters)*
-   - Load CC0 rigs or external rigged GLBs, normalize height via `Box3`, never rename bound bones, verify live bone transform delta and clip track integrity.
-5. **Phase 5 — Lighting, Shadows & Camera Calibration (`hunger-camera-look`)**
-   - Mark horizon planes (`> 100 m`) `castShadow: false`, fit 4K sun frustum (`setupSunLight`), add non-shadow interior fill lights for hollow volumes, set AgX quality (`setRenderQuality`), and preserve user camera control.
-6. **Phase 6 — Budget, Multi-Zoom QA & Delivery (`hunger-runtime-budget-agent` + `hunger-multizoom-qa-delivery`)**
-   - Run `studio.inspectSceneBudget(root, { tier })`, capture the 5-shot multi-zoom matrix, compare side-by-side against references, export optimized `.glb` (JPEG color + lossless PNG data maps), verify GLB re-import, and run the full automated gate.
+Inspect the scene tree, selected root, scale, existing tracks, shared data and output format. Record what must stay fixed. Use one primary specialist per pass. Add one supporting specialist for a real dependency. Reuse the approved measurements and previous checks between passes.
+
+| Request | First pass | Advance when |
+|---|---|---|
+| Inspect or plan | Read scene and capability information. Use [budget and diagnostics](../hunger-runtime-budget-agent/SKILL.md) for concrete faults. | The cause, evidence and uncertain areas are clear. End here for read-only work. |
+| Edit animation on an existing asset | Start at [timeline](../hunger-timeline-nla/SKILL.md). Inspect the actual motion source and neighboring frames before changing keys. | The intended property changes after a seek and playback. Preserve other channels and the original clip. |
+| Edit an existing surface, shape or shot | Use the relevant row below. Snapshot the same view and time before editing. | The change is local and the baseline still matches outside the target. |
+| Build from a brief or reference | Start with [project contract](../hunger-project-contract/SKILL.md). Include the moving parts, target camera, contact constraints, frame rate and delivery tier when applicable. | The main proportions, negative spaces and intended motion read in a low-cost preview. |
+
+### Route by dependency
+
+1. **Layout and geometry.** Establish scale, pivots, parenting, clearances and camera blocking first. Use [parametric CAD](../hunger-parametric-cad/SKILL.md) for measured forms and repeatable modules, [mesh edits](../hunger-edit-modifiers/SKILL.md) for topology or a modifier stack, and [sculpt](../hunger-sculpt-polypaint/SKILL.md) for organic shapes. Keep articulated pieces separate. Instance repeated static geometry with shared materials. Merge only after checking selection, bindings and export needs.
+2. **Animation blocking.** Test extreme poses and camera visibility before detailed surfaces. Use [rigging](../hunger-character-mocap/SKILL.md) for deformation, IK and retargeting, [timing](../hunger-timeline-nla/SKILL.md) for keys, NLA, drivers and loops, or [physics](../hunger-physics-rapier/SKILL.md) for collision-driven motion. Verify baked motion with live simulation stopped. Skip this pass for stills without moving parts.
+3. **Surfaces and shots.** Once topology is stable, use [PBR and UV](../hunger-surface-pbr/SKILL.md), [texture layers](../hunger-paint-bake/SKILL.md) for maps, or [shader graph](../hunger-shader-graph/SKILL.md) for node logic. Use [camera and lighting](../hunger-camera-look/SKILL.md) to check silhouettes, exposure and continuity on the delivery renderer. Return to the affected pass if a check fails.
+4. **Verification.** Compare the same views and times. Recheck [scene cost](../hunger-runtime-budget-agent/SKILL.md) after expensive changes. For requested deliverables use [multi-view QA and delivery](../hunger-multizoom-qa-delivery/SKILL.md), reopen the actual output and report any limitations. Do not create additional exports or publish by default.
+
+For each handoff record the target path and current ID, revision, changed properties, preserved data, tested views or frames, remaining uncertainty and next action. Resolve IDs again after reload.
 
 ## 3. Zero-Hardcode & Commercial Architecture Rules
 - **0% Project Hardcoding:** Engine modules (`js/`, `index.html`, `dist/`) and the shared `.agents/skills/hunger-*` skills must remain 100% domain-agnostic and reusable across any architecture, product, mechanical, vehicle, or character domain.
@@ -50,6 +53,4 @@ Delegate each phase to its dedicated specialist Hunger skill and verify exit cri
 
 `studio_list_agent_tools`, `studio_agent_call`, `studio_get_scene`, `studio_select_object`, `studio_clear_scene`, `studio_preferences`, `studio_community_list`. Check the live schema before use.
 
-Start with the contract and one relevant specialist. Load a second workflow for cross-domain work and consult linked references only for the requested technique. The Copilot uses compact cards and injects at most three by default. Never expose project governance as a user action. `studio_generate_3d` remains disabled.
-
-Route shape work to [sculpt](../hunger-sculpt-polypaint/SKILL.md) or [mesh edits](../hunger-edit-modifiers/SKILL.md), map work to [texture layers](../hunger-paint-bake/SKILL.md) or [shading](../hunger-shader-graph/SKILL.md), and motion to [timing](../hunger-timeline-nla/SKILL.md) or [physics](../hunger-physics-rapier/SKILL.md). Confirm destructive operations separately. See [host parity](references/api-parity.md).
+Host workflows use SKILL.md files. In-app Copilot uses [compact cards](../../../js/ai/copilot-skill-cards.js), up to three by default. Local Only uses a separate read-only prompt without cards. Preserve room for image and scene cues. Split broad prompts into separate passes. Never expose project governance as a user action. `studio_generate_3d` remains disabled. Confirm destructive operations according to the active host. See [host parity](references/api-parity.md).

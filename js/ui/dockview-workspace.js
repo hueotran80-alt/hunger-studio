@@ -138,6 +138,7 @@ export class DockviewWorkspaceHost {
       theme: STUDIO_DOCKVIEW_THEME,
       defaultRenderer: 'always',
       defaultTabComponent: 'studio',
+      disableDnd: true,
       floatingGroupBounds: 'boundedWithinViewport',
       floatingGroupDragHandle: 'tabbar',
       ...createDockviewChrome(this),
@@ -165,7 +166,12 @@ export class DockviewWorkspaceHost {
     } finally {
       this._suppressEvents = false;
     }
+    const blockViewportMerge = (e) => {
+      if (e.group?.panels?.some((p) => p.id === 'viewport') && (e.position === 'center' || e.kind === 'tab' || e.kind === 'header_space')) e.preventDefault();
+    };
     this._disposables.push(
+      api.onWillShowOverlay(blockViewportMerge),
+      api.onWillDrop(blockViewportMerge),
       api.onDidLayoutChange(() => this._onLayoutChanged()),
       api.onDidMovePanel(() => this._syncViewportGroupHeader()),
       api.onDidAddPanel(() => this._syncViewportGroupHeader()),
@@ -201,8 +207,13 @@ export class DockviewWorkspaceHost {
   }
   _syncViewportGroupHeader() {
     const vp = this.api?.getPanel('viewport');
-    if (!vp?.group) return;
-    vp.group.header.hidden = vp.group.panels.length === 1 && vp.group.panels[0].id === 'viewport';
+    if (vp?.group) {
+      vp.group.header.hidden = vp.group.panels.length === 1 && vp.group.panels[0].id === 'viewport';
+    }
+    const bd = this.api?.getPanel('bottom-dock');
+    if (bd?.group) {
+      bd.group.header.hidden = bd.group.api.location.type !== 'floating' && bd.group.panels.length === 1 && bd.group.panels[0].id === 'bottom-dock';
+    }
   }
   _onLayoutChanged() {
     if (this._suppressEvents || !this.isActive) return;

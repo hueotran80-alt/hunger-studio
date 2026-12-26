@@ -240,10 +240,12 @@ try {
     };
     const drop=document.getElementById('viewport-drop-overlay');
     if(!drop || drop.getClientRects().length)throw Error('Inactive drop overlay has a layout box');
-    drop.parentElement.dispatchEvent(new DragEvent('dragenter',{bubbles:true,cancelable:true}));
+    const fileDt=new DataTransfer();
+    fileDt.items.add(new File([''], 'probe.glb', {type:'model/gltf-binary'}));
+    drop.parentElement.dispatchEvent(new DragEvent('dragenter',{bubbles:true,cancelable:true,dataTransfer:fileDt}));
     if(!drop.getClientRects().length || getComputedStyle(drop).pointerEvents!=='none')
       throw Error('Drop overlay must appear without stealing the drop');
-    drop.parentElement.dispatchEvent(new DragEvent('dragleave',{bubbles:true,cancelable:true}));
+    drop.parentElement.dispatchEvent(new DragEvent('dragleave',{bubbles:true,cancelable:true,dataTransfer:fileDt}));
     if(drop.getClientRects().length)throw Error('Drop overlay remained visible');
     if(loaded('scene-abi-adapter'))throw Error('Scene packer started before bake');
     const {data:meshes}=await agent.scene.find({type:'Mesh'});

@@ -65,7 +65,7 @@ function Frame({id,title,close,children}:{id:string;title:string;close:Close;chi
         const r=e.currentTarget.getBoundingClientRect();
         if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close();
       }}>
-      <header><h2 id={id+'-title'}>{title}</h2><button aria-label="Close" onClick={close} className="studio-x">×</button></header>
+      <header><h2 id={id+'-title'}>{title}</h2><button aria-label={document.documentElement.lang === 'vi' ? 'Đóng' : 'Close'} onClick={close} className="studio-x">×</button></header>
       {children}
     </dialog>
   </FocusScope>
@@ -210,3 +210,5 @@ function Palette({p,close}:{p:PaletteProps;close:Close}){
 }
 export function palette(p:PaletteProps,dismiss:Close){return mount(close=><Palette p={p} close={close}/>,dismiss)}
 export { mountInspectorDataIsland } from './inspector-island';
+
+export { mountPanel, mountDiscard } from './panel-host';

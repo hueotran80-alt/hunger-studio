@@ -262,7 +262,7 @@ export function keyEventToCombo(event) {
 export function createDefaultPreferences() {
   return {
     schemaVersion: WORKSPACE_SCHEMA_VERSION,
-    theme: 'studio-graphite',
+    theme: 'blender-classic',
     uiScale: 1.0,
     density: 'comfortable',
     navigationPreset: 'blender-pro',

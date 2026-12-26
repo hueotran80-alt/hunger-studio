@@ -66,6 +66,12 @@ try{
   await ev("window.trigger=q('#btn-open-preferences');trigger.focus();trigger.click();true");
   assert.ok(await until("q('#hunger-preferences-modal')"),'preferences');
   await wait(450);
+  const checkTopLayer = async selector => check('top layer '+selector,`(() => {
+    const d=q('${selector}');
+    const r=d.getBoundingClientRect();
+    return d.matches(':modal') && d.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  })()`);
+  await checkTopLayer('#hunger-preferences-modal');
   await preferences({ev,click,check});
   for(const theme of ['studio-graphite','daylight-studio','blender-classic','obsidian-high-contrast']){
     await click('[data-theme-id="'+theme+'"]');
@@ -99,6 +105,7 @@ try{
   await check('dismiss', "!q('.studio-sheet') && !document.body.style.pointerEvents");
   await click('#btn-cmd-palette');
   assert.ok(await until("q('#hunger-command-palette')"));
+  await checkTopLayer('#hunger-command-palette');
   await check('search focus',"document.activeElement.type==='search'");
   await b.call('Input.insertText',{text:'theme'});
   assert.ok(await until("q('[data-cmd-id^=\"cmd.theme\"]')"));

@@ -399,6 +399,14 @@ export class ShadingPopoverUI {
     // Apply matcap
     this.matcapStudio.toggleMatCapMode(true, styleId);
     this._updateActiveMatCapUI(styleId);
+    this._syncNoShaderButton?.(styleId === 'blender-solid' && Boolean(this.app?.noShaderModeActive));
+  }
+
+  _syncNoShaderButton(active) {
+    const btn = typeof document !== 'undefined' ? document.getElementById('btn-toggle-no-shader') : null;
+    if (!btn) return;
+    btn.classList.toggle('active', Boolean(active));
+    btn.setAttribute('aria-pressed', String(Boolean(active)));
   }
 
   /**
@@ -407,6 +415,9 @@ export class ShadingPopoverUI {
    */
   setLightingType(type) {
     this.currentLightingType = type;
+    if (type !== 'matcap' && this.app?.noShaderModeActive) {
+      this.app.toggleNoShaderMode(false, { restoreOnly: true });
+    }
     const matcapSection = document.getElementById('section-matcap-palette');
 
     if (type === 'matcap') {
@@ -425,6 +436,7 @@ export class ShadingPopoverUI {
       this.matcapStudio?.toggleMatCapMode(false);
       this.app?._setMeshFlatLighting?.(true);
     }
+    this._syncNoShaderButton?.(type === 'matcap' && Boolean(this.app?.noShaderModeActive));
   }
 
   /**
@@ -498,6 +510,10 @@ export class ShadingPopoverUI {
     if (this.popoverEl) {
       // Keep the original controls and listeners, outside the header stacking context.
       if (this.popoverEl.parentElement !== document.body) document.body.append(this.popoverEl);
+      if (this.popoverEl.showPopover) {
+        this.popoverEl.popover = 'manual';
+        if (!this.popoverEl.matches(':popover-open')) this.popoverEl.showPopover();
+      }
       this.popoverEl.classList.add('visible');
       this.popoverEl.style.display = 'block';
       const place = () => {
@@ -522,6 +538,7 @@ export class ShadingPopoverUI {
     if(this._place)window.removeEventListener('resize',this._place);
     this.isOpen = false;
     if (this.popoverEl) {
+      if (this.popoverEl.hidePopover && this.popoverEl.matches(':popover-open')) this.popoverEl.hidePopover();
       this.popoverEl.classList.remove('visible');
       this.popoverEl.style.display = 'none';
     }

@@ -28,7 +28,7 @@ export const extraMutants=[
     const [a,b]=await Promise.all([app._ensureVideoRenderManager(),app._ensureVideoRenderManager()]);
     return !!a && a===b;
   }],
-  ['feedback focus','js/ui/feedback-dialog.js','outline: 2px solid var(--accent-primary);','outline: none;',async()=>{
+  ['feedback focus','css/feedback-dialog.css','outline: 2px solid var(--accent-primary);','outline: none;',async()=>{
     const feedback=await app._ensureFeedbackDialog();
     feedback.open();
     const message=document.querySelector('#fb-message');

@@ -196,6 +196,14 @@ async function safety() {
     } finally {ui.videoElement=old; timelineEngine.seek(24)}
   })()`);
   await check('graph fixture',"document.activeElement===q('#graph-editor') && points()===1 && graphEditor.selectedKeys.size===1");
+  await check('graph modifiers', `(() => {
+    for (const extra of [{ctrlKey:true},{metaKey:true},{altKey:true},{isComposing:true},{keyCode:229},{cancel:true}]) {
+      const ev = new KeyboardEvent('keydown', {key:'x', bubbles:true, cancelable:true, ...extra});
+      if (extra.cancel) ev.preventDefault();
+      q('#graph-editor').dispatchEvent(ev);
+    }
+    return !!obj.parent && points()===1 && graphEditor.selectedKeys.size===1 && sm.undoStack.length===h0;
+  })()`);
   await ev("window.graphLeak=false;window.addEventListener('keydown',e=>{if(e.key==='Delete'&&e.target.closest('#graph-editor'))window.graphLeak=true});true");
   await key('Delete');
   await check('graph delete','!graphLeak && points()===0 && !!obj.parent && sm.undoStack.length===h0+1');

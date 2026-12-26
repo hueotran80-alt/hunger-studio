@@ -26,60 +26,6 @@ const TOOL_BUTTONS = [
   { id: 'callout', key: '5', label: '① Ghim số', title: 'Ghim số thứ tự + nhãn ngắn (5)' },
 ];
 
-function injectAnnotationStyles() {
-  if (typeof document === 'undefined' || document.getElementById('wbs-annotation-styles')) return;
-  const style = document.createElement('style');
-  style.id = 'wbs-annotation-styles';
-  style.textContent = `
-    dialog.wbs-annotation-dialog {
-      margin: auto; padding: 0; border: 1px solid #3b424d; border-radius: 10px;
-      background: #171a1f; color: #e5e7eb; width: min(92vw, 960px); height: min(88vh, 700px);
-      max-width: 96vw; max-height: 92vh; overflow: hidden; box-shadow: 0 24px 64px rgba(0,0,0,0.68);
-      font-family: system-ui, -apple-system, sans-serif;
-    }
-    dialog.wbs-annotation-dialog[open] { display: flex; flex-direction: column; }
-    dialog.wbs-annotation-dialog::backdrop { background: rgba(7, 10, 14, 0.72); backdrop-filter: blur(2px); }
-    .wbs-ann-head, .wbs-ann-foot {
-      display: flex; align-items: center; gap: 6px; padding: 8px 12px; flex-wrap: wrap;
-      background: #1f242b; border-bottom: 1px solid #2f3640; font-size: 12px; flex-shrink: 0;
-    }
-    .wbs-ann-foot { border-bottom: none; border-top: 1px solid #2f3640; justify-content: space-between; }
-    .wbs-ann-group { display: inline-flex; align-items: center; gap: 4px; }
-    .wbs-ann-sep { width: 1px; height: 18px; background: #374151; margin: 0 3px; }
-    .wbs-ann-btn {
-      background: #2a3038; color: #e5e7eb; border: 1px solid #3f4752; border-radius: 5px;
-      padding: 4px 8px; font-size: 11.5px; cursor: pointer; min-height: 26px; white-space: nowrap;
-    }
-    .wbs-ann-btn:hover:not(:disabled) { background: #37404c; border-color: #f59e0b; color: #fff; }
-    .wbs-ann-btn.active { background: rgba(245,158,11,0.24); border-color: #f59e0b; color: #fde68a; font-weight: 600; }
-    .wbs-ann-btn.primary { background: #059669; border-color: #10b981; color: #fff; font-weight: 600; }
-    .wbs-ann-btn.primary:hover:not(:disabled) { background: #10b981; }
-    .wbs-ann-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .wbs-ann-swatch {
-      width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0;
-    }
-    .wbs-ann-swatch.active { border-color: #fff; box-shadow: 0 0 0 1px #0f172a; }
-    .wbs-ann-stage {
-      position: relative; flex: 1 1 auto; min-height: 220px; background: #0f1216;
-      display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none;
-    }
-    .wbs-ann-canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
-    .wbs-ann-callout-bar {
-      position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
-      display: flex; align-items: center; gap: 6px; padding: 6px 10px;
-      background: rgba(20, 24, 31, 0.96); border: 1px solid #f59e0b; border-radius: 8px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.55); z-index: 4;
-    }
-    .wbs-ann-callout-bar[hidden] { display: none !important; }
-    .wbs-ann-callout-input {
-      width: 210px; background: #111418; color: #f8fafc; border: 1px solid #475569;
-      border-radius: 4px; padding: 4px 8px; font-size: 12px;
-    }
-    .wbs-ann-hint { color: #94a3b8; font-size: 11px; }
-    .wbs-ann-error { color: #fca5a5; font-size: 11px; }
-  `;
-  document.head.appendChild(style);
-}
 
 export function openAnnotationOverlay({
   item,
@@ -95,7 +41,6 @@ export function openAnnotationOverlay({
   onCancel = null,
 } = {}) {
   if (typeof document === 'undefined' || !item) return null;
-  injectAnnotationStyles();
 
   const srcUrl = originalDataUrl || item.dataUrl;
   const prevFocused = returnFocusEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);

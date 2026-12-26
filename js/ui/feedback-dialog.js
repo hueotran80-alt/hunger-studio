@@ -1,4 +1,4 @@
-import {keepTabInside} from './shell-focus.js';
+import { showPanel, hidePanel } from './panel-host.js';
 /**
  * File: js/ui/feedback-dialog.js
  * Lightweight, lazy-loaded Beta Feedback & Bug Report modal for Hunger Motion / Studio.
@@ -9,152 +9,7 @@ import { telemetry } from '../core/telemetry.js';
 import { TELEMETRY_RELEASE } from '../core/version.js';
 import { t, applyTranslations, onLangChange } from '../core/i18n.js';
 
-const STYLE_ID = 'hunger-feedback-dialog-style';
 
-function injectStyles() {
-  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
-  const style = document.createElement('style');
-  style.id = STYLE_ID;
-  style.textContent = `
-    .fb-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: var(--z-modal, 100065);
-      background: rgba(10, 12, 16, 0.72);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-    }
-    .fb-backdrop[hidden] { display: none; }
-    .fb-card {
-      width: min(460px, 100%);
-      background: var(--surface-1);
-      color: var(--text-primary);
-      border: 1px solid var(--border-strong);
-      border-radius: 10px;
-      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
-      font-family: inherit;
-      font-size: 13px;
-      overflow: hidden;
-    }
-    .fb-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--border-strong);
-      background: var(--surface-0);
-    }
-    .fb-title {
-      margin: 0;
-      font-size: 14px;
-      font-weight: 600;
-    }
-    .fb-close {
-      background: transparent;
-      border: 0;
-      color: var(--text-secondary);
-      font-size: 18px;
-      line-height: 1;
-      cursor: pointer;
-      padding: 2px 6px;
-      border-radius: 4px;
-    }
-    .fb-close:hover { background: var(--surface-3); color: var(--text-primary); }
-    .fb-body {
-      padding: 14px 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .fb-label {
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-      font-size: 12px;
-      color: var(--text-secondary);
-    }
-    .fb-select, .fb-textarea {
-      background: var(--surface-input);
-      color: var(--text-primary);
-      border: 1px solid var(--border-strong);
-      border-radius: 6px;
-      padding: 8px 10px;
-      font: inherit;
-      width: 100%;
-      box-sizing: border-box;
-    }
-    .fb-textarea {
-      min-height: 104px;
-      resize: vertical;
-      line-height: 1.45;
-    }
-    .fb-select:focus, .fb-textarea:focus {
-      outline: 2px solid var(--accent-primary);
-      outline-offset: 2px;
-    }
-    .fb-rating-row {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .fb-rate-btn {
-      width: 30px;
-      height: 28px;
-      border-radius: 5px;
-      border: 1px solid var(--border-strong);
-      background: var(--surface-input);
-      color: var(--text-secondary);
-      cursor: pointer;
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .fb-rate-btn[aria-pressed="true"] {
-      background: var(--accent-primary);
-      border-color: var(--border-strong);
-      color: var(--text-on-accent);
-    }
-    .fb-meta {
-      font-size: 11px;
-      color: var(--text-secondary);
-      line-height: 1.4;
-    }
-    .fb-status {
-      font-size: 12px;
-      min-height: 16px;
-    }
-    .fb-status.ok { color: var(--semantic-ok); }
-    .fb-status.err { color: var(--semantic-danger); }
-    .fb-foot {
-      display: flex;
-      justify-content: flex-end;
-      gap: 8px;
-      padding: 10px 16px 14px;
-      border-top: 1px solid var(--border-strong);
-      background: var(--surface-0);
-    }
-    .fb-btn {
-      padding: 7px 14px;
-      border-radius: 6px;
-      border: 1px solid var(--border-strong);
-      background: var(--surface-2);
-      color: var(--text-primary);
-      cursor: pointer;
-      font-size: 12px;
-      font-weight: 500;
-    }
-    .fb-btn:hover { background: var(--surface-3); }
-    .fb-btn.primary {
-      background: var(--accent-primary);
-      border-color: var(--border-strong);
-      color: var(--text-on-accent);
-    }
-    .fb-btn.primary:hover { background: var(--accent-hover); }
-    .fb-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-  `;
-  document.head.appendChild(style);
-}
 
 export class FeedbackDialog {
   constructor(app) {
@@ -166,9 +21,7 @@ export class FeedbackDialog {
   }
 
   _build() {
-    injectStyles();
     const backdrop = document.createElement('div');
-    keepTabInside(backdrop);
     backdrop.className = 'fb-backdrop';
     backdrop.id = 'hunger-feedback-backdrop';
     backdrop.hidden = true;
@@ -240,10 +93,6 @@ export class FeedbackDialog {
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) close();
     });
-    this._onKeyDown = (e) => {
-      if (!backdrop.hidden && e.key === 'Escape') close();
-    };
-    document.addEventListener('keydown', this._onKeyDown);
 
     for (const btn of this._els.ratingButtons) {
       btn.addEventListener('click', () => {
@@ -284,15 +133,12 @@ export class FeedbackDialog {
       `workspace=${ctx.workspace}${ctx.templateId ? `, template=${ctx.templateId}` : ''}, release=${ctx.release}. ${t('fb.contextNote')}`;
     this._els.status.textContent = '';
     this._els.status.className = 'fb-status';
-    if (this._els.backdrop.hidden) this._previousFocus = document.activeElement;
-    this._els.backdrop.hidden = false;
+    showPanel(this._els.backdrop, () => this.close(), 'feedback');
     this._els.message.focus();
   }
 
   close() {
-    if (this._els?.backdrop) this._els.backdrop.hidden = true;
-    if (this._previousFocus?.isConnected) this._previousFocus.focus({ preventScroll: true });
-    this._previousFocus = null;
+    hidePanel(this._els?.backdrop);
   }
 
   async _submit() {
