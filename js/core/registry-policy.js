@@ -146,8 +146,22 @@ export function validateToolArgs(tool, args) {
   }
 }
 
+// Issued only after a host decision. A cloned or replayed value never authorizes a write.
+const addonApprovals = new WeakSet();
+export function consumeAddonApproval(proof, toolId) {
+  return proof?.id === toolId && addonApprovals.delete(proof);
+}
+
 export async function enforceDestructivePolicy(tool, args, ctx) {
   if (!tool.destructive && !tool.requireConfirm) return;
+  if (ctx?.caller === 'addon') {
+    if (ctx.allowDestructive && await ctx.confirmFn?.(tool) === true && !ctx.signal?.aborted) {
+      const proof = Object.freeze({ id: tool.id });
+      addonApprovals.add(proof);
+      return proof;
+    }
+    throw createRegistryError('E_CONFIRM_REQUIRED', 'The user did not approve this action.', '', tool.id);
+  }
   const optConfirm = Array.isArray(args) && args.some((a) => a && typeof a === 'object' && a.confirm === true);
   if (ctx?.confirmed === true || optConfirm) return;
   if (typeof ctx?.confirmFn === 'function') {

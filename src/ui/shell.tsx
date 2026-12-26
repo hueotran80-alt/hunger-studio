@@ -1,3 +1,5 @@
+import {AddonTab,type Manager} from './addon-views';
+export {mountAddonPanel} from './addon-views';
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {flushSync} from 'react-dom';
@@ -21,7 +23,7 @@ interface Preferences {
 }
 type Common={prefs:Preferences; vi:boolean; t:(key:string,fallback:string)=>string};
 type PrefProps=Common & {
-  tab:string; themes:string[]; densities:string[]; presets:string[];
+  loadAddons?:()=>Promise<Manager>; tab:string; themes:string[]; densities:string[]; presets:string[];
   actions:Record<string,string>; combo:(e:KeyboardEvent)=>string;
   isReserved?:(combo:string)=>boolean; formatCombo?:(combo:string)=>string;
   navigate:(preset:string)=>void; language:(lang:string)=>void
@@ -123,6 +125,7 @@ function SettingsView({p,close}:{p:PrefProps;close:Close}){
     setTimeout(()=>URL.revokeObjectURL(a.href),1000);
   }
   const tabs=[['appearance',t('shell.appearance','Appearance')],['navigation',t('shell.navigation','Navigation')],['shortcuts',t('shell.shortcuts','Shortcuts')]];
+  if(p.loadAddons)tabs.push(['addons',t('shell.addons','Add-ons')]);
   return <Frame id="hunger-preferences-modal" title={t('prefs.title','Studio preferences')} close={close}>
     <Tabs.Root value={tab} onValueChange={v=>{listen('');setTab(v)}} className="studio-settings">
       <Tabs.List aria-label={t('shell.sections','Sections')}>
@@ -160,6 +163,7 @@ function SettingsView({p,close}:{p:PrefProps;close:Close}){
             <button data-reset-action={id} onClick={()=>prefs.resetKeybinding(id)}>{t('shell.reset','Reset')}</button></div></div>
         })}
       </Tabs.Content>
+      {p.loadAddons&&<Tabs.Content value="addons"><AddonTab load={p.loadAddons} vi={vi}/></Tabs.Content>}
     </Tabs.Root>
     {status&&<div role="status">{status}</div>}
     <footer>

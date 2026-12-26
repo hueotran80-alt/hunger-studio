@@ -32,6 +32,13 @@
   Cross-Origin-Resource-Policy: same-origin
   Cache-Control: no-cache
 
+/assets/addon-sandbox-worker-*.js
+  ! Cache-Control
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
+  Cross-Origin-Resource-Policy: same-origin
+  Cache-Control: no-cache
+
 /assets/agent-exec-worker-*.js
   ! Cache-Control
   ! Content-Security-Policy

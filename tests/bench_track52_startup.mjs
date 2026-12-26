@@ -5,7 +5,7 @@ import { bindFirstInput } from './helpers/track50-boot.mjs';
 import { launchCdpBrowser } from './helpers/chrome-cdp-harness.mjs';
 import { servePython } from './helpers/track50-runtime.mjs';
 import assert from 'node:assert/strict';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { cpuSpeed, coolDown, restForGpu } from './helpers/track50-cooldown.mjs';
 
 const candidate = process.env.CANDIDATE_DIST || 'dist';
@@ -13,6 +13,8 @@ const reference = process.argv[2], pairs = Number(process.argv[3] || 16);
 assert.ok(reference && realpathSync(reference) !== realpathSync(candidate));
 assert.ok(Number.isInteger(pairs) && pairs > 0);
 
+const seedAddon=process.argv.includes('--with-addon')
+  ? JSON.parse(readFileSync('addons/examples/grid-array-auditor.wbs-addon.json','utf8')) : null;
 const nativeGpu=process.argv.includes('--real-gpu');
 const pause=nativeGpu?restForGpu:coolDown;
 const layoutOnly=process.argv.includes('--layout-only');
@@ -33,7 +35,7 @@ function timeAdapter(){
   };
 }
 
-async function sample(server, workspace, delay) {
+async function sample(server, workspace, delay, version) {
   const b = await launchCdpBrowser(nativeGpu ? {nativeGpu} : {extraArgs:[
     '--use-angle=swiftshader','--use-webgpu-adapter=swiftshader','--enable-unsafe-swiftshader',
   ]});
@@ -42,6 +44,12 @@ async function sample(server, workspace, delay) {
     await b.call('Network.setBlockedURLs',{urls:['https://*','wss://*']});
     await b.call('Emulation.setDeviceMetricsOverride',{width:1265,height:713,deviceScaleFactor:1,mobile:false});
     await b.call('Page.addScriptToEvaluateOnNewDocument',{source:'('+timeAdapter+')()'});
+    // Temporary CDP profiles only. Keep setup outside the timing window and
+    // avoid warming up the editor, GPU or SDK modules to install the fixture.
+    if(seedAddon){
+      await b.navigate(server.baseUrl+'/robots.txt',150);
+      if(version==='current')await b.evalAsync('('+seedProfile+')('+JSON.stringify(seedAddon)+')');
+    }
     if(warm){
       // Same workspace, same build. Retain the browser and GPU process only.
       await b.call('Network.setCacheDisabled',{cacheDisabled:true});
@@ -96,6 +104,12 @@ async function sample(server, workspace, delay) {
       assert.ok(row.vendor && row.adapterType && !/swiftshader|llvmpipe|software/i.test(row.vendor+' '+row.adapterType));
       assert.ok(Number.isFinite(row.pointer) && row.build,'Missing input or build identity');
     }
+    if(seedAddon && version==='current'){
+      row.addon=await b.evalAsync('('+observeActivation+')('+JSON.stringify(workspace)+')');
+      if(workspace==='layout'){
+        assert.ok(row.addon.active && row.addon.start>=row.draw-1,'Add-on must activate after first draw');
+      }else assert.deepEqual(row.addon,{active:false,start:null});
+    }
     // After the timing window, validate only scene pixels. HUD text or
     // controls must never make a missing WebGPU layer look like a pass.
     const clip=await b.evalAsync(`(()=>{
@@ -115,6 +129,29 @@ async function sample(server, workspace, delay) {
   } finally { await b.close(); }
 }
 
+async function seedProfile(manifest) {
+  await new Promise((resolve,reject)=>{
+    const req=indexedDB.open('hunger_addons_db_v1',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('addons',{keyPath:'id'});
+    req.onerror=()=>reject(req.error);
+    req.onsuccess=()=>{
+      const db=req.result, tx=db.transaction('addons','readwrite');
+      tx.objectStore('addons').add({id:manifest.id,token:crypto.randomUUID(),manifest,enabled:true,error:'',values:{}});
+      tx.onabort=()=>reject(tx.error);
+      tx.oncomplete=()=>{db.close();resolve()};
+    };
+  });
+  localStorage.setItem('hunger_addons_enabled_v1','1');
+  return true;
+}
+async function observeActivation(workspace) {
+  if(workspace==='layout')for(let i=0;i<180&&!app.commandRegistry?.getExporter('scene-manifest');i++){
+    await new Promise(r=>setTimeout(r,50));
+  }
+  const entry=performance.getEntriesByType('resource').find(r=>r.name.includes('/addon-manager-'));
+  return {active:Boolean(app.commandRegistry?.getExporter('scene-manifest')),start:entry?.startTime??null};
+}
+
 const servers={reference:await servePython(reference)};
 try {
   servers.current=await servePython(candidate);
@@ -129,7 +166,7 @@ try {
       if((delays.indexOf(delay)+n)%2) order.reverse();
       for(const version of order){
         const cpuStart=cpuSpeed();
-        const row=await sample(servers[version],workspace,delay);
+        const row=await sample(servers[version],workspace,delay,version);
         console.log(JSON.stringify({workspace,version,layoutOnly,pairs,pair:i,delay,warm,cpuComposite:false,cpuStart,cpuEnd:cpuSpeed(),...row}));
         await pause();
       }

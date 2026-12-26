@@ -29,6 +29,7 @@ const ACTION_LABEL_KEYS = Object.freeze({
 export class PreferencesDialog {
   constructor({userPreferences=defaultPrefs, keymapTools, app, i18n=defaultI18n}={}) {
     this.prefs=userPreferences;
+    this.loadAddons=app?.getAddonManager ? ()=>app.getAddonManager() : undefined;
     this.navigate=id=>(keymapTools||app?.blenderProTools)?.setNavigationPreset?.(id,false);
     this.i18n=i18n;
   }
@@ -44,7 +45,8 @@ export class PreferencesDialog {
       actions:ACTION_LABEL_KEYS,
       themes:THEME_IDS, densities:DENSITY_IDS, presets:NAV_PRESET_IDS,
       vi:this.i18n.getLang()==='vi', language:this.i18n.setLang, t:this.i18n.t,
-      tab:['navigation','shortcuts'].includes(tab)?tab:'appearance',
+      loadAddons:this.loadAddons,
+      tab:['navigation','shortcuts','addons'].includes(tab)?tab:'appearance',
     },()=>{this.dismiss=null});
   }
   close(){ this.ticket=null; this.dismiss?.(); }

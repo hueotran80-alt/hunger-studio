@@ -1,0 +1,51 @@
+{
+  "manifestVersion": 1,
+  "sdkVersion": "1.0",
+  "id": "com.hunger.grid_array_auditor",
+  "name": "Grid Array & Scene Auditor",
+  "version": "1.0.0",
+  "minStudioVersion": "0.9.0-beta.2",
+  "author": "Hunger Studio",
+  "description": "Create a grid in one undo step, inspect the scene and export a JSON manifest.",
+  "permissions": [
+    "scene:read",
+    "scene:write",
+    "commands:register",
+    "ui:panel",
+    "exporters:register",
+    "storage:addon"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "open_panel",
+        "labelEn": "Grid Array & Auditor…",
+        "labelVi": "Tạo mảng lưới và kiểm tra cảnh…"
+      },
+      {
+        "id": "audit_now",
+        "labelEn": "Run Scene Audit",
+        "labelVi": "Kiểm tra cảnh"
+      }
+    ],
+    "panels": [
+      {
+        "id": "main_panel",
+        "titleEn": "Grid Array & Scene Auditor",
+        "titleVi": "Mảng lưới và kiểm tra cảnh"
+      }
+    ],
+    "exporters": [
+      {
+        "format": "scene-manifest",
+        "label": "Scene Manifest (.scene-manifest.json)",
+        "extensions": [
+          "scene-manifest.json"
+        ],
+        "mimeType": "application/json",
+        "binary": false
+      }
+    ]
+  },
+  "code": "function activate(sdk) {\n  const vi=sdk.language==='vi';\n  const defaults={rows:3, cols:3, spacing:2, shape:'cube'};\n  const shapes=['cube','sphere','cylinder'];\n  let settings;\n  async function view() {\n    settings ||= {...defaults,...await sdk.storage.get('grid')};\n    const objects=await sdk.scene.listObjects();\n    const controls=[\n      {type:'section',label:vi?'Mảng đối tượng':'Object grid'},\n      {type:'number',id:'rows',label:vi?'Số hàng':'Rows',value:settings.rows,min:1,max:6,step:1},\n      {type:'number',id:'cols',label:vi?'Số cột':'Columns',value:settings.cols,min:1,max:6,step:1},\n      {type:'slider',id:'spacing',label:vi?'Khoảng cách':'Spacing',value:settings.spacing,min:0.5,max:10,step:0.5},\n      {type:'select',id:'shape',label:vi?'Hình khối':'Shape',value:settings.shape,\n        options:shapes.map((value,i)=>({value,label:(vi?['Hộp','Cầu','Trụ']:['Cube','Sphere','Cylinder'])[i]}))},\n      {type:'button',actionId:'generate',variant:'primary',label:vi?'Tạo mảng':'Generate grid'},\n      {type:'divider'},\n      {type:'section',label:vi?'Kiểm tra cảnh':'Scene audit'},\n      {type:'stat',label:vi?'Đối tượng':'Objects',value:objects.length},\n      {type:'stat',label:vi?'Lưới':'Meshes',value:objects.filter(o=>o.geometry?.vertices>0).length},\n      {type:'stat',label:vi?'Đèn':'Lights',value:objects.filter(o=>o.type.endsWith('Light')).length},\n      {type:'button',actionId:'audit',label:vi?'Kiểm tra lại':'Refresh audit'}\n    ];\n    return {controls};\n  }\n  sdk.panels.handle('main_panel',{render:view,async onAction(action,values){\n    if(action==='generate'){\n      const {rows,cols,spacing,shape}=values;\n      if(![rows,cols].every(n=>Number.isInteger(n)&&n>=1&&n<=6)||!shapes.includes(shape)||!(spacing>=0.5&&spacing<=10))throw Error('Invalid grid');\n      const jobs=[];\n      for(let z=0;z<rows;z++)for(let x=0;x<cols;x++){\n        jobs.push({tool:'object.create',args:[{type:shape,name:'Grid '+(z+1)+'-'+(x+1),position:[(x-(cols-1)/2)*spacing,0,(z-(rows-1)/2)*spacing]}]});\n      }\n      await sdk.scene.batch('Grid '+cols+' × '+rows,jobs);\n    }\n    settings=values;\n    await sdk.storage.set('grid',values);\n    return view();\n  }});\n  sdk.commands.handle('open_panel',()=>sdk.panels.open('main_panel'));\n  sdk.commands.handle('audit_now',async()=>{\n    const items=await sdk.scene.listObjects();\n    await sdk.ui.toast((vi?'Số đối tượng: ':'Objects: ')+items.length);\n  });\n  sdk.exporters.handle('scene-manifest',async({selectionOnly})=>{\n    const items=selectionOnly?await sdk.scene.getSelection():await sdk.scene.listObjects();\n    const objects=items.map(({name,type,transform})=>({name,type,transform}));\n    return {filename:'scene.scene-manifest.json', content:JSON.stringify({createdAt:new Date().toISOString(),count:objects.length,objects},null,2)};\n  });\n}"
+}

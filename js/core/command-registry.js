@@ -62,6 +62,10 @@ export class CommandRegistry {
   }
 
   _registerEntry(map, kind, id, entry, replace = false) {
+    if (entry.source.startsWith('addon:') && (kind === 'tool' || map.has(id)
+        || (kind === 'exporter' && [id, ...entry.extensions].some(name => this.getExporter(name))))) {
+      throw createRegistryError('E_PERMISSION', 'Add-ons cannot publish tools or replace registered entries.');
+    }
     if (map.has(id) && !replace) {
       throw new Error(`[CommandRegistry] Duplicate ${kind} "${id}". Pass { replace: true } to override.`);
     }
@@ -181,6 +185,7 @@ export class CommandRegistry {
     const enforce = Boolean(
       ctx?.enforcePolicy
       || ctx?.caller === 'external_mcp'
+      || ctx?.caller === 'addon'
       || ctx?.caller === 'bridge'
       || ctx?.caller === 'copilot_agent'
     );
@@ -204,8 +209,12 @@ export class CommandRegistry {
         if (ctx?.readOnly === true && (!tool.readOnly || tool.destructive)) {
           throw createRegistryError('E_PERMISSION', `Tool "${tool.id}" is forbidden in readOnly context.`, 'Enable write mode before running mutating tools.', tool.id);
         }
+        if (ctx?.caller === 'addon' && (tool.externalSideEffect || tool.source !== 'agent'
+            || !ctx.allowedTools?.has(tool.id) || ((tool.destructive || tool.requireConfirm) && !ctx.allowDestructive))) {
+          throw createRegistryError('E_PERMISSION', 'Outside the add-on scene permissions.', '', tool.id);
+        }
         validateToolArgs(tool, args);
-        await enforceDestructivePolicy(tool, args, ctx);
+        const approval = await enforceDestructivePolicy(tool, args, ctx);
         const root = this.txManager?.stack?.[0];
         const ownsGroup = root?.explicit && root.sessionToken && root.sessionToken === ctx?.sessionToken;
         if (!tool.readOnly && root && !(ownsGroup && this.txManager.current === root)
@@ -216,6 +225,7 @@ export class CommandRegistry {
           ...(ctx && typeof ctx === 'object' ? ctx : {}),
           groupId: ownsGroup && !tool.readOnly && !['tx.commit', 'tx.rollback'].includes(tool.id) ? root.txId : null,
           ownerToken: ownsGroup ? root.ownerToken : ctx?.ownerToken,
+          ...(ctx?.caller === 'addon' ? { addonApproval: approval } : {}),
           toolId: tool.id,
           readOnly: Boolean(ctx?.readOnly || tool.readOnly),
           txMode: tool.txMode,
