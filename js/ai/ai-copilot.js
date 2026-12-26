@@ -2186,7 +2186,9 @@ export class AICopilot {
     this.isVisible = visible !== undefined ? visible : !this.isVisible;
     this.panel?.classList?.toggle?.('hidden', !this.isVisible);
     if (this.fabBtn?.style) this.fabBtn.style.display = this.isVisible ? 'none' : 'flex';
-    document.getElementById('btn-header-copilot')?.classList?.toggle('active', this.isVisible);
+    if (typeof document !== 'undefined') {
+      document.getElementById('btn-header-copilot')?.classList?.toggle('active', this.isVisible);
+    }
     if (!this.isVisible) {
       this.voiceCoordinator?.stopPtt?.();
       this.liveVoiceCoordinator?.endSession?.();
