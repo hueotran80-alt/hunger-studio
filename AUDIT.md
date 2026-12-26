@@ -8,6 +8,10 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> 27/12/2026 · PR #50. Tái hiện ca pathtrace #5 khi #3 trả camera và #5 chụp trạng thái trước khung cập nhật OrbitControls. Chờ viewport vẽ xong trong #3, so nguyên trạng thái và báo trường sai khi #5 thất bại. PASS `node tests/run_browser_suites.mjs pathtrace` (18/18, Chrome SwiftShader). Dịch camera 0,001 sau khi chụp trạng thái làm #5 thất bại đúng tại `position`. Không thay mã dựng hình.
+
+> 27/12/2026 · Kiểm tra bổ sung sau PR #49 trên `main@41ab2a5`. PASS `bash tests/godot_import_check.sh`, `bash tests/blender_import_check.sh` và `node tests/test_track39_regressions.mjs --offline` (7/7). Sửa cảnh thử 3.9.6 và kiểm tra màu vật thể, nền, độ phân giải nội bộ. Đưa đèn về chỗ cũ làm bài thất bại đúng tại ảnh đen. Chrome Intel Gen-9 chạy 16 cặp 5.4/5.5 và 12 cặp tắt/bật cùng bản 5.5 ở mốc 350 ms. Trong 28 lượt bật có 2 lượt pointerdown vượt 100 ms và 4 lượt P95 vượt 33,3 ms. Cycles X chạy tách ca có nghỉ. Ảnh Auto 4K dùng Rust 1x, video Auto 4K dựng nội bộ 720p. WebGPU nguyên bản 1440p/4K bị chặn trên Intel Mac. Chưa xác nhận toàn bộ `test:track3:gpu` theo cấu hình gốc. Bằng chứng local trong `bench_out/track5/addons55/hardware/`.
+
 > 26/12/2026 · Track 5.5 trên `feat/track55-addons-sdk`, gốc `a8e1d47`. [Add-ons SDK 1.0](docs/track5/ADDONS_SDK.md) gồm gói cục bộ, Worker, phân quyền và xác nhận thao tác xoá, lệnh, panel khai báo, exporter, dữ liệu riêng và khôi phục. PASS `npm run check:ui`, `npm run ui:static`, `npm run build`, `.venv/bin/python -m unittest tests/test_security.py` (38), `node tests/test_cloudflare_worker.mjs` (19), `node --import ./tests/three-resolve-hooks.mjs tests/test_track55_addons_sdk.mjs`, `node tests/test_track55_mutations.mjs` (10/10, Motion và Embed không nạp SDK), `node tests/test_track55_addons_browser.mjs dev --cool` và `node tests/test_track55_addons_browser.mjs dist --cool`. Layout dist chưa bật gói tải 6.335.922 byte JS theo Resource Timing, không tải manager hoặc Worker. Đã thử tải tệp qua hai đường, từ chối và duyệt xoá, Undo, tự nạp, khởi động an toàn và dọn sau khi tắt. Kiểm thử chức năng dừng vẽ sau khung hình đầu. Máy còn giới hạn CPU ở 56% sau `restForGpu()`, chưa xác nhận P95, pointerdown hoặc thời gian hoàn tất GPU. Đã đăng ký các bài kiểm thử SDK trong CI.
 
 > 26/12/2026 · PR #48, Track 5.4. Tách giao diện Cloud, Video, Share và chuyển vòng đời dialog sang React/TS, Zustand, Radix FocusScope và top layer. PASS `npm run check:ui` và `node tests/test_track54_panels.mjs` trên Chromium tắt GPU. Đã tái hiện và sửa nhãn xác nhận xóa bị ghi đè khi đổi ngôn ngữ. `51922510565` là bằng chứng các luồng đã có trên `3a75c07`. Phải chạy lại CI trên đúng HEAD trước khi merge. Tách lõi cũ theo backlog AUD-HYG-07.
@@ -305,6 +309,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 27/12/2026 · Kiểm chứng bổ sung Track 5.5 và sửa kiểm thử 3.9.6 cùng bộ pathtrace. Không thêm hay đóng mục kiểm toán. Giữ nguyên số liệu và trạng thái phát hành.
+
 > 26/12/2026 · Track 5.5 bổ sung SDK tiện ích cục bộ và kiểm thử tích hợp. Không đóng dòng kiểm toán nào, giữ nguyên bộ đếm và trạng thái phát hành.
 
 > 26/12/2026 · Đóng 14 lỗi giao diện theo hành vi ở nhóm 1. AUD-HYG-07 còn mở cho lõi cũ. Đây không phải quyết định phát hành.

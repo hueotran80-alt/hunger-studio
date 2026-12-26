@@ -161,16 +161,26 @@
         return `${image.width}×${image.height}; ${image.colors} màu`;
       });
       await test('Orthographic PNG + nền trong suốt; không đổi phép chiếu gốc', async()=>{
+        const originalCamera = app.engine.camera;
         app.engine.toggleProjection();
         const background=app.engine.scene.background; app.engine.scene.background=null;
         try {
+          assert(app.engine.camera.isOrthographicCamera, 'Chưa chuyển sang camera trực giao');
           await nextFrames(win, 1);
           const before=state(app), result=await manager.render({samples:4,scale:0.5});
           const image=await pixels(result.dataUrl,win);
           assert(image.colors>10 && image.opaque>20 && image.transparent>20,'Không có mesh/nền alpha');
           const delta=diffState(before,state(app));
           assert(!delta,'Orthographic bị thay đổi: '+delta);
-        } finally { app.engine.scene.background=background;app.engine.toggleProjection(); }
+        } finally {
+          app.engine.scene.background=background;
+          app.engine.toggleProjection();
+          // OrbitControls recomputes the restored position on the next draw.
+          // Finish that draw before another test snapshots the viewport.
+          app.engine.requestRender();
+          await nextFrames(win, 2);
+          assert(app.engine.camera===originalCamera, 'Chưa khôi phục camera sau khi đổi phép chiếu');
+        }
       });
       const THREE=await import('/vendor/three/three.module.js');
       const PathTraceRenderManager=manager.constructor;
@@ -234,7 +244,8 @@
           for(let c=0;c<3;c++)assert(Math.abs(averages[0][c]-averages[1][c])<8,'On/off đổi màu PNG');
           assert(!disposed&&mesh.geometry===g&&mesh.material===material&&material.map===texture&&material.opacity===0.5,'Denoise sửa/dispose nguồn');
           assert(texture.version===version&&bytes.every((v)=>v===255)&&JSON.stringify(Array.from(g.attributes.position.array))===JSON.stringify(positions),'Texture/geometry nguồn bị ghi');
-          assert(state(app)===before&&!tracer.busy,'Viewport/busy không khôi phục');
+          const delta=diffState(before,state(app),{idle:!tracer.busy});
+          assert(!delta,'Viewport/busy không khôi phục: '+delta);
           return 'on RGBA '+averages[1].map((v)=>v.toFixed(1)).join(',');
         } finally {g.dispose();material.dispose();texture.dispose();}
       });
