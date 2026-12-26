@@ -299,6 +299,7 @@ Browser suite cần tab hiển thị để `requestAnimationFrame` chạy. Khi c
 
 ## Tài liệu
 
+- [Dựng model, bố trí cảnh và chỉnh animation](docs/track4/3D_WORKFLOW.md) — ghim **Time** và **Rig** trong Copilot, kiểm tra chuyển động, chọn ngân sách cảnh và bàn giao.
 - `README.md` — trạng thái hiện tại, tính năng, cài đặt, build và test.
 - `AGENTS.md` — định hướng chiến lược, ràng buộc và quy tắc làm việc cho agent.
 - `roadmap_web_saas.md` — việc chưa làm, ưu tiên và tiêu chí nghiệm thu; không lặp lịch sử.

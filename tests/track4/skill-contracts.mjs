@@ -58,6 +58,33 @@ export function checkRoutes(mod) {
     ['Export STEP','budget-export','cad-modeling'],
     ['Xuất JSON','budget-export'],
     ['Step by step tutorial','studio-guide'],
+    ['Chỉnh anim model có sẵn','timeline-nla'],
+    ['Nối hai clip cho mượt','timeline-nla'],
+    ['Đổi tốc độ clip','timeline-nla'],
+    ['Tạo vòng lặp 3 giây','timeline-nla'],
+    ['Retime this shot','timeline-nla'],
+    ['Edit animation','timeline-nla'],
+    ['Edit the motion','timeline-nla'],
+    ['Edit F-curve handles','timeline-nla'],
+    ['Edit clip speed','timeline-nla'],
+    ['Edit the animation clip','timeline-nla'],
+    ['Chỉnh một key','timeline-nla'],
+    ['Chuyển riêng key đó sang 42','timeline-nla'],
+    ['Đổi tốc độ của clip','timeline-nla'],
+    ['Kéo dài clip','timeline-nla'],
+    ['Chân trái trượt lúc chống đất','character-mocap','timeline-nla'],
+    ['Sửa anim cho nhân vật đã rig','character-mocap','timeline-nla'],
+    ['Edit mesh vertices','edit-modifiers'],
+    ['Bật vòng lặp cạnh','edit-modifiers'],
+    ['Dịch key trên trục X','timeline-nla'],
+    ['Khóa chân ở frame 15','character-mocap','timeline-nla'],
+    ['Chỉnh anim cho nhân vật đã rig','character-mocap','timeline-nla'],
+    ['Giảm trượt chân khi đi bộ','character-mocap','timeline-nla'],
+    ['Dolly camera theo keyframe','camera-lighting','timeline-nla'],
+    ['Bake vật lý thành keyframe','physics-rapier','timeline-nla'],
+    ['Dựng cảnh rừng với hàng cây','cad-modeling','runtime-budget'],
+    ['Dựng hàng cây','cad-modeling','runtime-budget'],
+    ['Dựng sinh vật bằng đất sét','sculpt-polypaint'],
   ];
   for (const [prompt, first, second] of prompts) {
     const ids=mod.selectCopilotSkills(prompt).map(s=>s.id);
@@ -65,6 +92,14 @@ export function checkRoutes(mod) {
     if(second) assert.ok(ids.includes(second),prompt+' missing '+second);
     if(first==='studio-guide') assert.ok(!ids.includes('cad-modeling'));
   }
+  for (const prompt of ['Loop cut', 'Camera near clip', 'Clip mask', 'Hình animal', 'Bật vòng lặp cạnh',
+    'Đặt key light', 'Đổi key API', 'Cắt clip mask', 'Edit the clip plane', 'Motion blur']) {
+    assert.ok(!mod.selectCopilotSkills(prompt).some(s=>s.id==='timeline-nla'),prompt);
+  }
+  for (const prompt of ['Edit F-curve handles', 'Edit clip speed', 'Edit the animation clip']) {
+    assert.ok(!mod.selectCopilotSkills(prompt).some(s=>s.id==='edit-modifiers'),prompt);
+  }
+  return prompts.length;
 }
 
 export function checkScene(Copilot) {
