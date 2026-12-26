@@ -76,7 +76,9 @@ Draw calls và dung lượng GLB trong bảng đo là ước tính. Kiểm FPS v
 
 **Khi đường cong đúng nhưng hình vẫn sai**, xem thứ tự trong [TimelineEngine.evaluate](../../js/animation/timeline-engine.js). NLA → key vật thể và xương → clip gắn vào vật thể → camera turntable → driver. Nguồn chạy sau có thể thay giá trị đã tính. So `timeline.evalCurve` với tư thế thật sau khi tua. Nếu vẫn lệch, kiểm tra cấp cha, mixer độc lập và mô phỏng đang chạy. So trong cùng hệ tọa độ.
 
-**Thử tua lặp để phát hiện xung đột.** Trên bản sao, tua 100 → 124 → 124 → 125 → 124 và so tọa độ tại ba lần tới 124. Ví dụ ở 24 fps, bắt đầu từ frame 100, một clip `.position` đưa root trong cảnh từ X = 0 đến 12 m tuyến tính trong 3 giây. Khi thêm key `position.x` = 1 m ở frame 124, ba giá trị đo được tại 124 lần lượt là 4, 1, 4 m. Khi chỉ phát clip, cả ba đều là 4 m. [PropertyMixer](../../vendor/three/three.core.js) có thể bỏ qua lần ghi khi mẫu của nó không đổi. Nếu gặp lỗi này, cô lập từng nguồn trên bản sao. Chọn một nguồn điều khiển thuộc tính đó, hoặc phối trộn có chủ đích rồi bake và đo lại.
+**Khi clip và key cùng ghi một thuộc tính**, clip đang hoạt động ở trọng số đầy đủ quyết định giá trị ở bước áp clip. Track `.position` ghi cả ba trục. Track `.position[x]` chỉ ghi X, nên Y và Z vẫn theo key hoặc NLA. Key gốc vẫn còn. Tắt clip rồi tua lại để xem riêng tác dụng của key. Camera turntable và driver vẫn có thể thay đổi kết quả sau bước này.
+
+**Thử tua lặp.** Ở 24 fps, bắt đầu từ frame 100, một clip `.position` đưa root từ X = 0 đến 12 m tuyến tính trong 3 giây. Đặt thêm key `position.x` = 1 m tại 124. Tua 100 → 124 → 124 → 125 → 124. [Kiểm thử hồi quy](../../tests/test_timeline_clip_playback.mjs) yêu cầu cả ba lần về 124 đều cho **4 m** khi clip bật, và **1 m** sau khi gỡ clip rồi tua lại. Với clip chỉ phát một lần, kiểm tra thêm việc giữ tư thế cuối và tua ngược vào giữa clip.
 
 ### Chỉnh nhịp, điểm chạm và vòng lặp
 

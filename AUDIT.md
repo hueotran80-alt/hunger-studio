@@ -8,6 +8,8 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> 26/12/2026 · TimelineEngine trên nhánh 5.4. Clip thường đủ trọng số ghi đúng kênh sau NLA/key khi tua lặp. Tại frame 124, kết quả 4/1/4 m trên `62633e1` trở thành 4/4/4 m. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_timeline_clip_playback.mjs` (20/20, cả 9 ca mới thất bại trên bản cũ). Hai GLB, 4 clip, 3.360 ma trận xương khớp mixer đối chứng. Đã kiểm tra pose lúc xuất và khôi phục playhead với bộ mã hóa PNG giả lập. PASS `test_wave4b_nla_drivers.mjs`, `test_track45c1_mutation_gate.mjs` (12/12) và 7 biến thể riêng trong bộ nhớ. Chạy Node, chưa nghiệm thu GPU.
+
 > 26/12/2026 · Tích hợp hướng dẫn dựng 3D và thẻ Copilot với Track 5.4. Đã kiểm tra bằng Node trên working tree của PR #48. PASS `test_track46_skills_sync.mjs` (40 ca định tuyến, 14 prompt, 4 mức ngân sách), `test_track46_mutation_gate.mjs` (11/11), `test_hunger_skills.mjs` (23/23), `test_timeline_clip_playback.mjs` (11/11), `test_wave4b_nla_drivers.mjs` (6/6). Build và Chrome cục bộ dừng do giới hạn nhiệt. Chưa xác nhận dev/dist bản mới. Không thay TimelineEngine.
 
 > **26/12/2026 · Track 5.4 · Vá dứt điểm 3 phản hồi trực tiếp (khóa kéo panel/dính khung cam, trục `XYZ`, Copilot nổi bên trái).** Theo Option 1 của chủ dự án: bật `disableDnd: true` + ẩn header `bottom-dock` (`Panels`) khi docked trong `dockview-{workspace,chrome}.js`, thêm guard `isFileDrag` (`Files`) ở `export-import.js:4108` chặn bật nhầm `Drop 3D Asset` và nuốt `drop`; khôi phục `setLabels('X','Y','Z')` + `setLabelStyle` trên `ViewHelper` (`engine.js`, `workspace-areas.js`); chuyển AI Copilot desktop về panel nổi gọn góc dưới-trái (`left: 48px`, không che Outliner/Properties), làm mịn lưới skill `5×3` và ô nhập 1 thẻ gọn (`css/copilot.css`, vẫn `0` `!important`). PASS `check:ui`, `build` (`js = 6.354.062 B`, `-22.163 B` vs Track 5.2), `test_track46_skills_browser`, `test_track54` (thêm assert `Panels` ẩn / file-only drag / `XYZ` / Copilot né Outliner), `test_track53_{workspace_dockview,editors_lifecycle}` dist, `test_track53_mutations` (9/9 KILLED), `test_track51_preview` (72/72).
@@ -299,6 +301,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 26/12/2026 · Sửa xung đột key và clip trên Timeline, bổ sung kiểm thử hồi quy trong nhóm 13. Không đóng mục kiểm toán nào, giữ nguyên bộ đếm.
+
 > 26/12/2026 · Đồng bộ thẻ Copilot và hướng dẫn 3D với 5.4, không thay đổi bộ đếm.
 
 > 26/12/2026 · Merge Track 5.0–5.3 (PR #47 `ba78bd9`) và bổ sung Track 5.4 UI/UX Redesign, Blender Statistics, Fluid Mobile/Tablet. Giữ nguyên bộ đếm.
