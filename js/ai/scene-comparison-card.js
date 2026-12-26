@@ -47,52 +47,6 @@ export function shouldRenderComparisonCard(status) {
   return DISPLAYABLE_STATUSES.has(String(status || '').trim());
 }
 
-export function injectComparisonCardStyles() {
-  if (typeof document === 'undefined' || document.getElementById('wbs-comparison-card-styles')) return;
-  const style = document.createElement('style');
-  style.id = 'wbs-comparison-card-styles';
-  style.textContent = `
-    .wbs-cmp-card { margin-top: 8px; padding: 8px 10px; background: #1a1d22; border: 1px solid #323842; border-radius: 6px; font-size: 11px; color: #d4d8dd; display: flex; flex-direction: column; gap: 6px; }
-    .wbs-cmp-card[data-tone="ok"] { border-color: rgba(16,185,129,0.45); }
-    .wbs-cmp-card[data-tone="warn"] { border-color: rgba(245,158,11,0.45); }
-    .wbs-cmp-card[data-tone="info"] { border-color: rgba(56,189,248,0.45); }
-    .wbs-cmp-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-    .wbs-cmp-badge { font-weight: 600; font-size: 10.5px; display: inline-flex; align-items: center; gap: 4px; }
-    .wbs-cmp-card[data-tone="ok"] .wbs-cmp-badge { color: #6ee7b7; }
-    .wbs-cmp-card[data-tone="warn"] .wbs-cmp-badge { color: #fcd34d; }
-    .wbs-cmp-card[data-tone="info"] .wbs-cmp-badge { color: #7dd3fc; }
-    .wbs-cmp-card[data-tone="muted"] .wbs-cmp-badge { color: #94a3b8; }
-    .wbs-cmp-mode { font-size: 9.5px; color: #94a3b8; background: #242932; border: 1px solid #333a45; border-radius: 4px; padding: 1px 5px; }
-    .wbs-cmp-note { font-size: 10.5px; color: #cbd5e1; line-height: 1.35; }
-    .wbs-cmp-metrics { display: flex; flex-wrap: wrap; gap: 4px; }
-    .wbs-cmp-chip { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #232830; border: 1px solid #363d49; color: #cbd5e1; font-family: monospace; }
-    .wbs-cmp-chip.improved { border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
-    .wbs-cmp-chip.warn { border-color: rgba(245,158,11,0.5); color: #fcd34d; }
-    .wbs-cmp-visual { display: flex; flex-direction: column; gap: 4px; }
-    .wbs-cmp-toolbar { display: flex; align-items: center; gap: 4px; }
-    .wbs-cmp-tab { background: #252a32; color: #cbd5e1; border: 1px solid #3b424d; border-radius: 4px; font-size: 10px; padding: 2px 6px; cursor: pointer; }
-    .wbs-cmp-tab[aria-pressed="true"] { background: #0f766e; border-color: #14b8a6; color: #fff; }
-    .wbs-cmp-tab:focus-visible, .wbs-cmp-revert-btn:focus-visible, .wbs-cmp-slider:focus-visible { outline: 2px solid #9ed0ff; outline-offset: 1px; }
-    .wbs-cmp-stage { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #111418; border: 1px solid #333a45; border-radius: 4px; overflow: hidden; user-select: none; }
-    .wbs-cmp-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
-    .wbs-cmp-after { clip-path: inset(0 0 0 50%); }
-    .wbs-cmp-divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #10b981; box-shadow: 0 0 4px rgba(0,0,0,0.8); pointer-events: none; }
-    .wbs-cmp-tag { position: absolute; top: 4px; padding: 1px 5px; font-size: 9.5px; border-radius: 3px; background: rgba(15,23,42,0.78); color: #e2e8f0; pointer-events: none; }
-    .wbs-cmp-tag.before { left: 5px; }
-    .wbs-cmp-tag.after { right: 5px; }
-    .wbs-cmp-slider { width: 100%; margin: 2px 0 0; accent-color: #10b981; cursor: ew-resize; }
-    .wbs-cmp-footer { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; border-top: 1px solid #2a303a; padding-top: 6px; }
-    .wbs-cmp-revert-btn { background: #2b313b; color: #f1f5f9; border: 1px solid #475569; border-radius: 4px; font-size: 10.5px; padding: 3px 8px; cursor: pointer; }
-    .wbs-cmp-revert-btn:hover:not(:disabled) { background: #3b4252; border-color: #f59e0b; color: #fff; }
-    .wbs-cmp-revert-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .wbs-cmp-hint { font-size: 10px; color: #94a3b8; }
-    .wbs-cmp-dialog { background: #14171c; color: #e2e8f0; border: 1px solid #3f464e; border-radius: 8px; padding: 10px; max-width: min(90vw, 760px); width: 90vw; }
-    .wbs-cmp-dialog::backdrop { background: rgba(0,0,0,0.72); }
-    .wbs-cmp-dialog-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
-    .wbs-cmp-dialog-grid img { width: 100%; height: auto; border: 1px solid #333a45; border-radius: 4px; background: #0d1014; }
-  `;
-  document.head.appendChild(style);
-}
 
 function buildMetricChipsHtml(beforeSc, afterSc, status) {
   const chips = [];
@@ -156,7 +110,6 @@ export function createComparisonCardElement({
   checkRevertState = null,
 } = {}) {
   if (typeof document === 'undefined' || !data || !shouldRenderComparisonCard(data.status)) return null;
-  injectComparisonCardStyles();
 
   const ac = new AbortController();
   const sig = ac.signal;

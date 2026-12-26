@@ -4086,7 +4086,7 @@ export class StudioExporter {
    */
   setupUniversalDragAndDrop(domContainer = null) {
     if (typeof document === 'undefined') return;
-    const container = domContainer || document.getElementById('viewport-container') || document.getElementById('viewport') || document.body;
+    const container = domContainer || document.getElementById('viewport-canvas-host') || document.body;
     if (!container || container._hasDndSetup) return;
     container._hasDndSetup = true;
 

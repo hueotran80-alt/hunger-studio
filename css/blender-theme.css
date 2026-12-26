@@ -352,6 +352,10 @@ html, body {
 }
 
 .workspace-tab {
+  background: transparent;
+  border: 0;
+  font: inherit;
+  flex: none;
   padding: 3px 8px;
   font-size: var(--b-font-size-sm);
   color: var(--text-secondary);
@@ -917,6 +921,9 @@ body.sculpt-mode-active #btn-vp-snap {
    ========================================================================== */
 .blender-shading-popover {
   position: fixed;
+  inset: auto;
+  margin: 0;
+  overscroll-behavior: contain;
   overflow-y: auto;
   box-sizing: border-box;
   width: min(250px, calc(100dvw - 16px));

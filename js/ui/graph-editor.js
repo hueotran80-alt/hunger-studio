@@ -1091,6 +1091,8 @@ export class GraphEditorUI {
   }
 
   _onKeyDown(e) {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target?.isContentEditable) return;
     if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
     if (e.key === 'Home') {
       e.preventDefault();

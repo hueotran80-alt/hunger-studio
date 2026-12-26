@@ -251,7 +251,6 @@ export class AICopilot {
       const initUI = () => {
         if (!this.container) this.container = document.body;
         if (this.container && !this.panel) {
-          this._injectStyles();
           this._createDOM();
           this._bindEvents();
           this._initSpeechRecognition();
@@ -465,7 +464,6 @@ export class AICopilot {
   // DOM CREATION & STYLING
   // =========================================================================
 
-  _injectStyles() {}
 
   _createDOM() {
     const ic = (d, s = 14) => `<svg aria-hidden="true" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;

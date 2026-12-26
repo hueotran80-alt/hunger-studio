@@ -282,16 +282,6 @@ export class ViewportStatsController {
     if (this._rafId) return;
     this._rafId = requestAnimationFrame(() => {
       this._rafId = 0;
-    this._valEls = {
-      objects: document.getElementById('vp-stat-objects'),
-      verts: document.getElementById('vp-stat-verts'),
-      edges: document.getElementById('vp-stat-edges'),
-      faces: document.getElementById('vp-stat-faces'),
-      tris: document.getElementById('vp-stat-tris'),
-    };
-    this._lastVals = { objects: '', verts: '', edges: '', faces: '', tris: '' };
-    this._lastStatusText = '';
-    this._lastHintText = '';
       this.update();
     });
   }

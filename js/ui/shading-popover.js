@@ -510,6 +510,10 @@ export class ShadingPopoverUI {
     if (this.popoverEl) {
       // Keep the original controls and listeners, outside the header stacking context.
       if (this.popoverEl.parentElement !== document.body) document.body.append(this.popoverEl);
+      if (this.popoverEl.showPopover) {
+        this.popoverEl.popover = 'manual';
+        if (!this.popoverEl.matches(':popover-open')) this.popoverEl.showPopover();
+      }
       this.popoverEl.classList.add('visible');
       this.popoverEl.style.display = 'block';
       const place = () => {
@@ -534,6 +538,7 @@ export class ShadingPopoverUI {
     if(this._place)window.removeEventListener('resize',this._place);
     this.isOpen = false;
     if (this.popoverEl) {
+      if (this.popoverEl.hidePopover && this.popoverEl.matches(':popover-open')) this.popoverEl.hidePopover();
       this.popoverEl.classList.remove('visible');
       this.popoverEl.style.display = 'none';
     }

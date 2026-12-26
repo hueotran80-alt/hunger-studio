@@ -1,3 +1,4 @@
+import { loadShell } from './shell-loader.js';
 import { getLang } from '../core/i18n.js';
 
 // Only user-initiated replacements get a confirmation. Autosave, exports for
@@ -48,28 +49,28 @@ export class ProjectSession {
   }
 
   async confirmReplace() {
-    if (this.prompt) return false;
+    if (this.prompt || this.openingPrompt) return false;
     if (!this.dirty) return true;
     const revision = this.revision;
-    const vi = getLang() === 'vi';
-    const dialog = document.createElement('dialog');
-    dialog.id = 'project-discard';
-    dialog.setAttribute('aria-labelledby', 'discard-title');
-    dialog.innerHTML = `<form method="dialog">
-      <strong id="discard-title">${vi ? 'Thay thế dự án hiện tại?' : 'Replace current project?'}</strong>
-      <p>${vi ? 'Các thay đổi chưa lưu sẽ bị mất.' : 'Unsaved changes will be lost.'}</p>
-      <button value="cancel" autofocus>${vi ? 'Hủy' : 'Cancel'}</button>
-      <button value="replace">${vi ? 'Thay thế' : 'Replace'}</button>
-    </form>`;
-    this.prompt = dialog;
-    document.body.append(dialog);
+    const generation = this.generation;
+    this.openingPrompt = true;
+    let mounted;
     try {
+      const shell = await loadShell();
+      if (revision !== this.revision || generation !== this.generation) return false;
+      mounted = shell.mountDiscard(getLang() === 'vi');
+      const { dialog } = mounted;
+      this.prompt = dialog;
       const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
       dialog.showModal();
       await closed;
-      return dialog.returnValue === 'replace' && revision === this.revision;
+      return dialog.returnValue === 'replace' && revision === this.revision && generation === this.generation;
+    } catch (err) {
+      this.app.notify(getLang() === 'vi' ? 'Không mở được xác nhận. Dự án được giữ nguyên.' : 'Cannot open confirmation. Project kept.', 'error');
+      return false;
     } finally {
-      dialog.remove();
+      mounted?.dispose();
+      this.openingPrompt = false;
       this.prompt = null;
     }
   }

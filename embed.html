@@ -69,6 +69,8 @@
       backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
     }
     #embed-badge[hidden] { display: none !important; }
+    #embed-badge:focus-visible { outline: 2px solid #f0a04b; outline-offset: 2px; }
+    @media (max-width: 280px) { #embed-badge { bottom: 64px; } }
     #embed-badge:hover { color: #fff; border-color: rgba(240,160,75,.55); }
     #embed-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #f0a04b; }
     @media (max-width: 420px) {
@@ -92,10 +94,10 @@
   <div id="embed-host">
     <div id="embed-loading" class="overlay">
       <div class="spinner"></div>
-      <div id="embed-status">Loading model…</div>
+      <div id="embed-status" role="status">Loading model…</div>
     </div>
 
-    <div id="embed-error" class="overlay" hidden>
+    <div id="embed-error" role="alert" class="overlay" hidden>
       <strong>Unable to display model</strong>
       <div id="embed-error-detail"></div>
       <button id="embed-retry" type="button">Retry</button>

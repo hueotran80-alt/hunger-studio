@@ -1,4 +1,5 @@
-import {bindMenuKeys,keepTabInside} from './ui/shell-focus.js';
+import {bindMenuKeys} from './ui/shell-focus.js';
+import {preparePanel, showPanel, hidePanel} from './ui/panel-host.js';
 import {requestDecision} from './ui/decision.js';
 /**
  * Web Blender Studio - Main Application Controller
@@ -944,7 +945,7 @@ class BlenderApp {
   _showInfoDialog(title, bodyText, { logoSrc = '' } = {}) {
     if (typeof document === 'undefined') return;
     let backdrop = document.getElementById('wbs-info-dialog-backdrop');
-    if (backdrop) backdrop.remove();
+    if (backdrop) { hidePanel(backdrop); backdrop.remove(); }
     backdrop = document.createElement('div');
     backdrop.id = 'wbs-info-dialog-backdrop';
     const card = document.createElement('div');
@@ -970,13 +971,10 @@ class BlenderApp {
     footer.style.cssText = 'display:flex;justify-content:flex-end;';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.textContent = 'Close';
-    const previous = document.activeElement;
-    keepTabInside(backdrop);
-    const close = () => {
-      backdrop.remove();
-      if (previous?.isConnected) previous.focus({preventScroll:true});
-    };
+    closeBtn.textContent = t('shell.close', 'Close');
+    titleSpan.id = 'studio-info-title';
+    card.setAttribute('aria-labelledby', titleSpan.id);
+    const close = () => { hidePanel(backdrop); backdrop.remove(); };
     closeBtn.addEventListener('click', close);
     backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
     backdrop.addEventListener('keydown', (ev) => {
@@ -985,7 +983,7 @@ class BlenderApp {
     footer.appendChild(closeBtn);
     card.append(heading, pre, footer);
     backdrop.appendChild(card);
-    document.body.appendChild(backdrop);
+    showPanel(backdrop, close);
     closeBtn.focus();
   }
 
@@ -1078,7 +1076,8 @@ class BlenderApp {
     if (this.cloudPanel) return this.cloudPanel;
     if (!this._cloudPanelPromise) {
       this._cloudPanelPromise = import('./ui/cloud-panel.js')
-        .then(({ CloudPanel }) => {
+        .then(async ({ CloudPanel }) => {
+          await preparePanel('cloud');
           if (!this.cloudPanel) {
             this.cloudPanel = new CloudPanel(this);
             window.cloudPanel = this.cloudPanel;
@@ -1097,7 +1096,8 @@ class BlenderApp {
     if (this.feedbackDialog) return this.feedbackDialog;
     if (!this._feedbackDialogPromise) {
       this._feedbackDialogPromise = import('./ui/feedback-dialog.js')
-        .then(({ FeedbackDialog }) => {
+        .then(async ({ FeedbackDialog }) => {
+          await preparePanel('feedback');
           if (!this.feedbackDialog) {
             this.feedbackDialog = new FeedbackDialog(this);
             window.feedbackDialog = this.feedbackDialog;
@@ -1115,6 +1115,7 @@ class BlenderApp {
   async _ensureShareDialog() {
     if (!this.shareDialog) {
       const { ShareDialog } = await import('./ui/share-dialog.js');
+      await preparePanel('share');
       this.shareDialog ??= new ShareDialog(this);
       window.shareDialog = this.shareDialog;
     }
@@ -1285,7 +1286,8 @@ class BlenderApp {
     if (this.historyPanel) return this.historyPanel;
     if (!this._historyPanelPromise) {
       this._historyPanelPromise = import('./ui/history-panel.js')
-        .then(({ HistoryPanelUI }) => {
+        .then(async ({ HistoryPanelUI }) => {
+          await preparePanel('history');
           if (!this.historyPanel) {
             this.historyPanel = new HistoryPanelUI({
               historyBus: this.historyBus,
@@ -1327,6 +1329,7 @@ class BlenderApp {
   async _ensureVideoRenderManager() {
     if (!this.videoRenderManager) {
       const { VideoRenderManager } = await import('./ui/video-render-dialog.js');
+      await preparePanel('video');
       this.videoRenderManager ??= new VideoRenderManager(this);
       window.videoRenderManager = this.videoRenderManager;
     }
@@ -1515,7 +1518,7 @@ class BlenderApp {
         const dialog = await this._ensureShareDialog();
         dialog.open();
       } catch (err) {
-        console.error('[ShareDialog] Không mở được hộp thoại chia sẻ:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     });
 
@@ -1524,7 +1527,7 @@ class BlenderApp {
         const panel = await this._ensureCloudPanel();
         panel.open('account');
       } catch (err) {
-        console.error('[CloudPanel] Failed to open account panel:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     });
 
@@ -1533,7 +1536,7 @@ class BlenderApp {
         const panel = await this._ensureCloudPanel();
         panel.open('community');
       } catch (err) {
-        console.error('[CloudPanel] Failed to open community panel:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     });
 
@@ -1584,11 +1587,16 @@ class BlenderApp {
 
     document.getElementById('btn-export-glb-options')?.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (!this.exportOptionsDialog) {
-        const { ExportOptionsDialog } = await import('./ui/export-dialog.js');
-        this.exportOptionsDialog = new ExportOptionsDialog(this);
+      try {
+        if (!this.exportOptionsDialog) {
+          const { ExportOptionsDialog } = await import('./ui/export-dialog.js');
+          await preparePanel('export');
+          this.exportOptionsDialog ??= new ExportOptionsDialog(this);
+        }
+        this.exportOptionsDialog.open();
+      } catch (err) {
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
-      this.exportOptionsDialog.open();
     });
 
     document.getElementById('btn-export-gltf')?.addEventListener('click', (e) => {
@@ -1654,7 +1662,7 @@ class BlenderApp {
     document.getElementById('btn-edit-undo')?.addEventListener('click', () => this.sceneManager.undo());
     document.getElementById('btn-edit-redo')?.addEventListener('click', () => this.sceneManager.redo());
     document.getElementById('btn-edit-history')?.addEventListener('click', () => {
-      this.openHistoryPanel().catch(() => {});
+      this.openHistoryPanel().catch(err => this.notify(t('shell.failed') + ' · ' + err.message, 'error'));
     });
     document.getElementById('btn-edit-duplicate')?.addEventListener('click', () => {
       if (this.engine?.duplicateSelection()) this.engine.setTransformMode('translate');
@@ -1726,7 +1734,7 @@ class BlenderApp {
         const dialog = await this._ensureFeedbackDialog();
         dialog.open();
       } catch (err) {
-        console.error('[FeedbackDialog] Failed to open:', err);
+        this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
     };
     document.getElementById('btn-beta-feedback')?.addEventListener('click', openFeedback);
@@ -2359,6 +2367,7 @@ class BlenderApp {
           if (tab.hidden || window.getComputedStyle(tab).display === 'none') return;
           const item = document.createElement('button');
           item.type = 'button';
+          item.dataset.pane = tab.dataset.pane;
           item.className = 'dock-overflow-item' + (tab.classList.contains('active') ? ' active' : '');
           const label = tab.querySelector('span:first-child')?.textContent?.trim() || tab.textContent.trim();
           const badge = tab.querySelector('.dock-tab-badge')?.textContent?.trim() || '';
@@ -2613,6 +2622,25 @@ class BlenderApp {
   }
 
   _bindWorkspaceTabs() {
+    const strip = document.getElementById('workspace-tabs');
+    if (strip) {
+      const reveal = () => {
+        const active = strip.querySelector('.active');
+        if (!active || !strip.clientWidth || strip.scrollWidth <= strip.clientWidth) return;
+        const rect = active.getBoundingClientRect();
+        const area = strip.getBoundingClientRect();
+        if (rect.left < area.left) strip.scrollLeft += rect.left - area.left;
+        else if (rect.right > area.right) strip.scrollLeft += rect.right - area.right;
+      };
+      const sync = () => {
+        for (const el of strip.querySelectorAll('[data-workspace],[data-custom-ws-id]'))
+          el.setAttribute('aria-pressed', String(el.classList.contains('active')));
+        reveal();
+      };
+      new MutationObserver(sync).observe(strip, {subtree:true,childList:true,attributes:true,attributeFilter:['class']});
+      new ResizeObserver(reveal).observe(strip);
+      sync();
+    }
     const tabs = document.querySelectorAll('.workspace-tab');
     tabs.forEach((tab) => {
       tab.addEventListener('click', () => {
@@ -2789,7 +2817,7 @@ class BlenderApp {
       // Ctrl/Cmd + Alt + Z: Open Unified Undo History panel
       if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        this.openHistoryPanel().catch(() => {});
+        this.openHistoryPanel().catch(err => this.notify(t('shell.failed') + ' · ' + err.message, 'error'));
         return;
       }
 

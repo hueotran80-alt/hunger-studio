@@ -117,6 +117,8 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
           REQUIRE_NO_SKIPS=1 node tests/test_track392_closeout.mjs --swiftshader
+          node tests/test_track54_panels.mjs
+          node tests/test_track54_redesign_stats_mobile.mjs dev
           npm run test:browser
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             npm run test:ui50:mutations

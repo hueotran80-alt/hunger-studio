@@ -141,6 +141,7 @@ const extSrv = http.createServer((_req, res) => {
   res.end(`<!doctype html><script>
     window.__EXT_EMBED__ = null;
     window.addEventListener('message', (e) => {
+      if (e.origin !== 'http://127.0.0.1:${httpPort}' || e.source !== document.querySelector('iframe')?.contentWindow) return;
       if (e.data && e.data.type === 'studio-embed' && e.data.event === 'ready') window.__EXT_EMBED__ = e.data;
     });
   </script><iframe src="http://127.0.0.1:${httpPort}/embed.html?glb=/models/Mannequin_CC0.glb&autoplay=1"></iframe>`);

@@ -1,4 +1,6 @@
-import {keepTabInside} from './shell-focus.js';
+import './panel-strings.js';
+import { applyTranslations, t, onLangChange } from '../core/i18n.js';
+import { showPanel, hidePanel } from './panel-host.js';
 /**
  * @file history-panel.js
  * @description Unified Undo History modal (#hunger-history-modal) with domain filters,
@@ -9,27 +11,7 @@ import { iconSvg } from './icons.js';
 import { escapeHtml } from '../core/escape-html.js';
 import { UnifiedHistoryBus } from '../core/history-bus.js';
 
-const DOMAIN_FILTERS = Object.freeze([
-  { id: 'all', label: 'All' },
-  { id: 'object', label: 'Object' },
-  { id: 'edit', label: 'Edit' },
-  { id: 'sculpt', label: 'Sculpt' },
-  { id: 'paint', label: 'Paint' },
-  { id: 'timeline', label: 'Timeline' },
-  { id: 'material', label: 'Material' },
-  { id: 'physics', label: 'Physics' },
-]);
-
-const DOMAIN_LABELS = Object.freeze({
-  object: 'Object',
-  edit: 'Edit',
-  sculpt: 'Sculpt',
-  paint: 'Paint',
-  timeline: 'Timeline',
-  material: 'Material',
-  physics: 'Physics',
-  system: 'System',
-});
+const DOMAIN_FILTERS = ['all', 'object', 'edit', 'sculpt', 'paint', 'timeline', 'material', 'physics'];
 
 function formatTimeHMS(timestamp) {
   const d = new Date(Number(timestamp) || Date.now());
@@ -46,314 +28,6 @@ function formatBytes(bytes) {
   return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function ensureStyles() {
-  if (typeof document === 'undefined') return;
-  if (document.getElementById('hunger-history-styles')) return;
-  const style = document.createElement('style');
-  style.id = 'hunger-history-styles';
-  style.textContent = `
-    .hunger-history-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: var(--z-modal);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: clamp(12px, 2.5dvh, 28px) clamp(12px, 2.5dvw, 28px);
-      background: var(--backdrop-scrim, rgba(10, 12, 16, 0.68));
-
-    }
-    .hunger-history-backdrop[hidden] {
-      display: none !important;
-    }
-    .hunger-history-dialog {
-      width: min(680px, 100%);
-      max-height: min(82dvh, 720px);
-      display: flex;
-      flex-direction: column;
-      background: var(--surface-0, #1d2025);
-      color: var(--text-primary, #eceff4);
-      border: 1px solid var(--border-strong, #3e4553);
-      border-radius: 10px;
-      box-shadow: var(--shadow-modal, 0 18px 48px rgba(0, 0, 0, 0.62));
-      overflow: hidden;
-      font-family: inherit;
-    }
-    .hunger-history-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 12px 16px;
-      background: var(--surface-1, #23272e);
-      border-bottom: 1px solid var(--border-base, #2d323c);
-    }
-    .hunger-history-title-wrap {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-    .hunger-history-title {
-      margin: 0;
-      font-size: 14px;
-      font-weight: 600;
-      color: var(--text-primary, #eceff4);
-      letter-spacing: 0.01em;
-    }
-    .hunger-history-count-badge {
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--surface-2, #2b3039);
-      border: 1px solid var(--border-base, #2d323c);
-      color: var(--text-secondary, #a2abb9);
-      font-size: 11px;
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-    }
-    .hunger-history-close {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 28px;
-      height: 28px;
-      border: 1px solid transparent;
-      border-radius: 6px;
-      background: transparent;
-      color: var(--text-secondary, #a2abb9);
-      cursor: pointer;
-    }
-    .hunger-history-close:hover {
-      background: var(--surface-2, #2b3039);
-      color: var(--text-primary, #eceff4);
-    }
-    .hunger-history-close:focus-visible {
-      outline: none;
-      box-shadow: var(--focus-ring, 0 0 0 2px var(--accent-primary, #d97706));
-    }
-    .hunger-history-filters {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      padding: 10px 16px;
-      background: var(--surface-0, #1d2025);
-      border-bottom: 1px solid var(--border-base, #2d323c);
-    }
-    .hunger-history-pill {
-      padding: 4px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--border-base, #2d323c);
-      background: var(--surface-1, #23272e);
-      color: var(--text-secondary, #a2abb9);
-      font-size: 11px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-    }
-    .hunger-history-pill:hover {
-      background: var(--surface-2, #2b3039);
-      color: var(--text-primary, #eceff4);
-    }
-    .hunger-history-pill.active {
-      background: var(--accent-primary, #d97706);
-      border-color: var(--accent-primary, #d97706);
-      color: var(--text-on-accent, #ffffff);
-      font-weight: 600;
-    }
-    .hunger-history-pill:focus-visible {
-      outline: none;
-      box-shadow: var(--focus-ring, 0 0 0 2px var(--accent-primary, #d97706));
-    }
-    .hunger-history-memory {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding: 9px 16px;
-      background: var(--surface-1, #23272e);
-      border-bottom: 1px solid var(--border-base, #2d323c);
-    }
-    .hunger-history-memory-meta {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 11px;
-      color: var(--text-secondary, #a2abb9);
-      font-variant-numeric: tabular-nums;
-    }
-    .hunger-history-memory-track {
-      width: 100%;
-      height: 5px;
-      border-radius: 999px;
-      background: var(--surface-input, #16181d);
-      border: 1px solid var(--border-dark, #121418);
-      overflow: hidden;
-    }
-    .hunger-history-memory-fill {
-      height: 100%;
-      border-radius: 999px;
-      background: var(--accent-primary, #d97706);
-      transition: width 0.16s ease, background-color 0.16s ease;
-    }
-    .hunger-history-memory-fill.is-warn {
-      background: var(--semantic-warn, #f59e0b);
-    }
-    .hunger-history-memory-fill.is-danger {
-      background: var(--semantic-danger, #ef4444);
-    }
-    .hunger-history-list {
-      flex: 1 1 auto;
-      min-height: 200px;
-      overflow-y: auto;
-      padding: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      background: var(--surface-canvas, #181a1e);
-    }
-    .hunger-history-row {
-      width: 100%;
-      display: grid;
-      grid-template-columns: 32px 68px minmax(0, 1fr) 64px 66px;
-      align-items: center;
-      gap: 8px;
-      padding: 7px 10px;
-      border-radius: 6px;
-      border: 1px solid transparent;
-      background: var(--surface-1, #23272e);
-      color: var(--text-primary, #eceff4);
-      text-align: left;
-      font-size: 12px;
-      cursor: pointer;
-    }
-    .hunger-history-row:hover {
-      background: var(--surface-2, #2b3039);
-      border-color: var(--border-base, #2d323c);
-    }
-    .hunger-history-row:focus-visible {
-      outline: none;
-      box-shadow: var(--focus-ring, 0 0 0 2px var(--accent-primary, #d97706));
-    }
-    .hunger-history-row.is-current {
-      background: var(--surface-2, #2b3039);
-      border-color: var(--accent-primary, #d97706);
-    }
-    .hunger-history-row.is-redo {
-      opacity: 0.52;
-      background: var(--surface-0, #1d2025);
-    }
-    .hunger-history-row.is-redo:hover {
-      opacity: 0.85;
-    }
-    .hunger-history-idx {
-      color: var(--text-muted, #96a0b0);
-      font-size: 11px;
-      font-variant-numeric: tabular-nums;
-      text-align: right;
-    }
-    .hunger-history-domain {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 2px 6px;
-      border-radius: 4px;
-      font-size: 10px;
-      font-weight: 600;
-      letter-spacing: 0.02em;
-      text-transform: uppercase;
-      background: var(--surface-3, #343a46);
-      color: var(--text-secondary, #a2abb9);
-      border: 1px solid var(--border-base, #2d323c);
-    }
-    .hunger-history-domain[data-domain="paint"] {
-      background: var(--semantic-info-bg, rgba(56, 189, 248, 0.12));
-      border-color: var(--semantic-info-border, rgba(56, 189, 248, 0.34));
-      color: var(--semantic-info, #38bdf8);
-    }
-    .hunger-history-domain[data-domain="sculpt"] {
-      background: var(--semantic-warn-bg, rgba(245, 158, 11, 0.14));
-      border-color: var(--semantic-warn-border, rgba(245, 158, 11, 0.36));
-      color: var(--semantic-warn, #f59e0b);
-    }
-    .hunger-history-domain[data-domain="edit"] {
-      background: var(--semantic-ok-bg, rgba(16, 185, 129, 0.14));
-      border-color: var(--semantic-ok-border, rgba(16, 185, 129, 0.36));
-      color: var(--semantic-ok, #10b981);
-    }
-    .hunger-history-desc {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-weight: 500;
-    }
-    .hunger-history-time,
-    .hunger-history-size {
-      color: var(--text-muted, #96a0b0);
-      font-size: 11px;
-      text-align: right;
-      font-variant-numeric: tabular-nums;
-    }
-    .hunger-history-empty {
-      padding: 28px 16px;
-      text-align: center;
-      font-size: 12px;
-      color: var(--text-muted, #96a0b0);
-    }
-    .hunger-history-footer {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 10px 16px;
-      background: var(--surface-1, #23272e);
-      border-top: 1px solid var(--border-base, #2d323c);
-    }
-    .hunger-history-footer-group {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .hunger-history-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 12px;
-      border-radius: 6px;
-      border: 1px solid var(--border-base, #2d323c);
-      background: var(--surface-2, #2b3039);
-      color: var(--text-primary, #eceff4);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .hunger-history-btn:hover:not(:disabled) {
-      background: var(--surface-3, #343a46);
-      border-color: var(--border-strong, #3e4553);
-    }
-    .hunger-history-btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-    .hunger-history-btn.primary {
-      background: var(--accent-primary, #d97706);
-      border-color: var(--accent-primary, #d97706);
-      color: var(--text-on-accent, #ffffff);
-      font-weight: 600;
-    }
-    .hunger-history-btn.primary:hover:not(:disabled) {
-      background: var(--accent-hover, #ea8a1a);
-    }
-    .hunger-history-btn.danger:hover:not(:disabled) {
-      background: var(--semantic-danger-bg, rgba(239, 68, 68, 0.14));
-      border-color: var(--semantic-danger-border, rgba(239, 68, 68, 0.36));
-      color: var(--semantic-danger, #ef4444);
-    }
-    .hunger-history-btn:focus-visible {
-      outline: none;
-      box-shadow: var(--focus-ring, 0 0 0 2px var(--accent-primary, #d97706));
-    }
-  `;
-  document.head.appendChild(style);
-}
 
 export class HistoryPanelUI {
   /**
@@ -374,10 +48,9 @@ export class HistoryPanelUI {
 
     this.activeDomain = 'all';
     this._modal = null;
-    this._previousFocus = null;
     this._unsubHistory = null;
-    this._onWindowKeyDown = this._onWindowKeyDown.bind(this);
     this._onModalClick = this._onModalClick.bind(this);
+    this._unsubLang = onLangChange(() => { if (this.isOpen()) this.render(); });
 
     if (this.sceneManager && typeof this.sceneManager.on === 'function') {
       this._unsubHistory = this.sceneManager.on('historyChanged', () => {
@@ -392,29 +65,17 @@ export class HistoryPanelUI {
 
   open() {
     if (typeof document === 'undefined') return;
-    ensureStyles();
     if (!this._modal) {
       this._modal = this._createModal();
       document.body.appendChild(this._modal);
     }
-    this._previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    this._modal.removeAttribute('hidden');
     this.render();
-    window.addEventListener('keydown', this._onWindowKeyDown, true);
-    const closeBtn = this._modal.querySelector('#hunger-history-close');
-    closeBtn?.focus?.();
+    showPanel(this._modal, () => this.close(), 'history');
+    this._modal.querySelector('#hunger-history-close')?.focus();
   }
 
   close() {
-    if (!this._modal) return;
-    this._modal.setAttribute('hidden', '');
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('keydown', this._onWindowKeyDown, true);
-    }
-    if (this._previousFocus && typeof this._previousFocus.focus === 'function') {
-      try { this._previousFocus.focus(); } catch (_) {}
-    }
-    this._previousFocus = null;
+    hidePanel(this._modal);
   }
 
   toggle() {
@@ -424,7 +85,6 @@ export class HistoryPanelUI {
 
   _createModal() {
     const backdrop = document.createElement('div');
-    keepTabInside(backdrop);
     backdrop.id = 'hunger-history-modal';
     backdrop.className = 'hunger-history-backdrop';
     backdrop.setAttribute('role', 'dialog');
@@ -439,15 +99,6 @@ export class HistoryPanelUI {
 
     backdrop.innerHTML = '<div class="hunger-history-dialog"></div>';
     return backdrop;
-  }
-
-  _onWindowKeyDown(e) {
-    if (!this.isOpen()) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      this.close();
-    }
   }
 
   _onModalClick(e) {
@@ -556,8 +207,8 @@ export class HistoryPanelUI {
       : snap.items.filter((item) => !item.isBase && item.domain === this.activeDomain);
 
     const pillsHtml = DOMAIN_FILTERS.map((f) => {
-      const isActive = this.activeDomain === f.id;
-      return `<button type="button" class="hunger-history-pill ${isActive ? 'active' : ''}" data-history-domain="${escapeHtml(f.id)}" aria-pressed="${isActive}">${escapeHtml(f.label)}</button>`;
+      const isActive = this.activeDomain === f;
+      return `<button type="button" class="hunger-history-pill ${isActive ? 'active' : ''}" data-history-domain="${escapeHtml(f)}" aria-pressed="${isActive}">${escapeHtml(t('panel.'+f))}</button>`;
     }).join('');
 
     const rowsHtml = filteredItems.length > 0
@@ -566,14 +217,14 @@ export class HistoryPanelUI {
             return `
               <button type="button" role="option" aria-selected="${item.isCurrent}" class="hunger-history-row ${item.isCurrent ? 'is-current' : ''}" data-history-index="0">
                 <span class="hunger-history-idx tabular-nums">0</span>
-                <span class="hunger-history-domain" data-domain="system">System</span>
-                <span class="hunger-history-desc">0 · Initial State</span>
+                <span class="hunger-history-domain" data-domain="system" data-i18n="panel.system">System</span>
+                <span class="hunger-history-desc" data-i18n="panel.initial">0 · Initial State</span>
                 <span class="hunger-history-time tabular-nums">${escapeHtml(formatTimeHMS(item.timestamp))}</span>
                 <span class="hunger-history-size tabular-nums">0 B</span>
               </button>
             `;
           }
-          const domainLabel = DOMAIN_LABELS[item.domain] || 'Object';
+          const domainLabel = t('panel.'+item.domain,t('panel.object'));
           const rowClasses = [
             'hunger-history-row',
             item.isCurrent ? 'is-current' : '',
@@ -589,7 +240,7 @@ export class HistoryPanelUI {
             </button>
           `;
         }).join('')
-      : '<div class="hunger-history-empty">No history steps in this domain.</div>';
+      : '<div class="hunger-history-empty" data-i18n="panel.empty">No history steps in this domain.</div>';
 
     const canUndo = snap.undoCount > 0;
     const canRedo = snap.redoCount > 0;
@@ -599,15 +250,15 @@ export class HistoryPanelUI {
       <div class="hunger-history-header">
         <div class="hunger-history-title-wrap">
           ${iconSvg('layers', { size: 16 })}
-          <h2 class="hunger-history-title" id="hunger-history-title">Undo History</h2>
+          <h2 class="hunger-history-title" id="hunger-history-title" data-i18n="panel.history">Undo History</h2>
           <span class="hunger-history-count-badge tabular-nums">${snap.undoCount} / ${snap.undoCount + snap.redoCount}</span>
         </div>
-        <button type="button" class="hunger-history-close" id="hunger-history-close" aria-label="Close">
+        <button type="button" class="hunger-history-close" id="hunger-history-close" data-i18n-aria="panel.close" aria-label="Close">
           ${iconSvg('close', { size: 16 })}
         </button>
       </div>
 
-      <div class="hunger-history-filters" role="group" aria-label="Domain filter">
+      <div class="hunger-history-filters" role="group" data-i18n-aria="panel.domain" aria-label="Domain filter">
         ${pillsHtml}
       </div>
 
@@ -621,7 +272,7 @@ export class HistoryPanelUI {
         </div>
       </div>
 
-      <div class="hunger-history-list" role="listbox" aria-label="History steps">
+      <div class="hunger-history-list" role="listbox" data-i18n-aria="panel.steps" aria-label="History steps">
         ${rowsHtml}
       </div>
 
@@ -629,25 +280,27 @@ export class HistoryPanelUI {
         <div class="hunger-history-footer-group">
           <button type="button" class="hunger-history-btn" id="hunger-history-undo" ${canUndo ? '' : 'disabled'}>
             ${iconSvg('reset', { size: 13 })}
-            <span>Undo</span>
+            <span data-i18n="panel.undo">Undo</span>
           </button>
           <button type="button" class="hunger-history-btn" id="hunger-history-redo" ${canRedo ? '' : 'disabled'}>
             ${iconSvg('chevronRight', { size: 13 })}
-            <span>Redo</span>
+            <span data-i18n="panel.redo">Redo</span>
           </button>
           <button type="button" class="hunger-history-btn danger" id="hunger-history-clear" ${hasAny ? '' : 'disabled'}>
-            <span>Clear History</span>
+            <span data-i18n="panel.clear">Clear History</span>
           </button>
         </div>
         <button type="button" class="hunger-history-btn primary" id="hunger-history-done">
           ${iconSvg('check', { size: 13 })}
-          <span>Done</span>
+          <span data-i18n="panel.done">Done</span>
         </button>
       </div>
     `;
+    applyTranslations(dialog);
   }
 
   dispose() {
+    this._unsubLang?.();
     this.close();
     if (typeof this._unsubHistory === 'function') {
       this._unsubHistory();

@@ -64,10 +64,14 @@ try {
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     return {
       statusBar: document.getElementById('status-bar-stats')?.textContent?.trim() || '',
-      stats: window.viewportStats ? document.getElementById('viewport-stats-overlay')?.textContent?.replace(/\\s+/g, ' ').trim() : '',
+      values: ['verts','edges','faces','tris'].map(k => document.getElementById('vp-stat-'+k).textContent),
     };
   })()`);
-  assert.ok(!afterSphere.statusBar.includes('Objects: 1/2') && !afterSphere.statusBar.includes('Verts: 8 |'), `UV Sphere must increase stats: ${afterSphere.statusBar}`);
+  const labels = ['Verts','Edges','Faces','Tris'];
+  afterSphere.values.forEach((value, i) => {
+    assert.ok(Number(value.replace(/[^0-9]/g, '')) > [8,12,6,12][i], labels[i]+' did not increase');
+    assert.ok(afterSphere.statusBar.split(' | ').includes(labels[i]+': '+value), afterSphere.statusBar);
+  });
   console.log('PASS UV Sphere live stats update', afterSphere.statusBar);
 
   // Undo UV Sphere, enter Edit Mode on default Cube, select 4 vertices -> verify selected/total 4/8
@@ -123,7 +127,6 @@ try {
 
   // VI translation check
   const viRes = await ev(`(async () => {
-    const { setLang, applyTranslations } = await import('/js/core/i18n.js').catch(() => ({}));
     document.getElementById('btn-lang-toggle').click();
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const vi = {
@@ -167,11 +170,12 @@ try {
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     const closed = Boolean(panel?.classList.contains('hidden'));
     document.getElementById('btn-header-export').click();
-    await new Promise(r => setTimeout(r, 250));
-    const exportOpen = Boolean(document.querySelector('#hunger-export-options-overlay, .wbs-modal-backdrop, dialog[open]'));
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    document.querySelector('#hunger-export-options-overlay .exp-close, #hunger-export-options-overlay button[data-action="cancel"]')?.click();
-    document.getElementById('hunger-export-options-overlay')?.remove();
+    const exportSelector = 'dialog:modal #hunger-export-options-overlay:not([hidden])';
+    for (let i=0; i<150 && !document.querySelector(exportSelector); i++) await new Promise(r=>setTimeout(r, 40));
+    const overlay = document.querySelector(exportSelector);
+    const exportOpen = !!overlay && overlay.contains(document.activeElement) && overlay.getBoundingClientRect().height>0;
+    overlay?.querySelector('#exp-dlg-cancel').click();
+    if (document.querySelector('dialog:modal')) throw Error('Export modal leaked after cancellation');
     return { floatingLeftClear, fullWidthComposer, headerUnclipped, expandedOk, collapsedEsc, closed, exportOpen };
   })()`);
   assert.deepEqual(ctaRes, {
@@ -216,30 +220,66 @@ try {
     bChip?.click();
     const bd = dv?.api?.getPanel('bottom-dock');
     const bottomDockHeaderHidden = Boolean(bd?.group?.header?.hidden);
-    const vpContainer = document.querySelector('.blender-viewport-container') || document.getElementById('viewport-canvas-host');
     const dropOverlay = document.getElementById('viewport-drop-overlay');
-    const nonFileDrag = new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() });
-    vpContainer?.dispatchEvent(nonFileDrag);
-    const nonFileDragOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() });
-    vpContainer?.dispatchEvent(nonFileDragOver);
-    const ignoresNonFileDrag = !dropOverlay?.classList.contains('active') && !nonFileDrag.defaultPrevented;
-    const vhSprites = (engine?.viewHelper?.children || []).filter((c) => c.isSprite);
-    const hasLabeledAxisSprites = vhSprites.length >= 6 && vhSprites.some((s) => s.material?.map?.image);
+    const vpContainer = dropOverlay.parentElement;
+    const drag = (type, dataTransfer) => {
+      const event = new DragEvent(type, {bubbles:true, cancelable:true, dataTransfer});
+      vpContainer.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const text = new DataTransfer();
+    text.setData('text/plain', 'Panel');
+    const ignoresNonFileDrag = !drag('dragenter',text) && !drag('dragover',text) && !dropOverlay.classList.contains('active');
+    const files = new DataTransfer();
+    files.items.add(new File(['mesh'], 'mesh.obj'));
+    const acceptsFiles = vpContainer.id === 'viewport-canvas-host' && drag('dragenter',files) && drag('dragover',files)
+      && dropOverlay.classList.contains('active') && drag('dragleave',files) && !dropOverlay.classList.contains('active');
+    const hasLabeledAxisSprites = ['posX','posY','posZ'].every(type => {
+      const label = engine.viewHelper.children.find(c => c.userData.type === type);
+      const pixels = label.material.map.image.getContext('2d').getImageData(24,24,16,16).data;
+      for (let i=0; i<pixels.length; i+=4) {
+        if (pixels[i+3]>240 && Math.max(pixels[i],pixels[i+1],pixels[i+2])<55) return true;
+      }
+      return false;
+    });
     return {
       prevented, escapedOk, clayOn, clayOff, autoRestoredOnMaterial,
       tierDefault, hasBreakdown: popText.includes('Mesh Tex') && popText.includes('Env HDRI'),
-      bottomDockHeaderHidden, ignoresNonFileDrag, hasLabeledAxisSprites,
+      bottomDockHeaderHidden, ignoresNonFileDrag, acceptsFiles, hasLabeledAxisSprites,
     };
   })()`);
   assert.deepEqual(uxFixes, {
     prevented: true, escapedOk: true, clayOn: true, clayOff: true, autoRestoredOnMaterial: true,
     tierDefault: 'studio', hasBreakdown: true,
-    bottomDockHeaderHidden: true, ignoresNonFileDrag: true, hasLabeledAxisSprites: true,
+    bottomDockHeaderHidden: true, ignoresNonFileDrag: true, acceptsFiles: true, hasLabeledAxisSprites: true,
   }, JSON.stringify(uxFixes));
   console.log('PASS Dockview hidden Panels bar + file-only drop guard + XYZ ViewHelper + No-Shader + Studio VRAM');
 
-  // Fluid zero-fixed-frame responsiveness across 5 viewports
-  const sizes = [[1440, 900], [1280, 800], [860, 720], [390, 844], [360, 800]];
+  // Verify hit testing at the bottom of the portal, including after resize.
+  await resize(1280, 720);
+  await waitFrames();
+  await ev("document.getElementById('btn-shading-popover').click();true");
+  for (const [width,height] of [[1280,720],[820,560]]) {
+    await resize(width,height);
+    await waitFrames();
+    const reachable=await ev(`(async()=>{
+      const panel=document.getElementById('viewport-shading-popover');
+      panel.scrollTop=panel.scrollHeight;
+      await new Promise(r=>setTimeout(r,200));
+      const rect=panel.getBoundingClientRect();
+      const last=[...panel.querySelectorAll('button,select,input')].filter(el=>el.getClientRects().length).at(-1);
+      const r=last.getBoundingClientRect();
+      const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+      return panel.parentElement===document.body && rect.bottom<=innerHeight && r.top>=rect.top && r.bottom<=rect.bottom+1
+        && panel.contains(hit) && (!panel.showPopover || panel.matches(':popover-open'));
+    })()`);
+    assert.equal(reachable,true,'last shading control at '+width);
+  }
+  await ev("document.getElementById('btn-popover-close').click();true");
+  console.log('PASS Shading portal hit test at 1280x720 and 820x560');
+
+  // Fluid zero-fixed-frame responsiveness
+  const sizes = [[1440, 900], [1280, 720], [1024, 768], [860, 720], [820, 720], [390, 844], [360, 800]];
   for (const [w, h] of sizes) {
     await resize(w, h);
     await waitFrames();
@@ -249,6 +289,12 @@ try {
       const canvas = engine.renderer.domElement.getBoundingClientRect();
       const status = document.getElementById('studio-status-bar').getBoundingClientRect();
       return {
+        workspaceVisible: (() => {
+          const strip = document.querySelector('#workspace-tabs');
+          const active = strip.querySelector('.workspace-tab.active');
+          const bounds = strip.getBoundingClientRect(), r = active.getBoundingClientRect();
+          return active.getAttribute('aria-pressed')==='true' && r.width>0 && r.left>=bounds.left-1 && r.right<=bounds.right+1;
+        })(),
         overflow: document.documentElement.scrollWidth - window.innerWidth,
         headerH: Math.round(header.height),
         vpHeaderH: Math.round(vpHeader.height),
@@ -257,6 +303,7 @@ try {
         statusText: document.getElementById('status-bar-stats')?.textContent?.trim() || '',
       };
     })()`);
+    assert.equal(m.workspaceVisible, true, 'Clipped active tab at '+w);
     assert.ok(m.overflow <= 1, `Horizontal overflow at ${w}x${h}: ${m.overflow}`);
     if (w <= 600) {
       assert.ok(m.headerH <= 80, `Phone header too tall at ${w}x${h}: ${m.headerH}px`);
