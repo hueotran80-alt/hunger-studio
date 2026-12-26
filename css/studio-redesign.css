@@ -108,11 +108,15 @@ body.app-fullscreen-viewport .studio-status-bar { display: none; }
 .blender-copilot-panel .copilot-btn-icon { width: 24px !important; height: 24px !important; font-size: 13px !important; }
 .blender-copilot-panel:not(.copilot-expanded) .copilot-provider-badge { display: none !important; }
 .blender-copilot-panel .copilot-msg-bubble { font-size: 13px !important; line-height: 1.55 !important; }
-.blender-copilot-panel:not(.copilot-expanded) :is(.copilot-skills-bar, .copilot-quick-prompts) {
+.blender-copilot-panel:not(.copilot-expanded) .copilot-skills-bar {
+  display: grid !important; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)) !important;
+  gap: 3px !important; padding: 5px 8px !important; max-height: none !important; overflow: visible !important;
+}
+.blender-copilot-panel:not(.copilot-expanded) .copilot-quick-prompts {
   display: flex !important; flex-wrap: nowrap !important; overflow-x: auto !important; overflow-y: hidden !important;
   scrollbar-width: none; gap: 4px !important; padding: 5px 8px !important; max-height: none !important;
 }
-.blender-copilot-panel:not(.copilot-expanded) :is(.copilot-skills-bar, .copilot-quick-prompts)::-webkit-scrollbar { display: none; }
+.blender-copilot-panel:not(.copilot-expanded) .copilot-quick-prompts::-webkit-scrollbar { display: none; }
 .blender-copilot-panel .copilot-input-area {
   display: grid !important; grid-template-columns: auto auto auto auto 1fr auto;
   grid-template-rows: auto auto; gap: 6px !important; padding: 8px 10px !important; align-items: center !important;
