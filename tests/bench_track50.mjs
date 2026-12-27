@@ -129,7 +129,7 @@ async function measure(steady) {
 const rows = [];
 const real=process.env.TRACK50_BACKEND==='python';
 const start=real?servePython:serve;
-const builds = { current: await start(process.cwd() + '/dist',ranges) };
+const builds = { current: await start(process.env.CANDIDATE_DIST || process.cwd() + '/dist',ranges) };
 try {
   if (reference) builds.reference = await start(reference,ranges);
   for (let i = 0; i < pairs; i++) {

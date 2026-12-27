@@ -6,6 +6,7 @@
   "description": "Additive production build (Vite) for the static ES-module studio. Dev flow stays: python server.py on :8080.",
   "scripts": {
     "build": "vite build",
+    "bench:compare": "node scripts/bench-compare.mjs",
     "build:cdn": "STUDIO_R2_CDN=1 vite build",
     "build:wasm:mocap": "cargo build --manifest-path crates/mocap_kernel/Cargo.toml --release --target wasm32-unknown-unknown && cp crates/mocap_kernel/target/wasm32-unknown-unknown/release/mocap_kernel.wasm vendor/wasm/mocap_kernel.wasm",
     "build:wasm:mesh": "cargo build --manifest-path crates/mesh_kernel/Cargo.toml --release --target wasm32-unknown-unknown && cp crates/mesh_kernel/target/wasm32-unknown-unknown/release/mesh_kernel.wasm vendor/wasm/mesh_kernel.wasm",
