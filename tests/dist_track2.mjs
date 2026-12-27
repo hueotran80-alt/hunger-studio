@@ -17,9 +17,20 @@ export async function verifyTrack2(check, tab) {
       if (igesLoaded()) throw new Error('IGES worker loaded before IGES import');
       const iges = await load(new File([atob('${fixture}')],'part.iges'));
       const size = m => m.geometry.boundingBox.getSize(new THREE.Vector3()).toArray().map(x=>+x.toFixed(4));
-      return [size(part),size(brep),size(iges),!!iges.geometry.userData.occtBrep];
+      const metres = new THREE.Mesh(new THREE.BoxGeometry(.01,.01,.01));
+      metres.geometry.computeBoundingBox();
+      app.sceneManager.select(iges);
+      const exported = await registry.executeCommand('cad.export_step',app,{download:false});
+      const again = await load(new File([exported],'from-iges.step'));
+      const {buffer} = await exporter.exportGLTF(iges,{download:false,quiet:true});
+      const {GLTFLoader} = await exporter._loadAddon('loaders/GLTFLoader.js');
+      const {scene} = await new GLTFLoader().parseAsync(buffer,'');
+      const worldSize = mesh => new THREE.Box3().setFromObject(mesh,true).getSize(new THREE.Vector3())
+        .toArray().map(x=>+x.toFixed(6));
+      return [size(part),size(brep),worldSize(iges),worldSize(metres),worldSize(again),worldSize(scene),!!iges.geometry.userData.occtBrep];
     })()`);
-    assert.deepEqual(state, [[4,3,4],[4,3,4],[10,10,10],true]);
+    const tenMm = [0.01,0.01,0.01];
+    assert.deepEqual(state, [[4,3,4],[4,3,4],tenMm,tenMm,tenMm,tenMm,true]);
   });
 
   await check('Production character modifiers retain morphs, weights and working bones', async () => {

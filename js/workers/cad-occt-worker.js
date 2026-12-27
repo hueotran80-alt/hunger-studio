@@ -458,26 +458,19 @@ self.onmessage = async (event) => {
   try {
     const kernel = await _getKernel();
 
-    if (type === 'importStep') {
-      const shape = kernel.importStep(payload.data);
-      try {
-        const mesh = _tessellateShape(kernel, shape, payload);
-        _postTessellated(id, mesh);
-      } finally {
-        _releaseSafe(kernel, shape);
-      }
-      return;
-    }
-
-    if (type === 'importBrep') {
-      const shape = payload.binary
+    if (type === 'importStep' || type === 'importBrep') {
+      // Both exchange readers resolve source units to OCCT millimetres.
+      // Internal BREP (including saved edits) is already in scene metres.
+      const step = type === 'importStep';
+      const shape = step ? kernel.importStep(payload.data) : payload.binary
         ? kernel.fromBREPBinary(new Uint8Array(payload.data))
         : kernel.fromBREP(typeof payload.data === 'string' ? payload.data : new TextDecoder().decode(payload.data));
+      let metres;
       try {
-        const mesh = _tessellateShape(kernel, shape, payload);
-        _postTessellated(id, mesh);
+        if (step || payload.fromIges) metres = kernel.scale(shape, { x:0, y:0, z:0 }, 0.001);
+        _postTessellated(id, _tessellateShape(kernel, metres ?? shape, payload));
       } finally {
-        _releaseSafe(kernel, shape);
+        _releaseSafe(kernel, metres, shape);
       }
       return;
     }
@@ -486,20 +479,23 @@ self.onmessage = async (event) => {
       const shape = payload.brep
         ? kernel.fromBREP(payload.brep)
         : _buildPrimitive(kernel, payload.primitive, payload.params);
-      let transformed;
+      let transformed, millimetres;
       try {
         if (payload.matrix) {
           transformed = payload.affine
             ? kernel.generalTransform(shape, payload.matrix)
             : kernel.transform(shape, payload.matrix);
         }
-        const stepText = kernel.exportStep(transformed ?? shape, {
+        // Apply scene translations before unit conversion. STEP unit controls
+        // file encoding only, the kernel always consumes millimetres.
+        millimetres = kernel.scale(transformed ?? shape, { x:0, y:0, z:0 }, 1000);
+        const stepText = kernel.exportStep(millimetres, {
           unit: payload.unit,
           schema: payload.schema,
         });
         self.postMessage({ id, ok: true, stepText });
       } finally {
-        _releaseSafe(kernel, transformed, shape);
+        _releaseSafe(kernel, millimetres, transformed, shape);
       }
       return;
     }

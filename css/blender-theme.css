@@ -804,7 +804,18 @@ body.sculpt-mode-active #btn-vp-snap {
 }
 
 /* Edit Mode Component Selector Group & Modeling Actions */
+/* Component selection and edit actions get a scrollable row of their own. */
+.viewport-header:has(#viewport-mode option[value="edit"]:checked) {
+  height: auto;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  padding-block: 2px;
+}
+.viewport-header:has(#viewport-mode option[value="edit"]:checked) .viewport-header-left {
+  flex: 1 1 100%;
+}
 .edit-mode-selector-group {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 3px;

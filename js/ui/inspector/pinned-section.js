@@ -2,6 +2,7 @@
  * Inspector Quick/Pinned Properties, Mesh Statistics & Shared Material Helpers.
  * Extracted from js/ui/inspector.js (Track 5.3 Wave 2).
  */
+import { isUnassignedClay } from '../../core/editable-material.js';
 import { escapeHtml } from '../../core/escape-html.js';
 import { userPreferences } from '../../core/user-preferences.js';
 import { iconSvg } from '../icons.js';
@@ -37,7 +38,7 @@ export function backupOriginalMaterialsIfNeeded(meshes) {
     m.userData = m.userData || {};
     if (m.userData.__importedMaterial) continue;
     const mats = Array.isArray(m.material) ? m.material : [m.material];
-    if (mats.some((mt) => mt && !mt.userData?.isDefaultClay)) {
+    if (mats.some((mt) => !isUnassignedClay(mt))) {
       m.userData.__importedMaterial = Array.isArray(m.material)
         ? m.material.map((mt) => mt?.clone?.() || mt)
         : (m.material.clone?.() || m.material);
@@ -158,7 +159,7 @@ export function renderPinnedPropertiesSection(insp) {
           ${createPinButtonHtml('transform.scale', 'Scale')}
         </div>
       `);
-    } else if (propId === 'material.color' && mat && !mat.userData?.isDefaultClay) {
+    } else if (propId === 'material.color' && !isUnassignedClay(mat)) {
       const hex = mat.color ? `#${mat.color.getHexString()}` : '#cccccc';
       rowsHtml.push(`
         <div class="prop-row" data-pinned-row="material.color">
@@ -170,7 +171,7 @@ export function renderPinnedPropertiesSection(insp) {
           ${createPinButtonHtml('material.color', 'Base Color')}
         </div>
       `);
-    } else if (propId === 'material.roughness' && mat && !mat.userData?.isDefaultClay) {
+    } else if (propId === 'material.roughness' && !isUnassignedClay(mat)) {
       const rough = mat.roughness !== undefined ? mat.roughness : 0.5;
       rowsHtml.push(`
         <div class="prop-row" data-pinned-row="material.roughness">
@@ -182,7 +183,7 @@ export function renderPinnedPropertiesSection(insp) {
           ${createPinButtonHtml('material.roughness', 'Roughness')}
         </div>
       `);
-    } else if (propId === 'material.metalness' && mat && !mat.userData?.isDefaultClay) {
+    } else if (propId === 'material.metalness' && !isUnassignedClay(mat)) {
       const metal = mat.metalness !== undefined ? mat.metalness : 0.0;
       rowsHtml.push(`
         <div class="prop-row" data-pinned-row="material.metalness">
@@ -337,20 +338,29 @@ export function renderMaterialQuickCard(insp) {
 
   bindPinToggleButtons(insp, card.body);
 
+  const materialName = `${insp.targetObject.name || 'Object'}_Material`;
   const bindQuick = (el, label, captureFn, applyFn) => {
     if (!el) return;
     insp._bindInspectorTransaction(
       el,
       label,
-      captureFn,
+      () => ({ value:captureFn(), clay:mat.userData.isDefaultClay, name:mat.name }),
       (e) => {
+        const before = captureFn();
         applyFn(e.target.value);
+        if (mat.userData.isDefaultClay && captureFn() !== before) {
+          mat.userData.isDefaultClay = false;
+          mat.name = materialName;
+          card.body.querySelector('.prop-value').textContent = materialName;
+        }
         mat.needsUpdate = true;
         insp.sceneManager?.markEdited?.();
         insp.sceneManager?.requestRender?.();
       },
       (saved) => {
-        applyFn(saved);
+        applyFn(saved.value);
+        mat.userData.isDefaultClay = saved.clay;
+        mat.name = saved.name;
         mat.needsUpdate = true;
         insp.sceneManager?.requestRender?.();
         insp.render();

@@ -1,22 +1,32 @@
 /**
- * WebGPURenderer TSL RenderPipeline backend for PostProcessingManager.
+ * WebGPURenderer TSL post-processing backend for PostProcessingManager.
  * File: js/render/post-processing-tsl.js
  */
-import { RenderPipeline } from 'three/webgpu';
-import { pass, vec4, float, uniform, mix } from 'three/tsl';
+import { NodeMaterial, NodeUpdateType, QuadMesh, RenderPipeline } from 'three/webgpu';
+import { pass, vec4, float, uniform, mix, viewportOpaqueMipTexture } from 'three/tsl';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { dof } from 'three/addons/tsl/display/DepthOfFieldNode.js';
+import { computeBloom } from './compute-bloom.js';
+
+const opaqueFrame = viewportOpaqueMipTexture();
+
+// Studio should bloom highlights, not the diffuse white of a wall.
+// Keep the same scene-linear threshold in the legacy composer and TSL.
+export const STUDIO_BLOOM = Object.freeze({ enabled: true, strength: 0.08, radius: 0.22, threshold: 1.2 });
 
 export class TSLPostPipeline {
-  constructor({ renderer, scene, camera, settings, suppressDof = false, excludeFn = null }) {
+  constructor({ renderer, scene, camera, settings, suppressDof = false }) {
     this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
     this.settings = settings;
     this.suppressDof = Boolean(suppressDof);
-    this._excludeFn = excludeFn;
-    this.pipeline = new RenderPipeline(renderer);
+    // Submit the final quad through the same output buffer as later overlays.
+    // RenderPipeline writes straight to the canvas. The next view-helper pass
+    // would resolve Three's older intermediate color buffer over that image.
+    this.quad = new QuadMesh(new NodeMaterial());
+    this.quad.material.depthTest = this.quad.material.depthWrite = false;
     this.scenePass = null;
     this.aoNode = null;
     this.bloomNode = null;
@@ -48,9 +58,9 @@ export class TSLPostPipeline {
       this.uAoBlend.value = Math.max(0, Math.min(1, s.ao.scale ?? 1.0));
     }
     if (this.bloomNode) {
-      this.bloomNode.strength.value = s.bloom.strength ?? 0.35;
-      this.bloomNode.radius.value = s.bloom.radius ?? 0.4;
-      this.bloomNode.threshold.value = s.bloom.threshold ?? 0.85;
+      this.bloomNode.strength.value = s.bloom.strength ?? STUDIO_BLOOM.strength;
+      this.bloomNode.radius.value = s.bloom.radius ?? STUDIO_BLOOM.radius;
+      this.bloomNode.threshold.value = s.bloom.threshold ?? STUDIO_BLOOM.threshold;
     }
     if (this.dofNode) {
       this.uDofFocus.value = Math.max(0.01, s.dof.focus ?? 5.0);
@@ -61,9 +71,15 @@ export class TSLPostPipeline {
   }
 
   _disposeNodes() {
+    this.direct?.dispose();
+    this.direct = null;
     try { this.aoNode?.dispose?.(); } catch (_) {}
     try { this.bloomNode?.dispose?.(); } catch (_) {}
     try { this.dofNode?.dispose?.(); } catch (_) {}
+    // Three caches the opaque mip chain for refraction per target, outside
+    // the scene pass attachments. Release only this graph's copy.
+    const target = this.scenePass?.renderTarget;
+    if (target) opaqueFrame.getTextureForReference(target).dispose();
     try { this.scenePass?.dispose?.(); } catch (_) {}
     this.aoNode = null;
     this.bloomNode = null;
@@ -101,21 +117,56 @@ export class TSLPostPipeline {
     }
 
     if (s.bloom.enabled) {
-      this.bloomNode = bloom(current, s.bloom.strength ?? 0.35, s.bloom.radius ?? 0.4, s.bloom.threshold ?? 0.85);
+      const factory = this.renderer.backend?.isWebGPUBackend ? computeBloom : bloom;
+      this.bloomNode = factory(current,
+        s.bloom.strength ?? STUDIO_BLOOM.strength,
+        s.bloom.radius ?? STUDIO_BLOOM.radius,
+        s.bloom.threshold ?? STUDIO_BLOOM.threshold);
       current = vec4(current.rgb.add(this.bloomNode.rgb), current.a);
     }
 
-    this.pipeline.outputNode = current;
-    this.pipeline.needsUpdate = true;
+    // A still and the restored viewport can share a RAF. RENDER alone also
+    // repeats the scene from inside AO and Bloom with their temporary clear
+    // colors. Update each dependency once per top-level composition.
+    for (const node of [scenePass, this.aoNode, this.bloomNode, this.dofNode]) {
+      if (!node) continue;
+      node.updateBeforeType = NodeUpdateType.RENDER;
+      const update = node.updateBefore.bind(node);
+      let lastDraw;
+      node.updateBefore = frame => {
+        if (this._draw && lastDraw === this._draw) return;
+        lastDraw = this._draw;
+        return update(frame);
+      };
+    }
+    this.quad.material.fragmentNode = current;
+    this.quad.material.needsUpdate = true;
     this.syncUniforms(aoSamples);
   }
 
-  render() {
+  render(finalOutput = false) {
     if (!this.renderer?._initialized) return;
     this.syncGraph(this._aoSamples);
-    const exec = () => this.pipeline.render();
-    if (typeof this._excludeFn === 'function') this._excludeFn(exec);
-    else exec();
+    // This is the full color pass. Depth-only exclusions would hide the
+    // Scene_Collection parent and leave the previous frame in the target.
+    const r = this.renderer;
+    const { autoClear, toneMapping, outputColorSpace } = r;
+    try {
+      this._draw = {};
+      r.autoClear = true;
+      if (finalOutput && r.backend?.isWebGPUBackend && !r.getRenderTarget() &&
+          !r.getOutputRenderTarget() && !r.getScissorTest() && !r.xr.enabled) {
+        // No later overlays. Fuse the scene-linear composite and the display
+        // transform in one draw, keeping the same exposure and output space.
+        this.direct ??= new RenderPipeline(r, this.quad.material.fragmentNode);
+        this.direct.render();
+      } else this.quad.render(r);
+    } finally {
+      this._draw = null;
+      r.autoClear = autoClear;
+      r.toneMapping = toneMapping;
+      r.outputColorSpace = outputColorSpace;
+    }
   }
 
   renderToViewport(vx, vy, vw, vh) {
@@ -133,8 +184,8 @@ export class TSLPostPipeline {
 
   dispose() {
     this._disposeNodes();
-    try { this.pipeline?.dispose?.(); } catch (_) {}
-    this.pipeline = null;
+    this.quad?.material.dispose();
+    this.quad = null;
     this._graphSig = '';
   }
 }

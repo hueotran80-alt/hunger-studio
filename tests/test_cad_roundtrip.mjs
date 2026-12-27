@@ -63,3 +63,23 @@ test('unsupported partial primitives and singular transforms reject',async()=>{
   mesh.scale.y=0;
   await assert.rejects(step(mesh));
 });
+
+// A symmetric round-trip alone cannot detect exporting and importing the wrong unit.
+test('STEP units describe physical dimensions in independent OCCT millimetres', async () => {
+  const {OcctKernel} = await import('../vendor/occt-worker/index.js');
+  const kernel = await OcctKernel.init();
+  const box = new T.Mesh(new T.BoxGeometry(0.01,0.01,0.01));
+  box.position.x = 0.105;
+  for (const unit of [undefined,'MM','M','INCH']) {
+    const text = await exporter.exportCADStep(box,{download:false,unit});
+    const shape = kernel.importStep(text);
+    try {
+      const b = kernel.getBoundingBox(shape,true);
+      assert.ok(Math.abs(b.xmin-100)<1e-4 && Math.abs(b.xmax-110)<1e-4,
+        unit+' expected 100…110 mm, got '+b.xmin+'…'+b.xmax);
+      const geometry = await importStepToGeometry(text, {includeBrep:true});
+      assert.ok(Math.abs(geometry.boundingBox.min.x-.1)<1e-6);
+      assert.ok(Math.abs(geometry.boundingBox.max.x-.11)<1e-6);
+    } finally { kernel.release(shape); }
+  }
+});

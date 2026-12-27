@@ -205,7 +205,7 @@ export function cloneTracingCamera(source, aspect, options = {}) {
   return camera;
 }
 
-export function buildTracingScene({ scene, rootContainer = null, lightsGroup = null, maxTriangles = 200000, bakeShaderGraphs = true, preserveInstancing = false }) {
+export function buildTracingScene({ scene, rootContainer = null, lightsGroup = null, fallbackLights = true, maxTriangles = 200000, bakeShaderGraphs = true, preserveInstancing = false }) {
   const out = new THREE.Scene();
   out.background = scene.background?.isColor ? scene.background.clone() : null;
   const resources = new Set();
@@ -683,7 +683,7 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
       refreshWorldMatrices(lightsGroup, true);
       lightsGroup.traverse((node) => { if (node.isLight) visit(node, lightsGroup); });
     }
-    if (result.lightCount === 0) {
+    if (fallbackLights && result.lightCount === 0) {
       const key = new THREE.DirectionalLight(0xffffff, 3);
       key.position.set(5, 8, 6);
       const fill = new THREE.DirectionalLight(0xbfd4ff, 1.2);

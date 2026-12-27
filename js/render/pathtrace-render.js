@@ -2,6 +2,7 @@ import { showPanel, hidePanel } from '../ui/panel-host.js';
 import * as THREE from 'three';
 import { buildTracingScene, cloneTracingCamera, getTracingSize } from './pathtrace-scene.js';
 import { runWithRenderSubdiv } from '../core/render-subdiv.js';
+import { usesStudioRig } from './studio-lighting.js';
 
 export const PATHTRACE_CAPS = Object.freeze({
   MAX_TRIANGLES: 2000000,
@@ -17,10 +18,12 @@ function captureScene(engine, sceneManager, camera) {
   engine.viewportGovernor?.prepareCapture?.(camera || engine.camera);
   const savedLOD = engine.lodManager?.forceLOD0?.();
   try {
+    const useRig = usesStudioRig(engine);
     return buildTracingScene({
       scene: engine.scene,
       rootContainer: sceneManager?.rootContainer,
-      lightsGroup: engine.lights?.group,
+      lightsGroup: useRig ? engine.lights?.group : null,
+      fallbackLights: useRig,
       maxTriangles: PATHTRACE_CAPS.MAX_TRIANGLES,
       bakeShaderGraphs: false,
       preserveInstancing: true,

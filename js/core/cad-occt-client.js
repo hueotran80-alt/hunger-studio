@@ -140,7 +140,7 @@ export async function importStepToGeometry(data, options = {}) {
   const transfer = data instanceof ArrayBuffer ? [data] : [];
   const res = await _request('importStep', {
     data,
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? 0.00008,
     angularDeflection: options.angularDeflection ?? 0.4,
     includeBrep: Boolean(options.includeBrep),
   }, transfer, options);
@@ -153,7 +153,8 @@ export async function importBrepToGeometry(data, options = {}) {
   const res = await _request('importBrep', {
     data,
     binary: Boolean(options.binary),
-    linearDeflection: options.linearDeflection ?? 0.08,
+    fromIges: Boolean(options.fromIges),
+    linearDeflection: options.linearDeflection ?? (options.fromIges ? 0.00008 : 0.08),
     angularDeflection: options.angularDeflection ?? 0.4,
     includeBrep: Boolean(options.includeBrep),
   }, transfer, options);
@@ -303,5 +304,5 @@ export async function importIgesToGeometry(data, options = {}) {
     try { reader.postMessage(data, data instanceof ArrayBuffer ? [data] : []); }
     catch (err) { finish(err); }
   });
-  return importBrepToGeometry(brep, {...options, binary:false});
+  return importBrepToGeometry(brep, {...options, binary:false, fromIges:true});
 }

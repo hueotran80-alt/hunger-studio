@@ -389,7 +389,7 @@ export class ShadingPopoverUI {
     // Switch Viewport Shading pill to 'Solid' if in wireframe or material preview
     const solidPill = document.getElementById('shading-solid');
     if (solidPill) {
-      document.querySelectorAll('.shading-pill-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.shading-pill-btn[id^="shading-"]').forEach(b => b.classList.remove('active'));
       solidPill.classList.add('active');
     }
 

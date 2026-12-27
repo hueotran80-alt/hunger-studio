@@ -13,3 +13,13 @@ export function setEditableMaterial(node, material) {
   }
   node.material = material;
 }
+
+// Older projects retained the placeholder flag after Quick PBR, paint or
+// shader edits. Only pristine neutral clay belongs in the unassigned UI.
+export function isUnassignedClay(mat) {
+  if (!mat) return true;
+  if (!mat.userData?.isDefaultClay) return false;
+  return mat.color?.getHex?.() === 0xd2d5da && mat.roughness === 0.65 && mat.metalness === 0 &&
+    !mat.vertexColors && !mat.userData.shaderGraphJson &&
+    !Object.values(mat).some(value => value?.isTexture && value !== mat.envMap);
+}

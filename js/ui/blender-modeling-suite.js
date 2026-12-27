@@ -517,6 +517,14 @@ export class BlenderModelingSuite {
     this.lastOpPanel = panel;
   }
 
+  clearLastOp() {
+    this.lastOp = null;
+    this.lastOpCollapsed = false;
+    if (!this.lastOpPanel) return;
+    this.lastOpPanel.replaceChildren();
+    this.lastOpPanel.style.display = 'none';
+  }
+
   _showAdjustPrimitiveOp(mesh, type, params) {
     if (!this.lastOpPanel || !mesh) return;
 
@@ -606,9 +614,10 @@ export class BlenderModelingSuite {
     };
 
     const fields = fieldsByType[type] || fieldsByType.cube;
-    this.lastOp = { kind: 'primitive', mesh, type, params };
+    const op = this.lastOp = { kind: 'primitive', mesh, type, params };
 
     const renderPanel = () => {
+      if (this.lastOp !== op) return;
       const title = titles[type] || 'Adjust Last Operation';
       const rowsHtml = fields.map((f) => {
         const val = params[f.key] ?? 1;
@@ -648,17 +657,20 @@ export class BlenderModelingSuite {
       this.lastOpPanel.style.display = 'block';
 
       this.lastOpPanel.querySelector('#b-op-header-toggle')?.addEventListener('click', (e) => {
+        if (this.lastOp !== op) return;
         if (e.target.closest('#b-op-close-btn')) return;
         this.lastOpCollapsed = !this.lastOpCollapsed;
         renderPanel();
       });
 
       this.lastOpPanel.querySelector('#b-op-close-btn')?.addEventListener('click', () => {
+        if (this.lastOp !== op) return;
         this.lastOpPanel.style.display = 'none';
       });
 
       const rebuild = () => {
-        if (!mesh.parent) return;
+        if (this.lastOp !== op || !mesh.parent) return;
+        this.sceneManager.markEdited(mesh);
         const newGeom = this._buildPrimitiveGeometry(type, params);
         mesh.geometry?.dispose?.();
         mesh.geometry = newGeom;
@@ -679,6 +691,7 @@ export class BlenderModelingSuite {
 
       this.lastOpPanel.querySelectorAll('[data-key]').forEach((inp) => {
         inp.addEventListener('input', (e) => {
+          if (this.lastOp !== op) return;
           const k = e.target.dataset.key;
           const v = parseFloat(e.target.value);
           if (!Number.isFinite(v)) return;
@@ -693,8 +706,10 @@ export class BlenderModelingSuite {
 
       this.lastOpPanel.querySelectorAll('[data-pos="y"]').forEach((inp) => {
         inp.addEventListener('input', (e) => {
+          if (this.lastOp !== op) return;
           const v = parseFloat(e.target.value);
           if (!Number.isFinite(v)) return;
+          this.sceneManager.markEdited(mesh);
           mesh.position.y = v;
           params.y = v;
           this.lastOpPanel.querySelectorAll('[data-pos="y"]').forEach((peer) => {
@@ -708,11 +723,13 @@ export class BlenderModelingSuite {
       });
 
       this.lastOpPanel.querySelector('#b-op-flat')?.addEventListener('click', () => {
+        if (this.lastOp !== op) return;
         params.flatShading = true;
         rebuild();
         renderPanel();
       });
       this.lastOpPanel.querySelector('#b-op-smooth')?.addEventListener('click', () => {
+        if (this.lastOp !== op) return;
         params.flatShading = false;
         rebuild();
         renderPanel();
@@ -729,9 +746,10 @@ export class BlenderModelingSuite {
   _showAdjustMeshEditOp(title, fields, currentParams, onUpdate) {
     if (!this.lastOpPanel) return;
     const params = { ...currentParams };
-    this.lastOp = { kind: 'mesh_op', title, fields, params, onUpdate };
+    const op = this.lastOp = { kind: 'mesh_op', mesh: this.sceneManager.getActiveObject(), title, fields, params, onUpdate };
 
     const renderPanel = () => {
+      if (this.lastOp !== op) return;
       const rowsHtml = fields.map((f) => {
         const val = params[f.key] ?? f.default ?? 0;
         return `
@@ -757,18 +775,21 @@ export class BlenderModelingSuite {
       this.lastOpPanel.style.display = 'block';
 
       this.lastOpPanel.querySelector('#b-op-header-toggle')?.addEventListener('click', (e) => {
+        if (this.lastOp !== op) return;
         if (e.target.closest('#b-op-close-btn')) return;
         this.lastOpCollapsed = !this.lastOpCollapsed;
         renderPanel();
       });
 
       this.lastOpPanel.querySelector('#b-op-close-btn')?.addEventListener('click', (e) => {
+        if (this.lastOp !== op) return;
         if (e.detail > 0) e.currentTarget?.blur?.();
         this.lastOpPanel.style.display = 'none';
       });
 
       this.lastOpPanel.querySelectorAll('[data-key]').forEach((inp) => {
         inp.addEventListener('input', (e) => {
+          if (this.lastOp !== op) return;
           const k = e.target.dataset.key;
           const v = parseFloat(e.target.value);
           if (!Number.isFinite(v)) return;
@@ -3182,6 +3203,7 @@ export class BlenderModelingSuite {
     };
 
     window.addEventListener('blender:mode-changed', (e) => {
+      this.clearLastOp();
       updateModeUI(e.detail?.mode);
     });
     document.getElementById('viewport-mode')?.addEventListener('change', (e) => {
@@ -3191,7 +3213,14 @@ export class BlenderModelingSuite {
     window.addEventListener('blender:viewportCameraChanged', () => this._syncNPanelFields());
     window.addEventListener('blender:cameraViewChanged', () => this._syncNPanelFields());
     // Update N-Panel when selection or transform changes
-    this.sceneManager.on('selectionChanged', () => this._syncNPanelFields());
+    this.sceneManager.on('selectionChanged', ({ active }) => {
+      if (this.lastOp && this.lastOp.mesh !== active) this.clearLastOp();
+      this._syncNPanelFields();
+    });
+    this.sceneManager.on('sceneCleared', () => this.clearLastOp());
+    this.sceneManager.on('objectRemoved', ({object}) => {
+      if (object === this.lastOp?.mesh) this.clearLastOp();
+    });
     this.sceneManager.on('transformChanged', () => this._syncNPanelFields());
     this.engine.transformControls?.addEventListener('objectChange', () => this._syncNPanelFields());
 
@@ -3309,7 +3338,7 @@ export class BlenderModelingSuite {
         this.toggleXRayMode();
       } else if (e.key === 'F9') {
         e.preventDefault();
-        if (this.lastOpPanel) {
+        if (this.lastOp && this.lastOpPanel) {
           if (this.lastOpPanel.style.display === 'none') {
             this.lastOpPanel.style.display = 'block';
             if (this.lastOpCollapsed) this.lastOpPanel.querySelector('#b-op-header-toggle')?.click();

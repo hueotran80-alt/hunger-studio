@@ -1248,6 +1248,7 @@ export class EnvironmentStudio {
       this._resetStudioLighting();
     }
 
+    this.engine?.refreshShadowBudget?.();
     this._emit('environmentChanged', { type: 'sky', enabled: this.skyEnabled });
   }
 
@@ -1402,10 +1403,22 @@ export class EnvironmentStudio {
    * @private
    */
   _resetStudioLighting() {
+    if (this.lights) this.lights.sun = null;
     if (this.lights && this.lights.keyLight) {
       this.lights.keyLight.position.set(8, 12, 8);
+      this.lights.keyLight.target?.position.set(0, 0, 0);
       this.lights.keyLight.color.setHex(0xfff8ee);
       this.lights.keyLight.intensity = 1.8;
+    }
+    const { fillLight, rimLight } = this.lights || {};
+    if (fillLight) {
+      fillLight.position.set(-8, 6, -6);
+      fillLight.color.setHex(0xd6e8ff);
+      fillLight.intensity = 0.85;
+    }
+    if (rimLight) {
+      rimLight.position.set(0, 8, -10);
+      rimLight.intensity = 1.2;
     }
     if (this.lights && this.lights.ambient) {
       this.lights.ambient.color.setHex(0xffffff);

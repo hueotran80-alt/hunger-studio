@@ -250,6 +250,8 @@ export class Inspector {
 
   setTargetObject(obj) {
     if (obj !== this.targetObject) {
+      // Close a live numeric edit while its original owner is still selected.
+      this.container?.querySelector?.('.scrub-input:focus')?.blur();
       this._procPbrAbort?.abort?.();
       this._procPbrAbort = null;
       this._procPbrGen = (this._procPbrGen || 0) + 1;

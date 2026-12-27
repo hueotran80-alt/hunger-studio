@@ -2486,6 +2486,10 @@ export class SceneManager extends EventEmitter {
       activeCtx.visitedNodes.add(child);
       this._disposedObjects.add(child);
 
+      // Let Three release the shadow node and its GPU resources only once
+      // the light can no longer be restored by Undo.
+      if (child.isPointLight && child.dispose) releaseResource(child);
+
       // SkinnedMesh skeleton disposal
       if (child.isSkinnedMesh && child.skeleton) {
         disposeSkelIfFree(child.skeleton);

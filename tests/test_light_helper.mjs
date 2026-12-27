@@ -49,6 +49,7 @@ function assertHelperFlags(light) {
   assert.ok(helpers.length > 0);
   for (const helper of helpers) {
     helper.traverse((node) => {
+      assert.ok(!node.isLineLoop, 'Three WebGPURenderer cannot draw LineLoop');
       assert.equal(node.userData.isHelper, true, `${node.name || node.type} missing isHelper`);
       assert.equal(node.userData.isSystemObject, true, `${node.name || node.type} missing isSystemObject`);
       assert.equal(node.userData.selectable, false, `${node.name || node.type} is selectable`);
@@ -76,6 +77,14 @@ test('ensureLightHelper creates one visible, non-selectable system gizmo by defa
   assert.equal(selectionHalo(helper).visible, false);
   assert.equal(light.children.some((child) => child.userData?.isInfluenceOverlay), false);
   assertHelperFlags(light);
+  const rings = helper.children.filter(o => o.isLine && !o.isLineSegments);
+  assert.ok(rings.length > 0);
+  for (const line of rings) {
+    const p = line.geometry.getAttribute('position');
+    assert.ok(p.count > 3);
+    assert.deepEqual(new THREE.Vector3().fromBufferAttribute(p,0),
+      new THREE.Vector3().fromBufferAttribute(p,p.count-1));
+  }
 });
 
 test('ensureLightHelper is idempotent', () => {
@@ -113,7 +122,8 @@ test('unselected lights keep compact point-circle gizmos visible', () => {
     assert.equal(helper.userData.selected, false);
     assert.equal(selectionHalo(helper).visible, false);
     assert.equal(visibleSymbols(helper).length, 1);
-    assert.equal(visibleSymbols(helper)[0].isLineLoop, true);
+    assert.equal(visibleSymbols(helper)[0].type, 'Line');
+    assertHelperFlags(light);
     assert.equal(helper.children.some((child) => child.geometry?.type === 'SphereGeometry'), false);
   }
 });
@@ -254,8 +264,11 @@ test('area gizmo is a four-point rectangle and refreshes when its size changes',
   const helper = light.userData.lightHelper;
   assert.equal(helper.userData.gizmoType, 'area');
   let rectangle = visibleSymbols(helper)[0];
-  assert.equal(rectangle.isLineLoop, true);
-  assert.equal(rectangle.geometry.attributes.position.count, 4);
+  assert.equal(rectangle.type, 'Line');
+  const points = rectangle.geometry.attributes.position;
+  assert.equal(points.count, 5); // 4 corners + explicit closing point
+  assert.deepEqual(new THREE.Vector3().fromBufferAttribute(points,0),
+    new THREE.Vector3().fromBufferAttribute(points,4));
   rectangle.geometry.computeBoundingBox();
   let size = rectangle.geometry.boundingBox.getSize(new THREE.Vector3());
   assert.ok(Math.abs(size.x - 0.72) < 1e-6);

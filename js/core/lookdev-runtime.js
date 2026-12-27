@@ -126,6 +126,7 @@ export class LookDevRuntime {
         postSettings: post ? JSON.parse(JSON.stringify(post.settings)) : null,
       },
       lights: {
+        sun: this.engine?.lights?.sun ?? null,
         key: lightState(this.engine?.lights?.keyLight),
         fill: lightState(this.engine?.lights?.fillLight),
         rim: lightState(this.engine?.lights?.rimLight),
@@ -169,6 +170,8 @@ export class LookDevRuntime {
       light.updateMatrixWorld?.(true);
       light.target?.updateMatrixWorld?.(true);
     };
+    if (this.engine?.lights) this.engine.lights.sun = state.lights.sun;
+    this.engine?.refreshShadowBudget?.();
     restoreLight(this.engine?.lights?.keyLight, state.lights.key);
     restoreLight(this.engine?.lights?.fillLight, state.lights.fill);
     restoreLight(this.engine?.lights?.rimLight, state.lights.rim);
@@ -307,6 +310,7 @@ export class LookDevRuntime {
           withSky: contract.environment.skyEnabled,
         });
       } else if (this.engine.lights?.keyLight) {
+        this.engine.lights.sun = null;
         this.engine.lights.keyLight.intensity = 0;
       }
       const lights = contract.lighting.lights.map((spec) => this._createLight(spec, contract));
