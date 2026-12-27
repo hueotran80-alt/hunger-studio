@@ -7,6 +7,7 @@
  *
  * File: js/ui/viewport-stats.js
  */
+import { extractTightFloat32 } from '../core/geometry/vertex-data.js';
 import { onLangChange, t } from '../core/i18n.js';
 
 const STORAGE_KEY = 'hunger_show_viewport_stats';
@@ -25,25 +26,25 @@ export function computeGeometryTopology(geometry) {
   if (!pos || pos.count <= 0) return { verts: 0, edges: 0, faces: 0, tris: 0 };
 
   const idx = geometry.index || null;
-  const posVer = pos.version || 0;
+  const posVer = pos.data?.version ?? pos.version ?? 0;
   const idxVer = idx?.version || 0;
   const cached = topologyCache.get(geometry);
-  if (cached && cached.posVer === posVer && cached.idxVer === idxVer) return cached.stats;
+  if (cached && cached.pos === pos && cached.idx === idx && cached.posVer === posVer && cached.idxVer === idxVer) return cached.stats;
 
   const triCount = Math.floor((idx ? idx.count : pos.count) / 3);
   if (triCount <= 0) {
     const empty = { verts: pos.count, edges: 0, faces: 0, tris: 0 };
-    topologyCache.set(geometry, { posVer, idxVer, stats: empty });
+    topologyCache.set(geometry, { pos, idx, posVer, idxVer, stats: empty });
     return empty;
   }
 
   if (triCount > HIGH_POLY_FAST_PATH_TRIS) {
     const approx = { verts: pos.count, edges: Math.round(triCount * 1.5), faces: triCount, tris: triCount };
-    topologyCache.set(geometry, { posVer, idxVer, stats: approx });
+    topologyCache.set(geometry, { pos, idx, posVer, idxVer, stats: approx });
     return approx;
   }
 
-  const arr = pos.array;
+  const arr = extractTightFloat32(pos, 3);
   const coordMap = new Map();
   const outToLogical = new Int32Array(pos.count);
   let uniqueVerts = 0;
@@ -128,7 +129,7 @@ export function computeGeometryTopology(geometry) {
     faces: Math.max(0, validTris - mergedPairs),
     tris: validTris,
   };
-  topologyCache.set(geometry, { posVer, idxVer, stats });
+  topologyCache.set(geometry, { pos, idx, posVer, idxVer, stats });
   return stats;
 }
 

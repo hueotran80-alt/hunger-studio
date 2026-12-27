@@ -10,7 +10,7 @@ import {requestDecision} from '../ui/decision.js';
  * - FPS selector (24, 30, 60 fps) and Interpolation selector (Catmull-Rom, Linear, EaseInOut).
  * - Blender hotkey 'I' popup menu for Location, Rotation, Scale, LocRotScale.
  */
-import { isTextEntryTarget, shouldBlockViewportShortcut } from '../core/interaction-guard.js';
+import { isTextEntryTarget, isInteractiveTarget, shouldBlockViewportShortcut } from '../core/interaction-guard.js';
 import { escapeHtml } from '../core/escape-html.js';
 
 export class TimelineUI {
@@ -725,6 +725,8 @@ export class TimelineUI {
         }
       }
 
+      // Focused native buttons and sliders own Space and arrow keys.
+      if (isInteractiveTarget()) return;
       // Space: Play/Pause (plain only; Cmd/Ctrl+Space belongs to the browser)
       if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();

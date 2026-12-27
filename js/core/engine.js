@@ -30,6 +30,8 @@ import { collectVRMRoots, updateVRMRuntime } from '../animation/vrm-runtime.js';
 import { installBVHRaycast } from './bvh-accelerator.js';
 installBVHRaycast();
 
+const DEFAULT_VIEW_POSITION = [8, 5, 7];
+
 export class Engine {
   /**
    * @param {Object} [options]
@@ -195,7 +197,7 @@ export class Engine {
 
     this.camera = new THREE.PerspectiveCamera(this.options.fov, aspect, this.options.near, this.options.far);
     // Blender-like default isometric-style perspective angle
-    this.camera.position.set(8, 5, 7);
+    this.camera.position.fromArray(DEFAULT_VIEW_POSITION);
     this.camera.lookAt(0, 0, 0);
     this.perspectiveCamera = this.camera;
     const orthoNear = -Math.max(200, (this.options.far || 2000) * 0.5);
@@ -1909,8 +1911,20 @@ export class Engine {
     });
 
     // Listen to object additions, clears & transforms
-    this.sceneManager.on('objectAdded', () => this.requestRender());
-    this.sceneManager.on('sceneCleared', () => this.requestRender());
+    // Keep live tiers for undo/redo without retaining deleted objects in the
+    // render loop. Only re-register roots previously owned by this engine.
+    let detachedLods;
+    this.sceneManager.on('objectAdded', ({ object }) => {
+      if (detachedLods) object?.traverse?.(node => {
+        if (detachedLods.delete(node) && node.userData.autoLOD?.enabled) this.lodManager.managedRoots.add(node);
+      });
+      this.requestRender();
+    });
+    this.sceneManager.on('sceneCleared', () => {
+      detachedLods = null;
+      this.lodManager?.managedRoots.clear();
+      this.requestRender();
+    });
     const invalidateBounds = () => {
       this._selectionBoundsDirty = true;
       this.requestRender();
@@ -1920,6 +1934,9 @@ export class Engine {
 
     // Listen to object removals
     this.sceneManager.on('objectRemoved', ({ object }) => {
+      if (this.lodManager?.managedRoots.size) object.traverse(node => {
+        if (this.lodManager.managedRoots.delete(node)) (detachedLods ??= new WeakSet()).add(node);
+      });
       if (this.transformControls && this.transformControls.object === object) {
         this.transformControls.detach();
       }
@@ -2212,6 +2229,22 @@ export class Engine {
     if (!object) return;
     object.updateWorldMatrix(true, true);
     this._focusBounds(new THREE.Box3().setFromObject(object));
+  }
+
+  // Only the confirmed New command uses this. Opening a WBS restores its
+  // authored camera, and ordinary Focus keeps the current viewing direction.
+  frameNewProject(subject) {
+    if (!subject) return;
+    const camera = this.camera;
+    camera.position.fromArray(DEFAULT_VIEW_POSITION);
+    camera.up.set(0, 1, 0);
+    camera.zoom = 1;
+    camera.far = this.options.far;
+    camera.near = camera.isOrthographicCamera ? -Math.max(200, camera.far / 2) : this.options.near;
+    if (camera.isPerspectiveCamera) camera.fov = this.options.fov;
+    this.controls.target.set(0, 0, 0);
+    this.focusOnObject(subject);
+    this.requestRender();
   }
 
   _focusBounds(box) {

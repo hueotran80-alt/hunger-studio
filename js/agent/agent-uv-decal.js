@@ -7,6 +7,8 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { AgentError } from './agent-core.js';
+import { extractTightFloat32 } from '../core/geometry/vertex-data.js';
+import { extractEdgeAdjacentUVIslands } from '../core/geometry/uv-charts.js';
 import { unwrapGeometryXatlas } from '../core/geometry/xatlas-adapter.js';
 import {
   unwrapMeshLSCM,
@@ -94,20 +96,6 @@ function uvOf(geometry, channel = 0) {
     if (!Number.isFinite(uv.getX(i)) || !Number.isFinite(uv.getY(i))) invalid(`${name} contains non-finite coordinates.`);
   }
   return uv;
-}
-
-function extractTightFloat32(attr, itemSize) {
-  if (!attr.isInterleavedBufferAttribute && attr.array instanceof Float32Array && attr.itemSize === itemSize) {
-    return attr.array;
-  }
-  const out = new Float32Array(attr.count * itemSize);
-  for (let i = 0; i < attr.count; i++) {
-    const base = i * itemSize;
-    out[base] = attr.getX(i);
-    if (itemSize >= 2) out[base + 1] = attr.getY(i);
-    if (itemSize >= 3) out[base + 2] = attr.getZ(i);
-  }
-  return out;
 }
 
 function extractIndexUint32(geometry) {
@@ -254,61 +242,6 @@ function chartBounds(chart, uv, faces) {
   }
   chart.width = chart.max[0] - chart.min[0];
   chart.height = chart.max[1] - chart.min[1];
-}
-
-function extractEdgeAdjacentUVIslands(posAttr, uvAttr, index) {
-  const triCount = index ? Math.floor(index.count / 3) : Math.floor(posAttr.count / 3);
-  if (triCount === 0) return [];
-  const parent = new Int32Array(triCount);
-  for (let t = 0; t < triCount; t++) parent[t] = t;
-  const find = (x) => {
-    let r = x;
-    while (parent[r] !== r) r = parent[r];
-    while (parent[x] !== r) {
-      const next = parent[x];
-      parent[x] = r;
-      x = next;
-    }
-    return r;
-  };
-  const edgeOwner = new Map();
-  const keyOf = (vi) => (
-    `${Math.round(posAttr.getX(vi) * 1e4)},${Math.round(posAttr.getY(vi) * 1e4)},${Math.round(posAttr.getZ(vi) * 1e4)}|`
-    + `${Math.round(uvAttr.getX(vi) * 1e4)},${Math.round(uvAttr.getY(vi) * 1e4)}`
-  );
-  for (let t = 0; t < triCount; t++) {
-    const i0 = index ? index.getX(t * 3) : t * 3;
-    const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-    const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-    const k0 = keyOf(i0);
-    const k1 = keyOf(i1);
-    const k2 = keyOf(i2);
-    const pairs = [[k0, k1], [k1, k2], [k2, k0]];
-    for (let e = 0; e < 3; e++) {
-      const [ka, kb] = pairs[e];
-      if (ka === kb) continue;
-      const ek = ka < kb ? `${ka}#${kb}` : `${kb}#${ka}`;
-      const prev = edgeOwner.get(ek);
-      if (prev !== undefined) {
-        const ra = find(t);
-        const rb = find(prev);
-        if (ra !== rb) parent[rb] = ra;
-      } else {
-        edgeOwner.set(ek, t);
-      }
-    }
-  }
-  const byRoot = new Map();
-  for (let t = 0; t < triCount; t++) {
-    const r = find(t);
-    let list = byRoot.get(r);
-    if (!list) {
-      list = [];
-      byRoot.set(r, list);
-    }
-    list.push(t);
-  }
-  return Array.from(byRoot.values(), (tris) => ({ tris }));
 }
 
 function equalizeChartTexelDensity(charts, uv, faces) {

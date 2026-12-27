@@ -1,4 +1,4 @@
-import { remapVertexData } from './vertex-data.js';
+import { extractTightFloat32, remapVertexData } from './vertex-data.js';
 import * as THREE from 'three';
 import createXAtlas from 'xatlas-wasm';
 
@@ -56,21 +56,6 @@ export function getXatlasSync() {
   return _xatlasMod;
 }
 
-function _extractTightFloat32(attr, itemSize) {
-  const count = attr.count;
-  if (!attr.isInterleavedBufferAttribute && attr.array instanceof Float32Array && attr.itemSize === itemSize) {
-    return attr.array;
-  }
-  const out = new Float32Array(count * itemSize);
-  for (let i = 0; i < count; i++) {
-    const base = i * itemSize;
-    out[base] = attr.getX(i);
-    if (itemSize >= 2) out[base + 1] = attr.getY(i);
-    if (itemSize >= 3) out[base + 2] = attr.getZ(i);
-  }
-  return out;
-}
-
 function _buildFaceMaterialData(geometry, triCount) {
   if (!geometry.groups?.length) return undefined;
   const faceMat = new Uint32Array(triCount);
@@ -101,10 +86,10 @@ function _runXatlas(mod, geometry, options = {}) {
 
   const normAttr = geometry.attributes.normal;
   const uvAttr = geometry.attributes.uv;
-  const positions = _extractTightFloat32(posAttr, 3);
-  const normals = normAttr ? _extractTightFloat32(normAttr, 3) : undefined;
+  const positions = extractTightFloat32(posAttr, 3);
+  const normals = normAttr ? extractTightFloat32(normAttr, 3) : undefined;
   const useInputMeshUvs = Boolean(options.useInputMeshUvs && uvAttr);
-  const uvs = useInputMeshUvs ? _extractTightFloat32(uvAttr, 2) : undefined;
+  const uvs = useInputMeshUvs ? extractTightFloat32(uvAttr, 2) : undefined;
 
   let indices;
   if (geometry.index) {

@@ -3,13 +3,11 @@
 // no export-only object, material or geometry is installed in the scene during parse.
 import * as THREE from 'three';
 import { assertExportActive } from './export-lifecycle.js';
+import { portableExtras } from '../core/gltf-extras.js';
 
 function copyExtras(data) {
   if (!data) return {};
-  // These are runtime references, not serializable glTF extras.
-  const { vrm, _slotBuckets, _allMatrices, _autoLodGeoms, __originalMaterial,
-    __boolOrigMaterial, _detachedRigHelpers, ...extras } = data;
-  try { return JSON.parse(JSON.stringify(extras)); }
+  try { return JSON.parse(JSON.stringify(portableExtras(data))); }
   catch (_) { return {}; } // As in Three: omit non-JSON extras, not the model.
 }
 

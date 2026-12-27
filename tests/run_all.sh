@@ -123,6 +123,7 @@ echo
 echo "== 7/68  GLB export with AnimationClip (parse back + re-import) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_glb_animation.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_asset_roundtrip.mjs || status=1
 else
   echo "FAIL: node not found"
   status=1
@@ -364,6 +365,7 @@ echo
 echo "== 34/68  Blender-Standard UV Pipeline (Seams, LSCM, Smart Project, Projections, Pack, Stretch) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_uv_unwrap.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_uv_chart_integrity.mjs || status=1
 else
   echo "FAIL: node not found"
   status=1
@@ -859,6 +861,7 @@ if [ "$FAST_MODE" != "1" ]; then
   node tests/test_track53_workspace_dockview.mjs dist || status=1
   node tests/test_track53_inspector_agent.mjs dist || status=1
   node tests/test_studio_workflows.mjs dist || status=1
+  node tests/test_asset_integrity_browser.mjs dist || status=1
   node tests/test_track53_shortcuts_outliner.mjs dist || status=1
   node tests/test_track53_editors_lifecycle.mjs dist || status=1
   node tests/test_track53_mutations.mjs || status=1
