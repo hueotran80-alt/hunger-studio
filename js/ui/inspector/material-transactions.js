@@ -15,14 +15,9 @@ export function bindClayHandlers(ctx) {
   if (btnNew) {
     btnNew.addEventListener('click', () => {
       const prevSlotMat = mat;
-      const fresh = new THREE.MeshStandardMaterial({
-        name: `${targetMesh.name || 'Object'}_Material`,
-        color: 0xd2d5da,
-        roughness: 0.45,
-        metalness: 0.1,
-        flatShading: false,
-      });
-      fresh.userData = { isDefaultClay: false };
+      const fresh = mat?.isMeshStandardMaterial ? mat.clone() : new THREE.MeshStandardMaterial();
+      fresh.name = `${targetMesh.name || 'Object'}_Material`;
+      fresh.userData.isDefaultClay = false;
       const setSlotMat = (m) => {
         if (Array.isArray(targetMesh.material)) targetMesh.material[matSlotIdx] = m;
         else targetMesh.material = m;

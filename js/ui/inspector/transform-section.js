@@ -37,48 +37,63 @@ export function renderIdentitySection(insp) {
 }
 
 export function createScrubGroupHTML(property, axis, value, unit) {
-  const num = Number(value).toFixed(2);
+  const num = display(Number(value), unit);
   return `
     <div class="scrub-input-wrap" data-prop="${property}" data-axis="${axis.toLowerCase()}" data-unit="${unit}">
       <span class="scrub-badge axis-${axis.toLowerCase()}">${axis}</span>
-      <input type="text" class="scrub-input" aria-label="${escapeHtml(property)} ${escapeHtml(axis)}" value="${num}${unit}" autocomplete="off" spellcheck="false" />
+      <input type="text" class="scrub-input" aria-label="${escapeHtml(property)} ${escapeHtml(axis)}" value="${num}" autocomplete="off" spellcheck="false" />
     </div>
   `;
 }
 
-export function getDimensions(obj) {
-  if (!obj) return { x: 0, y: 0, z: 0 };
-  try {
-    const box = new THREE.Box3().setFromObject(obj);
-    const size = new THREE.Vector3();
-    box.getSize(size);
-    return { x: size.x, y: size.y, z: size.z };
-  } catch (e) {
-    return { x: 0, y: 0, z: 0 };
+// Measure in the object's own axes. Descendant transforms contribute, but
+// rotation/translation of the object and transforms of its ancestors do not.
+function localSize(root) {
+  const bounds = new THREE.Box3(), part = new THREE.Box3();
+  function visit(obj, matrix) {
+    if (obj.userData?.isHelper || obj.userData?.isGizmo) return;
+    const source = obj.isInstancedMesh || obj.isSkinnedMesh ? obj : obj.geometry;
+    if (source) {
+      if (!source.boundingBox) source.computeBoundingBox?.();
+      if (source.boundingBox) bounds.union(part.copy(source.boundingBox).applyMatrix4(matrix));
+    }
+    for (const child of obj.children || []) {
+      if (child.matrixAutoUpdate) child.updateMatrix();
+      visit(child, new THREE.Matrix4().multiplyMatrices(matrix, child.matrix));
+    }
   }
+  if (root) visit(root, new THREE.Matrix4());
+  return bounds.getSize(new THREE.Vector3());
+}
+
+export function getDimensions(obj) {
+  const v = localSize(obj);
+  return { x: v.x * Math.abs(obj?.scale?.x ?? 1), y: v.y * Math.abs(obj?.scale?.y ?? 1),
+    z: v.z * Math.abs(obj?.scale?.z ?? 1) };
+}
+
+function display(value, unit) {
+  const digits = unit === 'm' && Math.abs(value * 100 - Math.round(value * 100)) > 1e-7 ? 6 : 2;
+  return (digits === 2 ? value.toFixed(2) : String(+value.toFixed(6))) + unit;
 }
 
 export function evaluateNumericExpression(expr, fallback = 0) {
   if (typeof expr === 'number') return expr;
   if (!expr || typeof expr !== 'string') return fallback;
-  const cleaned = expr.trim().replace(/°|m|px|x/gi, '');
+  const suffix = expr.trim().match(/(mm|cm|m|°|px|x)$/i);
+  const factor = ({ mm: .001, cm: .01 })[suffix?.[1].toLowerCase()] ?? 1;
+  const cleaned = expr.trim().slice(0, suffix ? -suffix[1].length : undefined).trim();
   if (!cleaned) return fallback;
-  const directNum = parseFloat(cleaned);
-  if (!isNaN(directNum) && !/[+\-*/^()]/.test(cleaned)) {
-    return directNum;
-  }
+  const value = Number(cleaned);
+  if (Number.isFinite(value)) return value * factor;
+  const sanitized = cleaned.replace(/\bpi\b/gi, String(Math.PI)).replace(/\be\b/gi, String(Math.E));
+  if (!/^[\d\s+\-*/().%]+$/.test(sanitized)) return fallback;
   try {
-    const sanitized = cleaned
-      .replace(/\bpi\b/gi, String(Math.PI))
-      .replace(/\be\b/gi, String(Math.E));
-    if (/^[\d\s+\-*/().%]+$/.test(sanitized)) {
-      const result = Function('"use strict"; return (' + sanitized + ')')();
-      return isFinite(result) ? result : fallback;
-    }
-  } catch (e) {
-    console.warn('[Inspector] Invalid numeric expression:', expr);
+    const result = Function('"use strict"; return (' + sanitized + ')')();
+    return Number.isFinite(result) ? result * factor : fallback;
+  } catch {
+    return fallback; // never silently accept a numeric prefix of malformed input
   }
-  return isNaN(directNum) ? fallback : directNum;
 }
 
 export function renderTransformSection(insp) {
@@ -125,7 +140,7 @@ export function renderTransformSection(insp) {
     </div>
 
     <div class="prop-row">
-      <span class="prop-label">Dimensions</span>
+      <span class="prop-label" title="Local dimensions, including object scale, before parent transforms">Local Size</span>
       <div class="prop-field-group">
         ${createScrubGroupHTML('dim', 'X', dim.x, 'm')}
         ${createScrubGroupHTML('dim', 'Y', dim.y, 'm')}
@@ -158,6 +173,7 @@ export function setupScrubHandlers(insp, containerEl) {
     const takeSnapshot = () => {
       if (!insp.targetObject) return null;
       return {
+        target: insp.targetObject,
         position: insp.targetObject.position.clone(),
         quaternion: insp.targetObject.quaternion.clone(),
         scale: insp.targetObject.scale.clone()
@@ -165,7 +181,7 @@ export function setupScrubHandlers(insp, containerEl) {
     };
 
     const commitUndo = (pre) => {
-      if (!pre || !insp.targetObject || !insp.sceneManager) return;
+      if (!pre || pre.target !== insp.targetObject || !insp.sceneManager) return;
       const post = {
         position: insp.targetObject.position.clone(),
         quaternion: insp.targetObject.quaternion.clone(),
@@ -187,6 +203,7 @@ export function setupScrubHandlers(insp, containerEl) {
       e.preventDefault();
       e.stopPropagation();
 
+      if (document.activeElement?.matches?.('.scrub-input')) document.activeElement.blur();
       startX = e.clientX;
       startVal = insp.getCurrentPropValue(prop, axis);
       isDragging = true;
@@ -196,7 +213,7 @@ export function setupScrubHandlers(insp, containerEl) {
       document.body.style.cursor = 'ew-resize';
 
       const onMouseMove = (ev) => {
-        if (!isDragging) return;
+        if (!isDragging || preTransformSnapshot?.target !== insp.targetObject) return;
         const deltaX = ev.clientX - startX;
         if (!hasMoved && Math.abs(deltaX) <= 3) return;
         hasMoved = true;
@@ -215,7 +232,7 @@ export function setupScrubHandlers(insp, containerEl) {
         }
 
         insp.applyPropValue(prop, axis, newVal);
-        input.value = `${newVal.toFixed(2)}${unit}`;
+        input.value = display(insp.getCurrentPropValue(prop, axis), unit);
         insp.updateRelatedFields(prop);
         insp._emitObjectTransformed('interactive');
       };
@@ -254,34 +271,50 @@ export function setupScrubHandlers(insp, containerEl) {
       insp.isEditingInput = true;
       preTransformSnapshot = takeSnapshot();
       const rawNum = insp.getCurrentPropValue(prop, axis);
-      input.value = Number.isInteger(rawNum) ? rawNum.toString() : rawNum.toFixed(3);
-      setTimeout(() => input.select(), 0);
+      input.value = String(+rawNum.toFixed(9));
+      input.dataset.initial = input.value;
+      input.select();
     });
 
     input.addEventListener('click', () => {
       input.select();
     });
 
-    input.addEventListener('input', () => {
-      if (!insp.targetObject) return;
+    const preview = () => {
+      const saved = preTransformSnapshot;
+      if (!saved || saved.target !== insp.targetObject) return;
       const parsed = evaluateNumericExpression(input.value, null);
-      if (parsed !== null && !isNaN(parsed) && isFinite(parsed)) {
+      if (Number.isFinite(parsed) && (prop !== 'dim' || parsed > 0)) {
         insp.applyPropValue(prop, axis, parsed);
         insp.updateRelatedFields(prop);
         insp.notifyTransformChange();
       }
-    });
+    };
+    input.addEventListener('input', preview);
 
-    const commitInput = () => {
+    const commitInput = (cancel = false) => {
+      const saved = preTransformSnapshot;
+      preTransformSnapshot = null;
       insp.isEditingInput = false;
-      const currentVal = insp.getCurrentPropValue(prop, axis);
-      const parsed = evaluateNumericExpression(input.value, currentVal);
-
-      insp.applyPropValue(prop, axis, parsed);
-      input.value = `${parsed.toFixed(2)}${unit}`;
+      if (!saved) return;
+      const obj = saved.target;
+      const parsed = evaluateNumericExpression(input.value, null);
+      if (cancel || obj !== insp.targetObject || input.value === input.dataset.initial ||
+          !Number.isFinite(parsed) || (prop === 'dim' && parsed <= 0)) {
+        obj.position.copy(saved.position);
+        obj.quaternion.copy(saved.quaternion);
+        obj.scale.copy(saved.scale);
+        obj.updateMatrixWorld(true);
+        insp.sceneManager?.requestRender?.();
+      } else {
+        // Publish without remounting the inspector between Tab and focus.
+        insp.isEditingInput = true;
+        try { commitUndo(saved); } finally { insp.isEditingInput = false; }
+      }
+      if (obj !== insp.targetObject) return;
+      input.value = display(insp.getCurrentPropValue(prop, axis), unit);
       insp.updateRelatedFields(prop);
       insp.notifyTransformChange();
-      commitUndo(preTransformSnapshot);
     };
 
     input.addEventListener('blur', () => {
@@ -312,8 +345,7 @@ export function setupScrubHandlers(insp, containerEl) {
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        insp.isEditingInput = false;
-        input.value = `${insp.getCurrentPropValue(prop, axis).toFixed(2)}${unit}`;
+        commitInput(true);
         input.blur();
       }
     });
@@ -330,7 +362,7 @@ export function updateRelatedFields(insp, changedProp) {
     const inp = wrap.querySelector('.scrub-input');
     if (p !== changedProp && inp && document.activeElement !== inp) {
       const v = insp.getCurrentPropValue(p, a);
-      inp.value = `${v.toFixed(2)}${u}`;
+      inp.value = display(v, u);
     }
   });
 }
@@ -350,7 +382,7 @@ export function getCurrentPropValue(insp, prop, axis) {
 }
 
 export function applyPropValue(insp, prop, axis, val) {
-  if (!insp.targetObject) return;
+  if (!insp.targetObject || !Number.isFinite(val)) return;
   const channel = prop === 'pos' ? insp.targetObject.position
     : prop === 'rot' ? insp.targetObject.rotation : insp.targetObject.scale;
   const previous = channel?.[axis];
@@ -361,14 +393,16 @@ export function applyPropValue(insp, prop, axis, val) {
   } else if (prop === 'scale' && insp.targetObject.scale) {
     insp.targetObject.scale[axis] = Math.max(0.0001, val);
   } else if (prop === 'dim') {
-    const currentDim = getDimensions(insp.targetObject);
-    if (currentDim[axis] > 0.0001 && val > 0) {
-      const ratio = val / currentDim[axis];
-      insp.targetObject.scale[axis] *= ratio;
+    const base = localSize(insp.targetObject)[axis];
+    if (base > 0 && val > 0 && Number.isFinite(val / base)) {
+      channel[axis] = (previous < 0 ? -1 : 1) * (val / base);
     }
   }
 
-  if (channel?.[axis] !== previous) insp.sceneManager?.markEdited?.();
+  if (channel?.[axis] !== previous) {
+    if (insp.isEditingInput) insp.sceneManager?.markPreviewChanged?.(insp.targetObject);
+    else insp.sceneManager?.markEdited?.();
+  }
   if (insp.targetObject.updateMatrixWorld) {
     insp.targetObject.updateMatrixWorld(true);
   }
@@ -407,7 +441,7 @@ export function updateTransformFields(insp) {
     const input = wrap.querySelector('.scrub-input');
     if (document.activeElement === input) return;
     const val = insp.getCurrentPropValue(prop, axis);
-    input.value = `${val.toFixed(2)}${unit}`;
+    input.value = display(val, unit);
   });
 }
 

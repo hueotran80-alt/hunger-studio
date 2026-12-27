@@ -21,6 +21,9 @@ import { RasterRenderer } from '../render/raster-renderer.js';
 import { resolveEditableMesh, resolveRigTarget, syncViewportModeOptions } from './mode-resolver.js';
 import { LODManager } from './lod-manager.js';
 import { OrbitShadows } from './orbit-shadows.js';
+import { registerPointShadows } from '../render/point-shadow.js';
+import { usesStudioRig, withSceneLighting } from '../render/studio-lighting.js';
+import { enforceShadowBudget } from './light-helper.js';
 import { ViewportGovernor } from './viewport-governor.js';
 import { InstancingSystem } from './instancing-system.js';
 import { collectVRMRoots, updateVRMRuntime } from '../animation/vrm-runtime.js';
@@ -482,6 +485,7 @@ export class Engine {
     const keyLight = this.lights?.keyLight;
     if (!keyLight || !this.scene) return null;
 
+    if (this.lights.sun) options = { ...this.lights.sun, ...options };
     const elevationDeg = Number(options.elevation ?? 42);
     const azimuthDeg = Number(options.azimuth ?? 138);
     const padding = Math.max(1.02, Number(options.padding ?? 1.12));
@@ -617,6 +621,7 @@ export class Engine {
   }
 
   _initRenderer() {
+    registerPointShadows();
     this.renderer = new WebGPURenderer({
       antialias: true,
       alpha: true,
@@ -636,6 +641,8 @@ export class Engine {
     }
 
     this.renderer.shadowMap.enabled = true;
+    // Three compiles the shadow sampler before the first visible material.
+    this.renderer.shadowMap.transmitted = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
@@ -1295,6 +1302,7 @@ export class Engine {
 
     const requestSceneRedraw = () => this.requestRender();
     const requestShadowRedraw = () => {
+      this._selectionBoundsDirty = true;
       this.markShadowDirty();
       this.requestRender();
     };
@@ -1306,6 +1314,7 @@ export class Engine {
     window.addEventListener('blender:cameraViewChanged', requestSceneRedraw);
     window.addEventListener('blender:mode-changed', requestShadowRedraw);
     window.addEventListener('blender:objectTransformed', requestShadowRedraw);
+    window.addEventListener('blender:transformUpdated', requestShadowRedraw);
 
     // ResizeObserver for reliable container size tracking (microtask-coalesced before paint)
     if (window.ResizeObserver) {
@@ -1884,8 +1893,13 @@ export class Engine {
    * Attaches a SceneManager instance and hooks into its selection and history events
    * @param {SceneManager} sceneManager 
    */
+  refreshShadowBudget() {
+    if (this.sceneManager) enforceShadowBudget(this.sceneManager, this.sceneManager.getActiveObject?.());
+  }
+
   attachSceneManager(sceneManager) {
     this.sceneManager = sceneManager;
+    sceneManager.inactiveLightRig = () => usesStudioRig(this) ? null : this.lights?.group;
 
     // Listen to selection changes
     this.sceneManager.on('selectionChanged', ({ selected, active }) => {
@@ -1897,8 +1911,12 @@ export class Engine {
     // Listen to object additions, clears & transforms
     this.sceneManager.on('objectAdded', () => this.requestRender());
     this.sceneManager.on('sceneCleared', () => this.requestRender());
-    this.sceneManager.on('transformChanged', () => this.requestRender());
-    this.sceneManager.on('hierarchyChanged', () => this.requestRender());
+    const invalidateBounds = () => {
+      this._selectionBoundsDirty = true;
+      this.requestRender();
+    };
+    this.sceneManager.on('transformChanged', invalidateBounds);
+    this.sceneManager.on('hierarchyChanged', invalidateBounds);
 
     // Listen to object removals
     this.sceneManager.on('objectRemoved', ({ object }) => {
@@ -2032,7 +2050,7 @@ export class Engine {
         this._fastSelBox = new THREE.Box3();
         this._fastPartBox = new THREE.Box3();
       }
-      active.updateMatrixWorld(true);
+      active.updateWorldMatrix(true, true);
       this._fastSelBox.makeEmpty();
       let hasSkinned = false;
 
@@ -2482,7 +2500,8 @@ export class Engine {
     }
 
     // Update active selection box helper if transforming (uses O(1) cached bounds)
-    if (this.isTransforming && this.selectionBox && this.selectionBox.visible) {
+    if (this._selectionBoundsDirty || (this.isTransforming && this.selectionBox?.visible)) {
+      this._selectionBoundsDirty = false;
       this.updateSelectionHelper();
     }
 
@@ -2542,7 +2561,7 @@ export class Engine {
 
     if (!this._renderOverrideSize && this.areaManager && !this.areaManager.isSingleFullViewport()) {
       this._orbitShadows?.invalidate();
-      this._renderMultiAreas(delta, activeLodBias);
+      withSceneLighting(this, this.scene, this.renderer, () => this._renderMultiAreas(delta, activeLodBias));
     } else {
       this.lodManager?.update?.(this.camera, activeLodBias);
       this.instancingSystem?.update?.(this.camera, activeLodBias, delta);
@@ -2566,10 +2585,13 @@ export class Engine {
       // RasterRenderer owns the clear for its scene pass.
       if (this.rasterRenderer) {
         this._orbitShadows.render(this, hasActiveSceneMotion, () =>
-          this.rasterRenderer.renderFrame({ scene: this.scene, camera: this.camera, delta }));
+          this.rasterRenderer.renderFrame({
+            scene: this.scene, camera: this.camera, delta,
+            helpersToHide: globalThis.cameraManager?.overlappingHelpers?.(this.camera),
+          }));
       } else {
         this.renderer.clear();
-        this.renderer.render(this.scene, this.camera);
+        withSceneLighting(this, this.scene, this.renderer, () => this.renderer.render(this.scene, this.camera));
       }
 
       this._renderVoicePreview(this.camera);
@@ -2937,7 +2959,7 @@ export class Engine {
     if (this.transformControls) this.transformControls.visible = false;
     if (this.selectionBox) this.selectionBox.visible = false;
 
-    this.renderer.render(this.scene, this.camera);
+    withSceneLighting(this, this.scene, this.renderer, () => this.renderer.render(this.scene, this.camera));
     const dataUrl = this.domElement.toDataURL(mimeType, quality);
 
     // Restore helpers
@@ -2982,6 +3004,7 @@ export class Engine {
       window.removeEventListener('blender:sceneUpdated', this._boundRequestShadowRedraw);
       window.removeEventListener('blender:mode-changed', this._boundRequestShadowRedraw);
       window.removeEventListener('blender:objectTransformed', this._boundRequestShadowRedraw);
+      window.removeEventListener('blender:transformUpdated', this._boundRequestShadowRedraw);
     }
 
     if (this.resizeObserver) {

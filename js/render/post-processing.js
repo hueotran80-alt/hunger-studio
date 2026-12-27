@@ -13,7 +13,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
-import { TSLPostPipeline } from './post-processing-tsl.js';
+import { STUDIO_BLOOM, TSLPostPipeline } from './post-processing-tsl.js';
 import { CameraManager } from '../core/camera-manager.js';
 
 export const POST_PRESETS = {
@@ -53,12 +53,7 @@ export class PostProcessingManager {
         thickness: 1.0,
         scale: 1.0,
       },
-      bloom: {
-        enabled: true,
-        strength: 0.35,
-        radius: 0.4,
-        threshold: 0.85,
-      },
+      bloom: { ...STUDIO_BLOOM },
       dof: {
         enabled: false,
         focus: 5.0,
@@ -97,14 +92,13 @@ export class PostProcessingManager {
         camera: this.camera,
         settings: this.settings,
         suppressDof: this._suppressDof,
-        excludeFn: (fn) => this._withDepthOnlyExclusions(fn, { keepSkyDome: true }),
       });
     }
     return this._tslPipeline;
   }
 
   /**
-   * Initializes or re-initializes the RenderPipeline (WebGPU) or EffectComposer (WebGL).
+   * Initializes or re-initializes the TSL graph (WebGPU) or EffectComposer (WebGL).
    */
   initComposer() {
     this.dispose();
@@ -229,7 +223,7 @@ export class PostProcessingManager {
     this.applyPreset(this.currentPreset);
   }
 
-  _withDepthOnlyExclusions(fn, { keepSkyDome = false } = {}) {
+  _withDepthOnlyExclusions(fn) {
     const hidden = [];
     const sc = this.scene;
     if (sc && typeof sc.traverse === 'function') {
@@ -238,7 +232,7 @@ export class PostProcessingManager {
         const ud = obj.userData || {};
         const exclude =
           ud.isShadowCatcher ||
-          (ud.isSystemObject && !ud.isRenderableStage) ||
+          (ud.isSystemObject && !ud.isRenderableStage && obj.name !== 'Scene_Collection') ||
           ud.isHelper ||
           ud.isGizmo ||
           ud.isLightHelper ||
@@ -248,7 +242,7 @@ export class PostProcessingManager {
           obj.type === 'TransformControlsGizmo' ||
           obj.type === 'TransformControlsPlane' ||
           /Helper$/.test(obj.type || '') ||
-          (!keepSkyDome && obj.name === 'Procedural_Sky_Dome');
+          obj.name === 'Procedural_Sky_Dome';
         if (exclude) {
           obj.visible = false;
           hidden.push(obj);
@@ -370,14 +364,11 @@ export class PostProcessingManager {
       case POST_PRESETS.STUDIO:
       default:
         this.enabled = true;
+        this.settings.ao.enabled = true;
+        this.settings.ao.scale = 1.0;
+        Object.assign(this.settings.bloom, STUDIO_BLOOM);
+        this._syncDofWithCamera(this.camera);
         if (this._isWebGPU()) {
-          this.settings.ao.enabled = true;
-          this.settings.ao.scale = 1.0;
-          this.settings.bloom.enabled = true;
-          this.settings.bloom.strength = 0.35;
-          this.settings.bloom.radius = 0.4;
-          this.settings.bloom.threshold = 0.85;
-          this._syncDofWithCamera(this.camera);
           this._ensureTslPipeline()?.syncGraph(8);
           return;
         }
@@ -385,13 +376,6 @@ export class PostProcessingManager {
           this.initComposer();
           return;
         }
-        this.settings.ao.enabled = true;
-        this.settings.ao.scale = 1.0;
-        this.settings.bloom.enabled = true;
-        this.settings.bloom.strength = 0.35;
-        this.settings.bloom.radius = 0.4;
-        this.settings.bloom.threshold = 0.85;
-        this._syncDofWithCamera(this.camera);
 
         if (this.gtaoPass) {
           this.gtaoPass.enabled = true;
@@ -627,11 +611,11 @@ export class PostProcessingManager {
    * Renders the post-processing stack.
    * @param {number} [deltaTime=0.016]
    */
-  render(deltaTime = 0.016) {
+  render(deltaTime = 0.016, finalOutput = false) {
     if (this._isWebGPU()) {
       if (!this.renderer?._initialized) return;
       const pipe = this.enabled ? this._ensureTslPipeline() : null;
-      if (pipe) pipe.render();
+      if (pipe) pipe.render(finalOutput);
       else this.renderer.render(this.scene, this.camera);
       return;
     }

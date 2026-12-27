@@ -208,6 +208,9 @@ echo
 echo "== 17/68  Light gizmos (single object, selection visibility, clone) =="
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_light_helper.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_point_shadow.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_room_lighting.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_inspector_dimensions.mjs || status=1
 else
   echo "FAIL: node not found"
   status=1
@@ -706,6 +709,7 @@ if command -v node >/dev/null 2>&1; then
   npm run check:ui || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track55_addons_sdk.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track52_edit_entry.mjs || status=1
+  node --test tests/test_bench_compare.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs --test tests/test_track50_adapter.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track50_orbit.mjs || status=1
   node --test tests/test_svgf_decoupled.mjs || status=1
@@ -854,6 +858,7 @@ if [ "$FAST_MODE" != "1" ]; then
   node tests/test_track52_frontend.mjs dist || status=1
   node tests/test_track53_workspace_dockview.mjs dist || status=1
   node tests/test_track53_inspector_agent.mjs dist || status=1
+  node tests/test_studio_workflows.mjs dist || status=1
   node tests/test_track53_shortcuts_outliner.mjs dist || status=1
   node tests/test_track53_editors_lifecycle.mjs dist || status=1
   node tests/test_track53_mutations.mjs || status=1

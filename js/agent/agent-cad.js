@@ -696,7 +696,7 @@ export function createCadTools(ctx) {
         return {
           agentId,
           bytes: stepText.length,
-          unit: opts.unit || 'M',
+          unit: opts.unit || 'MM',
           schema: opts.schema || 'AP214',
           stepText,
         };

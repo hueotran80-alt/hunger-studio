@@ -8,6 +8,22 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+> 28/12/2026 · Đưa các bản sửa cho cảnh Dot từ `main@fe62bda` lên nhánh `fix/studio-rendering-and-workflows`. CI chạy thêm `node tests/test_studio_workflows.mjs dist` với cảnh tự tạo. Các kết quả GPU dưới đây được đo cục bộ trước khi gửi PR. PASS npm run build, node tests/test_track53_inspector_agent.mjs dist, 11 nhóm hồi quy, 47/47 mutation, node bench_out/qa-dot-final/recheck.mjs và node bench_out/qa-dot-final/resource-check.mjs. Sửa ánh sáng dưới bàn, Fresnel cạnh kính, ghi độ sâu, Bloom và thu hồi texture khúc xạ. WebGPU 4K thật 3840 × 2160, một lượt 422,33 ms. Dữ liệu 1.040 khung nằm tại bench_out/qa-dot-final. P95 GPU giảm ở cả hai kịch bản. Khoảng tin cậy của chênh lệch chờ khi dịch đèn vẫn đi qua 0. Ba phiên dở và nhóm cuối thiếu B/F, không tính là đủ 12 nhóm. Ma trận 36 ảnh trên E, chỉ kiểm lại WebGPU và vòng đời trên F. Xem [bằng chứng và giới hạn](docs/track5/VIEWPORT_AND_UI.md#bóng-dưới-bàn-mép-kính-và-thời-gian-đợi-gpu-của-cảnh-dot).
+
+> 27/12/2026 · Phòng Dot, mép kính và biên bóng bàn trên `main@fe62bda`, chỉ ở máy local. PASS `npm run build`, `node tests/test_studio_workflows.mjs dist --real-gpu --wbs="$ROOM" --optics`, cùng bài trên dev và trên cả hai bản với `--webgl2`. Qua 11 nhóm hồi quy, 18 biến thể lỗi bị phát hiện và kiểm tra 12 mặt bản đồ bóng. [Ảnh đối chứng, số đo và giới hạn](docs/track5/VIEWPORT_AND_UI.md) ghi riêng so sánh Cycles và thời gian GPU. Chưa xác nhận ngang hiệu năng ở các lượt mở Chrome độc lập. Chưa merge.
+
+> 27/12/2026 · Phòng Dot, bóng tiếp xúc và kính, local trên `main@fe62bda`. PASS `npm run build`, `node --import ./tests/three-resolve-hooks.mjs tests/test_point_shadow.mjs`, `node --import ./tests/three-resolve-hooks.mjs tests/test_room_lighting.mjs` và `node tests/test_studio_workflows.mjs dist --real-gpu --webgl2 --wbs=<interior.wbs> --optics`. Đã chặn mất độ sâu mặt +X lúc cấp phát WebGL2 và vẽ lặp cảnh trong hậu kỳ. [Đối chứng Cycles, giới hạn và 192 mẫu GPU](docs/track5/VIEWPORT_AND_UI.md). Ảnh 1632 × 808, chưa kiểm 4K hay CI từ xa. Chưa merge.
+
+> 27/12/2026 · Phòng Dot, local trên `main@fe62bda`. Đã tách đèn mẫu khi dự án tự bố trí đèn, chỉnh Bloom Studio, bóng kính mỏng, lưu đúng mảng thưa WBS và tái sử dụng bóng đèn điểm. PASS `npm run build`, `node --import ./tests/three-resolve-hooks.mjs tests/test_room_lighting.mjs`, `node tests/test_studio_workflows.mjs dist --real-gpu --wbs="$ROOM"` trên Intel, cả WebGL2 với `--webgl2` và WebGPU dev. PNG WebGPU dev, dist và ép vẽ lại bóng trùng từng byte. Đối chiếu 19.200 tia CPU, không có sai số ngoài dung sai. Đã chạy các phép đo `--profile-points=2`, `--profile-points=4` và đối chứng ép vẽ lại. Xem [quy trình, phạm vi và hạn chế](docs/track5/VIEWPORT_AND_UI.md#ánh-sáng-vật-liệu-và-chi-phí-bóng). Không kiểm thử 4K trong lượt này.
+
+> 27/12/2026 · Cảnh phòng khách Dot, bản local trên `main@fe62bda`. PASS `npm run build`, `node tests/test_studio_workflows.mjs dist --real-gpu --wbs=<interior.wbs>` và cùng lệnh thêm `--webgl2` trên Intel Iris Plus 645. [Cách tái hiện](docs/track5/VIEWPORT_AND_UI.md). Ảnh PNG 1632×808 của từng backend khớp bản dev. Sai lệch RGB trung bình WebGPU/WebGL2 trên Intel giảm 3,449 → 0,034. Tắt bản sửa tái hiện 11.265 mẫu sai trên 19.200. Sau sửa còn 1 mẫu sát cạnh khớp hình học trong 1/256 texel, 0 mẫu sai ngoài dung sai. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_point_shadow.mjs` 4/4 và `node tests/test_track53_inspector_agent.mjs dist`. Chỉ kiểm chứng bóng đèn điểm raster, chưa merge.
+
+> 27/12/2026 · Nghiệm thu Dot trên `main@fe62bda`, thay đổi local. Đã sửa nhóm QA-P1-01…06 và QA-P2-01…03. Inspector dùng Local Size, Escape hoàn tác bản xem trước và cập nhật khung chọn. Tách kết xuất viewport/camera, sửa TSL, loại hình mô phỏng ống kính trùng điểm nhìn, phục hồi WBS và giữ PBR. Chuẩn hoá IGES/STEP sang mét, kiểm GLB và tệp 10 mm. Đóng đúng ngữ cảnh F9, tách chọn thành phần khỏi shading và thay LineLoop bằng đường khép kín. PASS `node tests/test_studio_workflows.mjs dist`, cùng bài với `--real-gpu --wbs=<interior.wbs>` trên Intel, `node tests/test_dist_production.mjs` 11/11, `node tests/run_browser_suites.mjs browser` 48/48, `node tests/run_browser_suites.mjs interaction` 48/48 và `node tests/test_track53_inspector_agent.mjs dist`. Bản kiểm tra mặc định tự tạo WBS có texture, đèn và kính, không cần tệp riêng của Dot trên CI. Chưa nghiệm thu chất lượng ánh sáng, 4K hoặc toàn bộ quy trình dựng hình.
+
+> 27/12/2026 · Đối chiếu lại trên `main@fe62bda`. **Smart UV còn lỗi trên Cube đều cạnh.** Chạy Node với `--import ./tests/three-resolve-hooks.mjs` cho `tests/test_uv_unwrap.mjs` và `tests/test_xatlas_uv.mjs` đạt 7/7 và 4/4. Thay riêng BoxGeometry(2, 1.5, 1) thành (2, 2, 2) trong bộ nhớ làm ca Smart UV thất bại 3/6 đảo. Đo giao phần trong của tam giác bằng trục phân tách cho 12 cặp chồng sau Smart UV, sau Pack và trên UV1. Unwrap xatlas tách 6 đảo, không chồng nhưng tỉ lệ cạnh trên checker vuông là 1,506. PR #50 sửa kiểm thử ảnh đen. Video WebGPU Auto 4K trên iGPU dựng 720p. Chưa nghiệm thu quy trình sản phẩm hoàn chỉnh.
+
+> 27/12/2026 · Bảo trì workspace trên `main@fe62bda`. Dọn 15 bản dựng đối chứng và 1 bản dở, nén 7 trace, dựng lại .venv, dọn target Rust và chạy Git GC giữ đủ đối tượng. Dung lượng theo `du -sk` giảm từ 5,22 xuống 1,66 GB. Đối chiếu SHA-256 đạt 2.119 tệp bằng chứng và 1.007 tệp dự án. [Quy trình benchmark tự dọn](docs/track5/VIEWPORT_AND_UI.md#kiểm-tra-trên-máy-phát-triển). PASS `node --test tests/test_bench_compare.mjs` (8/8), `.venv/bin/python -m unittest tests/test_security.py` (38/38), `node --import ./tests/three-resolve-hooks.mjs tests/test_dist_production.mjs` (11/11). `STARTUP_DELAYS=350 npm run bench:compare -- startup 1 --layout-only` kiểm tra vòng đời trên Chromium với cùng bundle, không dùng để so hiệu năng.
+
 > 27/12/2026 · PR #50. Tái hiện ca pathtrace #5 khi #3 trả camera và #5 chụp trạng thái trước khung cập nhật OrbitControls. Chờ viewport vẽ xong trong #3, so nguyên trạng thái và báo trường sai khi #5 thất bại. PASS `node tests/run_browser_suites.mjs pathtrace` (18/18, Chrome SwiftShader). Dịch camera 0,001 sau khi chụp trạng thái làm #5 thất bại đúng tại `position`. Không thay mã dựng hình.
 
 > 27/12/2026 · Kiểm tra bổ sung sau PR #49 trên `main@41ab2a5`. PASS `bash tests/godot_import_check.sh`, `bash tests/blender_import_check.sh` và `node tests/test_track39_regressions.mjs --offline` (7/7). Sửa cảnh thử 3.9.6 và kiểm tra màu vật thể, nền, độ phân giải nội bộ. Đưa đèn về chỗ cũ làm bài thất bại đúng tại ảnh đen. Chrome Intel Gen-9 chạy 16 cặp 5.4/5.5 và 12 cặp tắt/bật cùng bản 5.5 ở mốc 350 ms. Trong 28 lượt bật có 2 lượt pointerdown vượt 100 ms và 4 lượt P95 vượt 33,3 ms. Cycles X chạy tách ca có nghỉ. Ảnh Auto 4K dùng Rust 1x, video Auto 4K dựng nội bộ 720p. WebGPU nguyên bản 1440p/4K bị chặn trên Intel Mac. Chưa xác nhận toàn bộ `test:track3:gpu` theo cấu hình gốc. Bằng chứng local trong `bench_out/track5/addons55/hardware/`.
@@ -309,6 +325,22 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+> 28/12/2026 · Kiểm ảnh, vòng đời texture và P95 của cảnh Dot. Bổ sung kiểm thử hồi quy vào CI, giữ nguyên trạng thái các mục AUD và bộ đếm.
+
+> 27/12/2026 · Kiểm tra thêm viền kính, nền trong suốt và biên bóng tiếp xúc ở cảnh Dot. Không đổi trạng thái mục AUD hoặc số đếm.
+
+> 27/12/2026 · Bổ sung kiểm chứng bóng tiếp xúc, khúc xạ và khởi tạo bản đồ bóng WebGL2. Giữ nguyên các mục AUD và số đếm.
+
+> 27/12/2026 · Bổ sung kiểm chứng ánh sáng và hiệu năng cảnh Dot. Không thay đổi trạng thái mã AUD hay số lượng mục đang mở.
+
+> 27/12/2026 · Sửa bóng đèn điểm sau nghiệm thu hình ảnh của Dot. Giữ nguyên bộ đếm và trạng thái các mã AUD. Không suy rộng sang path tracing hay video 4K.
+
+> 27/12/2026 · Các mã QA của Dot thuộc báo cáo ngoài. Không quy đổi sang mã AUD, không thay đổi bộ đếm hay trạng thái phát hành.
+
+> 27/12/2026 · Ghi nhận phản chứng UV trong checkpoint. Giữ nguyên trạng thái các mục hiện có. Lỗi chồng UV của Smart UV khác lỗi tráo thứ tự đỉnh AUD-ALG-04.
+
+> 27/12/2026 · Dọn dữ liệu cục bộ và thêm kiểm thử quản lý bản dựng tạm. Giữ nguyên bộ đếm, các mục đang mở và trạng thái phát hành.
+
 > 27/12/2026 · Kiểm chứng bổ sung Track 5.5 và sửa kiểm thử 3.9.6 cùng bộ pathtrace. Không thêm hay đóng mục kiểm toán. Giữ nguyên số liệu và trạng thái phát hành.
 
 > 26/12/2026 · Track 5.5 bổ sung SDK tiện ích cục bộ và kiểm thử tích hợp. Không đóng dòng kiểm toán nào, giữ nguyên bộ đếm và trạng thái phát hành.

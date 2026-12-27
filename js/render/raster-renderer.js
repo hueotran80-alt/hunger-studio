@@ -8,6 +8,7 @@
 import * as THREE from 'three';
 import { PostProcessingManager, POST_PRESETS } from './post-processing.js';
 import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
+import { withSceneLighting } from './studio-lighting.js';
 
 export const VIEWPORT_OVERLAY_NAMES = new Set([
   'Floor_Grid', 'Selection_Helpers', 'ModalTransform_Helpers',
@@ -105,6 +106,7 @@ export class RasterRenderer {
 
     // Post processing pipeline
     this.postProcessing = null;
+    if (options.captureOnly) return;
     if (this.renderer && this.scene && this.camera) {
       try {
         this.postProcessing = new PostProcessingManager({
@@ -240,6 +242,11 @@ export class RasterRenderer {
    * @param {Array<THREE.Object3D>} [options.helpersToHide=[]]
    */
   renderFrame(options = {}) {
+    return withSceneLighting(this.engine, options.scene || this.scene, this.renderer,
+      () => this._renderFrame(options));
+  }
+
+  _renderFrame(options) {
     const sc = options.scene || this.scene;
     const cam = options.camera || this.camera;
     const target = options.target || null;
@@ -284,7 +291,7 @@ export class RasterRenderer {
         }
       } else {
         if (postSwapped) this.postProcessing.updateCameraAndScene(cam, sc);
-        this.postProcessing.render(delta);
+        this.postProcessing.render(delta, hideHelpers);
       }
     } finally {
       if (postSwapped && prevPostCam && prevPostScene) {
@@ -330,6 +337,13 @@ export class RasterRenderer {
     if (!this.renderer || !sc || !cam) return '';
     this.engine?.viewportGovernor?.prepareCapture?.(cam);
 
+    const r = this.renderer;
+    const target = r.getRenderTarget?.() || null;
+    const face = r.getActiveCubeFace?.(), level = r.getActiveMipmapLevel?.();
+    const viewport = r.getViewport?.(new THREE.Vector4());
+    const scissor = r.getScissor?.(new THREE.Vector4());
+    const clipped = r.getScissorTest?.();
+    const suppressed = Boolean(this.postProcessing?._suppressDof);
     const origSize = new THREE.Vector2();
     this.renderer.getSize(origSize);
     const origPixelRatio = typeof this.renderer.getPixelRatio === 'function' ? this.renderer.getPixelRatio() : 1;
@@ -351,6 +365,8 @@ export class RasterRenderer {
 
     const savedLOD = this.engine?.lodManager?.forceLOD0?.();
     try {
+      if (target) r.setRenderTarget(null);
+      r.setScissorTest?.(false);
       if (preset && preset !== this.preset) {
         this.setPreset(preset);
       }
@@ -383,6 +399,7 @@ export class RasterRenderer {
         }
       }
 
+      r.setViewport?.(0, 0, targetWidth, targetHeight);
       this.renderFrame({
         scene: sc,
         camera: cam,
@@ -396,7 +413,7 @@ export class RasterRenderer {
       this.engine?.lodManager?.restoreLODs?.(savedLOD);
       if (transparent) {
         sc.background = origBackground;
-        this.postProcessing?.setDofSuppressed?.(false);
+        this.postProcessing?.setDofSuppressed?.(suppressed);
         this.postProcessing?._syncDofWithCamera?.(cam);
         if (typeof this.renderer.setClearColor === 'function' && origClearColor) {
           this.renderer.setClearColor(origClearColor, origClearAlpha);
@@ -426,6 +443,10 @@ export class RasterRenderer {
       if (origPreset !== this.preset) {
         this.setPreset(origPreset);
       }
+      r.setRenderTarget?.(target, face, level);
+      if (viewport) r.setViewport(viewport);
+      if (scissor) r.setScissor(scissor);
+      if (clipped !== undefined) r.setScissorTest(clipped);
       this.engine?.requestRender?.();
     }
   }
@@ -442,4 +463,11 @@ export class RasterRenderer {
     this.scene = null;
     this.camera = null;
   }
+}
+
+// Exporters can also be bound directly to a Three renderer without an Engine.
+// Reuse the same capture transaction without reconfiguring renderer defaults.
+export function captureRawStill(renderer, scene, camera, options) {
+  const raster = new RasterRenderer({ renderer, scene, camera, preset: POST_PRESETS.FAST, captureOnly:true });
+  return raster.captureStill(scene, camera, options);
 }

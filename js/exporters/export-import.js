@@ -13,6 +13,8 @@ import {toast} from '../ui/notices.js';
 import * as THREE from 'three';
 import { assertExportActive, runExportStage, validateExportOptions } from './export-lifecycle.js';
 import { captureGltfExport } from './gltf-export-snapshot.js';
+import { isUnassignedClay } from '../core/editable-material.js';
+import { sunSettings } from '../render/studio-lighting.js';
 import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'three/addons/libs/fflate.module.js';
 import { encodeGeometry, decodeGeometry } from '../core/geometry/geometry-codec.js';
@@ -24,7 +26,7 @@ import {
   hydrateProjectBlobs,
 } from '../core/project-migrator.js';
 import { computeBlobRef, blobStore } from '../core/blob-store.js';
-import { validateProject, disposePrepared } from './project-validation.js';
+import { validateProject, disposePrepared, repairProjectNormals } from './project-validation.js';
 import { dataBlockRegistry } from '../core/data-blocks.js';
 import { serializeScenePaintStacksSync, restoreScenePaintStacksSync } from '../core/paint-layers.js';
 import { hydrateMaterialShaderGraphs } from '../core/shader-compiler-three.js';
@@ -1087,6 +1089,7 @@ export class StudioExporter {
           backdropEnabled: Boolean(envStudio.backdropEnabled),
           backdropColor: envStudio.backdropColor || null,
           skyEnabled: Boolean(envStudio.skyEnabled),
+          sun: this._engine?.lights?.sun ?? null,
           skyParams: envStudio.skyParams ? { ...envStudio.skyParams } : null,
           fogEnabled: Boolean(envStudio.fogEnabled),
           fogPreset: envStudio.currentFogPreset || null,
@@ -1330,6 +1333,9 @@ export class StudioExporter {
           for (const mj of rawGraph.materials) {
             const liveMat = matByUuid.get(mj.uuid);
             if (!liveMat?.isMeshPhysicalMaterial) continue;
+            // Infinity is the physical material default. JSON would encode it as
+            // null, which is not a valid transmission uniform in Three.
+            if (!Number.isFinite(liveMat.attenuationDistance)) delete mj.attenuationDistance;
             if (liveMat.sheenColorMap && !mj.sheenColorMap) mj.sheenColorMap = ensureTexSerialized(liveMat.sheenColorMap);
             if (liveMat.sheenRoughnessMap && !mj.sheenRoughnessMap) mj.sheenRoughnessMap = ensureTexSerialized(liveMat.sheenRoughnessMap);
           }
@@ -1678,12 +1684,18 @@ export class StudioExporter {
       try {
         const loader = new THREE.ObjectLoader();
         const graph = this._decodeSceneGraphBinary(data.sceneGraph);
+        for (const material of graph?.materials || []) {
+          if (material.type === 'MeshPhysicalMaterial' && material.attenuationDistance === null) {
+            delete material.attenuationDistance; // pre-fix WBS, restore Three's default
+          }
+        }
         const root = graph?.object;
         if (!['Group', 'Scene', 'Object3D'].includes(root?.type) || !root.uuid ||
             (root.children !== undefined && !Array.isArray(root.children))) {
           throw new Error('Invalid scene root.');
         }
         preloadedGraph = await loader.parseAsync(graph);
+        repairProjectNormals(preloadedGraph, data.objects);
         // Restore sheenColorMap & sheenRoughnessMap if Three ObjectLoader did not attach them automatically
         if (preloadedGraph && Array.isArray(graph?.materials) && Array.isArray(graph?.textures)) {
           const matJsonByUuid = new Map(graph.materials.filter((m) => m.sheenColorMap || m.sheenRoughnessMap).map((m) => [m.uuid, m]));
@@ -1742,6 +1754,10 @@ export class StudioExporter {
           const mats = Array.isArray(node.material) ? node.material : [node.material];
           for (const m of mats) {
             if (!m) continue;
+            if (m.userData?.isDefaultClay && !isUnassignedClay(m)) {
+              m.userData.isDefaultClay = false;
+              if (/^Default Clay( \(Unassigned\))?$/.test(m.name)) m.name = `${node.name || 'Object'}_Material`;
+            }
             for (const slot of TEX_SLOTS) {
               if (m[slot]) {
                 m[slot].needsUpdate = true;
@@ -1829,6 +1845,7 @@ export class StudioExporter {
       scene.fog = null;
     }
     const envStudioRestore = this._engine?.environmentStudio || (typeof window !== 'undefined' ? window.environmentStudio : null);
+    if (clearExisting && data.environment?.studio?.skyEnabled) envStudioRestore?._resetStudioLighting?.();
     if (envStudioRestore && data.environment?.studio) {
       const st = data.environment.studio;
       try {
@@ -1849,6 +1866,11 @@ export class StudioExporter {
         }
         envStudioRestore.enableBackdrop?.(Boolean(st.backdropEnabled), st.backdropColor || undefined);
         envStudioRestore.enableSky?.(Boolean(st.skyEnabled), st.skyParams || {});
+        if (this._engine?.lights) {
+          const sun = st.sun && typeof st.sun === 'object' ? sunSettings(st.sun) : null;
+          this._engine.lights.sun = sun;
+          this._engine.refreshShadowBudget?.();
+        }
         if (typeof st.fogEnabled === 'boolean') {
           envStudioRestore.enableFog?.(st.fogEnabled, st.fogParams || {});
         }
@@ -2012,6 +2034,7 @@ export class StudioExporter {
         }
       }
 
+      if (this._engine?.lights?.sun) this._engine.fitShadowFrustumToScene?.(this._engine.lights.sun);
       if (clearExisting) {
         sm?.clearHistory?.();
         options.afterReplace?.();
@@ -2095,134 +2118,37 @@ export class StudioExporter {
 
     const renderer = this.renderer;
     const scene = this.scene;
-    const camera = overrideCamera || this.camera;
-    const origCameraAspect = camera.aspect;
-
-    const domCanvas = renderer.domElement;
-    const origWidth = domCanvas.clientWidth || window.innerWidth;
-    const origHeight = domCanvas.clientHeight || window.innerHeight;
-    const origPixelRatio = renderer.getPixelRatio();
-    const origBg = scene.background;
-
-    const targetWidth = Math.round(origWidth * scale);
-    const targetHeight = Math.round(origHeight * scale);
-
+    const view = this.camera;
+    const camera = overrideCamera || view;
+    const width = Math.round((renderer.domElement.clientWidth || renderer.domElement.width) * scale);
+    const height = Math.round((renderer.domElement.clientHeight || renderer.domElement.height) * scale);
+    const raster = this._engine?.rasterRenderer;
+    const optionsPNG = { width, height, transparent };
+    // The common capture path restores all live render state synchronously,
+    // before blob encoding yields control to the viewport or a project switch.
+    let dataUrl;
     try {
-      // Temporarily hide helpers/gizmos if active (excluding Scene_Collection root)
-      const hiddenHelpers = [];
-      const helperRoots = new Set([
-        'Selection_Helpers', 'ModalTransform_Helpers', 'Blender_3D_Cursor',
-        'Blender_Measure_Helper', 'EditMode_GizmoProxy', 'Floor_Grid', 'Camera.Frustum'
-      ]);
-      scene.traverse((child) => {
-        const isHelperRoot = helperRoots.has(child.name)
-          || child.type === 'TransformControlsGizmo'
-          || child.type === 'TransformControlsPlane';
-        if (isHelperRoot || (child.name !== 'Scene_Collection' && child.userData && (child.userData.isHelper || (child.userData.isSystemObject && !child.children.length)))) {
-          if (child.visible) {
-            child.visible = false;
-            hiddenHelpers.push(child);
-          }
-        }
-      });
-
-      // Handle transparent background
-      if (transparent) {
-        scene.background = null;
-        renderer.setClearAlpha(0);
-      }
-
-      // Update camera aspect & projection
-      camera.aspect = targetWidth / targetHeight;
-      camera.updateProjectionMatrix();
-
-      // Set target render size
-      renderer.setPixelRatio(1);
-      renderer.setSize(targetWidth, targetHeight, false);
-      if (renderer.shadowMap) {
-        renderer.shadowMap.needsUpdate = true;
-      }
-
-      const eng = this.engine || (typeof window !== 'undefined' ? (window.engine || window.studioEngine) : null);
-      const usePost = Boolean(
-        !transparent &&
-        eng?.rasterRenderer &&
-        eng.rasterRenderer.preset !== 'fast' &&
-        eng.rasterRenderer.postProcessing?.enabled
-      );
-
-      // Force render frame. The engine loop runs with autoClear=false and a
-      // separate orthographic gizmo pass, so clear explicitly and freeze the
-      // pixels synchronously before any await can let the loop overwrite them.
-      renderer.setRenderTarget(null);
-      if (usePost) {
-        eng.rasterRenderer.setSize(targetWidth, targetHeight, 1);
-        eng.rasterRenderer.renderFrame({ scene, camera, delta: 0.016 });
+      if (raster) {
+        dataUrl = raster.captureStill(scene, camera, optionsPNG);
       } else {
-        renderer.clear();
-        renderer.render(scene, camera);
+        const { captureRawStill } = await import('../render/raster-renderer.js');
+        dataUrl = captureRawStill(renderer, scene, camera, optionsPNG);
       }
-      const snapshot = document.createElement('canvas');
-      snapshot.width = domCanvas.width;
-      snapshot.height = domCanvas.height;
-      snapshot.getContext('2d').drawImage(domCanvas, 0, 0);
-
-      // Extract image data
-      const dataUrl = snapshot.toDataURL('image/png');
-      let blob = null;
-
-      // Generate filename if needed
-      const now = new Date();
-      const pad = (n) => String(n).padStart(2, '0');
-      const dateStr = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-      const actualFilename = filename || `render_${targetWidth}x${targetHeight}_${dateStr}.png`;
-
-      if (download) {
-        // Download the exact bitmap captured above. Re-snapshotting the live
-        // canvas via toBlob races the render loop (resize/clear between frames)
-        // and previously produced empty PNGs.
-        blob = await (await fetch(dataUrl)).blob();
-        if (blob) this.triggerDownload(blob, actualFilename);
-      }
-
-      // Restore original state
-      scene.background = origBg;
-      renderer.setClearAlpha(1.0);
-      renderer.setPixelRatio(origPixelRatio);
-      renderer.setSize(origWidth, origHeight, false);
-      if (usePost) {
-        eng.rasterRenderer.setSize(origWidth, origHeight, origPixelRatio);
-      }
-      camera.aspect = origCameraAspect;
-      camera.updateProjectionMatrix();
-
-      // Restore helpers
-      hiddenHelpers.forEach((h) => { h.visible = true; });
-
-      // Trigger one more normal render to sync viewport
-      if (usePost) {
-        eng.rasterRenderer.renderFrame({ scene, camera, delta: 0.016 });
-      } else {
-        renderer.render(scene, camera);
-      }
-
-      return {
-        dataUrl,
-        blob,
-        width: targetWidth,
-        height: targetHeight,
-        filename: actualFilename
-      };
-    } catch (err) {
-      // Always restore original settings on error
-      scene.background = origBg;
-      renderer.setPixelRatio(origPixelRatio);
-      renderer.setSize(origWidth, origHeight, false);
-      camera.aspect = origCameraAspect;
-      camera.updateProjectionMatrix();
-      console.error('[StudioExporter] Failed to capture render:', err);
-      throw err;
+    } finally {
+      // Resizing wipes the visible canvas. Redraw the live view before
+      // returning, except when called from a nested/offscreen render.
+      if (dataUrl && !renderer.getRenderTarget?.() && !renderer.getScissorTest?.()) this._engine?.render?.();
+      else this._engine?.requestRender?.();
     }
+    if (!dataUrl?.startsWith('data:image/png;base64,')) throw new Error('PNG capture failed');
+    const stamp = new Date().toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','_');
+    const actualFilename = filename || `render_${width}x${height}_${stamp}.png`;
+    let blob = null;
+    if (download) {
+      blob = await (await fetch(dataUrl)).blob();
+      this.triggerDownload(blob, actualFilename);
+    }
+    return { dataUrl, blob, width, height, filename: actualFilename };
   }
 
   captureViewport(options = {}) {

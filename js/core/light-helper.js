@@ -66,8 +66,8 @@ function addCircle(parent, radius, material, segments = 32) {
     const a = (i / segments) * Math.PI * 2;
     points.push(new THREE.Vector3(Math.cos(a) * radius, Math.sin(a) * radius, 0));
   }
-  const geometry = new THREE.BufferGeometry().setFromPoints(points);
-  const circle = markHelper(new THREE.LineLoop(geometry, material));
+  points.push(points[0]);
+  const circle = markHelper(new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), material));
   parent.add(circle);
   return circle;
 }
@@ -123,7 +123,7 @@ function buildAreaGizmo(group, material, width = 2, height = 2) {
     new THREE.Vector3(hw, hh, 0),
     new THREE.Vector3(-hw, hh, 0),
   ];
-  const rectangle = markHelper(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), material));
+  const rectangle = markHelper(new THREE.Line(new THREE.BufferGeometry().setFromPoints([...pts, pts[0]]), material));
   rectangle.userData.gizmoWidth = w * scale;
   rectangle.userData.gizmoHeight = h * scale;
   group.add(rectangle);
@@ -323,7 +323,7 @@ function buildInfluenceOverlay(light, group) {
       new THREE.Vector3(-hw, -hh, 0), new THREE.Vector3(hw, -hh, 0),
       new THREE.Vector3(hw, hh, 0), new THREE.Vector3(-hw, hh, 0),
     ];
-    group.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), material));
+    group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([...pts, pts[0]]), material));
     for (const d of [1, 2, 4]) {
       addSegment(group, new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -d), material);
       addSegment(group, new THREE.Vector3(-hw, -hh, -d), new THREE.Vector3(hw, hh, -d), material);
@@ -528,8 +528,10 @@ export function enforceShadowBudget(sceneOrManager, activeObject = null, maxShad
   }
 
   const shadowLights = [];
+  const inactive = sceneOrManager?.inactiveLightRig?.();
   for (const light of lights) {
     if (!light.isDirectionalLight && !light.isSpotLight && !light.isPointLight) continue;
+    if (inactive && light.parent === inactive) continue;
     if (light.userData._shadowDesired === undefined) {
       light.userData._shadowDesired = Boolean(light.castShadow);
     } else if (light.castShadow) {

@@ -891,6 +891,22 @@ export class CameraManager {
     group.updateMatrixWorld(true);
   }
 
+  // Align to View places the lens mesh directly in front of the viewport.
+  // Exclude only coincident rigs for this draw. Orbiting restores them.
+  overlappingHelpers(view) {
+    if (!this.cameras.length) return;
+    const eye = view.getWorldPosition(this._eye ??= new THREE.Vector3());
+    const point = this._rigPoint ??= new THREE.Vector3();
+    let overlays;
+    for (const { group, camera, helper } of this.cameras) {
+      if (!group.parent || camera.getWorldPosition(point).distanceToSquared(eye) > 1e-8) continue;
+      overlays ??= [];
+      if (helper) overlays.push(helper);
+      for (const child of group.children) if (child.userData.isCameraPart) overlays.push(child);
+    }
+    return overlays;
+  }
+
   _setCameraPartsVisible(entry, visible) {
     if (!entry?.group) return;
     entry.group.children.forEach((child) => {

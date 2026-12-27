@@ -1,9 +1,51 @@
 import { forEachMaterialTexture } from '../core/data-blocks.js';
+import { CylinderGeometry } from 'three';
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const named = item => record(item) && (item.name == null || typeof item.name === 'string');
 const table = (value, valid) => record(value) && Object.entries(value).every(([key, entry]) => valid(entry, key));
 const vector = (value, size) => Array.isArray(value) && value.length === size && value.every(Number.isFinite);
+
+// Older WBS packages sometimes retained only nonzero normal components.
+// An unchanged cylinder has an exact analytic source, including smooth UV
+// seams. Never trust primitive metadata alone after modeling edits.
+function originalNormals(g, spec) {
+  if (spec?.type !== 'CylinderGeometry' || !spec.parameters) return null;
+  const p = spec.parameters;
+  const n = p.radialSegments, h = p.heightSegments;
+  if (!Number.isSafeInteger(n) || !Number.isSafeInteger(h) || n < 3 || h < 1 ||
+      (n + 1) * (h + 1) > g.attributes.position.count || !g.index) return null;
+  const ref = CylinderGeometry.fromJSON(p);
+  const same = (a,b) => a.length === b.length && a.every((v,i)=>v === b[i]);
+  const normal = ref.attributes.normal;
+  const match = same(ref.attributes.position.array,g.attributes.position.array) &&
+    same(ref.index.array,g.index.array) &&
+    same(normal.array.filter(x=>x!==0),g.attributes.normal.array);
+  ref.dispose();
+  return match ? normal : null;
+}
+
+export function repairProjectNormals(root, objects = []) {
+  let specs;
+  root.traverse(node => {
+    if (!node.isMesh) return;
+    const g = node.geometry;
+    const { normal, position } = g.attributes;
+    if (!normal || !position || normal.count === position.count) return;
+    if (position.itemSize !== 3 || !Number.isInteger(position.count) ||
+        (g.index && g.index.array.some(i=>i >= position.count))) {
+      throw new Error('Invalid geometry for normal recovery.');
+    }
+    specs ??= new Map(objects.map(o=>[o.uuid,o.geometry]));
+    const recovered = originalNormals(g,specs.get(node.uuid));
+    if (recovered) g.setAttribute('normal',recovered);
+    else {
+      g.deleteAttribute('normal');
+      g.computeVertexNormals();
+      console.warn('[WBS] Recalculated incomplete mesh normals',node.uuid);
+    }
+  });
+}
 
 export function validateProject(data) {
   if (data.objects !== undefined && (!Array.isArray(data.objects) || !data.objects.every(item =>

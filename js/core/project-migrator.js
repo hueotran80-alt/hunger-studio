@@ -303,6 +303,9 @@ export async function dehydrateProjectBlobs(projectData, putBlobFn, options = {}
   };
 
   const maybeDehydrateNumeric = async (val, kind = 'f32') => {
+    // Sparse fields are already packed. Externalizing only .data silently
+    // drops the coordinates in .idx and the original length in .count.
+    if (val?.__f32 && val.sparse === true) return val;
     if (val && val.__blobRef) {
       refs.add(val.__blobRef);
       return val;

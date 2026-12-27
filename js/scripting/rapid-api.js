@@ -5,6 +5,7 @@
  */
 
 import * as THREE from 'three';
+import { sunSettings } from '../render/studio-lighting.js';
 import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
@@ -1043,7 +1044,10 @@ export class RapidStudio {
       });
     }
     if (eng && typeof eng.fitShadowFrustumToScene === 'function') {
-      return eng.fitShadowFrustumToScene(options);
+      const sun = { ...eng.lights?.sun, ...sunSettings(options) };
+      if (eng.lights) eng.lights.sun = sun;
+      eng.refreshShadowBudget?.();
+      return eng.fitShadowFrustumToScene(sun);
     }
     return null;
   }

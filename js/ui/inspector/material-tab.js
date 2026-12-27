@@ -3,6 +3,7 @@
  * Orchestrates full PBR Material, Texture Maps, Procedural & Paint/Bake sections.
  * Extracted from js/ui/inspector.js (Track 5.3 Wave 2).
  */
+import { isUnassignedClay } from '../../core/editable-material.js';
 import { buildPartSelectorHtml, buildClayMaterialHtml, buildFullMaterialHtml } from './material-markup.js';
 import { createMaterialTransactionContext, bindClayHandlers, bindPbrControls } from './material-pbr-controls.js';
 import { bindMaterialMaps } from './material-maps.js';
@@ -47,9 +48,7 @@ export function renderMaterialSection(insp) {
   };
 
   const ctx = createMaterialTransactionContext(insp, targetMesh, matArray, matSlotIdx, mat);
-  const isUnassignedClay = !mat || !!mat.userData?.isDefaultClay;
-
-  if (isUnassignedClay) {
+  if (isUnassignedClay(mat)) {
     const isFlat = mat ? !!mat.flatShading : true;
     const isWire = mat ? !!mat.wireframe : false;
     card.body.innerHTML = buildClayMaterialHtml(partSelectorHtml, hasAnyImportedBackup, isFlat, isWire);

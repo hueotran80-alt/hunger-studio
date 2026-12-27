@@ -1199,7 +1199,7 @@ class BlenderApp {
           picker.click();
         });
       } },
-      { id: 'cad.export_step', labelEn: 'CAD: Export Selected B-Rep as STEP', labelVi: 'CAD: Xuất B-Rep thành tệp .STEP', category: 'CAD', run: (t, o) => this.commandRegistry.runExporter('step', t || this.sceneManager?.getActiveObject?.() || null, o) },
+      { id: 'cad.export_step', labelEn: 'CAD: Export Selected B-Rep as STEP', labelVi: 'CAD: Xuất B-Rep thành tệp .STEP', category: 'CAD', run: (t, o) => this.commandRegistry.runExporter('step', t === this || !t ? this.sceneManager?.getActiveObject?.() : t, o) },
       { id: 'cmd.mocapExportGlb', labelEn: 'Mocap: Export Animated GLB', labelVi: 'Mocap: Xuất nhân vật động (.GLB)', category: 'Mocap', run: () => (this.mocapUI ? this.mocapUI.exportAnimatedGLB() : this.exporter?.exportGLTF?.(this.sceneManager?.getActiveObject?.() || null, { binary: true })) },
       { id: 'cmd.mocapExportBvh', labelEn: 'Mocap: Export BVH Skeleton', labelVi: 'Mocap: Xuất xương BVH (.bvh)', category: 'Mocap', run: () => this.commandRegistry.runExporter('bvh', this.sceneManager?.getActiveObject?.() || null) },
       { id: 'cmd.mocapResetPose', labelEn: 'Mocap: Reset Character Bind Pose', labelVi: 'Mocap: Khôi phục dáng gốc nhân vật', category: 'Mocap', run: () => {
@@ -1501,6 +1501,7 @@ class BlenderApp {
     this.startNewProject = async () => {
       if (await this.projectSession.openOptions().beforeReplace()) {
         studio.clearScene();
+        this.environmentStudio?.enableSky(false);
         this._createDefaultScene();
         this.projectSession.replaced();
       }
@@ -1659,16 +1660,33 @@ class BlenderApp {
       this.exporter.exportPLY();
     });
 
+    const capturePng = async (options = {}) => {
+      let bitmap;
+      try {
+        const result = await this.exporter.captureRenderPNG({ scale: 2, ...options });
+        if (!result?.blob || typeof createImageBitmap !== 'function') return;
+        // Inspect the encoded file, not a live viewport that may already have
+        // changed. A flat scene can be intentional, so keep the download.
+        bitmap = await createImageBitmap(result.blob, { resizeWidth: 64, resizeHeight: 48 });
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        const pixels = new Uint32Array(ctx.getImageData(0, 0, 64, 48).data.buffer);
+        if (pixels.every(p => p === pixels[0])) this.notify(getLang() === 'vi'
+          ? 'Ảnh PNG có vẻ chỉ có một màu. Kiểm tra khung hình và đối tượng hiển thị.'
+          : 'PNG appears to be a single color. Check framing and object visibility.', 'warning');
+      } catch (err) {
+        this.notify(err.message, 'error');
+      } finally {
+        bitmap?.close();
+      }
+    };
     document.getElementById('btn-render-png')?.addEventListener('click', () => {
-      this.exporter.captureRenderPNG({ scale: 2, camera: this.cameraManager?.getActiveCameraData() });
+      capturePng({ camera: this.cameraManager?.getActiveCameraData() });
     });
-    document.getElementById('btn-render-viewport')?.addEventListener('click', () => {
-      this.exporter.captureRenderPNG({ scale: 2, camera: this.cameraManager?.getActiveCameraData() });
-    });
-
+    document.getElementById('btn-render-viewport')?.addEventListener('click', () => capturePng());
     ['btn-render-transparent', 'btn-render-transparent-menu'].forEach(id => {
       document.getElementById(id)?.addEventListener('click', () => {
-        this.exporter.captureRenderPNG({ scale: 2, transparent: true, camera: this.cameraManager?.getActiveCameraData() });
+        capturePng({ transparent: true, camera: this.cameraManager?.getActiveCameraData() });
       });
     });
 
@@ -2045,7 +2063,7 @@ class BlenderApp {
     document.getElementById('btn-toggle-no-shader')?.addEventListener('click', () => {
       this.toggleNoShaderMode();
     });
-    const shadingPills = document.querySelectorAll('.shading-pill-btn[data-mode]');
+    const shadingPills = document.querySelectorAll('.shading-pill-btn[id^="shading-"][data-mode]');
     shadingPills.forEach(btn => {
       btn.addEventListener('click', () => {
         shadingPills.forEach(b => b.classList.remove('active'));
@@ -2253,6 +2271,7 @@ class BlenderApp {
     const tabs = document.querySelectorAll('.dock-tab');
     let pendingDockFrame;
     const activateTab = (tab) => {
+      this.modelingSuite?.clearLastOp();
       cancelAnimationFrame(pendingDockFrame);
       tabs.forEach(t => {
         const isTarget = t === tab;
@@ -2474,6 +2493,7 @@ class BlenderApp {
     this.editMode?.cancelPendingEntry?.();
     const request = ++this._workspaceRequest;
     const targetWs = String(ws || 'layout').toLowerCase();
+    if (this.currentWorkspace !== targetWs) this.modelingSuite?.clearLastOp();
     const tabs = document.querySelectorAll('.workspace-tab');
     const bottomDock = document.getElementById('bottom-dock');
 
@@ -2871,7 +2891,7 @@ class BlenderApp {
       // for DevTools and cannot be reliably captured by a web page.
       if (e.key === 'F12' && e.shiftKey) {
         e.preventDefault();
-        this.exporter?.captureRenderPNG({ scale: 2, camera: this.cameraManager?.getActiveCameraData() });
+        document.getElementById('btn-render-viewport')?.click();
         return;
       }
 
@@ -3034,7 +3054,7 @@ class BlenderApp {
       this.matcapStudio?.toggleMatCapMode(true, 'blender-solid');
       this.currentShadingMode = 'solid';
       if (typeof document !== 'undefined') {
-        document.querySelectorAll('.shading-pill-btn[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === 'solid'));
+        document.querySelectorAll('.shading-pill-btn[id^="shading-"][data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === 'solid'));
       }
     } else {
       if (!restoreOnly) {
@@ -3065,7 +3085,7 @@ class BlenderApp {
     const validModes = ['wireframe', 'solid', 'material', 'rendered'];
     const cleanMode = String(mode).toLowerCase();
     if (!validModes.includes(cleanMode)) return false;
-    const shadingPills = document.querySelectorAll('.shading-pill-btn[data-mode]');
+    const shadingPills = document.querySelectorAll('.shading-pill-btn[id^="shading-"][data-mode]');
     shadingPills.forEach(b => {
       if (b.dataset.mode === cleanMode) b.classList.add('active');
       else b.classList.remove('active');
