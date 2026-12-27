@@ -25,6 +25,8 @@ import {
 import { decimateMesh } from './geometry/hard-surface-ops.js';
 import { subdivideCatmullClark } from './geometry/catmull-clark.js';
 import { dataBlockRegistry } from './data-blocks.js';
+import { checkLodGeometry, isLiveGeometry } from './geometry/lod-source.js';
+import { extractTightFloat32, remapAttribute } from './geometry/vertex-data.js';
 
 const _camPos = new THREE.Vector3();
 const _objPos = new THREE.Vector3();
@@ -57,11 +59,13 @@ function simplifySingleGeometry(geometry, ratio, options = {}) {
 
   if (isMeshKernelReady()) {
     const uvAttr = geometry.attributes?.uv;
+    const other = Object.keys(geometry.attributes).filter(k => !['position', 'normal', 'uv'].includes(k));
     const res = simplifyMeshQEMInWasm(
-      posAttr.array,
+      extractTightFloat32(posAttr),
       geometry.index ? geometry.index.array : null,
       {
-        uvs: uvAttr && uvAttr.itemSize === 2 ? uvAttr.array : null,
+        uvs: uvAttr && uvAttr.itemSize === 2 ? extractTightFloat32(uvAttr) : null,
+        trackSources: other.length > 0,
         ratio: clamped,
         lockBorders: options.lockBorders !== false,
       }
@@ -70,6 +74,7 @@ function simplifySingleGeometry(geometry, ratio, options = {}) {
       const out = new THREE.BufferGeometry();
       out.setAttribute('position', new THREE.BufferAttribute(res.vertices, 3));
       out.setAttribute('normal', new THREE.BufferAttribute(res.normals, 3));
+      for (const name of other) out.setAttribute(name, remapAttribute(geometry.attributes[name], res.sources));
       if (res.uvs && res.uvs.length === (res.vertices.length / 3) * 2) {
         out.setAttribute('uv', new THREE.BufferAttribute(res.uvs, 2));
       }
@@ -266,8 +271,8 @@ export class LODManager {
     try {
       for (const mesh of meshes) {
         this._checkAbort(options);
-        const createdBase = !mesh.userData.baseGeometry;
-        const base = mesh.userData.baseGeometry || mesh.geometry.clone();
+        const createdBase = !isLiveGeometry(mesh.userData.baseGeometry);
+        const base = createdBase ? mesh.geometry.clone() : mesh.userData.baseGeometry;
         if (createdBase) createdTemp.push(base);
 
         let nextGeom;
@@ -320,7 +325,7 @@ export class LODManager {
 
     for (const { mesh, base, nextGeom } of staged) {
       const oldGeom = mesh.geometry;
-      if (!mesh.userData.baseGeometry) mesh.userData.baseGeometry = base;
+      mesh.userData.baseGeometry = base;
       mesh.geometry = nextGeom;
       mesh.userData.meshDetailFactor = factor;
       if (
@@ -381,15 +386,22 @@ export class LODManager {
       });
       for (const node of nodes) {
         this._checkAbort(options);
-        const createdBase = !node.userData.baseGeometry;
-        const base = node.userData.baseGeometry || node.geometry.clone();
+        // The modifier source is not necessarily the rendered shape. If
+        // rebuilding from a distant tier, use its original evaluated LOD0.
+        const previous = node.userData._autoLodGeoms;
+        const g0 = checkLodGeometry(Array.isArray(previous) && previous.includes(node.geometry)
+          ? previous[0] : node.geometry);
+        const createdBase = !isLiveGeometry(node.userData.baseGeometry);
+        const base = createdBase ? g0.clone() : node.userData.baseGeometry;
         if (createdBase) createdTemp.push(base);
-        const g1 = simplifyBufferGeometry(base, ratios[1], { lockBorders: true });
+        const g1 = simplifyBufferGeometry(g0, ratios[1], { lockBorders: true });
         createdTemp.push(g1);
-        const g2 = simplifyBufferGeometry(base, ratios[2], { lockBorders: false });
+        checkLodGeometry(g1);
+        const g2 = simplifyBufferGeometry(g0, ratios[2], { lockBorders: false });
         createdTemp.push(g2);
-        staged.push({ node, base, g0: base, g1, g2 });
-        lod0Tris += countGeometryTriangles(base);
+        checkLodGeometry(g2);
+        staged.push({ node, base, g0, g1, g2 });
+        lod0Tris += countGeometryTriangles(g0);
         lod1Tris += countGeometryTriangles(g1);
         lod2Tris += countGeometryTriangles(g2);
       }
@@ -405,12 +417,12 @@ export class LODManager {
     if (meshParts === 0) return null;
 
     for (const { node, base, g0, g1, g2 } of staged) {
-      if (!node.userData.baseGeometry) node.userData.baseGeometry = base;
+      node.userData.baseGeometry = base;
       // Only eagerly dispose previous Auto-LOD tiers when caller opts into immediate disposal.
       if (disposeReplaced && Array.isArray(node.userData._autoLodGeoms)) {
         for (let i = 1; i < node.userData._autoLodGeoms.length; i++) {
           const g = node.userData._autoLodGeoms[i];
-          if (g && g !== base) this._releaseTier(g, node);
+          if (isLiveGeometry(g) && g !== base && g !== g0) this._releaseTier(g, node);
         }
       }
       node.userData._autoLodGeoms = [g0, g1, g2];
@@ -453,7 +465,7 @@ export class LODManager {
         const prevCastShadow = node.castShadow;
         // A render-time subdivision or an edit may have installed a newer mesh.
         if (!node.userData._autoLodGeoms.includes(prevGeom)) return;
-        if (g0 && (prevGeom !== g0 || prevTier !== 0)) {
+        if (isLiveGeometry(g0) && (prevGeom !== g0 || prevTier !== 0)) {
           saved.push([node, prevGeom, prevTier, prevCastShadow]);
           node.geometry = g0;
           node.userData._autoLodTier = 0;
@@ -483,7 +495,7 @@ export class LODManager {
     targetObject.traverse((node) => {
       if (!node.isMesh || !Array.isArray(node.userData?._autoLodGeoms)) return;
       const [g0, g1, g2] = node.userData._autoLodGeoms;
-      node.geometry = g0;
+      if (isLiveGeometry(g0) && node.userData._autoLodGeoms.includes(node.geometry)) node.geometry = g0;
       if (disposeReplaced) {
         if (g1 !== g0) this._releaseTier(g1, node);
         if (g2 !== g0 && g2 !== g1) this._releaseTier(g2, node);
@@ -545,7 +557,7 @@ export class LODManager {
         const tier = node === pinnedMesh ? 0 : desiredTier;
         if (node.userData._autoLodTier !== tier) {
           const nextGeom = node.userData._autoLodGeoms[tier] || node.userData._autoLodGeoms[0];
-          if (nextGeom) {
+          if (isLiveGeometry(nextGeom) && node.userData._autoLodGeoms.includes(node.geometry)) {
             node.geometry = nextGeom;
             node.userData._autoLodTier = tier;
             if (node.userData._origCastShadow) {

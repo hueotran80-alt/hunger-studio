@@ -129,6 +129,7 @@ jobs:
           node tests/test_track53_workspace_dockview.mjs dist
           node tests/test_track53_inspector_agent.mjs dist
           node tests/test_studio_workflows.mjs dist
+          node tests/test_asset_integrity_browser.mjs dist
           node tests/test_track53_shortcuts_outliner.mjs dist
           node tests/test_track53_editors_lifecycle.mjs dist
           node tests/test_track53_mutations.mjs

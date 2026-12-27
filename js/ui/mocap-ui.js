@@ -22,7 +22,7 @@ import { supportsBrowserMocap } from '../animation/mocap-support.js';
 import { MocapRetargeter } from '../animation/mocap-retargeter.js';
 import { initMocapKernel } from '../animation/mocap-kernel-bridge.js';
 import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
-import { shouldBlockViewportShortcut } from '../core/interaction-guard.js';
+import { isInteractiveTarget, shouldBlockViewportShortcut } from '../core/interaction-guard.js';
 import { listMotionTemplates, getMotionTemplate } from '../animation/motion-templates.js';
 import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
 import { telemetry } from '../core/telemetry.js';
@@ -888,6 +888,8 @@ export class MocapUI {
     window.addEventListener('keydown', (e) => {
       if (!isMocapActive()) return;
       if (shouldBlockViewportShortcut()) return;
+      // Focused native buttons and sliders own Space and arrow keys.
+      if (isInteractiveTarget()) return;
       if (e.code === 'Space' && !e.ctrlKey && !e.altKey) {
         e.stopImmediatePropagation();
         e.preventDefault();

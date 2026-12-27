@@ -8,6 +8,13 @@
 ---
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+
+> 28/12/2026 · Bản sửa sau QA PR #51 trên nền `07b5574` bảo toàn hình học GLB, tách các đảo UV và sửa thao tác Paint, New Project. PASS `npm run build`, `node tests/test_track54_redesign_stats_mobile.mjs dist` và `node tests/test_asset_integrity_browser.mjs <dev|dist> --fixtures="$F" --case=<glb|uv|paint|new>` từng nhóm trên Chromium WebGL2 SwiftShader. Mỗi bản kiểm 30 lượt nhập Wisp ở LOD0, đủ 7 mesh và 10.096 tam giác. GLB chỉ mang hình học đã áp modifier, WBS giữ stack. Sáu WBS Cube hết giao UV sau Unwrap hoặc Pack, hai mặt tô riêng và mở lại giữ đúng màu. Đạt 16 bố cục Paint và đủ 8 góc Cube khi New sau Focus IGES/STEP 10 mm. Không tự ghi lại UV cũ khi mở dự án. Đã thêm luồng tự tạo cho CI bằng `node tests/test_asset_integrity_browser.mjs dist`. Kiểm thử cục bộ không đo GPU hoặc 4K.
+
+> 28/12/2026 · PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_asset_roundtrip.mjs` (9/9) và `node --import ./tests/three-resolve-hooks.mjs tests/test_uv_chart_integrity.mjs` (10/10). Đọc nhị phân độc lập 4 GLB nguồn và 22 GLB mới mỗi bản. Lấy mẫu màu trên ảnh viewport sau mở lại và kiểm nền kế bên. 17/17 mutation trực tiếp, 8/8 của 4.5D-1 và 4/4 trong nhóm UV-01 của 4.5A. Các tệp Dot chỉ dùng ở máy local, CI dùng cảnh tự tạo.
+
+> 28/12/2026 · Đối chiếu độc lập sau PR #51 trên `07b5574`, chưa sửa code. Hai P1 tái hiện. Cube đều cạnh có 12 cặp tam giác UV chồng nhau sau Smart UV và Pack dù `node --import ./tests/three-resolve-hooks.mjs tests/test_uv_unwrap.mjs` PASS. Trên dist Chromium WebGL2, Auto-LOD dùng JSON `baseGeometry` thay cho hình học Wisp. Đối chứng đã bỏ metadata nhập đủ 10.096 tam giác, xuất GLB rồi nhập lại còn 0 tam giác hợp lệ ở cả 7 mesh sau Auto-LOD dù tệp giữ đủ dữ liệu. Kiểm cả vòng thứ hai. Hai P2 gồm thanh Texture Paint bị cắt và New Project giữ góc nhìn sau Focus CAD. Không chạy benchmark hay GPU thật trong đợt đối chiếu này.
+
 > 28/12/2026 · Đưa các bản sửa cho cảnh Dot từ `main@fe62bda` lên nhánh `fix/studio-rendering-and-workflows`. CI chạy thêm `node tests/test_studio_workflows.mjs dist` với cảnh tự tạo. Các kết quả GPU dưới đây được đo cục bộ trước khi gửi PR. PASS npm run build, node tests/test_track53_inspector_agent.mjs dist, 11 nhóm hồi quy, 47/47 mutation, node bench_out/qa-dot-final/recheck.mjs và node bench_out/qa-dot-final/resource-check.mjs. Sửa ánh sáng dưới bàn, Fresnel cạnh kính, ghi độ sâu, Bloom và thu hồi texture khúc xạ. WebGPU 4K thật 3840 × 2160, một lượt 422,33 ms. Dữ liệu 1.040 khung nằm tại bench_out/qa-dot-final. P95 GPU giảm ở cả hai kịch bản. Khoảng tin cậy của chênh lệch chờ khi dịch đèn vẫn đi qua 0. Ba phiên dở và nhóm cuối thiếu B/F, không tính là đủ 12 nhóm. Ma trận 36 ảnh trên E, chỉ kiểm lại WebGPU và vòng đời trên F. Xem [bằng chứng và giới hạn](docs/track5/VIEWPORT_AND_UI.md#bóng-dưới-bàn-mép-kính-và-thời-gian-đợi-gpu-của-cảnh-dot).
 
 > 27/12/2026 · Phòng Dot, mép kính và biên bóng bàn trên `main@fe62bda`, chỉ ở máy local. PASS `npm run build`, `node tests/test_studio_workflows.mjs dist --real-gpu --wbs="$ROOM" --optics`, cùng bài trên dev và trên cả hai bản với `--webgl2`. Qua 11 nhóm hồi quy, 18 biến thể lỗi bị phát hiện và kiểm tra 12 mặt bản đồ bóng. [Ảnh đối chứng, số đo và giới hạn](docs/track5/VIEWPORT_AND_UI.md) ghi riêng so sánh Cycles và thời gian GPU. Chưa xác nhận ngang hiệu năng ở các lượt mở Chrome độc lập. Chưa merge.
@@ -325,6 +332,11 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 28/12/2026 · Đã kiểm chứng hai P1 và hai P2 cho GLB, UV, Texture Paint và New Project. Bốn ca này thuộc báo cáo sau PR #51, không đổi trạng thái hoặc số lượng mục AUD.
+
+> 28/12/2026 · Các phát hiện QA sau PR #51 được theo dõi riêng, chưa đóng mục AUD hoặc thay đổi bộ đếm.
+
 > 28/12/2026 · Kiểm ảnh, vòng đời texture và P95 của cảnh Dot. Bổ sung kiểm thử hồi quy vào CI, giữ nguyên trạng thái các mục AUD và bộ đếm.
 
 > 27/12/2026 · Kiểm tra thêm viền kính, nền trong suốt và biên bóng tiếp xúc ở cảnh Dot. Không đổi trạng thái mục AUD hoặc số đếm.

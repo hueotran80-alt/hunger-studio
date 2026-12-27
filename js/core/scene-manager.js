@@ -2503,6 +2503,9 @@ export class SceneManager extends EventEmitter {
       if (child.userData?.baseGeometry) {
         disposeGeoIfFree(child.userData.baseGeometry);
       }
+      if (Array.isArray(child.userData?._autoLodGeoms)) {
+        for (const tier of child.userData._autoLodGeoms) disposeGeoIfFree(tier);
+      }
 
       // Materials & Textures (skip shared materials/textures in scene or history)
       disposeMaterialEntry(child.material);

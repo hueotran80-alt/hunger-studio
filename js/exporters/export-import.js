@@ -4454,28 +4454,44 @@ export class StudioExporter {
   }
 
   _finishIntegratedObject(loadedObject) {
-    this.showToast(`Imported "${loadedObject.name}" successfully!`, 'success');
+    const imported = () => this.showToast(`Imported "${loadedObject.name}" successfully!`, 'success');
 
     // Auto-build BVH for O(log V) raycasting & enable Rust WASM Auto-LOD on medium/high-poly static imports
     let totalTris = 0;
-    let hasSkinned = false;
+    let deforms = false;
     loadedObject.traverse((child) => {
       if (child.isMesh && child.geometry?.attributes?.position) {
-        if (child.isSkinnedMesh) hasSkinned = true;
+        if (child.isSkinnedMesh || child.morphTargetInfluences?.length) deforms = true;
         else ensureBVH(child);
         const g = child.geometry;
         totalTris += g.index ? Math.floor(g.index.count / 3) : Math.floor(g.attributes.position.count / 3);
       }
     });
-    if (totalTris >= 4500 && totalTris <= 150000 && !hasSkinned) {
+    if (totalTris >= 4500 && totalTris <= 150000 && !deforms) {
       const lodMgr = this._engine?.lodManager || (typeof window !== 'undefined' ? window.lodManager : null);
       if (lodMgr) {
-        lodMgr.enableAutoLOD(loadedObject).catch(() => {});
+        // Import already committed. A failed optimization must leave the
+        // original model usable, and an undo must cancel late publication.
+        const parent = loadedObject.parent;
+        const current = () => loadedObject.parent === parent;
+        const assertActive = () => {
+          if (!current()) throw new Error('Imported model detached');
+        };
+        lodMgr.enableAutoLOD(loadedObject, { assertActive }).then(
+          () => { if (current()) imported(); },
+          err => {
+            if (!current()) return;
+            console.warn('[StudioExporter] Keeping imported geometry without Auto-LOD', err);
+            this.showToast(`Imported "${loadedObject.name}" at full detail. Auto-LOD unavailable.`, 'warning');
+          },
+        );
+        return loadedObject;
       }
     } else if (totalTris > 150000 && typeof document !== 'undefined') {
       this._offerHeavyAssetAutoLOD(loadedObject, totalTris);
     }
 
+    imported();
     return loadedObject;
   }
 

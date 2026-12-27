@@ -8,6 +8,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'meshoptimizer/decoder';
 import { registerVRMLoader, setupLoadedVRM } from '../animation/vrm-adapter.js';
+import { studioExtrasPlugin } from './gltf-extras.js';
 
 /**
  * Resolve the vendored Draco decoder directory cleanly across HTTP(S) pages,
@@ -39,6 +40,7 @@ export function createGLTFLoader(options = {}) {
   } = options;
 
   const loader = manager ? new GLTFLoader(manager) : new GLTFLoader();
+  loader.register(studioExtrasPlugin);
   if (crossOrigin) {
     loader.setCrossOrigin(crossOrigin);
   }

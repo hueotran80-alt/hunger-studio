@@ -929,6 +929,7 @@ class BlenderApp {
       // Select the cube again so the default object stays active.
       if (defaultCube) this.sceneManager.select(defaultCube);
     }
+    return defaultCube;
   }
 
   /** Non-blocking studio toast notification + console log fallback. */
@@ -1483,6 +1484,7 @@ class BlenderApp {
     document.addEventListener('click', (e) => {
       const zone = e.target.closest('.blender-toolbar, .viewport-header, .dock-tab');
       if (!zone || e.target.closest('input, select, textarea, [contenteditable], .cm-editor, .CodeMirror')) return;
+      if (e.detail === 0 && e.target.closest('.paint-mode-selector-group')) return;
       returnFocusToCanvas();
     });
 
@@ -1502,7 +1504,8 @@ class BlenderApp {
       if (await this.projectSession.openOptions().beforeReplace()) {
         studio.clearScene();
         this.environmentStudio?.enableSky(false);
-        this._createDefaultScene();
+        const cube = this._createDefaultScene();
+        this.engine.frameNewProject(cube);
         this.projectSession.replaced();
       }
     };

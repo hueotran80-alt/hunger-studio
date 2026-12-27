@@ -650,6 +650,7 @@ export function simplifyMeshQEMInWasm(positions, indices = null, options = {}) {
   // Compact referenced vertices + attributes
   const remap = new Int32Array(inVerts).fill(-1);
   const outIndices = new Uint32Array(dstIndices.length);
+  const sources = options.trackSources ? new Uint32Array(Math.min(inVerts, dstIndices.length)) : null;
   const cPos = [];
   const cUV = uvArr ? [] : null;
   let nextId = 0;
@@ -660,6 +661,7 @@ export function simplifyMeshQEMInWasm(positions, indices = null, options = {}) {
     if (nv === -1) {
       nv = nextId++;
       remap[oldV] = nv;
+      if (sources) sources[nv] = oldV;
       cPos.push(posArr[oldV * 3], posArr[oldV * 3 + 1], posArr[oldV * 3 + 2]);
       if (cUV) cUV.push(uvArr[oldV * 2], uvArr[oldV * 2 + 1]);
     }
@@ -699,6 +701,7 @@ export function simplifyMeshQEMInWasm(positions, indices = null, options = {}) {
     indices: outIndices,
     normals,
     uvs: cUV ? new Float32Array(cUV) : null,
+    ...(sources && { sources: sources.subarray(0, nextId) }),
   };
 }
 

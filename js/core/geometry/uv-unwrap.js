@@ -12,6 +12,7 @@
 
 import * as THREE from 'three';
 import { isMeshKernelReady, solveLSCMIslandInWasm } from '../mesh-kernel-bridge.js';
+import { extractEdgeAdjacentUVIslands, makeChartsWritable } from './uv-charts.js';
 import { remapVertexData } from './vertex-data.js';
 import {
   initXatlas,
@@ -218,9 +219,10 @@ export function extractWeldedTopology(geometry, seamKeys = null, maxDihedralDeg 
  * @param {THREE.BufferGeometry} sourceGeom
  * @param {Array<[number, number, number]>} triRaw - Raw source vertex indices per triangle
  * @param {Float32Array} cornerUVs - Flat array length triRaw.length * 6: [u0,v0,u1,v1,u2,v2, ...]
+ * @param {Int32Array} [chartIds] - Distinct projection charts can have identical coordinates before packing.
  * @returns {THREE.BufferGeometry}
  */
-export function buildSplitUVGeometry(sourceGeom, triRaw, cornerUVs) {
+export function buildSplitUVGeometry(sourceGeom, triRaw, cornerUVs, chartIds) {
   const lookup = new Map();
   const outSourceIndices = [];
   const outUVs = [];
@@ -232,9 +234,7 @@ export function buildSplitUVGeometry(sourceGeom, triRaw, cornerUVs) {
       const srcIdx = rawTriple[k];
       const u = cornerUVs[t * 6 + k * 2];
       const v = cornerUVs[t * 6 + k * 2 + 1];
-      const ku = Math.round(u * 1e4);
-      const kv = Math.round(v * 1e4);
-      const key = `${srcIdx}|${ku}|${kv}`;
+      const key = [srcIdx, chartIds?.[t] ?? 0, u, v].join('|');
       let outIdx = lookup.get(key);
       if (outIdx === undefined) {
         outIdx = outSourceIndices.length;
@@ -264,6 +264,7 @@ export function buildSplitUVGeometry(sourceGeom, triRaw, cornerUVs) {
     newGeom.groups = sourceGeom.groups.map(g => ({ ...g }));
   }
   newGeom.userData = cloneGeometryUserData(sourceGeom.userData);
+  delete newGeom.userData._lscmAccelBackend;
   return newGeom;
 }
 
@@ -333,19 +334,28 @@ function _geometriesShareExactVertexLayout(a, b) {
   return true;
 }
 
+function updateSolverTag(target, rebuilt) {
+  const tag = rebuilt.userData._lscmAccelBackend;
+  if (tag) target.userData._lscmAccelBackend = tag;
+  else delete target.userData._lscmAccelBackend;
+}
+
 export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
   if (!rebuiltGeom) return null;
   if (meshOrGeom && meshOrGeom.isMesh) {
     const oldGeom = meshOrGeom.geometry;
 
     if (_geometriesShareExactVertexLayout(oldGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
+      updateSolverTag(oldGeom, rebuiltGeom);
       oldGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
       oldGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
       return oldGeom;
     }
     if (oldGeom) {
-      rebuiltGeom.userData = { ...cloneGeometryUserData(oldGeom.userData), ...cloneGeometryUserData(rebuiltGeom.userData) };
+      const data = cloneGeometryUserData(oldGeom.userData);
+      delete data._lscmAccelBackend;
+      rebuiltGeom.userData = { ...data, ...cloneGeometryUserData(rebuiltGeom.userData) };
       oldGeom.dispose();
     }
     meshOrGeom.geometry = rebuiltGeom;
@@ -353,6 +363,7 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
   }
   if (meshOrGeom && meshOrGeom.isBufferGeometry) {
     if (_geometriesShareExactVertexLayout(meshOrGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
+      updateSolverTag(meshOrGeom, rebuiltGeom);
       meshOrGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
       meshOrGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
@@ -867,58 +878,23 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
 
 /**
  * Extracts topological UV islands directly from an already-unwrapped BufferGeometry.
- * Corners at the same 3D position AND matching UV (within 1e-4) stay connected.
+ * Initial packing uses the solver's charts. Later edits resolve shared edges.
  */
-export function extractUVIslandsFromGeometry(geometry) {
+export function extractUVIslandsFromGeometry(geometry, charts = null) {
   const posAttr = geometry?.attributes?.position;
   const uvAttr = geometry?.attributes?.uv;
   if (!posAttr || !uvAttr || posAttr.count < 3) return [];
 
   const index = geometry.index;
-  const triCount = index ? Math.floor(index.count / 3) : Math.floor(posAttr.count / 3);
-  const cornerKeys = new Array(triCount);
-  const keyToTris = new Map();
-
-  for (let t = 0; t < triCount; t++) {
-    const ks = [];
-    for (let k = 0; k < 3; k++) {
-      const vi = index ? index.getX(t * 3 + k) : t * 3 + k;
-      const key = `${pointSpatialKey(posAttr.getX(vi), posAttr.getY(vi), posAttr.getZ(vi))}|${Math.round(uvAttr.getX(vi) * 1e4)}|${Math.round(uvAttr.getY(vi) * 1e4)}`;
-      ks.push(key);
-      let list = keyToTris.get(key);
-      if (!list) {
-        list = [];
-        keyToTris.set(key, list);
-      }
-      list.push(t);
-    }
-    cornerKeys[t] = ks;
-  }
-
-  const visited = new Uint8Array(triCount);
+  const groups = charts ?? extractEdgeAdjacentUVIslands(posAttr, uvAttr, index, {
+    pointKey: pointSpatialKey, seams: normalizeSeamSet(geometry.userData?._uvSeams),
+  });
   const islands = [];
-  for (let t = 0; t < triCount; t++) {
-    if (visited[t]) continue;
-    const tris = [t];
-    visited[t] = 1;
+  for (const { tris } of groups) {
     const vertSet = new Set();
-
-    for (let q = 0; q < tris.length; q++) {
-      const cur = tris[q];
-      for (let k = 0; k < 3; k++) {
-        const vi = index ? index.getX(cur * 3 + k) : cur * 3 + k;
-        vertSet.add(vi);
-        const sharing = keyToTris.get(cornerKeys[cur][k]) || [];
-        for (let s = 0; s < sharing.length; s++) {
-          const nxt = sharing[s];
-          if (!visited[nxt]) {
-            visited[nxt] = 1;
-            tris.push(nxt);
-          }
-        }
-      }
+    for (const t of tris) for (let i = t * 3; i < t * 3 + 3; i++) {
+      vertSet.add(index ? index.getX(i) : i);
     }
-
     let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
     let uvArea = 0;
     let area3D = 0;
@@ -973,7 +949,10 @@ export function extractUVIslandsFromGeometry(geometry) {
 export function averageIslandsScaleInPlace(geometry) {
   const islands = extractUVIslandsFromGeometry(geometry);
   if (islands.length <= 1) return false;
-  const uvAttr = geometry.attributes.uv;
+  return equalizeScale(islands, makeChartsWritable(geometry, islands));
+}
+
+function equalizeScale(islands, uvAttr) {
 
   let total3D = 0;
   let totalUV = 0;
@@ -1057,15 +1036,10 @@ export function packUVIslandsInPlace(geometry, options = {}) {
   const rotate = options.rotate !== false;
   const averageScale = options.averageScale !== false;
 
-  const uvAttr = geometry?.attributes?.uv;
-  if (!uvAttr || uvAttr.count === 0) return false;
-
-  if (averageScale) {
-    averageIslandsScaleInPlace(geometry);
-  }
-
-  const islands = extractUVIslandsFromGeometry(geometry);
+  const islands = extractUVIslandsFromGeometry(geometry, options.charts);
   if (islands.length === 0) return false;
+  const uvAttr = makeChartsWritable(geometry, islands);
+  if (averageScale && islands.length > 1) equalizeScale(islands, uvAttr);
 
   // Normalize / optionally rotate each island to its local origin [0, w] x [0, h]
   const items = islands.map((isl) => {
@@ -1112,14 +1086,14 @@ export function packUVIslandsInPlace(geometry, options = {}) {
       const item = items[i];
       const sw = item.w * scale;
       const sh = item.h * scale;
-      if (sw > limit + 1e-6 || sh > limit + 1e-6) return null;
+      if (sw > limit || sh > limit) return null;
 
-      if (cursorX > 0 && cursorX + sw > limit + 1e-6) {
+      if (cursorX > 0 && cursorX + sw > limit) {
         cursorX = 0;
         cursorY += shelfH + gap;
         shelfH = 0;
       }
-      if (cursorY + sh > limit + 1e-6) return null;
+      if (cursorY + sh > limit) return null;
 
       placements[i] = { x: cursorX, y: cursorY };
       cursorX += sw + gap;
@@ -1141,8 +1115,9 @@ export function packUVIslandsInPlace(geometry, options = {}) {
   let hi = Math.min(usable / maxItemDim, Math.sqrt((usable * usable) / Math.max(1e-10, totalArea)) * 1.4);
   if (!Number.isFinite(hi) || hi <= 0) hi = 1;
 
-  // Ensure lo actually packs
-  const gap = Math.min(margin * 0.5, usable * 0.03);
+  // Even with a zero pixel margin keep adjacent chart edges distinguishable
+  // after storing their coordinates in Float32 (one ULP at 1.0).
+  const gap = Math.max(2 ** -23, Math.min(margin * 0.5, usable * 0.03));
   let bestScale = hi * 0.1;
   let bestPlacements = tryPackAtScale(bestScale, gap);
   while (!bestPlacements && bestScale > 1e-6) {
@@ -1184,16 +1159,34 @@ export function packUVIslandsInPlace(geometry, options = {}) {
 // High-Level Blender Unwrap Operators
 // ============================================================================
 
+function projectClusters(topo, triList, angle, charts, cornerUVs) {
+  for (const tris of extractIslandSmartClusters(topo, triList, angle)) {
+    const triUVs = projectIslandPlanar(topo, tris);
+    for (let i = 0; i < tris.length; i++) for (let k = 0; k < 3; k++) {
+      const offset = tris[i] * 6 + k * 2;
+      cornerUVs[offset] = triUVs[i][k][0];
+      cornerUVs[offset + 1] = triUVs[i][k][1];
+    }
+    charts.push({ tris });
+  }
+}
+
+function splitCharts(geometry, topo, cornerUVs, charts) {
+  const ids = new Int32Array(topo.triCount);
+  charts.forEach(({ tris }, id) => { for (const t of tris) ids[t] = id; });
+  return buildSplitUVGeometry(geometry, topo.triRaw, cornerUVs, ids);
+}
+
 /**
  * Blender Default `U -> Unwrap` (LSCM per seam-split island, automatic Smart fallback
  * ONLY for closed seamless islands that have 0 seams and 0 boundary edges).
  */
 export function unwrapMeshLSCM(geometry, options = {}) {
-  const seamSet = normalizeSeamSet(options.seamKeys);
+  const seamSet = normalizeSeamSet(options.seamKeys ?? geometry.userData?._uvSeams);
   const pinnedMap = options.pinnedMap instanceof Map ? options.pinnedMap : null;
   const hasExplicitPins = Boolean(pinnedMap && pinnedMap.size >= 2);
   if (
-    isXatlasReady() &&
+    isXatlasReady() && !options.forceJsSolver &&
     options.solver !== 'lscm' &&
     seamSet.size === 0 &&
     !hasExplicitPins &&
@@ -1219,8 +1212,7 @@ export function unwrapMeshLSCM(geometry, options = {}) {
   const cornerUVs = new Float32Array(topo.triCount * 6);
   const existingUv = geometry.attributes?.uv || null;
 
-  // Map global triangle index -> sequential index inside cornerUVs
-  const solvedIslands = [];
+  const charts = [];
   let anyPinnedIsland = false;
   let wasmIslandCount = 0;
   let jsIslandCount = 0;
@@ -1272,32 +1264,19 @@ export function unwrapMeshLSCM(geometry, options = {}) {
         cornerUVs[t * 6 + 4] = u[l2];
         cornerUVs[t * 6 + 5] = v[l2];
       }
-      solvedIslands.push({ triList, mode: 'lscm', pinned: usedUserPins, accelBackend });
+      charts.push({ tris: triList });
     } else {
       // Closed seamless island: split into planar clusters via Smart UV angle threshold
       smartFallbackCount += 1;
-      const subTopo = extractIslandSmartClusters(topo, triList, 66);
-      for (const cluster of subTopo) {
-        const triUVs = projectIslandPlanar(topo, cluster);
-        for (let i = 0; i < cluster.length; i++) {
-          const t = cluster[i];
-          cornerUVs[t * 6 + 0] = triUVs[i][0][0];
-          cornerUVs[t * 6 + 1] = triUVs[i][0][1];
-          cornerUVs[t * 6 + 2] = triUVs[i][1][0];
-          cornerUVs[t * 6 + 3] = triUVs[i][1][1];
-          cornerUVs[t * 6 + 4] = triUVs[i][2][0];
-          cornerUVs[t * 6 + 5] = triUVs[i][2][1];
-        }
-        solvedIslands.push({ triList: cluster, mode: 'smart-fallback', pinned: false });
-      }
+      projectClusters(topo, triList, 66, charts, cornerUVs);
     }
   }
 
-  const rebuilt = buildSplitUVGeometry(geometry, topo.triRaw, cornerUVs);
+  const rebuilt = splitCharts(geometry, topo, cornerUVs, charts);
   const respectPins = options.respectPins !== false;
   if (options.pack !== false && !(anyPinnedIsland && respectPins && !options.forcePackPinned)) {
     packUVIslandsInPlace(rebuilt, {
-      margin,
+      charts, margin,
       rotate: options.rotate !== false,
       averageScale: options.averageScale !== false
     });
@@ -1355,24 +1334,10 @@ export function smartUVProjectGeometry(geometry, options = {}) {
   if (topo.triCount === 0) return geometry.clone();
 
   const cornerUVs = new Float32Array(topo.triCount * 6);
-  for (const island of topo.islands) {
-    const clusters = extractIslandSmartClusters(topo, island, angleLimitDeg);
-    for (const cluster of clusters) {
-      const triUVs = projectIslandPlanar(topo, cluster);
-      for (let i = 0; i < cluster.length; i++) {
-        const t = cluster[i];
-        cornerUVs[t * 6 + 0] = triUVs[i][0][0];
-        cornerUVs[t * 6 + 1] = triUVs[i][0][1];
-        cornerUVs[t * 6 + 2] = triUVs[i][1][0];
-        cornerUVs[t * 6 + 3] = triUVs[i][1][1];
-        cornerUVs[t * 6 + 4] = triUVs[i][2][0];
-        cornerUVs[t * 6 + 5] = triUVs[i][2][1];
-      }
-    }
-  }
-
-  const rebuilt = buildSplitUVGeometry(geometry, topo.triRaw, cornerUVs);
-  packUVIslandsInPlace(rebuilt, { margin, rotate: true, averageScale: true });
+  const charts = [];
+  for (const island of topo.islands) projectClusters(topo, island, angleLimitDeg, charts, cornerUVs);
+  const rebuilt = splitCharts(geometry, topo, cornerUVs, charts);
+  packUVIslandsInPlace(rebuilt, { charts, margin, rotate: true, averageScale: true });
   return rebuilt;
 }
 

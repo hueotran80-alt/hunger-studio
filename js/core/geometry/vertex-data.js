@@ -1,6 +1,23 @@
 // The module worker has no import map. Use the same Three module as the page.
 import * as THREE from '../../../vendor/three/three.module.js';
 
+// Meshopt, xatlas and topology statistics use tightly packed coordinates.
+// GLB attributes can be normalized and have padding between consecutive points.
+export function extractTightFloat32(attr, itemSize = attr.itemSize) {
+  const count = attr.count;
+  if (!attr.isInterleavedBufferAttribute && attr.array instanceof Float32Array && attr.itemSize === itemSize) {
+    return attr.array;
+  }
+  const out = new Float32Array(count * itemSize);
+  for (let i = 0; i < count; i++) {
+    const base = i * itemSize;
+    out[base] = attr.getX(i);
+    if (itemSize >= 2) out[base + 1] = attr.getY(i);
+    if (itemSize >= 3) out[base + 2] = attr.getZ(i);
+  }
+  return out;
+}
+
 // Source indices are exact (xatlas xref or meshoptimizer). Copy storage values,
 // including interleaved offsets, without normalizing integer channels twice.
 export function remapAttribute(attr, sources) {
