@@ -132,7 +132,8 @@ export class CloudPanel {
       }
       await this._loadCommunity();
       if (!this.client.isSignedIn()) {
-        this._showSignedOut();
+        if (this.me) this._endAccountSession();
+        else this._showSignedOut();
         return;
       }
       const [me, projects, credits] = await Promise.all([
@@ -156,7 +157,7 @@ export class CloudPanel {
     } catch (error) {
       if (error instanceof CloudApiError && (error.status === 401 || error.code === 'E_AUTH_REQUIRED')) {
         this.client.logout();
-        this._showSignedOut();
+        this._endAccountSession();
         this._setStatus('Session expired.', 'err');
       } else {
         this._setStatus(error?.message || 'Failed to load Cloud.', 'err');
@@ -424,14 +425,13 @@ export class CloudPanel {
     }
     this._resetDeleteState();
     this._setStatus(t('panel.deleting'));
-    await this.client.deleteMyAccount('DELETE');
-    this.currentProjectId = '';
-    this.me = null;
-    this.projects = [];
-    this.ledger = [];
-    this.payments = [];
-    this._stopPolling();
-    this._showSignedOut();
+    try {
+      await this.client.deleteMyAccount('DELETE');
+    } catch (error) {
+      if (error.code === 'E_CLEANUP_PENDING') this._endAccountSession();
+      throw error;
+    }
+    this._endAccountSession();
     this._setStatus(t('panel.deleted'), 'ok');
   }
 
@@ -493,8 +493,6 @@ export class CloudPanel {
     this._setStatus('Project deleted.', 'ok');
     await this.refreshAll();
   }
-
-
 }
 
 Object.assign(CloudPanel.prototype, cloudViewMethods, cloudCommunityMethods, cloudPaymentsMethods);

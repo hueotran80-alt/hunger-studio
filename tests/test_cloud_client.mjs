@@ -368,6 +368,60 @@ await test('singleflight refreshSession coalesces concurrent refresh calls into 
   assert(r1.accessToken === 'fresh-tok' && r2.accessToken === 'fresh-tok' && r3.accessToken === 'fresh-tok', 'shared refreshed token');
 });
 
+await test('account deletion clears tokens only after confirmed Auth removal', async () => {
+  for (const code of ['E_AUTH_DELETE', 'E_CLEANUP_PENDING']) {
+    const client = new CloudClient({
+      fetchImpl: async () => response(502, { success: false, error: { code } }),
+      storage: memoryStorage({ [sessionStorageKey]: JSON.stringify({
+        provider: 'supabase', accessToken: 'tok', refreshToken: 'refresh', expiresAt: 9_999_999_999, user: { id: 'u1' }
+      }) }),
+      origin: ORIGIN, now: () => 1000
+    });
+    let observed;
+    try { await client.deleteMyAccount(); } catch (e) { observed = e.code; }
+    assert(observed === code, 'preserves the failure message');
+    assert(client.isSignedIn() === (code === 'E_AUTH_DELETE'), 'SEC10_SESSION_STATE');
+  }
+});
+
+await test('a 2xx without explicit deletion is not a success receipt', async () => {
+  for (const body of [{}, { success: true }, { deleted: true }, { success: true, deleted: false }]) {
+    const client = new CloudClient({
+      fetchImpl: async () => response(200, body),
+      storage: memoryStorage({ [sessionStorageKey]: JSON.stringify({
+        provider: 'supabase', accessToken: 'tok', expiresAt: 9_999_999_999, user: { id: 'u1' }
+      }) }),
+      origin: ORIGIN, now: () => 1000
+    });
+    let error;
+    try { await client.deleteMyAccount(); } catch (e) { error = e; }
+    assert(error instanceof CloudApiError && error.outcomeUnknown && client.isSignedIn(), 'SEC10_RECEIPT');
+  }
+});
+
+await test('a failed Auth delete keeps the panel, pending cleanup removes old private data', async () => {
+  const { CloudPanel } = await import('../js/ui/cloud-panel.js');
+  for (const code of ['E_AUTH_DELETE', 'E_CLEANUP_PENDING']) {
+    const pending = code === 'E_CLEANUP_PENDING';
+    const panel = new CloudPanel({ cloud: {
+      isSignedIn: () => true,
+      deleteMyAccount: async () => { throw new CloudApiError(code, { code }); }
+    } });
+    const events = [];
+    Object.assign(panel, {
+      _confirmDeleteAccount: true, currentProjectId: 'p', me: { id: 'u' },
+      projects: ['p'], ledger: ['l'], payments: ['a'], pendingPaymentCode: 'x',
+      _resetDeleteState() {}, _stopPolling() { events.push('stop'); },
+      _showSignedOut() { events.push('out'); }, _setBusy() {},
+      _setStatus(message, type) { if (type) events.push([message, type].join('/')); }
+    });
+    await panel._run(() => panel._deleteAccount());
+    assert(events.join() === (pending ? 'stop,out,' : '') + code + '/err', 'SEC10_PANEL_STATE');
+    assert([panel.me, panel.currentProjectId, panel.pendingPaymentCode, ...panel.projects, ...panel.ledger,
+      ...panel.payments].filter(Boolean).length === (pending ? 0 : 6), 'SEC10_PANEL_CACHE');
+  }
+});
+
 await test('exportMyData, deleteMyAccount, and aiChat send expected endpoints and BYOK header', async () => {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {

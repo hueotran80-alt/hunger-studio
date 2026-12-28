@@ -212,6 +212,8 @@ export const cloudPaymentsMethods = {
   async _pollPayment(code) {
     if (!this.client.isSignedIn()) return;
     const result = await this.client.getPayment(code);
+    // Clearing the interval cannot cancel a request already in flight.
+    if (this.pendingPaymentCode !== code || !this.client.isSignedIn()) return;
     const payment = result.payment;
     if (payment.status === 'paid') {
       this._stopPolling();
@@ -251,6 +253,7 @@ export const cloudPaymentsMethods = {
   async _resumePayment(code) {
     try {
       const result = await this.client.getPayment(code);
+      if (this.pendingPaymentCode !== code || !this.client.isSignedIn()) return;
       const payment = result.payment;
       if (payment.status === 'paid') {
         this.pendingPaymentCode = '';
@@ -294,6 +297,7 @@ export const cloudPaymentsMethods = {
       box.appendChild(card);
       this._startPolling(code);
     } catch (error) {
+      if (this.pendingPaymentCode !== code || !this.client.isSignedIn()) return;
       this._setStatus(error.message, 'err');
     }
   },

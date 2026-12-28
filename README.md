@@ -180,7 +180,7 @@ Sau khi cập nhật `server.py`, hãy khởi động lại tiến trình server
 
 ### Cloud (tuỳ chọn)
 
-`server.py` phục vụ editor, mocap trong trình duyệt và chia sẻ tự chứa. Cloud, đăng nhập và thanh toán chỉ chạy trên Cloudflare Edge. Xem [Worker](cloudflare/worker.js) và [schema Supabase](cloudflare/supabase_schema.sql).
+`server.py` phục vụ editor, mocap trong trình duyệt và chia sẻ tự chứa. Cloud, đăng nhập và thanh toán chỉ chạy trên Cloudflare Edge. Xem [Worker](cloudflare/worker.js) và [schema Supabase](cloudflare/supabase_schema.sql). Xem [hướng dẫn nâng cấp thanh toán và xoá tài khoản](cloudflare/PRE_GA.md) trước khi nâng cấp cơ sở dữ liệu cũ.
 
 ### Chạy trong LAN
 
@@ -236,6 +236,8 @@ bash tests/run_all.sh
 ```
 
 Chạy riêng `npm run test:fast`, `npm run test:browser` và `npm run test:dist` để khoanh vùng lỗi. Bộ kiểm tra chung đối chiếu các tệp `tests/test_*.mjs` với danh sách lệnh. Cần Chrome hoặc Chromium cho hai bước cuối. Xem kết quả mới nhất trong [AUDIT.md](AUDIT.md).
+
+Bộ `test:fast` kiểm tra [migration thanh toán và xoá tài khoản](cloudflare/PRE_GA.md) bằng PostgreSQL cục bộ. Cần có `pg_config`, `initdb`, `pg_ctl` và `psql`. Chạy bằng người dùng thường. Bài kiểm tra tạo cụm tạm qua Unix socket và tự dọn, không cần khởi động dịch vụ PostgreSQL hay cấp thông tin đăng nhập.
 
 **Các nhóm test trọng tâm chạy riêng:**
 

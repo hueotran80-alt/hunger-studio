@@ -1,6 +1,7 @@
 -- Web Blender Studio — Supabase schema for the cloud provider.
--- Run once in the Supabase SQL editor. The Python server talks to these
--- tables with the service role; browsers never call Supabase directly for data.
+-- Fresh installs: run the whole file in the Supabase SQL editor.
+-- Upgrades from the previous schema: see cloudflare/PRE_GA.md.
+-- Only the Cloudflare Worker uses the service role.
 -- RLS is enabled with no client policies, so anon/authenticated keys are denied.
 
 begin;
@@ -59,7 +60,7 @@ create table if not exists public.cloud_ledger (
 
 create table if not exists public.cloud_payments (
   id uuid primary key,
-  user_id uuid not null references public.cloud_users(id) on delete cascade,
+  user_id uuid references public.cloud_users(id) on delete set null,
   provider text not null,
   plan_id text not null,
   code text not null unique,
@@ -187,8 +188,84 @@ language sql stable security definer set search_path = public, pg_temp as $$
   );
 $$;
 
+-- BEGIN AUD-SEC-10
+-- Also the standalone in-place migration. Run this block in one transaction.
+-- Add the columns before replacing the crediting RPC. Never guess legacy FX prices.
+alter table public.cloud_payments
+  alter column user_id drop not null,
+  add column if not exists currency text,
+  add column if not exists minimum_amount integer,
+  add column if not exists variant_id text,
+  add column if not exists paid_amount integer;
+
+-- A renamed CASCADE must not survive alongside SET NULL.
+do $$
+declare fk text;
+begin
+  for fk in
+    select conname from pg_constraint
+    where conrelid = 'public.cloud_payments'::regclass and confrelid = 'public.cloud_users'::regclass
+      and contype = 'f' and conkey = array[(select attnum from pg_attribute
+        where attrelid = 'public.cloud_payments'::regclass and attname = 'user_id')]
+      and confdeltype <> 'n'
+  loop
+    execute format('alter table public.cloud_payments drop constraint %I', fk);
+  end loop;
+  if not exists (select 1 from pg_constraint where conrelid = 'public.cloud_payments'::regclass
+                 and conname = 'cloud_payments_user_id_fkey') then
+    alter table public.cloud_payments add constraint cloud_payments_user_id_fkey
+      foreign key (user_id) references public.cloud_users(id) on delete set null;
+  end if;
+  -- Pre-existing profiles can lack an Auth row. New rows and all future deletes are enforced.
+  if not exists (select 1 from pg_constraint where conrelid = 'public.cloud_users'::regclass
+                 and conname = 'cloud_users_auth_fkey') then
+    alter table public.cloud_users add constraint cloud_users_auth_fkey
+      foreign key (id) references auth.users(id) on delete cascade not valid;
+  end if;
+end;
+$$;
+
+update public.cloud_payments set currency = 'VND', minimum_amount = amount_vnd, variant_id = ''
+where provider = 'sepay' and currency is null and minimum_amount is null;
+update public.cloud_payments set meta = '{"anonymized":true}' where user_id is null;
+
+create or replace function public.cloud_anonymize_payment()
+returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
+begin
+  if new.user_id is null then new.meta := '{"anonymized":true}'::jsonb; end if;
+  return new;
+end;
+$$;
+drop trigger if exists anonymize_payment on public.cloud_payments;
+create trigger anonymize_payment before insert or update on public.cloud_payments
+for each row execute function public.cloud_anonymize_payment();
+
+-- Capture object keys before the profile cascades. A failed external delete leaves
+-- a private, retryable manifest instead of exposing the user's public assets.
+create table if not exists public.cloud_storage_cleanup (
+  user_id uuid primary key, paths text[] not null, created_at timestamptz not null default now()
+);
+alter table public.cloud_storage_cleanup enable row level security;
+revoke all on public.cloud_storage_cleanup from public, anon, authenticated;
+grant select, delete on public.cloud_storage_cleanup to service_role;
+create or replace function public.cloud_collect_deleted_assets()
+returns trigger language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  insert into public.cloud_storage_cleanup(user_id, paths)
+    select old.id, array_agg(distinct path)
+    from public.cloud_assets a cross join lateral unnest(array[a.storage_path, a.thumb_path]) as files(path)
+    where a.user_id = old.id and path <> '' having count(*) > 0;
+  return old;
+end;
+$$;
+drop trigger if exists collect_deleted_assets on public.cloud_users;
+create trigger collect_deleted_assets before delete on public.cloud_users
+for each row execute function public.cloud_collect_deleted_assets();
+revoke all on function public.cloud_collect_deleted_assets(), public.cloud_anonymize_payment() from public, anon, authenticated;
+
+drop function if exists public.cloud_mark_payment_paid(text, text, integer, text);
 create or replace function public.cloud_mark_payment_paid(
-  p_code text, p_external_id text, p_paid_amount integer, p_provider text)
+  p_code text, p_external_id text, p_paid_amount integer, p_provider text, p_currency text, p_variant_id text)
 returns jsonb
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare
@@ -202,22 +279,19 @@ begin
   if not found then
     raise exception 'payment_not_found';
   end if;
-  if coalesce(p_provider, '') <> '' and v_payment.provider <> p_provider then
+  if v_payment.provider is distinct from p_provider then
     raise exception 'payment_provider_mismatch';
   end if;
+  if v_payment.user_id is null then
+    return jsonb_build_object('applied', false, 'reason', 'user_deleted', 'credits', 0);
+  end if;
   if v_payment.status = 'paid' then
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'already_paid',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'already_paid',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
   if v_payment.status = 'refunded' then
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'already_refunded',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'already_refunded',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
   -- Block crediting if an external-ID-only refund tombstone arrived before the paid webhook
   if coalesce(p_external_id, '') <> '' and exists (
@@ -229,44 +303,43 @@ begin
           external_id = case when coalesce(external_id, '') = '' then p_external_id else external_id end
       where id = v_payment.id
       returning * into v_payment;
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'already_refunded',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'already_refunded',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
   if v_payment.status = 'expired' or (v_payment.expires_at is not null and v_payment.expires_at < now()) then
     update public.cloud_payments set status = 'expired' where id = v_payment.id returning * into v_payment;
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'expired',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'expired',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
   if coalesce(p_external_id, '') <> '' and exists (
     select 1 from public.cloud_payments
     where provider = v_payment.provider and external_id = p_external_id and id <> v_payment.id
   ) then
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'duplicate_external_id',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'duplicate_external_id',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
-  if p_paid_amount is not null and p_paid_amount < v_payment.amount_vnd then
+  if nullif(trim(p_external_id), '') is null or coalesce(p_paid_amount, 0) <= 0
+     or coalesce(v_payment.minimum_amount, 0) <= 0 or v_payment.credits <= 0
+     or v_payment.currency is null or v_payment.currency !~ '^[A-Z]{3}$'
+     or p_currency is distinct from v_payment.currency
+     or (p_currency = 'VND' and v_payment.minimum_amount <> v_payment.amount_vnd)
+     or p_provider not in ('sepay', 'lemonsqueezy')
+     or (p_provider = 'sepay' and p_currency <> 'VND')
+     or (p_provider = 'lemonsqueezy' and (nullif(trim(p_variant_id), '') is null
+         or p_variant_id is distinct from v_payment.variant_id)) then
+    return jsonb_build_object('applied', false, 'reason', 'invalid_payment', 'credits', public.cloud_balance(v_payment.user_id));
+  end if;
+  if p_paid_amount < v_payment.minimum_amount then
     update public.cloud_payments
-      set status = 'underpaid', external_id = coalesce(p_external_id, '')
+      set status = 'underpaid', external_id = p_external_id, paid_amount = p_paid_amount
       where id = v_payment.id
       returning * into v_payment;
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'underpaid',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'underpaid',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
 
   update public.cloud_payments
-    set status = 'paid', external_id = coalesce(p_external_id, ''), paid_at = now()
+    set status = 'paid', external_id = p_external_id, paid_amount = p_paid_amount, paid_at = now()
     where id = v_payment.id
     returning * into v_payment;
 
@@ -315,8 +388,11 @@ begin
     end if;
     raise exception 'payment_not_found';
   end if;
-  if coalesce(p_provider, '') <> '' and v_payment.provider <> p_provider then
+  if v_payment.provider is distinct from p_provider then
     raise exception 'payment_provider_mismatch';
+  end if;
+  if v_payment.external_id <> '' and v_payment.external_id is distinct from p_external_id then
+    return jsonb_build_object('applied', false, 'reason', 'external_id_mismatch', 'credits', 0);
   end if;
   if coalesce(p_external_id, '') <> '' then
     insert into public.cloud_refunded_externals (provider, external_id, created_at)
@@ -324,14 +400,11 @@ begin
     on conflict (provider, external_id) do nothing;
   end if;
   if v_payment.status = 'refunded' then
-    return jsonb_build_object(
-      'applied', false,
-      'reason', 'already_refunded',
-      'credits', public.cloud_balance(v_payment.user_id),
-      'payment', to_jsonb(v_payment));
+    return jsonb_build_object('applied', false, 'reason', 'already_refunded',
+      'credits', public.cloud_balance(v_payment.user_id), 'payment', to_jsonb(v_payment));
   end if;
   v_bal := greatest(0, public.cloud_balance(v_payment.user_id));
-  v_clawback := case when v_payment.status = 'paid'
+  v_clawback := case when v_payment.user_id is not null and v_payment.status = 'paid'
     then least(v_bal, greatest(0, v_payment.credits)) else 0 end;
   if v_clawback > 0 then
     insert into public.cloud_ledger
@@ -355,6 +428,12 @@ begin
     'payment', to_jsonb(v_payment));
 end;
 $$;
+
+revoke all on function public.cloud_mark_payment_paid(text, text, integer, text, text, text) from public, anon, authenticated;
+revoke all on function public.cloud_refund_payment(text, text, text) from public, anon, authenticated;
+grant execute on function public.cloud_mark_payment_paid(text, text, integer, text, text, text) to service_role;
+grant execute on function public.cloud_refund_payment(text, text, text) to service_role;
+-- END AUD-SEC-10
 
 create or replace function public.cloud_reserve_asset(
   p_user_id uuid,
@@ -437,8 +516,6 @@ revoke all on function public.cloud_grant_free(uuid, integer) from public, anon,
 revoke all on function public.cloud_charge(uuid, integer, text, text, text) from public, anon, authenticated;
 revoke all on function public.cloud_credit(uuid, integer, text, text, text) from public, anon, authenticated;
 revoke all on function public.cloud_stats(uuid) from public, anon, authenticated;
-revoke all on function public.cloud_mark_payment_paid(text, text, integer, text) from public, anon, authenticated;
-revoke all on function public.cloud_refund_payment(text, text, text) from public, anon, authenticated;
 revoke all on function public.cloud_reserve_asset(uuid, uuid, text, text, text, jsonb, text, text, text, text, integer, text, boolean, integer, bigint, integer, text) from public, anon, authenticated;
 
 grant execute on function public.cloud_balance(uuid) to service_role;
@@ -446,8 +523,6 @@ grant execute on function public.cloud_grant_free(uuid, integer) to service_role
 grant execute on function public.cloud_charge(uuid, integer, text, text, text) to service_role;
 grant execute on function public.cloud_credit(uuid, integer, text, text, text) to service_role;
 grant execute on function public.cloud_stats(uuid) to service_role;
-grant execute on function public.cloud_mark_payment_paid(text, text, integer, text) to service_role;
-grant execute on function public.cloud_refund_payment(text, text, text) to service_role;
 grant execute on function public.cloud_reserve_asset(uuid, uuid, text, text, text, jsonb, text, text, text, text, integer, text, boolean, integer, bigint, integer, text) to service_role;
 
 -- Assets stay private in Storage. Public downloads are authorized by cloud_assets.public

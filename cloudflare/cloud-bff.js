@@ -157,6 +157,30 @@ function parseIntEnv(val, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+// Amounts are positive int4s in the provider's original units. Never convert FX here.
+function validAmount(value) {
+  return Number.isInteger(value) && value > 0 && value <= 2147483647;
+}
+
+function providerId(value) {
+  return typeof value === 'string' ? value.trim() : Number.isSafeInteger(value) && value > 0 ? String(value) : '';
+}
+
+function lemonOffers(env) {
+  const offers = new Map();
+  const currency = String(env.LEMONSQUEEZY_CURRENCY || '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) return offers;
+  for (const plan of DEFAULT_PLANS) {
+    const key = plan.id.toUpperCase();
+    const variant = providerId(env[`LEMONSQUEEZY_VARIANT_${key}`]);
+    if (!variant) continue;
+    const raw = String(env[`LEMONSQUEEZY_MIN_${key}`] || '').trim();
+    const minimum = currency === 'VND' ? plan.priceVnd : (/^[1-9][0-9]*$/.test(raw) ? Number(raw) : 0);
+    if (validAmount(minimum)) offers.set(plan.id, { currency, minimum_amount: minimum, variant_id: variant });
+  }
+  return offers;
+}
+
 function getConfig(env = {}) {
   const supabaseUrl = String(env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const supabaseAnonKey = String(env.SUPABASE_ANON_KEY || '').trim();
@@ -174,16 +198,12 @@ function getConfig(env = {}) {
   const lemonApiKey = String(env.LEMONSQUEEZY_API_KEY || '').trim();
   const lemonStoreId = String(env.LEMONSQUEEZY_STORE_ID || '').trim();
   const lemonSigningSecret = String(env.LEMONSQUEEZY_SIGNING_SECRET || '').trim();
-  const lemonVariants = {
-    starter: String(env.LEMONSQUEEZY_VARIANT_STARTER || '').trim(),
-    pro: String(env.LEMONSQUEEZY_VARIANT_PRO || '').trim(),
-    studio: String(env.LEMONSQUEEZY_VARIANT_STUDIO || '').trim(),
-  };
+  const offers = lemonOffers(env);
   const sepayReady = Boolean(
     SAFE_BANK_RE.test(sepayBank) && SAFE_ACCOUNT_RE.test(sepayAccount) && (sepayWebhookSecret || sepayApiKey),
   );
   const lemonReady = Boolean(
-    lemonApiKey && lemonStoreId && lemonSigningSecret && Object.values(lemonVariants).some(Boolean),
+    lemonApiKey && lemonStoreId && lemonSigningSecret && offers.size > 0,
   );
   return {
     enabled: Boolean(supabaseUrl && supabaseAnonKey && supabaseServiceKey),
@@ -203,7 +223,7 @@ function getConfig(env = {}) {
     costs,
     plans: DEFAULT_PLANS,
     sepay: { bank: sepayBank, account: sepayAccount, holder: sepayHolder, webhookSecret: sepayWebhookSecret, apiKey: sepayApiKey, qrTemplate: String(env.SEPAY_QR_TEMPLATE || 'compact2').trim(), ready: sepayReady },
-    lemon: { apiKey: lemonApiKey, storeId: lemonStoreId, signingSecret: lemonSigningSecret, variants: lemonVariants, ready: lemonReady },
+    lemon: { apiKey: lemonApiKey, storeId: lemonStoreId, signingSecret: lemonSigningSecret, offers, ready: lemonReady },
   };
 }
 
@@ -372,10 +392,18 @@ async function sbFetch(cfg, method, path, { body, token, apiKey, prefer } = {}) 
       throw new CloudError('E_AUTH_INVALID', `Supabase HTTP ${resp.status}: ${String(detail).slice(0, 160)}`, 401);
     }
     if (resp.status === 404) {
+      if (path.startsWith('/auth/v1/admin/users/') && (parsed?.error_code || parsed?.code) === 'user_not_found') {
+        throw new CloudError('E_AUTH_USER_MISSING', 'Tài khoản đã bị xoá.', 404);
+      }
       throw new CloudError('E_NOT_FOUND', 'Không tìm thấy tài nguyên.', 404);
     }
     if (resp.status === 409 && path === '/rest/v1/cloud_projects') throw new CloudError('E_CONFLICT', 'Project already exists.', 409);
     throw new CloudError('E_PROVIDER', `Supabase HTTP ${resp.status}: ${String(detail).slice(0, 180)}`, 502);
+  }
+  // Normalize a completed 204, but never treat JSON null or an accepted 202 as completion.
+  if (method === 'DELETE' && path.startsWith('/auth/v1/admin/users/')) {
+    if (resp.status === 204) return {};
+    if (resp.status !== 200) throw new Error('Auth deletion not completed');
   }
   return parsed;
 }
@@ -403,22 +431,77 @@ async function sbStorageUpload(cfg, storagePath, bytes, contentType) {
   }
 }
 
-async function sbStorageDelete(cfg, paths) {
+async function sbStorageDelete(cfg, paths, strict = false) {
   const prefixes = paths.filter(Boolean);
   if (!prefixes.length) return;
   try {
-    await fetch(`${cfg.supabaseUrl}/storage/v1/object/${encodeURIComponent(cfg.assetBucket)}`, {
-      method: 'DELETE',
-      headers: {
-        apikey: cfg.supabaseServiceKey,
-        Authorization: `Bearer ${cfg.supabaseServiceKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ prefixes }),
-    });
-  } catch {
-    // best-effort cleanup
+    await sbFetch(cfg, 'DELETE', `/storage/v1/object/${encodeURIComponent(cfg.assetBucket)}`, { body: { prefixes } });
+  } catch (err) {
+    if (strict) throw err; // Only upload rollback and individual asset removal are best-effort.
   }
+}
+
+async function clearDeletedAssets(cfg, env, userId, queue) {
+  const rows = await sbFetch(cfg, 'GET', queue + '&select=paths');
+  if (!Array.isArray(rows)) throw new Error('Missing cleanup manifest');
+  if (!rows.length) return;
+  const paths = rows[0].paths;
+  const r2 = [], storage = [];
+  if (!Array.isArray(paths)) throw new Error('Invalid cleanup manifest');
+  // Old Supabase uploads and newer R2 uploads can coexist on the same account.
+  for (const key of paths) {
+    if (key.startsWith(`user_uploads/${userId}/`)) r2.push(key);
+    else if (key.startsWith(userId + '/')) storage.push(key);
+    else throw new Error('Invalid owner');
+  }
+  for (let i = 0; i < r2.length; i += 1000) await env.HUNGER_ASSETS.delete(r2.slice(i, i + 1000));
+  for (let i = 0; i < storage.length; i += 500) await sbStorageDelete(cfg, storage.slice(i, i + 500), true);
+  await sbFetch(cfg, 'DELETE', queue, { prefer: 'return=minimal' });
+}
+
+async function deleteAccount(request, cfg, env, identity, secure) {
+  const { data } = await readJsonBody(request, 16 * 1024);
+  const email = String(data.email || '').trim().toLowerCase();
+  if (data.confirm !== 'DELETE' && (!email || email !== identity.email.toLowerCase())) {
+    throw new CloudError('E_INVALID_ARG', 'Cần xác nhận xoá tài khoản (confirm="DELETE" hoặc nhập đúng email).', 400);
+  }
+  const id = encodeURIComponent(identity.id);
+  const profile = `/rest/v1/cloud_users?id=eq.${id}`;
+  const queue = `/rest/v1/cloud_storage_cleanup?user_id=eq.${id}`;
+  try {
+    // Refuse to delete Auth on an un-migrated database.
+    const check = await sbFetch(cfg, 'GET', queue + '&select=paths&limit=0');
+    if (!Array.isArray(check)) throw new Error('Missing cleanup table');
+  } catch {
+    throw new CloudError('E_PROVIDER', 'Chức năng xoá tài khoản chưa sẵn sàng.', 503);
+  }
+
+  let missing = false;
+  try {
+    const removed = await sbFetch(cfg, 'DELETE', `/auth/v1/admin/users/${id}`);
+    // GoTrue returns an empty JSON object on a successful hard delete.
+    if (!removed || typeof removed !== 'object' || Array.isArray(removed) || removed.error || removed.error_code
+      || (Object.keys(removed).length && removed.id !== identity.id)) throw new Error('Unexpected Auth response');
+  } catch (err) {
+    if (err.code !== 'E_AUTH_USER_MISSING') {
+      throw new CloudError('E_AUTH_DELETE', 'Không xác nhận được việc xoá tài khoản đăng nhập.', 502);
+    }
+    missing = true;
+  }
+  const headers = { 'Set-Cookie': buildSessionCookie('', 0, secure), 'Cache-Control': 'no-store' };
+  try {
+    // Auth deletion cascades the profile and records storage paths in one DB transaction.
+    // A missing Auth user can have an orphaned profile from before the migration.
+    if (missing) await sbFetch(cfg, 'DELETE', profile, { prefer: 'return=minimal' });
+    const remaining = await sbFetch(cfg, 'GET', profile + '&select=id&limit=1');
+    if (!Array.isArray(remaining) || remaining.length) throw new Error('Profile still exists');
+    await clearDeletedAssets(cfg, env, identity.id, queue);
+  } catch {
+    return jsonResponse({ success: false, error: {
+      code: 'E_CLEANUP_PENDING', message: 'Tài khoản đăng nhập đã xoá. Việc dọn dữ liệu Cloud chưa hoàn tất.',
+    } }, 502, headers);
+  }
+  return jsonResponse({ success: true, deleted: true }, 200, headers);
 }
 
 async function sbSignedUrl(cfg, storagePath, expiresIn = 300) {
@@ -1569,11 +1652,18 @@ export async function handleCloudBff(request, env, url) {
     if (method === 'POST' && path === '/api/cloud/webhook/sepay') {
       const { raw, data } = await readJsonBody(request, 256 * 1024);
       if (cfg.sepay.webhookSecret) {
-        let sig = (request.headers.get('x-sepay-signature') || request.headers.get('x-sepay-signature-256') || '').trim();
-        if (!sig) throw new CloudError('E_SIGNATURE', 'Thiếu chữ ký SePay.', 401);
-        if (sig.toLowerCase().startsWith('sha256=')) sig = sig.slice(7);
-        const expected = await hmacSha256Hex(cfg.sepay.webhookSecret, raw);
-        if (!timingSafeEqualStr(expected, sig.toLowerCase())) {
+        const sig = request.headers.get('x-sepay-signature') || '';
+        const timestamp = request.headers.get('x-sepay-timestamp') || '';
+        if (!/^\d{10}$/.test(timestamp) || Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > 300) {
+          throw new CloudError('E_SIGNATURE', 'Thời điểm ký SePay không hợp lệ.', 401);
+        }
+        // SePay signs the exact bytes of "{timestamp}.{raw_body}", including whitespace.
+        const prefix = new TextEncoder().encode(timestamp + '.');
+        const signedBody = new Uint8Array(prefix.length + raw.length);
+        signedBody.set(prefix);
+        signedBody.set(raw, prefix.length);
+        const expected = await hmacSha256Hex(cfg.sepay.webhookSecret, signedBody);
+        if (!timingSafeEqualStr('sha256=' + expected, sig.toLowerCase())) {
           throw new CloudError('E_SIGNATURE', 'Chữ ký SePay không hợp lệ.', 401);
         }
       } else if (cfg.sepay.apiKey) {
@@ -1586,20 +1676,22 @@ export async function handleCloudBff(request, env, url) {
       }
       const transferType = String(data.transferType || '').trim().toLowerCase();
       if (transferType !== 'in') return jsonResponse({ success: true, ignored: 'not_incoming' });
-      const acct = String(data.accountNumber || data.subAccount || '').trim();
-      if (cfg.sepay.account && acct && acct !== cfg.sepay.account) {
-        return jsonResponse({ success: true, applied: false, ignored: 'account_mismatch' });
+      if (!SAFE_ACCOUNT_RE.test(cfg.sepay.account)) throw new CloudError('E_PROVIDER', 'Chưa cấu hình tài khoản SePay.', 503);
+      const acct = providerId(data.accountNumber) || providerId(data.subAccount);
+      if (!acct || acct !== cfg.sepay.account) {
+        return jsonResponse({ success: true, applied: false, ignored: acct ? 'account_mismatch' : 'account_missing' });
       }
       const text = [data.code, data.content, data.description].map((v) => String(v || '')).join(' ');
       const m = text.match(SEPAY_CODE_RE);
       const code = m ? m[1].toUpperCase() : '';
       if (!code) return jsonResponse({ success: true, ignored: 'no_payment_code' });
-      const amount = Number.isFinite(Number(data.transferAmount)) && Number(data.transferAmount) >= 0
-        ? Math.floor(Number(data.transferAmount)) : 0;
-      const externalId = String(data.id || data.referenceCode || `${data.transactionDate || ''}:${acct}:${amount}`);
+      const amount = data.transferAmount;
+      if (!validAmount(amount)) return jsonResponse({ success: true, applied: false, ignored: 'invalid_amount' });
+      const externalId = providerId(data.id) || providerId(data.referenceCode);
+      if (!externalId) return jsonResponse({ success: true, applied: false, ignored: 'external_id_missing' });
       try {
         const res = await sbRpc(cfg, 'cloud_mark_payment_paid', {
-          p_code: code, p_external_id: externalId, p_paid_amount: amount, p_provider: 'sepay',
+          p_code: code, p_external_id: externalId, p_paid_amount: amount, p_provider: 'sepay', p_currency: 'VND', p_variant_id: '',
         });
         return jsonResponse({ success: true, applied: Boolean(res?.applied), reason: res?.reason || '', credits: Number(res?.credits) || 0 });
       } catch (e) {
@@ -1617,14 +1709,18 @@ export async function handleCloudBff(request, env, url) {
       if (!timingSafeEqualStr(expected, sig)) throw new CloudError('E_SIGNATURE', 'Chữ ký LemonSqueezy không hợp lệ.', 401);
 
       const meta = data.meta || {};
-      if (meta.test_mode && !cfg.allowTestBilling) {
+      if ((meta.test_mode || data.data?.attributes?.test_mode) && !cfg.allowTestBilling) {
         throw new CloudError('E_FORBIDDEN', 'Test mode webhook không được phép trên production.', 403);
       }
       const eventName = String(meta.event_name || '').trim();
       const code = String(meta.custom_data?.payment_code || '').trim().toUpperCase();
       const attrs = data.data?.attributes || {};
       const status = String(attrs.status || '').trim().toLowerCase();
-      const externalId = String(data.data?.id || '');
+      const externalId = providerId(data.data?.id);
+      const reject = (reason) => jsonResponse({ success: true, applied: false, reason });
+      if (!externalId) return reject('external_id_missing');
+      if (eventName !== 'order_created' && eventName !== 'order_refunded') return jsonResponse({ success: true, ignored: eventName || 'event' });
+      if (!cfg.lemon.storeId || providerId(attrs.store_id) !== cfg.lemon.storeId) return reject('store_mismatch');
       if (eventName === 'order_refunded' || status === 'refunded' || attrs.refunded) {
         try {
           const res = await sbRpc(cfg, 'cloud_refund_payment', { p_code: code, p_external_id: externalId, p_provider: 'lemonsqueezy' });
@@ -1634,30 +1730,25 @@ export async function handleCloudBff(request, env, url) {
           throw e;
         }
       }
-      if (eventName !== 'order_created') return jsonResponse({ success: true, ignored: eventName || 'event' });
       if (status !== 'paid') return jsonResponse({ success: true, applied: false, ignored: `status_${status || 'unknown'}` });
       if (!code) return jsonResponse({ success: true, ignored: 'no_payment_code' });
       const rows = await sbFetch(cfg, 'GET', `/rest/v1/cloud_payments?code=eq.${encodeURIComponent(code)}&select=*&limit=1`);
       const existing = Array.isArray(rows) ? rows[0] : null;
       if (!existing) return jsonResponse({ success: true, ignored: 'unknown_payment' });
-      if (existing.provider && existing.provider !== 'lemonsqueezy') {
+      if (existing.provider !== 'lemonsqueezy') {
         throw new CloudError('E_INVALID_ARG', 'Provider không khớp giao dịch.', 400);
       }
-      const expectedVariant = cfg.lemon.variants[existing.plan_id] || '';
-      const gotVariant = String(attrs.first_order_item?.variant_id ?? attrs.variant_id ?? '').trim();
-      if (expectedVariant && gotVariant !== expectedVariant) {
-        const bal = Number(await sbRpc(cfg, 'cloud_balance', { p_user_id: existing.user_id })) || 0;
-        return jsonResponse({ success: true, applied: false, reason: 'variant_mismatch', credits: bal });
-      }
-      const total = attrs.total !== undefined && attrs.total !== null ? Math.floor(Number(attrs.total)) : null;
-      const currency = String(attrs.currency || '').trim().toUpperCase();
-      if (Number(existing.amount_vnd) > 0 && total !== null && (!Number.isFinite(total) || total <= 0)) {
-        const bal = Number(await sbRpc(cfg, 'cloud_balance', { p_user_id: existing.user_id })) || 0;
-        return jsonResponse({ success: true, applied: false, reason: 'invalid_total', credits: bal });
-      }
-      const paidAmountVnd = currency === 'VND' && total !== null ? total : null;
+      const offer = cfg.lemon.offers.get(existing.plan_id);
+      const variant = providerId(attrs.first_order_item?.variant_id);
+      if (!offer || !variant || variant !== offer.variant_id || variant !== existing.variant_id) return reject('variant_mismatch');
+      const currency = typeof attrs.currency === 'string' ? attrs.currency.trim().toUpperCase() : '';
+      if (!currency || currency !== offer.currency || currency !== existing.currency) return reject('currency_mismatch');
+      if (!validAmount(attrs.total)) return reject('invalid_total');
+      if (!validAmount(existing.minimum_amount)) return reject('invalid_price');
+      if (attrs.total < existing.minimum_amount) return reject('underpaid');
       const res = await sbRpc(cfg, 'cloud_mark_payment_paid', {
-        p_code: code, p_external_id: externalId, p_paid_amount: paidAmountVnd, p_provider: 'lemonsqueezy',
+        p_code: code, p_external_id: externalId, p_paid_amount: attrs.total, p_provider: 'lemonsqueezy',
+        p_currency: currency, p_variant_id: variant,
       });
       return jsonResponse({ success: true, applied: Boolean(res?.applied), reason: res?.reason || '', credits: Number(res?.credits) || 0 });
     }
@@ -1738,6 +1829,9 @@ export async function handleCloudBff(request, env, url) {
 
     // Authenticated routes below
     const identity = await authenticateRequest(request, url, cfg);
+    if (method === 'POST' && path === '/api/cloud/me/delete') {
+      return await deleteAccount(request, cfg, env, identity, secure);
+    }
     const user = await ensureUser(cfg, identity);
 
     if (method === 'POST' && path === '/api/cloud/ai/chat') {
@@ -1786,35 +1880,6 @@ export async function handleCloudBff(request, env, url) {
       };
       return jsonResponse(archive, 200, {
         'Content-Disposition': 'attachment; filename="hunger-data.json"',
-        'Cache-Control': 'no-store',
-      });
-    }
-    if (method === 'POST' && path === '/api/cloud/me/delete') {
-      const { data } = await readJsonBody(request, 16 * 1024);
-      const confirm = String(data.confirm || '').trim();
-      const email = String(data.email || '').trim().toLowerCase();
-      if (confirm !== 'DELETE' && (!email || email !== String(user.email || '').toLowerCase())) {
-        throw new CloudError('E_INVALID_ARG', 'Cần xác nhận xoá tài khoản (confirm="DELETE" hoặc nhập đúng email).', 400);
-      }
-      const assets = await sbFetch(cfg, 'GET', `/rest/v1/cloud_assets?user_id=eq.${encodeURIComponent(user.id)}&select=storage_path,thumb_path&limit=500`);
-      if (Array.isArray(assets) && assets.length) {
-        const sbPaths = [];
-        for (const row of assets) {
-          for (const k of [row.storage_path, row.thumb_path]) {
-            if (!k) continue;
-            if (env?.HUNGER_ASSETS) {
-              try { await env.HUNGER_ASSETS.delete(k.startsWith('user_uploads/') ? k : `user_uploads/${k}`); } catch {}
-            } else {
-              sbPaths.push(k);
-            }
-          }
-        }
-        if (sbPaths.length) await sbStorageDelete(cfg, sbPaths);
-      }
-      await sbFetch(cfg, 'DELETE', `/rest/v1/cloud_users?id=eq.${encodeURIComponent(user.id)}`, { prefer: 'return=minimal' });
-      try { await sbFetch(cfg, 'DELETE', `/auth/v1/admin/users/${encodeURIComponent(user.id)}`); } catch {}
-      return jsonResponse({ success: true, deleted: true }, 200, {
-        'Set-Cookie': buildSessionCookie('', 0, secure),
         'Cache-Control': 'no-store',
       });
     }
@@ -2069,6 +2134,11 @@ export async function handleCloudBff(request, env, url) {
       if (provider === 'sepay' && !cfg.sepay.ready) throw new CloudError('E_PROVIDER', 'SePay/VietQR chưa được cấu hình.', 503);
       if (provider === 'lemonsqueezy' && !cfg.lemon.ready) throw new CloudError('E_PROVIDER', 'LemonSqueezy chưa được cấu hình.', 503);
 
+      const price = provider === 'sepay'
+        ? { currency: 'VND', minimum_amount: plan.priceVnd, variant_id: '' }
+        : cfg.lemon.offers.get(plan.id);
+      if (!price) throw new CloudError('E_PROVIDER', 'Chưa cấu hình giá và variant cho gói này.', 503);
+
       const paymentId = crypto.randomUUID();
       const code = generatePaymentCode();
       const now = new Date().toISOString();
@@ -2077,7 +2147,7 @@ export async function handleCloudBff(request, env, url) {
         body: {
           id: paymentId, user_id: user.id, provider, plan_id: plan.id, code,
           amount_vnd: plan.priceVnd, credits: plan.credits, status: 'pending',
-          meta: { email: user.email, label: plan.label }, created_at: now, expires_at: expiresAt,
+          ...price, created_at: now, expires_at: expiresAt,
         },
         prefer: 'return=minimal',
       });
@@ -2094,8 +2164,6 @@ export async function handleCloudBff(request, env, url) {
           expiresInSeconds: cfg.paymentTtlSeconds, expiresAt,
         };
       } else {
-        const variant = cfg.lemon.variants[plan.id];
-        if (!variant) throw new CloudError('E_PROVIDER', 'Chưa cấu hình variant LemonSqueezy cho gói này.', 503);
         const resp = await fetch('https://api.lemonsqueezy.com/v1/checkouts', {
           method: 'POST',
           headers: {
@@ -2106,12 +2174,12 @@ export async function handleCloudBff(request, env, url) {
             data: {
               type: 'checkouts',
               attributes: {
-                checkout_data: { email: user.email, custom: { payment_code: code, user_id: user.id } },
+                checkout_data: { email: user.email, custom: { payment_code: code } },
                 product_options: { name: `Hunger — ${plan.credits} credits`, redirect_url: `${url.origin}/?cloud=paid&code=${encodeURIComponent(code)}` },
               },
               relationships: {
                 store: { data: { type: 'stores', id: cfg.lemon.storeId } },
-                variant: { data: { type: 'variants', id: variant } },
+                variant: { data: { type: 'variants', id: price.variant_id } },
               },
             },
           }),

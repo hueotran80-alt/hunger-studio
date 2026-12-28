@@ -1055,94 +1055,221 @@ function copyAttrIntoScratch(kernel, geo, includeExtras = true, needVcol = false
   };
 }
 
-function pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, mat) {
-  const pos = geo.attributes.position;
-  const norm = geo.attributes.normal;
-  const uvAttr = geo.attributes.uv;
-  const uv1Attr = geo.attributes.uv1 || uvAttr;
-  const colAttr = mat.vertexColors ? geo.attributes.color : null;
-  const isSkinned = Boolean(
-    node.isSkinnedMesh && node.skeleton && geo.attributes.skinIndex && geo.attributes.skinWeight && typeof node.applyBoneTransform === 'function'
-  );
-  const skinDetached = isSkinned ? prepareSkinnedMeshContext(node) : false;
+function sceneInstanceCount(node) {
+  return node.isInstancedMesh ? Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0)) : 1;
+}
 
-  const influences = node.morphTargetInfluences;
-  const morphPosAttrs = geo.morphAttributes?.position;
-  const morphNrmAttrs = geo.morphAttributes?.normal;
-  const morphRelative = Boolean(geo.morphTargetsRelative);
-  const activeMorphPos = [];
-  const activeMorphNrm = [];
-  if (influences?.length) {
-    if (morphPosAttrs?.length) {
-      for (let m = 0; m < morphPosAttrs.length; m++) if (influences[m]) activeMorphPos.push([morphPosAttrs[m], influences[m]]);
-    }
-    if (norm && !mat.flatShading && morphNrmAttrs?.length) {
-      for (let m = 0; m < morphNrmAttrs.length; m++) if (influences[m]) activeMorphNrm.push([morphNrmAttrs[m], influences[m]]);
-    }
-  }
-
-  const nv = count * 3;
-  const useSmooth = Boolean(norm && !mat.flatShading);
-  const colStride = colAttr ? (colAttr.itemSize || 3) : 0;
-  const scr = kernel.allocAbiScratch(nv * 3, useSmooth ? nv * 3 : 0, uvAttr ? nv * 2 : 0, uv1Attr ? nv * 2 : 0, colAttr ? nv * colStride : 0, 0);
-
-  const nm = new THREE.Matrix3().getNormalMatrix(node.matrixWorld);
-  const flipWinding = node.matrixWorld.determinant() < 0;
-  const v = new THREE.Vector3();
-  const v2 = new THREE.Vector3();
-
-  for (let t = 0; t < count; t++) {
-    const triFlip = isSkinned ? getTriSkinNegDet(node, geo, g.start + t * 3, skinDetached) : flipWinding;
-    for (let k = 0; k < 3; k++) {
-      const srcK = triFlip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
-      const vi = geo.index ? geo.index.getX(g.start + t * 3 + srcK) : g.start + t * 3 + srcK;
-      const di = t * 3 + k;
-      v.fromBufferAttribute(pos, vi);
-      if (activeMorphPos.length) {
-        const bx = v.x, by = v.y, bz = v.z;
-        for (const [attr, w] of activeMorphPos) {
-          if (morphRelative) { v.x += attr.getX(vi) * w; v.y += attr.getY(vi) * w; v.z += attr.getZ(vi) * w; }
-          else { v.x += (attr.getX(vi) - bx) * w; v.y += (attr.getY(vi) - by) * w; v.z += (attr.getZ(vi) - bz) * w; }
+// Shared routing, triangle budgets and material registration for both output formats.
+// With TLAS disabled the ABI streams straight into the kernel without a counting pass.
+function planScenePack(scene, camera, supportTlas, maxTriangles, maxInstances, needsFlatBuffers) {
+  scene.updateMatrixWorld(true);
+  camera.updateMatrixWorld(true);
+  const reg = buildSceneMaterialAndTextureRegistry();
+  const regularKeyCounts = supportTlas ? new Map() : null;
+  const nodeInfos = [];
+  if (supportTlas) {
+    walkVisibleRenderNodes(scene, (node) => {
+      if (!node.isMesh) return;
+      const geo = node.geometry;
+      if (!geo?.attributes?.position) return;
+      const matSrc = unwrapMeshMaterial(node);
+      const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
+      const groups = resolveEffectiveGroups(geo, matSrc);
+      const visGroups = [];
+      let meshTris = 0, hasEmissive = false, needsLocalObjTlas = false;
+      for (const g of groups) {
+        const m = mats[g.materialIndex] || mats[0];
+        if (!m || m.visible === false) continue;
+        const count = Math.floor(g.count / 3);
+        if (count > 0) {
+          visGroups.push({ g, mat: m, count });
+          meshTris += count;
+          const sgFlags = reg.getMatSgFlags(m);
+          if (isEmissiveMaterial(m) || sgFlags?.hasEmissive) hasEmissive = true;
+          if (sgFlags?.uses3dCoords) needsLocalObjTlas = true;
         }
       }
-      if (isSkinned) {
-        const wmSkin = computeVertexWorldSkinMatrix(node, vi, _skinMat, skinDetached);
-        v.applyMatrix4(wmSkin);
-      } else {
-        v.applyMatrix4(node.matrixWorld);
+      if (!visGroups.length) return;
+      let regKey = null;
+      if (!node.isInstancedMesh && !node.isSkinnedMesh && !hasActiveMorphTargets(node, geo) && !hasEmissive) {
+        regKey = computeRegularTlasKey(geo, mats, groups);
+        if (regKey) regularKeyCounts.set(regKey, (regularKeyCounts.get(regKey) || 0) + 1);
       }
-      scr.pos[di * 3] = v.x; scr.pos[di * 3 + 1] = v.y; scr.pos[di * 3 + 2] = v.z;
+      nodeInfos.push({ node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas });
+    });
+  }
 
-      if (useSmooth && scr.nrm) {
-        v2.fromBufferAttribute(norm, vi);
-        if (activeMorphNrm.length) {
-          const bnx = v2.x, bny = v2.y, bnz = v2.z;
-          for (const [attr, w] of activeMorphNrm) {
-            if (morphRelative) { v2.x += attr.getX(vi) * w; v2.y += attr.getY(vi) * w; v2.z += attr.getZ(vi) * w; }
-            else { v2.x += (attr.getX(vi) - bnx) * w; v2.y += (attr.getY(vi) - bny) * w; v2.z += (attr.getZ(vi) - bnz) * w; }
+  let totalTris = 0, totalTlasInstances = 0, uniqueBlasTris = 0, effectiveTlasTris = 0;
+  const countedBlasKeys = new Set();
+  let hasAnyUv1 = false, hasAnyVcol = false;
+  const nodeRoutes = supportTlas ? new WeakMap() : null;
+
+  if (supportTlas) {
+    for (const info of nodeInfos) {
+      const { node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas } = info;
+      if (geo.attributes.uv1) hasAnyUv1 = true;
+      if (geo.attributes.color && visGroups.some(({ mat }) => mat.vertexColors)) hasAnyVcol = true;
+      if (node.isInstancedMesh) {
+        const instCount = sceneInstanceCount(node);
+        if (instCount <= 0) continue;
+        if (!(hasEmissive && meshTris * instCount <= 1024)) {
+          const singleMat = visGroups.length === 1;
+          const bKey = singleMat
+            ? computeRegularTlasKey(geo, [visGroups[0].mat], [visGroups[0].g])
+            : computeRegularTlasKey(geo, visGroups.map((v2) => v2.mat), visGroups.map((v2, idx) => ({ ...v2.g, materialIndex: idx })));
+          if (!countedBlasKeys.has(bKey)) { countedBlasKeys.add(bKey); uniqueBlasTris += meshTris; }
+          totalTlasInstances += instCount; effectiveTlasTris += meshTris * instCount;
+          nodeRoutes.set(node, { mode: 'tlas-inst', instCount, bKey, singleMat, visGroups });
+          continue;
+        }
+        totalTris += meshTris * instCount;
+        nodeRoutes.set(node, { mode: 'world' });
+        continue;
+      }
+      if (regKey && (regularKeyCounts.get(regKey) >= 2 || needsLocalObjTlas)) {
+        if (!countedBlasKeys.has(regKey)) { countedBlasKeys.add(regKey); uniqueBlasTris += meshTris; }
+        totalTlasInstances += 1; effectiveTlasTris += meshTris;
+        nodeRoutes.set(node, { mode: 'tlas-reg', bKey: regKey, singleMat: visGroups.length === 1, visGroups });
+        continue;
+      }
+      totalTris += meshTris;
+      nodeRoutes.set(node, { mode: 'world' });
+    }
+    if (totalTris + uniqueBlasTris > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} unique triangles.`);
+    if (totalTlasInstances > maxInstances) throw new Error(`Scene exceeds ${maxInstances.toLocaleString()} TLAS instances.`);
+  } else if (needsFlatBuffers) {
+    walkVisibleRenderNodes(scene, (node) => {
+      if (!node.isMesh) return;
+      const geo = node.geometry;
+      if (!geo?.attributes?.position) return;
+      if (geo.attributes.uv1) hasAnyUv1 = true;
+      const matSrc = unwrapMeshMaterial(node);
+      const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
+      const groups = resolveEffectiveGroups(geo, matSrc);
+      const mult = sceneInstanceCount(node);
+      if (mult <= 0) return;
+      for (const g of groups) {
+        const mat = mats[g.materialIndex] || mats[0];
+        if (!mat || mat.visible === false) continue;
+        if (mat.vertexColors && geo.attributes.color) hasAnyVcol = true;
+        const count = Math.floor(g.count / 3);
+        if (count > 0) totalTris += count * mult;
+      }
+      if (totalTris > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} triangles.`);
+    });
+  }
+
+  return { reg, nodeRoutes, totalTris, totalTlasInstances, uniqueBlasTris, effectiveTlasTris, hasAnyUv1, hasAnyVcol };
+}
+
+function packLightRows(lights) {
+  const rows = new Float32Array(lights.length * LIGHT_STRIDE);
+  for (let i = 0; i < lights.length; i++) rows.set(lights[i], i * LIGHT_STRIDE);
+  return rows;
+}
+
+const packVcol = (r, g, b) =>
+  (Math.max(0, Math.min(255, Math.round(r * 255))) |
+    (Math.max(0, Math.min(255, Math.round(g * 255))) << 8) |
+    (Math.max(0, Math.min(255, Math.round(b * 255))) << 16) |
+    0xFF000000) >>> 0;
+
+const collectActiveMorphs = (node, geo, wantNrm) => {
+  const inf = node.morphTargetInfluences;
+  const mp = geo.morphAttributes?.position;
+  const mn = wantNrm ? geo.morphAttributes?.normal : null;
+  if (!inf?.length) return { pos: null, nrm: null, rel: false };
+  const posList = [], nrmList = [];
+  if (mp?.length) {
+    for (let m = 0; m < mp.length && m < inf.length; m++) if (inf[m]) posList.push([mp[m], inf[m]]);
+  }
+  if (mn?.length) {
+    for (let m = 0; m < mn.length && m < inf.length; m++) if (inf[m]) nrmList.push([mn[m], inf[m]]);
+  }
+  return {
+    pos: posList.length ? posList : null,
+    nrm: nrmList.length ? nrmList : null,
+    rel: Boolean(geo.morphTargetsRelative),
+  };
+};
+
+const applyMorphVec = (vec, vi, list, rel) => {
+  const bx = vec.x, by = vec.y, bz = vec.z;
+  for (let m = 0; m < list.length; m++) {
+    const [attr, w] = list[m];
+    if (rel) { vec.x += attr.getX(vi) * w; vec.y += attr.getY(vi) * w; vec.z += attr.getZ(vi) * w; }
+    else { vec.x += (attr.getX(vi) - bx) * w; vec.y += (attr.getY(vi) - by) * w; vec.z += (attr.getZ(vi) - bz) * w; }
+  }
+};
+
+// One deformation and winding path for WASM scratch, typed arrays and geometry refits.
+// The ABI consumes float colors, while worker payloads store packed RGBA8.
+function createWorldGroupWriter() {
+  const v = new THREE.Vector3(), n = new THREE.Vector3(), nm = new THREE.Matrix3();
+  return (node, geo, group, count, mat, world, out, start) => {
+    const { position, normal, uv, uv1 = uv, color, skinIndex, skinWeight } = geo.attributes;
+    const smooth = normal && !mat.flatShading && out.nrm;
+    const colors = mat.vertexColors && color && (out.col || out.packedColors);
+    const invC = colors ? getColorDenormScale(color) : 1;
+    const isSkinned = node.isSkinnedMesh && node.skeleton && skinIndex && skinWeight && typeof node.applyBoneTransform === 'function';
+    const detached = isSkinned && prepareSkinnedMeshContext(node);
+    const morphs = collectActiveMorphs(node, geo, smooth);
+    if (smooth && !isSkinned) nm.getNormalMatrix(world);
+    const mirrored = world.determinant() < 0;
+    for (let t = 0; t < count; t++) {
+      const src = group.start + t * 3;
+      const flip = isSkinned ? getTriSkinNegDet(node, geo, src, detached) : mirrored;
+      for (let k = 0; k < 3; k++) {
+        const index = src + (flip && k ? 3 - k : k);
+        const vi = geo.index ? geo.index.getX(index) : index;
+        const di = start + t * 3 + k;
+        const transform = isSkinned ? computeVertexWorldSkinMatrix(node, vi, _skinMat, detached) : world;
+        v.fromBufferAttribute(position, vi);
+        if (morphs.pos) applyMorphVec(v, vi, morphs.pos, morphs.rel);
+        v.applyMatrix4(transform).toArray(out.pos, di * 3);
+        if (smooth) {
+          n.fromBufferAttribute(normal, vi);
+          if (morphs.nrm) {
+            applyMorphVec(n, vi, morphs.nrm, morphs.rel);
+            if (n.lengthSq() > 1e-12) n.normalize();
           }
-          if (v2.lengthSq() > 1e-12) v2.normalize();
+          if (isSkinned) applyMatrix4Normal(transform, n);
+          else n.applyMatrix3(nm);
+          if (n.lengthSq() > 1e-12) n.normalize();
+          n.toArray(out.nrm, di * 3);
         }
-        if (isSkinned) applyMatrix4Normal(_skinMat, v2);
-        else v2.applyMatrix3(nm);
-        const nl = v2.length() || 1;
-        scr.nrm[di * 3] = v2.x / nl; scr.nrm[di * 3 + 1] = v2.y / nl; scr.nrm[di * 3 + 2] = v2.z / nl;
-      }
-      if (uvAttr && scr.uv) {
-        scr.uv[di * 2] = uvAttr.getX(vi); scr.uv[di * 2 + 1] = uvAttr.getY(vi);
-      }
-      if (uv1Attr && scr.uv1) {
-        scr.uv1[di * 2] = uv1Attr.getX(vi); scr.uv1[di * 2 + 1] = uv1Attr.getY(vi);
-      }
-      if (colAttr && scr.col) {
-        const invC = getColorDenormScale(colAttr);
-        scr.col[di * colStride] = colAttr.getX(vi) * invC;
-        scr.col[di * colStride + 1] = colAttr.getY(vi) * invC;
-        scr.col[di * colStride + 2] = colAttr.getZ(vi) * invC;
-        if (colStride >= 4) scr.col[di * colStride + 3] = colAttr.getW(vi) * invC;
+        if (out.uv && uv) {
+          out.uv[di * 2] = uv.getX(vi);
+          out.uv[di * 2 + 1] = uv.getY(vi);
+        }
+        if (out.uv1 && uv1) {
+          out.uv1[di * 2] = uv1.getX(vi);
+          out.uv1[di * 2 + 1] = uv1.getY(vi);
+        }
+        if (colors) {
+          const r = color.getX(vi) * invC, g = color.getY(vi) * invC, b = color.getZ(vi) * invC;
+          if (out.packedColors) out.packedColors[di] = packVcol(r, g, b);
+          else {
+            const offset = di * color.itemSize;
+            out.col[offset] = r; out.col[offset + 1] = g; out.col[offset + 2] = b;
+            if (color.itemSize >= 4) out.col[offset + 3] = color.getW(vi) * invC;
+          }
+        }
       }
     }
-  }
+  };
+}
+
+function pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, mat, writeWorldGroup) {
+  const { normal, uv, uv1, color } = geo.attributes;
+  const uvAttr = uv;
+  const uv1Attr = uv1 || uv;
+  const colAttr = mat.vertexColors ? color : null;
+  const useSmooth = Boolean(normal && !mat.flatShading);
+  const colStride = colAttr ? colAttr.itemSize : 0;
+  const nv = count * 3;
+  const scr = kernel.allocAbiScratch(nv * 3, useSmooth ? nv * 3 : 0, uvAttr ? nv * 2 : 0, uv1Attr ? nv * 2 : 0, nv * colStride, 0);
+  writeWorldGroup(node, geo, g, count, mat, node.matrixWorld, scr, 0);
   kernel.pushAbiWorldPretransformed({
     triCount: count,
     hasNrm: useSmooth,
@@ -1177,91 +1304,8 @@ export function packSceneToRustAbi(kernel, {
   if (!kernel?.hasSceneAbi) {
     throw new Error('packSceneToRustAbi requires a RenderKernel compiled with Stage 2 Scene ABI.');
   }
-  scene.updateMatrixWorld(true);
-  camera.updateMatrixWorld(true);
-
-  const reg = buildSceneMaterialAndTextureRegistry();
-  const regularKeyCounts = supportTlas ? new Map() : null;
-  const nodeInfos = [];
-  if (supportTlas) {
-    walkVisibleRenderNodes(scene, (node) => {
-      if (!node.isMesh) return;
-      const geo = node.geometry;
-      if (!geo?.attributes?.position) return;
-      const matSrc = unwrapMeshMaterial(node);
-      const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
-      const groups = resolveEffectiveGroups(geo, matSrc);
-      const visGroups = [];
-      let meshTris = 0;
-      let hasEmissive = false;
-      let needsLocalObjTlas = false;
-      for (const g of groups) {
-        const m = mats[g.materialIndex] || mats[0];
-        if (!m || m.visible === false) continue;
-        const count = Math.floor(g.count / 3);
-        if (count > 0) {
-          visGroups.push({ g, mat: m, count });
-          meshTris += count;
-          const sgFlags = reg.getMatSgFlags(m);
-          if (isEmissiveMaterial(m) || sgFlags?.hasEmissive) hasEmissive = true;
-          if (sgFlags?.uses3dCoords) needsLocalObjTlas = true;
-        }
-      }
-      if (!visGroups.length) return;
-      let regKey = null;
-      if (!node.isInstancedMesh && !node.isSkinnedMesh && !hasActiveMorphTargets(node, geo) && !hasEmissive) {
-        regKey = computeRegularTlasKey(geo, mats, groups);
-        if (regKey) regularKeyCounts.set(regKey, (regularKeyCounts.get(regKey) || 0) + 1);
-      }
-      nodeInfos.push({ node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas });
-    });
-  }
-
-  let worldTrisHint = 0;
-  let uniqueBlasTris = 0;
-  let effectiveTlasTris = 0;
-  let instHint = 0;
-  const countedKeys = new Set();
-  const nodeRoutes = supportTlas ? new WeakMap() : null;
-
-  if (supportTlas) {
-    for (const info of nodeInfos) {
-      const { node, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas } = info;
-      if (node.isInstancedMesh) {
-        const ic = Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0));
-        if (ic <= 0) continue;
-        if (!(hasEmissive && meshTris * ic <= 1024)) {
-          const singleMat = visGroups.length === 1;
-          const bKey = singleMat
-            ? computeRegularTlasKey(node.geometry, [visGroups[0].mat], [visGroups[0].g])
-            : computeRegularTlasKey(node.geometry, visGroups.map((v2) => v2.mat), visGroups.map((v2, idx) => ({ ...v2.g, materialIndex: idx })));
-          if (!countedKeys.has(bKey)) { countedKeys.add(bKey); uniqueBlasTris += meshTris; }
-          instHint += ic;
-          effectiveTlasTris += meshTris * ic;
-          nodeRoutes.set(node, { mode: 'tlas-inst', instCount: ic, bKey, singleMat, visGroups });
-          continue;
-        }
-        worldTrisHint += meshTris * ic;
-        nodeRoutes.set(node, { mode: 'world' });
-        continue;
-      }
-      if (regKey && (regularKeyCounts.get(regKey) >= 2 || needsLocalObjTlas)) {
-        if (!countedKeys.has(regKey)) { countedKeys.add(regKey); uniqueBlasTris += meshTris; }
-        instHint += 1;
-        effectiveTlasTris += meshTris;
-        nodeRoutes.set(node, { mode: 'tlas-reg', bKey: regKey, singleMat: visGroups.length === 1, visGroups });
-        continue;
-      }
-      worldTrisHint += meshTris;
-      nodeRoutes.set(node, { mode: 'world' });
-    }
-    if (worldTrisHint + uniqueBlasTris > maxTriangles) {
-      throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} unique triangles.`);
-    }
-    if (instHint > maxInstances) {
-      throw new Error(`Scene exceeds ${maxInstances.toLocaleString()} TLAS instances.`);
-    }
-  }
+  const { reg, nodeRoutes, totalTris: worldTrisHint, totalTlasInstances: instHint, uniqueBlasTris, effectiveTlasTris } =
+    planScenePack(scene, camera, supportTlas, maxTriangles, maxInstances, false);
 
   kernel.pinAbi(Math.min(24 * 1024 * 1024, Math.max(2 * 1024 * 1024, (worldTrisHint + uniqueBlasTris) * 160)));
   kernel.beginAbi(worldTrisHint, instHint);
@@ -1281,6 +1325,7 @@ export function packSceneToRustAbi(kernel, {
   const instMat = new THREE.Matrix4(), instWorld = new THREE.Matrix4();
   let worldTriCount = 0;
   let skipped = 0;
+  const writeWorldGroup = createWorldGroupWriter();
   const blasSummaryList = [];
   const blasKeySeen = new Set();
   let worldSigLo = 2166136261 >>> 0;
@@ -1406,7 +1451,7 @@ export function packSceneToRustAbi(kernel, {
     }
 
     if (node.isInstancedMesh) {
-      const instCount = Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0));
+      const instCount = sceneInstanceCount(node);
       if (instCount <= 0) return;
       const icArr = node.instanceColor ? node.instanceColor.array : null;
       const imArr = node.instanceMatrix.array;
@@ -1468,14 +1513,13 @@ export function packSceneToRustAbi(kernel, {
       if (worldTriCount + count > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} triangles.`);
       const matId = reg.registerMaterial(mat, null);
       feedWorldSigStr(`WD|${node.uuid}|${geo.uuid}|${g.start}:${count}|${matId}|${dynNeg}`, count);
-      pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, mat);
+      pushPretransformedGroupToScratch(kernel, node, geo, g, count, matId, mat, writeWorldGroup);
       worldTriCount += count;
     }
   });
 
   const { mats, shaderProgs, matInvWorlds, textures } = reg.finalize();
-  const lightsOut = new Float32Array(lights.length * LIGHT_STRIDE);
-  for (let i = 0; i < lights.length; i++) lightsOut.set(lights[i], i * LIGHT_STRIDE);
+  const lightsOut = packLightRows(lights);
 
   const envCam = packEnvVolumeCamera({
     scene, camera, width, height, transparent, shutter,
@@ -1559,103 +1603,8 @@ export function packSceneForRust(opts) {
     transparent = false, shutter = 0,
     supportTlas = false, maxInstances = 250_000,
   } = opts;
-  scene.updateMatrixWorld(true);
-  camera.updateMatrixWorld(true);
-
-  const reg = buildSceneMaterialAndTextureRegistry();
-  const regularKeyCounts = supportTlas ? new Map() : null;
-  const nodeInfos = [];
-  if (supportTlas) {
-    walkVisibleRenderNodes(scene, (node) => {
-      if (!node.isMesh) return;
-      const geo = node.geometry;
-      if (!geo?.attributes?.position) return;
-      const matSrc = unwrapMeshMaterial(node);
-      const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
-      const groups = resolveEffectiveGroups(geo, matSrc);
-      const visGroups = [];
-      let meshTris = 0, hasEmissive = false, needsLocalObjTlas = false;
-      for (const g of groups) {
-        const m = mats[g.materialIndex] || mats[0];
-        if (!m || m.visible === false) continue;
-        const count = Math.floor(g.count / 3);
-        if (count > 0) {
-          visGroups.push({ g, mat: m, count });
-          meshTris += count;
-          const sgFlags = reg.getMatSgFlags(m);
-          if (isEmissiveMaterial(m) || sgFlags?.hasEmissive) hasEmissive = true;
-          if (sgFlags?.uses3dCoords) needsLocalObjTlas = true;
-        }
-      }
-      if (!visGroups.length) return;
-      let regKey = null;
-      if (!node.isInstancedMesh && !node.isSkinnedMesh && !hasActiveMorphTargets(node, geo) && !hasEmissive) {
-        regKey = computeRegularTlasKey(geo, mats, groups);
-        if (regKey) regularKeyCounts.set(regKey, (regularKeyCounts.get(regKey) || 0) + 1);
-      }
-      nodeInfos.push({ node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas });
-    });
-  }
-
-  let totalTris = 0, totalTlasInstances = 0, uniqueBlasTris = 0, effectiveTlasTris = 0;
-  const countedBlasKeys = new Set();
-  let hasAnyUv1 = false, hasAnyVcol = false;
-  const nodeRoutes = supportTlas ? new WeakMap() : null;
-
-  if (supportTlas) {
-    for (const info of nodeInfos) {
-      const { node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas } = info;
-      if (geo.attributes.uv1) hasAnyUv1 = true;
-      if (geo.attributes.color && visGroups.some(({ mat }) => mat.vertexColors)) hasAnyVcol = true;
-      if (node.isInstancedMesh) {
-        const instCount = Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0));
-        if (instCount <= 0) continue;
-        if (!(hasEmissive && meshTris * instCount <= 1024)) {
-          const singleMat = visGroups.length === 1;
-          const bKey = singleMat
-            ? computeRegularTlasKey(geo, [visGroups[0].mat], [visGroups[0].g])
-            : computeRegularTlasKey(geo, visGroups.map((v2) => v2.mat), visGroups.map((v2, idx) => ({ ...v2.g, materialIndex: idx })));
-          if (!countedBlasKeys.has(bKey)) { countedBlasKeys.add(bKey); uniqueBlasTris += meshTris; }
-          totalTlasInstances += instCount; effectiveTlasTris += meshTris * instCount;
-          nodeRoutes.set(node, { mode: 'tlas-inst', instCount, bKey, singleMat, visGroups });
-          continue;
-        }
-        totalTris += meshTris * instCount;
-        nodeRoutes.set(node, { mode: 'world', instCount });
-        continue;
-      }
-      if (regKey && (regularKeyCounts.get(regKey) >= 2 || needsLocalObjTlas)) {
-        if (!countedBlasKeys.has(regKey)) { countedBlasKeys.add(regKey); uniqueBlasTris += meshTris; }
-        totalTlasInstances += 1; effectiveTlasTris += meshTris;
-        nodeRoutes.set(node, { mode: 'tlas-reg', bKey: regKey, singleMat: visGroups.length === 1, visGroups });
-        continue;
-      }
-      totalTris += meshTris;
-      nodeRoutes.set(node, { mode: 'world' });
-    }
-    if (totalTris + uniqueBlasTris > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} unique triangles.`);
-    if (totalTlasInstances > maxInstances) throw new Error(`Scene exceeds ${maxInstances.toLocaleString()} TLAS instances.`);
-  } else {
-    walkVisibleRenderNodes(scene, (node) => {
-      if (!node.isMesh) return;
-      const geo = node.geometry;
-      if (!geo?.attributes?.position) return;
-      if (geo.attributes.uv1) hasAnyUv1 = true;
-      const matSrc = unwrapMeshMaterial(node);
-      const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
-      const groups = resolveEffectiveGroups(geo, matSrc);
-      const mult = node.isInstancedMesh ? Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0)) : 1;
-      if (mult <= 0) return;
-      for (const g of groups) {
-        const mat = mats[g.materialIndex] || mats[0];
-        if (!mat || mat.visible === false) continue;
-        if (mat.vertexColors && geo.attributes.color) hasAnyVcol = true;
-        const count = Math.floor(g.count / 3);
-        if (count > 0) totalTris += count * mult;
-      }
-      if (totalTris > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} triangles.`);
-    });
-  }
+  const { reg, nodeRoutes, totalTris, totalTlasInstances, uniqueBlasTris, effectiveTlasTris, hasAnyUv1, hasAnyVcol } =
+    planScenePack(scene, camera, supportTlas, maxTriangles, maxInstances, true);
 
   const posOut = new Float32Array(totalTris * 9);
   const nrmOut = new Float32Array(totalTris * 9);
@@ -1674,15 +1623,8 @@ export function packSceneForRust(opts) {
   let tlasCursor = 0;
   const lights = [];
   const lightStableIds = [];
-  const v = new THREE.Vector3(), v2 = new THREE.Vector3(), nm = new THREE.Matrix3();
   const quat = new THREE.Quaternion(), scl = new THREE.Vector3(), wpos = new THREE.Vector3();
   const instMat = new THREE.Matrix4(), instWorld = new THREE.Matrix4(), instCol = new THREE.Color();
-
-  const packVcol = (r, g, b) =>
-    (Math.max(0, Math.min(255, Math.round(r * 255))) |
-      (Math.max(0, Math.min(255, Math.round(g * 255))) << 8) |
-      (Math.max(0, Math.min(255, Math.round(b * 255))) << 16) |
-      0xFF000000) >>> 0;
 
   const extractLocal = (geo, visGroups) => {
     const pos = geo.attributes.position, norm = geo.attributes.normal;
@@ -1734,84 +1676,8 @@ export function packSceneForRust(opts) {
     return { triCount: total, pos: pO, nrm: nO, uvs: uO, uv1s: u1O, vcols: vcO, matIds: mO };
   };
 
-  const collectActiveMorphs = (node, geo, wantNrm) => {
-    const inf = node.morphTargetInfluences;
-    const mp = geo.morphAttributes?.position;
-    const mn = wantNrm ? geo.morphAttributes?.normal : null;
-    if (!inf?.length) return { pos: null, nrm: null, rel: false };
-    const posList = [], nrmList = [];
-    if (mp?.length) {
-      for (let m = 0; m < mp.length && m < inf.length; m++) if (inf[m]) posList.push([mp[m], inf[m]]);
-    }
-    if (mn?.length) {
-      for (let m = 0; m < mn.length && m < inf.length; m++) if (inf[m]) nrmList.push([mn[m], inf[m]]);
-    }
-    return {
-      pos: posList.length ? posList : null,
-      nrm: nrmList.length ? nrmList : null,
-      rel: Boolean(geo.morphTargetsRelative),
-    };
-  };
-
-  const applyMorphVec = (vec, vi, list, rel) => {
-    const bx = vec.x, by = vec.y, bz = vec.z;
-    for (let m = 0; m < list.length; m++) {
-      const [attr, w] = list[m];
-      if (rel) { vec.x += attr.getX(vi) * w; vec.y += attr.getY(vi) * w; vec.z += attr.getZ(vi) * w; }
-      else { vec.x += (attr.getX(vi) - bx) * w; vec.y += (attr.getY(vi) - by) * w; vec.z += (attr.getZ(vi) - bz) * w; }
-    }
-  };
-
-  const writeGroup = (node, geo, g, count, P, N, U, wm = null, U1 = null, VC = null) => {
-    const pos = geo.attributes.position, norm = geo.attributes.normal;
-    const uvAttr = geo.attributes.uv, uv1Attr = U1 ? (geo.attributes.uv1 || uvAttr) : null;
-    const colAttr = VC ? geo.attributes.color : null;
-    const mw = wm || node.matrixWorld;
-    const isSkinned = Boolean(node.isSkinnedMesh && node.skeleton && geo.attributes.skinIndex && geo.attributes.skinWeight && typeof node.applyBoneTransform === 'function');
-    const skinDetached = isSkinned ? prepareSkinnedMeshContext(node) : false;
-    const morphs = collectActiveMorphs(node, geo, Boolean(N && norm));
-    nm.getNormalMatrix(mw);
-    const flip = mw.determinant() < 0;
-    for (let t = 0; t < count; t++) {
-      const triFlip = isSkinned ? getTriSkinNegDet(node, geo, g.start + t * 3, skinDetached) : flip;
-      for (let k = 0; k < 3; k++) {
-        const srcK = triFlip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
-        const vi = geo.index ? geo.index.getX(g.start + t * 3 + srcK) : g.start + t * 3 + srcK;
-        v.fromBufferAttribute(pos, vi);
-        if (morphs.pos) applyMorphVec(v, vi, morphs.pos, morphs.rel);
-        if (isSkinned) {
-          const wmSkin = computeVertexWorldSkinMatrix(node, vi, _skinMat, skinDetached);
-          v.applyMatrix4(wmSkin);
-          if (N && norm) {
-            v2.fromBufferAttribute(norm, vi);
-            if (morphs.nrm) { applyMorphVec(v2, vi, morphs.nrm, morphs.rel); if (v2.lengthSq() > 1e-12) v2.normalize(); }
-            applyMatrix4Normal(wmSkin, v2);
-            if (v2.lengthSq() > 1e-12) v2.normalize();
-            const o = (t * 3 + k) * 3;
-            N[o] = v2.x; N[o + 1] = v2.y; N[o + 2] = v2.z;
-          }
-        } else {
-          if (N && norm) {
-            v2.fromBufferAttribute(norm, vi);
-            if (morphs.nrm) { applyMorphVec(v2, vi, morphs.nrm, morphs.rel); if (v2.lengthSq() > 1e-12) v2.normalize(); }
-            v2.applyMatrix3(nm);
-            if (v2.lengthSq() > 1e-12) v2.normalize();
-            const o = (t * 3 + k) * 3;
-            N[o] = v2.x; N[o + 1] = v2.y; N[o + 2] = v2.z;
-          }
-          v.applyMatrix4(mw);
-        }
-        const o = (t * 3 + k) * 3;
-        P[o] = v.x; P[o + 1] = v.y; P[o + 2] = v.z;
-        if (U && uvAttr) { const uo = (t * 3 + k) * 2; U[uo] = uvAttr.getX(vi); U[uo + 1] = uvAttr.getY(vi); }
-        if (U1 && uv1Attr) { const uo = (t * 3 + k) * 2; U1[uo] = uv1Attr.getX(vi); U1[uo + 1] = uv1Attr.getY(vi); }
-        if (VC && colAttr) {
-          const invC = getColorDenormScale(colAttr);
-          VC[t * 3 + k] = packVcol(colAttr.getX(vi) * invC, colAttr.getY(vi) * invC, colAttr.getZ(vi) * invC);
-        }
-      }
-    }
-  };
+  const writeWorldGroup = createWorldGroupWriter();
+  const output = { pos: posOut, nrm: nrmOut, uv: uvOut, uv1: uv1Out, packedColors: vcolOut };
 
   walkVisibleRenderNodes(scene, (node) => {
     if (node.isLight) { packLightNode(node, lights, wpos, quat, scl, lightStableIds); return; }
@@ -1820,9 +1686,6 @@ export function packSceneForRust(opts) {
     if (!geo?.attributes?.position) return;
     const matSrc = unwrapMeshMaterial(node);
     const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
-    const norm = geo.attributes.normal;
-    const uvAttr = geo.attributes.uv;
-    const uv1Attr = geo.attributes.uv1 || null;
     const groups = resolveEffectiveGroups(geo, matSrc);
     const route = nodeRoutes ? nodeRoutes.get(node) : null;
 
@@ -1861,7 +1724,7 @@ export function packSceneForRust(opts) {
       return;
     }
 
-    const instCount = node.isInstancedMesh ? Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0)) : 1;
+    const instCount = sceneInstanceCount(node);
     if (node.isInstancedMesh && instCount <= 0) return;
 
     for (let inst = 0; inst < instCount; inst++) {
@@ -1880,12 +1743,7 @@ export function packSceneForRust(opts) {
         if (count <= 0) continue;
         const mId = reg.registerMaterial(mat, tint);
         reg.recordWorldInv(mId, worldMatrix || node.matrixWorld);
-        const P = posOut.subarray(triCount * 9, (triCount + count) * 9);
-        const N = (norm && !mat.flatShading) ? nrmOut.subarray(triCount * 9, (triCount + count) * 9) : null;
-        const U = uvAttr ? uvOut.subarray(triCount * 6, (triCount + count) * 6) : null;
-        const U1 = uv1Out ? uv1Out.subarray(triCount * 6, (triCount + count) * 6) : null;
-        const VC = (vcolOut && mat.vertexColors && geo.attributes.color) ? vcolOut.subarray(triCount * 3, (triCount + count) * 3) : null;
-        writeGroup(node, geo, g, count, P, N, U, worldMatrix, U1, VC);
+        writeWorldGroup(node, geo, g, count, mat, worldMatrix || node.matrixWorld, output, triCount * 3);
         idOut.fill(mId, triCount, triCount + count);
         triCount += count;
       }
@@ -1893,8 +1751,7 @@ export function packSceneForRust(opts) {
   });
 
   const { mats, shaderProgs, matInvWorlds, textures } = reg.finalize();
-  const lightsOut = new Float32Array(lights.length * LIGHT_STRIDE);
-  for (let i = 0; i < lights.length; i++) lightsOut.set(lights[i], i * LIGHT_STRIDE);
+  const lightsOut = packLightRows(lights);
   const envCam = packEnvVolumeCamera({ scene, camera, width, height, transparent, shutter });
   const hasTlas = Boolean(blasList && tlasCursor > 0);
   const refitSig = computeRefitSignature(scene, { supportTlas: hasTlas });
@@ -1939,7 +1796,8 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
   const lights = [];
   const lightStableIds = [];
   let triCursor = 0, instCursor = 0, mismatch = false;
-  const v = new THREE.Vector3(), v2 = new THREE.Vector3(), nm = new THREE.Matrix3();
+  const writeWorldGroup = createWorldGroupWriter();
+  const output = { pos: posOut, nrm: nrmOut };
   const quat = new THREE.Quaternion(), scl = new THREE.Vector3(), wpos = new THREE.Vector3();
   const instMat = new THREE.Matrix4(), instWorld = new THREE.Matrix4();
   const tlasCounts = supportTlas ? collectRegularTlasCounts(scene) : null;
@@ -1957,7 +1815,7 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
 
     if (supportTlas) {
       if (node.isInstancedMesh) {
-        const ic = Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0));
+        const ic = sceneInstanceCount(node);
         let hasEmissive = false, meshTris = 0;
         for (const g of groups) {
           const m = mats[g.materialIndex] || mats[0];
@@ -1991,7 +1849,7 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
       }
     }
 
-    const instCount = node.isInstancedMesh ? Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0)) : 1;
+    const instCount = sceneInstanceCount(node);
     for (let inst = 0; inst < instCount; inst++) {
       let wm = null;
       if (node.isInstancedMesh) {
@@ -2005,76 +1863,7 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
         const count = Math.floor(g.count / 3);
         if (count <= 0) continue;
         if (triCursor + count > expectedTris) { mismatch = true; return; }
-        const mw = wm || node.matrixWorld;
-        nm.getNormalMatrix(mw);
-        const flip = mw.determinant() < 0;
-        const norm = geo.attributes.normal;
-        const isSkinned = Boolean(node.isSkinnedMesh && node.skeleton && geo.attributes.skinIndex && geo.attributes.skinWeight && typeof node.applyBoneTransform === 'function');
-        const skinDetached = isSkinned ? prepareSkinnedMeshContext(node) : false;
-        const inf = node.morphTargetInfluences;
-        const mp = geo.morphAttributes?.position;
-        const mn = (norm && !m.flatShading) ? geo.morphAttributes?.normal : null;
-        const morphRel = Boolean(geo.morphTargetsRelative);
-        const mPos = [];
-        const mNrm = [];
-        if (inf?.length) {
-          if (mp?.length) for (let mi = 0; mi < mp.length && mi < inf.length; mi++) if (inf[mi]) mPos.push([mp[mi], inf[mi]]);
-          if (mn?.length) for (let mi = 0; mi < mn.length && mi < inf.length; mi++) if (inf[mi]) mNrm.push([mn[mi], inf[mi]]);
-        }
-        for (let t = 0; t < count; t++) {
-          const triFlip = isSkinned ? getTriSkinNegDet(node, geo, g.start + t * 3, skinDetached) : flip;
-          for (let k = 0; k < 3; k++) {
-            const srcK = triFlip ? (k === 1 ? 2 : (k === 2 ? 1 : 0)) : k;
-            const vi = geo.index ? geo.index.getX(g.start + t * 3 + srcK) : g.start + t * 3 + srcK;
-            v.fromBufferAttribute(pos, vi);
-            if (mPos.length) {
-              const bx = v.x, by = v.y, bz = v.z;
-              for (let mi = 0; mi < mPos.length; mi++) {
-                const [attr, w] = mPos[mi];
-                if (morphRel) { v.x += attr.getX(vi) * w; v.y += attr.getY(vi) * w; v.z += attr.getZ(vi) * w; }
-                else { v.x += (attr.getX(vi) - bx) * w; v.y += (attr.getY(vi) - by) * w; v.z += (attr.getZ(vi) - bz) * w; }
-              }
-            }
-            const o = triCursor * 9 + (t * 3 + k) * 3;
-            if (isSkinned) {
-              const wmSkin = computeVertexWorldSkinMatrix(node, vi, _skinMat, skinDetached);
-              v.applyMatrix4(wmSkin);
-              if (norm && !m.flatShading) {
-                v2.fromBufferAttribute(norm, vi);
-                if (mNrm.length) {
-                  const bnx = v2.x, bny = v2.y, bnz = v2.z;
-                  for (let mi = 0; mi < mNrm.length; mi++) {
-                    const [attr, w] = mNrm[mi];
-                    if (morphRel) { v2.x += attr.getX(vi) * w; v2.y += attr.getY(vi) * w; v2.z += attr.getZ(vi) * w; }
-                    else { v2.x += (attr.getX(vi) - bnx) * w; v2.y += (attr.getY(vi) - bny) * w; v2.z += (attr.getZ(vi) - bnz) * w; }
-                  }
-                  if (v2.lengthSq() > 1e-12) v2.normalize();
-                }
-                applyMatrix4Normal(wmSkin, v2);
-                if (v2.lengthSq() > 1e-12) v2.normalize();
-                nrmOut[o] = v2.x; nrmOut[o + 1] = v2.y; nrmOut[o + 2] = v2.z;
-              }
-            } else {
-              if (norm && !m.flatShading) {
-                v2.fromBufferAttribute(norm, vi);
-                if (mNrm.length) {
-                  const bnx = v2.x, bny = v2.y, bnz = v2.z;
-                  for (let mi = 0; mi < mNrm.length; mi++) {
-                    const [attr, w] = mNrm[mi];
-                    if (morphRel) { v2.x += attr.getX(vi) * w; v2.y += attr.getY(vi) * w; v2.z += attr.getZ(vi) * w; }
-                    else { v2.x += (attr.getX(vi) - bnx) * w; v2.y += (attr.getY(vi) - bny) * w; v2.z += (attr.getZ(vi) - bnz) * w; }
-                  }
-                  if (v2.lengthSq() > 1e-12) v2.normalize();
-                }
-                v2.applyMatrix3(nm);
-                if (v2.lengthSq() > 1e-12) v2.normalize();
-                nrmOut[o] = v2.x; nrmOut[o + 1] = v2.y; nrmOut[o + 2] = v2.z;
-              }
-              v.applyMatrix4(mw);
-            }
-            posOut[o] = v.x; posOut[o + 1] = v.y; posOut[o + 2] = v.z;
-          }
-        }
+        writeWorldGroup(node, geo, g, count, m, wm || node.matrixWorld, output, triCursor * 3);
         triCursor += count;
       }
     }
@@ -2082,8 +1871,7 @@ export function packSceneGeometryForRefit({ scene, camera, width, height, prevPa
 
   if (mismatch || triCursor !== expectedTris || (supportTlas && instCursor !== expectedInstances)) return null;
 
-  const lightsOut = new Float32Array(lights.length * LIGHT_STRIDE);
-  for (let i = 0; i < lights.length; i++) lightsOut.set(lights[i], i * LIGHT_STRIDE);
+  const lightsOut = packLightRows(lights);
   const envCam = packEnvVolumeCamera({
     scene, camera, width, height, transparent, shutter,
     cachedEnv: prevPacked._rawEnv !== undefined ? prevPacked._rawEnv : null,

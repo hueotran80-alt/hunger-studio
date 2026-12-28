@@ -18,6 +18,7 @@
  *     - `/api/cloud/ai/chat`: BYOK zero-cost path + credit charge & refund on upstream failure
  */
 import assert from 'node:assert/strict';
+import { sepayHeaders, testCloudIntegrity } from './helpers/pre-ga-cloud.mjs';
 import worker, { __cloudflareWorkerInternals } from '../cloudflare/worker.js';
 import { __cloudBffInternals } from '../cloudflare/cloud-bff.js';
 import { StudioBridgeHub } from '../cloudflare/bridge-do.js';
@@ -455,25 +456,26 @@ await test('public assets stream from R2 (or fallback to signed URL) while priva
   });
 });
 
+await testCloudIntegrity(test, withMockFetch);
+
 await test('SePay webhook verifies HMAC-SHA256, checks bank account, and credits payment', async () => {
   const secret = 'sepay-test-secret';
   const env = { ...BASE_CLOUD_ENV, SEPAY_BANK: 'MB', SEPAY_ACCOUNT: '0123456789', SEPAY_WEBHOOK_SECRET: secret };
   const payload = JSON.stringify({
     id: 9001, transferType: 'in', accountNumber: '0123456789', transferAmount: 69000, content: 'Thanh toan WBSABCD1234',
   });
-  const sig = await __cloudBffInternals.hmacSha256Hex(secret, new TextEncoder().encode(payload));
+  const signed = sepayHeaders(secret, payload);
 
   // Bad signature -> 401
   const bad = await worker.fetch(new Request('https://hunger.example/api/cloud/webhook/sepay', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-SePay-Signature': '0000' }, body: payload,
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...signed, 'X-SePay-Signature': '0000' }, body: payload,
   }), env);
   assert.equal(bad.status, 401);
 
   // Wrong account -> ignored
   const wrongAcctPayload = JSON.stringify({ id: 9002, transferType: 'in', accountNumber: '9999999999', transferAmount: 69000, content: 'WBSABCD1234' });
-  const wrongSig = await __cloudBffInternals.hmacSha256Hex(secret, new TextEncoder().encode(wrongAcctPayload));
   const wrongAcct = await worker.fetch(new Request('https://hunger.example/api/cloud/webhook/sepay', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-SePay-Signature': `sha256=${wrongSig}` }, body: wrongAcctPayload,
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...sepayHeaders(secret, wrongAcctPayload) }, body: wrongAcctPayload,
   }), env);
   assert.equal(wrongAcct.status, 200);
   assert.equal((await wrongAcct.json()).ignored, 'account_mismatch');
@@ -486,7 +488,7 @@ await test('SePay webhook verifies HMAC-SHA256, checks bank account, and credits
     return new Response(JSON.stringify({ applied: true, reason: 'credited', credits: 400 }), { status: 200 });
   }, async () => {
     const ok = await worker.fetch(new Request('https://hunger.example/api/cloud/webhook/sepay', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-SePay-Signature': `sha256=${sig}` }, body: payload,
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...signed }, body: payload,
     }), env);
     assert.equal(ok.status, 200);
     const body = await ok.json();
@@ -500,7 +502,7 @@ await test('SePay webhook verifies HMAC-SHA256, checks bank account, and credits
 
 await test('LemonSqueezy webhook blocks test_mode (403) and handles order_refunded + order_created', async () => {
   const secret = 'lemon-secret-xyz';
-  const env = { ...BASE_CLOUD_ENV, LEMONSQUEEZY_SIGNING_SECRET: secret, LEMONSQUEEZY_VARIANT_STARTER: 'var-1' };
+  const env = { ...BASE_CLOUD_ENV, LEMONSQUEEZY_SIGNING_SECRET: secret, LEMONSQUEEZY_STORE_ID: 'store-1', LEMONSQUEEZY_VARIANT_STARTER: 'var-1' };
 
   async function sendLemon(obj) {
     const body = JSON.stringify(obj);
@@ -526,7 +528,7 @@ await test('LemonSqueezy webhook blocks test_mode (403) and handles order_refund
   }, async () => {
     const ref = await sendLemon({
       meta: { test_mode: false, event_name: 'order_refunded', custom_data: { payment_code: 'WBSREFU1234' } },
-      data: { id: 'ord-99', attributes: { status: 'refunded', refunded: true } },
+      data: { id: 'ord-99', attributes: { store_id: 'store-1', status: 'refunded', refunded: true } },
     });
     assert.equal(ref.status, 200);
     const j = await ref.json();
@@ -756,6 +758,7 @@ await test('Phase 2 Auth/Billing GA: /api/cloud/status exposes authProviders, ex
     LEMONSQUEEZY_SIGNING_SECRET: secret,
     LEMONSQUEEZY_API_KEY: 'ls-key',
     LEMONSQUEEZY_STORE_ID: 'store-1',
+    LEMONSQUEEZY_CURRENCY: 'VND',
     LEMONSQUEEZY_VARIANT_STARTER: 'var-1',
     SEPAY_BANK: 'MB',
     SEPAY_ACCOUNT: '0123456789',
@@ -809,7 +812,7 @@ await test('Phase 2 Auth/Billing GA: /api/cloud/status exposes authProviders, ex
   }, async () => {
     const body = JSON.stringify({
       meta: { test_mode: false, event_name: 'order_refunded' },
-      data: { id: 'ord-ext-only-77', attributes: { status: 'refunded', refunded: true } },
+      data: { id: 'ord-ext-only-77', attributes: { store_id: 'store-1', status: 'refunded', refunded: true } },
     });
     const sig = await __cloudBffInternals.hmacSha256Hex(secret, new TextEncoder().encode(body));
     const res = await worker.fetch(new Request('https://hunger.example/api/cloud/webhook/lemonsqueezy', {
@@ -1242,8 +1245,15 @@ await test('Track 0 P0 Security: /api/ai/chat auth gate, DO rate-limit, Login/Lo
 
     // 5d. Valid isolated staging binds staging resources cleanly without touching prod
     process.env.STAGING_R2_BUCKET = 'hunger-assets-staging';
+    const pricing = { LEMONSQUEEZY_CURRENCY: 'USD', LEMONSQUEEZY_MIN_STARTER: '349',
+      LEMONSQUEEZY_MIN_PRO: '899', LEMONSQUEEZY_MIN_STUDIO: '2499' };
+    Object.assign(process.env, pricing);
     const stgCfg = evalCfConfig({ mode: 'staging' });
     const prodCfg = evalCfConfig({ mode: 'production' });
+    for (const [key, value] of Object.entries(pricing)) {
+      assert.equal(stgCfg.worker.env[key]?.value, value, 'Missing pricing binding ' + key);
+      assert.equal(prodCfg.worker.env[key]?.value, value, 'Missing pricing binding ' + key);
+    }
     assert.equal(stgCfg.worker.name, 'hunger-studio-staging');
     assert.equal(stgCfg.worker.env.HUNGER_ASSETS.name, 'hunger-assets-staging');
     assert.equal(stgCfg.worker.env.SUPABASE_URL.value, 'https://staging-project-ref.supabase.co');

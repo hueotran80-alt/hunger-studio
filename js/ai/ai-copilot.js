@@ -3651,7 +3651,7 @@ export class AICopilot {
     const activeProvider = normalizeClientProvider(this.settings.provider, this.serverCapabilities);
     const activeModel = this._modelForProvider(activeProvider);
     if (!modelSupportsVision(activeProvider, activeModel, this._serverCustomModels)) return false;
-    if (!code || /studio\.tutor\.(?:guideSteps|command)/i.test(code)) return false;
+    if (!code) return false;
     const stripped = String(code).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '').trim();
     if (/^studio\.clearScene\s*\(\s*\)\s*;?$/i.test(stripped)) return false;
     if (Array.isArray(images) && images.length > 0) return true;
@@ -4663,14 +4663,10 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       cleanCode = cleanCode
         .replace(/(?:const|let|var)\s+scene\s*=\s*new\s+THREE\.Scene\([^)]*\);?/g, '/* using active viewport scene */')
         .replace(/(?:const|let|var)\s+camera\s*=\s*new\s+THREE\.(?:Perspective|Orthographic)Camera\([^)]*\);?/g, '/* using active viewport camera */')
-        .replace(/(?:const|let|var)\s+renderer\s*=\s*new\s+THREE\.WebGLRenderer\([^)]*\);?/g, '/* using active viewport renderer */')
-        .replace(/(?:window\.)?engine\.camera\.position\.(?:set|copy|lerp|add)[^;]*;?/g, '/* [camera guard] preserve user camera */')
-        .replace(/(?:window\.)?engine\.controls\.target\.(?:set|copy)[^;]*;?/g, '/* [camera guard] */')
-        .replace(/(?:window\.)?engine\.controls\.enabled\s*=\s*(?:true|false)\s*;?/g, '/* [camera guard] */')
-        .replace(/(?:window\.)?camera\.position\.(?:set|copy|lerp|add)[^;]*;?/g, '/* [camera guard] preserve user camera */')
-        .replace(/camera\.lookAt\([^)]*\)\s*;?/g, '/* [camera guard] */')
-        .replace(/withTurntable:\s*true/g, 'withTurntable: false /* [camera guard] disable auto-turntable */');
+        .replace(/(?:const|let|var)\s+renderer\s*=\s*new\s+THREE\.WebGLRenderer\([^)]*\);?/g, '/* using active viewport renderer */');
 
+      // Viewport writes stay on isolated Worker mirrors. Editing arbitrary JS here
+      // used to truncate nested calls, literals and the following scene edits.
       const guardVerdict = scanGeneratedCode(cleanCode);
       if (!guardVerdict.ok) {
         const reason = describeViolations(guardVerdict.violations);
@@ -4734,9 +4730,9 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
       }
 
       const newCreatedObjects = result.newObjects || [];
-      const isTutorOrInteractiveMode = /studio\.tutor\.(?:guideSteps|command)|window\.editMode\b/.test(cleanCode)
+      const isInteractiveMode = /window\.editMode\b/.test(cleanCode)
         || Boolean(win?.editMode?.isActive || win?.sculptMode?.isActive);
-      if (!skipHumanAnimation && this.settings.humanConstructionMode !== false && newCreatedObjects.length > 0 && !isTutorOrInteractiveMode) {
+      if (!skipHumanAnimation && this.settings.humanConstructionMode !== false && newCreatedObjects.length > 0 && !isInteractiveMode) {
         await this._playHumanConstructionSequence(newCreatedObjects, sm, scene, turn);
         if (turn && !turn.isActive()) {
           try { result.stop?.(); } catch (_) {}
@@ -5399,30 +5395,17 @@ ${skillsSection}
     }
   }
 
-  _callGeminiAPI(userPrompt, images = [], streamHooks = null) {
-    return this._callProxyAPI('gemini', userPrompt, images, streamHooks);
-  }
-
-  _callOpenAIAPI(userPrompt, images = [], streamHooks = null) {
-    return this._callProxyAPI('openai', userPrompt, images, streamHooks);
-  }
-
-  _extractExplanationAndCode(rawText) {
-    return this._parseLLMResponse(rawText);
-  }
-
   _parseLLMResponse(rawText) {
     const cleaned = stripThinkingTags(rawText);
-    const codeMatch = cleaned.match(/```(?:javascript|js)?([\s\S]*?)```/i);
-    let code = null;
-    let explanation = cleaned;
-
-    if (codeMatch) {
-      code = codeMatch[1].trim();
-      explanation = cleaned.replace(codeMatch[0], '').trim();
+    // One complete JavaScript (or unlabelled) block per turn. Leave foreign
+    // languages, examples with multiple fences and incomplete blocks for display.
+    const parts = cleaned.split('```');
+    if (parts.length !== 3 || !/(?:^|\n)[ \t]*$/.test(parts[0]) || !/^[ \t]*(?:\r?\n|$)/.test(parts[2])) {
+      return { explanation: cleaned, code: null };
     }
-
-    return { explanation, code };
+    const match = parts[1].match(/^(?:javascript|js)?[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?[ \t]*$/i);
+    if (!match) return { explanation: cleaned, code: null };
+    return { explanation: (parts[0] + parts[2]).trim(), code: match[1]?.trim() || null };
   }
 }
 

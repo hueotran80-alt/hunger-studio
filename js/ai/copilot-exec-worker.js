@@ -1190,7 +1190,9 @@ function stopAnimationTimer() {
 }
 
 const cameraMirror = new THREE.PerspectiveCamera(50, 1, 0.1, 2000);
-const controlsMirror = Object.freeze({ target: new THREE.Vector3(), enabled: true, update() {} });
+// Script camera controls are local to this Worker. A write to a frozen
+// 'enabled' property used to abort unrelated modeling commands in strict mode.
+const controlsMirror = Object.seal({ target: new THREE.Vector3(), enabled: true, update() {} });
 const rendererFacade = Object.freeze({
   domElement: null,
   shadowMap: { enabled: true, type: 0 },
@@ -1371,7 +1373,8 @@ self.onmessage = async (event) => {
     logEntries.length = 0;
     cameraMirror.position.fromArray(message.camera?.position || [6, 4, 8]);
     cameraMirror.quaternion.fromArray(message.camera?.quaternion || [0, 0, 0, 1]);
-    if (message.camera?.target) controlsMirror.target.fromArray(message.camera.target);
+    controlsMirror.enabled = true;
+    controlsMirror.target.fromArray(message.camera?.target || [0, 0, 0]);
     for (const key of ['zoom', 'fov', 'aspect', 'near', 'far']) {
       if (Number.isFinite(message.camera?.[key])) cameraMirror[key] = message.camera[key];
     }

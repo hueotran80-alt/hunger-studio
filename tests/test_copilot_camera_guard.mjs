@@ -3,7 +3,7 @@
  *   node --import ./tests/three-resolve-hooks.mjs tests/test_copilot_camera_guard.mjs
  *
  * Kiểm chứng:
- * 1. executeGeneratedCode sanitizer vô hiệu hoá code AI tự dịch chuyển camera
+ * 1. executeGeneratedCode cách ly lệnh chỉnh camera khỏi góc nhìn của
  *    người dùng / bật turntable.
  * 2. studio.animate() đăng ký vào engine render loop khi engine đang chạy
  *    (không còn RAF riêng bị đè nhịp).
@@ -11,66 +11,102 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
-// ---- 1. CAMERA GUARD SANITIZER ----
-// Trích نفس các quy tắc replace trong js/ai/ai-copilot.js để test hành vi.
-function sanitize(code) {
-  let cleanCode = code.trim();
-  cleanCode = cleanCode
-    .replace(/(?:window\.)?engine\.camera\.position\.(?:set|copy|lerp|add)[^;]*;?/g, '/* [camera guard] preserve user camera */')
-    .replace(/(?:window\.)?engine\.controls\.target\.(?:set|copy)[^;]*;?/g, '/* [camera guard] */')
-    .replace(/(?:window\.)?engine\.controls\.enabled\s*=\s*(?:true|false)\s*;?/g, '/* [camera guard] */')
-    .replace(/(?:window\.)?camera\.position\.(?:set|copy|lerp|add)[^;]*;?/g, '/* [camera guard] preserve user camera */')
-    .replace(/camera\.lookAt\([^)]*\)\s*;?/g, '/* [camera guard] */')
-    .replace(/withTurntable:\s*true/g, 'withTurntable: false /* [camera guard] disable auto-turntable */');
-  return cleanCode;
-}
+import { AICopilot } from '../js/ai/ai-copilot.js';
+import { runWorker } from './helpers/copilot-worker.mjs';
+import { withDomStubs } from './track4/test_helpers.mjs';
+import { createRealSceneHostWithAgent, withMockWorkerAndCsp } from './track4/probes_track431d_runtime.mjs';
 
 const failures = [];
 async function test(name, fn) {
   try {
     await fn();
-    console.log(`ok   ${name}`);
+    console.log('ok   ' + name);
   } catch (err) {
     failures.push(name);
-    console.error(`✗ ${name}\n  ${err.message}`);
+    console.error('FAIL ' + name + '\n  ' + err.message);
   }
 }
 
-await test('sanitizer chặn engine.camera.position.set(...) của AI', async () => {
-  const out = sanitize(`
-    studio.addCube({ x: 0, y: 1 });
-    window.engine.camera.position.set(10, 20, 30);
-    engine.camera.position.set(-5, 2, 8);
-    camera.position.copy(new THREE.Vector3(1,2,3));
-  `);
-  assert.ok(!/\.position\.set\(/.test(out), 'vẫn còn position.set: ' + out);
-  assert.ok(out.includes('[camera guard]'));
-  assert.ok(out.includes('studio.addCube'), 'không được xoá code hợp lệ');
+await test('Only a complete JS block is parsed as executable code', () => {
+  const parse = raw => AICopilot.prototype._parseLLMResponse(raw);
+  const fence = String.fromCharCode(96).repeat(3);
+  const block = (lang, body) => fence + lang + '\n' + body + '\n' + fence;
+  const script = 'studio.addCube({name:"Box"});';
+  const json = block('json', '{"tool":"scene.tree","args":[]}');
+  for (const lang of ['js','javascript','JavaScript','']) {
+    assert.deepEqual(parse('Done\n' + block(lang,script)), { explanation: 'Done', code: script });
+    assert.deepEqual(parse(block(lang,'')), { explanation: '', code: null }, 'AGT11_EMPTY');
+    assert.deepEqual(parse(fence+lang+'\n'+fence), { explanation: '', code: null }, 'AGT11_EMPTY');
+  }
+  for (const raw of [json,block('python',script),block('jsonc',script),
+    fence+'js\n'+script, block('js',script)+'\n'+block('js','studio.clearScene();')]) {
+    assert.deepEqual(parse(raw), { explanation: raw, code: null }, 'AGT11_FENCE');
+  }
 });
 
-await test('sanitizer chặn controls.target/enabled và camera.lookAt', async () => {
-  const out = sanitize(`
-    window.engine.controls.target.set(0, 1, 0);
-    engine.controls.enabled = false;
-    camera.lookAt(0, 1, 0);
-  `);
-  assert.ok(!/controls\.target\.set/.test(out));
-  assert.ok(!/controls\.enabled\s*=/.test(out));
-  assert.ok(!/lookAt\(/.test(out));
+await test('Pinned CAD and camera guidance both reach the actual bounded prompt', () => {
+  const cp = new AICopilot({ studio: {} });
+  cp.setPinnedSkills(['camera-lighting', 'cad-modeling']);
+  const prompt = cp._buildOpenAIMessages('Thiết kế sản phẩm cơ khí và chiếu sáng studio')[0].content;
+  assert.ok(cp.lastSkillReport.usedChars <= 3400);
+  for (const id of ['camera-lighting', 'cad-modeling']) {
+    const card = cp.getSkills().find(s => s.id === id);
+    assert.ok(cp.lastSkillReport.includedIds.includes(id) && prompt.includes(card.summary), id);
+  }
+  assert.match(prompt, /NEVER move the user/);
+  assert.match(prompt, /ANIMATION HONESTY RULES/);
+  assert.ok(prompt.length < 23500, 'AGT11_PROMPT_SIZE');
+  console.log('System prompt characters', prompt.length);
 });
 
-await test('sanitizer tắt withTurntable:true mưu pic', async () => {
-  const out = sanitize('studio.setupProStudio({ withTurntable: true });');
-  assert.ok(!/withTurntable:\s*true(?!\/\*)/.test(out.replace(/\/\*[^]*?\*\//g, '')));
-  assert.ok(out.includes('withTurntable: false'));
-});
-
-await test('system prompt chứa luật camera + animation cho Copilot', async () => {
-  const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../js/ai/ai-copilot.js', import.meta.url), 'utf8');
-  assert.ok(src.includes('CRITICAL CAMERA RULES'), 'thiếu mục CAMERA RULES');
-  assert.ok(src.includes('ANIMATION HONESTY RULES'), 'thiếu mục ANIMATION HONESTY');
-  assert.ok(src.includes('NEVER move the user'), 'thiếu luật không đụng camera người dùng');
+await test('Scene edits survive camera calls and only the Worker camera moves', async () => {
+  const { engine, studio, sm, scene, cleanup } = await createRealSceneHostWithAgent({ withCube: false });
+  const cp = new AICopilot({ studio });
+  cp._addBotMessage = () => {};
+  const before = [6, 4, 8];
+  engine.camera.position.fromArray(before);
+  engine.controls.enabled = true;
+  let commands;
+  const script = [
+    'window.engine.camera.position.set(10, 20, 30)',
+    'studio.addCube({name:"KeepCube"});',
+    'engine.controls.target.set(7,8,9); engine.controls.enabled = false;',
+    'camera.lookAt(new THREE.Vector3(0,1,0));',
+    'studio.addCube({ name: "camera.position.set(4,5,6)" });',
+    'studio.setupProStudio({ withTurntable: true });',
+  ].join('\n');
+  const keys = ['sceneManager','studio','engine','camera','scene','THREE'];
+  const prev = keys.map(k => Object.getOwnPropertyDescriptor(globalThis, k));
+  try {
+    await withDomStubs(async () => {
+      Object.assign(globalThis, { sceneManager: sm, scene, camera: engine.camera, engine, studio, THREE });
+      await withMockWorkerAndCsp({
+        async onWorkerExecute(port, msg) {
+          try {
+            const result = await runWorker(msg.code, msg);
+            commands = result.commands;
+            port.onmessage({ data: result });
+          } catch (err) {
+            port.onmessage({ data: { kind: 'error', error: { message: err.message, code: err.code } } });
+          }
+        },
+      }, async () => {
+        assert.equal(await cp.executeGeneratedCode(script, { skipHumanAnimation: true }), true,
+          'AGT11_SCENE ' + cp._lastExecutionError?.message);
+      });
+      assert.ok(sm.rootContainer.getObjectByName('KeepCube'), 'AGT11_FOLLOWING_EDIT');
+      assert.ok(sm.rootContainer.getObjectByName('camera.position.set(4,5,6)'), 'AGT11_LITERAL');
+      assert.deepEqual(engine.camera.position.toArray(), before);
+      assert.deepEqual(engine.camera.quaternion.toArray(), [0, 0, 0, 1]);
+      assert.deepEqual(engine.controls.target.toArray(), [0, 0, 0]);
+      assert.equal(engine.controls.enabled, true);
+      assert.equal(commands.find(c => c.method === 'studio.setupProStudio')?.args?.[0]?.withTurntable, false);
+    });
+  } finally {
+    cp._copilotRuntime?.stop();
+    cleanup();
+    keys.forEach((k, i) => { if (prev[i]) Object.defineProperty(globalThis, k, prev[i]); else delete globalThis[k]; });
+  }
 });
 
 // ---- 2. ANIMATE ENGINE BRIDGE ----
