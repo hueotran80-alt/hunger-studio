@@ -180,7 +180,7 @@ Sau khi cập nhật `server.py`, hãy khởi động lại tiến trình server
 
 ### Cloud (tuỳ chọn)
 
-`server.py` phục vụ editor, mocap trong trình duyệt và chia sẻ tự chứa. Cloud, đăng nhập và thanh toán chỉ chạy trên Cloudflare Edge. Xem [Worker](cloudflare/worker.js) và [schema Supabase](cloudflare/supabase_schema.sql).
+`server.py` phục vụ editor, mocap trong trình duyệt và chia sẻ tự chứa. Cloud, đăng nhập và thanh toán chỉ chạy trên Cloudflare Edge. Xem [Worker](cloudflare/worker.js) và [schema Supabase](cloudflare/supabase_schema.sql). Xem [hướng dẫn nâng cấp thanh toán và xoá tài khoản](cloudflare/PRE_GA.md) trước khi nâng cấp cơ sở dữ liệu cũ.
 
 ### Chạy trong LAN
 

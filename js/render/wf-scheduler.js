@@ -100,7 +100,7 @@ export class WavefrontScheduler {
     this.totalTiles = init.totalTiles;
 
     this.emaMsPerSample = null;
-    this.emaMsPerTile = null;
+
     this.submits = 0;
     this.totalMs = 0;
     this.maxMeasuredMs = 0;
@@ -115,15 +115,6 @@ export class WavefrontScheduler {
       return Math.max(1, Math.min(rem, this.maxSamplesPerChunk, this.samplesPerBatch, fit));
     }
     return Math.max(1, Math.min(rem, this.maxSamplesPerChunk, this.samplesPerBatch));
-  }
-
-  nextTileBatchCount(tilesRemaining) {
-    const rem = Math.max(1, tilesRemaining | 0);
-    if (this.emaMsPerTile && this.emaMsPerTile > 0) {
-      const fit = Math.max(1, Math.floor(this.targetSubmitMs / this.emaMsPerTile));
-      return Math.max(1, Math.min(rem, this.tilesPerSubmit, fit));
-    }
-    return Math.max(1, Math.min(rem, this.tilesPerSubmit));
   }
 
   recordSampleBatch(sampleCount, elapsedMs) {
@@ -146,8 +137,6 @@ export class WavefrontScheduler {
     const count = Math.max(1, tileCount | 0);
     const dt = Math.max(0, Number(elapsedMs) || 0);
     this._recordCommon(dt);
-    const perTile = dt / count;
-    this.emaMsPerTile = this.emaMsPerTile == null ? perTile : (this.emaMsPerTile * 0.6 + perTile * 0.4);
     this.tilesPerSubmit = computeNextBatchSize({
       prevBatch: count,
       elapsedMs: dt,

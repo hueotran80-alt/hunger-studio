@@ -251,8 +251,10 @@ export function createTrack431cBridgedSseProbes(deps = {}) {
                 const turnsBeforeMax = structuredClone(copilot.conversationContext.turns);
                 const requestsBeforeMax = srv.requests.length;
                 const r3 = await copilot.sendPrompt('Lặp vô hạn');
-                assert.equal(r3.ok, false, 'E_MAX_STEPS must NOT return ok=true fake success');
+                // Check the cause first. A JSON tool reply is display-only, so bypassing
+                // the step bound now produces a false success instead of a JS syntax error.
                 assert.equal(r3.errorCode, 'E_MAX_STEPS', 'Tool loop must report E_MAX_STEPS before parsing or executing the last call');
+                assert.equal(r3.ok, false, 'E_MAX_STEPS must NOT return ok=true fake success');
                 assert.equal(srv.requests.length - requestsBeforeMax, 2, 'Exactly two model steps, no repair');
                 assert.deepEqual(log.slice(beforeBad).map(x => x.tool), ['scene.tree', 'scene.tree']);
                 assert.deepEqual(copilot.conversationContext.turns, turnsBeforeMax, 'E_MAX_STEPS must not commit fake assistant turn');

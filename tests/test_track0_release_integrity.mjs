@@ -55,7 +55,6 @@ await test('1. CI & Deploy workflows preserve required jobs, wasm32 compile, Nod
 });
 
 await test('2. Clean-checkout reproducibility: zero author absolute paths and zero gitignored build inputs', () => {
-  const skipDirs = new Set(['.git', 'node_modules', 'dist', '.venv', '.cloudflare', 'target', '__pycache__', 'cloud_data', '.cloud-attachments', '.freebuff', '.qoder', '.vscode', 'exports', 'agent_assets', 'plugins']);
   const allowFiles = new Set([
     'AGENTS.md',
     'AUDIT.md',
@@ -64,18 +63,17 @@ await test('2. Clean-checkout reproducibility: zero author absolute paths and ze
     'tests/test_track0_release_integrity.mjs',
   ]);
   const hits = [];
-  const walk = (dir, relBase = '') => {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) {
-        if (!skipDirs.has(ent.name)) walk(path.join(dir, ent.name), rel);
-      } else if (/\.(js|mjs|ts|py|sh|yml|yaml|md|json|toml|html|css)$/i.test(ent.name) && !allowFiles.has(rel)) {
-        const text = fs.readFileSync(path.join(dir, ent.name), 'utf8');
-        if (text.includes('/Users/trantuan')) hits.push(rel);
-      }
-    }
-  };
-  walk(ROOT);
+  // Check tracked files even inside ignored directories, plus new source
+  // before staging. Local evidence and machine settings are not build inputs.
+  const inputs = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    cwd: ROOT, encoding: 'utf8',
+  }).split('\0');
+  for (const rel of inputs) {
+    if (!/\.(js|mjs|cjs|ts|tsx|jsx|sql|py|sh|yml|yaml|md|json|toml|html|css)$/i.test(rel) || allowFiles.has(rel)) continue;
+    assert.notEqual(path.basename(rel), 'ai_config.json', 'Private settings must remain ignored');
+    if (fs.lstatSync(path.join(ROOT, rel), { throwIfNoEntry: false })?.isFile()
+        && read(rel).includes('/Users/trantuan')) hits.push(rel);
+  }
   assert.deepEqual(hits, [], `Hardcoded author path found in: ${hits.join(', ')}`);
 
   const criticalInputs = [

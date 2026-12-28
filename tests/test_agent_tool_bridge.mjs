@@ -14,6 +14,9 @@ import {
   loadToolDefinitions
 } from '../js/ai/agent-tool-bridge.js';
 
+await import('./three-resolve-hooks.mjs');
+const { AICopilot } = await import('../js/ai/ai-copilot.js');
+
 let passed = 0;
 let failed = 0;
 
@@ -99,13 +102,7 @@ function makeCopilot() {
       { role: 'system', content: 'BASE SYSTEM' },
       { role: 'user', content: prompt }
     ],
-    _parseLLMResponse: (text) => {
-      const match = text.match(/```(?:javascript|js)?([\s\S]*?)```/i);
-      return {
-        explanation: match ? text.replace(match[0], '').trim() : text.trim(),
-        code: match ? match[1].trim() : null
-      };
-    },
+    _parseLLMResponse: AICopilot.prototype._parseLLMResponse,
     _modelForProvider: () => 'fake-model'
   };
 }

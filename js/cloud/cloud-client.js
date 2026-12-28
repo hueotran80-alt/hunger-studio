@@ -666,8 +666,17 @@ export class CloudClient {
   me(opts = {}) { return this.api('/api/cloud/me', opts); }
   exportMyData(opts = {}) { return this.api('/api/cloud/me/export', opts); }
   async deleteMyAccount(confirm = 'DELETE') {
-    const res = await this.api('/api/cloud/me/delete', { method: 'POST', body: { confirm } });
-    this.logout({ remote: false });
+    let res;
+    try {
+      res = await this.api('/api/cloud/me/delete', { method: 'POST', body: { confirm } });
+    } catch (error) {
+      if (error.code === 'E_CLEANUP_PENDING') this.logout();
+      throw error;
+    }
+    if (res?.success !== true || res.deleted !== true) {
+      throw new CloudApiError('Account deletion not confirmed.', { outcomeUnknown: true });
+    }
+    this.logout();
     return res;
   }
   syncCookieSession() {

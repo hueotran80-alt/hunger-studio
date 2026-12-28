@@ -38,6 +38,9 @@ jobs:
           npm run check:docs
           npm run test:fast
 
+      - name: Verify billing migration and account deletion on isolated PostgreSQL
+        run: node tests/test_pre_ga_postgres.mjs
+
       - name: Build production & CDN dist/ + enforce commercial license policy
         run: |
           npm run build

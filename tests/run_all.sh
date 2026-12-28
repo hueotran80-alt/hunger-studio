@@ -693,6 +693,7 @@ echo
 echo "== 66a/68  Cloudflare Worker, Parametric CAD, GLB Optimizer, Budget, Skills & Hardening =="
 if command -v node >/dev/null 2>&1; then
   node tests/test_cloudflare_worker.mjs || status=1
+  node tests/test_pre_ga_mutations.mjs || status=1
   node tests/test_parametric_cad.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_glb_optimizer.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_phase2_cad_budget.mjs || status=1
@@ -700,6 +701,7 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_track46_skills_sync.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_track46_mutation_gate.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --probe=RED-09a || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --probe=RED-09b || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --probe=RED-09c || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/track4/red_probes.mjs --mode=verify --phase=4.6 || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_procedural_contract.mjs || status=1
@@ -734,6 +736,7 @@ if command -v node >/dev/null 2>&1; then
   node tests/test_track3_p0_gpu.mjs --offline || status=1
   node tests/test_track3_pbr.mjs --offline || status=1
   node tests/test_track3_abi_color.mjs --offline || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_scene_pack_parity.mjs || status=1
   node tests/test_track3_webgpu_tsl.mjs --offline || status=1
   node tests/test_track3_video_4k.mjs --offline || status=1
   node tests/test_track3_lifetime_scale.mjs --offline || status=1

@@ -9,7 +9,7 @@ import { handleCloudBff } from '../../cloudflare/cloud-bff.js';
 import { createAgent } from '../../js/agent/agent-api.js';
 import { SCENE_BUDGET_TIERS } from '../../js/core/scene-budget.js';
 import { defineProbe } from './probe_runner.mjs';
-import { ROOT, withDomStubs, makeSceneFixture, optionalImport, validateDomainEvals } from './test_helpers.mjs';
+import { ROOT, withDomStubs, makeSceneFixture, validateDomainEvals } from './test_helpers.mjs';
 
 export const AI_SKILLS_PROBES = [
   defineProbe({
@@ -41,19 +41,26 @@ export const AI_SKILLS_PROBES = [
     expectRed: false,
     expectedFailureMatch: /SSE streaming|stream: true|streamHooks/,
     run: () => withDomStubs(async () => {
-      const imp = await optionalImport('../../js/ai/agent-tool-bridge.js');
-      if (imp.missing) return;
+      const { installToolCalling } = await import('../../js/ai/agent-tool-bridge.js');
       const seenBodies = [];
+      const deltas = [];
       const copilot = { _callProxyAPI: async () => ({ explanation: 'ok', code: null }), _modelForProvider: () => 'gpt-4o-mini' };
       const fakeFetch = globalThis.fetch;
       globalThis.fetch = async (_u, init) => {
         seenBodies.push(JSON.parse(init.body));
-        return new Response(JSON.stringify({ choices: [{ message: { content: 'done' } }] }), { status: 200 });
+        const event = (content, finish_reason = null) =>
+          'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason }] }) + '\n\n';
+        return new Response(event('Đã ') + event('xong', 'stop') + 'data: [DONE]\n\n', {
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
       };
       try {
-        await imp.mod.installToolCalling(copilot, { agent: { docs: { all: () => ({ ok: true, data: [] }) } } });
-        await copilot._callProxyAPI('openai', 'hi', [], { onToken: () => {} });
+        await installToolCalling(copilot, { agent: { docs: { all: () => ({ ok: true, data: [] }) } } });
+        const result = await copilot._callProxyAPI('openai', 'hi', [], { onTextDelta: v => deltas.push(v) });
         assert.equal(seenBodies[0]?.stream, true, 'installToolCalling stripped SSE streamHooks / stream: true');
+        assert.equal(seenBodies.length, 1);
+        assert.equal(deltas.join(''), 'Đã xong', 'SSE streaming must reach the UI');
+        assert.equal(result.explanation, 'Đã xong');
       } finally {
         globalThis.fetch = fakeFetch;
       }

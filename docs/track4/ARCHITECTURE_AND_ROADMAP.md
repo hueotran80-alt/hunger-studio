@@ -134,10 +134,10 @@ Quyết định của chủ dự án + Codex Review điều chỉnh hướng `4.
 | `queueLive/Async('simulationManager.setConfig' / 'ensureInit')` | `copilot-exec-worker.js:1286-1287` | `physics.*` (incl. `stop()`, joints, bake) | `4.5C` | `LEGACY_IN_USE` |
 | `queueLiveAsync('studio.exportModel' / 'renderVideo' / 'recordDirectorWebM')` | `copilot-exec-worker.js:506,1024-1025` | `export.*`, `video.render` | `4.5D` | `LEGACY_IN_USE` |
 | `requestAsset` / `adoptAsset` (`placePrefab`, `loadGLTF`, `addImage`, `createRealisticHuman`, `loadHumanWithAnimation`, `createHumanoidArmature`, `createRiggedMannequin`) & `listPrefabs`/`searchPrefabs` | `copilot-exec-worker.js:140-198,994-1017,1085-1086` | `asset.import`, `prefab.*`, `character.*` | `4.5C`–`4.5D` | `LEGACY_IN_USE` |
-| `queueLive/Async('studio.tutor.*')` + nhánh `window.stemTutor` | `copilot-exec-worker.js:1042,1290-1301`, `ai-copilot.js:2518-2865` | Xóa nhánh STEM chết (giữ `voice-wake-router.js`) | `4.3.4` | `ORPHAN_CANDIDATE` |
-| `AgentToolBridge` (`installToolCalling`, `toolCallingProxy`) | `js/app.js`, `js/ai/agent-tool-bridge.js` | Native structured tool calling + Agent Orchestrator | `4.3.3` → `4.3.4` | `LEGACY_IN_USE` |
-| `copilot-runtime.js`, `copilot-exec-worker.js`, `copilot-guard.js:createSandboxScope` | `ai-copilot.js` | Structured tools + `agent-exec-worker.js` | `4.3.4` → `4.5D` | `LEGACY_IN_USE` |
-| `copilot-skills.js` | `ai-copilot.js` | Progressive domain skills đồng bộ `CommandRegistry` | `4.6` → `4.7` | `LEGACY_IN_USE` |
+| `queueLive/Async('studio.tutor.*')` và `window.stemTutor` | Không còn đường gọi, đã bỏ cả điều kiện nhận diện tutor trong Copilot | Giữ `voice-wake-router.js` | 4.3.4, kiểm lại 28/12/2026 | `RETIRED` |
+| `AgentToolBridge` (`installToolCalling`, `toolCallingProxy`) | `js/app.js` → `agent-orchestrator.js` → `agent-tool-bridge.js` | Registry thực thi lệnh, Bridge chuyển tiếp SSE và lọc JSON công cụ. Chặn Cloud ở Local Only. | AUD-AGT-08, 28/12/2026 | `LEGACY_IN_USE` |
+| `copilot-runtime.js`, `copilot-exec-worker.js`, `copilot-guard.js:scanGeneratedCode` | `ai-copilot.js` | Worker cách ly camera. Đã gỡ `createSandboxScope`. | AUD-AGT-11, 28/12/2026 | `LEGACY_IN_USE` |
+| `copilot-skills.js` | `ai-copilot.js` | Chọn thẻ theo ngữ cảnh, giới hạn độ dài và báo cáo thẻ được đưa vào câu lệnh | 4.6–4.7, kiểm lại 28/12/2026 | `LEGACY_IN_USE` |
 | `studio_generate_3d` | `core.json`, `studio_mcp.py`, `mcp-endpoint.js`, `studio-bridge.js` | Giữ `E_DISABLED` theo quyết định của chủ dự án | `4.11` tạm hoãn | `DEFERRED` |
 | `_callMotapisAPI`, `get_motapis_keys`, `FREE_TIER_MODELS`, `MOTAPIS_*` | `0` caller production (đã gỡ khỏi `ai-copilot.js`, `server.py`, `cloud-bff.js`, `cloudflare.config.ts`) | `js/ai/ai-provider-catalog.json` + `js/ai/provider-config.js` | `4.3.1A2` | `RETIRED_IN_4.3.1A2` |
 

@@ -125,6 +125,35 @@ try {
     if(cloud._els.deleteAccount.textContent!=='Xóa tài khoản') throw Error('stale deletion prompt');
     await cloud._deleteAccount();
     if(deletes!==0) throw Error('stale deletion confirmation');
+    let signedIn = true, finishPoll;
+    cloud.app.cloud = {
+      isSignedIn: () => signedIn,
+      getPayment: () => new Promise(resolve => { finishPoll = resolve; }),
+      deleteMyAccount: async () => {
+        const code = ++deletes === 1 ? 'E_AUTH_DELETE' : 'E_CLEANUP_PENDING';
+        signedIn = code === 'E_AUTH_DELETE';
+        throw Object.assign(new Error(code), { code });
+      },
+    };
+    cloud.me = { user: { email: 'old-owner@example.invalid' } };
+    cloud._showSignedIn();
+    cloud._renderAccount();
+    cloud.pendingPaymentCode = 'old-owner-order';
+    const poll = cloud._pollPayment(cloud.pendingPaymentCode);
+    for(const key of ['projects','payment','payments','ledger']) cloud._els[key].textContent = 'old-owner';
+    cloud._els.projectName.value = 'old-owner';
+    await cloud._run(() => cloud._deleteAccount());
+    if (cloud._els.account.hidden || !cloud.me || cloud._els.status.textContent !== 'E_AUTH_DELETE')
+      throw Error('Premature logout on Auth failure');
+    await cloud._deleteAccount();
+    await cloud._run(() => cloud._deleteAccount());
+    if (deletes !== 2 || !cloud._els.account.hidden || cloud.me ||
+        cloud.overlay.textContent.includes('old-owner') || cloud._els.projectName.value)
+      throw Error('SEC10_PRIVATE_DOM');
+    finishPoll({ payment: { status: 'expired' } });
+    await poll;
+    if (cloud._els.status.textContent !== 'E_CLEANUP_PENDING' || !cloud._els.status.classList.contains('err'))
+      throw Error('SEC10_STALE_POLL');
     cloud.destroy();share.destroy();
     return ret;
   })()`);

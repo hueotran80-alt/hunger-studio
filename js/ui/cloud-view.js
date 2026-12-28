@@ -2,6 +2,25 @@ import { applyTranslations, onLangChange, t } from '../core/i18n.js';
 import { iconSvg } from './icons.js';
 
 export const cloudViewMethods = {
+  _endAccountSession() {
+    this._stopPolling();
+    this.currentProjectId = this.pendingPaymentCode = '';
+    this.me = null;
+    this.projects = [];
+    this.ledger = [];
+    this.payments = [];
+    // Closing the account card alone leaves private data on the other tabs.
+    const els = this._els;
+    if (els) {
+      for (const key of ['accountEmail', 'accountProvider', 'accountCredits', 'accountUsage', 'warnings',
+        'projects', 'balance', 'payment', 'payments', 'ledger']) els[key].replaceChildren();
+      for (const key of ['projectName', 'devEmail', 'sbEmail', 'sbPassword', 'newPassword', 'newPasswordConfirm']) {
+        els[key].value = '';
+      }
+    }
+    this._showSignedOut();
+  },
+
   _resetDeleteState() {
     this._confirmDeleteKey = '';
     this._confirmDeleteAccount = false;
@@ -317,11 +336,7 @@ export const cloudViewMethods = {
     els.deleteAccount.addEventListener('click', () => this._run(() => this._deleteAccount()));
     els.logout.addEventListener('click', () => {
       this.client.logout({ remote: true });
-      this.client.clearCookieSession?.();
-      this.currentProjectId = '';
-      this._confirmDeleteAccount = false;
-      this._stopPolling();
-      this._showSignedOut();
+      this._endAccountSession();
       this._setStatus('Signed out.', 'ok');
     });
     els.save.addEventListener('click', () => this._run(() => this._saveProject(false)));

@@ -40,16 +40,6 @@ export const COPILOT_DENY_RULES = [
   { id: 'bridge.escape', label: 'thoát qua bridge nội bộ', re: /\b(?:studioBridge|bridgeHub|bridge_hub)\b/ }
 ];
 
-/** Tên global bị chặn trong Worker thực thi mã AI. */
-export const SANDBOX_DENIED_GLOBALS = Object.freeze([
-  'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'WebTransport', 'localStorage', 'sessionStorage',
-  'indexedDB', 'caches', 'cookieStore', 'navigator', 'location', 'history', 'globalThis', 'self', 'top',
-  'parent', 'opener', 'frames', 'Function', 'eval', 'require', 'module', 'process',
-  'Worker', 'SharedWorker', 'ServiceWorker', 'BroadcastChannel', 'MessageChannel', 'MessagePort',
-  'importScripts', 'postMessage', 'open', 'close', 'Reflect', 'Proxy', 'Blob', 'File', 'FileReader',
-  'SharedArrayBuffer', 'Atomics', 'showDirectoryPicker', 'showOpenFilePicker', 'showSaveFilePicker'
-]);
-
 /** Bỏ comment, giữ nguyên chuỗi (dùng cho luật `raw`). */
 export function stripComments(code) {
   return String(code || '')
