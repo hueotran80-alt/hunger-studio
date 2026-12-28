@@ -78,6 +78,8 @@ run_trackable() {
 }
 
 echo "== 1/68  Security + robustness (P0) + mocap parity =="
+echo "Checking billing migration and account deletion on isolated PostgreSQL"
+node tests/test_pre_ga_postgres.mjs || exit 1
 "$PY" -m unittest discover -s tests -p 'test_*.py' -v || status=1
 
 echo

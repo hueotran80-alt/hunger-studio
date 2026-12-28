@@ -237,6 +237,8 @@ bash tests/run_all.sh
 
 Chạy riêng `npm run test:fast`, `npm run test:browser` và `npm run test:dist` để khoanh vùng lỗi. Bộ kiểm tra chung đối chiếu các tệp `tests/test_*.mjs` với danh sách lệnh. Cần Chrome hoặc Chromium cho hai bước cuối. Xem kết quả mới nhất trong [AUDIT.md](AUDIT.md).
 
+Bộ `test:fast` kiểm tra [migration thanh toán và xoá tài khoản](cloudflare/PRE_GA.md) bằng PostgreSQL cục bộ. Cần có `pg_config`, `initdb`, `pg_ctl` và `psql`. Chạy bằng người dùng thường. Bài kiểm tra tạo cụm tạm qua Unix socket và tự dọn, không cần khởi động dịch vụ PostgreSQL hay cấp thông tin đăng nhập.
+
 **Các nhóm test trọng tâm chạy riêng:**
 
 ```bash
