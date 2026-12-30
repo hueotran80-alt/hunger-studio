@@ -4,8 +4,13 @@ import * as THREE from 'three';
 import { StudioExporter } from '../js/exporters/export-import.js';
 import { SceneManager } from '../js/core/scene-manager.js';
 import { createMaterialTransactionContext } from '../js/ui/inspector/material-transactions.js';
+import { prepareMapReplacement } from '../js/ui/inspector/material-maps.js';
+import { stampBrep, cadSourceOf } from '../js/core/cad-source.js';
 import { TimelineEngine } from '../js/animation/timeline-engine.js';
 import { clipOwner } from '../js/animation/clip-selection.js';
+import { studioExtrasPlugin } from '../js/core/gltf-extras.js';
+import { projectSceneState } from '../js/exporters/project-validation.js';
+import { computeGeometryTopology } from '../js/ui/viewport-stats.js';
 import { shareableImage } from '../js/exporters/share-images.js';
 import { deflateSync, crc32 } from 'node:zlib';
 import { withFileReaderStub } from './track4/test_helpers.mjs';
@@ -86,7 +91,127 @@ test('selected GLB documents stay flat on reimport without losing user groups or
   });
 });
 
+test('only a unique project reference can mark a child group as a glTF document', () => {
+  const root = new THREE.Group(), user = new THREE.Group(), mesh = new THREE.Mesh();
+  root.add(user, mesh);
+  user.userData._gltfDocument = true;
+  projectSceneState(root, {}, 6);
+  assert.equal(user.userData._gltfDocument, undefined);
+  for (const ids of [user.uuid, [mesh.uuid], [root.uuid], ['missing'], [user.uuid,user.uuid]]) {
+    assert.throws(() => projectSceneState(root, {studioGltfDocuments:ids}, 6), /glTF document/);
+  }
+});
+
 const colorFields = ['color', 'specularColor', 'sheenColor', 'emissive', 'attenuationColor'];
+test('imported document survives WBS between GLB deliveries, ordinary user groups survive too', async () => {
+  await withFileReaderStub(async () => {
+    let p = project();
+    const root = new THREE.Group(), model = new THREE.Group();
+    root.userData._gltfDocument = true;
+    model.name = 'AuxScene';
+    model.add(new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial()));
+    root.add(model);
+    p.sm.addObject(root,null,true,false);
+    for (let i=0;i<3;i++) {
+      const pkg = await p.exporter.exportProjectPackage({download:false});
+      const q = project();
+      await q.exporter.importProjectPackage(pkg.bytes);
+      const doc = q.sm.rootContainer.children[0];
+      assert.equal(doc.userData._gltfDocument,true);
+      assert.equal(doc.children[0].userData._gltfDocument,undefined);
+      const {buffer} = await q.exporter.exportGLTF(doc,{quiet:true,download:false,selectionSpace:'world'});
+      const data = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,20,new DataView(buffer).getUint32(12,true))));
+      assert.equal(data.nodes.length,2);
+      assert.equal(data.nodes[0].name,'AuxScene');
+      assert.doesNotMatch(JSON.stringify(data),/_gltfDocument|studioGltfDocuments/);
+      p=project();
+      const next=(await p.exporter.prepareGLTF(buffer)).root;
+      p.sm.addObject(next,null,true,false);
+    }
+  });
+});
+
+test('one glTF material stays linked across tangent variants unless shading requires a split', () => {
+  const parser={associations:new Map()};
+  const group=new THREE.Group(),m=new THREE.MeshStandardMaterial();
+  for(const [index,normal,vertexColors] of [[0,false,false],[0,false,false],[1,false,false],[0,false,true],[2,true,false],[2,true,false]]) {
+    const material=m.clone();
+    parser.associations.set(material,{materials:index});
+    material.vertexColors=vertexColors;
+    if(normal)material.normalMap=new THREE.Texture();
+    if(group.children.length%2)material.normalScale.y=-1;
+    group.add(new THREE.Mesh(new THREE.BoxGeometry(),material));
+  }
+  studioExtrasPlugin(parser).afterRoot({scenes:[group]});
+  const [a,b,c,d,e,f]=group.children.map(o=>o.material);
+  assert.equal(a,b);
+  assert.notEqual(a,c);
+  assert.notEqual(a,d);
+  assert.notEqual(e,f);
+});
+
+test('replacing an image keeps its actual origin, UV channel, transform and sampling', () => {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshPhysicalMaterial());
+  const mat = mesh.material;
+  const next = (slot) => {
+    const t = new THREE.Texture();
+    prepareMapReplacement(t,mesh,mat,slot,2,3);
+    return t;
+  };
+  assert.equal(next('diffuse').flipY,true);
+  const root = new THREE.Group();
+  root.userData._gltfDocument = true;
+  root.add(mesh);
+  assert.equal(next('diffuse').flipY,false);
+  const base = mat.map = new THREE.Texture();
+  base.channel = 1;
+  base.flipY = false;
+  base.wrapS = THREE.MirroredRepeatWrapping;
+  base.repeat.set(3,2);
+  base.offset.set(.2,.3);
+  base.rotation = .4;
+  base.matrixAutoUpdate = false;
+  base.matrix.set(3,.1,.01, .45,4,.2, 0,0,1);
+  const replacement = next('diffuse');
+  assert.equal(replacement.flipY,false);
+  assert.equal(replacement.channel,1);
+  assert.equal(replacement.wrapS,base.wrapS);
+  assert.deepEqual(replacement.repeat.toArray(),[3,2]);
+  assert.notEqual(replacement.matrix,base.matrix);
+  assert.equal(replacement.matrixAutoUpdate,false);
+  assert.ok(replacement.matrix.equals(base.matrix));
+  assert.equal(replacement.colorSpace,THREE.SRGBColorSpace);
+  assert.equal(next('normal').channel,0);
+  assert.equal(next('normal').flipY,false);
+  mat.normalMap = new THREE.Texture();
+  assert.equal(next('normal').flipY,true);
+  assert.equal(next('normal').colorSpace,THREE.NoColorSpace);
+});
+
+test('WBS keeps editable modifier CAD input distinct from its evaluated geometry', async () => {
+  const p=project(), q=project();
+  const mesh=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  const base=new THREE.BoxGeometry(.018,.033,.04);
+  base.userData.occtBrep='opaque original';
+  stampBrep(base);
+  mesh.userData.baseGeometry=base;
+  mesh.userData.modifierStack=[{type:'bevel',enabled:true,params:{cadSolid:true,width:.0005,segments:2}}];
+  p.sm.addObject(mesh,null,true,false);
+  await q.exporter.importProjectPackage((await p.exporter.exportProjectPackage({download:false})).bytes);
+  const loaded=q.sm.rootContainer.children[0];
+  assert.equal(loaded.geometry.userData.occtBrep,undefined);
+  assert.equal(loaded.userData.baseGeometry.userData.occtBrep,'opaque original');
+  assert.ok(cadSourceOf(loaded.userData.baseGeometry));
+  loaded.userData.baseGeometry.attributes.position.setX(0,.011);
+  assert.equal(cadSourceOf(loaded.userData.baseGeometry),null);
+});
+
+test('small non-degenerate features are counted at all model scales', () => {
+  for (const scale of [1,1e-4,1e-6]) {
+    assert.deepEqual(computeGeometryTopology(new THREE.BoxGeometry(scale,scale,scale)),{verts:8,edges:12,faces:6,tris:12});
+  }
+});
+
 const colors = m => colorFields.map(k => m[k].toArray());
 function addPair(p) {
   const m = new THREE.MeshPhysicalMaterial({ sheen: 1, transmission: .13 });
@@ -148,6 +273,28 @@ function animation(value, path = '.position') {
     new THREE.VectorKeyframeTrack(path, [0,2], [0,0,0, value, 0,0]),
   ]);
 }
+test('FPS and range edits update the visible clip immediately, even at the same frame', () => {
+  const p=project(), [a]=addPair(p), t=p.timeline;
+  t.setFPS(30);
+  t.setFrameRange(0,250);
+  t.attachClip(a,animation(48),{syncRange:false});
+  t.seek(7);
+  const action=t.clips.get(a.uuid).action;
+  assert.ok(Math.abs(action.time-7/30)<1e-9);
+  t.setFPS(24);
+  assert.ok(Math.abs(action.time-7/24)<1e-9);
+  t.setFrameRange(3,30);
+  t.setLoop(false);
+  assert.equal(t.currentFrame,7);
+  assert.ok(Math.abs(a.position.x-4)<1e-6);
+  t.setFrameRange(3,6);
+  assert.equal(t.currentFrame,6);
+  assert.ok(Math.abs(a.position.x-3)<1e-6);
+  t.setFrameRange(8,30);
+  assert.equal(t.currentFrame,8);
+  assert.equal(action.time,0);
+});
+
 test('select by owner and source id, preserve subframe, range, Once and detached clips after WBS', async () => {
   const p = project(), [a,b] = addPair(p);
   a.animations = [animation(10), animation(20), animation(30)];

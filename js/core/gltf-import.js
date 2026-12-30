@@ -251,7 +251,7 @@ function restore(ctx, state, check) {
   }
   if (state.frame) {
     const [start, end, frame] = state.frame;
-    if (start !== timeline.startFrame || end !== timeline.endFrame) timeline.setFrameRange(start, end);
+    if (start !== timeline.startFrame || end !== timeline.endFrame) timeline.setFrameRange(start, end, false);
     check();
     timeline.currentFrame = frame;
   }

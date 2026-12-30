@@ -1287,7 +1287,10 @@
                   <button type="button" id="btn-uv-clear-seam" class="uv-btn" title="Clear UV Seam on selected 3D edges">Clear Seam</button>
 
                   <div class="uv-sep"></div>
-                  <button type="button" id="btn-uv-pack" class="uv-btn" title="Pack UV Islands into [0,1] square">Pack Islands</button>
+                  <button type="button" id="btn-uv-pack" class="uv-btn" title="Pack UV islands using the current image aspect ratio">Pack Islands</button>
+                  <label class="uv-field-label" title="Allow rotation when packing UV islands">
+                    <input type="checkbox" id="uv-pack-rotate" checked> Rotate
+                  </label>
                   <label class="uv-field-label" title="Pack Island Margin">
                     <span>Margin</span>
                     <input type="number" id="uv-pack-margin" class="uv-num-input" min="0" max="0.2" step="0.005" value="0.02">

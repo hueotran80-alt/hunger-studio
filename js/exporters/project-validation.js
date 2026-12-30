@@ -51,13 +51,26 @@ export function repairProjectNormals(root, objects = []) {
 // packed sRGB (lossy even for colours in [0,1]) and texture TRS cannot express
 // every glTF texture matrix. Both corrections belong to the shared resource.
 const linearSlots = ['color', 'emissive', 'specular', 'specularColor', 'sheenColor', 'attenuationColor', 'blendColor'];
-export function projectMaterialState(root, graph, sourceVersion) {
+export function projectSceneState(root, graph, sourceVersion) {
   const reading = sourceVersion !== undefined;
+  // Imported glTF document groups are containers, not authored nodes.
+  // Private userData is stripped before saving. Keep only explicit IDs in
+  // the project graph so a coincidentally named user group is never flattened.
+  const ids = graph.studioGltfDocuments ?? [];
+  if (!Array.isArray(ids)) throw new Error('Invalid glTF document references.');
+  const documents = new Set(ids);
+  if (documents.size !== ids.length) throw new Error('Duplicate glTF document reference.');
   let packedPhysical = false;
   const materials = new Map((graph.materials || []).map(m => [m.uuid, m]));
   const textures = new Map((graph.textures || []).map(t => [t.uuid, t]));
   const seen = new Set();
   root.traverse(node => {
+    if (reading) {
+      delete node.userData._gltfDocument;
+      if (node !== root && node.isGroup && documents.delete(node.uuid)) node.userData._gltfDocument = true;
+    } else if (node !== root && node.isGroup && node.userData._gltfDocument === true) {
+      (graph.studioGltfDocuments ??= []).push(node.uuid);
+    }
     if (!node.material) return;
     for (const material of [node.material].flat()) {
       if (!material || seen.has(material)) continue;
@@ -98,6 +111,7 @@ export function projectMaterialState(root, graph, sourceVersion) {
       });
     }
   });
+  if (documents.size) throw new Error('Missing glTF document group.');
   return packedPhysical;
 }
 

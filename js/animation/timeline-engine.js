@@ -1213,7 +1213,7 @@ export class TimelineEngine extends EventEmitter {
     if (options.syncRange !== false && duration > 0) {
       const neededEnd = this.startFrame + Math.max(1, Math.ceil(duration * this.fps));
       if (neededEnd > this.endFrame) {
-        this.setFrameRange(this.startFrame, neededEnd);
+        this.setFrameRange(this.startFrame, neededEnd, false);
       }
     }
 
@@ -2372,8 +2372,18 @@ export class TimelineEngine extends EventEmitter {
    * @param {number} fps 
    */
   setFPS(fps) {
+    const old = this.fps;
     this.fps = Math.max(1, Math.min(120, Number(fps) || 30));
+    if (this.fps !== old) this._resampleTimeline();
     this.emit('fpsChanged', { fps: this.fps });
+  }
+
+  // Clip time is relative to the start frame and FPS. Resample in the
+  // normal seek order (including keyframes, drivers and shadows) before
+  // the UI, a save or an export can observe a pose from the old timebase.
+  _resampleTimeline() {
+    this._lastVrmFrame = null;
+    this.seekToFrame(this.currentFrame);
   }
 
   /**
@@ -2381,10 +2391,15 @@ export class TimelineEngine extends EventEmitter {
    * @param {number} start 
    * @param {number} end 
    */
-  setFrameRange(start, end) {
-    this.startFrame = Math.max(0, Math.min(end - 1, Number(start) || 0));
-    this.endFrame = Math.max(this.startFrame + 1, Number(end) || 250);
-    this.currentFrame = Math.max(this.startFrame, Math.min(this.endFrame, this.currentFrame));
+  setFrameRange(start, end, evaluateNow = true) {
+    const prevStart = this.startFrame, prevEnd = this.endFrame;
+    this.endFrame = Number.isFinite(Number(end)) ? Math.max(1, Number(end)) : prevEnd;
+    this.startFrame = Math.max(0, Math.min(this.endFrame - 1, Number(start) || 0));
+    if (evaluateNow && (prevStart !== this.startFrame || prevEnd !== this.endFrame)) {
+      this._resampleTimeline();
+    } else {
+      this.currentFrame = Math.max(this.startFrame, Math.min(this.endFrame, this.currentFrame));
+    }
     this.emit('frameRangeChanged', { start: this.startFrame, end: this.endFrame });
   }
 
@@ -2393,7 +2408,9 @@ export class TimelineEngine extends EventEmitter {
    * @param {boolean} [loop]
    */
   setLoop(loop) {
+    const old = this.loop;
     this.loop = (loop !== undefined) ? !!loop : !this.loop;
+    if (this.loop !== old) this._resampleTimeline();
     this.emit('loopToggled', { loop: this.loop });
   }
 

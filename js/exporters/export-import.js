@@ -32,7 +32,7 @@ import {
   hydrateProjectBlobs,
 } from '../core/project-migrator.js';
 import { computeBlobRef, verifyPackagedBlob, blobStore } from '../core/blob-store.js';
-import { validateProject, validateSceneInventory, disposePrepared, repairProjectNormals, projectMaterialState } from './project-validation.js';
+import { validateProject, validateSceneInventory, disposePrepared, repairProjectNormals, projectSceneState } from './project-validation.js';
 import { prepareExchangeUVs, samplerHints } from './texture-coordinates.js';
 import { dataBlockRegistry, forEachMaterialTexture } from '../core/data-blocks.js';
 import { glbImage, projectImageSource } from '../core/gltf-images.js';
@@ -1210,7 +1210,7 @@ export class StudioExporter {
         }
         const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON()));
         validateSceneInventory(rawGraph.object, projectData.objects);
-        projectMaterialState(root, rawGraph);
+        projectSceneState(root, rawGraph);
         writeClipSelections(rawGraph, timeline);
         // r187 serializes sheen textures itself. Omit the default Infinity
         // instead of converting it into a null transmission uniform.
@@ -1229,7 +1229,13 @@ export class StudioExporter {
     if (root && typeof root.traverse === 'function') {
       root.traverse((obj) => {
         if (obj.isMesh && Array.isArray(obj.userData?.modifierStack) && obj.userData.modifierStack.length && obj.userData.baseGeometry) {
-          modifierSources[obj.uuid] = encodeGeometry(obj.userData.baseGeometry);
+          const base = obj.userData.baseGeometry;
+          const encoded = encodeGeometry(base);
+          if (base.userData?.occtBrep && cadSourceOf(base)) {
+            encoded.occtBrep = base.userData.occtBrep;
+            encoded.cadSource = base.userData.cadSource;
+          }
+          modifierSources[obj.uuid] = encoded;
         }
       });
     }
@@ -1584,7 +1590,7 @@ export class StudioExporter {
           throw new Error('Invalid scene root.');
         }
         preloadedGraph = await loader.parseAsync(graph);
-        packedPhysical = projectMaterialState(preloadedGraph, graph, migration.sourceVersion);
+        packedPhysical = projectSceneState(preloadedGraph, graph, migration.sourceVersion);
         repairProjectNormals(preloadedGraph, data.objects);
         importedClips = prepareProjectClips(preloadedGraph, graph, migration.sourceVersion);
       } catch (err) {
@@ -1796,7 +1802,13 @@ export class StudioExporter {
           if (node.isMesh && encoded) {
             // A single unreadable source must not abort the whole import.
             try {
-              node.userData.baseGeometry = decodeGeometry(encoded);
+              const base = decodeGeometry(encoded);
+              if (typeof encoded.occtBrep === 'string' && encoded.occtBrep) {
+                base.userData.sourceFormat = 'occt-brep';
+                base.userData.occtBrep = encoded.occtBrep;
+                base.userData.cadSource = encoded.cadSource;
+              }
+              node.userData.baseGeometry = base;
               node.userData.stackRevision = 0;
             } catch (err) {
               console.warn('[StudioExporter] Skipped corrupted modifier source:', err.message);

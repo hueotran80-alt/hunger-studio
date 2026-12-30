@@ -31,7 +31,22 @@ export function studioExtrasPlugin(parser) {
     afterRoot({ scenes }) {
       // GLTFLoader represents each document scene as a Group. Keep this
       // provenance locally across WBS saves, independent of the file name.
-      for (const scene of scenes || []) scene.userData._gltfDocument = true;
+      const shared = new Map();
+      for (const scene of scenes || []) {
+        scene.userData._gltfDocument = true;
+        scene.traverse(node => {
+          // Three clones a material on primitives without tangents to
+          // invert the normal scale. With no tangent-space map the clone
+          // just breaks linked edits. Use the source index, never the name.
+          const mat = node.material;
+          if (!node.isMesh || !mat?.isMeshStandardMaterial || mat.normalMap || mat.clearcoatNormalMap) return;
+          const index = parser.associations.get(mat)?.materials;
+          if (!Number.isInteger(index)) return;
+          const key = [index, mat.type, mat.vertexColors, mat.flatShading].join('/');
+          if (shared.has(key)) node.material = shared.get(key);
+          else shared.set(key, mat);
+        });
+      }
     },
     beforeRoot() {
       const { scenes, nodes, meshes, materials, textures, cameras } = parser.json;

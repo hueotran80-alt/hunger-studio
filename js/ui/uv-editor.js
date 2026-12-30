@@ -1103,7 +1103,8 @@ export class UVEditorUI {
       ? Number(margin)
       : Number(document.getElementById('uv-pack-margin')?.value ?? 0.02);
     const { aspect } = uvAtlas(mesh, this.texSlotSelect?.value);
-    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate: true, averageScale: true, aspect });
+    const rotate = document.getElementById('uv-pack-rotate')?.checked ?? true;
+    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate, averageScale: true, aspect });
     if (!ok) {
       oldGeom.dispose();
       toast(getLang() === 'vi' ? 'Không xếp được các đảo UV. Kiểm tra UV và giảm khoảng cách.' :
