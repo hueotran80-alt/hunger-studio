@@ -239,7 +239,7 @@ export class Engine {
     perspective.aspect = paneAspect;
     const tangent = Math.tan(THREE.MathUtils.degToRad(perspective.getEffectiveFOV()) / 2);
     const rawDistSq = source.position.distanceToSquared(target);
-    const distance = Math.max(0.05, Math.sqrt(rawDistSq));
+    const orthoHeight = Math.abs(orthographic.top - orthographic.bottom) / (2 * (orthographic.zoom || 1));
     const next = source.isPerspectiveCamera ? orthographic : perspective;
     next.position.copy(source.position);
     next.quaternion.copy(source.quaternion);
@@ -254,17 +254,23 @@ export class Engine {
     next.layers.mask = source.layers.mask;
 
     if (next.isOrthographicCamera) {
-      const halfHeight = Math.max(1e-3, distance * tangent);
+      // At the orbit pivot the perspective view has no extent. Recover
+      // the previous orthographic framing and back away along the eye
+      // axis. A valid close-up, even a sub-mm one, keeps its own scale.
+      let halfHeight = Math.sqrt(rawDistSq) * tangent;
+      if (!(halfHeight > 0 && Number.isFinite(halfHeight))) {
+        halfHeight = orthoHeight > 0 && Number.isFinite(orthoHeight) ? orthoHeight : 1;
+        next.position.set(0, 0, halfHeight / tangent).applyQuaternion(source.quaternion).add(target);
+      }
       next.top = halfHeight;
       next.bottom = -halfHeight;
       next.left = -halfHeight * paneAspect;
       next.right = halfHeight * paneAspect;
       next.zoom = 1;
     } else {
-      const orthoSpan = Math.abs(orthographic.top - orthographic.bottom);
-      const nextDistance = Math.max(0.05, orthoSpan / Math.max(1e-6, 2 * (orthographic.zoom || 1) * tangent));
+      const nextDistance = Math.max(1e-7, orthoHeight / Math.max(1e-8, tangent));
       let direction;
-      if (rawDistSq < 1e-8) {
+      if (rawDistSq < 1e-16) {
         direction = new THREE.Vector3(0, 0, 1).applyQuaternion(source.quaternion);
         if (direction.lengthSq() < 1e-8) direction.set(0, 0, 1);
         else direction.normalize();
@@ -272,6 +278,7 @@ export class Engine {
         direction = source.position.clone().sub(target).normalize();
       }
       next.position.copy(target).addScaledVector(direction, nextDistance);
+      this.fitOrbitLimits(next, controls, nextDistance);
     }
     next.updateProjectionMatrix();
     next.updateMatrixWorld(true);
@@ -2247,6 +2254,20 @@ export class Engine {
     this.requestRender();
   }
 
+  // Only viewport navigation uses this scale. A 10 mm component must not
+  // snap back to the room-scale dolly limit when OrbitControls next updates.
+  fitOrbitLimits(camera, controls, distance, keepNear = false) {
+    if (!(distance > 0 && Number.isFinite(distance))) return;
+    if (controls) {
+      controls.minDistance = Math.min(0.5, distance / 20);
+      controls.maxDistance = Math.max(1500, distance * 2);
+    }
+    if (!keepNear && camera.isPerspectiveCamera) {
+      camera.near = Math.min(this.options.near, distance / 100);
+      camera.far = Math.max(this.options.far, distance * 3);
+    }
+  }
+
   _focusBounds(box) {
     if (box.isEmpty()) return;
     this._stopCameraTransitions();
@@ -2262,14 +2283,15 @@ export class Engine {
     if (radius > 0) {
       if (camera.isOrthographicCamera) {
         const aspect = (camera.right - camera.left) / (camera.top - camera.bottom);
-        const halfHeight = Math.max(0.5, radius * 1.2 / Math.min(1, aspect));
+        const halfHeight = radius * 1.2 / Math.min(1, aspect);
         camera.zoom = (camera.top - camera.bottom) / (2 * halfHeight);
         distance = Math.max(distance, radius * 2 + camera.near);
       } else {
         const halfFov = THREE.MathUtils.degToRad(camera.getEffectiveFOV()) / 2;
         const halfAngle = Math.atan(Math.tan(halfFov) * Math.min(1, camera.aspect));
-        distance = Math.max(2, radius * 1.2 / Math.sin(halfAngle));
+        distance = radius * 1.2 / Math.sin(halfAngle);
       }
+      this.fitOrbitLimits(camera, this.controls, distance);
     }
     this.controls.target.copy(center);
     camera.position.copy(center).addScaledVector(direction, distance);
@@ -2277,6 +2299,7 @@ export class Engine {
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld(true);
     this.controls.update();
+    this.requestRender();
   }
 
   focusOn(object) {

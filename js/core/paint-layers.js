@@ -5,6 +5,7 @@
  */
 
 import * as THREE from 'three';
+import { copySampling } from './texture-sampling.js';
 import {
   isSharedRenderKernelReady,
   compositePaintLayerInWasm,
@@ -406,28 +407,13 @@ export class PaintLayerStack {
 
     const baseLayer = new PaintLayer('Base Layer', w, h, { fillRgba });
     const existingTex = this.material?.[spec.mapKey];
-    if (existingTex?.image) {
-      baseLayer.surface.rasterizeExternalImage(existingTex.image);
+    if (existingTex?.image && !baseLayer.surface.rasterizeExternalImage(existingTex.image)) {
+      throw new Error('Unable to read paint source pixels.');
     }
 
-    let texture = existingTex;
-    if (!texture || (!texture.isCanvasTexture && !texture.isDataTexture)) {
-      texture = this._createTextureFromSurface(composite, spec.srgb);
-    } else if (composite.canvas) {
-      if (texture.isCanvasTexture && texture.image?.width === w && texture.image?.height === h) {
-        texture.image = composite.canvas;
-        texture.flipY = true;
-        texture.needsUpdate = true;
-      } else {
-        texture = this._createTextureFromSurface(composite, spec.srgb);
-      }
-    } else if (texture.isDataTexture && texture.image?.width === w && texture.image?.height === h) {
-      texture.image = { data: composite.data, width: w, height: h };
-      texture.flipY = true;
-      texture.needsUpdate = true;
-    } else {
-      texture = this._createTextureFromSurface(composite, spec.srgb);
-    }
+    // The same texture can be bound to other materials. Give this paint
+    // slot its own pixel source and keep the original UV/sampler settings.
+    const texture = this._createTextureFromSurface(composite, spec.srgb, existingTex);
 
     slot = {
       key: spec.key,
@@ -449,7 +435,7 @@ export class PaintLayerStack {
     return slot;
   }
 
-  _createTextureFromSurface(surface, srgb) {
+  _createTextureFromSurface(surface, srgb, source = null) {
     let tex;
     if (surface.canvas) {
       tex = new THREE.CanvasTexture(surface.canvas);
@@ -460,6 +446,12 @@ export class PaintLayerStack {
     tex.flipY = true;
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
+    if (source) {
+      copySampling(tex, source);
+      tex.name = source.name;
+      tex.colorSpace = source.colorSpace;
+      tex.premultiplyAlpha = source.premultiplyAlpha;
+    }
     tex.needsUpdate = true;
     return tex;
   }
@@ -618,7 +610,7 @@ export class PaintLayerStack {
       slot.width = snap.width;
       slot.height = snap.height;
       slot.composite = new PixelSurface(snap.width, snap.height, spec.defaultRgba);
-      const tex = this._createTextureFromSurface(slot.composite, slot.srgb);
+      const tex = this._createTextureFromSurface(slot.composite, slot.srgb, slot.texture);
       slot.texture = tex;
       if (this.material) {
         this.material[spec.mapKey] = tex;
@@ -720,7 +712,7 @@ export class PaintLayerStack {
       slot.width = width;
       slot.height = height;
       slot.composite = new PixelSurface(width, height, PAINT_SLOTS[slotKey]?.defaultRgba);
-      const tex = this._createTextureFromSurface(slot.composite, slot.srgb);
+      const tex = this._createTextureFromSurface(slot.composite, slot.srgb, slot.texture);
       slot.texture = tex;
       if (this.material) {
         const spec = PAINT_SLOTS[slotKey] || PAINT_SLOTS.baseColor;
@@ -891,7 +883,7 @@ function buildStackFromDecodedSlots(material, data, decodedBytesByLayer, decoded
       bytes: decodedBytesByLayer.get(`${slotKey}:${idx}`) || null,
       mask: decodedMasksByLayer?.get(`${slotKey}:${idx}`) || null,
     }));
-    const texture = stack._createTextureFromSurface(composite, spec.srgb);
+    const texture = stack._createTextureFromSurface(composite, spec.srgb, material?.[spec.mapKey]);
     stack.slots.set(slotKey, {
       key: slotKey,
       width: w,

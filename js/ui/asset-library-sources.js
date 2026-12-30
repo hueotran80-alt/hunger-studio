@@ -73,7 +73,7 @@ export const FAB_CATALOG = [
 
 export const LOCAL_EXTENSIONS = [
   'glb', 'gltf', 'fbx', 'obj', 'vrm',
-  '3ds', 'vox', 'usda', 'usd', 'usdz', 'dae', 'dxf', '3mf', 'off', 'stl', 'ply', 'zip',
+  '3ds', 'vox', 'usda', 'usd', 'usdc', 'usdz', 'dae', 'dxf', '3mf', 'off', 'stl', 'ply', 'zip',
 ];
 
 const _polyhavenManifestCache = new Map();

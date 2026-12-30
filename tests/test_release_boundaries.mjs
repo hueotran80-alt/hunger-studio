@@ -53,7 +53,7 @@ try {
   };
   for (const key of ['vite.config.js','package.json','assets/runtime-policy.mjs','assets/asset-ship-policy.json',
     'assets/library/studio-catalog.json','scripts/upload_assets_to_r2.mjs', ...Object.keys(policy.runtimeSha256)]) copy(key);
-  const notices = ['dockview-core','rapier','three-bvh-csg','three-mesh-bvh'].map(name => 'vendor/'+name+'/LICENSE');
+  const notices = ['dockview-core','rapier','three-bvh-csg','three-mesh-bvh','usd-gltf'].map(name => 'vendor/'+name+'/LICENSE');
   for (const notice of notices) copy(notice);
   fs.symlinkSync(path.resolve('node_modules'),path.join(fixture,'node_modules'),'dir');
   const unknown = ['models/unknown.mp4','models/unknown.glb','models/Michelle.glb','vendor/mediapipe/unknown.js'];

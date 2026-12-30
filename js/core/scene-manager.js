@@ -348,12 +348,16 @@ export class UngroupCommand extends Command {
     this.group = group;
     this.parent = parent || sceneManager.rootContainer;
     this.children = [...children];
+    // Imported parts need not have been registered as independent objects.
+    // Local groups, on the other hand, retain existing child registrations.
+    this.promoted = new Set(children.filter(child => sceneManager.objects.get(child.userData.id) !== child));
   }
 
   execute() {
     this.children.forEach((child) => {
       this.parent.attach(child);
-      this.sceneManager.objects.set(child.userData.id, child);
+      this.sceneManager._trackIdentity(child);
+      this.sceneManager.collectionManager?.ensureObjectTracked(child);
     });
     this.sceneManager.removeObject(this.group, false, false);
     this.sceneManager.setSelection(this.children);
@@ -361,7 +365,13 @@ export class UngroupCommand extends Command {
 
   undo() {
     this.sceneManager.addObject(this.group, this.parent, false, false);
-    this.children.forEach((child) => this.group.attach(child));
+    this.children.forEach((child) => {
+      this.group.attach(child);
+      if (this.promoted.has(child) && this.sceneManager.objects.get(child.userData.id) === child) {
+        this.sceneManager.objects.delete(child.userData.id);
+        this.sceneManager.collectionManager?.removeObjectUuid(child.uuid);
+      }
+    });
     this.sceneManager.select(this.group, false);
   }
 }
@@ -547,6 +557,14 @@ export class SceneManager extends EventEmitter {
     }
   }
 
+  _trackIdentity(object) {
+    const id = object.userData.id;
+    if (typeof id !== 'string' || !id || (this.objects.has(id) && this.objects.get(id) !== object)) {
+      object.userData.id = THREE.MathUtils.generateUUID();
+    }
+    this.objects.set(object.userData.id, object);
+  }
+
   /**
    * Adds an object to the scene
    * @param {THREE.Object3D} object 
@@ -559,10 +577,7 @@ export class SceneManager extends EventEmitter {
   addObject(object, parent = null, selectAfter = true, recordHistory = true, { restoreSelection = false } = {}) {
     if (!object) return null;
 
-    // Ensure unique ID & name
-    if (!object.userData.id) {
-      object.userData.id = THREE.MathUtils.generateUUID();
-    }
+    // Ensure unique name
     if (!object.name || object.name === '') {
       object.name = this.generateUniqueName('Object');
     } else {
@@ -590,7 +605,7 @@ export class SceneManager extends EventEmitter {
     targetParent.add(object);
 
     // Register in map (incremental O(subtree) instead of O(N²) full scene scan)
-    this.objects.set(object.userData.id, object);
+    this._trackIdentity(object);
     if (typeof this.registry.registerObject === 'function') {
       this.registry.registerObject(object);
     } else {
@@ -693,7 +708,7 @@ export class SceneManager extends EventEmitter {
     }
 
     // Unregister object & clean up collection membership UUIDs
-    this.objects.delete(object.userData.id);
+    if (this.objects.get(object.userData.id) === object) this.objects.delete(object.userData.id);
     if (this.collectionManager?.removeObjectUuid) {
       if (typeof object.traverse === 'function') {
         object.traverse((n) => this.collectionManager.removeObjectUuid(n.uuid));
@@ -907,6 +922,28 @@ export class SceneManager extends EventEmitter {
     }
   }
 
+  // Object3D.attach decomposes into translation, rotation and scale. A
+  // rotated child below nonuniform scale can require shear. Check the whole
+  // operation before reparenting even the first part.
+  _canReparent(objects, parent) {
+    parent.updateWorldMatrix(true,false);
+    const inv = parent.matrixWorld.clone().invert();
+    const local = new THREE.Matrix4(), roundtrip = new THREE.Matrix4();
+    const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+    for (const o of objects) {
+      o.updateWorldMatrix(true,false);
+      local.multiplyMatrices(inv,o.matrixWorld);
+      local.decompose(p,q,s);
+      roundtrip.compose(p,q,s);
+      if (!local.elements.every((v,i) =>
+        Math.abs(v-roundtrip.elements[i]) <= 1e-7 * Math.max(1,Math.abs(v)))) {
+        this.emit('reparentBlocked',{object:o});
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * Groups selected objects under a new THREE.Group
    * Preserves world transforms of all grouped objects
@@ -930,7 +967,7 @@ export class SceneManager extends EventEmitter {
       return true;
     });
 
-    if (targetObjects.length < 2) return null;
+    if (targetObjects.length < 2 || !this._canReparent(targetObjects,this.rootContainer)) return null;
 
     const group = new THREE.Group();
     group.name = this.generateUniqueName(groupName);
@@ -942,7 +979,7 @@ export class SceneManager extends EventEmitter {
     });
     const center = new THREE.Vector3();
     box.getCenter(center);
-    group.position.copy(center);
+    group.position.copy(this.rootContainer.worldToLocal(center));
 
     const originalParents = new Map(targetObjects.map((obj) => [obj, obj.parent || this.rootContainer]));
 
@@ -968,19 +1005,17 @@ export class SceneManager extends EventEmitter {
    */
   ungroup(groupOrId) {
     const group = this.resolveObject(groupOrId);
-    if (!group || !(group instanceof THREE.Group)) return [];
+    // GLTFLoader represents transform-only parents as plain Object3D.
+    if (!group?.children?.length || (!group.isGroup && group.type !== 'Object3D') ||
+        group.userData.isSystemObject || group.userData.isHelper || group.userData.isCameraObject) return [];
 
     const parent = group.parent || this.rootContainer;
     const children = [...group.children];
+    if (!this._canReparent(children,parent)) return [];
 
-    children.forEach(child => {
-      parent.attach(child);
-      this.objects.set(child.userData.id, child);
-    });
-
-    this.removeObject(group, false, false);
-    this.setSelection(children);
-    this.executeCommand(new UngroupCommand(this, group, parent, children));
+    const command = new UngroupCommand(this, group, parent, children);
+    command.execute();
+    this.executeCommand(command);
     this.emit('objectsUngrouped', { children });
     return children;
   }
@@ -1952,7 +1987,7 @@ export class SceneManager extends EventEmitter {
       if (child.userData?.selectable !== false &&
           !child.userData?.isHelper &&
           !child.userData?.isSystemObject) {
-        if (child.isMesh || child.isLight || child.isCamera || child.userData?.isCameraObject) {
+        if (child.isMesh || child.isPoints || child.isLight || child.isCamera || child.userData?.isCameraObject) {
           list.push(child);
         }
       }

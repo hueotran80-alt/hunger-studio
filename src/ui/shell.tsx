@@ -215,4 +215,4 @@ function Palette({p,close}:{p:PaletteProps;close:Close}){
 export function palette(p:PaletteProps,dismiss:Close){return mount(close=><Palette p={p} close={close}/>,dismiss)}
 export { mountInspectorDataIsland } from './inspector-island';
 
-export { mountPanel, mountDiscard } from './panel-host';
+export { mountPanel, mountDiscard, mountBlendTransfer } from './panel-host';

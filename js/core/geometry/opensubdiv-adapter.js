@@ -7,7 +7,6 @@
  */
 import { refineVertexData, remapAttribute } from './vertex-data.js';
 import * as THREE from 'three';
-import OpenSubdivFactory from '@nasedkinpv/opensubdiv-wasm';
 
 let _osd = null;
 let _initPromise = null;
@@ -50,6 +49,7 @@ export async function initOpenSubdiv() {
       } else {
         opts.locateFile = (file) => _resolveWasmPath(file);
       }
+      const { default:OpenSubdivFactory } = await import('@nasedkinpv/opensubdiv-wasm');
       _osd = await OpenSubdivFactory(opts);
       return _osd;
     } catch (err) {
@@ -65,7 +65,7 @@ export function isOpenSubdivReady() {
   return Boolean(_osd);
 }
 
-function _weldPositionsAndPairQuads(geometry) {
+export function buildSubdivisionCage(geometry) {
   const { position: posAttr, uv: uvAttr } = geometry.attributes;
   const vertCount = geometry.index?.count ?? posAttr.count;
   const triCount = Math.floor(vertCount / 3);
@@ -259,7 +259,7 @@ export function subdivideOpenSubdiv(geometry, params = {}) {
 
   const levels = Math.max(1, Math.min(4, Math.floor(params.levels ?? 1)));
   const uvSmooth = params.uvSmooth !== false;
-  const prep = _weldPositionsAndPairQuads(geometry);
+  const prep = buildSubdivisionCage(geometry);
   if (prep.faceSizes.length === 0) return geometry.clone();
 
   const boundaryInterp = uvSmooth ? mod.BOUNDARY_EDGE_ONLY : mod.BOUNDARY_NONE;

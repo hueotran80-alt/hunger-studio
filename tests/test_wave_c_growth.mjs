@@ -143,6 +143,8 @@ await test('C1 GLB Compression: KHR_mesh_quantization + EXT_texture_webp & GLTFL
   assert.equal(parsedOut.json.images[0].mimeType, 'image/webp');
   assert.equal(parsedOut.json.images[1].mimeType, 'image/png');
   assert.equal(parsedOut.json.textures[0].extensions?.EXT_texture_webp?.source, 0);
+  assert.equal(parsedOut.json.textures[0].source, undefined);
+  assert.ok(parsedOut.json.extensionsRequired.includes('EXT_texture_webp'));
 
   // Check SkinnedRig kept float POSITION accessor (5126) while MainSphere was quantized (5122)
   const skinnedMeshDef = parsedOut.json.meshes.find((m) => m.primitives?.[0]?.attributes?.JOINTS_0 !== undefined);
@@ -158,6 +160,7 @@ await test('C1 GLB Compression: KHR_mesh_quantization + EXT_texture_webp & GLTFL
   delete parsedOut.json.textures;
   delete parsedOut.json.images;
   parsedOut.json.extensionsUsed = parsedOut.json.extensionsUsed.filter((e) => e !== 'EXT_texture_webp');
+  parsedOut.json.extensionsRequired = parsedOut.json.extensionsRequired.filter(e => e !== 'EXT_texture_webp');
   const noTexGlb = packGlb(parsedOut.json, parsedOut.binBytes);
 
   const loader = new GLTFLoader();
@@ -287,13 +290,44 @@ await test('C2 Cloudflare Worker /api/ai/chat SSE streaming + failover + JSON fa
   }
 });
 
+await test('Inline delivery decodes to the same Float32 attributes and uses the shorter real URL payload', async () => {
+  const { chooseGlbDelivery } = await import('../js/exporters/glb-delivery.js');
+  const { withGLTFLoader } = await import('../js/core/gltf-loader-factory.js');
+  const { encodeSharePayload, decodeSharePayload } = await import('../js/embed/embed-core.js');
+  const mesh = new THREE.Mesh(new THREE.TorusGeometry(2,.16,16,56),new THREE.MeshStandardMaterial());
+  const raw = await new GLTFExporter().parseAsync(mesh,{binary:true});
+  const { buffer, stats } = await chooseGlbDelivery(raw);
+  assert.ok(stats.meshoptCompressed && buffer.byteLength < raw.byteLength);
+  const link = await chooseGlbDelivery(raw,{},encodeSharePayload);
+  assert.equal(link.payload.length,Math.min((await encodeSharePayload(raw)).length,(await encodeSharePayload(buffer)).length));
+  // A link that cannot be copied must not influence the file download.
+  const tooBig = await chooseGlbDelivery(raw,{}, data => encodeSharePayload(data,64));
+  assert.equal(tooBig.payload,null);
+  assert.deepEqual(new Uint8Array(tooBig.buffer),new Uint8Array(buffer));
+  const bytes = await decodeSharePayload(link.payload);
+  assert.deepEqual(bytes,new Uint8Array(link.buffer));
+  for (const data of [buffer, link.buffer]) {
+    const gltf = await withGLTFLoader(loader => loader.parseAsync(data,''));
+    const g = gltf.scene.getObjectByProperty('isMesh', true).geometry;
+    assert.deepEqual(g.index.array,mesh.geometry.index.array);
+    for (const k of ['position','normal','uv']) assert.deepEqual(g.attributes[k].array,mesh.geometry.attributes[k].array);
+  }
+  await assert.rejects(withGLTFLoader(l => l.parseAsync(buffer,''), {meshopt:false}),/meshopt/i);
+  const {json,binBytes} = parseGlb(raw);
+  json.extensionsUsed = json.extensionsRequired = ['VENDOR_unavailable'];
+  await assert.rejects(withGLTFLoader(l => l.parseAsync(packGlb(json,binBytes),'')),/VENDOR_unavailable/);
+  json.extensionsUsed = json.extensionsRequired = [];
+  json.images = [{uri:'omitted.png'}];
+  await assert.rejects(withGLTFLoader(l => l.parseAsync(packGlb(json,binBytes),''), {selfContained:true}),/external assets/);
+  delete json.images;
+  json.bufferViews[0].byteLength += binBytes.length;
+  await assert.rejects(withGLTFLoader(l => l.parseAsync(packGlb(json,binBytes),'')),/range/);
+});
+
 await test('Wave C wiring check: C1/C2 and C3 Community Seed wired cleanly (STEM removed)', () => {
   const exportDlgSrc = fs.readFileSync(path.join(ROOT, 'js/ui/export-dialog.js'), 'utf8');
   assert.ok(exportDlgSrc.includes('id="exp-dlg-compression"'));
   assert.ok(exportDlgSrc.includes('id="exp-dlg-estimate"'));
-
-  const shareDlgSrc = fs.readFileSync(path.join(ROOT, 'js/ui/share-dialog.js'), 'utf8');
-  assert.ok(shareDlgSrc.includes("compression: 'quantize_webp'"));
 
   assert.equal(fs.existsSync(path.join(ROOT, 'js/ui/stem-tutor-ui.js')), false, 'STEM tutor UI must be removed');
   assert.equal(fs.existsSync(path.join(ROOT, 'js/education')), false, 'STEM education directory must be removed');

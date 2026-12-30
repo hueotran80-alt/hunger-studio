@@ -2122,9 +2122,19 @@ await test('Round 10 Camera Standard (C6–C9): Projection guard/flip, Turntable
   fakeEng.toggleProjection({ force: true });
   assert.strictEqual(fakeEng.camera.isOrthographicCamera, true, 'C6: toggleProjection should switch to ortho');
   assert.ok(Number.isFinite(oCam.top) && oCam.top >= 1e-3, `C6: degenerate distance=0 must not produce zero/NaN ortho frustum (${oCam.top})`);
+  assert.equal(oCam.top, 5, 'C6: use previous framing only at a coincident pivot');
+  assert.ok(oCam.position.distanceTo(target)>0, 'C6: OrbitControls needs a real eye direction');
   fakeEng.toggleProjection({ force: true });
   assert.strictEqual(fakeEng.camera.isPerspectiveCamera, true);
   assert.ok(pCam.position.distanceTo(target) >= 0.049, 'C6: ortho->persp at distance=0 must recover non-zero distance');
+
+  pCam.position.set(0,0,.00042);
+  fakeEng.toggleProjection({ force:true });
+  const halfHeight = .00042 * Math.tan(THREE.MathUtils.degToRad(25));
+  assert.ok(Math.abs(oCam.top-halfHeight)<1e-10, 'C6: retain a valid sub-mm field of view');
+  fakeEng.toggleProjection({ force:true });
+  assert.ok(Math.abs(pCam.position.z-.00042)<1e-10 && pCam.near<.00042 && mockControls.minDistance<.00042,
+    'C6: keep the same CAD framing and visible pivot after switching back');
 
   pCam.position.set(6, 3, 8);
   target.set(0, 1, 0);

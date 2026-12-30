@@ -167,7 +167,7 @@ export function createMaterialTransactionContext(insp, targetMesh, matArray, mat
     const m = mat;
     return {
       matRef: m,
-      colorHex: m.color ? m.color.getHex() : null,
+      color: m.color?.clone(),
       isDefaultClay: Boolean(m.userData?.isDefaultClay),
       roughness: m.roughness,
       metalness: m.metalness,
@@ -177,7 +177,7 @@ export function createMaterialTransactionContext(insp, targetMesh, matArray, mat
       alphaHash: Boolean(m.alphaHash),
       depthWrite: m.depthWrite !== undefined ? Boolean(m.depthWrite) : true,
       normalScale: m.normalScale ? [m.normalScale.x, m.normalScale.y] : null,
-      emissiveHex: m.emissive ? m.emissive.getHex() : null,
+      emissive: m.emissive?.clone(),
       emissiveIntensity: m.emissiveIntensity,
       envMapIntensity: m.envMapIntensity,
       wireframe: Boolean(m.wireframe),
@@ -191,7 +191,7 @@ export function createMaterialTransactionContext(insp, targetMesh, matArray, mat
       clearcoatRoughness: m.clearcoatRoughness,
       sheen: m.sheen,
       sheenRoughness: m.sheenRoughness,
-      sheenColorHex: m.sheenColor ? m.sheenColor.getHex() : null,
+      sheenColor: m.sheenColor?.clone(),
       proceduralMap: m.userData?.proceduralMap ? { ...m.userData.proceduralMap } : null,
       slots: captureTexSlots(m),
     };
@@ -208,7 +208,7 @@ export function createMaterialTransactionContext(insp, targetMesh, matArray, mat
       }
     }
     mat = m;
-    if (snap.colorHex !== null && m.color) m.color.setHex(snap.colorHex);
+    if (snap.color) m.color.copy(snap.color);
     if (m.userData) {
       m.userData.isDefaultClay = snap.isDefaultClay;
       m.userData.proceduralMap = snap.proceduralMap ? { ...snap.proceduralMap } : null;
@@ -221,7 +221,7 @@ export function createMaterialTransactionContext(insp, targetMesh, matArray, mat
     if (snap.alphaHash !== undefined) m.alphaHash = snap.alphaHash;
     if (snap.depthWrite !== undefined) m.depthWrite = snap.depthWrite;
     if (snap.normalScale && m.normalScale) m.normalScale.set(snap.normalScale[0], snap.normalScale[1]);
-    if (snap.emissiveHex !== null && m.emissive) m.emissive.setHex(snap.emissiveHex);
+    if (snap.emissive) m.emissive.copy(snap.emissive);
     if (snap.emissiveIntensity !== undefined) m.emissiveIntensity = snap.emissiveIntensity;
     if (snap.envMapIntensity !== undefined) m.envMapIntensity = snap.envMapIntensity;
     m.wireframe = snap.wireframe;
@@ -257,7 +257,7 @@ export function createMaterialTransactionContext(insp, targetMesh, matArray, mat
       if (snap.clearcoatRoughness !== undefined) m.clearcoatRoughness = snap.clearcoatRoughness;
       if (snap.sheen !== undefined) m.sheen = snap.sheen;
       if (snap.sheenRoughness !== undefined) m.sheenRoughness = snap.sheenRoughness;
-      if (snap.sheenColorHex !== null && m.sheenColor) m.sheenColor.setHex(snap.sheenColorHex);
+      if (snap.sheenColor) m.sheenColor.copy(snap.sheenColor);
     }
     m.needsUpdate = true;
     smRef?.requestRender?.();

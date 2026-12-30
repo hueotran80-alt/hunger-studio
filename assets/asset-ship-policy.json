@@ -59,6 +59,7 @@
   "vendor": {
     "excludeDirs": [
       "dockview-core",
+      "usd-gltf",
       "mp4-muxer",
       "rapier",
       "three-bvh-csg",

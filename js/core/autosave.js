@@ -231,7 +231,7 @@ export class AutosaveManager {
     return keep;
   }
 
-  async _prepareRecord(input, meta = {}) {
+  async _prepareRecord(input, meta = {}, canvasIds) {
     const isObj = input && typeof input === 'object' && !Array.isArray(input);
     if (!isObj && typeof input !== 'string') return null;
     if (typeof input === 'string' && !input) return null;
@@ -271,7 +271,7 @@ export class AutosaveManager {
           const res = await dehydrateProjectBlobs(
             parsed,
             (bytes, bMeta) => this._blobStore.put(bytes, bMeta),
-            { minBytes: meta.minBlobBytes ?? 512 }
+            { minBytes: meta.minBlobBytes ?? 512, canvasIds }
           );
           if (res.dehydratedCount > 0 || res.blobRefs.length > 0) {
             storedJson = JSON.stringify(res.manifest);
@@ -317,7 +317,12 @@ export class AutosaveManager {
    */
   async saveDraft(input, meta = {}) {
     const epoch = (this._writeEpoch = (this._writeEpoch || 0) + 1);
-    const prepared = await this._prepareRecord(input, meta);
+    // Reserve the write before capturing. A slow snapshot or PNG stream
+    // must not replace a later save or resurrect a cleared draft.
+    const canvasIds = new Set();
+    if (typeof input === 'function') input = await input({ canvasIds });
+    if (!input || this._writeEpoch !== epoch) return false;
+    const prepared = await this._prepareRecord(input, meta, canvasIds);
     if (!prepared || this._writeEpoch !== epoch) return false;
 
     const ring = await this._getRing();
@@ -518,9 +523,7 @@ export class AutosaveManager {
       }
       inFlight = true;
       try {
-        const payload = await getJson();
-        if (!payload) return false;
-        const ok = await this.saveDraft(payload, options.meta || {});
+        const ok = await this.saveDraft(getJson, options.meta || {});
         if (ok && getRevision) {
           lastSavedRevision = revBeforeSave;
         }

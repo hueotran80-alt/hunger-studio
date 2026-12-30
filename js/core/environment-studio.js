@@ -72,6 +72,8 @@ export class EnvironmentStudio {
     this._pmremTargetCache = new Map();
     this._hdriCanvases = new Map();
     this._hdriHalfFloatCache = new Map();
+    this.customHdrAsset = null;
+    this._hdrRequest = 0;
     this.customHdrSource = null;
     this.customHdrTexture = null;
     this.customHdrPmremTarget = null;
@@ -247,7 +249,7 @@ export class EnvironmentStudio {
         this._activeEnvMap = rt.texture;
         if (this.hdriEnabled) this._applyEnvironmentMap(rt.texture);
       }
-    } else if (this.hdriEnabled) {
+    } else if (this.hdriEnabled && !this.customHdrSource) {
       const preset = this._pendingHdriPreset || this.currentHdriPreset;
       this._pendingHdriPreset = null;
       const cached = bytes && preset === 'studio-softbox' && !this._envMapCache.has(preset)
@@ -314,8 +316,10 @@ export class EnvironmentStudio {
    */
   enableHdri(enabled) {
     this.hdriEnabled = !!enabled;
+    ++this._hdrRequest;
     if (this.hdriEnabled) {
-      this.setHdriPreset(this.currentHdriPreset);
+      if (this.customHdrTexture) this._applyEnvironmentMap(this.customHdrTexture);
+      else this.setHdriPreset(this.currentHdriPreset);
     } else {
       if (this.scene) {
         this.scene.environment = null;
@@ -333,99 +337,59 @@ export class EnvironmentStudio {
    * @returns {Promise<THREE.Texture>}
    */
   async loadHDRFile(fileOrUrl) {
-    const THREE = this.THREE || (typeof window !== 'undefined' ? window.THREE : null);
-    if (!THREE) throw new Error('THREE is not available');
+    const request = ++this._hdrRequest;
+    const staged = await this.prepareHDRFile(fileOrUrl);
+    if (request !== this._hdrRequest) {
+      staged.dispose();
+      return;
+    }
+    return staged.commit();
+  }
 
-    const fileName = typeof fileOrUrl === 'string'
-      ? fileOrUrl.split('?')[0].toLowerCase()
-      : String(fileOrUrl?.name || '').toLowerCase();
-    const isExr = fileName.endsWith('.exr');
-
-    let LoaderClass = null;
+  // Stage the source pixels and PMREM without changing the active environment.
+  // WBS can cancel or reject the load before replacing the current scene.
+  async prepareHDRFile(fileOrUrl) {
+    let file = fileOrUrl;
+    if (typeof file === 'string') {
+      const response = await fetch(file);
+      if (!response.ok) throw new Error(`Unable to load environment (HTTP ${response.status}).`);
+      file = await response.blob();
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const exr = bytes[0] === 0x76 && bytes[1] === 0x2f && bytes[2] === 0x31 && bytes[3] === 0x01;
+    const Loader = exr
+      ? (await import('three/addons/loaders/EXRLoader.js')).EXRLoader
+      : (await import('three/addons/loaders/HDRLoader.js')).HDRLoader;
+    const url = URL.createObjectURL(new Blob([bytes]));
+    let source, target;
     try {
-      if (isExr) {
-        const mod = await import('three/addons/loaders/EXRLoader.js');
-        LoaderClass = mod.EXRLoader;
-      } else {
-        const mod = await import('three/addons/loaders/HDRLoader.js');
-        LoaderClass = mod.HDRLoader;
-      }
-    } catch (e) {
-      if (typeof window !== 'undefined') {
-        LoaderClass = isExr ? window.EXRLoader : (window.HDRLoader || window.RGBELoader);
-      }
+      source = await new Loader().loadAsync(url);
+      if (!source.image?.width || !source.image?.height || !source.image?.data) throw new Error('Invalid HDR environment.');
+      source.mapping = THREE.EquirectangularReflectionMapping;
+      target = this._getPMREMGenerator()?.fromEquirectangular(source);
+    } catch (err) {
+      source?.dispose();
+      throw err;
+    } finally {
+      URL.revokeObjectURL(url);
     }
-
-    if (!LoaderClass) {
-      console.warn(`[EnvironmentStudio] ${isExr ? 'EXRLoader' : 'HDRLoader'} not found, using procedural HDRI fallback`);
-      return this.setHdriPreset('studio-softbox');
-    }
-
-    let url = fileOrUrl;
-    let needsRevoke = false;
-    const persistentHdrUrl = typeof fileOrUrl === 'string' && !fileOrUrl.startsWith('blob:') ? fileOrUrl : null;
-    if (fileOrUrl instanceof Blob || (typeof File !== 'undefined' && fileOrUrl instanceof File)) {
-      url = URL.createObjectURL(fileOrUrl);
-      needsRevoke = true;
-    }
-
-    const loader = new LoaderClass();
-    return new Promise((resolve, reject) => {
-      loader.load(
-        url,
-        (hdrTexture) => {
-          if (needsRevoke) URL.revokeObjectURL(url);
-          this.customHdrUrl = persistentHdrUrl;
-          if (this.customHdrSource && this.customHdrSource !== hdrTexture) {
-            try { this.customHdrSource.dispose(); } catch (_) {}
-          }
-          if (this.customHdrPmremTarget) {
-            try { this.customHdrPmremTarget.dispose(); } catch (_) {}
-            this.customHdrPmremTarget = null;
-          }
-          this.customHdrSource = hdrTexture;
-          this._activeRawSource = hdrTexture;
-
-          const pmrem = this._getPMREMGenerator();
-          if (pmrem) {
-            const rt = pmrem.fromEquirectangular(hdrTexture);
-            this.customHdrPmremTarget = rt;
-            const envMap = rt.texture;
-            this.customHdrTexture = envMap;
-            this._activeBaseEnvMap = envMap;
-            this._activeEnvMap = envMap;
-            if (this.scene) {
-              this.scene.userData = this.scene.userData || {};
-              this.scene.userData.rawEnvironmentSource = hdrTexture;
-            }
-            this.hdriEnabled = true;
-            this._applyEnvironmentMap(envMap);
-            this._emit('hdriChanged', { enabled: true, custom: true });
-            resolve(this._activeEnvMap || envMap);
-          } else {
-            this.customHdrTexture = hdrTexture;
-            this._activeBaseEnvMap = hdrTexture;
-            this._activeEnvMap = hdrTexture;
-            if (this.scene) {
-              this.scene.environment = hdrTexture;
-              this.scene.userData = this.scene.userData || {};
-              this.scene.userData.rawEnvironmentSource = hdrTexture;
-              if (this.showHdriBackground) {
-                this.scene.background = hdrTexture;
-              }
-            }
-            this.hdriEnabled = true;
-            resolve(hdrTexture);
-          }
-        },
-        undefined,
-        (err) => {
-          if (needsRevoke) URL.revokeObjectURL(url);
-          console.error('[EnvironmentStudio] Failed to load HDR/EXR:', err);
-          reject(err);
-        }
-      );
-    });
+    return {
+      dispose() { target?.dispose(); source.dispose(); },
+      commit: () => {
+        ++this._hdrRequest;
+        this.customHdrPmremTarget?.dispose();
+        this.customHdrSource?.dispose();
+        this.customHdrAsset = { format: exr ? 'exr' : 'hdr', bytes };
+        this.customHdrSource = this._activeRawSource = source;
+        this.customHdrPmremTarget = target || null;
+        this.customHdrTexture = this._activeBaseEnvMap = this._activeEnvMap = target?.texture || source;
+        if (this.scene) this.scene.userData.rawEnvironmentSource = source;
+        this.hdriEnabled = true;
+        this._applyEnvironmentMap(this.customHdrTexture);
+        this._emit('hdriChanged', { enabled: true, custom: true });
+        return this._activeEnvMap;
+      },
+    };
   }
 
   loadHdr(fileOrUrl) {
@@ -446,7 +410,8 @@ export class EnvironmentStudio {
     }
 
     this.currentHdriPreset = normKey;
-    this.customHdrUrl = null;
+    ++this._hdrRequest;
+    this.customHdrAsset = null;
     if (this.customHdrPmremTarget) {
       try { this.customHdrPmremTarget.dispose(); } catch (_) {}
       this.customHdrPmremTarget = null;
@@ -1854,6 +1819,8 @@ export class EnvironmentStudio {
       this._rotCam = null;
       this._rotMat = null;
     }
+    ++this._hdrRequest;
+    this.customHdrAsset = null;
     if (this.customHdrPmremTarget) {
       try { this.customHdrPmremTarget.dispose(); } catch (_) {}
       this.customHdrPmremTarget = null;

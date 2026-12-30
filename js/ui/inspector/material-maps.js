@@ -4,6 +4,31 @@
  */
 import * as THREE from 'three';
 import { TEX_SLOTS } from './material-pbr-controls.js';
+import { copySampling } from '../../core/texture-sampling.js';
+
+const mapKeys = { diffuse:'map', alpha:'alphaMap', normal:'normalMap', roughness:'roughnessMap' };
+
+// Replacing an image keeps the slot's UV convention. For an empty slot,
+// use the model's image origin without copying another slot's UV channel.
+export function prepareMapReplacement(texture, mesh, mat, slot, tileU, tileV) {
+  const source = mat[mapKeys[slot]];
+  if (source) {
+    copySampling(texture, source);
+  } else {
+    const related = slot === 'roughness' ? mat.metalnessMap : slot === 'alpha' ? mat.map : null;
+    if (related) copySampling(texture, related);
+    else {
+      const mapped = [mat.map, mat.normalMap, mat.roughnessMap, mat.metalnessMap, mat.alphaMap].find(t => t?.isTexture);
+      if (mapped) texture.flipY = mapped.flipY;
+      else mesh.traverseAncestors(parent => {
+        if (parent.userData._gltfDocument === true) texture.flipY = false;
+      });
+      texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+      texture.repeat.set(tileU, tileV);
+    }
+  }
+  texture.colorSpace = slot === 'diffuse' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+}
 
 export function bindMaterialMaps(ctx, card) {
   const {
@@ -21,11 +46,9 @@ export function bindMaterialMaps(ctx, card) {
       loader.load(dataUrl, (texture) => {
         const mat = getMat();
         const before = captureMatState();
-        texture.wrapS = THREE.RepeatWrapping;
-        texture.wrapT = THREE.RepeatWrapping;
         const tileU = parseFloat(card.body.querySelector('#mat-tile-u')?.value || 1);
         const tileV = parseFloat(card.body.querySelector('#mat-tile-v')?.value || 1);
-        texture.repeat.set(tileU, tileV);
+        prepareMapReplacement(texture, targetMesh, mat, slot, tileU, tileV);
 
         if (slot === 'diffuse' || slot === 'normal') {
           if (mat.userData) mat.userData.proceduralMap = null;
@@ -34,7 +57,6 @@ export function bindMaterialMaps(ctx, card) {
         }
 
         if (slot === 'diffuse') {
-          texture.colorSpace = THREE.SRGBColorSpace;
           mat.map = texture;
           if (mat.color && mat.color.r === 0 && mat.color.g === 0 && mat.color.b === 0) {
             mat.color.set('#ffffff');
@@ -49,12 +71,12 @@ export function bindMaterialMaps(ctx, card) {
             mat.alphaTest = 0.5;
           }
         } else if (slot === 'normal') {
-          texture.rotation = 0;
+          const isNew = !mat.normalMap;
           mat.normalMap = texture;
           const normScale = parseFloat(card.body.querySelector('#mat-user-normal-scale')?.value || 1.0);
           if (!mat.normalScale) {
             mat.normalScale = new THREE.Vector2(normScale, normScale);
-          } else {
+          } else if (isNew) {
             mat.normalScale.set(normScale, normScale);
           }
         } else if (slot === 'roughness') {

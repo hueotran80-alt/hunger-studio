@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import * as THREE from 'three';
 import { packSceneForRust, packSceneGeometryForRefit, packSceneToRustAbi, MAT_STRIDE, LIGHT_STRIDE } from '../js/render/scene-abi-adapter.js';
-import { RenderKernel, renderRust, splitRows, encodeTonemapMode } from '../js/render/rust-render-bridge.js';
+import { RenderKernel, renderRust, renderWorkerCount, splitRows, encodeTonemapMode } from '../js/render/rust-render-bridge.js';
 import { ShaderGraph, setShaderGraphForMaterial } from '../js/core/shader-graph.js';
 
 let passed = 0;
@@ -55,6 +55,58 @@ function buildScene() {
 const W = 256, H = 192;
 const { scene, camera } = buildScene();
 const packed = packSceneForRust({ scene, camera, width: W, height: H });
+
+await test('worker replication budget counts resident triangles and actual texture bytes', () => {
+  const repeated = {triCount:0, tlas:{uniqueTriCount: 2_000, effectiveTriCount:80_000_000}};
+  const large = {triCount:0, tlas:{uniqueTriCount: 1_900_000, effectiveTriCount:80_000_000}};
+  assert.equal(renderWorkerCount(repeated, 4, 8), 4);
+  assert.equal(renderWorkerCount(large, 8, 4), 1);
+  const textured = {...large, textures:{data:{byteLength:400*1024*1024}}};
+  assert.equal(renderWorkerCount(textured, 8, 8), 1);
+  assert.equal(renderWorkerCount(textured, 2, 16), 2);
+  assert.equal(renderWorkerCount(repeated, 1, 4), 1);
+});
+
+await test('CPU-only TLAS and direct texture upload match the dual ABI before and after refit', async () => {
+  const sc = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(48, 1, 0.1, 20);
+  cam.position.z = 4;
+  const geo = new THREE.PlaneGeometry(1.35, 1.35);
+  const map = new THREE.DataTexture(new Uint8Array([255,16,1,255, 8,128,221,255]), 2, 1);
+  const mat = new THREE.MeshStandardMaterial({map});
+  const left = new THREE.Mesh(geo, mat), right = new THREE.Mesh(geo, mat);
+  left.position.x = -0.8; right.position.x = 0.8;
+  const lamp = new THREE.DirectionalLight(0xffffff, 3);
+  lamp.position.z = 2;
+  sc.add(left, right, lamp);
+  const pack = () => packSceneForRust({scene:sc, camera:cam, width:32, height:32, supportTlas:true});
+  const p = pack();
+  assert.equal(p.triCount, 0);
+  assert.equal(p.tlas.instanceCount, 2);
+  assert.equal(p.textures.count, 1);
+  const cpu = await RenderKernel.create(), dual = await RenderKernel.create();
+  assert.equal(typeof cpu.x.rk_abi_commit_cpu, 'function');
+  assert.equal(typeof cpu.x.rk_texture_buffer, 'function');
+  dual.x = {...dual.x, rk_abi_commit_cpu:undefined, rk_texture_buffer:undefined};
+  const rows = k => k.renderRows({width:32, height:32, y0:0, y1:32, spp:2, seed:9}).accum;
+  try {
+    for (const k of [cpu, dual]) assert.ok(k.loadScene(p) > 0);
+    assert.equal(cpu.x.rk_abi_gpu_geom_len(), 0, 'CPU worker retained GPU geometry');
+    assert.ok(dual.x.rk_abi_gpu_geom_len() > 0, 'reference must build GPU geometry');
+    const before = rows(cpu);
+    assert.ok(before.every(Number.isFinite));
+    assert.ok(before.some((v,i) => i%4===0 && v>0.2 && v>before[i+2]*2), 'lost texture colour');
+    assert.deepStrictEqual(before, rows(dual));
+    right.position.y = 1;
+    const moved = pack();
+    for (const k of [cpu, dual]) assert.ok(k.refitScene(moved));
+    const after = rows(cpu);
+    assert.notDeepStrictEqual(after, before, 'stale instance transform');
+    assert.deepStrictEqual(after, rows(dual));
+  } finally {
+    cpu.dispose(); dual.dispose(); geo.dispose(); mat.dispose(); map.dispose();
+  }
+});
 
 await test('packer collects triangles, UVs, materials, lights and camera', () => {
   assert.ok(packed.triCount > 4000);

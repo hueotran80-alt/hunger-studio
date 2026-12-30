@@ -1,25 +1,10 @@
 /**
- * Web Blender Studio — Rust WASM Multi-Format DCC / CAD / Studio & ZIP Bundle Importer
- * File: js/exporters/dcc-bundle-importer.js
- *
- * Combines:
- *   1. High-speed Rust WASM geometry & material parsers (`crates/mesh_kernel/src/importers.rs`):
- *      - Wavefront `.obj` + `.mtl` + ZBrush `#MRGB` Polypaint & vertex-color OBJ
- *      - Autodesk 3ds Max `.3ds` (binary chunk hierarchy + material groups + Z-up -> Y-up)
- *      - MagicaVoxel `.vox` (RIFF binary voxels + RGBA palette + 6-neighbor hidden-face culling)
- *      - Pixar / Apple USD `.usda` & `.usdz` (`Mesh` prims + `UsdPreviewSurface` + embedded textures)
- *      - AutoCAD / Rhino `.dxf` (`3DFACE` & Polyface `POLYLINE` + ACI layer colors)
- *      - 3D Manufacturing `.3mf` (`3dmodel.model` XML + `<basematerials>` colors)
- *      - Geomview / CGAL / Houdini `.off` / `COFF`
- *      - Collada `.dae` (Maya / Cinema 4D / SketchUp XML geometry + materials + textures)
- *   2. Smart Virtual File System (VFS) for `.zip` archives, macOS Finder folder drag-and-drop,
- *      and multi-file selection (`.obj` + `.mtl` + `textures/*`, `.gltf` + `.bin` + `textures/*`,
- *      `.fbx` + `textures/*`), automatically stripping stale Windows/macOS absolute paths and
- *      auto-matching PBR texture channels (`basecolor/diff`, `normal`, `roughness`, `metallic`, `alpha`).
+ * Local asset bundles and the virtual filesystem shared by importers.
+ * OBJ, 3DS, VOX, DXF and OFF use mesh_kernel. usd-gltf reads USD, Three.js reads 3MF.
+ * The bundle dispatcher sends Collada to the existing Assimp worker.
  */
 
 import * as THREE from 'three';
-import { unzipSync } from 'three/addons/libs/fflate.module.js';
 import {
   initMeshKernel,
   isMeshKernelReady,
@@ -27,8 +12,8 @@ import {
   DCC_FORMAT_IDS,
 } from '../core/mesh-kernel-bridge.js';
 
-export const RUST_DCC_EXTENSIONS = new Set([
-  'obj', '3ds', 'vox', 'usda', 'usd', 'usdz', 'dxf', '3mf', 'off', 'coff', 'dae',
+export const DCC_EXTENSIONS = new Set([
+  'obj', '3ds', 'vox', 'usda', 'usd', 'usdc', 'usdz', 'dxf', '3mf', 'off', 'coff',
 ]);
 
 export const TEXTURE_EXTENSIONS = new Set([
@@ -36,7 +21,7 @@ export const TEXTURE_EXTENSIONS = new Set([
 ]);
 
 export const MODEL_PRIORITY_EXTENSIONS = [
-  'glb', 'gltf', 'vrm', 'fbx', 'obj', '3ds', 'dae', 'usda', 'usd', 'usdz', 'vox', '3mf', 'dxf', 'stl', 'ply', 'off', 'coff', 'step', 'stp', 'brep', 'iges', 'igs', 'blend',
+  'glb', 'gltf', 'vrm', 'fbx', 'obj', '3ds', 'dae', 'usda', 'usd', 'usdc', 'usdz', 'vox', '3mf', 'dxf', 'stl', 'ply', 'off', 'coff', 'step', 'stp', 'brep', 'iges', 'igs', 'blend',
 ];
 
 function getExt(name) {
@@ -93,14 +78,16 @@ export class VirtualAssetVFS {
       return;
     }
     const base = (norm.split('/').pop() || norm).toLowerCase();
-    this.entries.push({
+    const entry = {
       path: norm,
       lowerPath: norm.toLowerCase(),
       base,
       stem: getStem(base),
       ext: getExt(base),
       bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
-    });
+    };
+    this.entries.push(entry);
+    return entry;
   }
 
   addFile(file, relativePath = '') {
@@ -129,7 +116,7 @@ export class VirtualAssetVFS {
 
   async getBlobUrl(entry) {
     if (!entry) return null;
-    if (this._blobUrls.has(entry.lowerPath)) return this._blobUrls.get(entry.lowerPath);
+    if (this._blobUrls.has(entry)) return this._blobUrls.get(entry);
     if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
     let blob;
     if (entry.file) {
@@ -140,7 +127,7 @@ export class VirtualAssetVFS {
       blob = new Blob([bytes], { type: guessMime(entry.ext) });
     }
     const url = URL.createObjectURL(blob);
-    this._blobUrls.set(entry.lowerPath, url);
+    this._blobUrls.set(entry, url);
     return url;
   }
 
@@ -148,31 +135,50 @@ export class VirtualAssetVFS {
    * Resolves a referenced path (even if it contains artist machine paths like `C:\Users\...\textures\leaf.tga`)
    * against VFS entries by exact path, suffix path, basename, or stem fallback across texture formats.
    */
-  resolve(refPath, { allowTextureStemFallback = true } = {}) {
+  resolve(refPath, { allowTextureStemFallback = true, referring, strict = false, encoded = true } = {}) {
     if (!refPath) return null;
-    let decoded = String(refPath);
-    try { decoded = decodeURIComponent(decoded); } catch (_) {}
-    const norm = normalizePath(decoded).toLowerCase();
-    if (!norm) return null;
-    const base = norm.split('/').pop() || norm;
-
-    // 1. Exact path match
-    const exact = this.entries.find((e) => e.lowerPath === norm);
+    let raw = String(refPath).replace(/^"(.*)"$/,'$1').replace(/\\/g,'/');
+    if (encoded) {
+      try { raw = decodeURIComponent(raw); } catch (_) {}
+    }
+    const unique = list => {
+      if (list.length > 1) throw new Error('Ambiguous bundle path: ' + refPath);
+      return list[0];
+    };
+    const lookup = path => {
+      const key = path.normalize();
+      return unique(this.entries.filter(e => e.path === path))
+        || unique(this.entries.filter(e => e.path.normalize() === key))
+        || (!strict && unique(this.entries.filter(e => e.path.normalize().toLowerCase() === key.toLowerCase())));
+    };
+    const local = normalizePath(raw);
+    const folder = referring?.path.split('/').slice(0,-1) || [];
+    const parts = /^(?:[a-z]+:|\/)/i.test(raw) ? [] : folder;
+    for (const part of local.split('/')) {
+      if (part === '..') parts.pop();
+      else if (part && part !== '.') parts.push(part);
+    }
+    const path = parts.join('/');
+    const name = parts.at(-1);
+    if (!name) return null;
+    // A browser multi-file selection can have stripped all folders.
+    // Never borrow a different directory's file when the tree is present.
+    const exact = lookup(path);
     if (exact) return exact;
+    if (strict) return this.entries.every(e => !e.path.includes('/')) ? lookup(name) : null;
 
-    // 2. Suffix path match
-    const suffix = this.entries.find((e) => e.lowerPath.endsWith(`/${norm}`) || norm.endsWith(`/${e.lowerPath}`));
+    // Older OBJ/3DS/FBX assets may carry absolute paths from the author's PC.
+    const norm = local.toLowerCase();
+    const base = name.toLowerCase();
+    const suffix = unique(this.entries.filter(e => e.lowerPath.endsWith('/'+norm) || norm.endsWith('/'+e.lowerPath)));
     if (suffix) return suffix;
-
-    // 3. Basename match
-    const byBase = this.entries.find((e) => e.base === base);
+    const byBase = unique(this.entries.filter(e => e.base === base));
     if (byBase) return byBase;
-
     // 4. Stem match across image formats (e.g. `.tga` / `.tif` in `.mtl`/`.3ds` matched to `.png`/`.jpg`)
     if (allowTextureStemFallback) {
       const stem = getStem(base);
       if (stem) {
-        const byStem = this.entries.find((e) => TEXTURE_EXTENSIONS.has(e.ext) && e.stem === stem);
+        const byStem = unique(this.entries.filter((e) => TEXTURE_EXTENSIONS.has(e.ext) && e.stem === stem));
         if (byStem) return byStem;
       }
     }
@@ -187,14 +193,45 @@ export class VirtualAssetVFS {
     return null;
   }
 
-  findCompanionMtl(objEntry) {
-    const mtls = this.entries.filter((e) => e.ext === 'mtl');
-    if (mtls.length === 0) return null;
-    if (objEntry) {
-      const sameStem = mtls.find((m) => m.stem === objEntry.stem);
-      if (sameStem) return sameStem;
+  _resolveLibraries(objEntry,bytes) {
+    if (objEntry.materialLibrary) return [objEntry.materialLibrary];
+    const declared = new Set();
+    const text = new TextDecoder().decode(bytes);
+    for (const m of text.matchAll(/^[ \t]*mtllib[ \t]+([^\r\n]+)/gim)) {
+      const names = m[1].split(/\s+#/)[0].trim();
+      const lookup = name => this.resolve(name,{ referring:objEntry, allowTextureStemFallback:false, encoded:false });
+      const one = lookup(names);
+      if (one) declared.add(one);
+      else for (const name of names.match(/"[^"]+"|\S+/g) || []) {
+        const entry = lookup(name);
+        if (!entry) throw new Error('Missing OBJ material library: '+name);
+        declared.add(entry);
+      }
     }
-    return mtls[0];
+    if (!declared.size) {
+      const mtls = this.entries.filter(e => e.ext === 'mtl');
+      const candidates = mtls.filter(e => e.stem === objEntry.stem);
+      if (candidates.length === 1) declared.add(candidates[0]);
+      else if (mtls.length === 1) declared.add(mtls[0]);
+      else if (mtls.length > 1) throw new Error('Ambiguous OBJ material library. Include mtllib in the OBJ.');
+    }
+    return declared;
+  }
+
+  async materialLibraries(objEntry,bytes) {
+    const declared = this._resolveLibraries(objEntry,bytes);
+    const byName = new Map();
+    const sources = [];
+    for (const file of declared) {
+      const source = new TextDecoder().decode(await this.getBytes(file));
+      for (const m of source.matchAll(/^[ \t]*newmtl[ \t]+([^\r\n]+)/gim)) {
+        const name = m[1].trim();
+        if (byName.has(name)) throw new Error('Duplicate OBJ material: '+name);
+        byName.set(name,file);
+      }
+      sources.push(source);
+    }
+    return { bytes:sources.length ? new TextEncoder().encode(sources.join('\n')) : null, byName };
   }
 
   textureEntries() {
@@ -275,38 +312,32 @@ export async function extractDroppedItems(dataTransfer) {
 async function loadTextureFromVfsEntry(vfs, entry, { srgb = true } = {}) {
   if (!entry) return null;
 
+  let tex;
   if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
-    const blobUrl = await vfs.getBlobUrl(entry);
-    if (blobUrl) {
-      try {
-        const img = await new Promise((resolve, reject) => {
-          const el = new Image();
-          el.crossOrigin = 'anonymous';
-          el.onload = () => resolve(el);
-          el.onerror = () => reject(new Error(`Failed to decode image ${entry.path}`));
-          el.src = blobUrl;
-        });
-        const tex = new THREE.Texture(img);
-        tex.name = entry.base;
-        tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-        tex.wrapS = THREE.RepeatWrapping;
-        tex.wrapT = THREE.RepeatWrapping;
-        tex.needsUpdate = true;
-        return tex;
-      } catch (err) {
-        console.warn('[DCCImporter] Image decode warning:', err?.message || err);
-      }
+    const url = await vfs.getBlobUrl(entry);
+    if (!url) throw new Error(`Cannot read image ${entry.path}`);
+    const image = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Failed to decode image ${entry.path}`));
+      el.src = url;
+    });
+    tex = new THREE.Texture(image);
+  } else if (globalThis.process?.versions?.node && entry.ext === 'png') {
+    // Node integration tools have no DOM image decoder. Keep pngjs out of
+    // browser builds and check the actual image including chunk CRCs.
+    const decoder = 'pngjs';
+    const { PNG } = await import(/* @vite-ignore */ decoder);
+    const source = Buffer.from(await vfs.getBytes(entry));
+    if (source.length < 24 || source.readUInt32BE(16) * source.readUInt32BE(20) > 16777216) {
+      throw new Error(`Invalid or oversized PNG ${entry.path}`);
     }
+    const { data, width, height } = PNG.sync.read(source);
+    tex = new THREE.DataTexture(new Uint8Array(data), width, height, THREE.RGBAFormat);
+    tex.flipY = true;
+  } else {
+    throw new Error(`Image decoder unavailable for ${entry.path}.`);
   }
-
-  // Headless Node fallback: construct 2x2 DataTexture so unit tests can verify map binding without DOM Image
-  const data = new Uint8Array([
-    220, 220, 220, 255,
-    180, 220, 180, 255,
-    180, 220, 180, 255,
-    220, 220, 220, 255,
-  ]);
-  const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
   tex.name = entry.base;
   tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
@@ -346,7 +377,9 @@ function autoMatchLoosePbrTextures(matSpec, submeshName, texEntries, totalMateri
   }
 
   // If there is exactly 1 image in a single-material bundle and still no mapKd, treat it as Base Color
-  if (!matSpec.mapKd && totalMaterials <= 1 && pool.length === 1) {
+  if (!matSpec.mapKd && totalMaterials <= 1 && pool.length === 1 &&
+      !Object.values(matSpec).includes(pool[0].path) &&
+      !/norm|rough|metal|spec|_ao|occ|bump|disp|height|alpha|opac|mask/i.test(pool[0].stem)) {
     matSpec.mapKd = pool[0].path;
   }
 }
@@ -354,7 +387,7 @@ function autoMatchLoosePbrTextures(matSpec, submeshName, texEntries, totalMateri
 /**
  * Builds a Three.js `Object3D` (`Mesh` or `Group`) from Rust WASM `parseDccModelInWasm` output + `VirtualAssetVFS`.
  */
-export async function buildThreeObjectFromWasmImport(wasmRes, vfs, rootName = 'Imported_Model') {
+export async function buildThreeObjectFromWasmImport(wasmRes, vfs, rootName = 'Imported_Model', libraries) {
   if (!wasmRes || wasmRes.triangleCount === 0) return null;
   const { positions, normals, uvs, colors, indices, meta } = wasmRes;
   const matSpecs = Array.isArray(meta?.materials) ? meta.materials : [];
@@ -385,11 +418,11 @@ export async function buildThreeObjectFromWasmImport(wasmRes, vfs, rootName = 'I
 
   const hasVertexColorsGlobal = colors.length === positions.length && colors.length > 0;
   const texCache = new Map();
-  const getTex = async (refPath, srgb) => {
+  const getTex = async (refPath, srgb, referring) => {
     if (!vfs || !refPath) return null;
-    const entry = vfs.resolve(refPath);
-    if (!entry) return null;
-    const key = `${entry.lowerPath}:${srgb ? 1 : 0}`;
+    const entry = vfs.resolve(refPath,{referring,encoded:false});
+    if (!entry) throw new Error(`Missing texture ${refPath}. Include the image in the model bundle.`);
+    const key = `${entry.path}:${srgb ? 1 : 0}`;
     if (!texCache.has(key)) {
       texCache.set(key, await loadTextureFromVfsEntry(vfs, entry, { srgb }));
     }
@@ -401,15 +434,16 @@ export async function buildThreeObjectFromWasmImport(wasmRes, vfs, rootName = 'I
   for (let mi = 0; mi < matSpecs.length; mi++) {
     const spec = { ...matSpecs[mi] };
     const ownerSub = subSpecs.find((s) => s.materialIndex === mi);
-    autoMatchLoosePbrTextures(spec, ownerSub?.name || rootName, texEntries, matSpecs.length);
+    const library = libraries?.byName.get(spec.name);
+    if (!library) autoMatchLoosePbrTextures(spec, ownerSub?.name || rootName, texEntries, matSpecs.length);
 
     const [map, normalMap, roughnessMap, metalnessMap, emissiveMap, alphaMap] = await Promise.all([
-      getTex(spec.mapKd, true),
-      getTex(spec.mapNormal, false),
-      getTex(spec.mapRoughness, false),
-      getTex(spec.mapMetallic, false),
-      getTex(spec.mapEmissive, true),
-      getTex(spec.mapAlpha, false),
+      getTex(spec.mapKd, true, library),
+      getTex(spec.mapNormal, false, library),
+      getTex(spec.mapRoughness, false, library),
+      getTex(spec.mapMetallic, false, library),
+      getTex(spec.mapEmissive, true, library),
+      getTex(spec.mapAlpha, false, library),
     ]);
 
     const colArr = Array.isArray(spec.color) ? spec.color : [0.85, 0.85, 0.85];
@@ -527,62 +561,23 @@ export async function buildThreeObjectFromWasmImport(wasmRes, vfs, rootName = 'I
 }
 
 /**
- * Parses a single Rust-supported DCC / CAD / Studio file (or ZIP/USDZ/3MF archive) via WASM.
+ * Dispatch placement-aware readers before the flat mesh WASM formats.
  */
-export async function importDccWithRustWasm(mainEntry, vfs, rootName = 'Imported_Model') {
-  if (!isMeshKernelReady()) {
-    await initMeshKernel();
-  }
+export async function importDccEntry(mainEntry, vfs, rootName = 'Imported_Model', signal) {
   const ext = mainEntry.ext;
   const bytes = await vfs.getBytes(mainEntry);
   if (!bytes || bytes.byteLength === 0) {
     throw new Error(`Empty file: ${mainEntry.path}`);
   }
 
-  if (ext === 'usdz') {
-    const entries = unzipSync(bytes);
-    for (const [entryPath, entryBytes] of Object.entries(entries)) {
-      vfs.addBytes(entryPath, entryBytes);
-    }
-    const usdaEntry = vfs.entries.find((e) => e.ext === 'usda' || (e.ext === 'usd' && ! isUsdcCrate(e.bytes)));
-    if (!usdaEntry) {
-      const hasCrate = vfs.entries.some((e) => isUsdcCrate(e.bytes));
-      if (hasCrate) {
-        throw new Error('This .usdz contains Apple binary Crate (.usdc) instead of ASCII .usda. Please export as .glb or .usda.');
-      }
-      throw new Error('No readable .usda scene found inside .usdz archive.');
-    }
-    const usdaBytes = await vfs.getBytes(usdaEntry);
-    const wasmRes = parseDccModelInWasm('usda', usdaBytes, null);
-    return await buildThreeObjectFromWasmImport(wasmRes, vfs, rootName);
+  if (['usd','usda','usdc','usdz','3mf'].includes(ext)) {
+    const { readExchange } = await import('./exchange-readers.js');
+    return readExchange(mainEntry,vfs,bytes,signal);
   }
+  if (!isMeshKernelReady()) await initMeshKernel();
 
-  if (ext === '3mf') {
-    // `.3mf` can be either a ZIP OPC package (`3D/3dmodel.model`) or raw XML
-    const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-    let xmlBytes = bytes;
-    if (isZip) {
-      const entries = unzipSync(bytes);
-      const modelKey = Object.keys(entries).find((k) => k.toLowerCase().endsWith('.model'));
-      if (!modelKey) throw new Error('Invalid .3mf archive: missing 3D/*.model XML.');
-      xmlBytes = entries[modelKey];
-    }
-    const wasmRes = parseDccModelInWasm('3mf', xmlBytes, null);
-    return await buildThreeObjectFromWasmImport(wasmRes, vfs, rootName);
-  }
-
-  if (ext === 'usd' && isUsdcCrate(bytes)) {
-    throw new Error('Binary Crate (.usdc) detected; use ASCII .usda or .glb for direct browser import.');
-  }
-
-  let auxBytes = null;
-  if (ext === 'obj') {
-    // Check `mtllib` inside OBJ or matching `.mtl` in VFS
-    const mtlEntry = vfs.findCompanionMtl(mainEntry);
-    if (mtlEntry) {
-      auxBytes = await vfs.getBytes(mtlEntry);
-    }
-  }
+  const libraries = ext === 'obj' ? await vfs.materialLibraries(mainEntry,bytes) : null;
+  const auxBytes = libraries?.bytes || null;
 
   const fmtKey = DCC_FORMAT_IDS[ext] ? ext : null;
   if (!fmtKey) {
@@ -593,14 +588,5 @@ export async function importDccWithRustWasm(mainEntry, vfs, rootName = 'Imported
   if (!wasmRes || wasmRes.triangleCount === 0) {
     throw new Error(`No valid 3D mesh geometry found in "${mainEntry.path}".`);
   }
-  return await buildThreeObjectFromWasmImport(wasmRes, vfs, rootName);
-}
-
-function isUsdcCrate(bytes) {
-  return Boolean(
-    bytes &&
-    bytes.length >= 8 &&
-    bytes[0] === 0x50 && bytes[1] === 0x58 && bytes[2] === 0x52 && bytes[3] === 0x2d &&
-    bytes[4] === 0x55 && bytes[5] === 0x53 && bytes[6] === 0x44 && bytes[7] === 0x43
-  );
+  return await buildThreeObjectFromWasmImport(wasmRes, vfs, rootName, libraries);
 }

@@ -1147,6 +1147,19 @@ fn append_instanced_emissive_samples(
     (added, blas_attr_backfill)
 }
 
+/// Consume the typed-array worker's staging buffers. CPU refits operate on
+/// SCENE directly. They need neither the GPU atlases nor a second BLAS cache.
+#[no_mangle]
+pub unsafe extern "C" fn rk_abi_commit_cpu() -> usize {
+    let st = std::mem::replace(abi(), AbiState::new());
+    SCENE = None;
+    let mats = parse_materials(&st.mats_raw, st.nmat);
+    sync_cpu_scene_from_abi(&st, &mats);
+    crate::scene().map_or(0, |sc| {
+        sc.bvh.nodes.len() + sc.cpu_tlas.as_ref().map_or(0, |t| t.nodes.len())
+    })
+}
+
 /// Builds final CWBVH8, TLAS, `instTex`, `LightBVH`, backfills `triAttr[ti*28+18] = ei + 1`,
 /// and optionally synchronizes the Rust CPU `Scene`.
 #[no_mangle]

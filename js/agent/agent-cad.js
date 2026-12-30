@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { AgentError, vec } from './agent-core.js';
 import {
   isOcctWorkerActive,
-  importStepToGeometry,
+  importStepToObject, localBrep,
   importBrepToGeometry,
   importIgesToGeometry,
   createCadPrimitiveGeometry,
@@ -22,6 +22,8 @@ import {
   healCadBrep,
   exportCadToStep,
 } from '../core/cad-occt-client.js';
+import { stepPayload } from '../exporters/cad-step.js';
+import { cadTransform } from '../core/cad-source.js';
 
 const SUPPORTED_PRIMITIVES = Object.freeze(['box', 'cylinder', 'sphere', 'cone', 'torus']);
 const SUPPORTED_BOOLEANS = Object.freeze(['cut', 'fuse', 'common', 'union', 'intersect']);
@@ -55,13 +57,21 @@ function requirePositiveNumber(value, name, toolId = '') {
   return value;
 }
 
-function requireBrepOfMesh(ctx, agentId, toolId) {
+async function requireBrepOfMesh(ctx, reqCtx, agentId, toolId) {
   const mesh = ctx.mesh(agentId);
   const brep = mesh.geometry?.userData?.occtBrep;
   if (typeof brep !== 'string' || !brep.trim()) {
     invalid(`Object '${agentId}' does not carry exact OCCT B-Rep data (occtBrep). Create it with cad.primitive/cad.extrude or import STEP/BREP/IGES first.`, toolId);
   }
-  return { mesh, brep };
+  try {
+    const geometry = mesh.geometry;
+    const local = await localBrep(geometry, workerOptions(reqCtx));
+    reqCtx.assertActive();
+    if (mesh.geometry !== geometry) throw new AgentError('E_TX_CONFLICT', 'CAD geometry changed.');
+    return { mesh, brep:local };
+  } catch (err) {
+    throw normalizeCadError(err, reqCtx, toolId);
+  }
 }
 
 function workerOptions(reqCtx, input = {}) {
@@ -171,34 +181,6 @@ function validateRadiusOrArray(value, name, toolId) {
   return requirePositiveNumber(value, name, toolId);
 }
 
-function matrixToOcctRowMajor(mat4, toolId) {
-  const pos = new THREE.Vector3();
-  const quat = new THREE.Quaternion();
-  const scale = new THREE.Vector3();
-  mat4.decompose(pos, quat, scale);
-  if (Math.abs(scale.x) <= 1e-9 || Math.abs(scale.y) <= 1e-9 || Math.abs(scale.z) <= 1e-9) {
-    invalid('Cannot apply singular (zero) world scale to CAD B-Rep.', toolId);
-  }
-  const uniform = Math.abs(scale.x - scale.y) <= 1e-5 && Math.abs(scale.y - scale.z) <= 1e-5 && scale.x > 0;
-  const e = mat4.elements;
-  const isIdentity = Math.abs(e[0] - 1) < 1e-6 && Math.abs(e[5] - 1) < 1e-6 && Math.abs(e[10] - 1) < 1e-6
-    && Math.abs(e[12]) < 1e-6 && Math.abs(e[13]) < 1e-6 && Math.abs(e[14]) < 1e-6
-    && Math.abs(e[1]) < 1e-6 && Math.abs(e[2]) < 1e-6 && Math.abs(e[4]) < 1e-6
-    && Math.abs(e[6]) < 1e-6 && Math.abs(e[8]) < 1e-6 && Math.abs(e[9]) < 1e-6;
-  if (isIdentity) return { matrix: null, affine: false };
-  const matrix = [
-    e[0], e[4], e[8], e[12],
-    e[1], e[5], e[9], e[13],
-    e[2], e[6], e[10], e[14],
-  ];
-  return { matrix, affine: !uniform };
-}
-
-function computeMatrixForStepExport(mesh) {
-  mesh.updateWorldMatrix(true, false);
-  return matrixToOcctRowMajor(mesh.matrixWorld, 'cad.exportStep');
-}
-
 function computeRelativeToolMatrix(targetMesh, toolMesh) {
   targetMesh.updateWorldMatrix(true, false);
   toolMesh.updateWorldMatrix(true, false);
@@ -207,7 +189,8 @@ function computeRelativeToolMatrix(targetMesh, toolMesh) {
     invalid('Target CAD mesh has singular world transform.', 'cad.boolean');
   }
   const rel = targetMesh.matrixWorld.clone().invert().multiply(toolMesh.matrixWorld);
-  const { matrix, affine } = matrixToOcctRowMajor(rel, 'cad.boolean');
+  if (rel.equals(new THREE.Matrix4())) return {};
+  const { matrix, affine } = cadTransform(rel);
   return { matrixB: matrix, affineB: affine };
 }
 
@@ -371,8 +354,8 @@ export function createCadTools(ctx) {
       if (!targetId || !toolIdArg) {
         invalid('cad.boolean requires targetId and toolId.', 'cad.boolean');
       }
-      const { mesh: targetMesh, brep: brepA } = requireBrepOfMesh(ctx, targetId, 'cad.boolean');
-      const { mesh: toolMesh, brep: brepB } = requireBrepOfMesh(ctx, toolIdArg, 'cad.boolean');
+      const { mesh: targetMesh, brep: brepA } = await requireBrepOfMesh(ctx, reqCtx, targetId, 'cad.boolean');
+      const { mesh: toolMesh, brep: brepB } = await requireBrepOfMesh(ctx, reqCtx, toolIdArg, 'cad.boolean');
       const { matrixB, affineB } = computeRelativeToolMatrix(targetMesh, toolMesh);
       let geometry;
       try {
@@ -423,7 +406,7 @@ export function createCadTools(ctx) {
       if (!agentId) invalid('cad.fillet requires agentId.', 'cad.fillet');
       const radius = validateRadiusOrArray(input.radius, 'radius', 'cad.fillet');
       validateTopologySelector(input.edgeSelector, 'edgeSelector', 'cad.fillet');
-      const { mesh, brep } = requireBrepOfMesh(ctx, agentId, 'cad.fillet');
+      const { mesh, brep } = await requireBrepOfMesh(ctx, reqCtx, agentId, 'cad.fillet');
       let geometry;
       try {
         geometry = await filletCadBrep(brep, {
@@ -455,7 +438,7 @@ export function createCadTools(ctx) {
           invalid('angleDeg must be strictly between 0 and 90 degrees.', 'cad.chamfer');
         }
       }
-      const { mesh, brep } = requireBrepOfMesh(ctx, agentId, 'cad.chamfer');
+      const { mesh, brep } = await requireBrepOfMesh(ctx, reqCtx, agentId, 'cad.chamfer');
       let geometry;
       try {
         geometry = await chamferCadBrep(brep, {
@@ -482,7 +465,7 @@ export function createCadTools(ctx) {
       let sourceBrep = null;
       let existingMesh = null;
       if (input.agentId) {
-        const found = requireBrepOfMesh(ctx, input.agentId, 'cad.extrude');
+        const found = await requireBrepOfMesh(ctx, reqCtx, input.agentId, 'cad.extrude');
         existingMesh = found.mesh;
         sourceBrep = found.brep;
       } else if (!input.profile && !input.brep) {
@@ -515,7 +498,7 @@ export function createCadTools(ctx) {
       let sourceBrep = null;
       let existingMesh = null;
       if (input.agentId) {
-        const found = requireBrepOfMesh(ctx, input.agentId, 'cad.revolve');
+        const found = await requireBrepOfMesh(ctx, reqCtx, input.agentId, 'cad.revolve');
         existingMesh = found.mesh;
         sourceBrep = found.brep;
       } else if (!input.profile && !input.brep) {
@@ -553,7 +536,7 @@ export function createCadTools(ctx) {
         invalid('thickness must be a finite nonzero number.', 'cad.shell');
       }
       validateTopologySelector(input.faceSelector, 'faceSelector', 'cad.shell');
-      const { mesh, brep } = requireBrepOfMesh(ctx, agentId, 'cad.shell');
+      const { mesh, brep } = await requireBrepOfMesh(ctx, reqCtx, agentId, 'cad.shell');
       let geometry;
       try {
         geometry = await shellCadBrep(brep, {
@@ -579,7 +562,7 @@ export function createCadTools(ctx) {
       const opts = typeof input === 'string' ? { agentId: input } : requireObject(input, 'options', 'cad.inspect');
       const agentId = opts.agentId;
       if (!agentId) invalid('cad.inspect requires agentId.', 'cad.inspect');
-      const { brep } = requireBrepOfMesh(ctx, agentId, 'cad.inspect');
+      const { brep } = await requireBrepOfMesh(ctx, reqCtx, agentId, 'cad.inspect');
       try {
         const res = await inspectCadBrep(brep, {
           ...workerOptions(reqCtx, opts),
@@ -599,7 +582,7 @@ export function createCadTools(ctx) {
       const opts = typeof input === 'string' ? { agentId: input } : requireObject(input, 'options', 'cad.heal');
       const agentId = opts.agentId;
       if (!agentId) invalid('cad.heal requires agentId.', 'cad.heal');
-      const { mesh, brep } = requireBrepOfMesh(ctx, agentId, 'cad.heal');
+      const { mesh, brep } = await requireBrepOfMesh(ctx, reqCtx, agentId, 'cad.heal');
       let geometry;
       try {
         geometry = await healCadBrep(brep, {
@@ -622,19 +605,30 @@ export function createCadTools(ctx) {
       if (typeof opts.data !== 'string' || !opts.data.trim()) {
         invalid('cad.importStep requires non-empty STEP text in data.', 'cad.importStep');
       }
-      let geometry;
+      let root;
       try {
-        geometry = await importStepToGeometry(opts.data, {
-          ...workerOptions(reqCtx, opts),
-          includeBrep: true,
+        root = await importStepToObject(opts.data, workerOptions(reqCtx,opts));
+        reqCtx.assertActive();
+        root.name = opts.name || root.name || 'CAD_STEP_Import';
+        applyTransformOverrides(root, opts);
+        root.traverse(o => {
+          if (!o.isMesh) return;
+          if (opts.color != null) o.material.color.set(opts.color);
+          o.castShadow = o.receiveShadow = true;
+          o.userData.cadMeta = { lastOp:'importStep', updatedAt:Date.now() };
         });
+        return await reqCtx.mutate('cad.importStep', () => {
+          ctx.sceneManager.addObject(root, null, false, false);
+          const agentId = ctx.ids.assign(root);
+          const parts = [];
+          root.traverse(o => { if (o.isMesh) parts.push(summarizeMeshGeometry(o,ctx.ids.assign(o))); });
+          ctx.changed();
+          return root.isMesh ? parts[0] : { agentId, name:root.name, parts, hasBrep:parts.every(p => p.hasBrep) };
+        }, { txMode:'deep' });
       } catch (err) {
+        if (!root?.parent) root?.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
         throw normalizeCadError(err, reqCtx, 'cad.importStep');
       }
-      return commitNewCadMesh(ctx, reqCtx, 'cad.importStep', geometry, opts, {
-        defaultName: opts.name || 'CAD_STEP_Import',
-        lastOp: 'importStep',
-      });
     },
 
     async importBrep(reqCtx, input = {}) {
@@ -681,21 +675,13 @@ export function createCadTools(ctx) {
       const opts = typeof input === 'string' ? { agentId: input } : requireObject(input, 'options', 'cad.exportStep');
       const agentId = opts.agentId;
       if (!agentId) invalid('cad.exportStep requires agentId.', 'cad.exportStep');
-      const { mesh, brep } = requireBrepOfMesh(ctx, agentId, 'cad.exportStep');
-      const { matrix, affine } = opts.applyWorldTransform === false
-        ? { matrix: null, affine: false }
-        : computeMatrixForStepExport(mesh);
+      const root = ctx.node(agentId);
       try {
-        const stepText = await exportCadToStep({
-          brep,
-          ...(matrix ? { matrix, affine } : {}),
-          ...(opts.unit ? { unit: opts.unit } : {}),
-          ...(opts.schema ? { schema: opts.schema } : {}),
-        }, workerOptions(reqCtx, opts));
+        const stepText = await exportCadToStep(stepPayload(root,opts),workerOptions(reqCtx,opts));
         reqCtx.assertActive();
         return {
           agentId,
-          bytes: stepText.length,
+          bytes: new TextEncoder().encode(stepText).length,
           unit: opts.unit || 'MM',
           schema: opts.schema || 'AP214',
           stepText,

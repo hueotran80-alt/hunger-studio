@@ -115,6 +115,18 @@ export async function computeBlobRef(data) {
   return `fnv128-${fnv128Hex(bytes)}-${bytes.byteLength}`;
 }
 
+// Portable packages can originate in a context without Web Crypto.
+// Verify with the algorithm used by the writer, including the byte count.
+export async function verifyPackagedBlob(ref, bytes) {
+  const actual = ref.startsWith('fnv128-')
+    ? `fnv128-${fnv128Hex(bytes)}-${bytes.byteLength}`
+    : await computeBlobRef(bytes);
+  if (ref.startsWith('sha256-') && !actual.startsWith('sha256-')) {
+    throw new Error('Cannot verify this project here. Open Studio over HTTPS or localhost.');
+  }
+  if (actual !== ref) throw new Error('Damaged WBS data. Open another project backup.');
+}
+
 export class MemoryBlobBackend {
   constructor() {
     this.kind = 'memory';
@@ -123,6 +135,10 @@ export class MemoryBlobBackend {
 
   async has(ref) {
     return this.entries.has(sanitizeRef(ref));
+  }
+
+  async storedSize(ref) {
+    return this.entries.get(sanitizeRef(ref))?.byteLength;
   }
 
   async put(ref, bytes, meta = {}) {
@@ -233,6 +249,12 @@ export class IndexedDBBlobBackend {
     return res !== undefined;
   }
 
+  async storedSize(ref) {
+    const key = sanitizeRef(ref);
+    const row = await this._tx('readonly', store => ({ __req: store.get(key) }));
+    return row?.byteLength ?? row?.bytes?.byteLength;
+  }
+
   async put(ref, bytes, meta = {}) {
     const key = sanitizeRef(ref);
     const copy = new Uint8Array(bytes.byteLength);
@@ -308,6 +330,16 @@ export class OPFSBlobBackend {
       return true;
     } catch (_) {
       return false;
+    }
+  }
+
+  async storedSize(ref) {
+    const dir = await this._getDir();
+    try {
+      const handle = await dir.getFileHandle(sanitizeRef(ref), { create: false });
+      return (await handle.getFile()).size;
+    } catch (error) {
+      if (error.name !== 'NotFoundError') throw error;
     }
   }
 
@@ -457,12 +489,17 @@ export class BlobStore {
     let packed = null;
     const ensurePacked = () => packed || (packed = packBlobForDisk(bytes, meta));
     const writeToBackend = async (targetBackend) => {
-      if (await targetBackend.has(ref)) {
+      // The content address describes the uncompressed input. Reusing a
+      // blob must report its stored length, even after reopening the store.
+      const storedBytes = targetBackend.storedSize
+        ? await targetBackend.storedSize(ref)
+        : (await targetBackend.has(ref) ? (await targetBackend.get(ref))?.byteLength : undefined);
+      if (storedBytes != null) {
         return {
           ref,
           byteLength: bytes.byteLength,
-          storedBytes: bytes.byteLength,
-          compressed: false,
+          storedBytes,
+          compressed: storedBytes < bytes.byteLength,
           mime: meta.mime || 'application/octet-stream',
           deduplicated: true,
           backend: targetBackend.kind,

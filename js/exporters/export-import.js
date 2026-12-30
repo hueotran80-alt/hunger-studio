@@ -1,4 +1,6 @@
 import {toast} from '../ui/notices.js';
+import { writeClipSelections, prepareProjectClips } from './project-clips.js';
+import { firstPlayableClip } from '../animation/clip-selection.js';
 /**
  * Web Blender Studio - Exporters & Importers Module
  * File: js/exporters/export-import.js
@@ -10,9 +12,13 @@ import {toast} from '../ui/notices.js';
  * - High-Res Viewport Screenshot & Render to PNG with resolution multipliers (1x, 2x, 4x) and transparent background options.
  */
 
+import { readGeometryAsset, preparePly, faceGeometry } from './simple-geometry.js';
+import { withLocalAssets } from './local-assets.js';
+import { cadSourceOf } from '../core/cad-source.js';
 import * as THREE from 'three';
 import { assertExportActive, runExportStage, validateExportOptions } from './export-lifecycle.js';
-import { captureGltfExport } from './gltf-export-snapshot.js';
+import { inEditorBranch, isEditorNode } from './export-scope.js';
+import { asGltfDocument, captureGltfExport, exportHierarchy, placeSelection } from './gltf-export-snapshot.js';
 import { isUnassignedClay } from '../core/editable-material.js';
 import { sunSettings } from '../render/studio-lighting.js';
 import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
@@ -25,9 +31,12 @@ import {
   dehydrateProjectBlobs,
   hydrateProjectBlobs,
 } from '../core/project-migrator.js';
-import { computeBlobRef, blobStore } from '../core/blob-store.js';
-import { validateProject, disposePrepared, repairProjectNormals } from './project-validation.js';
-import { dataBlockRegistry } from '../core/data-blocks.js';
+import { computeBlobRef, verifyPackagedBlob, blobStore } from '../core/blob-store.js';
+import { validateProject, validateSceneInventory, disposePrepared, repairProjectNormals, projectSceneState } from './project-validation.js';
+import { prepareExchangeUVs, samplerHints } from './texture-coordinates.js';
+import { dataBlockRegistry, forEachMaterialTexture } from '../core/data-blocks.js';
+import { glbImage, projectImageSource } from '../core/gltf-images.js';
+import { copySampling, requireSharedSampling } from '../core/texture-sampling.js';
 import { serializeScenePaintStacksSync, restoreScenePaintStacksSync } from '../core/paint-layers.js';
 import { hydrateMaterialShaderGraphs } from '../core/shader-compiler-three.js';
 import { getShaderGraphForMaterial, evaluateShaderBytecodeCPU } from '../core/shader-graph.js';
@@ -159,29 +168,9 @@ export class StudioExporter {
   /**
    * Filter out system objects, grid helpers, gizmos, transform controls
    */
-  _isExportableMesh(obj) {
-    if (!obj || !obj.isMesh) return false;
-    if (obj.userData && (obj.userData.isHelper || obj.userData.selectable === false)) {
-      return false;
-    }
-    if (obj.userData && obj.userData.isSystemObject) {
-      return false;
-    }
-    if (obj.isGridHelper || obj.isCameraHelper || obj.isPointLightHelper || obj.isDirectionalLightHelper) {
-      return false;
-    }
-    // Check parents for system tags (excluding Scene_Collection root container)
-    let p = obj.parent;
-    while (p) {
-      if (p.isTransformControls || (p.userData && p.userData.isHelper)) {
-        return false;
-      }
-      if (p.userData && p.userData.isSystemObject && p.name !== 'Scene_Collection') {
-        return false;
-      }
-      p = p.parent;
-    }
-    return true;
+  _isExportableMesh(obj, allowPoints = false) {
+    if (!obj || !(obj.isMesh || (allowPoints && obj.isPoints))) return false;
+    return obj.userData?.selectable !== false && !inEditorBranch(obj);
   }
 
   /**
@@ -189,21 +178,7 @@ export class StudioExporter {
    * studio gizmos/grid/studio-lighting/helpers.
    */
   _isProjectObject(obj) {
-    if (!obj || obj === this.scene) return false;
-    const root = this.sceneManager?.rootContainer;
-    let node = obj;
-    while (node) {
-      if (node.isTransformControls || node.isGridHelper || node.isCameraHelper ||
-          node.isPointLightHelper || node.isDirectionalLightHelper || node.isSpotLightHelper) {
-        return false;
-      }
-      if (node.userData?.isHelper) return false;
-      if (node.userData?.isSystemObject && node !== root && node.name !== 'Scene_Collection') {
-        return false;
-      }
-      node = node.parent;
-    }
-    return true;
+    return !!obj && obj !== this.scene && !inEditorBranch(obj);
   }
 
   /**
@@ -211,7 +186,7 @@ export class StudioExporter {
    * Object3D references inside userData would create circular JSON, so swap in
    * a plain clone for the duration of serialization and restore it after.
    */
-  _withPlainUserData(root, run) {
+  _withPlainUserData(root, run, canvasIds) {
     const restored = [];
     const seen = new WeakSet();
     const plain = (value, depth = 0) => {
@@ -255,16 +230,29 @@ export class StudioExporter {
       return undefined;
     };
 
-    root.traverse((object) => {
-      const userData = object.userData;
-      if (!userData || typeof userData !== 'object' || Object.keys(userData).length === 0) return;
-      restored.push([object, userData]);
-      object.userData = plain(userData) || {};
-    });
-
+    const textures = new Map();
     try {
+      root.traverse((object) => {
+        if (object.material) for (const material of [object.material].flat()) {
+          forEachMaterialTexture(material, texture => {
+            if (textures.has(texture)) return;
+            const proxy = projectImageSource(texture.source, bytes => this._bytesToBase64(bytes));
+            if (proxy) {
+              textures.set(texture,texture.source);
+              texture.source = proxy;
+            } else if (canvasIds && typeof HTMLCanvasElement !== 'undefined' && texture.image instanceof HTMLCanvasElement) {
+              canvasIds.add(texture.source.uuid);
+            }
+          });
+        }
+        const userData = object.userData;
+        if (!userData || typeof userData !== 'object' || Object.keys(userData).length === 0) return;
+        restored.push([object, userData]);
+        object.userData = plain(userData) || {};
+      });
       return run();
     } finally {
+      textures.forEach((source,texture) => { texture.source = source; });
       restored.forEach(([object, userData]) => { object.userData = userData; });
     }
   }
@@ -361,9 +349,7 @@ export class StudioExporter {
       : Boolean(m?.isMeshMatcapMaterial);
 
     const prepareNode = node => {
-      if (hideHelpers && node !== root && node.name !== 'Scene_Collection' &&
-          (node.isTransformControls || node.isGridHelper ||
-           (node.userData && (node.userData.isHelper || (node.userData.isSystemObject && !node.children.length))))) {
+      if (hideHelpers && node !== root && isEditorNode(node)) {
         if (node.visible) {
           node.visible = false;
           hiddenItems.push(node);
@@ -470,6 +456,7 @@ export class StudioExporter {
   }
 
   _bytesToBase64(bytes) {
+    if (bytes.toBase64) return bytes.toBase64();
     let binary = '';
     const chunk = 0x8000;
     for (let i = 0; i < bytes.length; i += chunk) {
@@ -555,6 +542,8 @@ export class StudioExporter {
       if (!source || typeof source.toJSON !== 'function') continue;
       const snapshot = new THREE.BufferGeometry();
       snapshot.copy(source);
+      const cadSource = cadSourceOf(source);
+      if (cadSource) snapshot.userData = { ...source.userData, cadSource };
       snapshot.uuid = entry.uuid || key;
       snapshot.name = source.name || '';
       const json = snapshot.toJSON();
@@ -630,16 +619,11 @@ export class StudioExporter {
   /**
    * Collect all exportable meshes from a scene or object
    */
-  _collectMeshes(target) {
+  _collectMeshes(target, { onlyVisible = true } = {}) {
     const meshes = [];
     const root = target || this.scene;
 
-    if (root.isMesh && this._isExportableMesh(root)) {
-      meshes.push(root);
-      return meshes;
-    }
-
-    root.traverse((child) => {
+    root[onlyVisible ? 'traverseVisible' : 'traverse']((child) => {
       if (this._isExportableMesh(child)) {
         meshes.push(child);
       }
@@ -670,7 +654,7 @@ export class StudioExporter {
     } = options;
 
     return this._withExportableScene(target || this.sceneManager?.rootContainer || this.scene, 'obj', (exportRoot) => {
-      const meshes = this._collectMeshes(target || exportRoot);
+      const meshes = this._collectMeshes(exportHierarchy(exportRoot,target,options,'obj'),options);
       if (meshes.length === 0) {
         const msg = 'No exportable 3D meshes found in target.';
         console.warn('[StudioExporter]', msg);
@@ -693,7 +677,7 @@ export class StudioExporter {
 
       for (let m = 0; m < meshes.length; m++) {
         const mesh = meshes[m];
-        const geom = mesh.geometry;
+        const geom = faceGeometry(mesh,worldTransform);
         if (!geom) continue;
 
         mesh.updateMatrixWorld(true);
@@ -845,7 +829,7 @@ export class StudioExporter {
     } = options;
 
     return this._withExportableScene(target || this.sceneManager?.rootContainer || this.scene, 'stl', (exportRoot) => {
-    const meshes = this._collectMeshes(target || exportRoot);
+    const meshes = this._collectMeshes(exportHierarchy(exportRoot,target,options,'stl'),options);
     if (meshes.length === 0) {
       const msg = 'No printable 3D meshes found to export as STL.';
       console.warn('[StudioExporter]', msg);
@@ -902,7 +886,7 @@ export class StudioExporter {
       const normal = new THREE.Vector3();
 
       for (const mesh of meshes) {
-        const geom = mesh.geometry;
+        const geom = faceGeometry(mesh);
         if (!geom) continue;
         const posAttr = geom.getAttribute('position');
         const indexAttr = geom.getIndex();
@@ -968,7 +952,7 @@ export class StudioExporter {
       const normal = new THREE.Vector3();
 
       for (const mesh of meshes) {
-        const geom = mesh.geometry;
+        const geom = faceGeometry(mesh);
         if (!geom) continue;
         const posAttr = geom.getAttribute('position');
         const indexAttr = geom.getIndex();
@@ -1027,7 +1011,7 @@ export class StudioExporter {
    * @returns {string} JSON string
    */
   /**
-   * Build the structured v5 project payload without stringifying or downloading.
+   * Build the structured v6 project payload without stringifying or downloading.
    * Shared by exportProjectJSON, exportProjectPackage (.wbs), and autosave.
    * @param {Object} [options]
    * @returns {Object}
@@ -1081,7 +1065,9 @@ export class StudioExporter {
         studio: envStudio ? {
           hdriEnabled: Boolean(envStudio.hdriEnabled),
           currentHdriPreset: envStudio.currentHdriPreset || null,
-          customHdrUrl: envStudio.customHdrUrl || null,
+          ...(envStudio.customHdrAsset ? { hdr: {
+            format: envStudio.customHdrAsset.format, b64: this._bytesToBase64(envStudio.customHdrAsset.bytes)
+          } } : {}),
           showHdriBackground: Boolean(envStudio.showHdriBackground),
           environmentIntensity: Number.isFinite(envStudio.environmentIntensity) ? envStudio.environmentIntensity : 1.0,
           environmentRotation: Number.isFinite(envStudio.environmentRotation) ? envStudio.environmentRotation : 0,
@@ -1164,7 +1150,8 @@ export class StudioExporter {
       return {
         uuid: mesh.uuid,
         name: mesh.name || 'Object',
-        type: mesh.isMesh ? 'Mesh' : 'Group',
+        type: mesh.isPoints ? 'Points' : 'Mesh',
+        ...(mesh.isInstancedMesh ? { instanceCount: mesh.count } : {}),
         visible: mesh.visible,
         position: [mesh.position.x, mesh.position.y, mesh.position.z],
         rotation: [mesh.rotation.x, mesh.rotation.y, mesh.rotation.z],
@@ -1175,7 +1162,10 @@ export class StudioExporter {
       };
     };
 
-    scene.traverse((obj) => {
+    // The header and the serialized graph must describe the same project.
+    // Viewport tools (e.g. the paint/sculpt cursors) live beside this root.
+    const root = this.sceneManager?.rootContainer || this.sceneManager?.scene || scene;
+    const describeObject = obj => {
       if (obj.userData && (obj.userData.isHelper || obj.userData.isSystemObject)) {
         return;
       }
@@ -1189,100 +1179,21 @@ export class StudioExporter {
           position: [obj.position.x, obj.position.y, obj.position.z],
           castShadow: !!obj.castShadow
         });
-      } else if (this._isExportableMesh(obj)) {
+      } else if (this._isExportableMesh(obj,true)) {
         projectData.objects.push(serializeMesh(obj));
       }
-    });
+    };
 
-    const root = this.sceneManager?.rootContainer || this.sceneManager?.scene || scene;
     const timeline = this._resolveTimelineEngine();
 
     const restoreExportState = this._prepareExportState(root, 'project', { hideHelpers: false });
 
-    // Smart Alpha-Preserving WebP Texture Serializer:
-    //   1. Encodes color maps (map/emissiveMap) >128px as WebP with alpha while keeping ALL linear data maps
-    //      (normalMap, roughnessMap, metalnessMap, aoMap, clearcoatNormalMap, bumpMap, displacementMap) lossless PNG!
-    const dataMapImages = new WeakSet();
-    if (root) {
-      root.traverse((obj) => {
-        if (!obj.material) return;
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        for (const m of mats) {
-          if (!m) continue;
-          for (const slot of [
-            'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap',
-            'clearcoatNormalMap', 'clearcoatRoughnessMap', 'clearcoatMap',
-            'bumpMap', 'displacementMap', 'thicknessMap', 'transmissionMap',
-            'specularIntensityMap', 'iridescenceMap', 'iridescenceThicknessMap',
-            'anisotropyMap', 'sheenRoughnessMap', 'alphaMap', 'lightMap'
-          ]) {
-            if (m[slot]?.image) dataMapImages.add(m[slot].image);
-          }
-        }
-      });
-    }
-    const origGetDataURL = THREE.ImageUtils?.getDataURL;
-    let scratchEncodeCanvas = null;
-    if (THREE.ImageUtils && typeof origGetDataURL === 'function' && options.useWebpTextures !== false) {
-      THREE.ImageUtils.getDataURL = (image) => {
-        if (!image) return '';
-        const encodeToCanvas = (img, mime, quality) => {
-          if (typeof document === 'undefined') return origGetDataURL.call(THREE.ImageUtils, img);
-          const w = Number(img.width || img.naturalWidth || 0);
-          const h = Number(img.height || img.naturalHeight || 0);
-          if (!w || !h) return origGetDataURL.call(THREE.ImageUtils, img);
-          let canvas;
-          if (typeof HTMLCanvasElement !== 'undefined' && img instanceof HTMLCanvasElement) {
-            canvas = img;
-          } else {
-            if (!scratchEncodeCanvas) scratchEncodeCanvas = document.createElement('canvas');
-            scratchEncodeCanvas.width = w;
-            scratchEncodeCanvas.height = h;
-            const ctx = scratchEncodeCanvas.getContext('2d');
-            ctx.clearRect(0, 0, w, h);
-            if (typeof ImageData !== 'undefined' && img instanceof ImageData) {
-              ctx.putImageData(img, 0, 0);
-            } else if (img.data && img.width && img.height) {
-              const clamped = img.data instanceof Uint8ClampedArray
-                ? img.data
-                : new Uint8ClampedArray(img.data.buffer, img.data.byteOffset, img.data.byteLength);
-              ctx.putImageData(new ImageData(clamped, w, h), 0, 0);
-            } else {
-              ctx.drawImage(img, 0, 0, w, h);
-            }
-            canvas = scratchEncodeCanvas;
-          }
-          const url = quality !== undefined ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
-          return typeof url === 'string' && url.startsWith('data:') ? url : canvas.toDataURL('image/png');
-        };
-        // Linear data maps ALWAYS stay lossless PNG even when > 2048px (avoiding Three.js ImageUtils >2048 JPEG downgrade!)
-        if (dataMapImages.has(image)) {
-          try {
-            return encodeToCanvas(image, 'image/png');
-          } catch (_) {
-            return origGetDataURL.call(THREE.ImageUtils, image);
-          }
-        }
-        if (typeof image.src === 'string' && /^data:image\/(webp|jpeg)/i.test(image.src)) {
-          return image.src;
-        }
-        if (typeof document === 'undefined') {
-          return origGetDataURL.call(THREE.ImageUtils, image);
-        }
-        const w = Number(image.width || image.naturalWidth || 0);
-        const h = Number(image.height || image.naturalHeight || 0);
-        if (!w || !h || (w <= 128 && h <= 128)) {
-          return origGetDataURL.call(THREE.ImageUtils, image);
-        }
-        try {
-          return encodeToCanvas(image, 'image/webp', 0.88);
-        } catch (_) {
-          return origGetDataURL.call(THREE.ImageUtils, image);
-        }
-      };
-    }
-
+    // Project saves must not transcode each iteration. Pinned Three preserves
+    // data URLs and uses PNG for canvas and bitmap sources.
     try {
+      // Count the saved InstancedMesh placeholders, not the transient
+      // per-camera LOD buckets. Scatter transforms live on the group.
+      root.traverse(describeObject);
       // v5: keep DataBlockRegistry synchronized before sceneGraph serialization so
       // `userData.dataBlockIds` and shared refcounts persist in the project file.
       if (root) {
@@ -1302,50 +1213,18 @@ export class StudioExporter {
           const sg = instSys.serializeScatterGroups(root);
           if (Object.keys(sg).length > 0) projectData.scatterGroups = sg;
         }
-        const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON()));
-        // Preserve sheenColorMap & sheenRoughnessMap on MeshPhysicalMaterial (dropped by older Three.Material.toJSON)
-        if (rawGraph && Array.isArray(rawGraph.materials)) {
-          const matByUuid = new Map();
-          root.traverse((obj) => {
-            const ms = Array.isArray(obj.material) ? obj.material : (obj.material ? [obj.material] : []);
-            for (const m of ms) if (m?.uuid) matByUuid.set(m.uuid, m);
-          });
-          rawGraph.textures = rawGraph.textures || [];
-          rawGraph.images = rawGraph.images || [];
-          const texMap = new Map(rawGraph.textures.map((t) => [t.uuid, t]));
-          const imgMap = new Map(rawGraph.images.map((im) => [im.uuid, im]));
-          const ensureTexSerialized = (tex) => {
-            if (!tex?.uuid) return null;
-            if (!texMap.has(tex.uuid)) {
-              const meta = { images: Object.fromEntries(imgMap), textures: Object.fromEntries(texMap) };
-              const tJson = tex.toJSON(meta);
-              rawGraph.textures.push(tJson);
-              texMap.set(tex.uuid, tJson);
-              for (const [iu, ij] of Object.entries(meta.images)) {
-                if (!imgMap.has(iu)) {
-                  rawGraph.images.push(ij);
-                  imgMap.set(iu, ij);
-                }
-              }
-            }
-            return tex.uuid;
-          };
-          for (const mj of rawGraph.materials) {
-            const liveMat = matByUuid.get(mj.uuid);
-            if (!liveMat?.isMeshPhysicalMaterial) continue;
-            // Infinity is the physical material default. JSON would encode it as
-            // null, which is not a valid transmission uniform in Three.
-            if (!Number.isFinite(liveMat.attenuationDistance)) delete mj.attenuationDistance;
-            if (liveMat.sheenColorMap && !mj.sheenColorMap) mj.sheenColorMap = ensureTexSerialized(liveMat.sheenColorMap);
-            if (liveMat.sheenRoughnessMap && !mj.sheenRoughnessMap) mj.sheenRoughnessMap = ensureTexSerialized(liveMat.sheenRoughnessMap);
-          }
+        const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON(), options.canvasIds));
+        validateSceneInventory(rawGraph.object, projectData.objects, projectData.scatterGroups);
+        projectSceneState(root, rawGraph);
+        writeClipSelections(rawGraph, timeline);
+        // r187 serializes sheen textures itself. Omit the default Infinity
+        // instead of converting it into a null transmission uniform.
+        for (const m of rawGraph.materials || []) {
+          if (m.type === 'MeshPhysicalMaterial' && !Number.isFinite(m.attenuationDistance)) delete m.attenuationDistance;
         }
         projectData.sceneGraph = this._encodeSceneGraphBinary(rawGraph, root);
       }
     } finally {
-      if (THREE.ImageUtils && origGetDataURL) {
-        THREE.ImageUtils.getDataURL = origGetDataURL;
-      }
       restoreExportState();
     }
 
@@ -1355,7 +1234,13 @@ export class StudioExporter {
     if (root && typeof root.traverse === 'function') {
       root.traverse((obj) => {
         if (obj.isMesh && Array.isArray(obj.userData?.modifierStack) && obj.userData.modifierStack.length && obj.userData.baseGeometry) {
-          modifierSources[obj.uuid] = encodeGeometry(obj.userData.baseGeometry);
+          const base = obj.userData.baseGeometry;
+          const encoded = encodeGeometry(base);
+          if (base.userData?.occtBrep && cadSourceOf(base)) {
+            encoded.occtBrep = base.userData.occtBrep;
+            encoded.cadSource = base.userData.cadSource;
+          }
+          modifierSources[obj.uuid] = encoded;
         }
       });
     }
@@ -1485,10 +1370,12 @@ export class StudioExporter {
     if (camera.isPerspectiveCamera && Number.isFinite(saved.fov) && saved.fov > 0 && saved.fov < 180) {
       camera.fov = saved.fov;
     }
-    const near = Number.isFinite(saved.near) && (camera.isOrthographicCamera ? saved.near >= 0 : saved.near > 0)
-      ? saved.near : camera.near;
-    const far = Number.isFinite(saved.far) ? saved.far : camera.far;
-    if (far > near) {
+    // A negative orthographic near plane is valid. Reject an invalid pair
+    // together rather than combining half of it with the previous view.
+    const near = saved.near === undefined ? camera.near : saved.near;
+    const far = saved.far === undefined ? camera.far : saved.far;
+    if (Number.isFinite(near) && Number.isFinite(far) && far > near &&
+        (camera.isOrthographicCamera || near > 0)) {
       camera.near = near;
       camera.far = far;
     }
@@ -1509,7 +1396,10 @@ export class StudioExporter {
     if (finiteArray(saved.up, 3) && Math.hypot(...saved.up) > 0 && Number.isFinite(Math.hypot(...saved.up))) {
       camera.up.fromArray(saved.up);
     }
-    if (controls && finiteArray(saved.target, 3)) controls.target.fromArray(saved.target);
+    if (controls && finiteArray(saved.target, 3)) {
+      controls.target.fromArray(saved.target);
+      engine.fitOrbitLimits?.(camera, controls, camera.position.distanceTo(controls.target), true);
+    }
     controls?.update();
 
     if (finiteArray(saved.quaternion, 4)) {
@@ -1554,9 +1444,19 @@ export class StudioExporter {
     }
 
     const manifest = JSON.parse(strFromU8(manifestBytes));
+    // A portable file must be sufficient by itself. Never repair it silently
+    // using an autosave that won't exist on the recipient's machine.
+    const verified = new Set();
     const { data: hydrated } = await hydrateProjectBlobs(
       manifest,
-      async (ref) => entries[`blobs/${ref}`] || await blobStore.get(ref),
+      async ref => {
+        const value = entries[`blobs/${ref}`];
+        if (value && !verified.has(ref)) {
+          await verifyPackagedBlob(ref, value);
+          verified.add(ref);
+        }
+        return value;
+      },
       { strict: true }
     );
 
@@ -1680,6 +1580,8 @@ export class StudioExporter {
     // Parse the saved scene graph BEFORE touching the live scene: a truncated or
     // corrupt project file must never destroy the work currently on screen.
     let preloadedGraph = null;
+    let importedClips = [];
+    let packedPhysical = false;
     if (data.sceneGraph) {
       try {
         const loader = new THREE.ObjectLoader();
@@ -1695,34 +1597,11 @@ export class StudioExporter {
           throw new Error('Invalid scene root.');
         }
         preloadedGraph = await loader.parseAsync(graph);
+        packedPhysical = projectSceneState(preloadedGraph, graph, migration.sourceVersion);
         repairProjectNormals(preloadedGraph, data.objects);
-        // Restore sheenColorMap & sheenRoughnessMap if Three ObjectLoader did not attach them automatically
-        if (preloadedGraph && Array.isArray(graph?.materials) && Array.isArray(graph?.textures)) {
-          const matJsonByUuid = new Map(graph.materials.filter((m) => m.sheenColorMap || m.sheenRoughnessMap).map((m) => [m.uuid, m]));
-          if (matJsonByUuid.size > 0) {
-            const parsedImages = await new Promise((res) => {
-              const imgs = loader.parseImages(graph.images || [], () => res(imgs));
-              if (!graph.images?.length) res(imgs);
-            });
-            const parsedTextures = loader.parseTextures(graph.textures || [], parsedImages);
-            preloadedGraph.traverse((obj) => {
-              const ms = Array.isArray(obj.material) ? obj.material : (obj.material ? [obj.material] : []);
-              for (const m of ms) {
-                const mj = m?.uuid ? matJsonByUuid.get(m.uuid) : null;
-                if (!mj) continue;
-                if (mj.sheenColorMap && !m.sheenColorMap && parsedTextures[mj.sheenColorMap]) {
-                  m.sheenColorMap = parsedTextures[mj.sheenColorMap];
-                  m.needsUpdate = true;
-                }
-                if (mj.sheenRoughnessMap && !m.sheenRoughnessMap && parsedTextures[mj.sheenRoughnessMap]) {
-                  m.sheenRoughnessMap = parsedTextures[mj.sheenRoughnessMap];
-                  m.needsUpdate = true;
-                }
-              }
-            });
-          }
-        }
+        importedClips = prepareProjectClips(preloadedGraph, graph, migration.sourceVersion);
       } catch (err) {
+        if (preloadedGraph) disposePrepared([preloadedGraph]);
         throw new Error(
           'Unable to read scene from project file (the file may be corrupted or truncated). ' +
           'The current scene has been preserved. Details: ' + (err && err.message ? err.message : err)
@@ -1782,8 +1661,18 @@ export class StudioExporter {
     const legacyMeshes = [];
     const nodes = loaded ? children : legacyMeshes;
     const instSys = this._engine?.instancingSystem || globalThis.window?.instancingSystem;
-    let staged, groups;
+    const envStudioRestore = this._engine?.environmentStudio || globalThis.window?.environmentStudio;
+    const hdr = data.environment?.studio?.hdr;
+    let staged, groups, stagedHdr, hdrFile;
     try {
+      if (hdr) {
+        if (!['hdr', 'exr'].includes(hdr.format) || typeof hdr.b64 !== 'string' || !hdr.b64) {
+          throw new Error('Missing or invalid project environment.');
+        }
+        if (!envStudioRestore?.loadHDRFile) throw new Error('HDR environment loader unavailable.');
+        hdrFile = new File([this._base64ToBytes(hdr.b64)], 'environment.' + hdr.format);
+        stagedHdr = await envStudioRestore.prepareHDRFile?.(hdrFile);
+      }
       if (!loaded) for (const item of data.objects) legacyMeshes.push(this._prepareLegacyMesh(item));
       if (clearExisting && sm?.prepareReplacement) {
         staged = sm.prepareReplacement(nodes, data);
@@ -1794,10 +1683,12 @@ export class StudioExporter {
         }
       }
       if (clearExisting && options.beforeReplace && !await options.beforeReplace()) {
+        stagedHdr?.dispose();
         disposePrepared(nodes);
         return { success: false, cancelled: true };
       }
     } catch (err) {
+      stagedHdr?.dispose();
       disposePrepared(nodes);
       throw err;
     }
@@ -1817,7 +1708,7 @@ export class StudioExporter {
         // Fallback traverse & remove
         const toRemove = [];
         scene.traverse((child) => {
-          if (this._isExportableMesh(child)) toRemove.push(child);
+          if (this._isExportableMesh(child,true)) toRemove.push(child);
         });
         toRemove.forEach((obj) => {
           if (obj.parent) obj.parent.remove(obj);
@@ -1844,7 +1735,6 @@ export class StudioExporter {
     } else {
       scene.fog = null;
     }
-    const envStudioRestore = this._engine?.environmentStudio || (typeof window !== 'undefined' ? window.environmentStudio : null);
     if (clearExisting && data.environment?.studio?.skyEnabled) envStudioRestore?._resetStudioLighting?.();
     if (envStudioRestore && data.environment?.studio) {
       const st = data.environment.studio;
@@ -1853,17 +1743,16 @@ export class StudioExporter {
         if (Number.isFinite(st.environmentIntensity)) envStudioRestore.setEnvironmentIntensity?.(st.environmentIntensity);
         if (Number.isFinite(st.environmentRotation)) envStudioRestore.setEnvironmentRotation?.(st.environmentRotation);
         if (Number.isFinite(st.backgroundBlurriness)) envStudioRestore.setBackgroundBlurriness?.(st.backgroundBlurriness);
-        if (st.hdriEnabled) {
-          if (st.customHdrUrl && typeof envStudioRestore.loadHDRFile === 'function') {
-            envStudioRestore.loadHDRFile(st.customHdrUrl).catch(() => {});
-          } else if (st.currentHdriPreset && typeof envStudioRestore.setHdriPreset === 'function') {
-            envStudioRestore.setHdriPreset(st.currentHdriPreset);
-          } else {
-            envStudioRestore.enableHdri?.(true);
-          }
-        } else if (st.hdriEnabled === false) {
-          envStudioRestore.enableHdri?.(false);
-        }
+        if (stagedHdr) stagedHdr.commit();
+        else if (hdrFile) await envStudioRestore.loadHDRFile(hdrFile);
+        else if (st.customHdrUrl) {
+          // A project file must never initiate an arbitrary network request.
+          this.showToast('Legacy project references an external HDR. Reopen the original HDR file to restore it.', 'warn');
+          envStudioRestore.setHdriPreset?.(st.currentHdriPreset || 'studio-softbox');
+        } else if (st.currentHdriPreset && (st.hdriEnabled || envStudioRestore.customHdrSource)) {
+          envStudioRestore.setHdriPreset?.(st.currentHdriPreset);
+        } else if (st.hdriEnabled) envStudioRestore.enableHdri?.(true);
+        if (st.hdriEnabled === false) envStudioRestore.enableHdri?.(false);
         envStudioRestore.enableBackdrop?.(Boolean(st.backdropEnabled), st.backdropColor || undefined);
         envStudioRestore.enableSky?.(Boolean(st.skyEnabled), st.skyParams || {});
         if (this._engine?.lights) {
@@ -1920,7 +1809,13 @@ export class StudioExporter {
           if (node.isMesh && encoded) {
             // A single unreadable source must not abort the whole import.
             try {
-              node.userData.baseGeometry = decodeGeometry(encoded);
+              const base = decodeGeometry(encoded);
+              if (typeof encoded.occtBrep === 'string' && encoded.occtBrep) {
+                base.userData.sourceFormat = 'occt-brep';
+                base.userData.occtBrep = encoded.occtBrep;
+                base.userData.cadSource = encoded.cadSource;
+              }
+              node.userData.baseGeometry = base;
               node.userData.stackRevision = 0;
             } catch (err) {
               console.warn('[StudioExporter] Skipped corrupted modifier source:', err.message);
@@ -1988,14 +1883,13 @@ export class StudioExporter {
               console.warn('[StudioExporter] Skipped corrupted animationData:', err.message);
             }
           }
-          if (typeof timeline.attachClip === 'function') {
-            restoreRoot.traverse((node) => {
-              if (Array.isArray(node.animations)) {
-                node.animations.forEach((clip) => {
-                  try { timeline.attachClip(node, clip); } catch (_) { /* orphan track */ }
-                });
-              }
-            });
+          if (importedClips.length && typeof timeline.attachClip === 'function') {
+            for (const { node, clip, loop } of importedClips) {
+              timeline.attachClip(node, clip, { loop, syncRange: false, evaluate: false });
+            }
+            // Evaluate the saved frame only after all layers are restored.
+            // Appending a project must leave existing mixers untouched.
+            if (clearExisting) timeline.seek?.(timeline.currentFrame, true);
           }
         }
 
@@ -2050,6 +1944,17 @@ export class StudioExporter {
           }
         }));
       }
+      const vi = typeof document !== 'undefined' && document.documentElement?.lang === 'vi';
+      const warn = message => {
+        migration.warnings.push(message);
+        this.showToast(message, 'warn');
+      };
+      if (packedPhysical) warn(vi
+        ? 'Tệp chỉ lưu màu vật liệu 8 bit. Hãy nhập lại mô hình gốc nếu cần giữ màu HDR.'
+        : 'This file stored 8-bit material colours. Reimport the source model to recover HDR values.');
+      if (importedClips.some(binding => binding.usedDefault)) warn(vi
+        ? 'Tệp chưa lưu clip đang chọn. Đã dùng clip phát được đầu tiên. Hãy kiểm tra trên Timeline.'
+        : 'No active clip was saved. The first playable clip was selected. Check the Timeline.');
       console.log(`[StudioExporter] Restored v${data.meta?.schemaVersion || CURRENT_PROJECT_SCHEMA} scene graph with ${count} meshes.`);
       return {
         success: true,
@@ -2155,18 +2060,15 @@ export class StudioExporter {
     return this.captureRenderPNG(options);
   }
 
-  // Helper to load Three.js addons with CDN fallback (unpkg -> jsdelivr -> esm.sh)
+  // Explicit local imports keep the same patched modules in development,
+  // offline and production. Never silently fetch a different Three build.
   async _loadAddon(subpath) {
-    try {
-      return await import(`three/addons/${subpath}`);
-    } catch (e1) {
-      console.warn(`[StudioExporter] Failed to load addon from three/addons/${subpath}, trying jsdelivr CDN...`, e1);
-      try {
-        return await import(`https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/${subpath}`);
-      } catch (e2) {
-        console.warn(`[StudioExporter] jsdelivr failed, trying esm.sh...`, e2);
-        return await import(`https://esm.sh/three@0.187.0/examples/jsm/${subpath}`);
-      }
+    switch (subpath) {
+      case 'exporters/GLTFExporter.js': return import('three/addons/exporters/GLTFExporter.js');
+      case 'exporters/PLYExporter.js': return import('three/addons/exporters/PLYExporter.js');
+      case 'loaders/GLTFLoader.js': return import('three/addons/loaders/GLTFLoader.js');
+      case 'loaders/FBXLoader.js': return import('three/addons/loaders/FBXLoader.js');
+      default: throw new Error('Unknown Three.js addon: ' + subpath);
     }
   }
 
@@ -2185,7 +2087,7 @@ export class StudioExporter {
    * @param {Array<THREE.AnimationClip>} [options.animations] - Explicit animations
    * @param {boolean} [options.embedImages=true] - Embed textures
    * @param {boolean} [options.onlyVisible=true] - Export only visible objects
-   * @param {'none'|'quantize'|'quantize_webp'|'meshopt'|'meshopt_webp'} [options.compression='none'] - Client-side GLB compression mode
+   * @param {'none'|'auto'|'quantize'|'quantize_webp'|'meshopt'|'meshopt_webp'} [options.compression='none'] - Client-side GLB compression mode
    * @param {number} [options.webpQuality=0.85] - WebP quality (0..1) when compression uses WebP
    * @returns {Promise<{blob: Blob, buffer?: ArrayBuffer, json?: string, filename: string, compressionStats?: Object}>}
    */
@@ -2198,11 +2100,16 @@ export class StudioExporter {
     const { compression = 'none', quiet = false, signal, deadlineAtMs } = options;
     const { GLTFExporter } = await runExportStage(options, () => this._loadAddon('exporters/GLTFExporter.js'));
     try {
-      const result = await runExportStage(options, () => this._parseGLTF(new GLTFExporter(), target, options));
+      const exporter = new GLTFExporter();
+      exporter.register?.(samplerHints);
+      const result = await runExportStage(options, () => this._parseGLTF(exporter, target, options));
       assertExportActive(options);
       let buffer = result;
       let compressionStats;
-      if (compression !== 'none') {
+      if (compression === 'auto') {
+        const { chooseGlbDelivery } = await runExportStage(options, () => import('./glb-delivery.js'));
+        ({ buffer, stats: compressionStats } = await chooseGlbDelivery(result, options));
+      } else if (compression !== 'none') {
         const { compressGlbBuffer } = await runExportStage(options, () => import('./glb-compressor.js'));
         assertExportActive(options);
         const compressed = await compressGlbBuffer(result, {
@@ -2241,7 +2148,7 @@ export class StudioExporter {
 
   // The parser owns its detached inputs until the actual callback. Cancellation
   // settles the caller promptly without rolling back or disposing live edits.
-  _parseGLTF(exporter, target, options) {
+  async _parseGLTF(exporter, target, options) {
     if (this._exportInProgress) {
       throw Object.assign(new Error('Another glTF/GLB export is already in progress.'), { code: 'E_BUSY' });
     }
@@ -2262,17 +2169,33 @@ export class StudioExporter {
       }
     };
 
-    let exportableClips;
+    let exportableClips, originalImage;
     try {
       const restore = this._prepareExportState(exportTarget, 'gltf', { hideHelpers: true });
       try {
         assertExportActive(options);
         exportableClips = this._collectGltfExportClips(exportTarget, options);
         stage = captureGltfExport(exportTarget, options);
+        const snapshot = stage.target;
+        if (target) stage.target = placeSelection(target, snapshot, options.selectionSpace);
+        const documentRoot = target ? target.userData._gltfDocument
+          : exportTarget === this.sceneManager?.rootContainer && exportTarget.userData?.isSystemObject;
+        // A selected document can reuse its scene only when world placement
+        // did not add a transformed parent. Leave actual model groups intact.
+        if (documentRoot && stage.target === snapshot) {
+          stage.target = asGltfDocument(exportTarget, snapshot, exportableClips);
+        }
       } finally { restore(); }
       assertExportActive(options);
       if (options.optimize !== false) {
         restoreGltfOpt = this._prepareOptimizedGltfExport(stage.target, options);
+      }
+      prepareExchangeUVs(stage.target, { onlyVisible: options.onlyVisible !== false });
+      if (!options.textureFormat || options.textureFormat === 'source') {
+        if (options.displayOnly) {
+          const { prepareShareImages } = await import('./share-images.js');
+          originalImage = await prepareShareImages(stage.target, options);
+        } else originalImage = glbImage;
       }
     } catch (err) {
       restoreAll();
@@ -2291,8 +2214,10 @@ export class StudioExporter {
           embedImages: options.embedImages !== false,
           animations: exportableClips,
           onlyVisible: options.onlyVisible !== false,
+          displayOnly: options.displayOnly === true,
+          originalImage,
           truncateDrawRange: true,
-          maxTextureSize: options.maxTextureSize ?? 1024,
+          maxTextureSize: options.maxTextureSize ?? Infinity,
         });
       } catch (err) { finish(reject, err); }
     });
@@ -2398,135 +2323,36 @@ export class StudioExporter {
     const tempGeoms = [];
     const tempTextures = [];
 
-    const imgIds = new WeakMap();
-    let nextImgId = 1;
-    const getImgId = (tex) => {
-      if (!tex) return '0';
-      const src = tex.image || tex;
-      let id = imgIds.get(src);
-      if (!id) {
-        id = String(nextImgId++);
-        imgIds.set(src, id);
-      }
-      const rx = tex.repeat ? tex.repeat.x.toFixed(4) : '1';
-      const ry = tex.repeat ? tex.repeat.y.toFixed(4) : '1';
-      const ox = tex.offset ? tex.offset.x.toFixed(4) : '0';
-      const oy = tex.offset ? tex.offset.y.toFixed(4) : '0';
-      const rot = Number(tex.rotation ?? 0).toFixed(4);
-      const cx = tex.center ? tex.center.x.toFixed(4) : '0';
-      const cy = tex.center ? tex.center.y.toFixed(4) : '0';
-      return `${id}@${rx},${ry},${ox},${oy},${rot},${cx},${cy},${tex.flipY ? 1 : 0},${tex.channel ?? 0},${tex.wrapS},${tex.wrapT},${tex.magFilter},${tex.minFilter},${tex.colorSpace || ''}`;
-    };
-
-    const colorHex = (c) => (c?.getHexString ? c.getHexString() : '');
-    const vec2Str = (v) => (v ? `${Number(v.x).toFixed(3)},${Number(v.y).toFixed(3)}` : '');
-
-    const matSigCache = new Map();
+    // Use the complete material state. Rounding colors and maintaining a
+    // partial list of physical fields silently merged different finishes.
     const materialSignature = (m) => {
-      if (!m || (!m.isMeshStandardMaterial && !m.isMeshPhysicalMaterial)) return null;
-      if (matSigCache.has(m)) return matSigCache.get(m);
-      const sg = getShaderGraphForMaterial(m);
-      const sgKey = sg
-        ? JSON.stringify(sg.toJSON())
-        : (m.userData?.shaderGraphJson ? JSON.stringify(m.userData.shaderGraphJson) : '');
-      const base = [
-        m.type,
-        colorHex(m.color),
-        Number(m.roughness ?? 0.5).toFixed(4),
-        Number(m.metalness ?? 0).toFixed(4),
-        colorHex(m.emissive),
-        Number(m.emissiveIntensity ?? 0).toFixed(4),
-        m.side,
-        m.transparent ? 1 : 0,
-        Number(m.opacity ?? 1).toFixed(4),
-        Number(m.alphaTest ?? 0).toFixed(4),
-        m.vertexColors ? 1 : 0,
-        m.flatShading ? 1 : 0,
-        m.depthWrite ? 1 : 0,
-        m.depthTest ? 1 : 0,
-        m.alphaHash ? 1 : 0,
-        m.blending ?? THREE.NormalBlending,
-        m.normalMapType ?? THREE.TangentSpaceNormalMap,
-        Number(m.aoMapIntensity ?? 1).toFixed(3),
-        Number(m.lightMapIntensity ?? 1).toFixed(3),
-        Number(m.bumpScale ?? 1).toFixed(3),
-        Number(m.displacementScale ?? 1).toFixed(3),
-        Number(m.displacementBias ?? 0).toFixed(3),
-        vec2Str(m.normalScale),
-        getImgId(m.map),
-        getImgId(m.normalMap),
-        getImgId(m.roughnessMap),
-        getImgId(m.metalnessMap),
-        getImgId(m.emissiveMap),
-        getImgId(m.aoMap),
-        getImgId(m.lightMap),
-        getImgId(m.alphaMap),
-        getImgId(m.bumpMap),
-        getImgId(m.displacementMap),
-        sgKey,
-      ];
-      if (m.isMeshPhysicalMaterial) {
-        base.push(
-          Number(m.clearcoat ?? 0).toFixed(4),
-          Number(m.clearcoatRoughness ?? 0).toFixed(4),
-          vec2Str(m.clearcoatNormalScale),
-          Number(m.sheen ?? 0).toFixed(4),
-          Number(m.sheenRoughness ?? 1).toFixed(4),
-          colorHex(m.sheenColor),
-          Number(m.transmission ?? 0).toFixed(4),
-          Number(m.thickness ?? 0).toFixed(4),
-          Number(m.ior ?? 1.5).toFixed(4),
-          Number(m.attenuationDistance ?? Infinity).toFixed(4),
-          colorHex(m.attenuationColor),
-          Number(m.iridescence ?? 0).toFixed(4),
-          Number(m.iridescenceIOR ?? 1.3).toFixed(4),
-          Array.isArray(m.iridescenceThicknessRange) ? m.iridescenceThicknessRange.join(',') : '',
-          Number(m.anisotropy ?? 0).toFixed(4),
-          Number(m.anisotropyRotation ?? 0).toFixed(4),
-          Number(m.specularIntensity ?? 1).toFixed(4),
-          colorHex(m.specularColor),
-          getImgId(m.clearcoatMap),
-          getImgId(m.clearcoatRoughnessMap),
-          getImgId(m.clearcoatNormalMap),
-          getImgId(m.sheenColorMap),
-          getImgId(m.sheenRoughnessMap),
-          getImgId(m.transmissionMap),
-          getImgId(m.thicknessMap),
-          getImgId(m.iridescenceMap),
-          getImgId(m.iridescenceThicknessMap),
-          getImgId(m.anisotropyMap),
-          getImgId(m.specularIntensityMap),
-          getImgId(m.specularColorMap),
-        );
+      if (!m?.isMeshStandardMaterial || getShaderGraphForMaterial(m)) return null;
+      const fields = [];
+      for (const key of Object.keys(m)) {
+        if (key === 'uuid' || key === 'version' || key === '_listeners') continue;
+        const value = m[key];
+        if (typeof value === 'function') return null;
+        if (value?.isTexture) fields.push([key, value.uuid]);
+        else if (value?.toArray) fields.push([key, value.toArray()]);
+        else if (typeof value === 'number' && !Number.isFinite(value)) fields.push([key, String(value)]);
+        else fields.push([key, value]);
       }
-      const sig = base.join('|');
-      matSigCache.set(m, sig);
-      return sig;
+      try { return JSON.stringify(fields); } catch { return null; }
     };
 
     const canonicalMats = new Map();
     const indexedGeomCache = new Map();
-    const useJpegForColor = options.textureFormat !== 'png';
+    const useJpegForColor = options.textureFormat === 'auto' && !options.compression?.endsWith('_webp');
     const allowLossyDataMaps = options.lossyDataMaps === true;
-    const deduplicateMaterials = options.deduplicateMaterials !== false;
+    const deduplicateMaterials = options.deduplicateMaterials ?? (options.textureFormat === 'auto');
     const packedMetalRoughCache = new Map();
 
     const getPackedMetalRough = (roughTex) => {
       if (!roughTex?.image) return roughTex;
-      const cacheKey = getImgId(roughTex);
+      const cacheKey = roughTex;
       if (packedMetalRoughCache.has(cacheKey)) return packedMetalRoughCache.get(cacheKey);
       const copyMeta = (dst) => {
-        dst.wrapS = roughTex.wrapS;
-        dst.wrapT = roughTex.wrapT;
-        dst.magFilter = roughTex.magFilter;
-        dst.minFilter = roughTex.minFilter;
-        dst.anisotropy = roughTex.anisotropy;
-        dst.repeat.copy(roughTex.repeat);
-        dst.offset.copy(roughTex.offset);
-        dst.center.copy(roughTex.center);
-        dst.rotation = roughTex.rotation;
-        dst.flipY = roughTex.flipY;
-        dst.channel = roughTex.channel;
+        copySampling(dst,roughTex);
         dst.colorSpace = THREE.NoColorSpace;
         dst.userData = { mimeType: allowLossyDataMaps ? 'image/jpeg' : 'image/png' };
       };
@@ -2591,7 +2417,7 @@ export class StudioExporter {
     };
 
     const restoreMatSlotOverrides = [];
-    const maxTexSize = Math.max(64, Math.min(4096, Number(options.maxTextureSize) || 1024));
+    const maxTexSize = options.maxTextureSize ?? Infinity;
     const resizedDataTexCache = new WeakMap();
     const downscaleOversizedDataTex = (tex, isDataSlot) => {
       if (!tex || !tex.isDataTexture || !tex.image?.data || typeof document === 'undefined') return tex;
@@ -2617,13 +2443,8 @@ export class StudioExporter {
         dCtx.imageSmoothingQuality = 'high';
         dCtx.drawImage(srcC, 0, 0, dw, dh);
         const resized = new THREE.CanvasTexture(dstC);
-        resized.wrapS = tex.wrapS; resized.wrapT = tex.wrapT;
-        resized.magFilter = tex.magFilter; resized.minFilter = tex.minFilter;
-        resized.anisotropy = tex.anisotropy;
-        resized.repeat.copy(tex.repeat); resized.offset.copy(tex.offset);
-        resized.rotation = tex.rotation; resized.center.copy(tex.center);
-        resized.flipY = tex.flipY; resized.colorSpace = tex.colorSpace;
-        resized.channel = tex.channel;
+        copySampling(resized,tex);
+        resized.colorSpace = tex.colorSpace;
         resized.userData = { mimeType: isDataSlot ? 'image/png' : (tex.userData?.mimeType || 'image/jpeg') };
         resizedDataTexCache.set(tex, resized);
         tempTextures.push(resized);
@@ -2635,20 +2456,7 @@ export class StudioExporter {
 
     const packAlphaIntoBaseMap = (baseTex, alphaTex) => {
       if (!alphaTex) return null;
-      const copyMeta = (dst, src) => {
-        if (!src) return;
-        dst.wrapS = src.wrapS;
-        dst.wrapT = src.wrapT;
-        dst.magFilter = src.magFilter;
-        dst.minFilter = src.minFilter;
-        dst.anisotropy = src.anisotropy;
-        dst.repeat.copy(src.repeat);
-        dst.offset.copy(src.offset);
-        dst.rotation = src.rotation;
-        dst.center.copy(src.center);
-        dst.flipY = src.flipY;
-        dst.channel = src.channel;
-      };
+      requireSharedSampling(baseTex, alphaTex, 'base color and alpha');
       try {
         if (typeof document !== 'undefined' && alphaTex.image) {
           const readRgbaFromTex = (tex, tw, th, fallbackFill) => {
@@ -2686,7 +2494,7 @@ export class StudioExporter {
           }
           basePack.ctx.putImageData(basePack.imgData, 0, 0);
           const packed = new THREE.CanvasTexture(basePack.canvas);
-          copyMeta(packed, baseTex || alphaTex);
+          copySampling(packed, baseTex || alphaTex);
           packed.colorSpace = THREE.SRGBColorSpace;
           packed.userData = { mimeType: 'image/png' };
           tempTextures.push(packed);
@@ -2714,7 +2522,7 @@ export class StudioExporter {
             }
           }
           const packed = new THREE.DataTexture(out, w, h, THREE.RGBAFormat);
-          copyMeta(packed, baseTex || alphaTex);
+          copySampling(packed, baseTex || alphaTex);
           packed.colorSpace = THREE.SRGBColorSpace;
           packed.userData = { mimeType: 'image/png' };
           packed.needsUpdate = true;
@@ -3037,31 +2845,20 @@ export class StudioExporter {
         // glTF has no standalone alphaMap slot; fold alphaMap into baseColorTexture RGBA when present
         if (targetMat.alphaMap) {
           const packedAlphaBase = packAlphaIntoBaseMap(targetMat.map, targetMat.alphaMap);
-          if (packedAlphaBase) {
-            restoreMatSlotOverrides.push({ mat: targetMat, slot: 'map', prev: targetMat.map });
-            targetMat.map = packedAlphaBase;
-          }
+          if (!packedAlphaBase) throw new Error('Could not encode the alpha map for '+(targetMat.name || 'material'));
+          restoreMatSlotOverrides.push({ mat: targetMat, slot: 'map', prev: targetMat.map });
+          targetMat.map = packedAlphaBase;
         }
 
         const isOpaque = !targetMat.transparent && !targetMat.alphaMap && !(targetMat.alphaTest > 0) && (targetMat.opacity ?? 1) >= 0.999;
-        // Color slots (map, emissiveMap, sheenColorMap, specularColorMap) use JPEG when opaque;
-        // Data slots (normalMap, roughnessMap, metalnessMap, aoMap, clearcoatNormalMap, etc.) ALWAYS stay lossless PNG,
-        // including when the same texture instance is shared across both color and data slots!
-        const jpegSlots = allowLossyDataMaps
-          ? ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap']
-          : ['map', 'emissiveMap', 'sheenColorMap', 'specularColorMap'];
-        if (useJpegForColor && isOpaque) {
-          for (const slot of jpegSlots) {
-            const tex = targetMat[slot];
-            if (tex && tex.image && !restoreTexMimes.has(tex)) {
-              if (!allowLossyDataMaps && dataMapTextures.has(tex)) continue;
-              if (!tex.userData) tex.userData = {};
-              restoreTexMimes.set(tex, tex.userData.mimeType);
-              if (!tex.userData.mimeType) {
-                tex.userData.mimeType = 'image/jpeg';
-              }
-            }
-          }
+        // An imported JPEG/WebP mime hint is not permission to re-encode
+        // the working pixels with another lossy pass. Protect shared maps.
+        for (const slot of ['map', 'emissiveMap', 'sheenColorMap', 'specularColorMap', ...DATA_SLOTS]) {
+          const tex = targetMat[slot];
+          if (!tex?.image || restoreTexMimes.has(tex)) continue;
+          const jpeg = useJpegForColor && isOpaque && (allowLossyDataMaps || !dataMapTextures.has(tex));
+          restoreTexMimes.set(tex, tex.userData.mimeType);
+          tex.userData.mimeType = jpeg ? 'image/jpeg' : 'image/png';
         }
       }
       return targetMat;
@@ -3091,7 +2888,7 @@ export class StudioExporter {
 
         const g = obj.geometry;
         if (
-          options.indexGeometries !== false &&
+          (options.indexGeometries ?? options.textureFormat === 'auto') &&
           !obj.isSkinnedMesh &&
           g?.isBufferGeometry &&
           !g.index &&
@@ -3140,7 +2937,8 @@ export class StudioExporter {
       const restore = this._prepareExportState(exportTarget, 'ply', { hideHelpers: true });
       try {
         assertExportActive(options);
-        const data = new PLYExporter().parse(exportTarget, resolve, { binary });
+        const placed = exportHierarchy(exportTarget,target,options,'ply');
+        const data = new PLYExporter().parse(preparePly(placed,o => this._isExportableMesh(o,true),options), resolve, { binary });
         if (data === null) throw new Error('PLY exporter rejected the geometry.');
       } finally { restore(); }
     }));
@@ -3180,7 +2978,7 @@ export class StudioExporter {
         animations = animations.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
       }
 
-      const res = exportSceneToFBX(exportTarget, { ...options, animations });
+      const res = exportSceneToFBX(exportHierarchy(exportTarget,target,options,'fbx'), { ...options, animations });
       const payload = res.format === 'ascii' && res.fbx != null ? res.fbx : res.bytes;
       const mime = res.format === 'ascii' ? 'text/plain;charset=utf-8' : 'application/octet-stream';
       const blob = new Blob([payload], { type: mime });
@@ -3212,36 +3010,41 @@ export class StudioExporter {
     assertExportActive(options);
     return await this._withExportableSceneAsync(exportTarget, 'usdz', async () => {
       const exporter = new USDZExporter();
-      const res = await exporter.parseAsync(exportTarget, options);
+      const res = await exporter.parseAsync(exportTarget, { ...options, selection:!!target });
       assertExportActive(options);
       const blob = new Blob([res.bytes], { type: 'model/vnd.usdz+zip' });
       if (download) this.triggerDownload(blob, filename);
       if (!options.quiet) {
         this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB · ${res.meshCount} meshes)`, 'success');
       }
-      return { ...res, blob, filename };
+      return Object.assign(res, { blob, filename });
     });
   }
 
-  /**
-   * Export scene or target object to 3MF (`.3mf`) for 3D printing slicers.
-   */
-  export3MF(target = null, options = {}) {
+  async prepare3MF(target = null, options = {}) {
+    assertExportActive(options);
+    const exporter = await new ThreeMFExporter().init();
+    assertExportActive(options);
+    const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
+    return this._withExportableScene(exportTarget, '3mf', () =>
+      exporter.prepare(exportHierarchy(exportTarget,target,options,'3mf'), options));
+  }
+
+  // The dialog encodes the same detached, manifold-checked geometry it shows.
+  finish3MF(plan, options = {}) {
     assertExportActive(options);
     const filename = options.filename || 'blender_export.3mf';
-    const download = options.download !== false;
-    const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
+    const res = new ThreeMFExporter().encode(plan, options);
+    const blob = new Blob([res.bytes], { type: 'model/3mf' });
+    if (options.download !== false) this.triggerDownload(blob, filename);
+    if (!options.quiet) {
+      this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB · ${res.triangleCount} tris)`, 'success');
+    }
+    return { ...res, blob, filename };
+  }
 
-    return this._withExportableScene(exportTarget, '3mf', () => {
-      const exporter = new ThreeMFExporter();
-      const res = exporter.parse(exportTarget, options);
-      const blob = new Blob([res.bytes], { type: 'model/3mf' });
-      if (download) this.triggerDownload(blob, filename);
-      if (!options.quiet) {
-        this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB · ${res.triangleCount} tris)`, 'success');
-      }
-      return { ...res, blob, filename };
-    });
+  async export3MF(target = null, options = {}) {
+    return this.finish3MF(await this.prepare3MF(target, options), options);
   }
 
   /**
@@ -3348,7 +3151,7 @@ export class StudioExporter {
           ? input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength)
           : input;
         return loader.parseAsync(ab, '');
-      }, { dracoDecoderPath: options.dracoDecoderPath });
+      }, { dracoDecoderPath: options.dracoDecoderPath, selfContained:isBlobInput || isBufferInput, keepSourceImages:true });
       root = gltf?.scene || gltf?.scenes?.[0];
       options.assertActive?.();
       root = finalizeLoadedGLTF(gltf).root;
@@ -3373,14 +3176,19 @@ export class StudioExporter {
    */
   async importBlend(file, options = {}) {
     if (!file) throw new Error('importBlend requires a .blend File or Blob.');
+    const { requestBlendTransfer } = await import('./blend-transfer.js');
+    const endpoint = await requestBlendTransfer(file, options);
+    if (!endpoint) return null;
     const buf = new Uint8Array(await file.arrayBuffer());
     let bin = '';
     const chunk = 0x8000;
     for (let i = 0; i < buf.length; i += chunk) {
       bin += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
     }
-    const resp = await fetch(options.endpoint || '/api/import/blend', {
+    const resp = await fetch(endpoint, {
       method: 'POST',
+      redirect: 'error',
+      signal: options.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         fileName: file.name || 'scene.blend',
@@ -3392,7 +3200,6 @@ export class StudioExporter {
     if (!resp.ok || !payload.success || !payload.glbBase64) {
       const msg = payload.error || `HTTP ${resp.status}`;
       const hint = payload.hint ? ` (${payload.hint})` : '';
-      this.showToast(`.blend import failed: ${msg}`, 'error');
       throw new Error(`${msg}${hint}`);
     }
     const glbBin = atob(payload.glbBase64);
@@ -3414,44 +3221,18 @@ export class StudioExporter {
    */
   async importFBX(input, options = {}) {
     const { FBXLoader } = await this._loadAddon('loaders/FBXLoader.js');
-    const loader = new FBXLoader();
-
-    let url = null;
-    let name = 'Imported_FBX';
-
-    if (input instanceof File || input instanceof Blob) {
-      name = input.name || name;
-      url = URL.createObjectURL(input);
-    } else if (typeof input === 'string') {
-      url = input;
+    let name = options.name || 'Imported_FBX';
+    let group;
+    if (typeof input === 'string') {
       name = input.split('/').pop() || name;
-    } else if (input instanceof ArrayBuffer) {
-      try {
-        const fbxGroup = loader.parse(input, '');
-        return this._integrateImportedObject(fbxGroup, name, fbxGroup.animations);
-      } catch (err) {
-        this.showToast(`Failed to parse FBX: ${err.message}`, 'error');
-        throw err;
-      }
+      group = await new FBXLoader().loadAsync(input);
+    } else {
+      const payload = await this._readRawImportPayload(input,name);
+      name = payload.name;
+      group = await withLocalAssets(options.vfs,options.primary,manager =>
+        new FBXLoader(manager).parse(payload.data,''));
     }
-
-    return new Promise((resolve, reject) => {
-      loader.load(
-        url,
-        (fbxGroup) => {
-          if (input instanceof File || input instanceof Blob) URL.revokeObjectURL(url);
-          const root = this._integrateImportedObject(fbxGroup, name, fbxGroup.animations);
-          resolve(root);
-        },
-        undefined,
-        (err) => {
-          if (input instanceof File || input instanceof Blob) URL.revokeObjectURL(url);
-          console.error('[StudioExporter] Failed to load FBX:', err);
-          this.showToast(`Failed to load FBX: ${err.message || err}`, 'error');
-          reject(err);
-        }
-      );
-    });
+    return this._integrateImportedObject(group,name,group.animations);
   }
 
   /**
@@ -3461,59 +3242,38 @@ export class StudioExporter {
    * @param {Object} [options]
    */
   async importOBJ(input, options = {}) {
-    const { VirtualAssetVFS, importDccWithRustWasm } = await this._loadDccBundle();
+    const { VirtualAssetVFS, importDccEntry } = await this._loadDccBundle();
     const ownsVfs = !options.vfs;
     const vfs = options.vfs || new VirtualAssetVFS();
-    let name = options.name || 'Imported_OBJ';
-
     try {
+      const isURL = typeof input === 'string' && !/[\r\n]/.test(input) && !/^\s*[vf]\s/.test(input);
+      const payload = await this._readRawImportPayload(input,options.name || 'Imported_OBJ',isURL);
+      const name = payload.fileName.split(/[?#]/)[0];
+      const bytes = typeof payload.data === 'string' ? strToU8(payload.data) : new Uint8Array(payload.data);
+      const entry = vfs.addBytes(/\.obj$/i.test(name) ? name : name+'.obj',bytes);
+      if (!entry) throw new Error('Invalid OBJ file name.');
+      // An explicit replacement belongs to this import only. A loose file
+      // in the same folder is never treated as an override.
       if (options.mtl) {
-        const mtlBytes = typeof options.mtl === 'string'
-          ? strToU8(options.mtl)
-          : (options.mtl instanceof Uint8Array ? options.mtl : new Uint8Array(await options.mtl.arrayBuffer()));
-        vfs.addBytes('companion.mtl', mtlBytes);
+        const mtl = options.mtl;
+        const source = typeof mtl === 'string' ? strToU8(mtl)
+          : mtl instanceof Blob ? new Uint8Array(await mtl.arrayBuffer()) : new Uint8Array(mtl);
+        entry.materialLibrary = { path: mtl.webkitRelativePath || mtl.name || entry.path, bytes:source };
       }
-
-      if (input instanceof File || input instanceof Blob) {
-        name = input.name || name;
-        const bytes = new Uint8Array(await input.arrayBuffer());
-        vfs.addBytes(name, bytes);
-        const entry = vfs.resolve(name, { allowTextureStemFallback: false }) || vfs.entries[vfs.entries.length - 1];
-        const obj3d = await importDccWithRustWasm(entry, vfs, name.replace(/\.[^/.]+$/, ''));
-        return this._integrateImportedObject(obj3d, name);
-      } else if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
-        const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-        vfs.addBytes(`${name}.obj`, bytes);
-        const entry = vfs.entries[vfs.entries.length - 1];
-        const obj3d = await importDccWithRustWasm(entry, vfs, name.replace(/\.[^/.]+$/, ''));
-        return this._integrateImportedObject(obj3d, name);
-      } else if (typeof input === 'string') {
-        if (input.includes('v ') || input.includes('f ')) {
-          vfs.addBytes(`${name}.obj`, strToU8(input));
-          const entry = vfs.entries[vfs.entries.length - 1];
-          const obj3d = await importDccWithRustWasm(entry, vfs, name.replace(/\.[^/.]+$/, ''));
-          return this._integrateImportedObject(obj3d, name);
-        }
-        name = input.split('/').pop() || name;
-        const resp = await fetch(input);
-        if (!resp.ok) throw new Error(`Failed to fetch OBJ (${resp.status}): ${input}`);
-        const bytes = new Uint8Array(await resp.arrayBuffer());
-        vfs.addBytes(name, bytes);
-        const entry = vfs.entries[vfs.entries.length - 1];
-        const obj3d = await importDccWithRustWasm(entry, vfs, name.replace(/\.[^/.]+$/, ''));
-        return this._integrateImportedObject(obj3d, name);
-      }
-      throw new Error('Unsupported OBJ input');
+      const object = await importDccEntry(entry,vfs,name.replace(/\.[^/.]+$/, ''),options.signal);
+      return this._integrateImportedObject(object,name);
     } finally {
       if (ownsVfs) vfs.disposeBlobUrls();
     }
   }
 
   /**
-   * Generic Rust WASM DCC / Studio / CAD single-file importer (`.3ds`, `.vox`, `.usda`, `.usdz`, `.dxf`, `.3mf`, `.off`, `.dae`).
+   * DCC / CAD single-file importer (`.3ds`, `.vox`, `.usda`, `.usdz`, `.dxf`, `.3mf`, `.off`, `.dae`).
    */
   async importDccFormat(input, extOverride = null, options = {}) {
-    const { VirtualAssetVFS, importDccWithRustWasm } = await this._loadDccBundle();
+    const ext = extOverride || (input?.name || options.name || '').split('.').pop();
+    if (ext.toLowerCase() === 'dae') return this.importDAE(input, options);
+    const { VirtualAssetVFS, importDccEntry } = await this._loadDccBundle();
     const ownsVfs = !options.vfs;
     const vfs = options.vfs || new VirtualAssetVFS();
     let name = options.name || `Imported_${String(extOverride || 'Model').toUpperCase()}`;
@@ -3544,8 +3304,8 @@ export class StudioExporter {
 
       const entry = vfs.entries[vfs.entries.length - 1];
       const cleanRootName = (entry.path.split('/').pop() || name).replace(/\.[^/.]+$/, '');
-      const obj3d = await importDccWithRustWasm(entry, vfs, cleanRootName);
-      return this._integrateImportedObject(obj3d, cleanRootName);
+      const obj3d = await importDccEntry(entry, vfs, cleanRootName, options.signal);
+      return this._integrateImportedObject(obj3d, cleanRootName, obj3d.animations);
     } finally {
       if (ownsVfs) vfs.disposeBlobUrls();
     }
@@ -3554,7 +3314,7 @@ export class StudioExporter {
   async import3DS(input, options = {}) { return await this.importDccFormat(input, '3ds', options); }
   async importVOX(input, options = {}) { return await this.importDccFormat(input, 'vox', options); }
 
-  async _readRawImportPayload(input, fallbackName = 'Imported_Asset') {
+  async _readRawImportPayload(input, fallbackName = 'Imported_Asset', isURL) {
     if (input instanceof File || input instanceof Blob) {
       const name = (input.name || fallbackName).replace(/\.[^/.]+$/, '');
       const buf = await input.arrayBuffer();
@@ -3568,7 +3328,7 @@ export class StudioExporter {
       return { name: fallbackName, data: input.slice(0), fileName: fallbackName };
     }
     if (typeof input === 'string') {
-      if (/^(https?:\/\/|\/|\.\.?\/)/i.test(input)) {
+      if (isURL ?? /^(https?:\/\/|\/|\.\.?\/)/i.test(input)) {
         const fileName = input.split('/').pop() || fallbackName;
         const resp = await fetch(input);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${input}`);
@@ -3587,8 +3347,11 @@ export class StudioExporter {
     const ext = format || options.format || hint?.match(/\.(step|stp|brep|iges|igs)(?:[?#]|$)/i)?.[1]?.toLowerCase() || 'step';
     const {name, data} = await this._readRawImportPayload(input, options.name || 'CAD_Part');
     const cad = await import('../core/cad-occt-client.js');
-    const read = {step:cad.importStepToGeometry, stp:cad.importStepToGeometry,
-      brep:cad.importBrepToGeometry, iges:cad.importIgesToGeometry, igs:cad.importIgesToGeometry}[ext];
+    if (ext === 'step' || ext === 'stp') {
+      const root = await cad.importStepToObject(data, options);
+      return this._integrateImportedObject(root, name);
+    }
+    const read = {brep:cad.importBrepToGeometry, iges:cad.importIgesToGeometry, igs:cad.importIgesToGeometry}[ext];
     if (!read) throw new Error('Unsupported CAD format: ' + ext);
     const geom = await read(data, {...options, includeBrep:options.includeBrep !== false});
     const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({
@@ -3604,18 +3367,16 @@ export class StudioExporter {
   async exportCADStep(target = null, options = {}) {
     assertExportActive(options);
     const active = target || this._sceneManager?.getActiveObject?.() || null;
-    let targetMesh = active?.isMesh ? active : null;
-    if (!targetMesh && active?.traverse) {
-      active.traverse((o) => { if (!targetMesh && o.isMesh) targetMesh = o; });
-    }
     const { stepPayload } = await import('./cad-step.js');
     assertExportActive(options);
-    const payload = stepPayload(targetMesh, options);
+    const payload = stepPayload(active, { ...options,
+      applyWorldTransform:options.selectionSpace !== 'local' && options.applyWorldTransform !== false,
+    });
     const { exportCadToStep } = await import('../core/cad-occt-client.js');
     assertExportActive(options);
     const stepText = await exportCadToStep(payload, { signal: options.signal });
     assertExportActive(options);
-    const baseName = (targetMesh?.name || options.filename || 'cad_part').replace(/\.[^/.]+$/, '');
+    const baseName = (active?.name || options.filename || 'cad_part').replace(/\.[^/.]+$/, '');
     if (options.download !== false && typeof Blob !== 'undefined') {
       this.triggerDownload(new Blob([stepText], { type: 'application/step;charset=utf-8' }), `${baseName}.step`);
     }
@@ -3643,17 +3404,19 @@ export class StudioExporter {
       files.push({ name: fileName, data });
     }
 
+    const primary = options.vfs?.entries.find(e => e.path === options.primaryName);
+    if (primary) files.sort((a,b) => Number(b.name === primary.path) - Number(a.name === primary.path));
     const { convertFilesToGlbWithAssimp } = await import('../core/assimp-client.js');
     const { glbBuffer } = await convertFilesToGlbWithAssimp(files, { targetFormat: 'glb2', signal: options.signal });
-    return await withGLTFLoader(async (loader) => {
-      const gltf = await new Promise((resolve, reject) => loader.parse(glbBuffer, '', resolve, reject));
-      const { root } = finalizeLoadedGLTF(gltf);
-      return this._integrateImportedObject(root, cleanName, gltf.animations);
-    });
+    const gltf = await withLocalAssets(options.vfs,primary,manager =>
+      withGLTFLoader(loader => loader.parseAsync(glbBuffer,''), { manager }));
+    const { root } = finalizeLoadedGLTF(gltf);
+    return this._integrateImportedObject(root, cleanName, gltf.animations);
   }
+
   async importUSD(input, options = {}) {
     const fname = String(input?.name || options.name || '').toLowerCase();
-    const ext = fname.endsWith('.usdz') ? 'usdz' : 'usda';
+    const ext = fname.match(/\.(usd[acz]?)$/)?.[1] || 'usda';
     return await this.importDccFormat(input, ext, options);
   }
   async importDXF(input, options = {}) { return await this.importDccFormat(input, 'dxf', options); }
@@ -3665,100 +3428,29 @@ export class StudioExporter {
    * @param {File|Blob|ArrayBuffer|string} input
    */
   async importSTL(input, options = {}) {
-    const { STLLoader } = await this._loadAddon('loaders/STLLoader.js');
-    const loader = new STLLoader();
-
-    let name = 'Imported_STL';
-
-    const createMeshFromGeom = (geometry, modelName) => {
-      geometry.computeVertexNormals();
-      const material = new THREE.MeshStandardMaterial({
-        color: 0x8899aa,
-        roughness: 0.5,
-        metalness: 0.2
-      });
-      const mesh = new THREE.Mesh(geometry, material);
-      return this._integrateImportedObject(mesh, modelName);
-    };
-
-    if (input instanceof File || input instanceof Blob) {
-      name = input.name || name;
-      const buffer = await input.arrayBuffer();
-      const geometry = loader.parse(buffer);
-      return createMeshFromGeom(geometry, name);
-    } else if (input instanceof ArrayBuffer) {
-      const geometry = loader.parse(input);
-      return createMeshFromGeom(geometry, name);
-    } else if (typeof input === 'string') {
-      name = input.split('/').pop() || name;
-      return new Promise((resolve, reject) => {
-        loader.load(
-          input,
-          (geometry) => resolve(createMeshFromGeom(geometry, name)),
-          undefined,
-          reject
-        );
-      });
-    }
+    return this._importGeometryAsset('stl',input,options);
   }
 
-  /**
-   * Import Stanford PLY (.ply)
-   * @param {File|Blob|ArrayBuffer|string} input
-   */
   async importPLY(input, options = {}) {
-    const { PLYLoader } = await this._loadAddon('loaders/PLYLoader.js');
-    const loader = new PLYLoader();
-    let name = 'Imported_PLY';
+    return this._importGeometryAsset('ply',input,options);
+  }
 
-    const createObjectFromGeom = (geometry, modelName) => {
-      geometry.computeVertexNormals();
-      let object;
-      if (geometry.index || (geometry.attributes.position && geometry.attributes.position.count > 0 && geometry.hasAttribute('normal'))) {
-        const material = new THREE.MeshStandardMaterial({
-          color: 0x90a4ae,
-          roughness: 0.5,
-          vertexColors: geometry.hasAttribute('color')
-        });
-        object = new THREE.Mesh(geometry, material);
-      } else {
-        const material = new THREE.PointsMaterial({
-          size: 0.05,
-          vertexColors: geometry.hasAttribute('color'),
-          color: 0x4fc3f7
-        });
-        object = new THREE.Points(geometry, material);
-      }
-      return this._integrateImportedObject(object, modelName);
-    };
-
-    if (input instanceof File || input instanceof Blob) {
-      name = input.name || name;
-      const buffer = await input.arrayBuffer();
-      const geometry = loader.parse(buffer);
-      return createObjectFromGeom(geometry, name);
-    } else if (input instanceof ArrayBuffer) {
-      const geometry = loader.parse(input);
-      return createObjectFromGeom(geometry, name);
-    } else if (typeof input === 'string') {
-      name = input.split('/').pop() || name;
-      return new Promise((resolve, reject) => {
-        loader.load(
-          input,
-          (geometry) => resolve(createObjectFromGeom(geometry, name)),
-          undefined,
-          reject
-        );
-      });
-    }
+  async _importGeometryAsset(type,input,options) {
+    const fallback = options.name || 'Imported_' + type.toUpperCase();
+    const isText = typeof input === 'string' && /^\s*(ply|solid)(?:\s|$)/i.test(input);
+    const source = typeof input === 'string' && !isText
+      ? await new THREE.FileLoader().setResponseType('arraybuffer').loadAsync(input) : input;
+    const {data,name} = await this._readRawImportPayload(source,fallback);
+    const object = await readGeometryAsset(type,data);
+    return this._integrateImportedObject(object,name);
   }
 
   /**
-   * Import Collada DAE (.dae) via Rust WASM XML parser (supports geometry, polylists, materials & companion textures)
+   * Import Collada DAE (.dae) with AssimpJS, including scene units and instances.
    * @param {File|Blob|Uint8Array|string} input
    */
   async importDAE(input, options = {}) {
-    return await this.importDccFormat(input, 'dae', options);
+    return this.importViaAssimp(input, 'dae', options);
   }
 
   /**
@@ -3767,7 +3459,7 @@ export class StudioExporter {
    * `model.fbx` + `textures/*`, `model.3ds` + `*.jpg`), resolving all companion textures automatically.
    */
   async importBundle(filesOrArchive, options = this.userImportOptions?.() ?? {}) {
-    const { VirtualAssetVFS, importDccWithRustWasm, RUST_DCC_EXTENSIONS, TEXTURE_EXTENSIONS } = await this._loadDccBundle();
+    const { VirtualAssetVFS, importDccEntry, DCC_EXTENSIONS, TEXTURE_EXTENSIONS } = await this._loadDccBundle();
     const vfs = new VirtualAssetVFS();
     let archiveName = options.name || 'Asset_Bundle';
 
@@ -3820,7 +3512,8 @@ export class StudioExporter {
         const ext = path.split('.').pop()?.toLowerCase() || '';
         return ext === 'mtl' || ext === 'bin' || TEXTURE_EXTENSIONS.has(ext);
       });
-      if (!hasCompanionAssets) {
+      const usdLayers = normalizedItems.every(({path}) => /\.usd[acz]?$/i.test(path));
+      if (!hasCompanionAssets && !usdLayers) {
         let last = null;
         for (const { file } of normalizedItems) {
           last = await this.importUniversal(file, options);
@@ -3841,59 +3534,32 @@ export class StudioExporter {
 
     const primary = vfs.findPrimaryModel();
     if (!primary) {
-      throw new Error('No supported 3D model file (.glb, .gltf, .fbx, .obj, .3ds, .dae, .usda, .vox, .step, .brep, .iges, .dxf, .stl, .ply, .off) found inside bundle.');
+      throw new Error('No supported 3D model file (.glb, .gltf, .fbx, .obj, .3ds, .dae, .usda, .usdc, .vox, .step, .brep, .iges, .dxf, .stl, .ply, .off) found inside bundle.');
     }
 
     const modelBaseName = (primary.path.split('/').pop() || archiveName).replace(/\.[^/.]+$/, '');
 
     try {
-      // Route Rust-supported DCC / CAD / Studio formats directly through WASM + VFS texture builder
-      if (RUST_DCC_EXTENSIONS.has(primary.ext)) {
-        const obj3d = await importDccWithRustWasm(primary, vfs, modelBaseName);
-        return this._integrateImportedObject(obj3d, modelBaseName);
+      if (primary.ext === 'dae') {
+        return await this.importViaAssimp(null, 'dae', { ...options, vfs, primaryName:primary.path });
+      }
+      if (DCC_EXTENSIONS.has(primary.ext)) {
+        const obj3d = await importDccEntry(primary, vfs, modelBaseName, options.signal);
+        return this._integrateImportedObject(obj3d, modelBaseName, obj3d.animations);
       }
 
       // Route `.gltf` / `.glb` / `.vrm` with external `.bin` & texture map VFS URL modifier
       if (primary.ext === 'gltf' || primary.ext === 'glb' || primary.ext === 'vrm') {
-        for (const e of vfs.entries) {
-          if (e !== primary) await vfs.getBlobUrl(e);
-        }
-        const manager = new THREE.LoadingManager();
-        manager.setURLModifier((reqUrl) => {
-          if (!reqUrl || /^(data:|blob:)/i.test(reqUrl)) return reqUrl;
-          const hit = vfs.resolve(reqUrl);
-          if (hit && vfs._blobUrls.has(hit.lowerPath)) {
-            return vfs._blobUrls.get(hit.lowerPath);
-          }
-          return reqUrl;
-        });
-        const mainUrl = await vfs.getBlobUrl(primary);
-        return await withGLTFLoader(async (loader) => {
-          const gltf = await loader.loadAsync(mainUrl);
-          const { root: loadedScene } = finalizeLoadedGLTF(gltf);
-          return this._integrateImportedObject(loadedScene, modelBaseName, gltf.animations);
-        }, { manager });
+        const data = await vfs.getBytes(primary);
+        const buffer = data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength);
+        const gltf = await withLocalAssets(vfs,primary,manager =>
+          withGLTFLoader(loader => loader.parseAsync(buffer,''), { manager, keepSourceImages:true }));
+        const { root } = finalizeLoadedGLTF(gltf);
+        return this._integrateImportedObject(root, modelBaseName, gltf.animations);
       }
 
-      // Route `.fbx` with external texture map VFS URL modifier (strips stale `C:\...\textures\` paths!)
       if (primary.ext === 'fbx') {
-        const { FBXLoader } = await this._loadAddon('loaders/FBXLoader.js');
-        for (const e of vfs.entries) {
-          if (e !== primary && TEXTURE_EXTENSIONS.has(e.ext)) await vfs.getBlobUrl(e);
-        }
-        const manager = new THREE.LoadingManager();
-        manager.setURLModifier((reqUrl) => {
-          if (!reqUrl || /^(data:|blob:)/i.test(reqUrl)) return reqUrl;
-          const hit = vfs.resolve(reqUrl);
-          if (hit && vfs._blobUrls.has(hit.lowerPath)) {
-            return vfs._blobUrls.get(hit.lowerPath);
-          }
-          return reqUrl;
-        });
-        const loader = new FBXLoader(manager);
-        const mainUrl = await vfs.getBlobUrl(primary);
-        const fbxGroup = await loader.loadAsync(mainUrl);
-        return this._integrateImportedObject(fbxGroup, modelBaseName, fbxGroup.animations);
+        return await this.importFBX(await vfs.getBytes(primary),{ ...options,name:modelBaseName,vfs,primary });
       }
 
       // Fallback for `.stl`, `.ply`, `.blend` inside ZIP
@@ -3941,6 +3607,7 @@ export class StudioExporter {
         return await this.importVOX(file, options);
       case 'usda':
       case 'usd':
+      case 'usdc':
       case 'usdz':
         return await this.importUSD(file, options);
       case 'dxf':
@@ -4025,7 +3692,7 @@ export class StudioExporter {
       overlay.innerHTML = `
         <div class="drop-icon">📥</div>
         <div class="drop-title">Drop 3D Asset, Folder or .ZIP Pack</div>
-        <div class="drop-subtitle">Supports .zip, .glb, .gltf, .fbx, .obj+.mtl, .step, .stp, .brep, .igs, .iges, .lwo, .ifc, .3ds, .vox, .usda/.usdz, .dae, .dxf, .3mf, .stl, .ply, .off, .blend, .wbs</div>
+        <div class="drop-subtitle">Supports .zip, .glb, .gltf, .fbx, .obj+.mtl, .step, .stp, .brep, .igs, .iges, .lwo, .ifc, .3ds, .vox, .usd/.usda/.usdc/.usdz, .dae, .dxf, .3mf, .stl, .ply, .off, .blend, .wbs</div>
       `;
       container.appendChild(overlay);
     }
@@ -4434,9 +4101,8 @@ export class StudioExporter {
       const timeline = this._resolveTimelineEngine();
       if (timeline) {
         // Gắn clip đầu tiên để nút Play của timeline phát được ngay sau khi import.
-        if (typeof timeline.attachClip === 'function') {
-          timeline.attachClip(loadedObject, usableAnimations[0]);
-        }
+        const first = firstPlayableClip(loadedObject);
+        if (first) timeline.attachClip?.(loadedObject, first);
         timeline.emit('animationsImported', { object: loadedObject, animations: usableAnimations });
       }
     }

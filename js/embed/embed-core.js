@@ -7,7 +7,10 @@
  */
 
 export const EMBED_PAGE = 'embed.html';
+// Budget the complete URL for new links. Accept old links which used this
+// limit on the compressed body alone. Larger models remain downloadable.
 export const MAX_SHARE_BYTES = 96 * 1024;
+export const MAX_INLINE_MODEL_BYTES = 32 * 1024 * 1024;
 export const WARN_SHARE_BYTES = 64 * 1024;
 
 export const DEFAULT_OPTIONS = Object.freeze({
@@ -253,31 +256,51 @@ function fromBase64Url(text) {
   return padded + '='.repeat((4 - (padded.length % 4)) % 4);
 }
 
-async function transformBytes(bytes, transform) {
-  const source = new Blob([bytes]).stream();
-  const response = new Response(source.pipeThrough(transform));
-  return new Uint8Array(await response.arrayBuffer());
+async function transformBytes(bytes, transform, limit = Infinity) {
+  const reader = new Blob([bytes]).stream().pipeThrough(transform).getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) throw new Error('Inline model is too large.');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of chunks) { out.set(part,offset); offset += part.byteLength; }
+  return out;
 }
 
 /**
  * Encodes model bytes as `z<gzip-base64url>` (or `r<raw-base64url>` when
  * compression is unavailable or larger than the input).
  * @param {Uint8Array|ArrayBuffer} input
- * @returns {Promise<string>}
+ * @param {number} maxLength Remaining ASCII characters including the format flag.
+ * @returns {Promise<string|null>} null if neither encoding fits.
  */
-export async function encodeSharePayload(input) {
+export async function encodeSharePayload(input, maxLength = Infinity) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (!bytes.byteLength) throw new Error('Empty model payload');
+  // One flag plus unpadded base64url. Stop collecting gzip output when it
+  // cannot fit, before building two multi-megabyte strings for a hosted GLB.
+  const byteBudget = Math.floor((maxLength - 1) * 3 / 4);
   if (typeof CompressionStream === 'function') {
     try {
-      const gz = await transformBytes(bytes, new CompressionStream('gzip'));
-      if (gz.byteLength + 8 < bytes.byteLength) {
+      const gz = await transformBytes(bytes, new CompressionStream('gzip'), byteBudget);
+      if (bytes.byteLength > byteBudget || gz.byteLength + 8 < bytes.byteLength) {
         return `z${toBase64Url(bytesToBase64(gz))}`;
       }
     } catch (_) {
       // Fall through to raw base64url.
     }
   }
+  if (bytes.byteLength > byteBudget) return null;
   return `r${toBase64Url(bytesToBase64(bytes))}`;
 }
 
@@ -290,16 +313,21 @@ export async function decodeSharePayload(payload, fallbacks = {}) {
   if (typeof payload !== 'string' || payload.length < 2) {
     throw new Error('Empty share payload');
   }
+  if (payloadByteLength(payload) > MAX_SHARE_BYTES) throw new Error('Inline link is too large.');
   const flag = payload[0];
   const body = payload.slice(1);
   if (!/^[A-Za-z0-9_-]+$/.test(body)) throw new Error('Invalid share payload');
   const bytes = base64ToBytes(fromBase64Url(body));
   if (flag === 'z') {
+    if (bytes.length < 18 || new DataView(bytes.buffer,bytes.byteOffset).getUint32(bytes.length-4,true) > MAX_INLINE_MODEL_BYTES) {
+      throw new Error('Invalid or oversized inline model.');
+    }
     if (typeof DecompressionStream === 'function') {
-      return transformBytes(bytes, new DecompressionStream('gzip'));
+      return transformBytes(bytes, new DecompressionStream('gzip'), MAX_INLINE_MODEL_BYTES);
     }
     if (typeof fallbacks.gunzip === 'function') {
       const out = fallbacks.gunzip(bytes);
+      if (out.byteLength > MAX_INLINE_MODEL_BYTES) throw new Error('Inline model is too large.');
       return out instanceof Uint8Array ? out : new Uint8Array(out);
     }
     throw new Error('gzip is not supported in this browser');
@@ -399,7 +427,7 @@ export function payloadByteLength(payload) {
 
 /**
  * Explains whether a payload fits inside a practical address-bar limit.
- * @param {number} bytes compressed payload byte length (approx)
+ * @param {number} bytes UTF-8 length of the complete viewer URL
  */
 export function shareSizeVerdict(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return { level: 'ok', bytes: 0 };

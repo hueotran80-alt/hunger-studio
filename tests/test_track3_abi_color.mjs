@@ -71,7 +71,7 @@ check('AUD-RND-09..11 static contracts in WGSL, JS and Rust kernel', () => {
   const libRs = read('crates/render_kernel/src/lib.rs');
   assert.ok(vmJs.includes('vmResolveObjDir') && vmJs.includes('if (a <= 0.0 && bVal <= 0.0)'), 'Missing AUD-RND-09 VM guards');
   assert.ok(abiJs.includes('linearToSrgb8') && abiJs.includes('computeVertexWorldSkinMatrix'), 'Missing AUD-RND-10/11 helpers');
-  assert.ok(ptSceneJs.includes('if (mesh.isInstancedMesh') && ptSceneJs.includes('_bakeNormalMat.getNormalMatrix'), 'Missing AUD-RND-11 pathtrace-scene fixes');
+  assert.ok(ptSceneJs.includes('_bakeNormalMat.getNormalMatrix'), 'Missing AUD-RND-11 inverse transpose');
   assert.ok(wfJs.includes('pxStep * maxD * 1.5'), 'Missing AUD-RND-11 conservative sky-cull padding');
   assert.ok(libRs.includes('normal_scale_y'), 'Missing Rust normal_scale_y field');
 });
@@ -151,9 +151,27 @@ await checkAsync('AUD-RND-11 offline & WASM: 6-mat InstancedMesh(5), SkinnedMesh
   assert.equal(snapInstCount, 1, `prepareGeometry() destroyed multi-mat InstancedMesh into ${snapInstCount} InstancedMeshes`);
   const pInst = packSceneToRustAbi(kernel, { scene: snap.scene, camera: cam, width: 16, height: 16 });
   assert.equal(pInst.abiViews.hasTlas, true, '6-mat InstancedMesh(5) lost TLAS');
+  assert.deepEqual([snap.triangleCount, pInst.abiViews.gpuTriCount, pInst.tlas.effectiveTriCount], [12,12,60]);
   assert.equal(pInst.abiViews.instanceCount, 5, `Expected 5 instances, got ${pInst.abiViews.instanceCount}`);
   const blasMatIds = new Set();
   for (let i = 0; i < 12; i++) blasMatIds.add(pInst.abiViews.gpuGeomF32[i * 12 + 3]);
+  // Verify preservation by drawing a subset through both packers, independent
+  // of the method or variable name used to keep multi-material instances.
+  boxInst.geometry.setDrawRange(6, 12);
+  const clipped = buildTracingScene({scene:scInst, maxTriangles:4, bakeShaderGraphs:false, preserveInstancing:true});
+  try {
+    clipped.prepareGeometry();
+    for (const target of [undefined, kernel]) {
+      const p = packSceneForRust({scene:clipped.scene, camera:cam, width:16, height:16,
+        supportTlas:true, kernel:target, maxTriangles:4});
+      assert.deepEqual([p.tlas.instanceCount,p.tlas.uniqueTriCount,p.tlas.effectiveTriCount], [5,4,20]);
+      const ids = target ? Array.from({length:4}, (_,i)=>p.abiViews.gpuGeomF32[12*i+3]) : p.tlas.blasList[0].matIds;
+      assert.equal(new Set(ids).size, 2);
+    }
+  } finally {
+    clipped.dispose();
+    boxInst.geometry.setDrawRange(0, Infinity);
+  }
   assert.equal(blasMatIds.size, 6, `Expected 6 distinct material IDs preserved in BLAS, got ${blasMatIds.size}`);
   snap.dispose();
 
@@ -225,6 +243,32 @@ await checkAsync('AUD-RND-11 offline & WASM: 6-mat InstancedMesh(5), SkinnedMesh
   assert.equal(nanCnt, 0, `>300 mesh scene produced ${nanCnt} NaNs`);
   kernel.free?.();
   return `6matInst=5, skinInvN=(${abiNx.toFixed(2)},${abiNy.toFixed(2)}), 320meshes=0NaN`;
+});
+
+await checkAsync('Repeated ordinary meshes use the same budget in the snapshot, Rust and WebGPU ABI', async () => {
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+  const g = new THREE.PlaneGeometry(1, 1), mat = new THREE.MeshStandardMaterial();
+  for (let i = 0; i < 5; ++i) {
+    const m = new THREE.Mesh(g, mat);
+    m.position.set(i, 0, -2); scene.add(m);
+  }
+  const opts = { scene, preserveInstancing: true, bakeShaderGraphs: false, maxTriangles: 2 };
+  assert.throws(() => buildTracingScene({ ...opts, maxInstances: 4 }), /TLAS instances/);
+  const snap = buildTracingScene({ ...opts, maxInstances: 5 });
+  const kernel = await RenderKernel.create();
+  try {
+    const pack = {scene:snap.scene, camera, width:16, height:16, supportTlas:true, maxTriangles:2, maxInstances:5};
+    for (const engine of [undefined, kernel]) {
+      const make = overrides => packSceneForRust({...pack, kernel:engine, ...overrides});
+      assert.throws(() => make({maxInstances:4}), /TLAS instances/);
+      assert.throws(() => make({maxTriangles:1}), /unique triangles/);
+      const result = make({});
+      assert.equal(result.tlas.blasList.length, 1);
+      assert.deepEqual([result.tlas.uniqueTriCount, result.tlas.effectiveTriCount, result.tlas.instanceCount], [2,10,5]);
+      if (engine) assert.deepEqual([result.isAbiPacked, result.abiViews.gpuTriCount, result.abiViews.instanceCount], [true, 2, 5]);
+    }
+  } finally { snap.dispose(); kernel.dispose(); g.dispose(); mat.dispose(); }
+  return '1 BLAS, 5 instances, 2 unique, 10 effective';
 });
 
 if (process.argv.includes('--offline')) {

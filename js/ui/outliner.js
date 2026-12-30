@@ -350,7 +350,7 @@ export class Outliner {
     if (obj.isMesh) return 'mesh';
     if (obj.isLight) return 'light';
     if (obj.isCamera || obj.userData?.isCameraObject) return 'camera';
-    if (obj.isGroup) return 'group';
+    if (obj.isGroup || (obj.type === 'Object3D' && obj.children?.length)) return 'group';
     return 'object';
   }
 

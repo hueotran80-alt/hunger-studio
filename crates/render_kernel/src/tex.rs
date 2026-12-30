@@ -51,6 +51,10 @@ impl TexStore {
 
     pub fn set(&mut self, data: &[u8], meta_words: &[u32], ntex: usize) {
         self.data = data.to_vec();
+        self.set_metadata(meta_words, ntex);
+    }
+
+    pub fn set_metadata(&mut self, meta_words: &[u32], ntex: usize) {
         self.metas.clear();
         self.metas.reserve(ntex);
         let stride = if ntex > 0 && meta_words.len() >= ntex * TEX_META_STRIDE {

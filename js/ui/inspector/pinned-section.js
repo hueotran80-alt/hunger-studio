@@ -107,6 +107,15 @@ function resolvePrimaryMaterial(targetObject) {
   return { editableMeshes, targetMesh, mat };
 }
 
+// A native picker displays sRGB hex. History must keep the original
+// linear components, including values outside the picker's gamut.
+function applyBaseColor(mat, value) {
+  if (!mat.color) return '#cccccc';
+  if (Array.isArray(value)) mat.color.fromArray(value);
+  else mat.color.set(value);
+  return '#' + mat.color.getHexString();
+}
+
 export function renderPinnedPropertiesSection(insp) {
   if (!insp.targetObject || !insp.contentBody) return;
   const pinned = userPreferences.getAll().pinnedProperties || [];
@@ -232,9 +241,9 @@ export function renderPinnedPropertiesSection(insp) {
   bindPinnedMaterialInput(
     pinnedColor,
     'Base Color',
-    () => (mat.color ? `#${mat.color.getHexString()}` : '#cccccc'),
-    (hex) => {
-      if (mat.color) mat.color.set(hex);
+    () => mat.color?.toArray(),
+    (value) => {
+      const hex = applyBaseColor(mat, value);
       if (pinnedColor) pinnedColor.value = hex;
       if (pinnedColorHex) pinnedColorHex.textContent = String(hex).toUpperCase();
       const mainColor = insp.contentBody?.querySelector('#mat-color-input');
@@ -348,7 +357,7 @@ export function renderMaterialQuickCard(insp) {
       (e) => {
         const before = captureFn();
         applyFn(e.target.value);
-        if (mat.userData.isDefaultClay && captureFn() !== before) {
+        if (mat.userData.isDefaultClay && JSON.stringify(captureFn()) !== JSON.stringify(before)) {
           mat.userData.isDefaultClay = false;
           mat.name = materialName;
           card.body.querySelector('.prop-value').textContent = materialName;
@@ -370,8 +379,8 @@ export function renderMaterialQuickCard(insp) {
 
   const colorInput = card.body.querySelector('#mat-color-input');
   const colorHex = card.body.querySelector('#mat-color-hex');
-  bindQuick(colorInput, 'Base Color', () => (mat.color ? `#${mat.color.getHexString()}` : '#cccccc'), (hex) => {
-    if (mat.color) mat.color.set(hex);
+  bindQuick(colorInput, 'Base Color', () => mat.color?.toArray(), (value) => {
+    const hex = applyBaseColor(mat, value);
     if (colorInput) colorInput.value = hex;
     if (colorHex) colorHex.textContent = String(hex).toUpperCase();
   });

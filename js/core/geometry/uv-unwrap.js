@@ -13,7 +13,7 @@
 import * as THREE from 'three';
 import { isMeshKernelReady, solveLSCMIslandInWasm } from '../mesh-kernel-bridge.js';
 import { extractEdgeAdjacentUVIslands, makeChartsWritable } from './uv-charts.js';
-import { remapVertexData } from './vertex-data.js';
+import { remapVertexData, refreshUvTangents } from './vertex-data.js';
 import {
   initXatlas,
   isXatlasReady,
@@ -342,12 +342,16 @@ function updateSolverTag(target, rebuilt) {
 
 export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
   if (!rebuiltGeom) return null;
+  const channels = [meshOrGeom?.material].flat().filter(m => m?.normalMap).map(m => m.normalMap.channel ?? 0);
+  if (!channels.length || channels.includes(0)) refreshUvTangents(rebuiltGeom);
   if (meshOrGeom && meshOrGeom.isMesh) {
     const oldGeom = meshOrGeom.geometry;
 
     if (_geometriesShareExactVertexLayout(oldGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
       updateSolverTag(oldGeom, rebuiltGeom);
       oldGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
+      if (rebuiltGeom.attributes.tangent) oldGeom.setAttribute('tangent', rebuiltGeom.attributes.tangent);
+      else oldGeom.deleteAttribute('tangent');
       oldGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
       return oldGeom;
@@ -365,6 +369,8 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
     if (_geometriesShareExactVertexLayout(meshOrGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
       updateSolverTag(meshOrGeom, rebuiltGeom);
       meshOrGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
+      if (rebuiltGeom.attributes.tangent) meshOrGeom.setAttribute('tangent', rebuiltGeom.attributes.tangent);
+      else meshOrGeom.deleteAttribute('tangent');
       meshOrGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
       return meshOrGeom;
@@ -1033,18 +1039,36 @@ function findOptimalIslandRotation(uvAttr, vertIndices, stepCount = 12) {
  */
 export function packUVIslandsInPlace(geometry, options = {}) {
   const margin = Math.max(0, Math.min(0.15, Number(options.margin ?? 0.02)));
+  const aspect = Number(options.aspect ?? 1);
+  if (!Number.isFinite(margin) || !Number.isFinite(aspect) || aspect <= 0) return false;
   const rotate = options.rotate !== false;
   const averageScale = options.averageScale !== false;
 
   const islands = extractUVIslandsFromGeometry(geometry, options.charts);
   if (islands.length === 0) return false;
-  const uvAttr = makeChartsWritable(geometry, islands);
-  if (averageScale && islands.length > 1) equalizeScale(islands, uvAttr);
+  // Keep the loaded geometry untouched until every island fits. Different
+  // charts may share vertex indices at corners. Give each its own scratch
+  // coordinates before rotating in the image's pixel metric.
+  const input = geometry.attributes.uv;
+  const count = islands.reduce((n,i) => n+i.verts.length,0);
+  const uvAttr = new THREE.BufferAttribute(new Float64Array(count*2), 2);
+  let next = 0;
+  const charts = islands.map(island => ({
+    ...island, destination: island.verts,
+    verts: island.verts.map(v => {
+      uvAttr.setXY(next, input.getX(v), input.getY(v));
+      return next++;
+    }),
+  }));
+  if (!uvAttr.array.every(Number.isFinite)) return false;
+  if (averageScale && charts.length > 1) equalizeScale(charts, uvAttr);
+  const width = Math.max(1,aspect), height = Math.max(1,1/aspect);
+  for (let i=0; i<count; i++) uvAttr.setXY(i,uvAttr.getX(i)*width,uvAttr.getY(i)*height);
 
   // Normalize / optionally rotate each island to its local origin [0, w] x [0, h]
-  const items = islands.map((isl) => {
+  const items = charts.map((isl) => {
     if (rotate && isl.verts.length >= 3) {
-      const rad = findOptimalIslandRotation(uvAttr, isl.verts, 12);
+      const rad = findOptimalIslandRotation(uvAttr, isl.verts, 12) + (height > width ? Math.PI/2 : 0);
       if (Math.abs(rad) > 1e-6) {
         const cos = Math.cos(rad);
         const sin = Math.sin(rad);
@@ -1067,15 +1091,15 @@ export function packUVIslandsInPlace(geometry, options = {}) {
     }
     const w = Math.max(1e-5, maxU - minU);
     const h = Math.max(1e-5, maxV - minV);
-    return { verts: isl.verts, minU, minV, w, h };
+    return { verts: isl.verts, destination: isl.destination, minU, minV, w, h };
   });
 
   // Sort tallest first (FFD Shelf packing heuristic)
   items.sort((a, b) => (b.h - a.h) || (b.w - a.w));
 
+  const usable = 1 - margin * 2;
+  const limitX = width*usable, limitY = height*usable;
   const tryPackAtScale = (scale, gap) => {
-    const limit = 1 - margin * 2;
-    if (limit <= 1e-4) return null;
 
     let cursorX = 0;
     let cursorY = 0;
@@ -1086,14 +1110,14 @@ export function packUVIslandsInPlace(geometry, options = {}) {
       const item = items[i];
       const sw = item.w * scale;
       const sh = item.h * scale;
-      if (sw > limit || sh > limit) return null;
+      if (sw > limitX || sh > limitY) return null;
 
-      if (cursorX > 0 && cursorX + sw > limit) {
+      if (cursorX > 0 && cursorX + sw > limitX) {
         cursorX = 0;
         cursorY += shelfH + gap;
         shelfH = 0;
       }
-      if (cursorY + sh > limit) return null;
+      if (cursorY + sh > limitY) return null;
 
       placements[i] = { x: cursorX, y: cursorY };
       cursorX += sw + gap;
@@ -1104,20 +1128,18 @@ export function packUVIslandsInPlace(geometry, options = {}) {
 
   // Estimate upper/lower scale bounds & binary search tightest pack
   let totalArea = 0;
-  let maxItemDim = 1e-5;
+  let hi = Infinity;
   for (const it of items) {
     totalArea += it.w * it.h;
-    if (it.w > maxItemDim) maxItemDim = it.w;
-    if (it.h > maxItemDim) maxItemDim = it.h;
+    hi = Math.min(hi, limitX/it.w, limitY/it.h);
   }
-  const usable = Math.max(0.05, 1 - margin * 2);
   let lo = 0;
-  let hi = Math.min(usable / maxItemDim, Math.sqrt((usable * usable) / Math.max(1e-10, totalArea)) * 1.4);
-  if (!Number.isFinite(hi) || hi <= 0) hi = 1;
+  hi = Math.min(hi, Math.sqrt((limitX*limitY) / Math.max(1e-10, totalArea)));
+  if (!Number.isFinite(hi) || hi <= 0) return false;
 
   // Even with a zero pixel margin keep adjacent chart edges distinguishable
   // after storing their coordinates in Float32 (one ULP at 1.0).
-  const gap = Math.max(2 ** -23, Math.min(margin * 0.5, usable * 0.03));
+  const gap = Math.max(2 ** -23 * Math.max(width,height), Math.min(margin * 0.5, usable * 0.03));
   let bestScale = hi * 0.1;
   let bestPlacements = tryPackAtScale(bestScale, gap);
   while (!bestPlacements && bestScale > 1e-6) {
@@ -1138,20 +1160,21 @@ export function packUVIslandsInPlace(geometry, options = {}) {
     }
   }
 
-  if (!bestPlacements) return false;
+  if (!bestPlacements || !uvAttr.array.every(Number.isFinite)) return false;
 
+  const output = makeChartsWritable(geometry, islands);
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     const pl = bestPlacements[i];
-    const ox = margin + pl.x;
-    const oy = margin + pl.y;
-    for (const vi of it.verts) {
-      const nu = ox + (uvAttr.getX(vi) - it.minU) * bestScale;
-      const nv = oy + (uvAttr.getY(vi) - it.minV) * bestScale;
-      uvAttr.setXY(vi, nu, nv);
+    for (let j = 0; j < it.verts.length; j++) {
+      const vi = it.verts[j];
+      const nu = margin + (pl.x + (uvAttr.getX(vi) - it.minU) * bestScale) / width;
+      const nv = margin + (pl.y + (uvAttr.getY(vi) - it.minV) * bestScale) / height;
+      output.setXY(it.destination[j], nu, nv);
     }
   }
-  uvAttr.needsUpdate = true;
+  output.needsUpdate = true;
+  refreshUvTangents(geometry);
   return true;
 }
 
@@ -1192,9 +1215,8 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     !hasExplicitPins &&
     options.pack !== false
   ) {
-    const marginPx = Math.max(1, Math.round(Number(options.margin ?? 0.02) * 128));
     const { geometry: xatlasGeom } = unwrapGeometryXatlasSync(geometry, {
-      padding: marginPx,
+      margin: Number(options.margin ?? 0.02),
       rotateCharts: options.rotate !== false,
     });
     xatlasGeom.userData = { ...(xatlasGeom.userData || {}), _lscmAccelBackend: 'xatlas-wasm' };
@@ -1506,9 +1528,10 @@ export function resetUVsGeometry(geometry) {
  * Used for Blender's Display Stretch overlay (Angle or Area mode).
  */
 /**
- * Counts triangles whose UV winding is flipped (signed 2D area < 0).
+ * Signed area is relative to the image origin. In glTF, V grows down.
+ * Callers inspecting raw coordinates keep the mathematical Y-up default.
  */
-export function countFlippedUVTriangles(geometry) {
+export function countFlippedUVTriangles(geometry, vDown = false) {
   const uv = geometry?.attributes?.uv;
   if (!uv) return 0;
   const idx = geometry.index;
@@ -1520,12 +1543,12 @@ export function countFlippedUVTriangles(geometry) {
     const c = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
     const au = uv.getX(a), av = uv.getY(a);
     const area2 = (uv.getX(b) - au) * (uv.getY(c) - av) - (uv.getX(c) - au) * (uv.getY(b) - av);
-    if (area2 < -1e-9) flipped++;
+    if (vDown ? area2 > 1e-9 : area2 < -1e-9) flipped++;
   }
   return flipped;
 }
 
-export function computeUVStretch(geometry, mode = 'angle') {
+export function computeUVStretch(geometry, mode = 'angle', aspect = 1) {
   const posAttr = geometry?.attributes?.position;
   const uvAttr = geometry?.attributes?.uv;
   if (!posAttr || !uvAttr) return new Float32Array(0);
@@ -1557,9 +1580,9 @@ export function computeUVStretch(geometry, mode = 'angle') {
     triA3[t] = a3;
     totalArea3D += a3;
 
-    const u0 = uvAttr.getX(i0), v0 = uvAttr.getY(i0);
-    const u1 = uvAttr.getX(i1), v1 = uvAttr.getY(i1);
-    const u2 = uvAttr.getX(i2), v2 = uvAttr.getY(i2);
+    const u0 = uvAttr.getX(i0)*aspect, v0 = uvAttr.getY(i0);
+    const u1 = uvAttr.getX(i1)*aspect, v1 = uvAttr.getY(i1);
+    const u2 = uvAttr.getX(i2)*aspect, v2 = uvAttr.getY(i2);
     const a2 = 0.5 * Math.abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0));
     triA2[t] = a2;
     totalAreaUV += a2;

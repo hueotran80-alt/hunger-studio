@@ -22,9 +22,6 @@
 .addon-list [role=alert],.addon-sheet [role=alert],.addon-sheet [data-variant=danger] {
   color:var(--danger,var(--text-primary)); margin-block:6px;
 }
-/* Error toasts must never cover a trusted decision. */
-#studio-decision .studio-notices { display:none; }
-#studio-decision #studio-question { white-space:pre-line; overflow-wrap:anywhere; }
 #menu-file-export button[data-addon-export] {
   width:100%; font:inherit; text-align:left; border:0; color:inherit; background:transparent;
 }

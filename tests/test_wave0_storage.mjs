@@ -1,11 +1,11 @@
 /**
  * Wave 0 automated verification suite:
  * - Content-addressed BlobStore (OPFS -> IndexedDB -> Memory fallback, dedup, GC)
- * - Project schema versioning & migration (v1, v2 flat, v3, v4 -> v5; forward v99)
+ * - Project schema versioning & migration (v1, v2 flat, v3, v4, v5 -> v6; forward v99)
  * - Binary blob dehydration & hydration (Float32 attributes, modifierSources, images)
  * - Unified DataBlockRegistry (Alt+D linking, makeSingleUser, propagateMeshData, shared-geometry disposal guard)
  * - AutosaveManager crash recovery (rolling 3-slot checkpoints, corrupt-latest fallback, session sentinel, dirty revision gating)
- * - StudioExporter Schema v5 JSON & `.wbs` ZIP archive round-trip
+ * - StudioExporter Schema v6 JSON & `.wbs` ZIP archive round-trip
  */
 
 import assert from 'node:assert/strict';
@@ -120,7 +120,7 @@ function makeMockOPFS({ throwOnWrite = false } = {}) {
     return {
       async getFileHandle(key, { create = false } = {}) {
         if (!files.has(key)) {
-          if (!create) throw new Error('NotFoundError');
+          if (!create) throw new DOMException('No such file', 'NotFoundError');
           files.set(key, new Uint8Array(0));
         }
         return {
@@ -233,6 +233,14 @@ await test('BlobStore prefers OPFS, falls back to IndexedDB if OPFS write fails'
   const rIdb = await failingOpfs.put(new Uint8Array([10, 20, 30, 40]));
   assert.equal(rIdb.backend, 'indexeddb');
   assert.deepEqual(Array.from(await failingOpfs.get(rIdb.ref)), [10, 20, 30, 40]);
+  for (const store of [workingOpfs,failingOpfs]) {
+    const source = new Uint8Array(4096).fill(67);
+    const first = await store.put(source);
+    const repeated = await store.put(source);
+    assert.ok(repeated.deduplicated && repeated.compressed);
+    assert.equal(repeated.storedBytes,first.storedBytes);
+    assert.deepEqual(await store.get(first.ref),source);
+  }
   assert.equal(IndexedDBBlobBackend.isSupported(mockIdb), true);
   assert.equal(OPFSBlobBackend.isSupported(makeMockOPFS()), true);
 });
@@ -240,7 +248,7 @@ await test('BlobStore prefers OPFS, falls back to IndexedDB if OPFS write fails'
 // ---------------------------------------------------------------------------
 // 2. Project Migrator & Dehydration tests
 // ---------------------------------------------------------------------------
-await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4 -> v5 and handles v99 safely', async () => {
+await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4, v5 -> v6 and handles v99 safely', async () => {
   // v1 bare draft
   const v1 = { version: 1, objects: [{ name: 'LegacyCube' }] };
   assert.equal(detectProjectSchemaVersion(v1), 1);
@@ -259,7 +267,7 @@ await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4 -> v5 and h
   };
   const m2 = migrateProjectData(v2);
   assert.equal(m2.sourceVersion, 2);
-  assert.equal(m2.targetVersion, 5);
+  assert.equal(m2.targetVersion, CURRENT_PROJECT_SCHEMA);
   assert.deepEqual(m2.data.camera, { fov: 63, position: [8, 6, 11] });
 
   // v4 with modifierSources
@@ -270,8 +278,15 @@ await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4 -> v5 and h
   };
   const m4 = migrateProjectData(v4);
   assert.equal(m4.sourceVersion, 4);
-  assert.equal(m4.data.meta.schemaVersion, 5);
+  assert.equal(m4.data.meta.schemaVersion, CURRENT_PROJECT_SCHEMA);
   assert.equal(m4.data.meta.migratedFrom, 4);
+
+  const v5 = { meta: { schemaVersion: 5 }, sceneGraph: { object: { type: 'Group' } } };
+  const m5 = migrateProjectData(v5);
+  assert.equal(m5.data.meta.schemaVersion, 6);
+  assert.equal(m5.data.meta.migratedFrom, 5);
+  assert.equal(v5.meta.schemaVersion, 5);
+  assert.deepEqual(m5.data.sceneGraph, v5.sceneGraph);
 
   // Forward schema v99
   const v99 = { meta: { format: 'web-blender-studio-project', schemaVersion: 99 }, objects: [] };
@@ -451,6 +466,23 @@ await test('AutosaveManager rotates 3 rolling checkpoints, detects unclean crash
   assert.equal((await blobs.listRefs()).length, 0);
 });
 
+await test('an older capture cannot replace a newer save or revive a discarded draft', async () => {
+  const mgr = new AutosaveManager({ indexedDB:makeMockIndexedDB(), localStorage:makeMockLocalStorage(),
+    blobStore:new BlobStore({ backend:new MemoryBlobBackend() }) });
+  let release;
+  const capture = () => mgr.saveDraft(() => new Promise(resolve => { release = resolve; }));
+  const old = capture();
+  assert.ok(await mgr.saveDraft({ label:'new' }));
+  release({ label:'old' });
+  assert.equal(await old,false);
+  assert.equal(JSON.parse((await mgr.loadDraft()).json).label,'new');
+  const discarded = capture();
+  await mgr.clearDraft();
+  release({ label:'resurrected' });
+  assert.equal(await discarded,false);
+  assert.ok(!await mgr.loadDraft());
+});
+
 await test('AutosaveManager startAutosave skips save when getRevision is unchanged', async () => {
   const mockIdb = makeMockIndexedDB();
   const blobs = new BlobStore({ backend: new MemoryBlobBackend() });
@@ -478,9 +510,9 @@ await test('AutosaveManager startAutosave skips save when getRevision is unchang
 });
 
 // ---------------------------------------------------------------------------
-// 5. StudioExporter v5 JSON & .wbs ZIP round-trip + Alt+D persistence
+// 5. StudioExporter v6 JSON & .wbs ZIP round-trip + Alt+D persistence
 // ---------------------------------------------------------------------------
-await test('StudioExporter v5 JSON & .wbs ZIP package preserve shared Alt+D geometry, modifier baseGeometry, and custom vertices', async () => {
+await test('StudioExporter v6 JSON & .wbs ZIP package preserve shared Alt+D geometry, modifier baseGeometry, and custom vertices', async () => {
   dataBlockRegistry.clear();
   const sceneA = new THREE.Scene();
   const smA = new SceneManager(sceneA);

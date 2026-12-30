@@ -11,11 +11,14 @@
  */
 
 import * as THREE from 'three';
+import { faceTriangles } from './geometry/face-triangles.js';
 import { Command, AddObjectCommand } from './scene-manager.js';
 import { dataBlockRegistry } from './data-blocks.js';
 import { ensureBVH, ensureBVHAsync, refitBVH, disposeBVH, raycastMeshAccelerated } from './bvh-accelerator.js';
+import { uvAtlas } from './geometry/uv-atlas.js';
 import { initMeshKernel, isMeshKernelReady, weldAndExtractTopology, subdivideMesh } from './mesh-kernel-bridge.js';
 import { bevelMesh, bevelEdgeCoordKey } from './geometry/bevel.js';
+import { positionGrid } from './geometry/mesh-precision.js';
 import { isDescendantOf, syncViewportModeOptions } from './mode-resolver.js';
 import {
   edgeSpatialKeyFromVectors,
@@ -64,7 +67,7 @@ export class MeshEditCommand extends Command {
     this._executedOnce = true;
     this.mesh.geometry.dispose();
     this.mesh.geometry = cloneGeometrySnapshot(this.newGeometry);
-    this.mesh.geometry.computeVertexNormals();
+    if (!this.mesh.geometry.attributes.normal) this.mesh.geometry.computeVertexNormals();
     if (this.mesh.geometry.attributes?.position) {
       this.mesh.geometry.attributes.position.needsUpdate = true;
     }
@@ -96,7 +99,7 @@ export class MeshEditCommand extends Command {
     if (!this.mesh) return;
     this.mesh.geometry.dispose();
     this.mesh.geometry = cloneGeometrySnapshot(this.oldGeometry);
-    this.mesh.geometry.computeVertexNormals();
+    if (!this.mesh.geometry.attributes.normal) this.mesh.geometry.computeVertexNormals();
     if (this.mesh.geometry.attributes?.position) {
       this.mesh.geometry.attributes.position.needsUpdate = true;
     }
@@ -774,9 +777,9 @@ export class EditMode {
     }
     this._disposeVisualHelpers();
 
-    // Commit final mesh normals and bounds
+    // Preserve imported CAD face normals on a selection-only edit or Undo.
     if (this.targetMesh && this.targetMesh.geometry) {
-      this.targetMesh.geometry.computeVertexNormals();
+      if (!this.targetMesh.geometry.userData.occtBrep) this.targetMesh.geometry.computeVertexNormals();
       this.targetMesh.geometry.computeBoundingBox();
       this.targetMesh.geometry.computeBoundingSphere();
     }
@@ -868,15 +871,18 @@ export class EditMode {
 
     const index = geom.index;
     const numTris = triangleCount(geom);
+    const slots = new Uint32Array(numTris);
+    for (const g of geom.groups) slots.fill(g.materialIndex || 0, g.start / 3, (g.start + g.count) / 3);
 
     // -----------------------------------------------------------------------
     // High-Performance Acceleration via Rust WASM Kernel (for dense sculpts > 12000 tris)
     // -----------------------------------------------------------------------
+    const grid = positionGrid(pos);
     if (isMeshKernelReady() && pos.count >= 3 && numTris > DENSE_TRIANGLES) {
       const wasmRes = weldAndExtractTopology(
         pos.array,
         index ? index.array : null,
-        0.0001
+        grid.step
       );
       if (wasmRes) {
         const { vertices: wVerts, indices: wIndices, edges: wEdges, normals: wNormals, map: wMap } = wasmRes;
@@ -972,6 +978,13 @@ export class EditMode {
             }
             this.triangleToFaceMap = triToFace;
           }
+          for (let t = 0; t < numTris; t++) {
+            const f = this.faces[this.triangleToFaceMap[t]];
+            if (!f) continue;
+            f.materialIndex = slots[t];
+            if (uvAttr) f.uvs = [0, 1, 2].map(k => new THREE.Vector2().fromBufferAttribute(
+              uvAttr, index ? index.getX(t * 3 + k) : t * 3 + k));
+          }
           this._applySeamFlagsToEdges();
           this._notifyStatsChanged();
           return;
@@ -982,13 +995,10 @@ export class EditMode {
     const outToLogical = new Int32Array(pos.count);
     outToLogical.fill(-1);
 
-    // Spatial hash for vertex welding (tolerance 1e-4)
+    // Same scale-relative seam welding as the displayed topology.
     const coordMap = new Map();
     const getWeldedIndex = (x, y, z, srcIdx) => {
-      const kx = Math.round(x * 10000);
-      const ky = Math.round(y * 10000);
-      const kz = Math.round(z * 10000);
-      const key = `${kx}_${ky}_${kz}`;
+      const key = grid.key(x, y, z);
 
       if (coordMap.has(key)) {
         const existing = coordMap.get(key);
@@ -1175,6 +1185,7 @@ export class EditMode {
       if (paired.has(cand.t1) || paired.has(cand.t2)) continue;
       const tri1 = rawTris[cand.t1];
       const tri2 = rawTris[cand.t2];
+      if (slots[tri1.origTri] !== slots[tri2.origTri]) continue;
       const quadVerts = cand.quadVerts;
 
       const centroid = new THREE.Vector3()
@@ -1192,6 +1203,7 @@ export class EditMode {
       const fId = this.faces.length;
       this.faces.push({
         id: fId,
+        materialIndex: slots[tri1.origTri],
         verts: quadVerts,
         a: quadVerts[0],
         b: quadVerts[1],
@@ -1220,6 +1232,7 @@ export class EditMode {
       const fId = this.faces.length;
       this.faces.push({
         id: fId,
+        materialIndex: slots[tri1.origTri],
         verts: [tri1.a, tri1.b, tri1.c],
         a: tri1.a,
         b: tri1.b,
@@ -1371,7 +1384,7 @@ export class EditMode {
    * @param {Array<THREE.Vector2|null>|null} [uvs=null]
    * @returns {Object}
    */
-  _createFaceRecord(id, vertIndices, uvs = null) {
+  _createFaceRecord(id, vertIndices, uvs = null, materialIndex = 0) {
     const centroid = new THREE.Vector3();
     for (const vi of vertIndices) {
       if (this.vertices[vi]) centroid.add(this.vertices[vi]);
@@ -1380,6 +1393,7 @@ export class EditMode {
     const normal = this._computeNewellNormal(vertIndices);
     return {
       id,
+      materialIndex,
       verts: vertIndices,
       a: vertIndices[0],
       b: vertIndices[1],
@@ -1433,6 +1447,7 @@ export class EditMode {
       vertexUVs: this.vertexUVs.map(uv => (uv ? uv.clone() : null)),
       faces: this.faces.map(f => ({
         id: f.id,
+        materialIndex: f.materialIndex,
         verts: [...f.verts],
         a: f.a,
         b: f.b,
@@ -1457,6 +1472,7 @@ export class EditMode {
     this.vertexUVs = snap.vertexUVs.map(uv => (uv ? uv.clone() : null));
     this.faces = snap.faces.map((f, idx) => ({
       id: idx,
+      materialIndex: f.materialIndex,
       verts: [...f.verts],
       a: f.verts[0],
       b: f.verts[1],
@@ -1474,7 +1490,13 @@ export class EditMode {
     this.selectedVertices = new Set(snap.selectedVertices.filter(v => v >= 0 && v < this.vertices.length));
     this.selectedEdges = new Set(snap.selectedEdges.filter(e => e >= 0 && e < this.edges.length));
     this.selectedFaces = new Set(snap.selectedFaces.filter(f => f >= 0 && f < this.faces.length));
-    this.rebuildGeometry();
+    if (snap.preserveBuffer) {
+      // MeshEditCommand has restored the exact indexed geometry and CAD
+      // data. Rebuilding from welded faces would create a different mesh.
+      this._buildTopology(this.targetMesh);
+    } else {
+      this.rebuildGeometry();
+    }
     ensureBVH(this.targetMesh);
     this.updateVisuals();
     this.updateGizmoProxy();
@@ -1501,6 +1523,7 @@ export class EditMode {
     if (this.sceneManager && oldGeom) {
       const newGeom = cloneGeometrySnapshot(this.targetMesh.geometry);
       const newSnap = this._captureTopologySnapshot();
+      if (oldSnap?.preserveBuffer) newSnap.preserveBuffer = true;
       const editCmd = new MeshEditCommand(
         this.targetMesh,
         oldGeom,
@@ -1534,7 +1557,9 @@ export class EditMode {
     if (!this.sceneManager || !this.targetMesh || !Array.isArray(this.sceneManager.undoStack)) return false;
     const top = this.sceneManager.undoStack[this.sceneManager.undoStack.length - 1];
     if (top instanceof MeshEditCommand && top.mesh === this.targetMesh) {
-      top.updateNewState(this.targetMesh.geometry, this._captureTopologySnapshot());
+      const snapshot = this._captureTopologySnapshot();
+      if (top.options?.oldSnapshot?.preserveBuffer) snapshot.preserveBuffer = true;
+      top.updateNewState(this.targetMesh.geometry, snapshot);
       return true;
     }
     return false;
@@ -1639,11 +1664,11 @@ export class EditMode {
       return uv || this._averageUVs(f.uvs || []) || new THREE.Vector2(0, 0);
     };
 
-    // Fan-triangulate polygon faces; emit (vertex, UV) pairs as unique outputs.
+    const groups = [];
     for (const f of this.faces) {
-      const vCount = f.verts.length;
-      for (let k = 1; k < vCount - 1; k++) {
-        for (const c of [0, k, k + 1]) {
+      const start = triIndices.length;
+      for (const triangle of faceTriangles(this.vertices, f.verts)) {
+        for (const c of triangle) {
           const logical = f.verts[c];
           const v = this.vertices[logical];
           if (!v) continue;
@@ -1654,7 +1679,7 @@ export class EditMode {
             const uv = resolveUV(f, c);
             u = uv.x;
             vv = uv.y;
-            key = `${logical}|${Math.round(u * 1e4)}|${Math.round(vv * 1e4)}`;
+            key = `${logical}|${u}|${vv}`;
           }
 
           let outIdx = lookup.get(key);
@@ -1669,6 +1694,10 @@ export class EditMode {
         }
         triangleToFaceMap.push(f.id);
       }
+      const materialIndex = f.materialIndex ?? 0;
+      const count = triIndices.length - start;
+      if (groups.at(-1)?.materialIndex === materialIndex) groups.at(-1).count += count;
+      else if (count) groups.push({ start, count, materialIndex });
     }
 
     // Also preserve vertices used only by standalone loose edges
@@ -1735,14 +1764,7 @@ export class EditMode {
     newGeom.userData = carried;
 
     // Preserve original mesh groups only when they still span the rebuilt index count
-    if (oldGeom && Array.isArray(oldGeom.groups) && oldGeom.groups.length > 0) {
-      const oldGroupSum = oldGeom.groups.reduce((acc, g) => acc + (g?.count || 0), 0);
-      if (oldGroupSum === triIndices.length) {
-        newGeom.groups = oldGeom.groups.map((g) => ({ ...g }));
-      } else if (Array.isArray(this.targetMesh?.material) && triIndices.length > 0) {
-        newGeom.groups = [{ start: 0, count: triIndices.length, materialIndex: oldGeom.groups[0]?.materialIndex || 0 }];
-      }
-    }
+    if (oldGeom?.groups.length || Array.isArray(this.targetMesh.material)) newGeom.groups = groups;
 
     // Preserve Vertex Colors & Skin attributes across topological Edit Mode rebuilds (spatial nearest lookup)
     const oldPos = oldGeom?.attributes?.position;
@@ -2667,6 +2689,7 @@ export class EditMode {
           : sideUVs;
         this.faces.push({
           id: this.faces.length,
+          materialIndex: srcFace?.materialIndex,
           verts: negExt ? [v, u, uPrime, vPrime] : [u, v, vPrime, uPrime],
           a: negExt ? v : u,
           b: negExt ? u : v,
@@ -2901,6 +2924,7 @@ export class EditMode {
         ] : null;
         this.faces.push({
           id: this.faces.length,
+          materialIndex: f.materialIndex,
           verts: [u, v, vIn, uIn],
           a: u, b: v, c: vIn, d: uIn,
           normal: f.normal.clone(),
@@ -3065,7 +3089,7 @@ export class EditMode {
         const ringUVs = (uvU && uvV)
           ? [uvU.clone(), uvV.clone(), uvVIn ? uvVIn.clone() : null, uvUIn ? uvUIn.clone() : null]
           : null;
-        this.faces.push(this._createFaceRecord(this.faces.length, [u, v, vIn, uIn], ringUVs));
+        this.faces.push(this._createFaceRecord(this.faces.length, [u, v, vIn, uIn], ringUVs, b.face.materialIndex));
       }
 
       // Rewire component faces onto the inset boundary vertices while keeping interior vertices shared
@@ -3196,7 +3220,7 @@ export class EditMode {
             uvc(uvC),
             uvc(edgeMidUVs[prev])
           ] : null;
-          newFaces.push(this._createFaceRecord(0, q, qUV));
+          newFaces.push(this._createFaceRecord(0, q, qUV, f.materialIndex));
         }
       } else {
         // Triangle subdivision into 4 triangles
@@ -3217,7 +3241,7 @@ export class EditMode {
         ];
 
         for (const { verts: t, uvs } of tris) {
-          newFaces.push(this._createFaceRecord(0, t, hasUV ? uvs.map(uvc) : null));
+          newFaces.push(this._createFaceRecord(0, t, hasUV ? uvs.map(uvc) : null, f.materialIndex));
         }
       }
     }
@@ -3314,6 +3338,7 @@ export class EditMode {
           .multiplyScalar(1 / 3);
         newFaces.push({
           id: -1,
+          materialIndex: f.materialIndex,
           verts: [a, b, cIdx],
           a, b, c: cIdx, d: null,
           normal: f.normal.clone(),
@@ -3502,14 +3527,12 @@ export class EditMode {
    * Selection-scoped True Bevel (Blender Ctrl+B).
    * Bevels selected edges/faces/vertices (or all sharp edges when none selected)
    * with 1..8 segments and corner mitering via bevelMesh().
-   * @param {number} [width=0.08]
-   * @param {number} [segments=1]
    */
-  bevel(width = 0.08, segments = 1) {
-    if (!this.isActive || !this.targetMesh || this.faces.length === 0) return;
-
-    const oldGeom = this.targetMesh.geometry.clone();
+  bevelInput() {
+    if (!this.isActive || !this.targetMesh || !this.faces.length) return null;
+    const oldGeom = cloneGeometrySnapshot(this.targetMesh.geometry);
     const oldSnap = this._captureTopologySnapshot();
+    oldSnap.preserveBuffer = true;
 
     let selectedEdgeKeys = null;
     if (this.selectionMode === 'edge' && this.selectedEdges.size > 0) {
@@ -3556,13 +3579,21 @@ export class EditMode {
       }
     }
 
-    const beveledGeom = bevelMesh(oldGeom, {
-      width: Math.max(0.005, width),
-      segments: Math.max(1, Math.min(8, Math.round(segments))),
-      profile: 0.5,
-      clampOverlap: true,
-      limitMethod: 'none',
-      selectedEdgeKeys: selectedEdgeKeys && selectedEdgeKeys.size > 0 ? selectedEdgeKeys : null
+    if (selectedEdgeKeys?.size === 0) throw new Error('No usable edges in the selection.');
+    return {oldGeom, oldSnap, selectedEdgeKeys};
+  }
+
+  bevel(width = 0.08, segments = 1, input = this.bevelInput()) {
+    if (!input || !this.isActive || !this.targetMesh) return;
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(segments)) {
+      throw new Error('Bevel width and resolution must be positive finite numbers.');
+    }
+    // F9 evaluates the immutable input first. A failed cut must never
+    // overwrite the last valid mesh, selection or command.
+    const {oldGeom, oldSnap, selectedEdgeKeys, cut} = input;
+    const count = Math.max(1, Math.min(8, Math.round(segments)));
+    const beveledGeom = cut ? cut(width, count) : bevelMesh(oldGeom, {
+      width, segments:count, profile:0.5, clampOverlap:true, limitMethod:'none', selectedEdgeKeys
     });
 
     if (beveledGeom && beveledGeom !== oldGeom) {
@@ -3850,7 +3881,7 @@ export class EditMode {
           const raw = rec.reverseWinding ? [ua1, ua0, ub0, ub1] : [ua0, ua1, ub1, ub0];
           qUVs = raw.map(uv => (uv ? uv.clone() : null));
         }
-        newFaces.push(this._createFaceRecord(0, qVerts, qUVs));
+        newFaces.push(this._createFaceRecord(0, qVerts, qUVs, face.materialIndex));
       }
     }
 
@@ -3884,7 +3915,7 @@ export class EditMode {
         }
       }
       if (modified) {
-        updatedUntouched.push(this._createFaceRecord(0, nextVerts, nextUVs.some(Boolean) ? nextUVs : null));
+        updatedUntouched.push(this._createFaceRecord(0, nextVerts, nextUVs.some(Boolean) ? nextUVs : null, uf.materialIndex));
       } else {
         updatedUntouched.push(uf);
       }
@@ -4173,6 +4204,7 @@ export class EditMode {
         }
         survivingFaces.push({
           id: survivingFaces.length,
+          materialIndex: f.materialIndex,
           verts: filteredVs,
           a: filteredVs[0],
           b: filteredVs[1],
@@ -4489,8 +4521,8 @@ export class EditMode {
           polyArea2(loopA.outV) > 1e-10 &&
           polyArea2(loopB.outV) > 1e-10
         ) {
-          newFaces.push(this._createFaceRecord(newFaces.length, loopA.outV, loopA.outUV.some(Boolean) ? loopA.outUV : null));
-          newFaces.push(this._createFaceRecord(newFaces.length, loopB.outV, loopB.outUV.some(Boolean) ? loopB.outUV : null));
+          newFaces.push(this._createFaceRecord(newFaces.length, loopA.outV, loopA.outUV.some(Boolean) ? loopA.outUV : null, f.materialIndex));
+          newFaces.push(this._createFaceRecord(newFaces.length, loopB.outV, loopB.outUV.some(Boolean) ? loopB.outUV : null, f.materialIndex));
           totalSplits++;
         } else {
           newFaces.push(f);
@@ -5521,7 +5553,11 @@ export class EditMode {
       if (!geom.attributes.uv) {
         rebuilt = unwrapMeshLSCM(geom, { seamKeys, pinnedMap, ...options });
       } else {
-        packUVIslandsInPlace(geom, { margin: options.margin ?? 0.02, rotate: options.rotate !== false, averageScale: options.averageScale !== false });
+        const aspect = options.aspect ?? uvAtlas(this.targetMesh).aspect;
+        if (!packUVIslandsInPlace(geom, { ...options, aspect })) {
+          oldGeom.dispose();
+          return false;
+        }
         rebuilt = geom;
       }
     } else if (method === 'average') {

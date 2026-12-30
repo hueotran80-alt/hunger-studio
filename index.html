@@ -281,9 +281,14 @@
                   </div>
                   <div class="dropdown-item" id="btn-export-usdz">
                     <span>Apple AR (.usdz)</span>
+                    <span class="shortcut" data-i18n="file.currentPose">Current pose</span>
+                  </div>
+                  <div class="dropdown-item" id="btn-export-step">
+                    <span data-i18n="file.exportStep">CAD Selection (.step)</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-3mf">
                     <span>3D Print (.3mf)</span>
+                    <span class="shortcut" data-i18n="file.printColors">Solids + color</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-gamepack">
                     <span data-i18n="file.gamePack">Game Pack (.glb)</span>
@@ -291,12 +296,15 @@
                   </div>
                   <div class="dropdown-item" id="btn-export-obj">
                     <span>Wavefront (.obj)</span>
+                    <span class="shortcut" data-i18n="file.objGeometry">Mesh + UV</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-stl">
                     <span>3D Print (.stl)</span>
+                    <span class="shortcut" data-i18n="file.stlGeometry">Mesh only</span>
                   </div>
                   <div class="dropdown-item" id="btn-export-ply">
                     <span>Stanford (.ply)</span>
+                    <span class="shortcut" data-i18n="file.plyGeometry">Mesh or points</span>
                   </div>
                 </div>
               </div>
@@ -1279,7 +1287,10 @@
                   <button type="button" id="btn-uv-clear-seam" class="uv-btn" title="Clear UV Seam on selected 3D edges">Clear Seam</button>
 
                   <div class="uv-sep"></div>
-                  <button type="button" id="btn-uv-pack" class="uv-btn" title="Pack UV Islands into [0,1] square">Pack Islands</button>
+                  <button type="button" id="btn-uv-pack" class="uv-btn" title="Pack UV islands using the current image aspect ratio">Pack Islands</button>
+                  <label class="uv-field-label" title="Allow rotation when packing UV islands">
+                    <input type="checkbox" id="uv-pack-rotate" checked> Rotate
+                  </label>
                   <label class="uv-field-label" title="Pack Island Margin">
                     <span>Margin</span>
                     <input type="number" id="uv-pack-margin" class="uv-num-input" min="0" max="0.2" step="0.005" value="0.02">
@@ -1371,12 +1382,12 @@
 
     <!-- Hidden File Inputs for Universal Blender & Rust WASM DCC Import -->
     <input type="file" id="file-input-project" accept=".json,.web3d,.wbs" style="display: none;">
-    <input type="file" id="file-input-bundle" accept=".step,.stp,.brep,.igs,.iges,.zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.bin,.3ds,.vox,.usda,.usd,.usdz,.dae,.dxf,.3mf,.stl,.ply,.off,.png,.jpg,.jpeg,.webp,.bmp" multiple style="display: none;">
+    <input type="file" id="file-input-bundle" accept=".step,.stp,.brep,.igs,.iges,.zip,.glb,.gltf,.vrm,.fbx,.obj,.mtl,.bin,.3ds,.vox,.usda,.usd,.usdc,.usdz,.dae,.dxf,.3mf,.stl,.ply,.off,.png,.jpg,.jpeg,.webp,.bmp" multiple style="display: none;">
     <input type="file" id="file-input-gltf" accept=".glb,.gltf,.vrm,.bin,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-fbx" accept=".fbx,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-obj" accept=".obj,.mtl,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-3ds" accept=".3ds,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
-    <input type="file" id="file-input-usd" accept=".usda,.usd,.usdz,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
+    <input type="file" id="file-input-usd" accept=".usda,.usd,.usdc,.usdz,.zip,.png,.jpg,.jpeg,.webp" multiple style="display: none;">
     <input type="file" id="file-input-vox" accept=".vox,.zip" multiple style="display: none;">
     <input type="file" id="file-input-cad" accept=".step,.stp,.brep,.igs,.iges,.dxf,.3mf,.off,.coff,.zip" multiple style="display: none;">
     <input type="file" id="file-input-stl" accept=".stl" style="display: none;">

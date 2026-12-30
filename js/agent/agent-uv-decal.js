@@ -7,8 +7,9 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { AgentError } from './agent-core.js';
-import { extractTightFloat32 } from '../core/geometry/vertex-data.js';
+import { extractTightFloat32, initUvTangents, refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { extractEdgeAdjacentUVIslands } from '../core/geometry/uv-charts.js';
+import { uvAtlas } from '../core/geometry/uv-atlas.js';
 import { unwrapGeometryXatlas } from '../core/geometry/xatlas-adapter.js';
 import {
   unwrapMeshLSCM,
@@ -283,19 +284,22 @@ function equalizeChartTexelDensity(charts, uv, faces) {
   uv.needsUpdate = true;
 }
 
-function shelfPack(charts, uv, faces, margin, rotate) {
+function shelfPack(charts, uv, faces, margin, rotate, aspect = 1) {
   number(margin, 'margin', 0, 0.49);
   if (typeof rotate !== 'boolean') invalid('rotate must be a boolean.');
   if (!charts.length) missing('Geometry has no faces to pack.');
   charts.forEach((chart) => chartBounds(chart, uv, faces));
   const extent = charts.reduce((largest, chart) => Math.max(largest, chart.width, chart.height), 1e-12);
   const rectangles = charts.map((chart) => {
-    const rotated = rotate && chart.width > chart.height;
+    // A quarter-turn in pixels swaps pixel widths, not normalized UV spans.
+    const turnedW = chart.height / aspect, turnedH = chart.width * aspect;
+    const rotated = rotate && (aspect === 1 ? chart.width > chart.height :
+      Math.max(turnedW,turnedH) < Math.max(chart.width,chart.height));
     return {
       chart,
       rotated,
-      width: Math.max(rotated ? chart.height : chart.width, extent * 1e-9),
-      height: Math.max(rotated ? chart.width : chart.height, extent * 1e-9),
+      width: Math.max(rotated ? turnedW : chart.width, extent * 1e-9),
+      height: Math.max(rotated ? turnedH : chart.height, extent * 1e-9),
     };
   }).sort((a, b) => b.height - a.height || b.width - a.width || a.chart.first - b.chart.first);
   const arrange = (scale) => {
@@ -319,7 +323,7 @@ function shelfPack(charts, uv, faces, margin, rotate) {
   };
   if (!arrange(0)) throw new AgentError('E_TOO_LARGE', 'Chart margins cannot fit in the UV square. Reduce margin.');
   let low = 0;
-  let high = 1 / extent;
+  let high = 1 / rectangles.reduce((m,r)=>Math.max(m,r.width,r.height), 1e-12);
   for (let i = 0; i < 56; i++) {
     const mid = (low + high) / 2;
     if (arrange(mid)) low = mid; else high = mid;
@@ -332,8 +336,8 @@ function shelfPack(charts, uv, faces, margin, rotate) {
         const v = uv.getY(vertex) - chart.min[1];
         uv.setXY(
           vertex,
-          x + (rectangle.rotated ? chart.height - v : u) * low,
-          y + (rectangle.rotated ? u : v) * low,
+          x + (rectangle.rotated ? (chart.height - v) / aspect : u) * low,
+          y + (rectangle.rotated ? u * aspect : v) * low,
         );
       }
     }
@@ -359,12 +363,12 @@ function worldReady(mesh) {
  * SOTA UV Quality Diagnostic helper.
  * Runs Rust WASM fused single-pass kernel when ready; falls back cleanly to exact JS.
  */
-export function diagnoseUvGeometry(geometry, channel = 0, textureResolution = 1024, { forceJs = false } = {}) {
+export function diagnoseUvGeometry(geometry, channel = 0, textureResolution = 1024, { forceJs = false, aspect = 1, vDown = false } = {}) {
   const uvAttr = uvOf(geometry, channel);
   const posAttr = geometry.getAttribute('position');
   const res = Math.max(1, Number(textureResolution) || 1024);
 
-  if (!forceJs && isMeshKernelReady()) {
+  if (!forceJs && aspect === 1 && !vDown && isMeshKernelReady()) {
     const wasmMetrics = diagnoseUVInWasm(
       extractTightFloat32(posAttr, 3),
       extractTightFloat32(uvAttr, 2),
@@ -383,9 +387,9 @@ export function diagnoseUvGeometry(geometry, channel = 0, textureResolution = 10
     return g;
   })();
 
-  const angleScores = computeUVStretch(tmpGeom, 'angle');
-  const areaScores = computeUVStretch(tmpGeom, 'area');
-  const flippedTriangles = countFlippedUVTriangles(tmpGeom);
+  const angleScores = computeUVStretch(tmpGeom, 'angle', aspect);
+  const areaScores = computeUVStretch(tmpGeom, 'area', aspect);
+  const flippedTriangles = countFlippedUVTriangles(tmpGeom, vDown);
   const islandsList = extractEdgeAdjacentUVIslands(posAttr, uvAttr, geometry.index);
   const triCount = angleScores.length;
 
@@ -475,6 +479,18 @@ export function diagnoseUvGeometry(geometry, channel = 0, textureResolution = 10
     },
     accelBackend: 'js',
   };
+}
+
+function measureAtlas(mesh, geometry, channel, input) {
+  const { width, height, aspect, texture } = uvAtlas(mesh, 'diffuse', channel);
+  // UV area is normalized. Multiplying its square root by sqrt(W*H)
+  // converts area density to pixels per scene unit for a rectangular map.
+  const size = input.textureResolution ?? (texture ? Math.sqrt(width*height) : 1024);
+  const result = diagnoseUvGeometry(geometry, channel, size, {
+    forceJs: input.forceJs, aspect, vDown: texture?.flipY === false,
+  });
+  if (texture) result.atlas = { width, height, origin: texture.flipY === false ? 'top-left' : 'bottom-left' };
+  return result;
 }
 
 function buildWorldPositions(mesh, geometry) {
@@ -898,6 +914,17 @@ export function createUvDecalTools(ctx) {
     reqCtx.assertActive();
     let attached = false;
     try {
+      if (geometry.attributes.tangent) {
+        const normalChannels = new Set([mesh.material].flat().filter(m => m?.normalMap).map(m => m.normalMap.channel ?? 0));
+        if (!normalChannels.size) normalChannels.add(0);
+        if (normalChannels.has(channel)) {
+          if (normalChannels.size === 1) {
+            await initUvTangents();
+            reqCtx.assertActive();
+            refreshUvTangents(geometry, channelName(channel));
+          } else geometry.deleteAttribute('tangent');
+        }
+      }
       return await reqCtx.mutate(toolId, () => {
         const attr = geometry.getAttribute(channelName(channel));
         if (attr) attr.needsUpdate = true;
@@ -959,7 +986,7 @@ export function createUvDecalTools(ctx) {
       reqCtx.assertActive();
       const mesh = ctx.mesh(id);
       const geometry = geometryOf(mesh);
-      const metrics = diagnoseUvGeometry(geometry, channel, textureResolution, { forceJs });
+      const metrics = measureAtlas(mesh, geometry, channel, input);
       return {
         meshAgentId: id,
         channel,
@@ -1012,9 +1039,9 @@ export function createUvDecalTools(ctx) {
         try {
           const padding = opts.padding !== undefined
             ? number(opts.padding, 'padding', 0, 64)
-            : Math.max(1, Math.round(margin * 128));
+            : undefined;
           const xatlasOpts = {
-            padding,
+            padding, margin, deferTangents: true,
             ...(opts.resolution !== undefined ? { resolution: number(opts.resolution, 'resolution', 0, 8192) } : {}),
             ...(opts.texelsPerUnit !== undefined ? { texelsPerUnit: number(opts.texelsPerUnit, 'texelsPerUnit', 0, 4096) } : {}),
             ...(opts.maxChartArea !== undefined ? { maxChartArea: number(opts.maxChartArea, 'maxChartArea', 0) } : {}),
@@ -1031,7 +1058,7 @@ export function createUvDecalTools(ctx) {
         try {
           reqCtx.assertActive();
           remapChannelFromUv0(outGeom, channel, hadOrigUv0);
-          const quality = diagnoseUvGeometry(outGeom, channel, textureResolution, { forceJs });
+          const quality = measureAtlas(mesh, outGeom, channel, input);
           return await commitUVGeometry(reqCtx, 'uv.unwrap', id, mesh, outGeom, channel, {
             method: 'xatlas',
             charts: result.chartCount,
@@ -1077,7 +1104,7 @@ export function createUvDecalTools(ctx) {
             delete outGeom.userData._lscmAccelBackend;
           }
           remapChannelFromUv0(outGeom, channel, hadOrigUv0);
-          const quality = diagnoseUvGeometry(outGeom, channel, textureResolution, { forceJs });
+          const quality = measureAtlas(mesh, outGeom, channel, input);
           return await commitUVGeometry(reqCtx, 'uv.unwrap', id, mesh, outGeom, channel, {
             method,
             charts: quality.islands,
@@ -1120,7 +1147,7 @@ export function createUvDecalTools(ctx) {
         }
         geometry.setAttribute(channelName(channel), attribute);
         const packed = shelfPack(charts, attribute, faces, margin, false);
-        const quality = diagnoseUvGeometry(geometry, channel, textureResolution, { forceJs });
+        const quality = measureAtlas(mesh, geometry, channel, input);
         return await commitUVGeometry(reqCtx, 'uv.unwrap', id, mesh, geometry, channel, { method, ...packed, quality });
       } catch (err) {
         geometry.dispose?.();
@@ -1216,7 +1243,9 @@ export function createUvDecalTools(ctx) {
         const source = uvOf(geometry, channel);
         const posAttr = geometry.getAttribute('position');
 
-        if (!forceJs && isMeshKernelReady()) {
+        const { aspect } = uvAtlas(mesh, 'diffuse', channel);
+        // The WASM packer performs quarter-turns on square UVs only.
+        if (!forceJs && (aspect === 1 || !rotate) && isMeshKernelReady()) {
           const wasmPacked = packUVsInWasm(
             extractTightFloat32(posAttr, 3),
             extractTightFloat32(source, 2),
@@ -1226,7 +1255,7 @@ export function createUvDecalTools(ctx) {
           if (wasmPacked) {
             const attribute = new THREE.Float32BufferAttribute(wasmPacked.uvs, 2);
             geometry.setAttribute(channelName(channel), attribute);
-            const quality = diagnoseUvGeometry(geometry, channel, textureResolution, { forceJs });
+            const quality = measureAtlas(mesh, geometry, channel, input);
             return await commitUVGeometry(reqCtx, 'uv.pack', id, mesh, geometry, channel, {
               charts: wasmPacked.charts,
               packingScale: wasmPacked.packingScale,
@@ -1248,8 +1277,8 @@ export function createUvDecalTools(ctx) {
         if (averageScale) {
           equalizeChartTexelDensity(charts, attribute, faces);
         }
-        const packed = shelfPack(charts, attribute, faces, margin, rotate);
-        const quality = diagnoseUvGeometry(geometry, channel, textureResolution, { forceJs });
+        const packed = shelfPack(charts, attribute, faces, margin, rotate, aspect);
+        const quality = measureAtlas(mesh, geometry, channel, input);
         return await commitUVGeometry(reqCtx, 'uv.pack', id, mesh, geometry, channel, {
           ...packed,
           averageScale,

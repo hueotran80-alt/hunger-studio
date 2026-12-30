@@ -22,7 +22,9 @@ import { unzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 
 import { exportSceneToFBX, exportClipToFBX } from '../js/animation/fbx-exporter.js';
 import { USDZExporter } from '../js/exporters/usdz-exporter.js';
-import { ThreeMFExporter } from '../js/exporters/threemf-exporter.js';
+import { ThreeMFExporter, printPlacement } from '../js/exporters/threemf-exporter.js';
+import { StudioExporter } from '../js/exporters/export-import.js';
+import { SceneManager } from '../js/core/scene-manager.js';
 import {
   computeConvexHullGeometry,
   ensureLightmapUV,
@@ -46,6 +48,24 @@ if (typeof globalThis.FileReader === 'undefined') {
   };
 }
 
+globalThis.ProgressEvent ??= class extends Event { constructor(type,init){ super(type); Object.assign(this,init); } };
+globalThis.requestAnimationFrame ??= fn=>setImmediate(fn);
+globalThis.DOMParser ??= (await import('linkedom/worker')).DOMParser;
+
+function workspace() {
+  const scene = new THREE.Scene(), sm = new SceneManager(scene);
+  const exporter = new StudioExporter({scene,camera:new THREE.PerspectiveCamera()});
+  exporter.bindSceneManager(sm);
+  exporter.showToast = () => {};
+  return {sm,exporter};
+}
+
+async function exchange(exporter,ext,options={}) {
+  const format = ext === 'glb' ? 'GLTF' : ext.toUpperCase();
+  const out = await exporter['export'+format](null,{download:false,quiet:true,binary:true,...options});
+  return workspace().exporter.importUniversal(new File([out.blob ?? out],'scene.'+ext));
+}
+
 let passed = 0;
 let failed = 0;
 
@@ -65,6 +85,69 @@ console.log('Wave 1B & 1C Interchange Tests (FBX Full, USDZ, 3MF, Game Pack)');
 // ---------------------------------------------------------------------------
 // 1. FBX Multi-material Mesh + UVs + Normals + Object Animation
 // ---------------------------------------------------------------------------
+await test('Exports honor hidden ancestors and exclude editor branches even when including hidden models',async()=>{
+  const {sm,exporter}=workspace();
+  const visible=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  const group = new THREE.Group(), helper = new THREE.Group(), ghost = visible.clone();
+  group.visible=false;
+  helper.userData.isSystemHelper=true;
+  ghost.position.x=20;
+  helper.add(ghost);
+  const hidden=visible.clone();
+  hidden.position.x=3;
+  group.add(hidden);
+  for(const o of [visible,group,helper]) sm.addObject(o,null,true,true);
+  for(const ext of ['obj','stl','ply','fbx','3mf','usdz','glb']) {
+    for(const options of [{},{onlyVisible:false}]) {
+      const root=await exchange(exporter,ext,options);
+      const size=new THREE.Box3().setFromObject(root,true).getSize(new THREE.Vector3());
+      assert.ok(Math.abs(size.x - (options.onlyVisible===false?4:1))<1e-6, ext+' width '+size.x);
+    }
+    assert.ok(!group.visible && helper.visible && ghost.parent===helper);
+  }
+});
+
+await test('Current pose in static files, editable joints in GLB and FBX, no unrelated mesh on the hidden joint path',async()=>{
+  const {sm,exporter}=workspace();
+  const g=new THREE.BoxGeometry(.2,.4,.6), n=g.attributes.position.count;
+  const weight=new Float32Array(4*n), delta=new Float32Array(3*n);
+  for (let i=0;i<n;i++) { weight[i*4]=1; delta[i*3+1]=.24; }
+  g.setAttribute('skinWeight',new THREE.BufferAttribute(weight,4));
+  g.setAttribute('skinIndex',new THREE.Uint16BufferAttribute(new Uint16Array(n*4),4));
+  g.morphTargetsRelative=true;
+  g.morphAttributes.position=[new THREE.BufferAttribute(delta,3)];
+  const body=new THREE.SkinnedMesh(g,new THREE.MeshStandardMaterial());
+  body.name='Body';
+  const rig=new THREE.Group(), joint=new THREE.Bone(), hidden=new THREE.Mesh(new THREE.BoxGeometry());
+  joint.name='Elbow';
+  hidden.name='Unused';
+  rig.visible=false;
+  rig.add(joint,hidden);
+  sm.addObject(body,null,true,true);
+  sm.addObject(rig,null,true,true);
+  body.bind(new THREE.Skeleton([joint]));
+  body.morphTargetInfluences[0]=.5;
+  joint.position.x=.41;
+  joint.rotation.z=Math.PI/2;
+  for(const ext of ['glb','fbx','usdz','obj','ply','stl','3mf']) {
+    const root=await exchange(exporter,ext);
+    assert.ok(!root.getObjectByName('Unused'));
+    if (ext==='glb'||ext==='fbx') {
+      const m=root.getObjectByProperty('isSkinnedMesh',true);
+      assert.equal(m.skeleton.bones[0].name,'Elbow');
+      assert.equal(m.geometry.morphAttributes.position.length,1);
+    } else {
+      const b=new THREE.Box3().setFromObject(root,true);
+      assert.ok(b.getCenter(new THREE.Vector3()).distanceTo(new THREE.Vector3(.29,0,0))<1e-6,ext);
+      assert.ok(b.getSize(new THREE.Vector3()).distanceTo(new THREE.Vector3(.4,.2,.6))<1e-6,ext);
+    }
+    assert.equal(body.geometry,g);
+    assert.equal(body.morphTargetInfluences[0],.5);
+    assert.equal(rig.visible,false);
+  }
+  await assert.rejects(exporter.exportGLTF(body,{download:false,quiet:true}),/full rig/);
+});
+
 await test('FBX 7.4 exports multi-material mesh with UVs, normals & animation and round-trips through FBXLoader', async () => {
   const scene = new THREE.Group();
   const geom = new THREE.BoxGeometry(2, 1, 1);
@@ -245,7 +328,11 @@ await test('USDZExporter emits uncompressed ZIP with 64-byte aligned file offset
   root.add(group);
 
   const exporter = new USDZExporter();
-  const res = await exporter.parseAsync(root);
+  const viewerFloor = new THREE.Group();
+  viewerFloor.position.y = 17;
+  viewerFloor.add(root);
+  root.position.y = -3;
+  const res = await exporter.parseAsync(root, { previewParent: viewerFloor });
   assert.equal(res.meshCount, 1);
   assert.equal(res.materialCount, 1);
   assert.equal(res.textureCount, 1);
@@ -265,11 +352,16 @@ await test('USDZExporter emits uncompressed ZIP with 64-byte aligned file offset
     localFiles += 1;
     pos = dataOffset + compSize;
   }
-  assert.equal(localFiles, 2);
+  assert.equal(localFiles, 3, 'scene layer, referenced mesh and texture aligned individually');
 
   const unzipped = unzipSync(res.bytes);
   const usda = strFromU8(unzipped['model.usda']);
+  assert.equal(res.usda, usda, 'public layer matches the root layer in the archive');
   assert.ok(usda.startsWith('#usda 1.0'));
+  assert.match(usda, /\(0, -3, 0, 1\)/, 'authored origin retained');
+  assert.doesNotMatch(usda, /\(0, (17|14), 0, 1\)/, 'viewer floor offset excluded');
+  assert.equal(root.parent, viewerFloor);
+  assert.equal(viewerFloor.position.y, 17);
   assert.ok(usda.includes('UsdPreviewSurface'));
   assert.ok(usda.includes('UsdUVTexture'));
   assert.ok(Object.keys(unzipped).some((k) => k.startsWith('textures/') && k.endsWith('.png')));
@@ -278,6 +370,58 @@ await test('USDZExporter emits uncompressed ZIP with 64-byte aligned file offset
 // ---------------------------------------------------------------------------
 // 5. 3MF Exporter
 // ---------------------------------------------------------------------------
+await test('3MF uses one bed transform across mirrored instances, preserves contact, colors and explicit axis overrides', async () => {
+  const root = new THREE.Group();
+  root.position.set(-.04,.012,-.002);
+  const base = new THREE.Mesh(new THREE.BoxGeometry(.08,.052,.006), new THREE.MeshStandardMaterial({color:0x00ffaa}));
+  const parts = new THREE.InstancedMesh(new THREE.BoxGeometry(.01,.012,.014), new THREE.MeshStandardMaterial({color:0x111111}), 2);
+  base.userData.cadSourceFormat = parts.userData.cadSourceFormat = 'step';
+  parts.setMatrixAt(0,new THREE.Matrix4().makeTranslation(-.025,0,.01));
+  parts.setMatrixAt(1,new THREE.Matrix4().makeScale(-1,1,1).setPosition(.025,0,.01));
+  root.add(base,parts);
+  const writer = await new ThreeMFExporter().init();
+  const plan = writer.prepare(root);
+  parts.visible = false;
+  base.position.z = 34; // File and preview must bind to the same immutable plan.
+  const result = writer.encode(plan);
+  const {xml} = result;
+  assert.equal(result.meshCount,1);
+  assert.equal(result.partCount,3);
+  assert.equal(result.layout.up,'z');
+  const points = Array.from(xml.matchAll(/<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"/g),m=>new THREE.Vector3(...m.slice(1).map(Number)));
+  const faces = Array.from(xml.matchAll(/<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)" pid="1" p1="(\d+)"/g),m=>m.slice(1).map(Number));
+  assert.deepEqual(new Set(faces.map(f=>f[3])),new Set([0,1]));
+  assert.equal(points.length,24);
+  for (const [i,low,high] of [[0,0,6],[1,6,20],[2,6,20]]) {
+    const box = new THREE.Box3().setFromPoints(points.slice(i*8,i*8+8));
+    assert.ok(Math.abs(box.min.z-low)<1e-5 && Math.abs(box.max.z-high)<1e-5);
+    const volume = faces.slice(i*12,i*12+12).reduce((s,[a,b,c])=>s+points[a].dot(points[b].clone().cross(points[c]))/6,0);
+    assert.ok(volume>0);
+  }
+  const separate=writer.encode(plan,{separateParts:true});
+  assert.equal(separate.meshCount,3);
+  const boxes=Array.from(separate.xml.matchAll(/<vertices>([\s\S]+?)<\/vertices>/g),([,verts])=>
+    new THREE.Box3().setFromPoints(Array.from(verts.matchAll(/<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"/g),
+      m=>new THREE.Vector3(...m.slice(1).map(Number)))));
+  assert.equal(boxes.length,3);
+  for (const [i,box] of boxes.entries()) {
+    assert.ok(Math.abs(box.min.z)<1e-6,'each named part starts on the bed');
+    assert.ok(Math.abs(box.max.z-(i?14:6))<1e-5);
+    for (const prev of boxes.slice(0,i)) assert.ok(!prev.intersectsBox(box),'separate XY footprints');
+  }
+  const extent=boxes.reduce((b,p)=>b.union(p),new THREE.Box3());
+  assert.ok(extent.getSize(new THREE.Vector3()).distanceTo(separate.layout.size)<1e-5);
+  assert.equal(writer.encode(plan).xml,xml,'separate layout must not mutate the assembly');
+  assert.ok(printPlacement(plan,{upAxis:'y'}).size.distanceTo(new THREE.Vector3(80,20,52))<1e-5);
+  assert.ok(printPlacement(plan,{placeOnBed:false}).min.z<0);
+  delete base.userData.cadSourceFormat;
+  parts.visible = true;
+  const mixed=writer.prepare(root);
+  assert.ok(mixed.mixed && printPlacement(mixed).up==='y');
+  parts.setMatrixAt(1,new THREE.Matrix4().makeScale(1,0,1));
+  assert.throws(()=>writer.prepare(root),/zero scale/);
+});
+
 await test('ThreeMFExporter produces valid .3mf OPC archive with millimeter vertices & triangles', async () => {
   const root = new THREE.Group();
   const mesh = new THREE.Mesh(
@@ -288,9 +432,11 @@ await test('ThreeMFExporter produces valid .3mf OPC archive with millimeter vert
   mesh.position.set(0, 0.1, 0);
   root.add(mesh);
 
-  const res = new ThreeMFExporter().parse(root);
+  const res = await new ThreeMFExporter().parse(root);
   assert.equal(res.meshCount, 1);
   assert.equal(res.triangleCount, 12);
+  assert.equal(res.xml.match(/<vertex /g).length, 8, 'seam vertices share a closed topological index');
+  await assert.rejects(new ThreeMFExporter().parse(new THREE.Mesh(new THREE.PlaneGeometry())), /closed/);
 
   const entries = unzipSync(res.bytes);
   assert.ok(entries['[Content_Types].xml']);

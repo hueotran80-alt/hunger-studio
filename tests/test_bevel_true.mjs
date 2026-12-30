@@ -12,6 +12,10 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { bevelMesh } from '../js/core/geometry/bevel.js';
+import { bevelPreset, prepareEdgeCut } from '../js/core/cad-bevel.js';
+import { stampBrep } from '../js/core/cad-source.js';
+import { checkBevelTopology } from '../js/core/geometry/mesh-precision.js';
+import { closedPrintMesh } from '../js/core/geometry/manifold-adapter.js';
 import { BevelModifier, applyModifier, recomputeModifiers, getModifierStack } from '../js/core/modifiers.js';
 
 const failures = [];
@@ -176,6 +180,51 @@ await test('True Bevel: Vát mép CylinderGeometry(32) với 3 segments kín kh�
 
   beveled.computeBoundingBox();
   assert.ok(beveled.boundingBox.max.y <= 1.0001 && beveled.boundingBox.min.y >= -1.0001);
+});
+
+await test('A sub-mm edge cut preserves a closed part and measures the requested setback on both faces', async () => {
+  const g = new THREE.BoxGeometry(.014, .022, .028);
+  g.clearGroups();
+  g.deleteAttribute('uv');
+  g.userData.occtBrep = 'test-source';
+  stampBrep(g);
+  const mesh = new THREE.Mesh(g);
+  assert.deepEqual(bevelPreset(mesh), { width:.00035, cadSolid:true });
+  const vertices = [];
+  for (const x of [.007,-.007]) for (const y of [.011,-.011]) for (const z of [.014,-.014]) {
+    vertices.push(new THREE.Vector3(x,y,z));
+  }
+  const cut = await prepareEdgeCut({
+    targetMesh:mesh, selectionMode:'edge', selectedEdges:new Set([0]),
+    edges:[{ v0:0, v1:1, faces:[0,1] }], vertices,
+    faces:[{ normal:new THREE.Vector3(1,0,0) }, { normal:new THREE.Vector3(0,1,0) }],
+  });
+  const original = g.attributes.position.array.slice();
+  const result = cut(.0005, 2);
+  const { positions, volume } = closedPrintMesh(result);
+  assert.ok(volume > .99 * .014*.022*.028 && volume < .014*.022*.028);
+  const near = (a,b) => Math.abs(a-b) < 1e-8;
+  for (const z of [.014,-.014]) {
+    const at = (x,y) => positions.some((v,i) => i%3===0 && near(v,x) &&
+      near(positions[i+1],y) && near(positions[i+2],z));
+    assert.ok(at(.007,.0105) && at(.0065,.011) && !at(.007,.011));
+    assert.ok(at(-.007,-.011), 'opposite edge must stay intact');
+  }
+  assert.equal(result.userData.occtBrep, undefined, 'mesh cut cannot carry the old CAD source');
+  assert.throws(() => cut(.05, 2), /selected feature|width/);
+  assert.deepEqual(g.attributes.position.array, original);
+  g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(original.length/3*2), 2));
+  assert.ok(!bevelPreset(mesh).cadSolid, 'a textured part cannot be retessellated silently');
+  result.dispose(); g.dispose(); mesh.material.dispose();
+});
+
+await test('Two triangles sharing an edge in the same direction cannot pass the closed bevel guard', () => {
+  const source = new THREE.BoxGeometry();
+  const broken = source.clone();
+  const i = broken.index.array;
+  [i[0],i[1]] = [i[1],i[0]];
+  assert.throws(() => checkBevelTopology(source, broken), /solid/);
+  source.dispose();
 });
 
 if (failures.length > 0) {

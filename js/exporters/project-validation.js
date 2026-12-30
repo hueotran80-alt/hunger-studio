@@ -47,36 +47,139 @@ export function repairProjectNormals(root, objects = []) {
   });
 }
 
+// Keep Three's compatibility fields for older readers. Material.toJSON uses
+// packed sRGB (lossy even for colours in [0,1]) and texture TRS cannot express
+// every glTF texture matrix. Both corrections belong to the shared resource.
+const linearSlots = ['color', 'emissive', 'specular', 'specularColor', 'sheenColor', 'attenuationColor', 'blendColor'];
+export function projectSceneState(root, graph, sourceVersion) {
+  const reading = sourceVersion !== undefined;
+  // Imported glTF document groups are containers, not authored nodes.
+  // Private userData is stripped before saving. Keep only explicit IDs in
+  // the project graph so a coincidentally named user group is never flattened.
+  const ids = graph.studioGltfDocuments ?? [];
+  if (!Array.isArray(ids)) throw new Error('Invalid glTF document references.');
+  const documents = new Set(ids);
+  if (documents.size !== ids.length) throw new Error('Duplicate glTF document reference.');
+  let packedPhysical = false;
+  const materials = new Map((graph.materials || []).map(m => [m.uuid, m]));
+  const textures = new Map((graph.textures || []).map(t => [t.uuid, t]));
+  const seen = new Set();
+  root.traverse(node => {
+    if (reading) {
+      delete node.userData._gltfDocument;
+      if (node !== root && node.isGroup && documents.delete(node.uuid)) node.userData._gltfDocument = true;
+    } else if (node !== root && node.isGroup && node.userData._gltfDocument === true) {
+      (graph.studioGltfDocuments ??= []).push(node.uuid);
+    }
+    if (!node.material) return;
+    for (const material of [node.material].flat()) {
+      if (!material || seen.has(material)) continue;
+      seen.add(material);
+      const m = materials.get(material.uuid);
+      if (m) {
+        if (!reading) {
+          const colors = {};
+          for (const slot of linearSlots) {
+            if (material[slot]?.isColor) colors[slot] = material[slot].toArray();
+          }
+          if (Object.keys(colors).length) m.studioLinearColors = colors;
+        }
+        if (reading && linearSlots.some(k => typeof m[k] === 'number' && material[k]?.isColor &&
+          m.studioLinearColors?.[k] === undefined)) {
+          if (sourceVersion === 6) throw new Error('Missing linear material color.');
+          if (material.isMeshPhysicalMaterial) packedPhysical = true;
+        }
+        if (m.studioLinearColors !== undefined) {
+          if (!table(m.studioLinearColors, (rgb, k) =>
+            linearSlots.includes(k) && material[k]?.isColor && vector(rgb, 3))) {
+            throw new Error('Invalid linear material color.');
+          }
+          if (reading) for (const [k, rgb] of Object.entries(m.studioLinearColors)) material[k].fromArray(rgb);
+        }
+      }
+      if (!textures.size) continue;
+      forEachMaterialTexture(material, texture => {
+        const def = textures.get(texture.uuid);
+        if (!def) return;
+        if (reading && def.studioUvMatrix != null) {
+          if (!vector(def.studioUvMatrix, 9)) throw new Error('Invalid project UV transform.');
+          texture.matrix.fromArray(def.studioUvMatrix);
+          texture.matrixAutoUpdate = false;
+        } else if (!reading && texture.matrixAutoUpdate === false) {
+          def.studioUvMatrix = texture.matrix.toArray();
+        }
+      });
+    }
+  });
+  if (documents.size) throw new Error('Missing glTF document group.');
+  return packedPhysical;
+}
+
+// The authoritative scatter array holds one 4×4 transform per instance.
+// Validate the payload length even when the saved LOD buckets are empty.
+function scatterCount(group) {
+  const field = group?.matrices;
+  if (Array.isArray(field) || field instanceof Float32Array) {
+    return field.length % 16 === 0 && field.every(Number.isFinite) ? field.length / 16 : -1;
+  }
+  if (!field?.__f32 || typeof field.data !== 'string' || field.data.length % 4 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(field.data)) return -1;
+  const padding = field.data.endsWith('==') ? 2 : field.data.endsWith('=') ? 1 : 0;
+  const bytes = field.data.length / 4 * 3 - padding;
+  if (bytes % 64 || (field.count != null && field.count !== bytes / 4)) return -1;
+  return bytes / 64;
+}
+
+export function validateSceneInventory(root, objects, scatterGroups) {
+  const ids = new Map();
+  const visit = node => {
+    if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
+        (node.userData != null && !record(node.userData)) ||
+        (node.matrix != null && !vector(node.matrix, 16)) ||
+        (node.position !== undefined && !vector(node.position, 3)) ||
+        (node.scale !== undefined && !vector(node.scale, 3)) ||
+        (node.quaternion !== undefined && !vector(node.quaternion, 4)) ||
+        (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
+    if (node.userData?.isScatterGroup) {
+      const count = scatterCount(scatterGroups?.[node.uuid]);
+      if (count < 0 || (node.userData.instanceCount != null && count !== node.userData.instanceCount)) {
+        throw new Error('Missing or incomplete scatter matrices.');
+      }
+    }
+    ids.set(node.uuid, node);
+    node.children?.forEach(visit);
+  };
+  visit(root);
+  // A legacy header has dimensions and names, but cannot recover a missing
+  // mesh, skin or its instance matrices. Stop before replacing the live scene.
+  for (const item of objects || []) {
+    // Older headers also listed paint/sculpt cursors outside the project.
+    if (!item.uuid || !['Mesh','Points'].includes(item.type) || item.userData?.isSystemHelper === true) continue;
+    const node = ids.get(item.uuid);
+    if (!node?.geometry || (item.type === 'Points') !== (node.type === 'Points') ||
+        (item.instanceCount != null &&
+        (node.type !== 'InstancedMesh' || node.count !== item.instanceCount ||
+         !(node.instanceMatrix?.array?.length >= node.count * 16)))) {
+      throw new Error(`Incomplete scene graph for "${item.name || item.uuid}". Check the original model or another project backup.`);
+    }
+  }
+}
+
 export function validateProject(data) {
   if (data.objects !== undefined && (!Array.isArray(data.objects) || !data.objects.every(item =>
     named(item) && ['position', 'rotation', 'scale'].every(k => item[k] == null || vector(item[k], 3))))) {
     throw new Error('Invalid project object or transform.');
   }
-  if (data.sceneGraph) {
-    const ids = new Set();
-    const visit = node => {
-      if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
-          (node.userData != null && !record(node.userData)) ||
-          (node.matrix != null && !vector(node.matrix, 16)) ||
-          (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
-      ids.add(node.uuid);
-      node.children?.forEach(visit);
-    };
-    visit(data.sceneGraph.object);
-  }
+  if (data.sceneGraph) validateSceneInventory(data.sceneGraph.object, data.objects, data.scatterGroups);
   if (data.dataBlocks != null && !table(data.dataBlocks, (entries, key) =>
     key === 'version' ? Number.isInteger(entries) : table(entries, entry =>
     record(entry) && (entry.users == null || Array.isArray(entry.users))))) throw new Error('Invalid data blocks.');
   if (data.paintStacks != null && !table(data.paintStacks, stack => table(stack, slot =>
     record(slot) && Array.isArray(slot.layers) && slot.layers.every(record)))) throw new Error('Invalid paint layers.');
 
-  if (data.scatterGroups != null && !table(data.scatterGroups, group => {
-    const field = group?.matrices;
-    if (Array.isArray(field) || field instanceof Float32Array) return field.length % 16 === 0 && field.every(Number.isFinite);
-    if (!field?.__f32 || typeof field.data !== 'string' || field.data.length % 4) return false;
-    const padding = field.data.endsWith('==') ? 2 : field.data.endsWith('=') ? 1 : 0;
-    return /^[A-Za-z0-9+/]*={0,2}$/.test(field.data) && (field.data.length / 4 * 3 - padding) % 64 === 0;
-  })) throw new Error('Invalid instance matrices.');
+  if (data.scatterGroups != null && !table(data.scatterGroups, group => scatterCount(group) >= 0)) {
+    throw new Error('Invalid instance matrices.');
+  }
 
   const tree = data.collectionsData;
   if (tree == null) return;

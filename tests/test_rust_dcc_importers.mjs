@@ -14,6 +14,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { installExchangeHost } from './helpers/exchange-host.mjs';
 import * as THREE from 'three';
 import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 import { StudioExporter } from '../js/exporters/export-import.js';
@@ -147,6 +148,22 @@ await test('Rust WASM MeshKernel v210 initializes with DCC importer exports', as
   assert.equal(getMeshKernelVersion(), 210);
 });
 
+await test('OBJ reads its own library, respects an explicit replacement, and rejects a missing companion',async()=>{
+  const {sm,exporter}=makeTestEnvironment();
+  const obj='mtllib wood.mtl\no Front\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Grain\nf 1 2 3\n';
+  const red='newmtl Grain\nKd 1 0 0\n', green='newmtl Grain\nKd 0 1 0\n';
+  const zip=entries=>new File([zipSync({'part/box.obj':strToU8(obj),...entries})],'model.zip');
+  await assert.rejects(()=>exporter.importBundle([zip({'wrong.mtl':strToU8(red)})]),/wood\.mtl/);
+  assert.equal(sm.getAllObjects().length,0);
+  const bundle=await exporter.importBundle([zip({'wood.mtl':strToU8(red),'part/wood.mtl':strToU8(green)})]);
+  const color=root=>root.getObjectByProperty('isMesh',true).material.color.getHexString();
+  assert.equal(color(bundle),'00ff00');
+  for(const source of [obj, strToU8(obj), new File([obj],'box.obj')]){
+    const direct=await exporter.importOBJ(source,{mtl:red});
+    assert.equal(color(direct),'ff0000');
+  }
+});
+
 await test('ZIP Bundle Import: multi-material .obj + .mtl + Windows-path PBR textures resolve 100%', async () => {
   const { exporter } = makeTestEnvironment();
   const objText = `
@@ -251,15 +268,25 @@ await test('MagicaVoxel (.vox) binary importer with 6-neighbor interior face cul
   return `3 voxels -> ${tris} culled boundary tris`;
 });
 
-await test('Pixar / Apple USD (.usda & .usdz) + Collada (.dae) + CAD (.dxf, .3mf, .off) in Rust WASM', async () => {
+await test('Real USD material binding, Collada assembly and 3MF build items with the production loaders', async () => {
+  const close = await installExchangeHost();
+  try {
   const { exporter } = makeTestEnvironment();
 
+  exporter.showToast = () => {};
   const usda = `#usda 1.0
 ( upAxis = "Z" )
 def Material "LeafMat" {
+    token outputs:surface.connect = </LeafMat/PBR.outputs:surface>
     def Shader "PBR" {
-        color3f inputs:diffuseColor = (0.2, 0.7, 0.3)
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </LeafMat/Tex.outputs:rgb>
+        token outputs:surface
+    }
+    def Shader "Tex" {
+        uniform token info:id = "UsdUVTexture"
         asset inputs:file = @0/leaf.png@
+        float3 outputs:rgb
     }
 }
 def Mesh "Leaf" {
@@ -274,7 +301,11 @@ def Mesh "Leaf" {
     '0/leaf.png': TINY_PNG,
   }, { level: 0 });
   const usdObj = await exporter.importUSD(usdz, { name: 'plant.usdz' });
-  assert.ok(usdObj?.isMesh && usdObj.material?.map, 'USDZ mesh + embedded texture resolved');
+  const firstMesh = o => o.getObjectByProperty('isMesh', true);
+  const green = root => assert.deepEqual([...firstMesh(root).material.map.image.data], [0,255,0,127]);
+  green(usdObj);
+  const extent = o => new THREE.Box3().setFromObject(o,true).getSize(new THREE.Vector3());
+  assert.ok(Math.abs(extent(usdObj).z - .01) < 1e-7, 'Z-up, centimetres when no authored unit');
 
   const dxf = `0\nSECTION\n2\nENTITIES\n0\n3DFACE\n8\nFacade\n62\n3\n10\n0\n20\n0\n30\n0\n11\n2\n21\n0\n31\n0\n12\n2\n22\n2\n32\n0\n13\n0\n23\n2\n33\n0\n0\nENDSEC\n0\nEOF\n`;
   const dxfObj = await exporter.importDXF(dxf, { name: 'arch.dxf' });
@@ -287,10 +318,13 @@ def Mesh "Leaf" {
     <vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices>
     <triangles><triangle v1="0" v2="1" v3="2" pid="1" p1="0"/></triangles>
   </mesh></object>
-</resources></model>`;
+</resources><build><item objectid="2"/><item objectid="2" transform="1 0 0 0 1 0 0 0 1 30 0 0"/></build></model>`;
   const zip3mf = zipSync({ '3D/3dmodel.model': strToU8(model3mf) });
   const mfObj = await exporter.import3MF(zip3mf, { name: 'part.3mf' });
-  assert.equal(mfObj.geometry.index.count / 3, 1);
+  const mf = firstMesh(mfObj);
+  assert.equal((mf.geometry.index ?? mf.geometry.attributes.position).count / 3, 1);
+  assert.ok(Math.abs(extent(mfObj).x - .04) < 1e-7);
+  assert.equal(mf.material.color.getHexString(),'2ecc71');
 
   const coff = `COFF\n3 1 0\n0 0 0 255 64 64\n1 0 0 64 255 64\n0 1 0 64 64 255\n3 0 1 2\n`;
   const offObj = await exporter.importOFF(coff, { name: 'houdini.off' });
@@ -298,22 +332,37 @@ def Mesh "Leaf" {
   assert.equal(offObj.material.vertexColors, true);
 
   const dae = `<?xml version="1.0" encoding="utf-8"?>
-<COLLADA version="1.4.1">
+<COLLADA version="1.4.1" xmlns="http://www.collada.org/2005/11/COLLADASchema">
+  <asset><unit meter="0.01"/><up_axis>Y_UP</up_axis></asset>
   <library_images><image id="i1"><init_from>bark.png</init_from></image></library_images>
-  <library_effects><effect id="e1"><profile_COMMON><technique sid="c"><phong><diffuse><texture texture="i1"/></diffuse></phong></technique></profile_COMMON></effect></library_effects>
+  <library_effects><effect id="e1"><profile_COMMON>
+    <newparam sid="surf"><surface type="2D"><init_from>i1</init_from></surface></newparam>
+    <newparam sid="sam"><sampler2D><source>surf</source></sampler2D></newparam>
+    <technique sid="c"><phong><diffuse><texture texture="sam" texcoord="TEX0"/></diffuse></phong></technique></profile_COMMON></effect></library_effects>
   <library_materials><material id="m1" name="Bark"><instance_effect url="#e1"/></material></library_materials>
   <library_geometries><geometry id="g1" name="Trunk"><mesh>
-    <source id="p"><float_array count="9">0 0 0 1 0 0 0 1 0</float_array></source>
-    <source id="t"><float_array count="6">0 0 1 0 0 1</float_array></source>
+    <source id="p"><float_array id="pa" count="9">0 0 0 100 0 0 0 100 0</float_array>
+      <technique_common><accessor source="#pa" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source>
+    <source id="t"><float_array id="ta" count="6">0 0 1 0 0 1</float_array>
+      <technique_common><accessor source="#ta" count="3" stride="2"><param name="S" type="float"/><param name="T" type="float"/></accessor></technique_common></source>
     <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
     <triangles count="1" material="m1"><input semantic="VERTEX" source="#v" offset="0"/><input semantic="TEXCOORD" source="#t" offset="1"/><p>0 0 1 1 2 2</p></triangles>
   </mesh></geometry></library_geometries>
+  <library_visual_scenes><visual_scene id="Scene">
+    ${[0,300].map(x => `<node id="Part${x}"><translate>${x} 0 0</translate><instance_geometry url="#g1"><bind_material><technique_common>
+      <instance_material symbol="m1" target="#m1"><bind_vertex_input semantic="TEX0" input_semantic="TEXCOORD" input_set="0"/></instance_material>
+    </technique_common></bind_material></instance_geometry></node>`).join('')}
+  </visual_scene></library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
 </COLLADA>`;
-  const daeZip = zipSync({ 'trunk.dae': strToU8(dae), 'bark.png': TINY_PNG });
+  const daeZip = zipSync({ 'bark.png': TINY_PNG, 'trunk.dae': strToU8(dae) });
   const daeObj = await exporter.importBundle(daeZip, { name: 'trunk.zip' });
-  assert.ok(daeObj?.isMesh && daeObj.material?.map, 'Collada .dae mesh + companion texture resolved');
+  green(daeObj);
+  assert.ok(Math.abs(extent(daeObj).x - 4) < 1e-6);
+  await assert.rejects(exporter.importDAE(dae, {name:'missing.dae'}), /missing|texture|asset/i);
 
   return 'USDZ + DXF + 3MF + COFF + DAE all verified';
+  } finally { close(); }
 });
 
 await test('Selection never pollutes textured materials with blank gray ShaderGraph', async () => {

@@ -1320,7 +1320,7 @@ export class BlenderProTools {
         { label: 'Mark Seam', hotkey: 'M', action: () => em.markSeam(false) },
         { label: 'Clear Seam', hotkey: 'C', action: () => em.clearSeam() },
         { label: 'Select Seams', action: () => em.selectSeams() },
-        { label: 'Bevel Edges (Ctrl+B)', hotkey: 'B', action: () => suite?.runBevelWithAdjust ? suite.runBevelWithAdjust(0.08, 2) : em.bevel(0.08, 2) },
+        { label: 'Bevel Edges (Ctrl+B)', hotkey: 'B', action: () => suite?.runBevelWithAdjust ? suite.runBevelWithAdjust() : em.bevel(0.08, 2) },
         { label: 'Bridge Edge Loops', hotkey: 'E', action: () => em.bridgeEdgeLoops() },
         { label: 'Subdivide', hotkey: 'S', action: () => em.subdivide() },
         { label: 'Loop Cut (Ctrl+R)', hotkey: 'R', action: () => em.loopCut() },

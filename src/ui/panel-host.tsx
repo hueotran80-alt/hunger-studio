@@ -55,16 +55,29 @@ export function mountPanel(panel: HTMLElement, cancel: () => void) {
 // A real method=dialog form preserves browser cancellation, the default
 // non-destructive action and the existing ProjectSession revision check.
 export function mountDiscard(vi: boolean) {
+  return mountDecision(vi, 'project-discard', vi ? 'Thay thế dự án hiện tại?' : 'Replace current project?',
+    vi ? 'Các thay đổi chưa lưu sẽ bị mất.' : 'Unsaved changes will be lost.',
+    'replace', vi ? 'Thay thế' : 'Replace');
+}
+
+export function mountBlendTransfer(vi: boolean, file: string, origin: string) {
+  return mountDecision(vi, 'blend-transfer', vi ? 'Gửi tệp để chuyển sang GLB?' : 'Send file for GLB conversion?',
+    vi ? `Studio sẽ gửi toàn bộ tệp “${file}” tới ${origin}. Máy chủ có thể chuyển tiếp tệp tới dịch vụ Blender đã cấu hình. Để xử lý trên máy, hãy xuất GLB từ Blender rồi mở GLB trong Studio.`
+      : `Studio will send the entire file “${file}” to ${origin}. The server may forward it to its configured Blender service. For local processing, export GLB in Blender and open the GLB here.`,
+    'send', vi ? 'Gửi tệp này' : 'Send this file');
+}
+
+function mountDecision(vi: boolean, id: string, title: string, body: string, value: string, action: string) {
   const root = createRoot(document.createDocumentFragment());
   const ref = {current:null as HTMLDialogElement | null};
   flushSync(() => root.render(createPortal(
     <FocusScope asChild loop onMountAutoFocus={e=>e.preventDefault()} onUnmountAutoFocus={e=>e.preventDefault()}>
-      <dialog ref={ref} id="project-discard" aria-labelledby="discard-title">
+      <dialog ref={ref} id={id} className="studio-decision" aria-labelledby={id+'-title'}>
         <form method="dialog">
-          <strong id="discard-title">{vi ? 'Thay thế dự án hiện tại?' : 'Replace current project?'}</strong>
-          <p>{vi ? 'Các thay đổi chưa lưu sẽ bị mất.' : 'Unsaved changes will be lost.'}</p>
+          <strong id={id+'-title'}>{title}</strong>
+          <p>{body}</p>
           <button value="cancel">{vi ? 'Hủy' : 'Cancel'}</button>
-          <button value="replace">{vi ? 'Thay thế' : 'Replace'}</button>
+          <button value={value}>{action}</button>
         </form>
       </dialog>
     </FocusScope>, document.body

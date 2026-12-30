@@ -1583,7 +1583,7 @@ class BlenderApp {
               await importMethod(files[0]);
             }
           } catch (err) {
-            console.error('[Import Error]', err);
+            if (err?.name !== 'AbortError') this.notify(err?.message || String(err), 'error');
           }
         }
         input.value = '';
@@ -1604,10 +1604,40 @@ class BlenderApp {
     setupImportInput('btn-import-blend', 'file-input-blend', (file) => this.exporter.importBlend(file));
 
     // Universal Blender Export Listeners
-    document.getElementById('btn-export-glb')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportGLTF(null, { binary: true });
+    const bindExport = (format, run) => {
+      const button = document.getElementById('btn-export-' + format);
+      button?.addEventListener('click', async e => {
+        e.stopPropagation();
+        if (button.getAttribute('aria-busy') === 'true') return;
+        button.setAttribute('aria-busy', 'true');
+        try {
+          await run();
+        } catch (err) {
+          if (err.name !== 'AbortError') this.notify(err.message || String(err), 'error');
+        } finally {
+          button.removeAttribute('aria-busy');
+        }
+      });
+    };
+    bindExport('glb', () => this.exporter.exportGLTF(null, { binary:true, quiet:true }));
+    bindExport('gltf', () => this.exporter.exportGLTF(null, { binary:false, quiet:true }));
+    bindExport('fbx', () => this.exporter.exportFBX());
+    bindExport('usdz', () => this.exporter.exportUSDZ());
+    bindExport('step', () => {
+      const selected = this.sceneManager.getSelectedObjects();
+      if (selected.length !== 1) throw new Error(getLang() === 'vi'
+        ? 'Chọn một chi tiết hoặc nhóm CAD để xuất STEP.'
+        : 'Select one CAD part or assembly to export STEP.');
+      return this.commandRegistry.runExporter('step', selected[0]);
     });
+    bindExport('3mf', async () => {
+      const { openPrintDialog } = await import('./ui/print-dialog.js');
+      return openPrintDialog(this);
+    });
+    bindExport('gamepack', () => this.exporter.exportGamePackGLB());
+    bindExport('obj', () => this.exporter.exportOBJ());
+    bindExport('stl', () => this.exporter.exportSTL());
+    bindExport('ply', () => this.exporter.exportPLY());
 
     document.getElementById('btn-export-glb-options')?.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1621,46 +1651,6 @@ class BlenderApp {
       } catch (err) {
         this.notify(t('shell.failed') + ' · ' + err.message, 'error');
       }
-    });
-
-    document.getElementById('btn-export-gltf')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportGLTF(null, { binary: false });
-    });
-
-    document.getElementById('btn-export-fbx')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportFBX();
-    });
-
-    document.getElementById('btn-export-usdz')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportUSDZ();
-    });
-
-    document.getElementById('btn-export-3mf')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.export3MF();
-    });
-
-    document.getElementById('btn-export-gamepack')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportGamePackGLB();
-    });
-
-    document.getElementById('btn-export-obj')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportOBJ();
-    });
-
-    document.getElementById('btn-export-stl')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportSTL();
-    });
-
-    document.getElementById('btn-export-ply')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.exporter.exportPLY();
     });
 
     const capturePng = async (options = {}) => {
@@ -1723,7 +1713,7 @@ class BlenderApp {
     });
     document.getElementById('btn-edit-ungroup')?.addEventListener('click', () => {
       const active = this.sceneManager?.getActiveObject?.();
-      if (active && active.isGroup) this.sceneManager.ungroup(active);
+      if (active) this.sceneManager.ungroup(active);
     });
 
     // Help Actions (Add menu + Left toolbar items are owned canonically by index.html + BlenderModelingSuite)
@@ -2000,7 +1990,8 @@ class BlenderApp {
       this.editMode?.subdivide();
     });
     blurOnMouseClick(document.getElementById('btn-edit-bevel'), () => {
-      this.editMode?.bevel();
+      if (this.modelingSuite) return this.modelingSuite.runBevelWithAdjust();
+      try { this.editMode?.bevel(); } catch (err) { this.notify(err.message, 'warning'); }
     });
     blurOnMouseClick(document.getElementById('btn-edit-poke'), () => {
       this.editMode?.pokeFaces();
@@ -2120,6 +2111,9 @@ class BlenderApp {
       syncViewportModeOptions(active, this.sceneManager, this.rigSystem);
     };
     this.sceneManager.on('selectionChanged', ({ active }) => syncSelectionInfo(active));
+    this.sceneManager.on('reparentBlocked', () => this.notify(getLang() === 'vi'
+      ? 'Thao tác này sẽ làm biến dạng mô hình. Kiểm tra trục có tỷ lệ bằng 0 hoặc các trục co giãn không đều của nhóm cha.'
+      : 'This would distort the model. Check for zero or non-uniform scale on parent groups.', 'warning'));
     window.addEventListener('blender:objectRenamed', (ev) => {
       const active = this.sceneManager.getActiveObject?.();
       if (active && (!ev?.detail?.uuid || active.uuid === ev.detail.uuid)) {
@@ -3120,13 +3114,7 @@ class BlenderApp {
       }
     }
 
-    this._stopAutosave = startAutosave(() => {
-      try {
-        return this.exporter.exportProjectData();
-      } catch (_) {
-        return null;
-      }
-    }, {
+    this._stopAutosave = startAutosave(options => this.exporter.exportProjectData(options), {
       intervalMs: 20000,
       initialRevision: this.projectSession.revision,
       getRevision: () => this.projectSession.revision,
@@ -3143,8 +3131,7 @@ class BlenderApp {
    */
   async saveAutosaveNow() {
     if (!this.exporter) return 0;
-    const data = this.exporter.exportProjectData();
-    await saveDraft(data);
+    if (!await saveDraft(options => this.exporter.exportProjectData(options))) return 0;
     const cps = await listCheckpoints();
     return cps?.[0]?.diskBytes || cps?.[0]?.rawBytes || 0;
   }

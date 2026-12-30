@@ -55,11 +55,14 @@ await check('AUD-RND-13 RenderPool init leak prevention, abort termination, refi
       this.terminated = 0;
       created.push(this);
     }
-    postMessage(msg) {
+    postMessage(msg, transfer = []) {
+      if (msg.type === 'load') this.received = structuredClone(msg.packed, { transfer });
       queueMicrotask(() => {
         if (msg.type === 'init') {
           if (this.id === 2) this.onmessage?.({ data: { ok: false, error: 'Simulated worker #2 crash' } });
-          else this.onmessage?.({ data: { ok: true } });
+          else this.onmessage?.({ data: { phase: 'kernel-ready' } });
+        } else if (msg.type === 'load') {
+          this.onmessage?.({data:{ok:true}});
         } else if (msg.type === 'rows' && !shouldAbortRun) {
           this.onmessage?.({ data: { ok: true, result: { y0: 0, accum: new Float32Array(0), aov: new Float32Array(0) } } });
         }
@@ -92,6 +95,27 @@ await check('AUD-RND-13 RenderPool init leak prevention, abort termination, refi
     await assert.rejects(() => runP, { name: 'AbortError' });
     assert.equal(pool2.workers.length, 0, 'Abort must dispose active pool workers');
 
+    // Only a single disposable worker can take ownership. Reused and multi-worker
+    // jobs must leave buffers intact for subsequent renders and other workers.
+    for (const [size, consume, moves] of [[1, true, true], [1, false, false], [2, true, false]]) {
+      const pool = new RenderPool(size);
+      const position = Float32Array.of(1, 2, 3);
+      const packed = { pos: position, nrm: position.subarray(0, 2),
+        textures: { data: Uint8Array.of(9, 4, 3, 2) },
+        tlas: { blasList: [{ uvs: Float32Array.of(.25, .75) }] } };
+      try {
+        await pool.init(bytes, packed, { consumePacked: consume });
+        assert.equal(position.byteLength, moves ? 0 : 12, 'world geometry ownership');
+        assert.equal(packed.tlas.blasList[0].uvs.byteLength, moves ? 0 : 8, 'shared geometry ownership');
+        assert.equal(packed.textures.data.byteLength, moves ? 0 : 4, 'atlas ownership');
+        for (const { received } of pool.workers) {
+          assert.deepEqual([...received.pos], [1, 2, 3]);
+          assert.deepEqual([...received.tlas.blasList[0].uvs], [.25, .75]);
+          assert.deepEqual([...received.textures.data], [9, 4, 3, 2]);
+        }
+      } finally { pool.dispose(); }
+    }
+
     const kBytes = await loadKernelBytes();
     const k = await RenderKernel.create(kBytes);
     assert.ok(k.x);
@@ -101,6 +125,68 @@ await check('AUD-RND-13 RenderPool init leak prevention, abort termination, refi
     return 'zero worker leaks + abort + dispose OK';
   } finally {
     globalThis.Worker = prevWorker;
+  }
+});
+
+await check('Worker startup and large CPU scene builds have separate bounded deadlines', async () => {
+  const { Worker, setTimeout, clearTimeout } = globalThis;
+  const timers = new Map();
+  let worker;
+  const bytes = new Uint8Array(4);
+  const scene = { triCount: 1_800_000 };
+  globalThis.Worker = class {
+    constructor() { worker = this; this.sent = []; }
+    postMessage(msg) { this.sent.push(msg); }
+    terminate() { this.terminated = true; }
+  };
+  globalThis.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  globalThis.clearTimeout = key => timers.delete(key);
+  const timeout = () => {
+    assert.equal(timers.size, 1, 'orphaned or missing deadline');
+    return [...timers][0];
+  };
+  const building = () => worker.onmessage({data: { phase: 'kernel-ready' }});
+  try {
+    const pool = new RenderPool(1);
+    const startupFailure = pool.init(bytes, scene);
+    assert.equal(worker.sent[0].packed, undefined, 'scene sent before kernel ready');
+    timeout()[0]();
+    await assert.rejects(startupFailure, /init timed out/);
+    assert.ok(worker.terminated);
+    const ready = pool.init(bytes, scene);
+    const [startup, ms] = timeout();
+    assert.equal(ms, 30_000);
+    building();
+    assert.equal(worker.sent[1].packed, scene);
+    const [build, budget] = timeout();
+    assert.notEqual(build, startup);
+    assert.ok(budget > ms && budget <= 120_000, 'heavy scene budget');
+    building();
+    assert.equal(worker.sent.length, 2, 'scene sent twice');
+    assert.equal(timeout()[0], build, 'duplicate notice extended the deadline');
+    worker.onmessage({data:{ok:true}});
+    await ready;
+    assert.equal(timers.size, 0);
+    pool.dispose();
+
+    const stuck = pool.init(bytes, {triCount: 1});
+    building();
+    assert.equal(timeout()[1], ms);
+    timeout()[0]();
+    await assert.rejects(stuck, /timed out/);
+    assert.ok(worker.terminated);
+
+    const ac = new AbortController();
+    const cancelled = pool.init(bytes, scene, {timeoutMs: 9, signal: ac.signal});
+    building();
+    assert.equal(timeout()[1], 9, 'explicit deadline was ignored');
+    ac.abort();
+    await assert.rejects(cancelled, {name:'AbortError'});
+    assert.ok(worker.terminated);
+    assert.equal(timers.size, 0);
+    assert.equal(pool.workers.length, 0);
+  } finally {
+    Object.assign(globalThis, { Worker, setTimeout, clearTimeout });
   }
 });
 

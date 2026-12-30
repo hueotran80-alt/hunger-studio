@@ -124,6 +124,14 @@ await test('payload: incompressible data falls back to raw flag', async () => {
   assert(decoded.length === 3 && decoded[2] === 3, 'raw roundtrip');
 });
 
+await test('Share respects the remaining URL space before allocating base64, including padding and gzip', async () => {
+  for (const bytes of [Uint8Array.of(1), Uint8Array.of(1,2), Uint8Array.of(1,2,3), new Uint8Array(160000)]) {
+    const payload = await encodeSharePayload(bytes);
+    assert(await encodeSharePayload(bytes,payload.length) === payload, 'exact fit should pass');
+    assert(await encodeSharePayload(bytes,payload.length - 1) === null, 'one character over budget');
+  }
+});
+
 await test('payload: corrupt/unknown formats are rejected', async () => {
   await assertThrows(() => decodeSharePayload(''), 'empty');
   await assertThrows(() => decodeSharePayload('x123'), 'unknown flag');

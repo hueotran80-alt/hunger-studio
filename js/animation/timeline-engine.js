@@ -10,6 +10,7 @@
  */
 
 import * as THREE from 'three';
+import { clipTrackBinds } from './clip-selection.js';
 import {
   evaluateFCurve,
   resolveFCurvePoints,
@@ -893,7 +894,7 @@ export class TimelineEngine extends EventEmitter {
         boneTracks.push({ boneName: bone.boneName, rotationTrack, positionTrack });
       }
       const attached = this.clips.get(uuid);
-      const clip = attached?.clip || null;
+      const clip = attached?.sourceClip || attached?.clip || null;
       const activeActionId = this.activeActionByObject.get(uuid) || null;
       const nlaList = this.nlaTracks.get(uuid);
       const nlaTracks = Array.isArray(nlaList) && nlaList.length > 0
@@ -1177,14 +1178,8 @@ export class TimelineEngine extends EventEmitter {
 
     // Chỉ giữ track trỏ tới node có thật trong vật thể — track mồ côi khiến mixer
     // không bind được gì và người dùng thấy nhân vật đứng yên.
-    const usableTracks = clip.tracks.filter((track) => {
-      try {
-        const { nodeName } = THREE.PropertyBinding.parseTrackName(track.name);
-        return !!THREE.PropertyBinding.findNode(object, nodeName);
-      } catch (err) {
-        return false;
-      }
-    });
+    const transforms = [];
+    const usableTracks = clip.tracks.filter(track => clipTrackBinds(object, track, transforms));
     if (usableTracks.length === 0) {
       console.warn(`[TimelineEngine] Clip "${clip.name}" has no tracks targeting any node in "${object.name}"`);
       return null;
@@ -1195,6 +1190,13 @@ export class TimelineEngine extends EventEmitter {
 
     this.detachClip(object);
 
+    // The preceding action has just restored the original values. A WBS
+    // must not bake its currently sampled arm/leg into the next action.
+    const rest = new Map();
+    for (const [node, key] of transforms) {
+      if (!rest.has(node.uuid)) rest.set(node.uuid, { node, fields: {} });
+      rest.get(node.uuid).fields[key] = node[key].toArray();
+    }
     const mixer = new THREE.AnimationMixer(object);
     const action = mixer.clipAction(usableClip);
     // `loop: false` must survive: a one-shot clip holds its last pose at the end
@@ -1205,13 +1207,13 @@ export class TimelineEngine extends EventEmitter {
     action.play();
 
     const duration = usableClip.duration > 0 ? usableClip.duration : 0;
-    const entry = { object, clip: usableClip, mixer, action, duration };
+    const entry = { object, clip: usableClip, sourceClip: clip, rest, mixer, action, duration };
     this.clips.set(object.uuid, entry);
 
     if (options.syncRange !== false && duration > 0) {
       const neededEnd = this.startFrame + Math.max(1, Math.ceil(duration * this.fps));
       if (neededEnd > this.endFrame) {
-        this.setFrameRange(this.startFrame, neededEnd);
+        this.setFrameRange(this.startFrame, neededEnd, false);
       }
     }
 
@@ -2370,8 +2372,18 @@ export class TimelineEngine extends EventEmitter {
    * @param {number} fps 
    */
   setFPS(fps) {
+    const old = this.fps;
     this.fps = Math.max(1, Math.min(120, Number(fps) || 30));
+    if (this.fps !== old) this._resampleTimeline();
     this.emit('fpsChanged', { fps: this.fps });
+  }
+
+  // Clip time is relative to the start frame and FPS. Resample in the
+  // normal seek order (including keyframes, drivers and shadows) before
+  // the UI, a save or an export can observe a pose from the old timebase.
+  _resampleTimeline() {
+    this._lastVrmFrame = null;
+    this.seekToFrame(this.currentFrame);
   }
 
   /**
@@ -2379,10 +2391,15 @@ export class TimelineEngine extends EventEmitter {
    * @param {number} start 
    * @param {number} end 
    */
-  setFrameRange(start, end) {
-    this.startFrame = Math.max(0, Math.min(end - 1, Number(start) || 0));
-    this.endFrame = Math.max(this.startFrame + 1, Number(end) || 250);
-    this.currentFrame = Math.max(this.startFrame, Math.min(this.endFrame, this.currentFrame));
+  setFrameRange(start, end, evaluateNow = true) {
+    const prevStart = this.startFrame, prevEnd = this.endFrame;
+    this.endFrame = Number.isFinite(Number(end)) ? Math.max(1, Number(end)) : prevEnd;
+    this.startFrame = Math.max(0, Math.min(this.endFrame - 1, Number(start) || 0));
+    if (evaluateNow && (prevStart !== this.startFrame || prevEnd !== this.endFrame)) {
+      this._resampleTimeline();
+    } else {
+      this.currentFrame = Math.max(this.startFrame, Math.min(this.endFrame, this.currentFrame));
+    }
     this.emit('frameRangeChanged', { start: this.startFrame, end: this.endFrame });
   }
 
@@ -2391,7 +2408,9 @@ export class TimelineEngine extends EventEmitter {
    * @param {boolean} [loop]
    */
   setLoop(loop) {
+    const old = this.loop;
     this.loop = (loop !== undefined) ? !!loop : !this.loop;
+    if (this.loop !== old) this._resampleTimeline();
     this.emit('loopToggled', { loop: this.loop });
   }
 

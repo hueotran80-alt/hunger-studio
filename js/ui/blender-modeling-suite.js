@@ -20,11 +20,11 @@
  */
 
 import * as THREE from 'three';
+import { bevelPreset, prepareEdgeCut } from '../core/cad-bevel.js';
 import {
-  mergeBufferGeometries,
-  recomputeModifiers
+  mergeBufferGeometries
 } from '../core/modifiers.js';
-import { dataBlockRegistry } from '../core/data-blocks.js';
+import { commitBake } from '../core/geometry/apply-transforms.js';
 import * as ModifierStack from '../core/modifier-stack.js';
 import { MeshEditCommand } from '../core/edit-mode.js';
 import { Command } from '../core/scene-manager.js';
@@ -793,13 +793,18 @@ export class BlenderModelingSuite {
           const k = e.target.dataset.key;
           const v = parseFloat(e.target.value);
           if (!Number.isFinite(v)) return;
+          const previous = params[k];
           params[k] = v;
+          if (onUpdate(params) === false) params[k] = previous;
           this.lastOpPanel.querySelectorAll(`[data-key="${k}"]`).forEach((peer) => {
-            if (peer !== e.target) peer.value = String(v);
+            if (peer !== e.target) peer.value = String(params[k]);
           });
-          onUpdate(params);
         });
         inp.addEventListener('change', (e) => {
+          if (this.lastOp !== op) return;
+          // Allow partial numbers while typing. On commit show only the
+          // accepted value, also when the operation rejected a dimension.
+          e.target.value = String(params[e.target.dataset.key]);
           if (e.target.type === 'range') e.target.blur();
         });
       });
@@ -1058,23 +1063,8 @@ export class BlenderModelingSuite {
       active.worldToLocal(targetLocal);
     }
 
-    if (targetLocal.lengthSq() < 1e-8) return;
-
-    // Shift vertices by -targetLocal and move object in world space to compensate
-    const worldOffset = targetLocal.clone().applyMatrix4(active.matrixWorld).sub(active.getWorldPosition(new THREE.Vector3()));
-    active.geometry.translate(-targetLocal.x, -targetLocal.y, -targetLocal.z);
-    active.geometry.computeBoundingBox();
-    active.geometry.computeBoundingSphere();
-    active.position.add(worldOffset);
-    active.updateMatrixWorld(true);
-
-    if (active.userData.showWireframeOverlay || this.wireframeOverlayEnabled) {
-      this._setMeshWireframeOverlay(active, true);
-    }
-    this.engine.updateSelectionHelper();
-    window.inspector?.updateTransformFields?.();
-    this._syncNPanelFields();
-    this.sceneManager.requestRender();
+    if (targetLocal.lengthSq() === 0) return false;
+    return commitBake(this, [active], { origin:targetLocal });
   }
 
   snapObjectToFloor() {
@@ -1103,98 +1093,7 @@ export class BlenderModelingSuite {
     const targets = selected.length > 0 ? selected : (active?.isMesh ? [active] : []);
     if (targets.length === 0) return false;
 
-    const snapshots = targets.map((obj) => {
-      const hasStack = Array.isArray(obj.userData?.modifierStack) && obj.userData.modifierStack.length > 0 && Boolean(obj.userData?.baseGeometry);
-      const targetGeo = hasStack ? obj.userData.baseGeometry : obj.geometry;
-      return {
-        obj,
-        hasStack,
-        prevPos: obj.position.clone(),
-        prevQuat: obj.quaternion.clone(),
-        prevScale: obj.scale.clone(),
-        prevGeoPositions: targetGeo?.attributes?.position ? new Float32Array(targetGeo.attributes.position.array) : null,
-        prevGeoNormals: targetGeo?.attributes?.normal ? new Float32Array(targetGeo.attributes.normal.array) : null,
-      };
-    });
-
-    const applyFn = () => {
-      for (const s of snapshots) {
-        const obj = s.obj;
-        const pos = applyLocation ? obj.position.clone() : new THREE.Vector3();
-        const quat = applyRotation ? obj.quaternion.clone() : new THREE.Quaternion();
-        const scl = applyScale ? obj.scale.clone() : new THREE.Vector3(1, 1, 1);
-        const mat = new THREE.Matrix4().compose(pos, quat, scl);
-
-        if (s.hasStack && obj.userData.baseGeometry) {
-          obj.userData.baseGeometry.applyMatrix4(mat);
-          obj.userData.baseGeometry.computeVertexNormals();
-          obj.userData.baseGeometry.computeBoundingBox();
-          obj.userData.baseGeometry.computeBoundingSphere();
-          if (applyLocation) obj.position.set(0, 0, 0);
-          if (applyRotation) obj.rotation.set(0, 0, 0);
-          if (applyScale) obj.scale.set(1, 1, 1);
-          obj.updateMatrixWorld(true);
-          recomputeModifiers(obj);
-        } else {
-          obj.geometry.applyMatrix4(mat);
-          obj.geometry.computeVertexNormals();
-          obj.geometry.computeBoundingBox();
-          obj.geometry.computeBoundingSphere();
-          if (applyLocation) obj.position.set(0, 0, 0);
-          if (applyRotation) obj.rotation.set(0, 0, 0);
-          if (applyScale) obj.scale.set(1, 1, 1);
-          obj.updateMatrixWorld(true);
-          dataBlockRegistry.propagateMeshData?.(obj, this.sceneManager?.rootContainer || this.engine?.scene);
-        }
-        if (obj.userData.showWireframeOverlay || this.wireframeOverlayEnabled) {
-          this._setMeshWireframeOverlay(obj, true);
-        }
-      }
-      this.engine?.updateSelectionHelper?.();
-      globalThis.window?.inspector?.updateTransformFields?.();
-      this._syncNPanelFields?.();
-      this.sceneManager?.requestRender?.();
-    };
-
-    const undoFn = () => {
-      for (const s of snapshots) {
-        const obj = s.obj;
-        const targetGeo = s.hasStack ? obj.userData.baseGeometry : obj.geometry;
-        if (targetGeo?.attributes?.position && s.prevGeoPositions) {
-          targetGeo.attributes.position.array.set(s.prevGeoPositions);
-          targetGeo.attributes.position.needsUpdate = true;
-          if (targetGeo.attributes.normal && s.prevGeoNormals) {
-            targetGeo.attributes.normal.array.set(s.prevGeoNormals);
-            targetGeo.attributes.normal.needsUpdate = true;
-          }
-          targetGeo.computeBoundingBox();
-          targetGeo.computeBoundingSphere();
-        }
-        obj.position.copy(s.prevPos);
-        obj.quaternion.copy(s.prevQuat);
-        obj.scale.copy(s.prevScale);
-        obj.updateMatrixWorld(true);
-        if (s.hasStack) recomputeModifiers(obj);
-      }
-      this.engine?.updateSelectionHelper?.();
-      globalThis.window?.inspector?.updateTransformFields?.();
-      this._syncNPanelFields?.();
-      this.sceneManager?.requestRender?.();
-    };
-
-    applyFn();
-    if (typeof this.sceneManager?.recordExecutedCommand === 'function') {
-      this.sceneManager.recordExecutedCommand({
-        name: 'Apply Transforms (Ctrl+A)',
-        description: 'Apply Transforms (Ctrl+A)',
-        execute: applyFn,
-        undo: undoFn,
-      });
-    } else if (Array.isArray(this.sceneManager?.undoStack)) {
-      this.sceneManager.undoStack.push({ execute: applyFn, undo: undoFn, description: 'Apply Transforms (Ctrl+A)' });
-      if (Array.isArray(this.sceneManager.redoStack)) this.sceneManager.redoStack.length = 0;
-    }
-    return true;
+    return commitBake(this, targets, { location:applyLocation, rotation:applyRotation, scale:applyScale });
   }
 
   /**
@@ -2401,29 +2300,51 @@ export class BlenderModelingSuite {
     );
   }
 
-  runBevelWithAdjust(initialOffset = 0.08, initialSegments = 2) {
+  async runBevelWithAdjust(initialOffset, initialSegments = 2) {
     if (!this.editMode?.isActive || !this.editMode.targetMesh) return;
     const em = this.editMode;
-    const baseSnap = em._captureTopologySnapshot();
-
-    em.bevel(initialOffset, initialSegments);
+    const mesh = em.targetMesh, original = mesh.geometry;
+    initialOffset ??= bevelPreset(mesh).width;
+    let source;
+    try {
+      source = em.bevelInput();
+      if (!source) return;
+      source.cut = await prepareEdgeCut(em);
+      if (!em.isActive || em.targetMesh !== mesh || mesh.geometry !== original ||
+          em.selectionMode !== source.oldSnap.selectionMode ||
+          !source.oldSnap.selectedEdges.every(i => em.selectedEdges.has(i)) ||
+          source.oldSnap.selectedEdges.length !== em.selectedEdges.size) return;
+      em.bevel(initialOffset, initialSegments, source);
+    } catch (err) {
+      this._notify(err.message);
+      return;
+    }
+    const command = this.sceneManager.undoStack.at(-1);
+    let lastGeometry = mesh.geometry;
 
     this._showAdjustMeshEditOp(
       'Bevel Edges',
       [
-        { key: 'width', label: 'Width (m)', min: 0.01, max: 0.6, step: 0.01, default: initialOffset },
+        { key: 'width', label: 'Width (m)', min: 0.000001, max: 0.6, step: 0.000001, default: initialOffset },
         { key: 'segments', label: 'Segments', min: 1, max: 8, step: 1, default: initialSegments }
       ],
       { width: initialOffset, segments: initialSegments },
       (p) => {
-        if (!em.isActive || !em.targetMesh) return;
-        em._restoreTopologySnapshot(baseSnap);
+        if (!em.isActive || em.targetMesh !== mesh || mesh.geometry !== lastGeometry ||
+            this.sceneManager.undoStack.at(-1) !== command) return false;
         const prevSuppress = em._suppressUndo;
-        em._suppressUndo = true;
-        em.bevel(p.width, p.segments);
-        em._suppressUndo = prevSuppress;
-        em._updateTopUndoCommand();
-        this.sceneManager.requestRender();
+        try {
+          em._suppressUndo = true;
+          em.bevel(p.width, p.segments, source);
+          em._updateTopUndoCommand();
+          lastGeometry = mesh.geometry;
+          this.sceneManager.requestRender();
+        } catch (err) {
+          this._notify(err.message);
+          return false;
+        } finally {
+          em._suppressUndo = prevSuppress;
+        }
       }
     );
   }
@@ -2745,7 +2666,7 @@ export class BlenderModelingSuite {
     return [
       { label: 'Extrude Region / Edge / Vert', shortcut: 'E', action: () => this.runExtrudeWithAdjust(0.5) },
       { label: 'Inset Faces', shortcut: 'I', action: () => this.runInsetWithAdjust(0.25) },
-      { label: 'Bevel', shortcut: 'Ctrl+B', action: () => this.runBevelWithAdjust(0.08, 2) },
+      { label: 'Bevel', shortcut: 'Ctrl+B', action: () => this.runBevelWithAdjust() },
       { label: 'Make Edge / Face (Fill)', shortcut: 'F', action: () => this.editMode?.fillOrMakeFace() },
       { label: 'Knife Cut', shortcut: 'K', action: () => this.editMode?.knife() },
       { label: 'Loop Cut', shortcut: 'Ctrl+R', action: () => this.runLoopCutWithAdjust() },
@@ -3310,7 +3231,7 @@ export class BlenderModelingSuite {
     }, true);
     document.getElementById('btn-edit-bevel')?.addEventListener('click', (e) => {
       e.stopImmediatePropagation();
-      this.runBevelWithAdjust(0.08, 2);
+      this.runBevelWithAdjust();
     }, true);
 
     // Global Blender Modeling Shortcuts:
@@ -3348,7 +3269,7 @@ export class BlenderModelingSuite {
         }
       } else if (key === 'b' && e.ctrlKey && this.editMode?.isActive) {
         e.preventDefault();
-        this.runBevelWithAdjust(0.08, 2);
+        this.runBevelWithAdjust();
       }
     });
   }

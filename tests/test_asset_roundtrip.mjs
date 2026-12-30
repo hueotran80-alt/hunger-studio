@@ -4,6 +4,10 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { withFileReaderStub } from './track4/test_helpers.mjs';
 import { StudioExporter } from '../js/exporters/export-import.js';
+import { SceneManager } from '../js/core/scene-manager.js';
+import { blobStore } from '../js/core/blob-store.js';
+import { unzipSync, zipSync } from 'three/addons/libs/fflate.module.js';
+import { prepareExchangeUVs } from '../js/exporters/texture-coordinates.js';
 import { LODManager, countGeometryTriangles } from '../js/core/lod-manager.js';
 
 // Three FileLoader reports progress for the in-memory glTF data URI.
@@ -29,6 +33,255 @@ const runtime = {
   autoLOD:{enabled:true}, _autoLodTier:1, _origCastShadow:true, meshDetailFactor:.25,
   __importedMaterial:{isMaterial:true}, __boolOrigMaterial:{}, __originalMaterial:{},
 };
+
+function project() {
+  const scene = new THREE.Scene(), sm = new SceneManager(scene);
+  const exporter = new StudioExporter({scene,camera:new THREE.PerspectiveCamera()});
+  exporter.bindSceneManager(sm);
+  exporter.showToast = () => {};
+  return {sm,exporter};
+}
+
+test('USD layer references resolve once in either order, and a missing part cannot import a partial assembly',async()=>{
+  const part = new File([`#usda 1.0
+(defaultPrim = "Part")
+def Mesh "Part" {
+  point3f[] points = [(0,0,0), (10,0,0), (0,30,0)]
+  int[] faceVertexCounts = [3]
+  int[] faceVertexIndices = [0,1,2]
+}`],'base.usda');
+  const assembly = new File([`#usda 1.0
+(upAxis = "Z")
+def Xform "Frame" {
+  def Mesh "A" (prepend references = @./base.usda@) {}
+  def Mesh "B" (prepend references = @./base.usda@) {
+    double3 xformOp:translate = (50,0,0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+  }
+}`],'assembly.usda');
+  for (const files of [[assembly,part],[part,assembly]]) {
+    const {exporter,sm} = project();
+    const root=await exporter.importBundle(files);
+    assert.equal(sm.getAllObjects().length,1);
+    assert.equal(triangleCount(root),2);
+    const box = new THREE.Box3().setFromObject(root,true);
+    assert.ok(Math.abs(box.max.x-.6)<1e-7 && Math.abs(box.min.z+.3)<1e-7);
+    assert.equal(root.getObjectByName('A').geometry,root.getObjectByName('B').geometry);
+    const missing = new File([(await assembly.text()).replace('./base.usda','./absent.usda')],'partial.usda');
+    await assert.rejects(()=>exporter.importBundle([part,missing]),/absent\.usda/);
+    for (const ref of ['@./base.usda@</Missing>', '</Missing>']) {
+      const broken = new File([(await assembly.text()).replace('@./base.usda@',ref)],'partial.usda');
+      await assert.rejects(()=>exporter.importBundle([part,broken]),/Unresolved USD reference.*Missing/);
+    }
+    assert.deepEqual(sm.getAllObjects(),[root]);
+  }
+});
+
+test('USDZ keeps physical placement, shared geometry, material subsets and names through three edits',async()=>{
+  const group = new THREE.Group();
+  group.name='Kẹp';
+  group.position.set(.4,.3,.2);
+  const mat = new THREE.MeshStandardMaterial({name:'Má trái',color:0xc97d39});
+  const second = new THREE.MeshStandardMaterial({name:'Cobalt',color:0x1b32ab});
+  const left = new THREE.Mesh(new THREE.BoxGeometry(.08,.03,.01),mat);
+  left.name='Left';
+  const right = left.clone();
+  right.name='Right';
+  right.position.x=.14;
+  right.material=second;
+  const split = new THREE.Mesh(left.geometry.clone(),[mat,second]);
+  split.name='Split';
+  split.position.x=.07;
+  split.geometry.clearGroups();
+  split.geometry.addGroup(0,18,0);
+  split.geometry.addGroup(18,18,1);
+  group.add(left,right,split);
+  let current=group;
+  for (let i=0; i<3; i++) {
+    const {sm,exporter}=project();
+    sm.addObject(current,null,true,true);
+    const {bytes}=await exporter.exportUSDZ(null,{download:false,quiet:true});
+    const next=await project().exporter.importUSD(bytes,{name:'clamp.usdz'});
+    assert.equal(next.children.length,1);
+    const parent=next.children[0];
+    assert.equal(parent.children.length,3);
+    const a=parent.getObjectByName('Left'), b=parent.getObjectByName('Right');
+    assert.equal(a.geometry,b.geometry);
+    assert.equal(a.material.name,mat.name);
+    assert.equal(b.material.name,second.name);
+    assert.ok(Math.abs(b.getWorldPosition(new THREE.Vector3()).x-.54)<1e-6);
+    const c=parent.getObjectByName('Split');
+    assert.ok(c.isMesh);
+    assert.deepEqual(c.geometry.groups,split.geometry.groups);
+    assert.deepEqual(c.material.map(m=>m.color.getHex()),[0xc97d39,0x1b32ab]);
+    assert.equal(triangleCount(next),36);
+    current=next;
+  }
+});
+
+test('Repeated whole-scene exports keep hierarchy, instances and the live WBS inventory',async()=>{
+  await withFileReaderStub(async()=>{
+    let p = project();
+    const instances = new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial(),125);
+    instances.name = 'Copies';
+    for (let i=0;i<125;i++) instances.setMatrixAt(i,new THREE.Matrix4().makeTranslation(i,0,-2));
+    instances.userData = { sku:'copy', cadMeta:{code:'private'} };
+    instances.geometry.userData.occtBrep = 'private';
+    const folder = new THREE.Group();
+    folder.name = 'Users';
+    folder.add(instances);
+    p.sm.addObject(folder,null,true,true);
+    for (let i=0;i<3;i++) {
+      const bytes = await save(p.exporter,null), doc = parse(bytes);
+      assert.equal(doc.nodes.length,2);
+      assert.ok(doc.nodes.some(n=>n.name==='Users'));
+      assert.ok(!/isSystemObject|_gltfDocument|private/.test(JSON.stringify(doc)));
+      p = project();
+      const {root} = await p.exporter.prepareGLTF(bytes);
+      p.sm.addObject(root,null,true,true);
+    }
+    const live = new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+    live.name = 'Control';
+    p.sm.addObject(live,null,true,true);
+    const pkg = await p.exporter.exportProjectPackage({download:false});
+    const reopened = project();
+    const result = await reopened.exporter.importProjectPackage(pkg.bytes);
+    assert.ok(result.success);
+    const group = reopened.sm.rootContainer.getObjectByName('Users');
+    assert.equal(group.children[0].count,125);
+    const last = new THREE.Matrix4();
+    group.children[0].getMatrixAt(124,last);
+    assert.deepEqual(last.elements.slice(12,15),[124,0,-2]);
+    assert.ok(reopened.sm.rootContainer.getObjectByName('Control')?.isMesh);
+  });
+});
+
+test('PLY point clouds retain their type, vertex colors and authored normals through WBS, binary and ASCII export',async t=>{
+  if (!globalThis.requestAnimationFrame) {
+    globalThis.requestAnimationFrame = fn=>setImmediate(fn);
+    t.after(()=>{ delete globalThis.requestAnimationFrame; });
+  }
+  const source = `ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+property float nx
+property float ny
+property float nz
+property uchar red
+property uchar green
+property uchar blue
+end_header
+0 0 0 0 0.6 0.8 12 37 237
+1 0 0 0 0.6 0.8 12 37 237
+1 1 0 0 0.6 0.8 12 37 237
+0 1 0 0 0.6 0.8 12 37 237
+`;
+  const first=project();
+  const points=await first.exporter.importUniversal(new File([source],'scan.ply'));
+  assert.ok(points.isPoints);
+  assert.ok(first.sm.getSelectableObjects().includes(points));
+  const {bytes}=await first.exporter.exportProjectPackage({download:false});
+  let current=project();
+  await current.exporter.importProjectPackage(bytes);
+  for(const binary of [true,false,null]){
+    const scan=current.sm.rootContainer.getObjectByProperty('isPoints',true);
+    assert.ok(scan?.isPoints);
+    const {normal,position,color}=scan.geometry.attributes;
+    assert.equal(position.count,4);
+    assert.equal(scan.material.color.getHex(),0xffffff);
+    assert.equal(new THREE.Color().fromBufferAttribute(color,0).getHex(),0x0c25ed);
+    assert.ok(Math.abs(normal.getY(3)-.6)<1e-6 && Math.abs(normal.getZ(3)-.8)<1e-6);
+    if(binary===null) break;
+    const {blob}=await current.exporter.exportPLY(null,{binary,download:false,quiet:true});
+    current=project();
+    await current.exporter.importUniversal(new File([blob],'again.ply'));
+  }
+  current.sm.addObject(new THREE.Mesh(new THREE.BoxGeometry()),null,true,true);
+  await assert.rejects(current.exporter.exportPLY(null,{download:false}),/separately/);
+  const archive=unzipSync(bytes);
+  const manifest=JSON.parse(new TextDecoder().decode(archive['manifest.json']));
+  assert.equal(manifest.objects[0]?.type,'Points');
+  manifest.sceneGraph.object.children=[];
+  archive['manifest.json']=new TextEncoder().encode(JSON.stringify(manifest));
+  await assert.rejects(current.exporter.importProjectPackage(zipSync(archive)),/Incomplete scene graph/);
+  assert.equal(current.sm.getAllObjects().length,2);
+});
+
+test('Ungroup imported transforms twice without overwriting another part, including undo and WBS reopen',async()=>{
+  const {sm,exporter}=project();
+  const groups=[];
+  for(let i=0;i<2;i++){
+    const g=new THREE.Object3D();
+    g.name='Assembly';
+    const a=new THREE.Mesh(new THREE.BoxGeometry()), b=a.clone();
+    a.userData.id='external-part';
+    b.position.y=2;
+    g.position.x=i*5;
+    g.add(a,b);
+    sm.addObject(g);
+    groups.push(g);
+  }
+  const check=manager=>{
+    assert.equal(manager.objects.size,4);
+    const objects=manager.getAllObjects();
+    for(const m of objects) {
+      assert.ok(m.isMesh && m.userData.id);
+      assert.equal(manager.resolveObject(m.userData.id),m);
+    }
+    assert.deepEqual(objects.map(o=>o.position.toArray()).sort(),[[0,0,0],[0,2,0],[5,0,0],[5,2,0]]);
+  };
+  for(const group of groups) assert.equal(sm.ungroup(group).length,2);
+  check(sm);
+  const ids=sm.getAllObjects().map(o=>o.userData.id);
+  sm.undo();
+  assert.equal(sm.objects.size,3);
+  sm.redo();
+  assert.deepEqual(sm.getAllObjects().map(o=>o.userData.id),ids);
+  check(sm);
+  const again=project();
+  await again.exporter.importProjectPackage((await exporter.exportProjectPackage({download:false})).bytes);
+  check(again.sm);
+});
+
+test('A damaged portable project cannot replace the current work or rely on the sender cache',async()=>{
+  const {sm,exporter}=project();
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1,24,24),new THREE.MeshStandardMaterial());
+  sm.addObject(mesh,null,true,true);
+  const entries = unzipSync((await exporter.exportProjectPackage({download:false})).bytes);
+  const key = Object.keys(entries).find(k=>k.startsWith('blobs/'));
+  assert.ok(key);
+  const original = entries[key], get = blobStore.get;
+  const undo = [...sm.undoStack];
+  try {
+    let calls = 0;
+    blobStore.get = async()=>{calls++;return original};
+    entries[key] = original.slice();
+    entries[key][0] ^= 1;
+    await assert.rejects(exporter.importProjectPackage(zipSync(entries)),/Damaged WBS/);
+    delete entries[key];
+    await assert.rejects(exporter.importProjectPackage(zipSync(entries)),/Missing binary blob/);
+    assert.equal(calls,0);
+    assert.equal(mesh.parent,sm.rootContainer);
+    assert.deepEqual(sm.undoStack,undo);
+  } finally { blobStore.get = get; }
+});
+
+test('One packed image used with identical samplers keeps shared materials, unequal sampling must not merge',()=>{
+  const root=new THREE.Group(), g=new THREE.BoxGeometry(), mat=new THREE.MeshStandardMaterial();
+  const packed=new THREE.Texture({width:4,height:4});
+  mat.roughnessMap=packed;
+  mat.metalnessMap=packed.clone();
+  root.add(new THREE.Mesh(g,mat),new THREE.Mesh(g,mat));
+  prepareExchangeUVs(root);
+  assert.equal(root.children[0].material,root.children[1].material);
+  assert.equal(mat.metalnessMap,mat.roughnessMap);
+  mat.metalnessMap=packed.clone();
+  mat.metalnessMap.channel=1;
+  assert.throws(()=>prepareExchangeUVs(root),/roughness and metalness/);
+});
 
 test('Import removes only reserved GLTF extras, even on nested nodes below the LOD threshold',async()=>{
   const {exporter}=make();

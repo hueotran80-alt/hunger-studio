@@ -40,7 +40,7 @@ export function subdivideCatmullClark(geometry, params = {}) {
   const isSmooth = subdivisionType !== 'simple';
 
   // Extract initial polygonal faces (triangles or indexed faces)
-  let currentMesh = extractInitialMesh(geometry);
+  let currentMesh = params.cage ? fromCage(params.cage) : extractInitialMesh(geometry);
 
   for (let l = 0; l < iterCount; l++) {
     currentMesh = subdivideIteration(currentMesh, isSmooth, crease, uvSmooth);
@@ -48,10 +48,43 @@ export function subdivideCatmullClark(geometry, params = {}) {
 
   // Convert quad/tri mesh back to THREE.BufferGeometry
   const out = buildSubdividedBufferGeometry(currentMesh);
-  // Each input triangle becomes three quads, then four per subsequent level.
-  const factor = 6 * 4 ** (iterCount - 1);
-  for (const g of geometry.groups) out.addGroup(g.start * factor, g.count * factor, g.materialIndex);
+  if (params.cage) {
+    if (!geometry.attributes.uv) out.deleteAttribute('uv');
+    if (geometry.groups.length) {
+      let start = 0;
+      for (let i = 0; i < params.cage.faceSizes.length; ++i) {
+        const length = params.cage.faceSizes[i] * 6 * 4 ** (iterCount - 1);
+        const slot = params.cage.faceMaterials[i], last = out.groups.at(-1);
+        if (last?.materialIndex === slot) last.count += length;
+        else out.addGroup(start, length, slot);
+        start += length;
+      }
+    }
+  } else {
+    const factor = 6 * 4 ** (iterCount - 1);
+    for (const g of geometry.groups) out.addGroup(g.start * factor, g.count * factor, g.materialIndex);
+  }
   return out;
+}
+
+// Subdivision modifiers use the same polygon cage with or without WASM.
+function fromCage(cage) {
+  const vertices = [], vertexUVs = [], faces = [];
+  for (let i = 0; i < cage.positions.length; i += 3) vertices.push(new THREE.Vector3().fromArray(cage.positions, i));
+  let k = 0;
+  for (const size of cage.faceSizes) {
+    const verts = [], uvs = [];
+    for (let i = 0; i < size; ++i, ++k) {
+      const index = cage.faceIndices[k];
+      const uv = new THREE.Vector2();
+      if (cage.uvs) uv.fromArray(cage.uvs, cage.faceUVIndices[k] * 2);
+      vertexUVs[index] ??= uv;
+      verts.push(index);
+      uvs.push(uv);
+    }
+    faces.push({ verts, uvs });
+  }
+  return { vertices, vertexUVs, faces };
 }
 
 /**

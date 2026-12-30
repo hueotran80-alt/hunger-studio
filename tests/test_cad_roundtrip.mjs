@@ -4,7 +4,11 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import * as T from 'three';
 import { StudioExporter } from '../js/exporters/export-import.js';
-import { importStepToGeometry, terminateOcctWorker } from '../js/core/cad-occt-client.js';
+import {
+  importStepToGeometry, importStepToObject, localBrep, filletCadBrep,
+  inspectCadBrep, terminateOcctWorker,
+} from '../js/core/cad-occt-client.js';
+import { bakeGeometry } from '../js/core/cad-source.js';
 
 globalThis.self = {};
 await import('../js/workers/cad-occt-worker.js');
@@ -62,6 +66,56 @@ test('unsupported partial primitives and singular transforms reject',async()=>{
   const mesh=new T.Mesh(new T.BoxGeometry());
   mesh.scale.y=0;
   await assert.rejects(step(mesh));
+});
+
+test('STEP assembly preserves sRGB, placement and references, including an edited copy',async()=>{
+  const group = new T.Group();
+  group.name = 'Kẹp mẫu';
+  const part = new T.Mesh(new T.BoxGeometry(.034,.041,.072),new T.MeshStandardMaterial({color:0xc97d39}));
+  part.name = 'Má trái';
+  const twin = part.clone();
+  twin.name = 'Má phải';
+  part.position.x = -.048;
+  twin.position.x = .048;
+  group.add(part,twin);
+  let source = group;
+  for (let round=0; round<3; round++) {
+    const text = await step(source);
+    // The reader and writer can cancel out a missing sRGB conversion.
+    const rgb = /COLOUR_RGB\s*\(\s*'[^']*',([^)]+)\)/.exec(text)[1].split(',').map(Number);
+    assert.equal(rgb.length,3);
+    [201,125,57].forEach((n,i) => assert.ok(Math.abs(rgb[i]-n/255)<1e-6, 'STEP sRGB '+rgb));
+    source = await importStepToObject(text);
+    const [a,b] = source.children;
+    assert.equal(source.name,group.name);
+    assert.deepEqual(source.children.map(m=>m.name),[part.name,twin.name]);
+    assert.equal(a.material.color.getHex(),0xc97d39);
+    assert.equal(a.geometry,b.geometry);
+    assert.ok(a.position.distanceTo(part.position)<1e-7 && b.position.distanceTo(twin.position)<1e-7);
+  }
+  const [a,b] = source.children;
+  a.geometry = bakeGeometry(a.geometry,new T.Matrix4().makeScale(1.5,1,1));
+  const fillet = await filletCadBrep(await localBrep(a.geometry), {
+    radius:.008,edgeSelector:{axis:'y',minLength:.040,maxLength:.042},
+  });
+  assert.equal(fillet.userData.matchedEdges.length,4);
+  a.geometry = fillet;
+  const restored = await importStepToObject(await step(source));
+  assert.notEqual(restored.children[0].geometry,restored.children[1].geometry);
+  const expected = [(51*72 - (4-Math.PI)*8**2)*41, 34*41*72];
+  for (const [i,mesh] of restored.children.entries()) {
+    const props = await inspectCadBrep(await localBrep(mesh.geometry));
+    assert.ok(props.valid);
+    assert.ok(Math.abs(props.volume*1e9-expected[i])<0.1, 'volume in mm³ '+props.volume*1e9);
+  }
+  const edited = b.geometry.attributes.position;
+  edited.setX(0,edited.getX(0)+.001);
+  await assert.rejects(step(b),/B-Rep|solid|mesh/i);
+});
+
+test('STEP export does not round thin parts up to 1 mm',async()=>{
+  const restored = await importStepToGeometry(await step(new T.Mesh(new T.BoxGeometry(.010,.00005,.020))));
+  assert.ok(Math.abs(restored.boundingBox.getSize(new T.Vector3()).y - .00005)<1e-8);
 });
 
 // A symmetric round-trip alone cannot detect exporting and importing the wrong unit.

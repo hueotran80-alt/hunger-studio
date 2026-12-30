@@ -5,7 +5,6 @@
  * File: js/core/geometry/manifold-adapter.js
  */
 import * as THREE from 'three';
-import createManifoldModule from 'manifold-3d';
 
 let _mod = null;
 let _initPromise = null;
@@ -44,6 +43,7 @@ export async function initManifold() {
       } else {
         opts.locateFile = (file) => _resolveWasmPath(file);
       }
+      const { default:createManifoldModule } = await import('manifold-3d');
       const mod = await createManifoldModule(opts);
       mod.setup();
       _mod = mod;
@@ -61,11 +61,41 @@ export function isManifoldReady() {
   return Boolean(_mod);
 }
 
+// Editing a plain tessellation (no UVs, color layers or groups) is distinct
+// from editing the exact CAD solid. Do not carry stale B-Rep data into it.
+export function trimSolid(geometry, planes) {
+  const spec = { includeNormals:false, includeUVs:false, extras:[] };
+  const input = _geometryToManifoldMesh(_mod, geometry, spec);
+  if (!input) throw new Error('No solid to bevel.');
+  let solid = new _mod.Manifold(input.mesh);
+  try {
+    const volume = solid.volume();
+    for (const { normal, offset } of planes) {
+      const next = solid.trimByPlane(normal.toArray(), offset);
+      solid.delete();
+      solid = next;
+    }
+    if (solid.status() !== 'NoError' || !(solid.volume() > 0 && solid.volume() < volume)) {
+      throw new Error('This cut cannot produce a smaller closed solid.');
+    }
+    const indexed = _manifoldMeshToGeometry(solid.getMesh(), input.idToMaterial, spec);
+    // Face corners need separate normals along the chamfer.
+    const result = indexed.toNonIndexed();
+    indexed.dispose();
+    result.computeVertexNormals();
+    result.computeBoundingBox();
+    result.computeBoundingSphere();
+    return result;
+  } finally {
+    solid.delete();
+  }
+}
+
 /**
  * Convert Three.js BufferGeometry into a merged Manifold MeshGL specification.
  * Supports multi-material groups via Manifold.reserveIDs + runOriginalID.
  */
-function _geometryToManifoldMesh(mod, geometry, { includeNormals = true, includeUVs = true } = {}) {
+function _geometryToManifoldMesh(mod, geometry, { includeNormals = true, includeUVs = true, extras = [] } = {}) {
   const src = geometry.index ? geometry.toNonIndexed() : geometry;
   const posAttr = src.attributes.position;
   const normAttr = includeNormals ? src.attributes.normal : null;
@@ -80,9 +110,11 @@ function _geometryToManifoldMesh(mod, geometry, { includeNormals = true, include
 
   // Build canonical position map to detect degenerate pole triangles while keeping
   // distinct corner normals/UVs separate (mesh.merge(tol) connects coincident positions).
-  const numProp = 3 + (includeNormals ? 3 : 0) + (includeUVs ? 2 : 0);
+  const numProp = 3 + (includeNormals ? 3 : 0) + (includeUVs ? 2 : 0) + extras.reduce((sum, [, size]) => sum + size, 0);
   const vertProperties = new Float32Array(vertCount * numProp);
-  const posKey = (x, y, z) => `${Math.round(x * 1e5)}_${Math.round(y * 1e5)}_${Math.round(z * 1e5)}`;
+  // Keep the original Float32 coordinates. A fixed 1e-5 world grid
+  // changes small CAD parts before the library can examine their topology.
+  const posKey = (x, y, z) => `${x}_${y}_${z}`;
   const canonPos = new Map();
   const triPosId = new Uint32Array(vertCount);
 
@@ -107,6 +139,11 @@ function _geometryToManifoldMesh(mod, geometry, { includeNormals = true, include
         vertProperties[o + 4] = 1;
         vertProperties[o + 5] = 0;
       }
+    }
+    let offset = o + uvOffset + (includeUVs ? 2 : 0);
+    for (const [key, size] of extras) {
+      const attr = src.attributes[key];
+      for (let c = 0; c < size; ++c) vertProperties[offset++] = attr?.getComponent(i, c) ?? (key === 'color' ? 1 : 0);
     }
     if (includeUVs) {
       vertProperties[o + uvOffset] = uvAttr ? uvAttr.getX(i) : 0;
@@ -181,7 +218,35 @@ function _geometryToManifoldMesh(mod, geometry, { includeNormals = true, include
   return { mesh, idToMaterial, numProp, includeNormals, includeUVs };
 }
 
-function _manifoldMeshToGeometry(mesh, idToMaterial, { includeNormals, includeUVs, preserveGroups = false }) {
+// 3MF uses a topological index, whereas UV/normal seams duplicate the
+// vertices of display meshes. Weld in local coordinates before world placement.
+// Manifold keeps the original material ID per run even when triangles reorder.
+export function closedPrintMesh(geometry) {
+  if (!_mod) throw new Error('Manifold has not been initialized.');
+  const prep = _geometryToManifoldMesh(_mod, geometry, { includeNormals:false, includeUVs:false });
+  if (!prep) throw new Error('Empty 3MF mesh.');
+  let solid;
+  try {
+    solid = new _mod.Manifold(prep.mesh);
+    const volume = solid.volume();
+    if (solid.status() !== 'NoError' || !Number.isFinite(volume) || !volume) {
+      throw new Error('The solid has an open boundary or zero volume.');
+    }
+    const mesh = solid.getMesh();
+    if (mesh.mergeFromVert?.length) throw new Error('Unresolved seams after knitting the solid.');
+    const slots = new Uint32Array(mesh.triVerts.length / 3);
+    for (let r = 0; r < mesh.runOriginalID.length; r++) {
+      const slot = prep.idToMaterial.get(mesh.runOriginalID[r]);
+      if (slot == null) throw new Error('Missing material ID for a print face.');
+      slots.fill(slot, mesh.runIndex[r]/3, mesh.runIndex[r+1]/3);
+    }
+    return { positions:mesh.vertProperties, indices:mesh.triVerts, slots, volume };
+  } finally {
+    solid?.delete();
+  }
+}
+
+function _manifoldMeshToGeometry(mesh, idToMaterial, { includeNormals, includeUVs, extras, preserveGroups = false }) {
   const { numProp, vertProperties, triVerts, runIndex, runOriginalID } = mesh;
   const numVerts = vertProperties ? Math.floor(vertProperties.length / numProp) : 0;
   const out = new THREE.BufferGeometry();
@@ -212,6 +277,16 @@ function _manifoldMeshToGeometry(mesh, idToMaterial, { includeNormals, includeUV
   if (normals) out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   else out.computeVertexNormals();
   if (uvs) out.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  let offset = uvOffset + (includeUVs ? 2 : 0);
+  for (const [key, size] of extras) {
+    const array = new Float32Array(numVerts * size);
+    for (let i = 0; i < numVerts; ++i) {
+      const start = i * numProp + offset;
+      array.set(vertProperties.subarray(start, start + size), i * size);
+    }
+    out.setAttribute(key, new THREE.BufferAttribute(array, size));
+    offset += size;
+  }
   out.setIndex(new THREE.BufferAttribute(new Uint32Array(triVerts), 1));
 
   if (preserveGroups && runIndex && runOriginalID && runOriginalID.length > 0) {
@@ -247,8 +322,9 @@ export function booleanManifold(geoA, geoB, op = 'difference', options = {}) {
   const includeNormals = Boolean(geoA.attributes.normal || geoB.attributes.normal);
   const includeUVs = Boolean(geoA.attributes.uv || geoB.attributes.uv);
 
-  const prepA = _geometryToManifoldMesh(mod, geoA, { includeNormals, includeUVs });
-  const prepB = _geometryToManifoldMesh(mod, geoB, { includeNormals, includeUVs });
+  const extras = ['uv1', 'uv2', 'uv3', 'color'].filter(k => geoA.attributes[k]).map(k => [k, geoA.attributes[k].itemSize]);
+  const prepA = _geometryToManifoldMesh(mod, geoA, { includeNormals, includeUVs, extras });
+  const prepB = _geometryToManifoldMesh(mod, geoB, { includeNormals, includeUVs, extras });
   if (!prepA || !prepB) return null;
 
   const mergedIds = new Map(prepA.idToMaterial);
@@ -286,7 +362,7 @@ export function booleanManifold(geoA, geoB, op = 'difference', options = {}) {
     const result = _manifoldMeshToGeometry(outMesh, mergedIds, {
       includeNormals,
       includeUVs,
-      preserveGroups: Boolean(options.preserveGroups),
+      extras, preserveGroups: Boolean(options.preserveGroups),
     });
     return result;
   } catch (_) {

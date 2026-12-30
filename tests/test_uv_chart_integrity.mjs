@@ -6,6 +6,115 @@ import * as THREE from 'three';
 import {smartUVProjectGeometry,unwrapMeshLSCM,packUVIslandsInPlace,averageIslandsScaleInPlace,
   extractUVIslandsFromGeometry,edgeSpatialKey,initXatlas,cubeProjectGeometry,buildSplitUVGeometry} from '../js/core/geometry/uv-unwrap.js';
 import {auditUV,requirePacked} from './helpers/uv-triangle-audit.mjs';
+import {uvAtlas,uvPaintSlot} from '../js/core/geometry/uv-atlas.js';
+import {countFlippedUVTriangles} from '../js/core/geometry/uv-unwrap.js';
+import {PaintModeManager} from '../js/core/paint-mode.js';
+import {SceneManager} from '../js/core/scene-manager.js';
+import {createUvDecalTools} from '../js/agent/agent-uv-decal.js';
+
+test('agent measures real non-square texels and rotates charts without stretching or changing UV1', async () => {
+  for (const forceJs of [true,false]) for (const [width,height] of [[1536,1024],[512,1024]]) {
+    const map=new THREE.Texture({width,height});
+    map.flipY=false;
+    const g=new THREE.PlaneGeometry(.4,.1);
+    const mesh=new THREE.Mesh(g,new THREE.MeshStandardMaterial({map}));
+    const a=g.attributes.uv;
+    g.setAttribute('uv1',a.clone());
+    for (let i=0;i<a.count;i++) a.setXY(i,a.getX(i)*400/width,(1-a.getY(i))*100/height);
+    const {uv}=createUvDecalTools({ mesh:()=>mesh,changed(){} });
+    const ctx={assertActive(){},mutate:(_,f)=>f()};
+    const before=await uv.diagnose(ctx,'a',{forceJs});
+    assert.equal(before.flippedTriangles,0);
+    assert.ok(Math.abs(before.texelDensity.meanPxPerUnit-1000)<.01);
+    assert.deepEqual(before.atlas,{width,height,origin:'top-left'});
+    const {quality}=await uv.pack(ctx,'a',{forceJs,rotate:true});
+    assert.equal(quality.flippedTriangles,0);
+    assert.equal(quality.outOfBoundsCount,0);
+    assert.ok(quality.angleStretch.max<1e-5);
+    requirePacked(read(mesh.geometry),2);
+    const old=g.toNonIndexed().attributes.uv1;
+    assert.deepEqual(mesh.geometry.attributes.uv1.array,old.array);
+  }
+});
+
+test('An off-center brush hits the row shown in the image. Undo stays on the selected map.', () => {
+  const sm = new SceneManager(new THREE.Scene());
+  for (const flipY of [true, false]) {
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(),new THREE.MeshStandardMaterial());
+    sm.addObject(mesh);
+    const pm = new PaintModeManager(null, { sceneManager:sm });
+    const {slot} = pm.ensureMaterialAndSlot(mesh,'normal',96,64);
+    slot.texture.flipY = flipY;
+    const rgba = (x,y) => Array.from(slot.composite.data.slice(4*(y*96+x),4*(y*96+x)+4));
+    const before=rgba(32,48), other=rgba(32,16);
+    pm.paint2DAtUV(1/3,flipY ? .25 : .75, {
+      mesh,slot:'normal',radiusPx:4,colorHex:'#ef3731',strength:1,hardness:1,beginStroke:true,commitStroke:true,
+    });
+    assert.deepEqual(rgba(32,48),[239,55,49,255]);
+    assert.deepEqual(rgba(32,16),other);
+    assert.equal(mesh.material.map,null,'normal brush must not create or paint base color');
+    sm.undo();
+    assert.deepEqual(rgba(32,48),before);
+    assert.equal(uvPaintSlot(mesh,'normal'),'normal');
+    slot.texture.channel=1;
+    assert.equal(uvPaintSlot(mesh,'normal'),null);
+    assert.equal(uvPaintSlot(mesh,'uv_grid'),null);
+  }
+});
+
+test('winding in the editor is relative to the image origin and still flags an actual reversed face', () => {
+  const g = new THREE.PlaneGeometry();
+  assert.equal(countFlippedUVTriangles(g),0);
+  assert.equal(countFlippedUVTriangles(g,true),2);
+  const uv = g.attributes.uv;
+  for (let i=0;i<uv.count;i++) uv.setY(i,1-uv.getY(i));
+  assert.equal(countFlippedUVTriangles(g,true),0);
+  const idx=g.index.array;
+  [idx[0],idx[1]]=[idx[1],idx[0]];
+  assert.equal(countFlippedUVTriangles(g,true),1);
+});
+
+test('Packing tilted UVs preserves every edge ratio in pixel space on wide, tall and square images', () => {
+  for (const aspect of [1, 1.5, 2, 0.5]) for (const rotate of [true, false]) {
+    const g = new THREE.BoxGeometry(3, 4, 5);
+    const uv = g.attributes.uv;
+    for (let i = 0; i < uv.count; ++i) {
+      const angle = (i >> 2) * 0.29, c = Math.cos(angle), s = Math.sin(angle);
+      const u = uv.getX(i) * 0.22, v = uv.getY(i) * 0.45;
+      uv.setXY(i, (u*c - v*s)/aspect + 0.5, u*s + v*c);
+    }
+    const lengths = a => {
+      const d = (i,j) => Math.hypot((a.getX(i)-a.getX(j))*aspect, a.getY(i)-a.getY(j));
+      return Array.from({length:g.index.count/3}, (_,t) => {
+        const [i,j,k] = g.index.array.slice(3*t,3*t+3);
+        return [d(i,j), d(j,k), d(i,k)];
+      });
+    };
+    const before = lengths(uv);
+    assert.ok(packUVIslandsInPlace(g, {aspect, rotate}));
+    requirePacked(read(g));
+    lengths(g.attributes.uv).forEach((edges,t) => {
+      const scales = edges.map((d,i)=>d/before[t][i]);
+      assert.ok(Math.max(...scales)/Math.min(...scales) < 1.00001, 'anisotropic triangle '+t);
+    });
+  }
+});
+
+test('UV0 uses actual active image dimensions through checker preview and rejects invalid ratios atomically', () => {
+  const img = (width,height,channel=0) => ({image:{width,height}, channel});
+  const g = new THREE.BoxGeometry();
+  const mesh = {material:{map:img(512,512), normalMap:img(300,900), aoMap:img(3,5,1)},
+    userData:{_savedPreCheckerMaps:[img(1536,1024)]}};
+  assert.equal(uvAtlas(mesh).aspect, 1.5);
+  assert.equal(uvAtlas(mesh,'normal').aspect, 1/3);
+  assert.equal(uvAtlas(mesh,'ao').aspect, 1.5);
+  assert.equal(uvAtlas(mesh,'ao').show, false);
+  const before = read(g);
+  for (const aspect of [0, Infinity, -1, NaN]) {
+    assert.equal(packUVIslandsInPlace(g,{aspect}),false);
+    assert.deepEqual(read(g),before);
+  }
+});
 
 function read(g) {
   const uv=g.getAttribute('uv');

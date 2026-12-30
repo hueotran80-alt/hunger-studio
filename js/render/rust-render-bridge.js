@@ -151,7 +151,17 @@ export class RenderKernel {
 
   _applyPostSceneAttrs(packed, { skipUv1Vcol = false } = {}) {
     const triCount = packed.triCount || 0;
-    if (packed.textures?.count > 0) {
+    if (packed.textures?.count > 0 && this.x.rk_texture_buffer) {
+      const { data, metas, count } = packed.textures;
+      this._with([metas], ([tm]) => {
+        const ptr = this.x.rk_texture_buffer(data.byteLength);
+        if (!ptr) throw new Error(`Cannot allocate ${data.byteLength} bytes for scene textures.`);
+        new Uint8Array(this.x.memory.buffer, ptr, data.byteLength).set(data);
+        if (this.x.rk_set_textures(ptr, data.byteLength, tm, count) !== 0) {
+          throw new Error('Rust kernel rejected the scene textures.');
+        }
+      });
+    } else if (packed.textures?.count > 0) {
       this._with([packed.textures.data, packed.textures.metas], ([td, tm]) => {
         this.x.rk_set_textures(td, packed.textures.data.byteLength, tm, packed.textures.count);
       });
@@ -302,12 +312,9 @@ export class RenderKernel {
     }
 
     this.setAbiMaterialsAndLights(packed.mats, packed.lights);
-    const nodes = this.commitAbi({
-      useTlas: true,
-      shutter: packed.camera?.[15] || 0,
-      maxLightTexDim: 2048,
-      buildCpuScene: true,
-    });
+    const nodes = this.x.rk_abi_commit_cpu?.() ??
+      this.commitAbi({ useTlas: true, shutter: packed.camera?.[15] || 0, buildCpuScene: true });
+    if (!nodes) throw new Error('Rust kernel rejected the scene (no valid triangles).');
     this.sceneLoaded = true;
     this.triCount = ntWorld;
     this._tlasActive = true;
@@ -1299,8 +1306,42 @@ export function canUseSharedArrayBuffer() {
   return typeof SharedArrayBuffer !== 'undefined' && typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated === true;
 }
 
+function defaultThreadCount() {
+  return Math.max(1, Math.min(8, globalThis.navigator?.hardwareConcurrency || 4));
+}
+
+function workerSceneBytes(packed) {
+  const triangles = packed.tlas?.uniqueTriCount ?? packed.triCount ?? 0;
+  const textureBytes = packed.textures?.data?.byteLength || 0;
+  // Staging, CPU attributes, BVH and worker input, plus two RGBA8 copies.
+  return triangles * 512 + 2 * textureBytes;
+}
+
+// Shared frame buffers do not share geometry or textures. Each worker holds
+// its own packed arrays and WASM heap. Reserve room for the live editor and OS.
+export function renderWorkerCount(packed, requested, deviceGiB = globalThis.navigator?.deviceMemory) {
+  const workerBytes = workerSceneBytes(packed);
+  const budget = (deviceGiB || 4) * (1024 ** 3) / 3;
+  const available = requested > 0 ? Math.min(8, Math.floor(requested)) : defaultThreadCount();
+  return Math.max(1, Math.min(available, Math.floor(budget / Math.max(1, workerBytes))));
+}
+
+// Only these buffers are created by the CPU packer. Never detach a scene
+// attribute, an environment source or a shader graph owned by the editor.
+function packedTransfers(packed) {
+  const buffers = new Set();
+  function add(view) {
+    if (view?.byteLength && view.buffer instanceof ArrayBuffer) buffers.add(view.buffer);
+  }
+  add(packed.textures?.data);
+  for (const mesh of [packed, ...(packed.tlas?.blasList ?? [])]) {
+    add(mesh.pos); add(mesh.nrm); add(mesh.uvs); add(mesh.uv1s); add(mesh.vcols); add(mesh.matIds);
+  }
+  return [...buffers];
+}
+
 export class RenderPool {
-  constructor(size = Math.max(1, Math.min(8, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4))) {
+  constructor(size = defaultThreadCount()) {
     this.size = size;
     this.workers = [];
     this._lastSignature = null;
@@ -1365,12 +1406,31 @@ export class RenderPool {
       };
       const onAbort = () => fail(new DOMException('Render worker init cancelled', 'AbortError'));
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => fail(new Error(`Render worker init timed out (${timeoutMs}ms)`)), timeoutMs);
-      }
+      const arm = (phase, ms) => {
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(() => fail(new Error(`Render worker ${phase} timed out (${ms}ms)`)), ms);
+      };
+      if (timeoutMs > 0) arm('init', timeoutMs);
+      let building = false;
       w.onmessage = (e) => {
         if (settled) return;
-        if (e.data?.ok) {
+        if (e.data?.phase === 'kernel-ready') {
+          if (building) return;
+          building = true;
+          // Do not transfer a large payload until the worker has loaded WASM.
+          // Allow 1 s per 16 MiB of estimated working memory. Respect explicit
+          // caller deadlines across both phases, including timeoutMs = 0.
+          if (opts.timeoutMs === undefined) {
+            const seconds = Math.ceil(workerSceneBytes(packed) / (16 * 1024 ** 2));
+            arm('scene build', Math.min(120, Math.max(30, seconds)) * 1000);
+          }
+          try {
+            const transfer = opts.consumePacked && this.size === 1 ? packedTransfers(packed) : [];
+            w.postMessage({ type: 'load', packed }, transfer);
+          } catch (err) { fail(err); }
+          return;
+        }
+        if (building && e.data?.ok) {
           settled = true;
           cleanup();
           resolve(w);
@@ -1380,11 +1440,14 @@ export class RenderPool {
       };
       w.onerror = (e) => fail(new Error(e.message || 'Render worker error'));
       w.onmessageerror = () => fail(new Error('Render worker init message deserialization error'));
-      w.postMessage({ type: 'init', wasm: copy(wasmBytes), packed });
+      try {
+        w.postMessage({ type: 'init', wasm: copy(wasmBytes) });
+      } catch (err) { fail(err); }
     });
   }
 
   async init(wasmBytes, packed, opts = {}) {
+    const signature = computePackedContentKey(packed);
     const results = await Promise.allSettled(
       Array.from({ length: this.size }, () => this._createWorker(wasmBytes, packed, opts))
     );
@@ -1405,7 +1468,7 @@ export class RenderPool {
       throw firstErr;
     }
     this.workers = created;
-    this._lastSignature = computePackedContentKey(packed);
+    this._lastSignature = signature;
     this._lastRefitSig = typeof packed.refitSig === 'string' ? packed.refitSig : null;
     this._lastTriCount = packed.triCount;
   }
@@ -1507,7 +1570,7 @@ export class RenderPool {
  * Progressive render. `passSpp` samples per pass; each pass is split into row chunks.
  * Automatically uses zero-copy SharedArrayBuffer parallel denoise/temporal/tonemap across all Web Workers
  * when COOP/COEP cross-origin isolation is active, with seamless fallback to single-thread WASM resolve.
- * @returns {Promise<{rgba:Uint8ClampedArray,width:number,height:number,samples:number,ms:number,sabParallel?:boolean}|null>} null when aborted
+ * @returns {Promise<{rgba:Uint8ClampedArray,width:number,height:number,samples:number,ms:number,threadsUsed:number,sabParallel?:boolean}|null>} null when aborted
  */
 export async function renderRust(packed, opts = {}) {
   const {
@@ -1539,8 +1602,14 @@ export async function renderRust(packed, opts = {}) {
     } else if (activePool) {
       await activePool.init(bytes || (bytes = await loadKernelBytes(wasmSource)), packed, { signal });
     } else {
-      ownedPool = new RenderPool(threads > 0 ? threads : undefined);
-      await ownedPool.init(bytes, packed, { signal });
+      ownedPool = new RenderPool(renderWorkerCount(packed, threads));
+      // Temporal resolves and caller-owned pools may need the data again.
+      try {
+        await ownedPool.init(bytes, packed, { signal, consumePacked: opts.consumePacked && !temporal });
+      } catch (err) {
+        if (isAbortErr(err)) return null;
+        throw err;
+      }
       activePool = ownedPool;
     }
   } else {
@@ -1651,7 +1720,7 @@ export async function renderRust(packed, opts = {}) {
         temporal.state = { wasmResident: true, sabParallel: true, width, height, prevSpp: samples, prevMean: { length: width * height * 4 } };
       }
       const rgba = new Uint8ClampedArray(sab.rgba).slice();
-      return { rgba, width, height, samples, ms: Date.now() - started, sabParallel: true };
+      return { rgba, width, height, samples, ms: Date.now() - started, threadsUsed:activePool.size, sabParallel: true };
     } catch (err) {
       if (isAbortErr(err)) return null;
       throw err;
@@ -1698,7 +1767,7 @@ export async function renderRust(packed, opts = {}) {
       if (!activePool) await new Promise((r) => setTimeout(r, 0));
     }
     const rgba = main.resolve({ accum, aov, width, height, spp: samples, denoise, denoisePasses, exposure, tonemap, tonemapLook, temporal: resolveTemporal });
-    return { rgba, width, height, samples, ms: Date.now() - started, sabParallel: false };
+    return { rgba, width, height, samples, ms: Date.now() - started, threadsUsed:activePool?.size ?? 1, sabParallel: false };
   } catch (err) {
     if (isAbortErr(err)) return null;
     throw err;

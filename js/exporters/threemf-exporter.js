@@ -8,11 +8,12 @@
  */
 
 import * as THREE from 'three';
+import { inEditorBranch } from './export-scope.js';
 import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 
 function fmt(n) {
-  const v = Math.abs(n) < 1e-6 ? 0 : n;
-  return Number.isInteger(v) ? String(v) : Number(v.toFixed(5)).toString();
+  if (!Number.isFinite(n)) throw new Error('Invalid 3MF coordinate.');
+  return Number(n.toPrecision(15)).toString();
 }
 
 function escapeXml(str) {
@@ -32,25 +33,90 @@ function colorTo3mfHex(mat) {
   return alpha < 255 ? `#${hex}${alpha.toString(16).padStart(2, '0').toUpperCase()}` : `#${hex}`;
 }
 
+function stepPart(mesh) {
+  if (mesh.userData.cadSourceFormat === 'step') return true;
+  // Only the legacy STEP assembly reader stamped a named B-Rep prototype.
+  const data = mesh.geometry.userData;
+  return data?.sourceFormat === 'occt-brep' && !!data.occtBrep && typeof data.cadSource?.name === 'string';
+}
+
+function buildBounds({ min, max }, up) {
+  if (up === 'z') return new THREE.Box3(min.clone(),max.clone());
+  return new THREE.Box3(new THREE.Vector3(min.x,-max.z,min.y),new THREE.Vector3(max.x,-min.z,max.y));
+}
+
+// In separate mode the slicer treats every part as a new print. Preserve
+// orientation and scale, but give each its own first layer and XY footprint.
+function separateLayout(parts, up) {
+  const gap = 4; // mm of clearance between adjacent bounding boxes
+  const rows = parts.map(part => {
+    const box = buildBounds(part.bounds, up);
+    return { part, min:box.min, size:box.getSize(new THREE.Vector3()) };
+  }).sort((a,b)=>b.size.y-a.size.y);
+  const width = Math.sqrt(rows.reduce((a,{size:s})=>a+(s.x+gap)*(s.y+gap),0));
+  const offsets = new Map(), size = new THREE.Vector3();
+  let x=0, y=0;
+  for (const row of rows) {
+    if (x && x+row.size.x>width) {
+      y=size.y+gap;
+      x=0;
+    }
+    offsets.set(row.part, new THREE.Vector3(x,y,0).sub(row.min));
+    size.max(new THREE.Vector3(x,y,0).add(row.size));
+    x+=row.size.x+gap;
+  }
+  return { up, onBed:true, min:new THREE.Vector3(), size, offsets };
+}
+
+// An assembly moves as one object. Keep-world exchange never changes placement.
+export function printPlacement(plan, options = {}) {
+  const { bounds, stepOnly } = plan;
+  const axis = options.upAxis ?? (options.swapYZ == null ? 'auto' : options.swapYZ ? 'y' : 'z');
+  if (!['auto', 'y', 'z'].includes(axis)) throw new Error('Invalid 3MF source up axis.');
+  const up = axis === 'auto' ? (stepOnly ? 'z' : 'y') : axis;
+  // Preserve the low-level world-space exchange path for ordinary meshes and
+  // explicit swapYZ callers. The print dialog always defaults to bed placement.
+  const onBed = options.placeOnBed ?? (stepOnly && options.swapYZ == null);
+  if (onBed && options.separateParts && plan.parts.length > 1) return separateLayout(plan.parts, up);
+  const { min:low, max:high } = buildBounds(bounds, up);
+  const size = high.sub(low);
+  const offset = onBed ? low.clone().negate() : new THREE.Vector3();
+  return { up, onBed, size, offset, min: low.add(offset) };
+}
+
+export function printVertex(part, i, layout, p) {
+  p.fromArray(part.positions, i).applyMatrix4(part.world);
+  if (layout.up === 'y') p.set(p.x, -p.z, p.y);
+  return p.add(layout.offsets ? layout.offsets.get(part) : layout.offset);
+}
+
 export class ThreeMFExporter {
-  /**
-   * @param {THREE.Object3D} target
-   * @param {{ unitScaleToMm?: number, swapYZ?: boolean, onlyVisible?: boolean }} [options]
-   * @returns {{ bytes: Uint8Array, xml: string, meshCount: number, triangleCount: number }}
-   */
-  parse(target, options = {}) {
+  async init() {
+    const { initManifold, closedPrintMesh } = await import('../core/geometry/manifold-adapter.js');
+    await initManifold();
+    this.closedPrintMesh = closedPrintMesh;
+    return this;
+  }
+
+  async parse(target, options = {}) {
+    await this.init();
+    return this.encode(this.prepare(target, options), options);
+  }
+
+  prepare(target, options = {}) {
     if (!target) throw new Error('ThreeMFExporter.parse requires a target Object3D/Scene.');
     const scale = Number(options.unitScaleToMm ?? 1000); // Three.js meters -> 3MF millimeters
-    const swapYZ = options.swapYZ !== false; // Convert Three.js Y-up to 3MF Z-up bed
     const onlyVisible = options.onlyVisible !== false;
 
-    target.updateMatrixWorld(true);
+    if (!(scale > 0 && Number.isFinite(scale))) throw new Error('Invalid 3MF unit scale.');
+    target.updateWorldMatrix(true,true);
 
     const meshes = [];
-    target.traverse((node) => {
+    const traverse = onlyVisible ? 'traverseVisible' : 'traverse';
+    target[traverse]((node) => {
       if (!node?.isMesh || !node.geometry?.attributes?.position) return;
-      if (node.userData?.isHelper || node.userData?.isSystemObject || node.userData?.isLightHelper) return;
-      if (onlyVisible && !node.visible) return;
+      if (inEditorBranch(node)) return;
+
       meshes.push(node);
     });
 
@@ -72,42 +138,88 @@ export class ThreeMFExporter {
       return idx;
     };
 
+    const parts = [];
+    const bounds = new THREE.Box3();
+    const vTmp = new THREE.Vector3();
+
+    const solids = new Map();
+    for (const mesh of meshes) {
+      const geom = mesh.geometry;
+      if (mesh.isSkinnedMesh || mesh.morphTargetInfluences?.some(Boolean)) {
+        throw new Error('Apply the current pose to a static mesh before exporting 3MF.');
+      }
+      if (!solids.has(geom)) {
+        try {
+          solids.set(geom, this.closedPrintMesh(geom));
+        } catch (err) {
+          throw new Error((mesh.name || 'Mesh') + ': 3MF requires a closed, oriented solid. ' + err.message);
+        }
+      }
+      const { positions, indices, slots, volume } = solids.get(geom);
+      const slotIndices = new Map();
+      const material = slot => {
+        if (!slotIndices.has(slot)) {
+          const mat = Array.isArray(mesh.material) ? mesh.material[slot] : mesh.material;
+          if (!mat) throw new Error((mesh.name || 'Mesh') + ': missing material for slot ' + slot);
+          slotIndices.set(slot,registerMat(mat));
+        }
+        return slotIndices.get(slot);
+      };
+      const materialIds = slots.map(material);
+      const count = mesh.isInstancedMesh ? mesh.count : 1;
+      for (let instance = 0; instance < count; instance++) {
+        const world = new THREE.Matrix4();
+        if (mesh.isInstancedMesh) mesh.getMatrixAt(instance,world);
+        world.premultiply(mesh.matrixWorld);
+        const det = world.determinant();
+        if (!Number.isFinite(det) || !det) throw new Error('Invalid or zero scale on 3MF part.');
+        const reverse = (det < 0) !== (volume < 0);
+        world.premultiply(new THREE.Matrix4().makeScale(scale, scale, scale));
+        const partBounds = new THREE.Box3();
+        for (let i = 0; i < positions.length; i += 3) {
+          partBounds.expandByPoint(vTmp.fromArray(positions, i).applyMatrix4(world));
+        }
+        bounds.union(partBounds);
+        parts.push({ name: mesh.name, positions, indices, world, reverse, materialIds, bounds:partBounds });
+      }
+    }
+    if (!parts.length || bounds.isEmpty()) throw new Error('No printable instances.');
+    const stepOnly = meshes.every(stepPart);
+    return { parts, baseMaterials, bounds, stepOnly, mixed: !stepOnly && meshes.some(stepPart) };
+  }
+
+  encode(plan, options = {}) {
+    const { baseMaterials, parts } = plan;
+    const layout = printPlacement(plan, options);
     const objectXmlParts = [];
     const buildItems = [];
     const vTmp = new THREE.Vector3();
     let totalTriangles = 0;
     let nextId = 2; // ID 1 reserved for <basematerials id="1">
-
-    for (const mesh of meshes) {
-      const geom = mesh.geometry;
-      const posAttr = geom.attributes.position;
-      const indexAttr = geom.index;
-      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-      const matIdx = registerMat(mat);
-
-      const vertsXml = [];
-      for (let i = 0; i < posAttr.count; i += 1) {
-        vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
-        const x = vTmp.x * scale;
-        const y = (swapYZ ? -vTmp.z : vTmp.y) * scale;
-        const z = (swapYZ ? vTmp.y : vTmp.z) * scale;
+    // PrusaSlicer expands even a single <components> build item into separate
+    // print jobs. A raised component would then have no first layer. Keep
+    // independent closed shells and face colors inside one print object, with
+    // no boolean union or vertex welding across component boundaries.
+    const single = layout.onBed && options.separateParts !== true && parts.length > 1;
+    let vertsXml = [], trisXml = [];
+    for (const part of parts) {
+      const { positions, indices, reverse, materialIds } = part;
+      const start = vertsXml.length;
+      for (let i = 0; i < positions.length; i += 3) {
+        const { x, y, z } = printVertex(part, i, layout, vTmp);
         vertsXml.push(`          <vertex x="${fmt(x)}" y="${fmt(y)}" z="${fmt(z)}" />`);
       }
-
-      const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
-      totalTriangles += triCount;
-      const trisXml = [];
-      for (let t = 0; t < triCount; t += 1) {
-        const a = indexAttr ? indexAttr.getX(t * 3) : t * 3;
-        const b = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
-        const c = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
-        trisXml.push(`          <triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${matIdx}" />`);
+      totalTriangles += materialIds.length;
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = start + indices[i], b = start + indices[i+(reverse?2:1)], c = start + indices[i+(reverse?1:2)];
+        trisXml.push(`          <triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${materialIds[i/3]}" />`);
       }
-
+      if (single && part !== parts.at(-1)) continue;
       const objId = nextId++;
-      const objName = escapeXml(mesh.name || `Object_${objId}`);
+      const objName = single ? 'Assembly' : escapeXml(part.name || `Object_${objId}`);
+      const defaultMaterial = single ? parts[0].materialIds[0] : materialIds[0];
       objectXmlParts.push([
-        `    <object id="${objId}" name="${objName}" type="model" pid="1" pindex="${matIdx}">`,
+        `    <object id="${objId}" name="${objName}" type="model" pid="1" pindex="${defaultMaterial}">`,
         '      <mesh>',
         '        <vertices>',
         ...vertsXml,
@@ -119,6 +231,8 @@ export class ThreeMFExporter {
         '    </object>',
       ].join('\n'));
       buildItems.push(`    <item objectid="${objId}" />`);
+      vertsXml = [];
+      trisXml = [];
     }
 
     const baseMatXml = [
@@ -168,7 +282,9 @@ export class ThreeMFExporter {
     return {
       bytes,
       xml: modelXml,
-      meshCount: meshes.length,
+      meshCount: buildItems.length,
+      partCount: parts.length,
+      layout,
       triangleCount: totalTriangles,
     };
   }

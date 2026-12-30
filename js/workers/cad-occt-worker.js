@@ -4,6 +4,8 @@
  * Communicates 100% via postMessage + Transferable TypedArrays.
  * File: js/workers/cad-occt-worker.js
  */
+import { makeSolid, readAssembly, writeAssembly } from './cad-step-assembly.js';
+
 let _kernelPromise = null;
 
 function _resolveVendorEntry() {
@@ -59,33 +61,21 @@ function _postTessellated(id, payload, extra = {}) {
 
 function _buildPrimitive(kernel, primitive, params = {}) {
   const kind = String(primitive || 'box').toLowerCase();
-  if (kind === 'cylinder') {
-    return kernel.makeCylinder(
-      Math.max(1e-4, Number(params.radius) || 0.5),
-      Math.max(1e-4, Number(params.height) || 1.0)
-    );
+  function length(v, fallback, zero = false) {
+    const x = Number(v ?? fallback);
+    if (!Number.isFinite(x) || x < 0 || (!zero && !x)) throw new Error('Invalid ' + kind + ' dimension');
+    return x;
   }
-  if (kind === 'sphere') {
-    return kernel.makeSphere(Math.max(1e-4, Number(params.radius) || 0.5));
+  switch (kind) {
+    case 'box': return kernel.makeBox(length(params.width ?? params.dx, 1),
+      length(params.height ?? params.dy, 1), length(params.depth ?? params.dz, 1));
+    case 'cylinder': return kernel.makeCylinder(length(params.radius, .5), length(params.height, 1));
+    case 'sphere': return kernel.makeSphere(length(params.radius, .5));
+    case 'cone': return kernel.makeCone(length(params.radiusBottom ?? params.r1, .5, true),
+      length(params.radiusTop ?? params.r2, 0, true), length(params.height, 1));
+    case 'torus': return kernel.makeTorus(length(params.majorRadius, 1), length(params.minorRadius, .3));
+    default: throw new Error('Unsupported CAD primitive: ' + kind);
   }
-  if (kind === 'cone') {
-    return kernel.makeCone(
-      Math.max(0, Number(params.radiusBottom ?? params.r1 ?? 0.5)),
-      Math.max(0, Number(params.radiusTop ?? params.r2 ?? 0)),
-      Math.max(1e-4, Number(params.height) || 1.0)
-    );
-  }
-  if (kind === 'torus') {
-    return kernel.makeTorus(
-      Math.max(1e-4, Number(params.majorRadius) || 1.0),
-      Math.max(1e-4, Number(params.minorRadius) || 0.3)
-    );
-  }
-  return kernel.makeBox(
-    Math.max(1e-4, Number(params.width ?? params.dx) || 1.0),
-    Math.max(1e-4, Number(params.height ?? params.dy) || 1.0),
-    Math.max(1e-4, Number(params.depth ?? params.dz) || 1.0)
-  );
 }
 
 function _releaseSafe(kernel, ...handles) {
@@ -221,7 +211,7 @@ const ALLOWED_SELECTOR_KEYS = new Set([
  * SOTA Semantic Topological Selector evaluated directly on exact B-Rep curves/surfaces.
  * Returns { selectedHandles, allHandles, matchedIndices } — caller MUST release `allHandles` in finally.
  */
-function _resolveSubShapes(kernel, shape, subType, selector = 'all') {
+function _resolveSubShapes(kernel, shape, subType, selector = 'all', unitsPerMetre = 1) {
   const allHandles = kernel.getSubShapes(shape, subType);
   if (!allHandles.length) {
     return { selectedHandles: [], allHandles, matchedIndices: [] };
@@ -272,12 +262,15 @@ function _resolveSubShapes(kernel, shape, subType, selector = 'all') {
     }
 
     const bounds = selector.plane ? kernel.getBoundingBox(shape, true) : null;
+    if (bounds && unitsPerMetre !== 1) {
+      for (const key of ['xmin','xmax','ymin','ymax','zmin','zmax']) bounds[key] /= unitsPerMetre;
+    }
     const diag = bounds
       ? Math.hypot(bounds.xmax - bounds.xmin, bounds.ymax - bounds.ymin, bounds.zmax - bounds.zmin)
       : 1;
     const planeTol = Number.isFinite(selector.planeTolerance)
       ? Math.max(1e-6, Number(selector.planeTolerance))
-      : Math.max(1e-3, diag * 1e-3);
+      : Math.max(1e-6, diag * 1e-6);
     const angleDeg = Number.isFinite(selector.angleToleranceDeg) ? Number(selector.angleToleranceDeg) : 10;
     const cosTol = Math.cos((Math.max(0.01, Math.min(89.9, angleDeg)) * Math.PI) / 180);
 
@@ -313,7 +306,8 @@ function _resolveSubShapes(kernel, shape, subType, selector = 'all') {
       if (indexSet && !indexSet.has(i)) continue;
       const h = allHandles[i];
       const meta = subType === 'edge' ? _describeEdge(kernel, h, i) : _describeFace(kernel, h, i);
-      const pt = subType === 'edge' ? meta.midpoint : meta.centroid;
+      const pt = (subType === 'edge' ? meta.midpoint : meta.centroid).map(v => v / unitsPerMetre);
+      if (subType === 'edge') meta.length /= unitsPerMetre;
       const dir = subType === 'edge' ? meta.tangent : meta.normal;
 
       if (selector.plane && !_matchesPlane(pt, bounds, selector.plane, planeTol)) continue;
@@ -349,6 +343,44 @@ function _resolveSubShapes(kernel, shape, subType, selector = 'all') {
   } catch (err) {
     _releaseSafe(kernel, allHandles);
     throw err;
+  }
+}
+
+// OCCT uses absolute modelling tolerances. After a non-uniform transform,
+// even a flat face is a B-spline. Work at STEP's millimetre scale for the
+// edge builder. The public selector, mesh and serialized B-Rep stay in metres.
+function edgeMillimetres(value) {
+  if (Array.isArray(value)) return value.map(edgeMillimetres);
+  if (typeof value === 'number') return value * 1000;
+  if (value?.start != null) return { start:value.start * 1000, end:value.end * 1000 };
+  return { distance1:value.distance1 * 1000, distance2:value.distance2 * 1000 };
+}
+
+function _edgeFeature(kernel, source, type, payload) {
+  const origin = { x:0, y:0, z:0 };
+  const mm = kernel.scale(source, origin, 1000);
+  let edges, faces, result, metres;
+  try {
+    edges = _resolveSubShapes(kernel, mm, 'edge', payload.edgeSelector ?? 'all', 1000);
+    const selected = edges.selectedHandles;
+    if (!selected.length) throw new Error(type + ' edgeSelector matched 0 edges.');
+    if (type === 'cadFillet') {
+      result = kernel.fillet(mm, selected, edgeMillimetres(payload.radius));
+    } else {
+      const distance = edgeMillimetres(payload.distance);
+      if (Number.isFinite(payload.angleDeg)) {
+        if (payload.faceSelector != null) faces = _resolveSubShapes(kernel, mm, 'face', payload.faceSelector, 1000);
+        result = kernel.chamferDistAngle(mm, selected, distance, payload.angleDeg, faces?.selectedHandles);
+      } else {
+        result = kernel.chamfer(mm, selected, distance);
+      }
+    }
+    metres = kernel.scale(result, origin, 0.001);
+    const mesh = _tessellateShape(kernel, metres, { ...payload, includeBrep:true });
+    if (!mesh.valid || !mesh.triangleCount) throw new Error(type + ' produced an empty or invalid solid.');
+    return { mesh, matchedEdges:edges.matchedIndices };
+  } finally {
+    _releaseSafe(kernel, metres, result, faces?.allHandles, edges?.allHandles, mm);
   }
 }
 
@@ -458,6 +490,22 @@ self.onmessage = async (event) => {
   try {
     const kernel = await _getKernel();
 
+    if (type === 'importAssembly') {
+      const { roots, parts, transfer } = readAssembly(kernel, payload, _tessellateShape);
+      self.postMessage({ id, ok:true, roots, parts }, transfer);
+      return;
+    }
+
+    if (type === 'transformBrep') {
+      const shape = makeSolid(kernel, payload, _buildPrimitive);
+      try {
+        self.postMessage({ id, ok:true, brep:kernel.toBREP(shape) });
+      } finally {
+        kernel.release(shape);
+      }
+      return;
+    }
+
     if (type === 'importStep' || type === 'importBrep') {
       // Both exchange readers resolve source units to OCCT millimetres.
       // Internal BREP (including saved edits) is already in scene metres.
@@ -476,48 +524,22 @@ self.onmessage = async (event) => {
     }
 
     if (type === 'exportStep') {
-      const shape = payload.brep
-        ? kernel.fromBREP(payload.brep)
-        : _buildPrimitive(kernel, payload.primitive, payload.params);
-      let transformed, millimetres;
-      try {
-        if (payload.matrix) {
-          transformed = payload.affine
-            ? kernel.generalTransform(shape, payload.matrix)
-            : kernel.transform(shape, payload.matrix);
-        }
-        // Apply scene translations before unit conversion. STEP unit controls
-        // file encoding only, the kernel always consumes millimetres.
-        millimetres = kernel.scale(transformed ?? shape, { x:0, y:0, z:0 }, 1000);
-        const stepText = kernel.exportStep(millimetres, {
-          unit: payload.unit,
-          schema: payload.schema,
-        });
-        self.postMessage({ id, ok: true, stepText });
-      } finally {
-        _releaseSafe(kernel, millimetres, transformed, shape);
-      }
+      const doc = payload.tree ? payload : { ...payload, tree:{prototype:0}, prototypes:[payload] };
+      const stepText = writeAssembly(kernel, doc, _buildPrimitive);
+      self.postMessage({ id, ok: true, stepText });
       return;
     }
 
     if (type === 'cadPrimitive') {
-      let shape = _buildPrimitive(kernel, payload.primitive, payload.params);
-      let edgeHandles = [];
+      const shape = _buildPrimitive(kernel, payload.primitive, payload.params);
       try {
-        const filletRadius = Number(payload.filletRadius) || 0;
-        if (filletRadius > 0) {
-          edgeHandles = kernel.getSubShapes(shape, 'edge');
-          if (edgeHandles.length) {
-            const filleted = kernel.fillet(shape, edgeHandles, filletRadius);
-            _releaseSafe(kernel, edgeHandles, shape);
-            edgeHandles = [];
-            shape = filleted;
-          }
-        }
-        const mesh = _tessellateShape(kernel, shape, { ...payload, includeBrep: true });
+        const radius = Number(payload.filletRadius);
+        const mesh = radius > 0
+          ? _edgeFeature(kernel, shape, 'cadFillet', { ...payload, radius, edgeSelector:'all' }).mesh
+          : _tessellateShape(kernel, shape, { ...payload, includeBrep:true });
         _postTessellated(id, mesh);
       } finally {
-        _releaseSafe(kernel, edgeHandles, shape);
+        _releaseSafe(kernel, shape);
       }
       return;
     }
@@ -548,51 +570,13 @@ self.onmessage = async (event) => {
       return;
     }
 
-    if (type === 'cadFillet') {
+    if (type === 'cadFillet' || type === 'cadChamfer') {
       const shape = kernel.fromBREP(payload.brep);
-      let allEdges = [];
-      let out = null;
       try {
-        const resolved = _resolveSubShapes(kernel, shape, 'edge', payload.edgeSelector ?? 'all');
-        allEdges = resolved.allHandles;
-        if (!resolved.selectedHandles.length) {
-          throw new Error('cadFillet edgeSelector matched 0 edges.');
-        }
-        out = kernel.fillet(shape, resolved.selectedHandles, payload.radius);
-        const mesh = _tessellateShape(kernel, out, { ...payload, includeBrep: true });
-        _postTessellated(id, mesh, { matchedEdges: resolved.matchedIndices });
+        const { mesh, matchedEdges } = _edgeFeature(kernel, shape, type, payload);
+        _postTessellated(id, mesh, { matchedEdges });
       } finally {
-        _releaseSafe(kernel, out, allEdges, shape);
-      }
-      return;
-    }
-
-    if (type === 'cadChamfer') {
-      const shape = kernel.fromBREP(payload.brep);
-      let allEdges = [];
-      let allFaces = [];
-      let out = null;
-      try {
-        const resolvedEdges = _resolveSubShapes(kernel, shape, 'edge', payload.edgeSelector ?? 'all');
-        allEdges = resolvedEdges.allHandles;
-        if (!resolvedEdges.selectedHandles.length) {
-          throw new Error('cadChamfer edgeSelector matched 0 edges.');
-        }
-        if (Number.isFinite(payload.angleDeg)) {
-          let refFaces;
-          if (payload.faceSelector !== undefined && payload.faceSelector !== null) {
-            const resolvedFaces = _resolveSubShapes(kernel, shape, 'face', payload.faceSelector);
-            allFaces = resolvedFaces.allHandles;
-            refFaces = resolvedFaces.selectedHandles;
-          }
-          out = kernel.chamferDistAngle(shape, resolvedEdges.selectedHandles, payload.distance, payload.angleDeg, refFaces);
-        } else {
-          out = kernel.chamfer(shape, resolvedEdges.selectedHandles, payload.distance);
-        }
-        const mesh = _tessellateShape(kernel, out, { ...payload, includeBrep: true });
-        _postTessellated(id, mesh, { matchedEdges: resolvedEdges.matchedIndices });
-      } finally {
-        _releaseSafe(kernel, out, allFaces, allEdges, shape);
+        _releaseSafe(kernel, shape);
       }
       return;
     }

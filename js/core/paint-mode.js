@@ -201,9 +201,11 @@ export function splatBrushTrianglesInLocalSphere({
   smearRgba = null,
   dirtyTiles = null,
   bleedPx = 1.5,
+  texture = null,
 }) {
   const pos = geometry?.attributes?.position;
-  const uv = geometry?.attributes?.uv;
+  const uv = geometry?.attributes?.[texture?.channel ? 'uv' + texture.channel : 'uv'];
+  if (texture?.matrixAutoUpdate) texture.updateMatrix();
   if (!pos || !uv || !layer) return 0;
 
   const W = layer.width;
@@ -265,6 +267,21 @@ export function splatBrushTrianglesInLocalSphere({
   const pixelWeights = new Map(); // linIdx -> weight
   const bleedSq = bleedPx * bleedPx;
 
+  // Interpolate in the continuous transformed UV domain. Wrapping each
+  // vertex first would send strokes across a texture seam the wrong way.
+  const points = [new THREE.Vector2(), new THREE.Vector2(), new THREE.Vector2()];
+  const project = (out, i) => {
+    out.fromBufferAttribute(uv, i);
+    if (texture) out.applyMatrix3(texture.matrix);
+    if (texture?.flipY === false) out.y = 1 - out.y;
+    return out;
+  };
+  const wrap = (i, n, mode) => {
+    if (mode === THREE.ClampToEdgeWrapping) return Math.min(n - 1, Math.max(0, i));
+    const pixel = ((i % n) + n) % n;
+    return mode === THREE.MirroredRepeatWrapping && (Math.floor(i / n) & 1) ? n - 1 - pixel : pixel;
+  };
+
   for (let ci = 0; ci < candidates.length; ci++) {
     const t = candidates[ci];
     const ia = idx ? idx[t * 3] : t * 3;
@@ -275,9 +292,9 @@ export function splatBrushTrianglesInLocalSphere({
     const bx = pos.getX(ib), by = pos.getY(ib), bz = pos.getZ(ib);
     const cx = pos.getX(ic), cy = pos.getY(ic), cz = pos.getZ(ic);
 
-    const u0 = uv.getX(ia), v0 = uv.getY(ia);
-    const u1 = uv.getX(ib), v1 = uv.getY(ib);
-    const u2 = uv.getX(ic), v2 = uv.getY(ic);
+    const { x: u0, y: v0 } = project(points[0], ia);
+    const { x: u1, y: v1 } = project(points[1], ib);
+    const { x: u2, y: v2 } = project(points[2], ic);
 
     const du1 = u1 - u0, dv1 = v1 - v0;
     const du2 = u2 - u0, dv2 = v2 - v0;
@@ -285,7 +302,7 @@ export function splatBrushTrianglesInLocalSphere({
     if (Math.abs(det) < 1e-10) continue;
     const invDet = 1.0 / det;
 
-    // Triangle pixel coordinates (note flipY=true: y = (1 - v) * H)
+    // V has already been adjusted for the source texture orientation.
     const p0x = u0 * W, p0y = (1.0 - v0) * H;
     const p1x = u1 * W, p1y = (1.0 - v1) * H;
     const p2x = u2 * W, p2y = (1.0 - v2) * H;
@@ -295,11 +312,13 @@ export function splatBrushTrianglesInLocalSphere({
     const minPy = Math.floor(Math.min(p0y, p1y, p2y) - bleedPx);
     const maxPy = Math.ceil(Math.max(p0y, p1y, p2y) + bleedPx);
 
+    if (!Number.isSafeInteger(minPx) || !Number.isSafeInteger(minPy) ||
+        !Number.isSafeInteger(maxPx) || !Number.isSafeInteger(maxPy)) continue;
     for (let gy = minPy; gy <= maxPy; gy++) {
-      const py = ((gy % H) + H) % H;
+      const py = wrap(gy, H, texture?.wrapT);
       const v = 1.0 - (gy + 0.5) / H;
       for (let gx = minPx; gx <= maxPx; gx++) {
-        const px = ((gx % W) + W) % W;
+        const px = wrap(gx, W, texture?.wrapS);
         const u = (gx + 0.5) / W;
 
         const ru = u - u0;
@@ -413,8 +432,8 @@ export function paintLayer2DAtUV({
   const W = layer.width;
   const H = layer.height;
   const data = layer.data;
-  const uW = u - Math.floor(u);
-  const vW = v - Math.floor(v);
+  const uW = u === 1 ? 1 : u - Math.floor(u);
+  const vW = v === 1 ? 1 : v - Math.floor(v);
   const cx = uW * W;
   const cy = (1.0 - vW) * H;
   const r = Math.max(1, radiusPx);
@@ -587,8 +606,8 @@ export class PaintModeManager {
         const projected = smartUVProjectGeometry(mesh.geometry);
         applyUVGeometryUpdate(mesh, projected);
       }
-      const w = options.width || 1024;
-      const h = options.height || 1024;
+      const w = options.width;
+      const h = options.height;
       this.ensureMaterialAndSlot(mesh, this.activeSlot, w, h);
       if (this.brush === 'mix' || this.brush === 'add' || this.brush === 'subtract' || this.brush === 'blur') {
         this.brush = 'draw';
@@ -654,7 +673,7 @@ export class PaintModeManager {
     this._notifyRender();
   }
 
-  ensureMaterialAndSlot(mesh = this.targetMesh, slotKey = this.activeSlot, width = 1024, height = 1024) {
+  ensureMaterialAndSlot(mesh = this.targetMesh, slotKey = this.activeSlot, width, height) {
     if (!mesh) return null;
     if (!mesh.material || Array.isArray(mesh.material) && !mesh.material[0]) {
       mesh.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.5, metalness: 0.0 });
@@ -664,7 +683,11 @@ export class PaintModeManager {
       dataBlockRegistry: this.dataBlockRegistry,
       blobStore: this.blobStore,
     });
-    const slot = stack.ensureSlot(slotKey, width, height);
+    const source = mat[PAINT_SLOTS[slotKey]?.mapKey]?.image;
+    if (!stack.getSlot(slotKey) && ((width ?? source?.width) > 4096 || (height ?? source?.height) > 4096)) {
+      throw new Error('Paint supports up to 4096 px. Resize a copy of this texture before painting.');
+    }
+    const slot = stack.ensureSlot(slotKey, width ?? source?.width, height ?? source?.height);
     return { mat, stack, slot };
   }
 
@@ -912,7 +935,13 @@ export class PaintModeManager {
     if (!this._strokeDirtyTiles) this._beginTextureStroke();
 
     if (this.brush === 'smear' && !this._smearRgba && uvSample) {
-      this._smearRgba = this.sampleRgbaAtUV(layer, uvSample.x, uvSample.y);
+      const tex = info.slot.texture;
+      if (tex.matrixAutoUpdate) tex.updateMatrix();
+      const point = tex.transformUv(new THREE.Vector2(uvSample.x, uvSample.y));
+      const x = Math.min(layer.width - 1, Math.floor(point.x * layer.width));
+      const y = Math.min(layer.height - 1, Math.floor(point.y * layer.height));
+      const off = 4 * (y * layer.width + x);
+      this._smearRgba = Array.from(layer.data.subarray(off, off + 4));
     }
 
     const rgba = hexToRgba255(this.colorHex);
@@ -921,6 +950,7 @@ export class PaintModeManager {
     for (const pt of pts) {
       totalTouched += splatBrushTrianglesInLocalSphere({
         geometry: mesh.geometry,
+        texture: info.slot.texture,
         layer,
         localCenter: pt,
         localRadius: Math.max(1e-4, this.radius),
@@ -949,6 +979,9 @@ export class PaintModeManager {
     const layer = info?.stack?.getActiveLayer(slotKey);
     if (!layer) return 0;
 
+    // The layer brush expects V=1 at the top. glTF maps start at V=0.
+    // Convert once for both the dab and smear sampling, without changing UVs.
+    if (info.slot.texture.flipY === false) v = 1 - v;
     const beginNew = options.beginStroke || !this._strokeDirtyTiles;
     if (beginNew) {
       this._strokeDirtyTiles = new Map();
@@ -984,8 +1017,8 @@ export class PaintModeManager {
 
   sampleRgbaAtUV(layer, u, v) {
     if (!layer) return [255, 255, 255, 255];
-    const uW = u - Math.floor(u);
-    const vW = v - Math.floor(v);
+    const uW = u === 1 ? 1 : u - Math.floor(u);
+    const vW = v === 1 ? 1 : v - Math.floor(v);
     const px = Math.max(0, Math.min(layer.width - 1, Math.floor(uW * layer.width)));
     const py = Math.max(0, Math.min(layer.height - 1, Math.floor((1 - vW) * layer.height)));
     const i4 = (py * layer.width + px) * 4;
@@ -1078,7 +1111,8 @@ export class PaintModeManager {
       this.applyVertexBrushAtLocalPoint(localPt);
     } else {
       this._beginTextureStroke();
-      this.applyTextureBrushAtLocalPoint(localPt, hit.uv || null);
+      const channel = this.ensureMaterialAndSlot()?.slot?.texture?.channel;
+      this.applyTextureBrushAtLocalPoint(localPt, hit[channel ? 'uv' + channel : 'uv']);
     }
   }
 
@@ -1093,7 +1127,8 @@ export class PaintModeManager {
     if (this.mode === 'vertex-paint') {
       this.applyVertexBrushAtLocalPoint(localPt);
     } else {
-      this.applyTextureBrushAtLocalPoint(localPt, hit.uv || null);
+      const channel = this.ensureMaterialAndSlot()?.slot?.texture?.channel;
+      this.applyTextureBrushAtLocalPoint(localPt, hit[channel ? 'uv' + channel : 'uv']);
     }
   }
 

@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import * as tracing from '../js/render/pathtrace-scene.js';
+import { packSceneForRust } from '../js/render/scene-abi-adapter.js';
 import { StaticGeometryGenerator, MeshBVH, SAH } from '../vendor/three-mesh-bvh/index.module.js';
 
 const failures = [];
@@ -1562,6 +1563,108 @@ test('dispose releases all owned geometries, scalar/array materials, maps and en
   assert.deepEqual(source.children, [a, b]);
 });
 
+const native = { preserveInstancing:true, bakeShaderGraphs:false };
+function packNative(result, maxTriangles) {
+  result.prepareGeometry();
+  return packSceneForRust({scene:result.scene, camera:new THREE.PerspectiveCamera(),
+    width:16, height:16, supportTlas:true, maxTriangles});
+}
+
+test('regular shared meshes fit the BLAS budget and retain transforms and material overrides', () => {
+  const g = geometry(2);
+  const a = mesh(new THREE.MeshStandardMaterial({color:'red'}), g);
+  const b = mesh(new THREE.MeshStandardMaterial({color:'green'}), g);
+  b.position.x = 7;
+  const scene = sceneWith(a, b);
+  const snap = snapshot({scene, ...native, maxTriangles:2});
+  assert.equal(snap.triangleCount, 2);
+  const {tlas} = packNative(snap, 2);
+  assert.deepEqual([tlas.uniqueTriCount, tlas.effectiveTriCount, tlas.instanceCount], [2,4,2]);
+  assert.equal(tlas.instanceMatrices[16+12], 7);
+  assert.notEqual(tlas.instanceMatOverrides[0], tlas.instanceMatOverrides[1]);
+  assert.equal(meshes(snap.scene)[0].geometry, meshes(snap.scene)[1].geometry);
+  assert.equal(meshes(snap.scene)[0].geometry.attributes.color, undefined);
+  assert.throws(() => tracing.buildTracingScene({scene, maxTriangles:2}), /triangles/);
+});
+
+test('native budget counts distinct surfaces, flat shading, lights and deforming meshes separately', () => {
+  for (const mode of ['clone', 'flat', 'emission', 'morph', 'tiny morph']) {
+    const g = geometry();
+    if (mode.endsWith('morph')) g.morphAttributes.position = [g.attributes.position.clone().setX(0, 1e6)];
+    const a = mesh(new THREE.MeshStandardMaterial(), g);
+    const b = mesh(new THREE.MeshStandardMaterial(), mode === 'clone' ? g.clone() : g);
+    if (mode === 'flat') b.material.flatShading = true;
+    if (mode === 'emission') b.material.emissive.setHex(0xffffff);
+    if (mode.endsWith('morph')) b.morphTargetInfluences[0] = mode === 'morph' ? 1 : 1e-7;
+    const scene = sceneWith(a,b);
+    assert.throws(() => tracing.buildTracingScene({scene, ...native, maxTriangles:1}), /triangles/, mode);
+  }
+});
+
+test('shared material groups stay shared with a clipped draw range and hidden group', () => {
+  const g = geometry(5);
+  g.addGroup(0, 6, 0); g.addGroup(6, 3, 1); g.addGroup(9, 6, 2);
+  g.setDrawRange(3, 9);
+  const mats = [0,1,2].map(() => new THREE.MeshStandardMaterial());
+  mats[1].visible = false;
+  const snap = snapshot({scene:sceneWith(mesh(mats,g),mesh(mats,g)), ...native, maxTriangles:2});
+  const {tlas} = packNative(snap, 2);
+  assert.deepEqual([snap.meshCount, snap.triangleCount, tlas.uniqueTriCount, tlas.effectiveTriCount], [2,2,2,4]);
+});
+
+test('collapsed faces can free space without dropping a thin face or mutating the source', () => {
+  const g = geometry(3, false);
+  const p = g.attributes.position;
+  p.setXYZ(0, 1, 0, 0);
+  p.setY(5, 1e-10);
+  g.setIndex([0,1,2,3,4,5,6,7,8]);
+  g.addGroup(0,6,0); g.addGroup(6,3,1);
+  const mats = [new THREE.MeshStandardMaterial(),new THREE.MeshStandardMaterial()];
+  const scene = sceneWith(mesh(mats,g),mesh(mats,g));
+  const snap = snapshot({scene, ...native, maxTriangles:2});
+  const {tlas} = packNative(snap, 2);
+  const copy = meshes(snap.scene)[0].geometry;
+  assert.deepEqual([...copy.index.array], [3,4,5,6,7,8]);
+  assert.deepEqual(copy.groups.map(x=>[x.start,x.count,x.materialIndex]), [[0,3,0],[3,3,1]]);
+  assert.deepEqual([tlas.uniqueTriCount, tlas.effectiveTriCount], [2,4]);
+  assert.deepEqual([...g.index.array], [0,1,2,3,4,5,6,7,8]);
+  assert.equal(g.groups[1].start, 6);
+  assert.throws(() => tracing.buildTracingScene({scene, ...native, maxTriangles:1}), /triangles/);
+});
+
+test('compaction remaps a non-indexed draw range and never discards an active morph', () => {
+  const g = geometry(4, false);
+  const pos = g.attributes.position;
+  pos.setXYZ(0, 1,0,0);
+  pos.setXYZ(6, 1,0,0);
+  g.setDrawRange(3,6);
+  const obj = mesh(new THREE.MeshStandardMaterial(),g);
+  const scene = sceneWith(obj);
+  const snap = snapshot({scene,...native,maxTriangles:1});
+  const copy = onlyMesh(snap).geometry;
+  assert.deepEqual(copy.drawRange,{start:0,count:3});
+  assert.deepEqual([...copy.index.array],[3,4,5,9,10,11]);
+  assert.deepEqual(g.drawRange,{start:3,count:6});
+  assert.equal(g.index, null);
+  assert.equal(packNative(snap,1).triCount,1);
+  g.morphAttributes.position = [geometry(4,false).attributes.position];
+  obj.updateMorphTargets();
+  obj.morphTargetInfluences[0] = 1;
+  assert.throws(() => tracing.buildTracingScene({scene,...native,maxTriangles:1}), /triangles/);
+});
+
+test('a genuine overflow rejects before cloning or baking, a hidden mesh consumes no slots', () => {
+  const g = geometry(3);
+  g.clone = () => { throw Error('cloned before checking budget'); };
+  const obj = mesh(new THREE.MeshStandardMaterial(),g);
+  const scene = sceneWith(obj);
+  assert.throws(() => tracing.buildTracingScene({scene,...native,maxTriangles:2}), /3 unique triangles.*2/);
+  obj.visible=false;
+  const snap=snapshot({scene,...native,maxTriangles:2});
+  assert.equal(snap.meshCount,0);
+  assert.equal(snap.triangleCount,0);
+});
+
 test('budget failure never disposes source geometry, material, texture or environment', () => {
   const texture = new THREE.Texture({ width: 1, height: 1 });
   const material = new THREE.MeshStandardMaterial({ map: texture });
@@ -1972,6 +2075,18 @@ test('groups without a matching material are skipped like the viewport renderer'
     assert.equal(g.index.count, 6);
   });
   assert.equal(cube.material.length, 1);
+});
+
+test('native preflight and packing skip absent material slots just like the viewport', () => {
+  const material = new THREE.MeshStandardMaterial();
+  const empty = mesh([material], geometry());
+  const zero = mesh(material, geometry());
+  zero.geometry.setDrawRange(0, 0);
+  const cube = mesh([material], new THREE.BoxGeometry());
+  const result = snapshot({ scene: sceneWith(empty, zero, cube), ...native, maxTriangles: 2 });
+  assert.equal(result.meshCount, 1);
+  assert.equal(result.triangleCount, 2);
+  assert.equal(packNative(result, 2).triCount, 2);
 });
 
 test('preparation is repeatable for shared geometry and never disposes source resources', () => {

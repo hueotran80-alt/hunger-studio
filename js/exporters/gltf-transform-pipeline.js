@@ -6,7 +6,7 @@
  */
 import { assertExportActive, runExportStage } from './export-lifecycle.js';
 import { WebIO } from '@gltf-transform/core';
-import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
+import { ALL_EXTENSIONS, EXTMeshoptCompression } from '@gltf-transform/extensions';
 import { dedup, prune, quantize, meshopt, simplify } from '@gltf-transform/functions';
 import { MeshoptEncoder } from 'meshoptimizer/encoder';
 import { MeshoptDecoder } from 'meshoptimizer/decoder';
@@ -54,9 +54,9 @@ export async function createGlbWebIO(options = {}) {
  */
 export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
   const {
-    dedup: doDedup = true,
-    prune: doPrune = true,
     quantize: doQuantize = true,
+    dedup: doDedup = doQuantize,
+    prune: doPrune = doQuantize,
     meshopt: doMeshopt = true,
     meshoptLevel = 'medium',
     simplifyRatio = null,
@@ -96,7 +96,12 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
     transforms.push(quantize());
   }
 
-  if (doMeshopt) {
+  if (doMeshopt && !doQuantize) {
+    // The meshopt() convenience transform always reorders and quantizes.
+    // Register the codec only, leaving FLOAT accessors and the graph intact.
+    doc.createExtension(EXTMeshoptCompression).setRequired(true)
+      .setEncoderOptions({ method: EXTMeshoptCompression.EncoderMethod.QUANTIZE });
+  } else if (doMeshopt) {
     transforms.push(meshopt({
       encoder: MeshoptEncoder,
       level: meshoptLevel === 'high' ? 'high' : 'medium',
@@ -109,6 +114,21 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
     await runExportStage(options, () => doc.transform(...transforms.flatMap(fn => [fn, checkpoint])));
   }
 
+  let quantizedMeshes = 0;
+  const normal = new Set(), uv = new Set();
+  for (const mesh of doc.getRoot().listMeshes()) {
+    let compressed = false;
+    for (const primitive of mesh.listPrimitives()) {
+      for (const name of primitive.listSemantics()) {
+        const a = primitive.getAttribute(name);
+        if (a.getComponentType() === 5126) continue;
+        if (name === 'POSITION') compressed = true;
+        if (name === 'NORMAL') normal.add(a);
+        if (name.startsWith('TEXCOORD_')) uv.add(a);
+      }
+    }
+    if (compressed) quantizedMeshes++;
+  }
   const outBytes = await runExportStage(options, () => io.writeBinary(doc));
   assertExportActive(options);
   const buffer = outBytes.buffer.slice(outBytes.byteOffset, outBytes.byteOffset + outBytes.byteLength);
@@ -124,6 +144,7 @@ export async function optimizeGlbWithTransform(arrayBuffer, options = {}) {
       compressedBytes,
       savingsPct,
       extensionsUsed,
+      quantizedMeshes, quantizedNormals: normal.size, quantizedUvs: uv.size,
     },
   };
 }

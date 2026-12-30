@@ -1,0 +1,70 @@
+import { LoopOnce } from 'three';
+import { clipTrackBinds, firstPlayableClip } from '../animation/clip-selection.js';
+
+// Three serializes a library of clips. The selected clip and playback mode
+// belong to each instance, including instances sharing the same library.
+export function writeClipSelections(graph, timeline) {
+  const clips = timeline?.clips;
+  const known = new Set(graph.animations?.map(c => c.uuid));
+  const rest = new Map();
+  for (const entry of clips?.values() || []) {
+    for (const [id, transform] of entry.rest || []) rest.set(id, transform);
+  }
+  function visit(def) {
+    const transform = rest.get(def.uuid);
+    if (transform?.node.matrixAutoUpdate) {
+      // ObjectLoader accepts either matrix or TRS. Decomposing a sampled
+      // float quaternion matrix introduces scale drift at each reopen.
+      delete def.matrix;
+      for (const k of ['position', 'quaternion', 'scale']) {
+        def[k] = transform.fields[k]?.slice() || transform.node[k].toArray();
+      }
+    }
+    const entry = clips?.get(def.uuid);
+    const clip = entry?.sourceClip || entry?.clip;
+    if (clip) {
+      // A baked rig clip can have a mixer but no object.animations entry.
+      if (!known.has(clip.uuid)) {
+        (graph.animations ??= []).push(clip.toJSON());
+        known.add(clip.uuid);
+      }
+      if (!def.animations?.includes(clip.uuid)) (def.animations ??= []).push(clip.uuid);
+      def.studioClip = { uuid: clip.uuid, loop: entry.action.loop !== LoopOnce };
+    } else if (def.animations?.length) {
+      def.studioClip = null; // explicitly detached, unlike a legacy project
+    }
+    def.children?.forEach(visit);
+  }
+  graph.object.children?.forEach(visit);
+}
+
+// Resolve before publishing the replacement scene. A missing explicit choice
+// is data loss. Old WBS files have no choice and follow the import default.
+export function prepareProjectClips(root, graph, sourceVersion) {
+  const selections = new Map();
+  function collect(def) {
+    if (def.studioClip !== undefined) selections.set(def.uuid, def.studioClip);
+    def.children?.forEach(collect);
+  }
+  graph.object.children?.forEach(collect);
+  const bindings = [];
+  root.traverse(node => {
+    if (node === root) return;
+    const selection = selections.get(node.uuid);
+    if (selection === null) return;
+    if (selection === undefined) {
+      if (!node.animations.length) return;
+      if (sourceVersion === 6) throw new Error('Missing active animation clip selection.');
+      const first = firstPlayableClip(node);
+      if (first) bindings.push({ node, clip: first, loop: true, usedDefault: node.animations.length > 1 });
+      return;
+    }
+    const clip = node.animations.find(c => c?.uuid === selection.uuid);
+    if (typeof selection.uuid !== 'string' || typeof selection.loop !== 'boolean' ||
+        !clip?.tracks.some(track => clipTrackBinds(node, track))) {
+      throw new Error('Missing or invalid active animation clip.');
+    }
+    bindings.push({ node, clip, loop: selection.loop });
+  });
+  return bindings;
+}

@@ -45,7 +45,7 @@ function addUniqueString(arr, value) {
  * @param {ArrayBuffer|ArrayBufferView} arrayBuffer
  * @returns {{ json: Object, binBytes: Uint8Array }}
  */
-export function parseGlb(arrayBuffer) {
+export function parseGlb(arrayBuffer, { copyBin = true } = {}) {
   const bytes = toUint8Array(arrayBuffer);
   if (bytes.byteLength < 20) {
     throw new Error(`Invalid GLB: buffer too small (${bytes.byteLength} bytes).`);
@@ -86,7 +86,8 @@ export function parseGlb(arrayBuffer) {
       throw new Error('Invalid GLB: chunk exceeds declared GLB length.');
     }
     if (chunkType === CHUNK_BIN) {
-      binBytes = new Uint8Array(bytes.slice(offset + 8, offset + 8 + chunkLen));
+      const body = bytes.subarray(offset + 8, offset + 8 + chunkLen);
+      binBytes = copyBin ? new Uint8Array(body) : body;
       break;
     }
     offset += 8 + chunkLen;
@@ -321,8 +322,8 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
     meshoptLevel = 'medium',
     simplifyRatio = null,
     simplifyError = 0.001,
-    dedup = true,
-    prune = true,
+    dedup = false,
+    prune = false,
     webp = false,
     webpQuality = 0.85,
     lossyDataMaps = false,
@@ -368,11 +369,11 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
         rawBytes,
         compressedBytes,
         savingsPct,
-        quantizedMeshes: 0,
-        quantizedNormals: 0,
-        quantizedUvs: 0,
+        quantizedMeshes: txStats.quantizedMeshes,
+        quantizedNormals: txStats.quantizedNormals,
+        quantizedUvs: txStats.quantizedUvs,
         webpImages: encodedWebpCount,
-        meshoptCompressed: true,
+        meshoptCompressed: txStats.extensionsUsed.includes('EXT_meshopt_compression'),
         extensionsUsed: txStats.extensionsUsed || [],
       },
     };
@@ -481,9 +482,17 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
       return newIdx;
     };
 
+    // Dequantization must come AFTER each instance transform. Applying a
+    // scale to the parent also scales every translation in the batch.
+    const instanced = new Set();
     const referencedMeshes = new Set();
     for (const node of gltf.nodes) {
       if (typeof node?.mesh === 'number') {
+        const batch = node.extensions?.EXT_mesh_gpu_instancing;
+        if (batch) {
+          instanced.add(node.mesh);
+          for (const index of Object.values(batch.attributes)) accessorExternalRefs.add(index);
+        }
         referencedMeshes.add(node.mesh);
       }
     }
@@ -491,6 +500,7 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
     const meshTransformMap = new Map();
 
     for (const meshIdx of referencedMeshes) {
+      if (instanced.has(meshIdx)) continue;
       const mesh = gltf.meshes[meshIdx];
       if (!mesh || !Array.isArray(mesh.primitives) || mesh.primitives.length === 0) continue;
 
@@ -506,6 +516,8 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
           break;
         }
         if (
+          prim.extensions?.KHR_draco_mesh_compression ||
+          gltf.materials?.[prim.material]?.extensions?.KHR_materials_volume ||
           attrs.JOINTS_0 !== undefined ||
           attrs.JOINTS_1 !== undefined ||
           attrs.WEIGHTS_0 !== undefined ||
@@ -553,11 +565,12 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
       if (!eligible || !Number.isFinite(minX) || !Number.isFinite(maxX)) continue;
 
       const c = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2];
-      const s = [
-        Math.max((maxX - minX) / 2, 1e-6),
-        Math.max((maxY - minY) / 2, 1e-6),
-        Math.max((maxZ - minZ) / 2, 1e-6),
-      ];
+      // A single scale leaves the normal/tangent frame invariant. Keep
+      // extremely thin parts as floats if a feature spans < 2 integer steps.
+      const span = [maxX - minX, maxY - minY, maxZ - minZ];
+      const radius = Math.max(...span) / 2;
+      if (!Number.isFinite(radius) || radius <= 0 || span.some(v => v > 0 && v * 32767 < 2 * radius)) continue;
+      const s = [radius, radius, radius];
 
       const remappedPos = new Map();
       const remappedNorm = new Map();
@@ -763,26 +776,27 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
     const textures = Array.isArray(gltf.textures) ? gltf.textures : [];
 
     const dataMapImages = new Set();
-    const markDataTex = (texInfo) => {
-      const texIdx = texInfo?.index;
-      if (typeof texIdx !== 'number') return;
-      const tex = textures[texIdx];
-      const imgIdx = tex?.extensions?.EXT_texture_webp?.source ?? tex?.source;
-      if (typeof imgIdx === 'number') dataMapImages.add(imgIdx);
+    // Account for every reference, including maps shared by unrelated
+    // material extensions. Unknown semantics stay lossless by default.
+    const markSlots = (value, alpha) => {
+      for (const [key, child] of Object.entries(value)) {
+        if (!child || typeof child !== 'object') continue;
+        if (Number.isInteger(child.index)) {
+          if (key === 'emissiveTexture' || (key === 'baseColorTexture' && !alpha)) continue;
+          const source = textures[child.index]?.source;
+          if (source != null) dataMapImages.add(source);
+        } else if (key !== 'extras') markSlots(child, alpha);
+      }
     };
-
-    for (const mat of gltf.materials || []) {
-      markDataTex(mat?.normalTexture);
-      markDataTex(mat?.occlusionTexture);
-      markDataTex(mat?.pbrMetallicRoughness?.metallicRoughnessTexture);
-      markDataTex(mat?.extensions?.KHR_materials_clearcoat?.clearcoatNormalTexture);
-      markDataTex(mat?.extensions?.KHR_materials_volume?.thicknessTexture);
-      markDataTex(mat?.extensions?.KHR_materials_sheen?.sheenRoughnessTexture);
+    for (const mat of gltf.materials || []) markSlots(mat, mat.alphaMode && mat.alphaMode !== 'OPAQUE');
+    const sourceImages = new Set(textures.map(t => t.source));
+    for (const t of textures) {
+      if (t.extensions?.EXT_texture_webp || t.extensions?.KHR_texture_basisu) sourceImages.delete(t.source);
     }
 
     for (let imgIdx = 0; imgIdx < gltf.images.length; imgIdx++) {
       const img = gltf.images[imgIdx];
-      if (!img || typeof img.bufferView !== 'number') continue;
+      if (!sourceImages.has(imgIdx) || !img || typeof img.bufferView !== 'number') continue;
       if (img.mimeType !== 'image/png' && img.mimeType !== 'image/jpeg') continue;
       if (dataMapImages.has(imgIdx) && !lossyDataMaps) continue;
 
@@ -796,9 +810,9 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
         img.bufferView = allocBufferView(webpU8);
         img.mimeType = 'image/webp';
         for (const tex of textures) {
-          const src = tex?.source ?? tex?.extensions?.EXT_texture_webp?.source;
-          if (src === imgIdx) {
-            tex.source = imgIdx;
+          if (tex.source === imgIdx) {
+            // There is no PNG/JPEG fallback. The core source must be absent.
+            delete tex.source;
             tex.extensions = { ...(tex.extensions || {}), EXT_texture_webp: { source: imgIdx } };
           }
         }
@@ -809,6 +823,7 @@ export async function compressGlbBuffer(arrayBuffer, options = {}) {
     if (webpImages > 0) {
       if (!Array.isArray(gltf.extensionsUsed)) gltf.extensionsUsed = [];
       addUniqueString(gltf.extensionsUsed, 'EXT_texture_webp');
+      addUniqueString(gltf.extensionsRequired ??= [], 'EXT_texture_webp');
     }
   }
 

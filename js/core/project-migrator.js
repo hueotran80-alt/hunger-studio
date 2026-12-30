@@ -3,13 +3,13 @@
  * File: js/core/project-migrator.js
  *
  * Pure DOM-free module responsible for:
- *  - Detecting project schema versions (v1..v5+)
- *  - Migrating legacy projects cleanly to CURRENT_PROJECT_SCHEMA (v5)
+ *  - Detecting project schema versions (v1..v6+)
+ *  - Migrating legacy projects cleanly to CURRENT_PROJECT_SCHEMA (v6)
  *  - Dehydrating heavy binary buffers & embedded images into content-addressed blobs
  *    for OPFS/IndexedDB autosave and `.wbs` ZIP project packages, and hydrating them back.
  */
 
-export const CURRENT_PROJECT_SCHEMA = 5;
+export const CURRENT_PROJECT_SCHEMA = 6;
 export const PROJECT_FORMAT_ID = 'web-blender-studio-project';
 
 function clonePlain(value) {
@@ -130,7 +130,7 @@ export function detectProjectSchemaVersion(raw) {
 }
 
 /**
- * Migrates any v1..v5 project JSON to CURRENT_PROJECT_SCHEMA (v5).
+ * Migrates any v1..v6 project JSON to CURRENT_PROJECT_SCHEMA (v6).
  * Preserves legacy `sceneGraph`-absent flat v2 objects and keeps camera fields
  * untouched so `_restoreViewportCamera` can validate/reject invalid camera values.
  *
@@ -226,8 +226,11 @@ export function migrateProjectData(raw) {
         collections: data.dataBlocks.collections || {},
       };
     }
-    ver = 5;
   }
+
+  // v5 -> v6: a packed colour cannot recover HDR, and a clip library does
+  // not say which clip was active. Resolve these only after loading resources
+  // and binding tracks, using sourceVersion to distinguish old and corrupt files.
 
   if (!data.meta || typeof data.meta !== 'object') data.meta = {};
   data.meta.format = PROJECT_FORMAT_ID;
@@ -302,6 +305,13 @@ export async function dehydrateProjectBlobs(projectData, putBlobFn, options = {}
     return ref;
   };
 
+  const env = manifest.environment?.studio;
+  if (env?.hdr?.__blobRef) refs.add(env.hdr.__blobRef);
+  else if (env?.hdr?.b64) {
+    const { b64, format } = env.hdr;
+    env.hdr = { format, __blobRef: await storeBytes(base64ToBytes(b64), { kind: 'environment' }) };
+  }
+
   const maybeDehydrateNumeric = async (val, kind = 'f32') => {
     // Sparse fields are already packed. Externalizing only .data silently
     // drops the coordinates in .idx and the original length in .count.
@@ -372,6 +382,14 @@ export async function dehydrateProjectBlobs(projectData, putBlobFn, options = {}
       }
       const parsed = parseDataUrl(img.url);
       if (parsed && parsed.bytes.byteLength >= minBytes) {
+        // Keep imported image bytes and manual WBS packages unchanged.
+        // The autosave capture supplies IDs of freshly encoded canvases only.
+        if (parsed.mime === 'image/png' && options.canvasIds?.has(img.uuid)) {
+          try {
+            const { compactCanvasPng } = await import('./draft-png.js');
+            parsed.bytes = await compactCanvasPng(parsed.bytes);
+          } catch { /* The unmodified PNG still works if the lazy chunk is unavailable. */ }
+        }
         const ref = await storeBytes(parsed.bytes, { mime: parsed.mime, kind: 'image' });
         img.url = {
           __blobRef: ref,
@@ -473,6 +491,12 @@ export async function hydrateProjectBlobs(projectData, getBlobFn, options = {}) 
     hydratedCount += 1;
     return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   };
+
+  const env = data.environment?.studio;
+  if (env?.hdr?.__blobRef) {
+    const bytes = await loadRef(env.hdr.__blobRef, 'environment.studio.hdr');
+    if (bytes) env.hdr = { format: env.hdr.format, b64: bytesToBase64(bytes) };
+  }
 
   const hydrateNumeric = async (val, path, forModifierSource = false) => {
     if (!val || typeof val !== 'object' || !val.__blobRef) return val;

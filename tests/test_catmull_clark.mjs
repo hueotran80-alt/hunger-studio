@@ -12,7 +12,8 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { subdivideCatmullClark } from '../js/core/geometry/catmull-clark.js';
-import { SubdivisionModifier, applyModifier, recomputeModifiers, getModifierStack } from '../js/core/modifiers.js';
+import { applyModifier, getModifierStack } from '../js/core/modifiers.js';
+import { initOpenSubdiv, isOpenSubdivReady } from '../js/core/geometry/opensubdiv-adapter.js';
 
 const failures = [];
 async function test(name, fn) {
@@ -113,14 +114,39 @@ await test('Catmull-Clark: Crease = 1.0 giữ mép cạnh sắc không bị bo t
 // ---------------------------------------------------------------------------
 // 5. MODIFIER STACK INTEGRATION
 // ---------------------------------------------------------------------------
-await test('Catmull-Clark: Tích hợp Modifier Stack trong modifiers.js', async () => {
+function checkBoxModifier() {
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
   const mod = applyModifier(mesh, 'subdivide', { subdivisions: 2 });
 
   assert.ok(mod && (mod.type === 'subdivide' || mod.type === 'subdivision'));
   const stack = getModifierStack(mesh);
   assert.equal(stack.length, 1);
-  assert.equal(mesh.geometry.attributes.position.count, 216 * 4);
+  // The modifier rebuilds six quads, unlike the raw triangle API above.
+  // Two levels yield a 4 x 4 grid on each face. Count triangle corners
+  // regardless of index sharing, and check the welded surface separately.
+  const g = mesh.geometry, pos = g.attributes.position;
+  const corners = (g.index ?? pos).count;
+  assert.equal(corners, 6 * 4 * 4 * 2 * 3);
+  assert.equal(g.attributes.uv.count, pos.count);
+  assert.deepEqual(g.groups.map(group => [group.materialIndex,group.count]),
+    Array.from({length:6},(_,i)=>[i, 4 * 4 * 2 * 3]));
+  const points = new Set();
+  for (let i=0; i<corners; i++) {
+    const index = g.index ? g.index.getX(i) : i;
+    const xyz = [pos.getX(index),pos.getY(index),pos.getZ(index)];
+    assert.ok(xyz.every(Number.isFinite));
+    points.add(xyz.map(x=>Math.round(x*1e5)).join('/'));
+  }
+  assert.equal(points.size, 5**3 - 3**3, 'only the surface of the 5 x 5 x 5 lattice');
+  mesh.userData.baseGeometry?.dispose(); g.dispose(); mesh.material.dispose();
+}
+
+await test('Catmull-Clark: modifier uses the same quad cage in JS and OpenSubdiv', async () => {
+  assert.equal(isOpenSubdivReady(), false);
+  checkBoxModifier();
+  await initOpenSubdiv();
+  assert.equal(isOpenSubdivReady(), true);
+  checkBoxModifier();
 });
 
 if (failures.length > 0) {

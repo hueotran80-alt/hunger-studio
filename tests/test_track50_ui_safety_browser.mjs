@@ -13,6 +13,18 @@ const dist = process.argv.includes('--dist');
 const rootDir = path.resolve(dist ? 'dist' : '.');
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const software = process.argv.includes('--software');
+const runMutations = process.argv.includes('--mutations');
+const targets = [...mutants, ...extraMutants];
+if (runMutations) {
+  assert.ok(!dist && !process.env.TRACK50_SHOTS);
+  assert.equal(mutants.length, 24);
+  assert.equal(extraMutants.length, 6);
+  assert.equal(new Set(targets.map(([id]) => id)).size, targets.length);
+  // Reject missing or ambiguous edits before paying for a browser run.
+  for (const [id, file, from] of targets) {
+    assert.equal(fs.readFileSync(file, 'utf8').split(from).length, 2, 'unique anchor ' + id);
+  }
+}
 const b = await launchCdpBrowser(software ? softwareBrowserOptions() : {});
 const ev = s => b.evalAsync(s, 30000);
 const size = (width, height) => b.call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
@@ -424,7 +436,7 @@ try {
   await check('shader single mount', `q('#dock-shader-editor').contains(app.shaderEditor.rootEl) &&
     document.querySelectorAll('#sg-add-node-select').length===1 && !ps.dirty`);
   assert.deepEqual(b.pageErrors,[]);
-  if (!process.argv.includes('--mutations')) {
+  if (!runMutations) {
     await b.navigate(server.baseUrl+'/index.html?lang=vi&workspace=motion',800);
     assert.ok(await until('window.mocapUI?.videoElement?.readyState>=1 && window.timelineEngine'), 'video metadata');
     await check('motion log timestamps',String.raw`(()=>{
@@ -446,24 +458,18 @@ try {
     })()`);
     assert.deepEqual(b.pageErrors,[]);
   }
-  if (process.argv.includes('--mutations')) {
-    assert.ok(!dist && !process.env.TRACK50_SHOTS);
+  if (runMutations) {
     await b.call('Network.setCacheDisabled',{cacheDisabled:true});
     // Native dialogs in a background CDP target can leave activeElement set
     // without matching :focus. Bring the test page to the front before probing.
     await b.call('Page.bringToFront');
     await b.call('Emulation.setFocusEmulationEnabled',{enabled:true});
-    assert.equal(mutants.length,24);
-    assert.equal(extraMutants.length,6);
-    const targets=[...mutants,...extraMutants];
-    assert.equal(new Set(targets.map(([id])=>id)).size,targets.length);
     await boot(server.baseUrl+'/index.html?lang=vi');
     for(const [id,,,,probe] of extraMutants)await check(id,'('+probe+')()');
     assert.deepEqual(b.pageErrors,[]);
     for (const [id,file,from,to,probe] of targets) {
       if (software && process.platform==='darwin') await coolDown();
       const source=fs.readFileSync(file,'utf8');
-      assert.equal(source.split(from).length,2,'unique anchor '+id);
       hits=0;
       mutant=[id,file,from,to,source.replace(from,to)];
       await boot(server.baseUrl+'/index.html?lang=vi');

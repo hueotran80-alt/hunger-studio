@@ -186,7 +186,6 @@ export async function runExportPipeline({
     compression: 'none',
     meshoptLevel: 'medium',
     webpQuality: 0.85,
-    maxTextureSize: 1024,
     lossyDataMaps: false,
     ...options,
     format,

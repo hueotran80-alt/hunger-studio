@@ -372,12 +372,6 @@ class PLYLoader extends Loader {
 
 		}
 
-		function isFloatType( type ) {
-
-			return type === 'float' || type === 'float32' || type === 'double' || type === 'float64';
-
-		}
-
 		function getAttributeDescriptor( properties ) {
 
 			function findProperty( names ) {
@@ -536,11 +530,7 @@ class PLYLoader extends Loader {
 
 			if ( buffer.colors.length > 0 ) {
 
-				const colorType = vertexDescriptor.color.type;
-				const normalized = ! isFloatType( colorType );
-
-				const ColorClass = getBufferAttributeClass( colorType );
-				geometry.setAttribute( 'color', new ColorClass( buffer.colors, 3, normalized ) );
+				geometry.setAttribute( 'color', new Float32BufferAttribute( buffer.colors, 3 ) );
 
 			}
 
@@ -570,16 +560,13 @@ class PLYLoader extends Loader {
 
 				if ( buffer.faceVertexColors.length > 0 ) {
 
-					const colorType = buffer.descriptors.face.color.type;
-					const normalized = ! isFloatType( colorType );
-
-					const ColorClass = getBufferAttributeClass( colorType );
-					geometry.setAttribute( 'color', new ColorClass( buffer.faceVertexColors, 3, normalized ) );
+					geometry.setAttribute( 'color', new Float32BufferAttribute( buffer.faceVertexColors, 3 ) );
 
 				}
 
 			}
 
+			geometry.hasPlyFaces = buffer.indices.length > 0;
 			geometry.computeBoundingSphere();
 
 			return geometry;
@@ -624,10 +611,6 @@ class PLYLoader extends Loader {
 				if ( color.usage ) {
 
 					const scale = getColorScale( color.type );
-					const isFloat = isFloatType( color.type );
-
-					// convert to float for color space conversion
-
 					_color.setRGB(
 						element[ color.names[ 0 ] ] * scale,
 						element[ color.names[ 1 ] ] * scale,
@@ -635,15 +618,7 @@ class PLYLoader extends Loader {
 						SRGBColorSpace
 					);
 
-					// convert back to original type
-
-					const invScale = 1 / scale;
-
-					buffer.colors.push(
-						isFloat ? _color.r : Math.round( _color.r * invScale ),
-						isFloat ? _color.g : Math.round( _color.g * invScale ),
-						isFloat ? _color.b : Math.round( _color.b * invScale )
-					);
+					buffer.colors.push( _color.r, _color.g, _color.b );
 
 				}
 
@@ -662,36 +637,16 @@ class PLYLoader extends Loader {
 				const vertex_indices = element.vertex_indices || element.vertex_index; // issue #9338
 				const texcoord = element.texcoord;
 
-				if ( vertex_indices.length === 3 ) {
+				if ( ! vertex_indices || vertex_indices.length < 3 ) throw new Error( 'Invalid PLY polygon.' );
+				const corners = vertex_indices.length === 3 ? [ 0, 1, 2 ]
+					: scope.triangulateFace ? scope.triangulateFace( buffer.vertices, vertex_indices )
+					: vertex_indices.length === 4 ? [ 0, 1, 2, 0, 2, 3 ] : null;
+				if ( ! corners ) throw new Error( 'PLY polygon needs triangulation.' );
+				if ( texcoord?.length && texcoord.length !== 2 * vertex_indices.length ) throw new Error( 'Incomplete PLY corner UVs.' );
+				for ( const i of corners ) {
 
-					buffer.indices.push( vertex_indices[ 0 ], vertex_indices[ 1 ], vertex_indices[ 2 ] );
-
-					if ( texcoord && texcoord.length === 6 ) {
-
-						buffer.faceVertexUvs.push( texcoord[ 0 ], texcoord[ 1 ] );
-						buffer.faceVertexUvs.push( texcoord[ 2 ], texcoord[ 3 ] );
-						buffer.faceVertexUvs.push( texcoord[ 4 ], texcoord[ 5 ] );
-
-					}
-
-				} else if ( vertex_indices.length === 4 ) {
-
-					// according to the spec, quads need to be split along a specific rule
-					// 4 0 1 2 3 results in 0,1,2 and 0,2,3
-
-					buffer.indices.push( vertex_indices[ 0 ], vertex_indices[ 1 ], vertex_indices[ 2 ] );
-					buffer.indices.push( vertex_indices[ 0 ], vertex_indices[ 2 ], vertex_indices[ 3 ] );
-
-					if ( texcoord && texcoord.length === 8 ) {
-
-						buffer.faceVertexUvs.push( texcoord[ 0 ], texcoord[ 1 ] );
-						buffer.faceVertexUvs.push( texcoord[ 2 ], texcoord[ 3 ] );
-						buffer.faceVertexUvs.push( texcoord[ 4 ], texcoord[ 5 ] );
-						buffer.faceVertexUvs.push( texcoord[ 0 ], texcoord[ 1 ] );
-						buffer.faceVertexUvs.push( texcoord[ 4 ], texcoord[ 5 ] );
-						buffer.faceVertexUvs.push( texcoord[ 6 ], texcoord[ 7 ] );
-
-					}
+					buffer.indices.push( vertex_indices[ i ] );
+					if ( texcoord?.length ) buffer.faceVertexUvs.push( texcoord[ 2 * i ], texcoord[ 2 * i + 1 ] );
 
 				}
 
@@ -712,25 +667,7 @@ class PLYLoader extends Loader {
 						SRGBColorSpace
 					);
 
-					// convert back to original type
-
-					const invScale = 1 / scale;
-
-					const r = _color.r * invScale;
-					const g = _color.g * invScale;
-					const b = _color.b * invScale;
-
-					buffer.faceVertexColors.push( r, g, b );
-					buffer.faceVertexColors.push( r, g, b );
-					buffer.faceVertexColors.push( r, g, b );
-
-					if ( vertex_indices.length === 4 ) {
-
-						buffer.faceVertexColors.push( r, g, b );
-						buffer.faceVertexColors.push( r, g, b );
-						buffer.faceVertexColors.push( r, g, b );
-
-					}
+					for ( let i = 0; i < corners.length; i ++ ) buffer.faceVertexColors.push( _color.r, _color.g, _color.b );
 
 				}
 

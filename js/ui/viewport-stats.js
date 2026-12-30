@@ -8,6 +8,7 @@
  * File: js/ui/viewport-stats.js
  */
 import { extractTightFloat32 } from '../core/geometry/vertex-data.js';
+import { positionGrid } from '../core/geometry/mesh-precision.js';
 import { onLangChange, t } from '../core/i18n.js';
 
 const STORAGE_KEY = 'hunger_show_viewport_stats';
@@ -45,13 +46,14 @@ export function computeGeometryTopology(geometry) {
   }
 
   const arr = extractTightFloat32(pos, 3);
+  const grid = positionGrid(pos);
   const coordMap = new Map();
   const outToLogical = new Int32Array(pos.count);
   let uniqueVerts = 0;
 
   for (let i = 0; i < pos.count; i++) {
     const base = i * 3;
-    const key = `${Math.round(arr[base] * 10000)}_${Math.round(arr[base + 1] * 10000)}_${Math.round(arr[base + 2] * 10000)}`;
+    const key = grid.key(arr[base], arr[base+1], arr[base+2]);
     let id = coordMap.get(key);
     if (id === undefined) {
       id = uniqueVerts++;
@@ -97,7 +99,7 @@ export function computeGeometryTopology(geometry) {
     let cy = uz * vx - ux * vz;
     let cz = ux * vy - uy * vx;
     const len = Math.hypot(cx, cy, cz);
-    if (len > 1e-12) {
+    if (len > 0) {
       cx /= len; cy /= len; cz /= len;
     }
     nx[f] = cx; ny[f] = cy; nz[f] = cz;

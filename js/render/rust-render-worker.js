@@ -10,8 +10,7 @@ self.onmessage = async (event) => {
   try {
     if (msg.type === 'init') {
       kernel = await RenderKernel.create(msg.wasm);
-      kernel.loadScene(msg.packed);
-      self.postMessage({ ok: true });
+      self.postMessage({ phase: 'kernel-ready' });
     } else if (msg.type === 'load') {
       kernel.loadScene(msg.packed);
       self.postMessage({ ok: true });

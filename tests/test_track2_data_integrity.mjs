@@ -6,9 +6,47 @@ import { encodeGeometry, decodeGeometry, transferables } from '../js/core/geomet
 import { unwrapMeshLSCM, applyUVGeometryUpdate, initXatlas } from '../js/core/geometry/uv-unwrap.js';
 import { initMeshopt } from '../js/core/geometry/meshopt-adapter.js';
 import { initOpenSubdiv } from '../js/core/geometry/opensubdiv-adapter.js';
-import { addModifier, bakeModifiers } from '../js/core/modifier-stack.js';
+import { addModifier, bakeModifiers, updateModifier, scrubModifier } from '../js/core/modifier-stack.js';
 
 await Promise.all([initXatlas(), initMeshopt(), initOpenSubdiv()]);
+
+test('Apply issued during an edit bakes the new geometry, never the previous count', async () => {
+  const mesh = new T.Mesh(new T.BoxGeometry());
+  await addModifier(mesh, 'array', { count:2 });
+  await Promise.all([updateModifier(mesh, 0, { count:3 }), bakeModifiers(mesh, 0)]);
+  assert.equal(mesh.userData.modifierStack.length, 0);
+  assert.equal((mesh.geometry.index || mesh.geometry.attributes.position).count, 3*12*3);
+});
+
+test('a slider and immediate Apply use the last accepted geometry, in two undo steps', async () => {
+  const mesh = new T.Mesh(new T.BoxGeometry());
+  const commands = [];
+  const opts = {sceneManager:{executeCommand(cmd) { commands.push(cmd); cmd.execute(); }}};
+  await addModifier(mesh, 'array', { count:2 });
+  const start = mesh.geometry;
+  const drag = scrubModifier(mesh, 0, { count:3 }, opts);
+  assert.equal(mesh.userData.modifierStack[0].params.count,2);
+  await Promise.all([drag, bakeModifiers(mesh, 0, opts)]);
+  assert.equal(commands.length,2);
+  commands[1].undo();
+  assert.equal(mesh.userData.modifierStack[0].params.count,3);
+  assert.equal((mesh.geometry.index || mesh.geometry.attributes.position).count,108);
+  commands[0].undo();
+  assert.equal(mesh.geometry,start);
+  assert.equal(mesh.userData.modifierStack[0].params.count,2);
+});
+
+test('Apply fails with an invalid pending solid and leaves the last confirmed stack editable', async () => {
+  const mesh = new T.Mesh(new T.BoxGeometry());
+  await addModifier(mesh, 'bevel', { width:.04, segments:1 });
+  const good = mesh.geometry;
+  const results = await Promise.allSettled([
+    updateModifier(mesh, 0, { cadSolid:true, width:.5 }), bakeModifiers(mesh, 0)
+  ]);
+  assert.deepEqual(results.map(r=>r.status), ['rejected','rejected']);
+  assert.equal(mesh.geometry, good);
+  assert.equal(mesh.userData.modifierStack[0].params.width, .04);
+});
 
 function fixture(Ctor = Uint8Array) {
   const g = new T.BoxGeometry(2,3,4,5,5,5);

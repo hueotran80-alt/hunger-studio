@@ -475,6 +475,22 @@ await test('biên an toàn: double removeObject, groupObjects kèm cha+con, rena
   assert.equal(manager.undoStack.length, 0);
 });
 
+await test('ungroup refuses an unrepresentable shear without moving earlier siblings or recording history',()=>{
+  const {manager}=makeScene();
+  const g=new THREE.Group(), a=mesh('A'), b=mesh('B');
+  g.add(a,b);
+  manager.addObject(g);
+  g.scale.x=2;
+  b.rotation.z=Math.PI/5;
+  const count=manager.undoStack.length;
+  let reason;
+  manager.on('reparentBlocked',({object})=>{reason=object;});
+  assert.deepEqual(manager.ungroup(g),[]);
+  assert.equal(reason,b);
+  assert.deepEqual(g.children,[a,b]);
+  assert.equal(manager.undoStack.length,count);
+});
+
 if (failures.length) {
   console.error(`\n${failures.length} FAILED: ${failures.join(', ')}`);
   process.exit(1);
