@@ -32,6 +32,9 @@ Với GLB, OBJ, STL, PLY, USDZ, 3MF và FBX, mặc định xuất phần hiện.
 
 ## Đường xử lý đang dùng
 
+- **Dự án có nhiều bản sao.** WBS lưu toàn bộ biến đổi ở nhóm phân bố, kể cả các bản sao đang ngoài khung hình. GLB bàn giao các bản sao đã dựng. Khi nhập lại GLB, chúng giữ vị trí nhưng không có lịch sử cọ phân bố.
+- **Bản nháp tự lưu.** Ảnh vừa tạo từ canvas được nén lại bằng PNG không mất dữ liệu khi trình duyệt hỗ trợ. Ảnh gốc nhập từ tệp và bản lưu WBS thủ công giữ nguyên đường lưu trước đó. Dung lượng từng bản nháp gồm phần dữ liệu dùng chung với các bản khác. Không cộng các số này để tính tổng dung lượng ổ đĩa.
+
 - **CAD.** OCCT WASM xử lý STEP và B-Rep, OpenCascade.js xử lý IGES. Giữ hai Worker độc lập, nạp khi cần. Khi Apply tỉ lệ hoặc bo cạnh, kiểm cả dữ liệu nguồn và lưới. Không trộn dung sai theo mm với đơn vị m trong Studio.
 - **Chỉnh lưới.** Three.js dùng Earcut cho đa giác lõm. Manifold xử lý khối và nhóm vật liệu. OpenSubdiv và bộ chia nhỏ hiện có cần so cùng mức chia. Nếu tách nhóm cần biến đổi xiên mà vị trí, góc xoay và tỉ lệ không biểu diễn được, dừng trước khi di chuyển chi tiết đầu tiên.
 - **UV.** xatlas đảm nhiệm trải và đóng gói, LSCM phục vụ đường có seam chủ động. Kiểm hướng, tỉ lệ, số trang, mật độ texel, UV phụ, tangent và nhóm vật liệu. Khi chỉ hỗ trợ một trang, cần tăng độ phân giải hoặc giảm mật độ nếu không đủ chỗ. Không chồng các trang hoặc làm phẳng tỉ lệ hai trục cho vừa.

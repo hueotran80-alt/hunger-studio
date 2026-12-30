@@ -287,6 +287,14 @@
       const glbRes = await w.app.exporter.exportGLTF(null, { binary: true, download: false, quiet: true });
       assert(glbRes?.buffer?.byteLength > 1000, 'GLB export of scattered meadow returned empty buffer');
 
+      const matrices = meadow.userData._allMatrices.slice();
+      const incomplete = w.app.exporter.exportProjectData();
+      delete incomplete.scatterGroups[meadow.uuid];
+      let rejected = false;
+      try { await w.app.exporter.importProjectJSON(incomplete); }
+      catch (error) { rejected = /scatter matrices/i.test(error.message); }
+      assert(rejected && meadow.parent && meadow.userData.instanceCount === afterErase, 'Incomplete scatter replaced the live project');
+
       // Export .wbs ZIP package & re-import into clean scene
       const pkg = await w.app.exporter.exportProjectPackage({ download: false, minBlobBytes: 256 });
       assert(pkg?.bytes?.byteLength > 500 && pkg.blobCount >= 1, 'Failed to package scatter matrices into .wbs blobs');
@@ -298,6 +306,10 @@
       let restoredGroup = null;
       w.scene.traverse((o) => { if (o.userData?.isScatterGroup) restoredGroup = o; });
       assert(restoredGroup && restoredGroup.userData.instanceCount === afterErase, `Expected ${afterErase} instances after .wbs reload, got ${restoredGroup?.userData?.instanceCount}`);
+
+      const restored = restoredGroup.userData._allMatrices;
+      assert(restored.length === afterErase * 16 && matrices.length === restored.length &&
+        matrices.every((v,i) => v === restored[i]), 'Changed a scatter transform across WBS');
 
       return `Brush: 2500 → ${afterPaint} (paint) → ${afterErase} (erase) · .wbs=${(pkg.bytes.byteLength / 1024).toFixed(1)} KB (${pkg.blobCount} blobs) · .glb=${(glbRes.buffer.byteLength / 1024).toFixed(1)} KB`;
     });
@@ -445,7 +457,7 @@
     });
 
     // 8. Compressed OPFS Autosave + 100% Lossless Asset Material Recovery (even during Solid/MatCap mode + RGBA Alpha Cutouts + HDRI!)
-    await test('8. OPFS Autosave nén WebP + Gzip & bảo toàn 100% vật liệu đa kênh (kể cả khi đang ở Solid/MatCap, Alpha lá cây & HDRI)', async () => {
+    await test('8. OPFS Autosave nén PNG không mất dữ liệu + Gzip, giữ vật liệu đa kênh (kể cả khi đang ở Solid/MatCap, Alpha lá cây & HDRI)', async () => {
       // Stop periodic 20s autosave timer so background snapshots from Test #7 cannot race with Test #8 on slower CI runners
       w.app._stopAutosave?.();
       w.studio.clearScene();
@@ -528,12 +540,17 @@
       w.matcapStudio?.toggleMatCapMode?.(true);
       assert(fernLeaves.material.isMeshMatcapMaterial === true, 'Expected MatCap override active before autosave');
 
-      // Compare legacy uncompressed PNG JSON size vs new WebP + Gzip OPFS Autosave size!
-      const legacyRawJson = w.app.exporter.exportProjectJSON({ download: false, useWebpTextures: false });
-      const legacyBytes = legacyRawJson.length;
+      // Compare the same scene before and after blob storage, including a
+      // second save that reuses the existing image and geometry blobs.
+      const raw = w.app.exporter.exportProjectJSON({ download: false });
+      const legacyBytes = new TextEncoder().encode(raw).byteLength;
       const compressedDiskBytes = await w.app.saveAutosaveNow();
-      assert(compressedDiskBytes > 0 && compressedDiskBytes < legacyBytes * 0.35,
-        `Expected >= 3x compression on 512x512 RGBA, got legacy=${legacyBytes} B vs compressed=${compressedDiskBytes} B`);
+      const repeated = await w.app.saveAutosaveNow();
+      for (const size of [compressedDiskBytes, repeated]) {
+        assert(size > 0 && size * 3 <= legacyBytes,
+          `Expected >= 3x compression on 512x512 RGBA, got JSON=${legacyBytes} B vs stored=${size} B`);
+      }
+      assert(Math.abs(repeated - compressedDiskBytes) < 256, 'Deduplication lost the on-disk size');
 
       // Clear everything & switch HDRI away, then restore from OPFS Autosave!
       w.studio.clearScene();
@@ -555,7 +572,18 @@
       assert(Math.abs(rLeaves.material.alphaTest - 0.42) < 1e-4 && rLeaves.material.side === THREE.DoubleSide, 'Lost alphaTest or DoubleSide!');
       assert(rLeaves.material.map.flipY === false, 'Lost GLTF flipY=false on restored texture!');
 
-      // 2. Verify WebP preserved BOTH opaque green leaf RGB AND transparent alpha=0 cutout!
+      // Compare every RGBA channel. A lossy image can pass two pixel probes.
+      for (const [map, original] of [[rLeaves.material.map, tctx], [rLeaves.material.normalMap, nctx]]) {
+        const actual = w.document.createElement('canvas');
+        actual.width = actual.height = 512;
+        const ctx = actual.getContext('2d');
+        assert(map.image.width === 512 && map.image.height === 512, 'Changed texture resolution');
+        ctx.drawImage(map.image, 0, 0);
+        const expected = original.getImageData(0,0,512,512).data;
+        const rgba = ctx.getImageData(0,0,512,512).data;
+        assert(expected.every((v,i) => rgba[i] === v), 'Autosave changed a texture channel');
+      }
+      // Check the original green leaf and transparent cutout independently.
       const verifyCanvas = w.document.createElement('canvas');
       verifyCanvas.width = 64;
       verifyCanvas.height = 64;
@@ -572,7 +600,7 @@
       assert(Boolean(rLeaves.userData?.__importedMaterial && rPot.userData?.__importedMaterial), 'Missing __importedMaterial backup after restore');
       assert(w.environmentStudio?.currentHdriPreset === 'golden-sunset', `Expected HDRI golden-sunset, got ${w.environmentStudio?.currentHdriPreset}`);
 
-      return `Size: ${(legacyBytes / 1024).toFixed(0)} KB → ${(compressedDiskBytes / 1024).toFixed(1)} KB (${(legacyBytes / compressedDiskBytes).toFixed(1)}× smaller) · PBR + Alpha Cutout + Physical + HDRI 100% intact`;
+      return `Size: ${(legacyBytes / 1024).toFixed(0)} KB → ${(compressedDiskBytes / 1024).toFixed(1)} KB (${(legacyBytes / compressedDiskBytes).toFixed(1)}× smaller) · RGBA + normal pixels identical, physical material and HDRI checked`;
     });
 
     const passed = items.filter((i) => i.status === 'pass').length;

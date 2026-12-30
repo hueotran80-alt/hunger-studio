@@ -120,7 +120,7 @@ function makeMockOPFS({ throwOnWrite = false } = {}) {
     return {
       async getFileHandle(key, { create = false } = {}) {
         if (!files.has(key)) {
-          if (!create) throw new Error('NotFoundError');
+          if (!create) throw new DOMException('No such file', 'NotFoundError');
           files.set(key, new Uint8Array(0));
         }
         return {
@@ -233,6 +233,14 @@ await test('BlobStore prefers OPFS, falls back to IndexedDB if OPFS write fails'
   const rIdb = await failingOpfs.put(new Uint8Array([10, 20, 30, 40]));
   assert.equal(rIdb.backend, 'indexeddb');
   assert.deepEqual(Array.from(await failingOpfs.get(rIdb.ref)), [10, 20, 30, 40]);
+  for (const store of [workingOpfs,failingOpfs]) {
+    const source = new Uint8Array(4096).fill(67);
+    const first = await store.put(source);
+    const repeated = await store.put(source);
+    assert.ok(repeated.deduplicated && repeated.compressed);
+    assert.equal(repeated.storedBytes,first.storedBytes);
+    assert.deepEqual(await store.get(first.ref),source);
+  }
   assert.equal(IndexedDBBlobBackend.isSupported(mockIdb), true);
   assert.equal(OPFSBlobBackend.isSupported(makeMockOPFS()), true);
 });
@@ -456,6 +464,23 @@ await test('AutosaveManager rotates 3 rolling checkpoints, detects unclean crash
   // Clear draft wipes checkpoints and GCs all blobs
   await mgr3.clearDraft();
   assert.equal((await blobs.listRefs()).length, 0);
+});
+
+await test('an older capture cannot replace a newer save or revive a discarded draft', async () => {
+  const mgr = new AutosaveManager({ indexedDB:makeMockIndexedDB(), localStorage:makeMockLocalStorage(),
+    blobStore:new BlobStore({ backend:new MemoryBlobBackend() }) });
+  let release;
+  const capture = () => mgr.saveDraft(() => new Promise(resolve => { release = resolve; }));
+  const old = capture();
+  assert.ok(await mgr.saveDraft({ label:'new' }));
+  release({ label:'old' });
+  assert.equal(await old,false);
+  assert.equal(JSON.parse((await mgr.loadDraft()).json).label,'new');
+  const discarded = capture();
+  await mgr.clearDraft();
+  release({ label:'resurrected' });
+  assert.equal(await discarded,false);
+  assert.ok(!await mgr.loadDraft());
 });
 
 await test('AutosaveManager startAutosave skips save when getRevision is unchanged', async () => {

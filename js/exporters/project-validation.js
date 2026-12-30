@@ -115,7 +115,22 @@ export function projectSceneState(root, graph, sourceVersion) {
   return packedPhysical;
 }
 
-export function validateSceneInventory(root, objects) {
+// The authoritative scatter array holds one 4×4 transform per instance.
+// Validate the payload length even when the saved LOD buckets are empty.
+function scatterCount(group) {
+  const field = group?.matrices;
+  if (Array.isArray(field) || field instanceof Float32Array) {
+    return field.length % 16 === 0 && field.every(Number.isFinite) ? field.length / 16 : -1;
+  }
+  if (!field?.__f32 || typeof field.data !== 'string' || field.data.length % 4 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(field.data)) return -1;
+  const padding = field.data.endsWith('==') ? 2 : field.data.endsWith('=') ? 1 : 0;
+  const bytes = field.data.length / 4 * 3 - padding;
+  if (bytes % 64 || (field.count != null && field.count !== bytes / 4)) return -1;
+  return bytes / 64;
+}
+
+export function validateSceneInventory(root, objects, scatterGroups) {
   const ids = new Map();
   const visit = node => {
     if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
@@ -125,6 +140,12 @@ export function validateSceneInventory(root, objects) {
         (node.scale !== undefined && !vector(node.scale, 3)) ||
         (node.quaternion !== undefined && !vector(node.quaternion, 4)) ||
         (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
+    if (node.userData?.isScatterGroup) {
+      const count = scatterCount(scatterGroups?.[node.uuid]);
+      if (count < 0 || (node.userData.instanceCount != null && count !== node.userData.instanceCount)) {
+        throw new Error('Missing or incomplete scatter matrices.');
+      }
+    }
     ids.set(node.uuid, node);
     node.children?.forEach(visit);
   };
@@ -149,20 +170,16 @@ export function validateProject(data) {
     named(item) && ['position', 'rotation', 'scale'].every(k => item[k] == null || vector(item[k], 3))))) {
     throw new Error('Invalid project object or transform.');
   }
-  if (data.sceneGraph) validateSceneInventory(data.sceneGraph.object, data.objects);
+  if (data.sceneGraph) validateSceneInventory(data.sceneGraph.object, data.objects, data.scatterGroups);
   if (data.dataBlocks != null && !table(data.dataBlocks, (entries, key) =>
     key === 'version' ? Number.isInteger(entries) : table(entries, entry =>
     record(entry) && (entry.users == null || Array.isArray(entry.users))))) throw new Error('Invalid data blocks.');
   if (data.paintStacks != null && !table(data.paintStacks, stack => table(stack, slot =>
     record(slot) && Array.isArray(slot.layers) && slot.layers.every(record)))) throw new Error('Invalid paint layers.');
 
-  if (data.scatterGroups != null && !table(data.scatterGroups, group => {
-    const field = group?.matrices;
-    if (Array.isArray(field) || field instanceof Float32Array) return field.length % 16 === 0 && field.every(Number.isFinite);
-    if (!field?.__f32 || typeof field.data !== 'string' || field.data.length % 4) return false;
-    const padding = field.data.endsWith('==') ? 2 : field.data.endsWith('=') ? 1 : 0;
-    return /^[A-Za-z0-9+/]*={0,2}$/.test(field.data) && (field.data.length / 4 * 3 - padding) % 64 === 0;
-  })) throw new Error('Invalid instance matrices.');
+  if (data.scatterGroups != null && !table(data.scatterGroups, group => scatterCount(group) >= 0)) {
+    throw new Error('Invalid instance matrices.');
+  }
 
   const tree = data.collectionsData;
   if (tree == null) return;

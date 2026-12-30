@@ -356,6 +356,7 @@ await test('USDZExporter emits uncompressed ZIP with 64-byte aligned file offset
 
   const unzipped = unzipSync(res.bytes);
   const usda = strFromU8(unzipped['model.usda']);
+  assert.equal(res.usda, usda, 'public layer matches the root layer in the archive');
   assert.ok(usda.startsWith('#usda 1.0'));
   assert.match(usda, /\(0, -3, 0, 1\)/, 'authored origin retained');
   assert.doesNotMatch(usda, /\(0, (17|14), 0, 1\)/, 'viewer floor offset excluded');

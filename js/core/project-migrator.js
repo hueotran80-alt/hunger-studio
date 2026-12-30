@@ -382,6 +382,14 @@ export async function dehydrateProjectBlobs(projectData, putBlobFn, options = {}
       }
       const parsed = parseDataUrl(img.url);
       if (parsed && parsed.bytes.byteLength >= minBytes) {
+        // Keep imported image bytes and manual WBS packages unchanged.
+        // The autosave capture supplies IDs of freshly encoded canvases only.
+        if (parsed.mime === 'image/png' && options.canvasIds?.has(img.uuid)) {
+          try {
+            const { compactCanvasPng } = await import('./draft-png.js');
+            parsed.bytes = await compactCanvasPng(parsed.bytes);
+          } catch { /* The unmodified PNG still works if the lazy chunk is unavailable. */ }
+        }
         const ref = await storeBytes(parsed.bytes, { mime: parsed.mime, kind: 'image' });
         img.url = {
           __blobRef: ref,

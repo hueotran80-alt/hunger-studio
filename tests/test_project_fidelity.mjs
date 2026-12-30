@@ -13,6 +13,8 @@ import { projectSceneState } from '../js/exporters/project-validation.js';
 import { computeGeometryTopology } from '../js/ui/viewport-stats.js';
 import { shareableImage } from '../js/exporters/share-images.js';
 import { deflateSync, crc32 } from 'node:zlib';
+import { PNG } from 'pngjs';
+import { dehydrateProjectBlobs, hydrateProjectBlobs } from '../js/core/project-migrator.js';
 import { withFileReaderStub } from './track4/test_helpers.mjs';
 
 test('public GLB passes through only plain images, never comments, metadata, alpha payloads or trailing data', async () => {
@@ -52,6 +54,31 @@ test('public GLB passes through only plain images, never comments, metadata, alp
   assert.equal(await jpeg(frame,secret),false);
 });
 
+test('only generated draft PNGs are repacked and all RGBA bytes survive, including RGB under alpha', async () => {
+  const width = 128, height = 64;
+  const data = Buffer.from(Array.from({length:width*height*4},(_,i)=>i % 4 === 3 ? i % 7 * 40 : (i*17)%255));
+  const bytes = PNG.sync.write({width,height,data}, {deflateLevel:0});
+  const url = 'data:image/png;base64,' + bytes.toString('base64');
+  const images = [{uuid:'imported',url},{uuid:'canvas',url}];
+  const input = {sceneGraph:{images}};
+  for (const canvasIds of [undefined, new Set(['canvas'])]) {
+    const blobs = new Map();
+    const {manifest} = await dehydrateProjectBlobs(input, async b => {
+      const ref = 'file' + blobs.size;
+      blobs.set(ref,b);
+      return ref;
+    }, {canvasIds});
+    const restored = (await hydrateProjectBlobs(manifest, ref => blobs.get(ref))).data.sceneGraph.images;
+    assert.equal(blobs.size,2);
+    assert.equal(restored[0].url,url);
+    if (canvasIds) assert.ok(restored[1].url.length < url.length);
+    else assert.equal(restored[1].url,url);
+    const packed = Buffer.from(restored[1].url.split(',')[1],'base64');
+    assert.deepEqual(PNG.sync.read(packed).data,data);
+    assert.equal(images[1].url,url);
+  }
+});
+
 function project() {
   const scene = new THREE.Scene(), sm = new SceneManager(scene), timeline = new TimelineEngine();
   const exporter = new StudioExporter({ scene, camera: new THREE.PerspectiveCamera(), sceneManager: sm, timelineEngine: timeline });
@@ -59,6 +86,45 @@ function project() {
   exporter.showToast = (message, tone) => { if (tone === 'warn') warnings.push(message); };
   return { sm, exporter, timeline, warnings };
 }
+
+test('a GLB from live scatter keeps all transforms but does not become an empty editable group on WBS reload', async () => {
+  await withFileReaderStub(async () => {
+    const { InstancingSystem } = await import('../js/core/instancing-system.js');
+    const p = project(), instances = new InstancingSystem();
+    p.exporter._engine = { instancingSystem:instances };
+    const g = new THREE.BoxGeometry();
+    const matrices = [0,1,2].flatMap(i => new THREE.Matrix4().makeTranslation(i,2,0).toArray());
+    const group = instances.createInstancedGroupFromSlots([{
+      material:new THREE.MeshStandardMaterial(), lods:[g,g,g], lodTris:[12,12,12],
+    }], matrices, { name:'Trees' });
+    p.sm.addObject(group,null,true,true);
+    const bad = p.exporter.exportProjectData();
+    bad.scatterGroups[group.uuid].matrices = matrices.slice(16);
+    await assert.rejects(p.exporter.importProjectJSON(bad), /incomplete scatter/);
+    assert.ok(group.parent);
+    const invalid = p.exporter.exportProjectData();
+    const field = invalid.scatterGroups[group.uuid].matrices;
+    const payload = Buffer.from(field.data,'base64');
+    payload.writeFloatLE(NaN,0);
+    field.data = payload.toString('base64');
+    await assert.rejects(p.exporter.importProjectJSON(invalid), /scatter matrices/i);
+    assert.ok(group.parent);
+
+    const { buffer:glb } = await p.exporter.exportGLTF(null, {quiet:true,download:false});
+    const q = project();
+    const { root } = await q.exporter.prepareGLTF(glb);
+    q.sm.addObject(root,null,true,true);
+    const archive = await q.exporter.exportProjectPackage({download:false});
+    const r = project();
+    assert.ok((await r.exporter.importProjectPackage(archive.bytes)).success);
+    const trees = r.sm.rootContainer.getObjectByName('Trees');
+    assert.ok(trees && !trees.userData.isScatterGroup);
+    assert.equal(trees.children.length,1);
+    assert.equal(trees.children[0].count,3);
+    assert.deepEqual([...trees.children[0].instanceMatrix.array],matrices);
+    assert.doesNotMatch(new TextDecoder().decode(new Uint8Array(glb,20,new DataView(glb).getUint32(12,true))),/isScatterGroup|scatterLodTier|scatterSpec/);
+  });
+});
 
 test('selected GLB documents stay flat on reimport without losing user groups or root transforms', async () => {
   await withFileReaderStub(async () => {

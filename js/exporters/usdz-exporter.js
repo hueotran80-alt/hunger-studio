@@ -1,4 +1,5 @@
 import { USDZExporter as ThreeUSDZExporter } from 'three/addons/exporters/USDZExporter.js';
+import { unzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 import { exportHierarchy } from './gltf-export-snapshot.js';
 import { prepareExchangeUVs } from './texture-coordinates.js';
 
@@ -72,7 +73,15 @@ export class USDZExporter {
       onlyVisible, includeAnchoringProperties:false, maxTextureSize:options.maxTextureSize || Infinity,
       animations:options.animations || [], encodeImage,
     });
-    return { bytes, meshCount, materialCount:materials.size, textureCount:textures.size };
+    return {
+      bytes, meshCount, materialCount:materials.size, textureCount:textures.size,
+      // Keep the public USDA accessor without holding a second, decoded
+      // copy of every model for callers that only download the archive.
+      get usda() {
+        const layer = unzipSync(bytes, { filter: file => file.name === 'model.usda' })['model.usda'];
+        return strFromU8(layer);
+      },
+    };
   }
 }
 

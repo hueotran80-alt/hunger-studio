@@ -315,6 +315,9 @@ await test('BlobStore dedup put returns deduplicated:true without re-storing', a
   assert.equal(r1.deduplicated, false);
   assert.equal(r2.deduplicated, true);
   assert.equal(r1.ref, r2.ref);
+  assert.ok(r1.compressed && r1.storedBytes < data.byteLength);
+  assert.equal(r2.storedBytes, r1.storedBytes, 'same stored object, same byte count');
+  assert.equal(r2.compressed, r1.compressed);
 });
 
 await test('SceneManager preserves Alt+D shared material/texture when deleting sibling, protects undo/redo chain [A->B, B->C], and groups multi-delete in 1 undo step', () => {

@@ -364,6 +364,10 @@ export function createMeadowTerrainMesh(opts = {}) {
   return terrain;
 }
 
+function assertScatterMatrices(values) {
+  if (values.length % 16 || !values.every(Number.isFinite)) throw new Error('Invalid scatter matrices.');
+}
+
 function encodeFloat32Base64(f32) {
   const arr = f32 instanceof Float32Array ? f32 : Float32Array.from(f32 || []);
   const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
@@ -1705,6 +1709,7 @@ export class InstancingSystem {
       if (!obj.userData?.isScatterGroup) return;
       const all = obj.userData._allMatrices;
       if (!(all instanceof Float32Array)) return;
+      assertScatterMatrices(all);
       out[obj.uuid] = {
         name: obj.name || 'Foliage_Scatter',
         spec: { ...(obj.userData.scatterSpec || {}) },
@@ -1727,7 +1732,8 @@ export class InstancingSystem {
       const saved = serializedGroups?.[obj.uuid] || null;
       const spec = saved?.spec || obj.userData.scatterSpec || {};
       const allMatrices = saved?.matrices ? decodeFloat32Base64(saved.matrices) : (obj.userData._allMatrices || new Float32Array(0));
-      const instanceCount = Math.floor(allMatrices.length / 16);
+      assertScatterMatrices(allMatrices);
+      const instanceCount = allMatrices.length / 16;
       const capacity = Math.max(16, instanceCount);
 
       // Reconstruct `_slotBuckets` from loaded child InstancedMeshes

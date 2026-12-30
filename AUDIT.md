@@ -9,6 +9,8 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 30/12/2026 · PR #54, lượt Chromium. Tái hiện sáu ca đỏ trong `browser-suite` và `lod-instancing-suite`. Kiểm lại riêng từng ca bằng Chromium phần mềm. WBS giữ đủ ma trận sau vẽ và xoá. GLB không mang cờ nhóm chỉnh sửa. Hai lần lưu bản nháp giữ nguyên các kênh RGBA ảnh màu và normal của mẫu 512 × 512. Đối chiếu camera theo ma trận khi vẽ và khi trả lại viewport, kiểm cặp mặt cắt, khóa sao chép liên kết quá dài và đọc lớp USDA từ USDZ. PASS `npm run build` và `node --import ./tests/three-resolve-hooks.mjs` với từng tệp `tests/test_{project_fidelity,asset_roundtrip,wave0_storage,wave1_interchange,wave1_bleeding_fixes,track2_data_integrity,room_lighting,p1_hardening}.mjs`. Kết quả này chỉ tính các ca cục bộ đã chạy.
+
 > 30/12/2026 · PR #54, đối chiếu bốn lỗi CI. PASS khi chạy riêng với `node --import ./tests/three-resolve-hooks.mjs` các tệp `tests/test_catmull_clark.mjs`, `tests/test_shader_round3_regressions.mjs` (85/85), `tests/test_track45a_mutation_gate.mjs` (15/15) và `tests/test_release_boundaries.mjs`. Phục hồi khung nhìn khi camera trùng tâm, kiểm cả khoảng cách 0,42 mm. Phân biệt số góc tam giác với số đỉnh dùng chung. Kiểm tệp thông báo bản quyền USD và cập nhật hai mutation đã lệch đường gọi.
 
 > 30/12/2026 · Nghiệm thu lại bộ B/C. PASS `npm run build` và `node --import ./tests/three-resolve-hooks.mjs --test --test-concurrency=1 tests/test_{project_fidelity,track2_data_integrity,bevel_true,wave1_interchange}.mjs`. Đối chiếu ngoài trên Chromium dev và dist. Blender 4.5.16 đọc ảnh nhãn 2048 × 1024 khớp từng pixel. SeatingCorner giữ 29 nút qua ba vòng có mở lại WBS. Tư thế Walk ở frame 7 khớp sau đổi FPS, phạm vi và tải lại. OCCT xác nhận 4 khối STEP, PrusaSlicer cắt 6 tệp 3MF, có đùn ở lớp đầu từng phần tách. Mẫu vật lý và độ chính xác gia công nằm ngoài phép kiểm này. Chi tiết trong [hướng dẫn bàn giao](docs/MODEL_FIDELITY.md).
@@ -365,7 +367,7 @@
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
 
-> 30/12/2026 · Năm lỗi bàn giao từ hồ sơ B/C có đối chứng riêng. Giữ nguyên bộ đếm AUD và các mục chờ xác minh độc lập.
+> 30/12/2026 · Năm lỗi bàn giao từ hồ sơ B/C và sáu ca hồi quy Chromium trong PR #54 có đối chứng riêng. Giữ nguyên bộ đếm AUD và các mục chờ xác minh độc lập.
 
 > 30/12/2026 · Đã kiểm lại trên các mẫu Dot sau sửa. Giữ nguyên bộ đếm, không đóng mục AUD dựa vào kết quả của bộ hồ sơ bên ngoài.
 

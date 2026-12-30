@@ -17,6 +17,14 @@ const localFields = [
 export function portableExtras(data) {
   const result = { ...data };
   for (const name of localFields) delete result[name];
+  // A GLB carries the evaluated instances, never a live scatter controller.
+  // Stale flags from older exports would discard them during WBS restore.
+  if (result.isScatterGroup) {
+    for (const name of ['isScatterGroup','scatterSpec','instanceCount','boundingRadius']) delete result[name];
+  }
+  if (result.scatterLodTier != null) {
+    for (const name of ['scatterLodTier','scatterSlotIndex','hideInOutliner']) delete result[name];
+  }
   return result;
 }
 

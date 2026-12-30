@@ -137,6 +137,10 @@ export class MemoryBlobBackend {
     return this.entries.has(sanitizeRef(ref));
   }
 
+  async storedSize(ref) {
+    return this.entries.get(sanitizeRef(ref))?.byteLength;
+  }
+
   async put(ref, bytes, meta = {}) {
     const key = sanitizeRef(ref);
     const copy = new Uint8Array(bytes.byteLength);
@@ -245,6 +249,12 @@ export class IndexedDBBlobBackend {
     return res !== undefined;
   }
 
+  async storedSize(ref) {
+    const key = sanitizeRef(ref);
+    const row = await this._tx('readonly', store => ({ __req: store.get(key) }));
+    return row?.byteLength ?? row?.bytes?.byteLength;
+  }
+
   async put(ref, bytes, meta = {}) {
     const key = sanitizeRef(ref);
     const copy = new Uint8Array(bytes.byteLength);
@@ -320,6 +330,16 @@ export class OPFSBlobBackend {
       return true;
     } catch (_) {
       return false;
+    }
+  }
+
+  async storedSize(ref) {
+    const dir = await this._getDir();
+    try {
+      const handle = await dir.getFileHandle(sanitizeRef(ref), { create: false });
+      return (await handle.getFile()).size;
+    } catch (error) {
+      if (error.name !== 'NotFoundError') throw error;
     }
   }
 
@@ -469,12 +489,17 @@ export class BlobStore {
     let packed = null;
     const ensurePacked = () => packed || (packed = packBlobForDisk(bytes, meta));
     const writeToBackend = async (targetBackend) => {
-      if (await targetBackend.has(ref)) {
+      // The content address describes the uncompressed input. Reusing a
+      // blob must report its stored length, even after reopening the store.
+      const storedBytes = targetBackend.storedSize
+        ? await targetBackend.storedSize(ref)
+        : (await targetBackend.has(ref) ? (await targetBackend.get(ref))?.byteLength : undefined);
+      if (storedBytes != null) {
         return {
           ref,
           byteLength: bytes.byteLength,
-          storedBytes: bytes.byteLength,
-          compressed: false,
+          storedBytes,
+          compressed: storedBytes < bytes.byteLength,
           mime: meta.mime || 'application/octet-stream',
           deduplicated: true,
           backend: targetBackend.kind,

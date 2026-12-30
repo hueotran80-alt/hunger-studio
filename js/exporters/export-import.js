@@ -186,7 +186,7 @@ export class StudioExporter {
    * Object3D references inside userData would create circular JSON, so swap in
    * a plain clone for the duration of serialization and restore it after.
    */
-  _withPlainUserData(root, run) {
+  _withPlainUserData(root, run, canvasIds) {
     const restored = [];
     const seen = new WeakSet();
     const plain = (value, depth = 0) => {
@@ -240,6 +240,8 @@ export class StudioExporter {
             if (proxy) {
               textures.set(texture,texture.source);
               texture.source = proxy;
+            } else if (canvasIds && typeof HTMLCanvasElement !== 'undefined' && texture.image instanceof HTMLCanvasElement) {
+              canvasIds.add(texture.source.uuid);
             }
           });
         }
@@ -1163,7 +1165,7 @@ export class StudioExporter {
     // The header and the serialized graph must describe the same project.
     // Viewport tools (e.g. the paint/sculpt cursors) live beside this root.
     const root = this.sceneManager?.rootContainer || this.sceneManager?.scene || scene;
-    root.traverse((obj) => {
+    const describeObject = obj => {
       if (obj.userData && (obj.userData.isHelper || obj.userData.isSystemObject)) {
         return;
       }
@@ -1180,7 +1182,7 @@ export class StudioExporter {
       } else if (this._isExportableMesh(obj,true)) {
         projectData.objects.push(serializeMesh(obj));
       }
-    });
+    };
 
     const timeline = this._resolveTimelineEngine();
 
@@ -1189,6 +1191,9 @@ export class StudioExporter {
     // Project saves must not transcode each iteration. Pinned Three preserves
     // data URLs and uses PNG for canvas and bitmap sources.
     try {
+      // Count the saved InstancedMesh placeholders, not the transient
+      // per-camera LOD buckets. Scatter transforms live on the group.
+      root.traverse(describeObject);
       // v5: keep DataBlockRegistry synchronized before sceneGraph serialization so
       // `userData.dataBlockIds` and shared refcounts persist in the project file.
       if (root) {
@@ -1208,8 +1213,8 @@ export class StudioExporter {
           const sg = instSys.serializeScatterGroups(root);
           if (Object.keys(sg).length > 0) projectData.scatterGroups = sg;
         }
-        const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON()));
-        validateSceneInventory(rawGraph.object, projectData.objects);
+        const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON(), options.canvasIds));
+        validateSceneInventory(rawGraph.object, projectData.objects, projectData.scatterGroups);
         projectSceneState(root, rawGraph);
         writeClipSelections(rawGraph, timeline);
         // r187 serializes sheen textures itself. Omit the default Infinity
@@ -1365,10 +1370,12 @@ export class StudioExporter {
     if (camera.isPerspectiveCamera && Number.isFinite(saved.fov) && saved.fov > 0 && saved.fov < 180) {
       camera.fov = saved.fov;
     }
-    const near = Number.isFinite(saved.near) && (camera.isOrthographicCamera || saved.near > 0)
-      ? saved.near : camera.near;
-    const far = Number.isFinite(saved.far) ? saved.far : camera.far;
-    if (far > near) {
+    // A negative orthographic near plane is valid. Reject an invalid pair
+    // together rather than combining half of it with the previous view.
+    const near = saved.near === undefined ? camera.near : saved.near;
+    const far = saved.far === undefined ? camera.far : saved.far;
+    if (Number.isFinite(near) && Number.isFinite(far) && far > near &&
+        (camera.isOrthographicCamera || near > 0)) {
       camera.near = near;
       camera.far = far;
     }
@@ -3010,7 +3017,7 @@ export class StudioExporter {
       if (!options.quiet) {
         this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB · ${res.meshCount} meshes)`, 'success');
       }
-      return { ...res, blob, filename };
+      return Object.assign(res, { blob, filename });
     });
   }
 

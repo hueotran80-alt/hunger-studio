@@ -3114,13 +3114,7 @@ class BlenderApp {
       }
     }
 
-    this._stopAutosave = startAutosave(() => {
-      try {
-        return this.exporter.exportProjectData();
-      } catch (_) {
-        return null;
-      }
-    }, {
+    this._stopAutosave = startAutosave(options => this.exporter.exportProjectData(options), {
       intervalMs: 20000,
       initialRevision: this.projectSession.revision,
       getRevision: () => this.projectSession.revision,
@@ -3137,8 +3131,7 @@ class BlenderApp {
    */
   async saveAutosaveNow() {
     if (!this.exporter) return 0;
-    const data = this.exporter.exportProjectData();
-    await saveDraft(data);
+    if (!await saveDraft(options => this.exporter.exportProjectData(options))) return 0;
     const cps = await listCheckpoints();
     return cps?.[0]?.diskBytes || cps?.[0]?.rawBytes || 0;
   }

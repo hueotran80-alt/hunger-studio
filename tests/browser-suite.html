@@ -811,8 +811,12 @@
           const warning = win.document.getElementById('ss-warning');
           const status = win.document.getElementById('ss-status').textContent;
           if (link) throw new Error('vẫn tạo liên kết cho payload quá lớn');
-          if (warning.hidden || !/too large/i.test(warning.textContent)) throw new Error('missing too-large warning');
-          if (/0 B/.test(status) || /Ready/.test(status)) throw new Error('status does not reflect too-large');
+          if (dialog.mode !== 'too-large' || warning.hidden || !/exceeds.*limit/i.test(warning.textContent) ||
+              !/No upload was started/i.test(warning.textContent)) throw new Error('missing size limit / no-upload warning');
+          if (!/ready for download/i.test(status) || !/exceeds.*limit/i.test(status)) throw new Error('missing download fallback');
+          if (win.document.getElementById('ss-iframe').value ||
+              !win.document.getElementById('ss-copy-iframe').disabled ||
+              !win.document.getElementById('ss-copy-link').disabled) throw new Error('stale copy targets for oversized model');
           if (win.document.getElementById('ss-download').disabled) throw new Error('nút tải .glb phải bật');
           const frame = win.document.querySelector('#ss-preview iframe');
           if (!frame || !frame.src.includes('glb=blob')) throw new Error('preview phải dùng blob URL');
@@ -871,15 +875,27 @@
               const camera = engine.camera;
               if (camera.type !== type || exporter.camera !== camera) throw new Error(`getter bị cache: ${type}`);
               if (explicit.camera !== perspective) throw new Error('options camera không được giữ nguyên');
+              camera.updateWorldMatrix(true, false);
+              const pose = camera.matrixWorld.toArray(), projection = camera.projectionMatrix.toArray();
               const rendered = [];
               renderer.render = function (scene, view) {
-                if (scene === engine.scene) rendered.push(view);
+                if (scene === engine.scene) rendered.push({
+                  view, pose:view.matrixWorld.toArray(), projection:view.projectionMatrix.toArray(),
+                });
                 return render.apply(this, arguments);
               };
               const png = await exporter.captureRenderPNG({ scale: 1, download: false });
               renderer.render = render;
-              if (rendered.length < 2 || rendered.some((view) => view !== camera)) {
-                throw new Error(`PNG không render bằng camera hiện tại: ${type}`);
+              // A shadow pass may use an isolated still camera. Check the
+              // actual view used for drawing and the live viewport redraw.
+              if (rendered.length < 2 || rendered.at(-1).view !== camera) throw new Error('live viewport was not restored');
+              for (const draw of rendered) {
+                if (draw.view.type !== type) throw new Error('PNG used the wrong projection');
+                assertCloseArray(draw.pose, pose, 'PNG camera pose');
+                assertCloseArray(draw.projection, projection, 'PNG projection');
+              }
+              if (renderer.isWebGPURenderer && renderer.shadowMap?.enabled && rendered[0].view === camera) {
+                throw new Error('still reused the live camera shadow cache');
               }
               if (!png.dataUrl.startsWith('data:image/png;base64,') || !(png.width > 0 && png.height > 0)) {
                 throw new Error('PNG không hợp lệ');
@@ -1065,6 +1081,9 @@
               [before.near, before.far, before.zoom, before.left, before.right, before.top, before.bottom], 'invalid projection');
             if (camera.quaternion.angleTo(new win.THREE.Quaternion().fromArray(before.quaternion)) > 1e-6 ||
                 !camera.projectionMatrix.elements.every(Number.isFinite)) throw new Error('camera bị hỏng do input sai');
+            data.camera = {type:'OrthographicCamera', near:-1, far:100};
+            await exporter.importProjectJSON(data);
+            assertCloseArray([camera.near, camera.far], [-1,100], 'valid orthographic depth interval');
             engine.toggleProjection();
             const fov = engine.camera.fov;
             for (const invalidFov of [0, 180, '60', NaN]) {
