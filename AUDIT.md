@@ -9,6 +9,8 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 30/12/2026 · PR #54, kiểm tra ảnh chụp. CI 52761784705 qua 14/14 bộ trình duyệt với 206 kiểm tra rồi dừng vì mutation tìm tên biến camera cũ. Chuyển kiểm tra 30 vị trí thay thế lên trước lúc mở Chromium. Tại máy, kiểm riêng `capture quality` với Chromium phần mềm. Mã gốc PASS, bỏ `prepareCapture(source)` bị bắt đúng vì viewport chưa kết thúc điều hướng. Thử thiếu và trùng vị trí đều bị chặn. Kết quả cục bộ này chỉ tính một mutation.
+
 > 30/12/2026 · PR #54, lượt Chromium. Tái hiện sáu ca đỏ trong `browser-suite` và `lod-instancing-suite`. Kiểm lại riêng từng ca bằng Chromium phần mềm. WBS giữ đủ ma trận sau vẽ và xoá. GLB không mang cờ nhóm chỉnh sửa. Hai lần lưu bản nháp giữ nguyên các kênh RGBA ảnh màu và normal của mẫu 512 × 512. Đối chiếu camera theo ma trận khi vẽ và khi trả lại viewport, kiểm cặp mặt cắt, khóa sao chép liên kết quá dài và đọc lớp USDA từ USDZ. PASS `npm run build` và `node --import ./tests/three-resolve-hooks.mjs` với từng tệp `tests/test_{project_fidelity,asset_roundtrip,wave0_storage,wave1_interchange,wave1_bleeding_fixes,track2_data_integrity,room_lighting,p1_hardening}.mjs`. Kết quả này chỉ tính các ca cục bộ đã chạy.
 
 > 30/12/2026 · PR #54, đối chiếu bốn lỗi CI. PASS khi chạy riêng với `node --import ./tests/three-resolve-hooks.mjs` các tệp `tests/test_catmull_clark.mjs`, `tests/test_shader_round3_regressions.mjs` (85/85), `tests/test_track45a_mutation_gate.mjs` (15/15) và `tests/test_release_boundaries.mjs`. Phục hồi khung nhìn khi camera trùng tâm, kiểm cả khoảng cách 0,42 mm. Phân biệt số góc tam giác với số đỉnh dùng chung. Kiểm tệp thông báo bản quyền USD và cập nhật hai mutation đã lệch đường gọi.

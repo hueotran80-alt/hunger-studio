@@ -1,6 +1,6 @@
 export const mutants = [
   ['frame intervals','js/core/engine.js','if (this._afterRenderCallbacks?.size > 0) {','this.frameIntervalMs=0; if (this._afterRenderCallbacks?.size > 0) {'],
-  ['capture quality','js/render/raster-renderer.js','this.engine?.viewportGovernor?.prepareCapture?.(cam);',''],
+  ['capture quality','js/render/raster-renderer.js','this.engine?.viewportGovernor?.prepareCapture?.(source);',''],
   ['full detail','js/core/viewport-governor.js','if (this.isNavigating) return this.interactiveLodBias;', 'if (this.isNavigating || this.lowFpsProtection) return this.interactiveLodBias;'],
   ['GPU backlog','js/core/engine.js','if (this._gpuInFlight >= 3) {','if (false) {'],
   ['last seek','js/ui/mocap-ui.js',"this.videoElement.addEventListener('seeked', () => this._flushTimelineSeek());",''],
