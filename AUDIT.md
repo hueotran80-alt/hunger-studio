@@ -9,6 +9,8 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 30/12/2026 · Nghiệm thu lại bộ B/C. PASS `npm run build` và `node --import ./tests/three-resolve-hooks.mjs --test --test-concurrency=1 tests/test_{project_fidelity,track2_data_integrity,bevel_true,wave1_interchange}.mjs`. Đối chiếu ngoài trên Chromium dev và dist. Blender 4.5.16 đọc ảnh nhãn 2048 × 1024 khớp từng pixel. SeatingCorner giữ 29 nút qua ba vòng có mở lại WBS. Tư thế Walk ở frame 7 khớp sau đổi FPS, phạm vi và tải lại. OCCT xác nhận 4 khối STEP, PrusaSlicer cắt 6 tệp 3MF, có đùn ở lớp đầu từng phần tách. Mẫu vật lý và độ chính xác gia công nằm ngoài phép kiểm này. Chi tiết trong [hướng dẫn bàn giao](docs/MODEL_FIDELITY.md).
+
 > 30/12/2026 · Đã sửa và kiểm lại bảy phát hiện từ Dot trên các tệp mẫu. WBS v6 giữ màu tuyến tính, lựa chọn clip và tư thế. Kiểm thêm hoàn tác màu, nét vẽ đúng mặt, đóng gói UV chữ nhật, ba vòng xuất GLB vùng chọn, vị trí 3MF và Share có bản tương thích. PASS `npm run build`, `npm run check:ui`, `node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs` (7/7 trong 25 bộ liên quan), `node tests/test_studio_workflows.mjs dist`, `node tests/test_dist_production.mjs` (11/11), `node --import ./tests/three-resolve-hooks.mjs tests/test_track3_embed_e2e.mjs` (4/4) và `node tests/test_asset_integrity_browser.mjs dist --case=uv` cùng hai lượt glb và paint.
 
 > Trên Chrome 159 với SwiftShader, đối chiếu ngoài Studio bằng Blender 4.5.16, OCCT, lib3mf, PrusaSlicer 2.9.8 và bộ đọc tham chiếu Meshopt. 30 GLB có 0 lỗi, 123 cảnh báo tiếp tuyến cùng loại và số lượng như nguồn theo từng tệp, 3 cảnh báo nhóm cha phát sinh ở Fox toàn cảnh. Xuất riêng Fox qua ba vòng giữ 26 nút và không có cảnh báo. Chưa đo GPU, in vật lý hoặc xác nhận phát hành. Hồ sơ cục bộ Hunger-Model-Fixes-2026-12-30. Xem [hướng dẫn bàn giao](docs/MODEL_FIDELITY.md).
@@ -360,6 +362,8 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 30/12/2026 · Năm lỗi bàn giao từ hồ sơ B/C có đối chứng riêng. Giữ nguyên bộ đếm AUD và các mục chờ xác minh độc lập.
 
 > 30/12/2026 · Đã kiểm lại trên các mẫu Dot sau sửa. Giữ nguyên bộ đếm, không đóng mục AUD dựa vào kết quả của bộ hồ sơ bên ngoài.
 
