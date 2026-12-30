@@ -3161,6 +3161,20 @@ pub unsafe extern "C" fn rk_cpu_tlas_refit(
     0
 }
 
+/// Let the bridge write pixels directly into the scene. This pointer is
+/// borrowed and must never be freed with rk_free. Commit before rendering.
+#[no_mangle]
+pub extern "C" fn rk_texture_buffer(len: usize) -> *mut u8 {
+    let Some(sc) = scene() else { return std::ptr::null_mut() };
+    let data = &mut sc.textures.data;
+    data.clear();
+    if len == 0 || data.try_reserve_exact(len).is_err() {
+        return std::ptr::null_mut();
+    }
+    data.resize(len, 0);
+    data.as_mut_ptr()
+}
+
 /// Upload packed RGBA8 texture atlas + metadata (`[offset, w, h, flags, e0, e1, e3, e4, e6, e7]` * ntex).
 #[no_mangle]
 pub unsafe extern "C" fn rk_set_textures(data: *const u8, data_len: usize, metas: *const u32, ntex: usize) -> i32 {
@@ -3170,9 +3184,13 @@ pub unsafe extern "C" fn rk_set_textures(data: *const u8, data_len: usize, metas
         sc.rebuild_emissive_table();
         return 0;
     }
-    let data_s = std::slice::from_raw_parts(data, data_len);
     let meta_s = std::slice::from_raw_parts(metas, ntex * tex::TEX_META_STRIDE);
-    sc.textures.set(data_s, meta_s, ntex);
+    if data == sc.textures.data.as_ptr() {
+        if data_len != sc.textures.data.len() { return -2; }
+        sc.textures.set_metadata(meta_s, ntex);
+    } else {
+        sc.textures.set(std::slice::from_raw_parts(data, data_len), meta_s, ntex);
+    }
     sc.rebuild_emissive_table();
     0
 }

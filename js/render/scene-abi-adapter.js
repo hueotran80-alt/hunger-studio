@@ -13,7 +13,12 @@ import * as THREE from 'three';
 import { analyzeShaderProgramFlags, getShaderGraphForMaterial } from '../core/shader-graph.js';
 import { MAT_STRIDE, LIGHT_STRIDE } from './rust-render-bridge.js';
 
-export const RUST_LIMITS = { maxTriangles: 2_000_000, maxEnvWidth: 1024, maxTexSize: 2048 };
+import {
+  TRACE_LIMITS, planTraceGeometry, unwrapMeshMaterial, resolveEffectiveGroups, sceneInstanceCount,
+  isEmissiveMaterial, hasActiveMorphTargets, getAttrVersion, getMatSgSummary, computeRegularTlasKey,
+} from './trace-geometry.js';
+
+export const RUST_LIMITS = { maxTriangles: TRACE_LIMITS.maxTriangles, maxEnvWidth: 1024, maxTexSize: 2048 };
 export { MAT_STRIDE, LIGHT_STRIDE };
 
 const EXCLUDED_HELPER_NAMES = new Set([
@@ -53,10 +58,6 @@ export function isRenderExcludedHelper(node) {
     return true;
   }
   return false;
-}
-
-function unwrapMeshMaterial(node) {
-  return node?.userData?.__preFlatMaterial || node?.userData?.__originalMaterial || node?.material;
 }
 
 function walkVisibleRenderNodes(node, visit) {
@@ -105,7 +106,7 @@ function linearToSrgb8(c) {
   return Math.max(0, Math.min(255, Math.round(s * 255)));
 }
 
-function extractTexturePixels(tex, encodeLinearToSrgb = false) {
+function textureSource(tex, encodeLinearToSrgb = false) {
   const img = tex?.image;
   if (!img) return null;
   let w = img.width || img.videoWidth || 0;
@@ -176,22 +177,31 @@ function extractTexturePixels(tex, encodeLinearToSrgb = false) {
   const scale = Math.max(w, h) > maxDim ? maxDim / Math.max(w, h) : 1;
   const dw = Math.max(1, Math.floor(w * scale));
   const dh = Math.max(1, Math.floor(h * scale));
-  let canvas = null;
-  if (typeof OffscreenCanvas !== 'undefined') canvas = new OffscreenCanvas(dw, dh);
-  else if (typeof document !== 'undefined') {
-    canvas = document.createElement('canvas');
-    canvas.width = dw; canvas.height = dh;
+  if (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined') return null;
+  return { img, flip, w:dw, h:dh };
+}
+
+// Read one image at a time into the final buffer. Keeping every readback
+// alive until concatenation would duplicate the complete texture atlas.
+function packTexturePixels(sources, pixelCount) {
+  const data = new Uint8Array(pixelCount * 4);
+  let canvas, offset = 0;
+  for (const {img, flip, w, h, rgba} of sources) {
+    if (rgba) {
+      data.set(rgba, offset);
+    } else {
+      canvas ??= typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', {willReadFrequently:true});
+      if (!ctx) throw new Error('Cannot read scene textures for Path Tracing.');
+      if (flip) ctx.setTransform(1, 0, 0, -1, 0, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      data.set(ctx.getImageData(0, 0, w, h).data, offset);
+    }
+    offset += w * h * 4;
   }
-  if (!canvas) return null;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  if (flip) {
-    ctx.translate(0, dh);
-    ctx.scale(1, -1);
-  }
-  ctx.drawImage(img, 0, 0, dw, dh);
-  const imgData = ctx.getImageData(0, 0, dw, dh);
-  return { rgba: new Uint8Array(imgData.data.buffer), w: dw, h: dh };
+  return data;
 }
 
 export function readEnvironment(scene) {
@@ -456,53 +466,6 @@ export function resolveSubsurfaceMaterialParams(m) {
   return { subsurface, radius, scale, anisotropy };
 }
 
-function resolveEffectiveGroups(geo, matSrc) {
-  const pos = geo.attributes.position;
-  const totalCount = geo.index ? geo.index.count : pos.count;
-  const rawGroups = Array.isArray(matSrc) && geo.groups.length
-    ? geo.groups
-    : [{ start: 0, count: totalCount, materialIndex: 0 }];
-  const dr = geo.drawRange;
-  const drStart = Math.max(0, Number(dr?.start) || 0);
-  const drCount = (dr && Number.isFinite(dr.count) && dr.count >= 0) ? dr.count : totalCount;
-  const drEnd = Math.min(totalCount, drStart + drCount);
-  const out = [];
-  for (const g of rawGroups) {
-    const gStart = Math.max(0, Number(g.start) || 0);
-    const gCount = (Number.isFinite(g.count) && g.count >= 0) ? g.count : (totalCount - gStart);
-    const s = Math.max(gStart, drStart);
-    const e = Math.min(gStart + gCount, drEnd);
-    const clippedCount = Math.floor(Math.max(0, e - s) / 3) * 3;
-    if (clippedCount >= 3) {
-      out.push({ start: s, count: clippedCount, materialIndex: g.materialIndex || 0 });
-    }
-  }
-  return out;
-}
-
-function isEmissiveMaterial(m) {
-  if (!m) return false;
-  if (m.emissiveMap) return true;
-  if (!m.emissive) return false;
-  const k = m.emissiveIntensity ?? 1;
-  return k > 0 && (m.emissive.r > 0 || m.emissive.g > 0 || m.emissive.b > 0);
-}
-
-function hasActiveMorphTargets(node, geo) {
-  const inf = node?.morphTargetInfluences;
-  const morphPos = geo?.morphAttributes?.position;
-  if (!inf?.length || !morphPos?.length) return false;
-  for (let i = 0; i < inf.length && i < morphPos.length; i++) {
-    if (Math.abs(inf[i]) > 1e-6) return true;
-  }
-  return false;
-}
-
-function getAttrVersion(attr) {
-  if (!attr) return -1;
-  return (attr.isInterleavedBufferAttribute ? attr.data?.version : attr.version) ?? -1;
-}
-
 function getColorDenormScale(colAttr) {
   if (!colAttr || colAttr.isFloat16BufferAttribute || colAttr.normalized) return 1;
   if (colAttr.array instanceof Uint8Array) return 1 / 255;
@@ -576,39 +539,6 @@ function getTriSkinNegDet(node, geo, triStart, isDetached = false) {
   return sm.determinant() < 0;
 }
 
-function getMatSgSummary(m) {
-  const sg = m ? getShaderGraphForMaterial(m) : null;
-  if (!sg) return null;
-  try {
-    return analyzeShaderProgramFlags(sg.compileToBytecode());
-  } catch {
-    return null;
-  }
-}
-
-function computeRegularTlasKey(geo, mats, groups) {
-  const pos = geo.attributes.position;
-  const posVer = getAttrVersion(pos);
-  const nrmVer = getAttrVersion(geo.attributes.normal);
-  const idxVer = getAttrVersion(geo.index);
-  const uvVer = getAttrVersion(geo.attributes.uv);
-  const uv1Ver = getAttrVersion(geo.attributes.uv1);
-  const colVer = getAttrVersion(geo.attributes.color);
-  const vis = [];
-  for (const g of groups) {
-    const m = mats[g.materialIndex] || mats[0];
-    if (m && m.visible !== false && Math.floor(g.count / 3) > 0) vis.push({ g, m });
-  }
-  if (!vis.length) return null;
-  if (vis.length === 1) {
-    const { g, m } = vis[0];
-    const vc = (m.vertexColors && geo.attributes.color) ? 1 : 0;
-    return `S|${geo.uuid}|${posVer}|${nrmVer}|${idxVer}|${g.start}:${g.count}|${m.flatShading ? 1 : 0}|${vc}|${uvVer}|${uv1Ver}|${colVer}`;
-  }
-  const gSig = vis.map(({ g, m }) => `${g.start}:${g.count}:${m.uuid}:${m.flatShading ? 1 : 0}:${m.vertexColors ? 1 : 0}`).join(',');
-  return `M|${geo.uuid}|${posVer}|${nrmVer}|${idxVer}|${gSig}|${uvVer}|${uv1Ver}|${colVer}`;
-}
-
 function collectRegularTlasCounts(scene) {
   const regularKeyCounts = new Map();
   const nodeKeyCache = new WeakMap();
@@ -617,7 +547,7 @@ function collectRegularTlasCounts(scene) {
     if (!node.isMesh) return;
     const geo = node.geometry;
     if (!geo?.attributes?.position) return;
-    if (node.isInstancedMesh || node.isSkinnedMesh || hasActiveMorphTargets(node, geo)) return;
+    if (node.isInstancedMesh || node.isSkinnedMesh || hasActiveMorphTargets(node)) return;
     const matSrc = unwrapMeshMaterial(node);
     const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
     const groups = resolveEffectiveGroups(geo, matSrc);
@@ -791,11 +721,11 @@ function buildSceneMaterialAndTextureRegistry() {
     const e7 = me ? me[7] : 0;
     const key = `${tex.uuid}:${effectiveSrgb ? 1 : 0}:${encodeLinearToSrgb ? 1 : 0}:${ch}:${ws}:${wt}:${nearest}:${e0.toFixed(4)},${e1.toFixed(4)},${e3.toFixed(4)},${e4.toFixed(4)},${e6.toFixed(4)},${e7.toFixed(4)}`;
     if (texMap.has(key)) return texMap.get(key);
-    const extracted = extractTexturePixels(tex, encodeLinearToSrgb);
+    const extracted = textureSource(tex, encodeLinearToSrgb);
     if (!extracted) return -1;
     const id = texMetaRows.length;
     texMap.set(key, id);
-    texChunks.push(extracted.rgba);
+    texChunks.push(extracted);
     const flags = (effectiveSrgb ? 1 : 0) | (ch << 1) | (ws << 4) | (wt << 6) | (nearest << 8);
     texMetaRows.push([
       texPixelOffset,
@@ -889,19 +819,6 @@ function buildSceneMaterialAndTextureRegistry() {
   const matRows = [];
   const shaderProgs = [];
   const matInvWorlds = [];
-  const sgFlagsCache = new Map();
-
-  const getMatSgFlags = (m) => {
-    if (!m) return null;
-    if (sgFlagsCache.has(m)) return sgFlagsCache.get(m);
-    const sg = getShaderGraphForMaterial(m);
-    if (!sg) { sgFlagsCache.set(m, null); return null; }
-    let flags = null;
-    try { flags = analyzeShaderProgramFlags(sg.compileToBytecode()); } catch { flags = null; }
-    sgFlagsCache.set(m, flags);
-    return flags;
-  };
-
   const registerMaterial = (mat, tintColor = null) => {
     if (!tintColor && matIndex.has(mat)) return matIndex.get(mat);
     let tintKey = null;
@@ -946,9 +863,7 @@ function buildSceneMaterialAndTextureRegistry() {
   };
 
   const finalize = () => {
-    const texData = new Uint8Array(texPixelOffset * 4);
-    let txOff = 0;
-    for (const chunk of texChunks) { texData.set(chunk, txOff); txOff += chunk.length; }
+    const texData = packTexturePixels(texChunks, texPixelOffset);
     const texMetas = new Uint32Array(texMetaRows.length * 10);
     for (let i = 0; i < texMetaRows.length; i++) texMetas.set(texMetaRows[i], i * 10);
 
@@ -975,7 +890,7 @@ function buildSceneMaterialAndTextureRegistry() {
     }
   };
 
-  return { registerMaterial, getMatSgFlags, recordWorldInv, finalize };
+  return { registerMaterial, recordWorldInv, finalize };
 }
 
 function copyAttrIntoScratch(kernel, geo, includeExtras = true, needVcol = false) {
@@ -1055,89 +970,20 @@ function copyAttrIntoScratch(kernel, geo, includeExtras = true, needVcol = false
   };
 }
 
-function sceneInstanceCount(node) {
-  return node.isInstancedMesh ? Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0)) : 1;
-}
-
 // Shared routing, triangle budgets and material registration for both output formats.
 // With TLAS disabled the ABI streams straight into the kernel without a counting pass.
 function planScenePack(scene, camera, supportTlas, maxTriangles, maxInstances, needsFlatBuffers) {
   scene.updateMatrixWorld(true);
   camera.updateMatrixWorld(true);
   const reg = buildSceneMaterialAndTextureRegistry();
-  const regularKeyCounts = supportTlas ? new Map() : null;
-  const nodeInfos = [];
   if (supportTlas) {
-    walkVisibleRenderNodes(scene, (node) => {
-      if (!node.isMesh) return;
-      const geo = node.geometry;
-      if (!geo?.attributes?.position) return;
-      const matSrc = unwrapMeshMaterial(node);
-      const mats = Array.isArray(matSrc) ? matSrc : [matSrc];
-      const groups = resolveEffectiveGroups(geo, matSrc);
-      const visGroups = [];
-      let meshTris = 0, hasEmissive = false, needsLocalObjTlas = false;
-      for (const g of groups) {
-        const m = mats[g.materialIndex] || mats[0];
-        if (!m || m.visible === false) continue;
-        const count = Math.floor(g.count / 3);
-        if (count > 0) {
-          visGroups.push({ g, mat: m, count });
-          meshTris += count;
-          const sgFlags = reg.getMatSgFlags(m);
-          if (isEmissiveMaterial(m) || sgFlags?.hasEmissive) hasEmissive = true;
-          if (sgFlags?.uses3dCoords) needsLocalObjTlas = true;
-        }
-      }
-      if (!visGroups.length) return;
-      let regKey = null;
-      if (!node.isInstancedMesh && !node.isSkinnedMesh && !hasActiveMorphTargets(node, geo) && !hasEmissive) {
-        regKey = computeRegularTlasKey(geo, mats, groups);
-        if (regKey) regularKeyCounts.set(regKey, (regularKeyCounts.get(regKey) || 0) + 1);
-      }
-      nodeInfos.push({ node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas });
-    });
+    const plan = planTraceGeometry(visit => walkVisibleRenderNodes(scene, visit), maxInstances);
+    if (plan.totalTris + plan.uniqueBlasTris > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} unique triangles.`);
+    return { reg, ...plan };
   }
 
-  let totalTris = 0, totalTlasInstances = 0, uniqueBlasTris = 0, effectiveTlasTris = 0;
-  const countedBlasKeys = new Set();
-  let hasAnyUv1 = false, hasAnyVcol = false;
-  const nodeRoutes = supportTlas ? new WeakMap() : null;
-
-  if (supportTlas) {
-    for (const info of nodeInfos) {
-      const { node, geo, visGroups, meshTris, hasEmissive, regKey, needsLocalObjTlas } = info;
-      if (geo.attributes.uv1) hasAnyUv1 = true;
-      if (geo.attributes.color && visGroups.some(({ mat }) => mat.vertexColors)) hasAnyVcol = true;
-      if (node.isInstancedMesh) {
-        const instCount = sceneInstanceCount(node);
-        if (instCount <= 0) continue;
-        if (!(hasEmissive && meshTris * instCount <= 1024)) {
-          const singleMat = visGroups.length === 1;
-          const bKey = singleMat
-            ? computeRegularTlasKey(geo, [visGroups[0].mat], [visGroups[0].g])
-            : computeRegularTlasKey(geo, visGroups.map((v2) => v2.mat), visGroups.map((v2, idx) => ({ ...v2.g, materialIndex: idx })));
-          if (!countedBlasKeys.has(bKey)) { countedBlasKeys.add(bKey); uniqueBlasTris += meshTris; }
-          totalTlasInstances += instCount; effectiveTlasTris += meshTris * instCount;
-          nodeRoutes.set(node, { mode: 'tlas-inst', instCount, bKey, singleMat, visGroups });
-          continue;
-        }
-        totalTris += meshTris * instCount;
-        nodeRoutes.set(node, { mode: 'world' });
-        continue;
-      }
-      if (regKey && (regularKeyCounts.get(regKey) >= 2 || needsLocalObjTlas)) {
-        if (!countedBlasKeys.has(regKey)) { countedBlasKeys.add(regKey); uniqueBlasTris += meshTris; }
-        totalTlasInstances += 1; effectiveTlasTris += meshTris;
-        nodeRoutes.set(node, { mode: 'tlas-reg', bKey: regKey, singleMat: visGroups.length === 1, visGroups });
-        continue;
-      }
-      totalTris += meshTris;
-      nodeRoutes.set(node, { mode: 'world' });
-    }
-    if (totalTris + uniqueBlasTris > maxTriangles) throw new Error(`Scene exceeds ${maxTriangles.toLocaleString()} unique triangles.`);
-    if (totalTlasInstances > maxInstances) throw new Error(`Scene exceeds ${maxInstances.toLocaleString()} TLAS instances.`);
-  } else if (needsFlatBuffers) {
+  let totalTris = 0, hasAnyUv1 = false, hasAnyVcol = false;
+  if (needsFlatBuffers) {
     walkVisibleRenderNodes(scene, (node) => {
       if (!node.isMesh) return;
       const geo = node.geometry;
@@ -1159,7 +1005,7 @@ function planScenePack(scene, camera, supportTlas, maxTriangles, maxInstances, n
     });
   }
 
-  return { reg, nodeRoutes, totalTris, totalTlasInstances, uniqueBlasTris, effectiveTlasTris, hasAnyUv1, hasAnyVcol };
+  return { reg, nodeRoutes: null, totalTris, totalTlasInstances: 0, uniqueBlasTris: 0, effectiveTlasTris: 0, hasAnyUv1, hasAnyVcol };
 }
 
 function packLightRows(lights) {
@@ -1296,7 +1142,7 @@ export function packSceneToRustAbi(kernel, {
   transparent = false,
   shutter = 0,
   supportTlas = true,
-  maxInstances = 250_000,
+  maxInstances = TRACE_LIMITS.maxInstances,
   maxLightTexDim = 2048,
   buildCpuScene = false,
   prevPacked = null,
@@ -1417,7 +1263,7 @@ export function packSceneToRustAbi(kernel, {
     }
 
     // World-routed meshes (regular unique or skinned/morphed or small instanced emissives)
-    const isDynamicDeform = Boolean(node.isSkinnedMesh && node.skeleton) || hasActiveMorphTargets(node, geo);
+    const isDynamicDeform = Boolean(node.isSkinnedMesh && node.skeleton) || hasActiveMorphTargets(node);
     const visWorldGroups = [];
     for (const g of groups) {
       const mat = mats[g.materialIndex] || mats[0];
@@ -1601,7 +1447,7 @@ export function packSceneForRust(opts) {
     scene, camera, width, height,
     maxTriangles = RUST_LIMITS.maxTriangles,
     transparent = false, shutter = 0,
-    supportTlas = false, maxInstances = 250_000,
+    supportTlas = false, maxInstances = TRACE_LIMITS.maxInstances,
   } = opts;
   const { reg, nodeRoutes, totalTris, totalTlasInstances, uniqueBlasTris, effectiveTlasTris, hasAnyUv1, hasAnyVcol } =
     planScenePack(scene, camera, supportTlas, maxTriangles, maxInstances, true);

@@ -9,6 +9,21 @@ import * as THREE from 'three';
 import { PostProcessingManager, POST_PRESETS } from './post-processing.js';
 import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
 import { withSceneLighting } from './studio-lighting.js';
+import { cameraForStill } from './still-camera.js';
+
+// Three queues transmission with alpha blending on both node backends.
+// An opaque refractor writes depth and colour, so establish its depth before
+// compositing BLEND fragments. Mesh centres cannot order intersecting surfaces.
+function writesTransmissionDepth(m) {
+  return !m.transparent && m.depthWrite && m.depthTest &&
+    (m.transmission > 0 || m.transmissionNode?.isNode === true);
+}
+
+function sortTransparent(a, b) {
+  return a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder ||
+    writesTransmissionDepth(b.material) - writesTransmissionDepth(a.material) ||
+    b.z - a.z || a.id - b.id;
+}
 
 export const VIEWPORT_OVERLAY_NAMES = new Set([
   'Floor_Grid', 'Selection_Helpers', 'ModalTransform_Helpers',
@@ -127,6 +142,8 @@ export class RasterRenderer {
 
   _configureRendererDefaults() {
     if (!this.renderer) return;
+
+    if (this.renderer.isWebGPURenderer) this.renderer.setTransparentSort?.(sortTransparent);
 
     // Shadow setup
     this.renderer.shadowMap.enabled = true;
@@ -323,7 +340,7 @@ export class RasterRenderer {
    */
   captureStill(scene, camera, options = {}) {
     const sc = scene || this.scene;
-    const cam = camera || this.camera;
+    const source = camera || this.camera;
     const {
       width = null,
       height = null,
@@ -334,10 +351,11 @@ export class RasterRenderer {
       helpersToHide = [],
     } = options;
 
-    if (!this.renderer || !sc || !cam) return '';
-    this.engine?.viewportGovernor?.prepareCapture?.(cam);
+    if (!this.renderer || !sc || !source) return '';
+    this.engine?.viewportGovernor?.prepareCapture?.(source);
 
     const r = this.renderer;
+    const cam = cameraForStill(source, r);
     const target = r.getRenderTarget?.() || null;
     const face = r.getActiveCubeFace?.(), level = r.getActiveMipmapLevel?.();
     const viewport = r.getViewport?.(new THREE.Vector4());
@@ -469,5 +487,12 @@ export class RasterRenderer {
 // Reuse the same capture transaction without reconfiguring renderer defaults.
 export function captureRawStill(renderer, scene, camera, options) {
   const raster = new RasterRenderer({ renderer, scene, camera, preset: POST_PRESETS.FAST, captureOnly:true });
-  return raster.captureStill(scene, camera, options);
+  // Bare Three renderers bypass Studio defaults. Respect caller-owned sorting.
+  const install = renderer?.isWebGPURenderer && renderer._transparentSort === null;
+  if (install) renderer.setTransparentSort(sortTransparent);
+  try {
+    return raster.captureStill(scene, camera, options);
+  } finally {
+    if (install) renderer.setTransparentSort(null);
+  }
 }

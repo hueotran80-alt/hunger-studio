@@ -2,10 +2,11 @@ import { showPanel, hidePanel } from '../ui/panel-host.js';
 import * as THREE from 'three';
 import { buildTracingScene, cloneTracingCamera, getTracingSize } from './pathtrace-scene.js';
 import { runWithRenderSubdiv } from '../core/render-subdiv.js';
+import { TRACE_LIMITS } from './trace-geometry.js';
 import { usesStudioRig } from './studio-lighting.js';
 
 export const PATHTRACE_CAPS = Object.freeze({
-  MAX_TRIANGLES: 2000000,
+  MAX_TRIANGLES: TRACE_LIMITS.maxTriangles,
   MAX_PIXELS: 3840 * 2160,
   MAX_DIMENSION: 3840,
   MAX_SAMPLES: 4096,
@@ -266,7 +267,6 @@ export class PathTraceRenderManager {
       const { width, height } = resolveTargetDimensions(engine, scale, explicitW, explicitH, tracer.device?.limits || null);
 
       snapshot = captureScene(engine, this.app.sceneManager, camera);
-      snapshot.prepareGeometry();
       if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
       const sourceCamera = camera || engine.camera;
       const tracingCamera = cloneTracingCamera(sourceCamera, width / height);
@@ -340,6 +340,8 @@ export class PathTraceRenderManager {
         ms: performance.now() - startedAt,
         meshCount: snapshot.meshCount,
         triangleCount: packed.tlas?.effectiveTriCount || packed.abiViews?.gpuTriCount || packed.triCount || 0,
+        uniqueTriangleCount: packed.tlas?.uniqueTriCount ?? packed.triCount,
+        collapsedTriangles: snapshot.collapsedTriangles,
         bakedSkinned: snapshot.bakedSkinned,
         skippedSkinned: snapshot.skippedSkinned,
         skippedMaterial: snapshot.skippedMaterial,
@@ -355,7 +357,7 @@ export class PathTraceRenderManager {
     }
   }
 
-  /** CPU path tracer written in Rust (WASM), tiled over Web Workers. No triangle cap, no GPU needed. */
+  /** CPU path tracer written in Rust (WASM), tiled over Web Workers. Shares the native geometry budget with WebGPU. */
   async renderRust({
     samples = 64,
     scale = 0.5,
@@ -381,7 +383,6 @@ export class PathTraceRenderManager {
 
     this.busy = true;
     this._cancelled = false;
-    let snapshot;
     try {
       onProgress?.(0, 0, 'Packing scene for Rust kernel…');
       const [{ packSceneForRust }, { renderRust }] = await Promise.all([
@@ -389,12 +390,16 @@ export class PathTraceRenderManager {
         import('./rust-render-bridge.js'),
       ]);
       if (this._cancelled || signal?.aborted) return null;
-      snapshot = captureScene(engine, this.app.sceneManager, camera);
-      snapshot.prepareGeometry();
-      if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
-      const sourceCamera = camera || engine.camera;
-      const tracingCamera = cloneTracingCamera(sourceCamera, width / height);
-      const packed = packSceneForRust({ scene: snapshot.scene, camera: tracingCamera, width, height, supportTlas: true });
+      const snapshot = captureScene(engine, this.app.sceneManager, camera);
+      let packed;
+      try {
+        if (!snapshot.meshCount) throw new Error('No visible PBR meshes found in scene to render.');
+        const tracingCamera = cloneTracingCamera(camera || engine.camera, width / height);
+        packed = packSceneForRust({ scene: snapshot.scene, camera: tracingCamera, width, height, supportTlas: true });
+      } finally {
+        // CPU packing is complete. Only counters are needed while workers run.
+        snapshot.dispose();
+      }
       const ac = new AbortController();
       const unlinkAbort = linkAbortSignal(ac, signal);
       const poll = setInterval(() => { if (this._cancelled) ac.abort(); }, 100);
@@ -404,6 +409,7 @@ export class PathTraceRenderManager {
       let result;
       try {
         result = await renderRust(packed, {
+          consumePacked: true,
           width,
           height,
           samples,
@@ -445,16 +451,18 @@ export class PathTraceRenderManager {
         samples,
         denoised: denoise,
         engine: 'rust',
+        threadsUsed: result.threadsUsed,
         ms: result.ms,
         meshCount: snapshot.meshCount,
         triangleCount: packed.tlas?.effectiveTriCount || packed.abiViews?.gpuTriCount || packed.triCount || 0,
+        uniqueTriangleCount: packed.tlas?.uniqueTriCount ?? packed.triCount,
+        collapsedTriangles: snapshot.collapsedTriangles,
         bakedSkinned: snapshot.bakedSkinned,
         skippedSkinned: snapshot.skippedSkinned,
         skippedMaterial: snapshot.skippedMaterial,
         environmentSkipped: snapshot.environmentSkipped,
       };
     } finally {
-      snapshot?.dispose();
       this.busy = false;
     }
   }
@@ -649,6 +657,7 @@ export class PathTraceRenderManager {
           progress.style.width = '100%';
           const sec = result.ms ? ` · ${(result.ms / 1000).toFixed(2)}s` : '';
           status.textContent = `Done: ${result.width}×${result.height} · ${result.samples} samples · ${result.meshCount} mesh` + sec +
+            (result.threadsUsed ? ` · ${result.threadsUsed} CPU thread${result.threadsUsed === 1 ? '' : 's'}` : '') +
             (result.fallbackFrom ? ` · ${result.fallbackFrom.toUpperCase()}→Rust fallback` : '') +
             (result.denoised ? ' · denoised' : '') +
             (result.bakedSkinned ? ` · ${result.bakedSkinned} skinned mesh (current pose)` : '') +

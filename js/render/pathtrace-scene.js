@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { budgetSnapshot } from './trace-snapshot-budget.js';
+import { hasActiveMorphTargets, sceneInstanceCount, unwrapMeshMaterial } from './trace-geometry.js';
 import { getShaderGraphForMaterial, bakeShaderGraphTextures } from '../core/shader-graph.js';
 import { applyCameraProjectionForAspect } from '../core/camera-manager.js';
 
@@ -205,18 +207,23 @@ export function cloneTracingCamera(source, aspect, options = {}) {
   return camera;
 }
 
-export function buildTracingScene({ scene, rootContainer = null, lightsGroup = null, fallbackLights = true, maxTriangles = 200000, bakeShaderGraphs = true, preserveInstancing = false }) {
+export function buildTracingScene({ scene, rootContainer = null, lightsGroup = null, fallbackLights = true, maxTriangles = 200000, bakeShaderGraphs = true, preserveInstancing = false, maxInstances }) {
   const out = new THREE.Scene();
   out.background = scene.background?.isColor ? scene.background.clone() : null;
   const resources = new Set();
   const materials = new Map();
   const textures = new Map();
   const geometries = new Map();
+  const pending = [];
+  let budget;
   const visited = new Set();
   const result = {
     scene: out, meshCount: 0, lightCount: 0, bakedSkinned: 0, skippedSkinned: 0, skippedMaterial: 0,
     triangleCount: 0, environmentSkipped: false, bakedInstanceColors: 0,
     prepareGeometry() {
+      // Both native packers consume the original groups, colours and draw range.
+      // The flat geometry generator alone needs RGBA padding and a mesh per group.
+      if (preserveInstancing) return;
       const meshNodes = [];
       out.traverse((node) => { if (node.isMesh) meshNodes.push(node); });
       for (const mesh of meshNodes) {
@@ -233,8 +240,6 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
         const total = geometry.index?.count ?? geometry.attributes.position.count;
         const multiple = Array.isArray(mesh.material);
         if (!multiple && geometry.drawRange.start === 0 && geometry.drawRange.count >= total) continue;
-        // Preserve InstancedMesh natively so scene-abi-adapter keeps BLAS/TLAS instancing & multi-material groups intact.
-        if (mesh.isInstancedMesh && geometry.drawRange.start === 0 && geometry.drawRange.count >= total) continue;
         // The generator ignores drawRange and assigns one material per mesh instead of per group.
         const groups = multiple ? geometry.groups : [{ start: 0, count: total }];
         for (const group of groups) {
@@ -251,14 +256,7 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
           part.clearGroups();
           part.setDrawRange(0, Infinity);
           resources.add(part);
-          let child;
-          if (mesh.isInstancedMesh) {
-            child = new THREE.InstancedMesh(part, material, mesh.count);
-            child.instanceMatrix.copy(mesh.instanceMatrix);
-            if (mesh.instanceColor) child.instanceColor = mesh.instanceColor.clone();
-          } else {
-            child = new THREE.Mesh(part, material);
-          }
+          const child = new THREE.Mesh(part, material);
           child.name = mesh.name;
           child.matrix.copy(mesh.matrix);
           child.matrixAutoUpdate = false;
@@ -273,6 +271,10 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     dispose() {
       for (const resource of resources) resource.dispose();
       resources.clear();
+      geometries.clear();
+      textures.clear();
+      materials.clear();
+      visited.clear();
       out.clear();
     }
   };
@@ -451,12 +453,13 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     geometry.computeBoundingSphere();
   }
   function copyGeometry(node) {
-    if (!geometries.has(node.geometry) || node.isSkinnedMesh || node.morphTargetInfluences?.some((n) => n !== 0)) {
+    const morph = hasActiveMorphTargets(node);
+    if (!geometries.has(node.geometry) || node.isSkinnedMesh || morph) {
       const geometry = node.geometry.clone();
       resources.add(geometry);
       if (node.isSkinnedMesh) {
         bakeSkin(node, geometry);
-      } else if (node.morphTargetInfluences?.some((n) => n !== 0)) {
+      } else if (morph) {
         const position = geometry.attributes.position;
         const vertex = new THREE.Vector3();
         for (let i = 0; i < position.count; i++) {
@@ -466,6 +469,12 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
         geometry.morphAttributes = {};
         geometry.computeVertexNormals();
       } else {
+        const compact = budget?.replacements.get(node.geometry);
+        if (compact) {
+          geometry.setIndex(compact.index);
+          geometry.groups = compact.groups;
+          geometry.drawRange = compact.drawRange;
+        }
         geometries.set(node.geometry, geometry);
       }
       return geometry;
@@ -474,8 +483,7 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
   }
   function addMesh(node, geometry, material, matrix) {
     const triangles = (geometry.index?.count ?? geometry.attributes.position.count) / 3;
-    result.triangleCount += triangles;
-    if (result.triangleCount > maxTriangles) throw new Error(`Scene exceeds the ${maxTriangles} triangles limit for Path Tracing.`);
+    if (!preserveInstancing) result.triangleCount += triangles;
     const mesh = new THREE.Mesh(geometry, material);
     mesh.name = node.name;
     mesh.matrix.copy(matrix);
@@ -483,129 +491,134 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     out.add(mesh);
     result.meshCount++;
   }
+  function copyMesh(node, original) {
+    const list = Array.isArray(original) ? original : [original];
+    let copied = list.map(copyMaterial);
+    let geometry = copyGeometry(node);
+    // For UV0-only GPU path tracer (bakeShaderGraphs===true), faithfully resolve aoMap/lightMap UV1
+    // either by copying uv1->uv (when no UV0 maps exist) or reprojecting UV1 pixels into UV0 space.
+    if (bakeShaderGraphs && geometry.attributes?.uv1) {
+      const uv1MatNeedsFix = copied.some((m) => (m.aoMap?.channel === 1) || (m.lightMap?.channel === 1));
+      if (uv1MatNeedsFix) {
+        const hasUv0Maps = copied.some((m) => {
+          for (const k of Object.keys(m)) {
+            if (k === 'aoMap' || k === 'lightMap') continue;
+            if (m[k]?.isTexture) return true;
+          }
+          return false;
+        });
+        if (!hasUv0Maps) {
+          // Mesh only maps UV1 (aoMap/lightMap): copy uv1 coordinates into uv0 directly (zero loss!)
+          if (geometries.get(node.geometry) === geometry) {
+            geometry = geometry.clone();
+            resources.add(geometry);
+          }
+          geometry.setAttribute('uv', geometry.attributes.uv1.clone());
+          copied = copied.map((m) => {
+            if (m.aoMap?.channel !== 1 && m.lightMap?.channel !== 1) return m;
+            const mc = m.clone();
+            resources.add(mc);
+            if (mc.aoMap?.channel === 1) {
+              const t = mc.aoMap.clone(); t.channel = 0; t.needsUpdate = true; resources.add(t); mc.aoMap = t;
+            }
+            if (mc.lightMap?.channel === 1) {
+              const t = mc.lightMap.clone(); t.channel = 0; t.needsUpdate = true; resources.add(t); mc.lightMap = t;
+            }
+            return mc;
+          });
+        } else {
+          const differs = _uvAttrsDiffer(geometry.attributes.uv, geometry.attributes.uv1);
+          copied = copied.map((m) => {
+            if (m.aoMap?.channel !== 1 && m.lightMap?.channel !== 1) return m;
+            const mc = m.clone();
+            resources.add(mc);
+            for (const slot of ['aoMap', 'lightMap']) {
+              const tex = mc[slot];
+              if (!tex || tex.channel !== 1) continue;
+              if (differs) {
+                const rebaked = _reprojectUv1ToUv0Texture(tex, geometry, 128);
+                if (rebaked) {
+                  resources.add(rebaked);
+                  mc[slot] = rebaked;
+                  continue;
+                }
+              }
+              const t = tex.clone(); t.channel = 0; t.needsUpdate = true; resources.add(t); mc[slot] = t;
+            }
+            return mc;
+          });
+        }
+      }
+    } else if (bakeShaderGraphs) {
+      // No uv1 attribute present; clear channel=1 on aoMap/lightMap cleanly
+      copied = copied.map((m) => {
+        if (m.aoMap?.channel !== 1 && m.lightMap?.channel !== 1) return m;
+        const mc = m.clone();
+        resources.add(mc);
+        if (mc.aoMap?.channel === 1) { const t = mc.aoMap.clone(); t.channel = 0; resources.add(t); mc.aoMap = t; }
+        if (mc.lightMap?.channel === 1) { const t = mc.lightMap.clone(); t.channel = 0; resources.add(t); mc.lightMap = t; }
+        return mc;
+      });
+    }
+    const material = Array.isArray(original) ? copied : copied[0];
+    if (node.isInstancedMesh) {
+      if (preserveInstancing) {
+        const activeCount = sceneInstanceCount(node);
+        const im = new THREE.InstancedMesh(geometry, material, activeCount);
+        im.name = node.name;
+        im.instanceMatrix.array.set(node.instanceMatrix.array.subarray(0, activeCount * 16));
+        im.instanceMatrix.needsUpdate = true;
+        if (node.instanceColor) {
+          im.instanceColor = new THREE.InstancedBufferAttribute(
+            new Float32Array(node.instanceColor.array.subarray(0, activeCount * 3)),
+            3
+          );
+          result.bakedInstanceColors += activeCount;
+        }
+        im.matrix.copy(node.matrixWorld);
+        im.matrixAutoUpdate = false;
+        out.add(im);
+        result.meshCount++;
+        result.instanceCount = (result.instanceCount || 0) + activeCount;
+        return;
+      }
+      const instance = new THREE.Matrix4();
+      const instanceColor = new THREE.Color();
+      for (let i = 0; i < node.count; i++) {
+        node.getMatrixAt(i, instance);
+        let mat = material;
+        if (node.instanceColor) {
+          node.getColorAt(i, instanceColor);
+          mat = Array.isArray(material) ? material.map((m) => tintMaterial(m, instanceColor)) : tintMaterial(material, instanceColor);
+          result.bakedInstanceColors++;
+        }
+        addMesh(node, geometry, mat, instance.premultiply(node.matrixWorld));
+      }
+    } else {
+      addMesh(node, geometry, material, node.matrixWorld);
+      if (node.isSkinnedMesh) result.bakedSkinned++;
+    }
+  }
   function visit(node, root) {
     if (visited.has(node) || excluded(node, root)) return;
     visited.add(node);
     if (node.isMesh) {
-      const original = node.userData?.__preFlatMaterial || node.userData?.__originalMaterial || node.material;
+      const original = unwrapMeshMaterial(node);
       const list = Array.isArray(original) ? original : [original];
       if (!list.length || !list.every(isPBR)) { result.skippedMaterial++; return; }
       if (node.isSkinnedMesh && (!node.skeleton || !node.geometry.attributes.skinIndex || !node.geometry.attributes.skinWeight)) {
         result.skippedSkinned++;
         return;
       }
+      if (preserveInstancing) {
+        if (sceneInstanceCount(node) > 0) pending.push(node);
+        return;
+      }
       const triangles = (node.geometry.index?.count ?? node.geometry.attributes.position.count) / 3;
-      const keepInstanced = preserveInstancing && node.isInstancedMesh;
-      if (result.triangleCount + triangles * (node.isInstancedMesh && !keepInstanced ? node.count : 1) > maxTriangles) {
+      if (result.triangleCount + triangles * (node.isInstancedMesh ? node.count : 1) > maxTriangles) {
         throw new Error(`Scene exceeds the ${maxTriangles} triangles limit for Path Tracing.`);
       }
-      let copied = list.map(copyMaterial);
-      let geometry = copyGeometry(node);
-      // For UV0-only GPU path tracer (bakeShaderGraphs===true), faithfully resolve aoMap/lightMap UV1
-      // either by copying uv1->uv (when no UV0 maps exist) or reprojecting UV1 pixels into UV0 space.
-      if (bakeShaderGraphs && geometry.attributes?.uv1) {
-        const uv1MatNeedsFix = copied.some((m) => (m.aoMap?.channel === 1) || (m.lightMap?.channel === 1));
-        if (uv1MatNeedsFix) {
-          const hasUv0Maps = copied.some((m) => {
-            for (const k of Object.keys(m)) {
-              if (k === 'aoMap' || k === 'lightMap') continue;
-              if (m[k]?.isTexture) return true;
-            }
-            return false;
-          });
-          if (!hasUv0Maps) {
-            // Mesh only maps UV1 (aoMap/lightMap): copy uv1 coordinates into uv0 directly (zero loss!)
-            if (geometries.get(node.geometry) === geometry) {
-              geometry = geometry.clone();
-              resources.add(geometry);
-            }
-            geometry.setAttribute('uv', geometry.attributes.uv1.clone());
-            copied = copied.map((m) => {
-              if (m.aoMap?.channel !== 1 && m.lightMap?.channel !== 1) return m;
-              const mc = m.clone();
-              resources.add(mc);
-              if (mc.aoMap?.channel === 1) {
-                const t = mc.aoMap.clone(); t.channel = 0; t.needsUpdate = true; resources.add(t); mc.aoMap = t;
-              }
-              if (mc.lightMap?.channel === 1) {
-                const t = mc.lightMap.clone(); t.channel = 0; t.needsUpdate = true; resources.add(t); mc.lightMap = t;
-              }
-              return mc;
-            });
-          } else {
-            const differs = _uvAttrsDiffer(geometry.attributes.uv, geometry.attributes.uv1);
-            copied = copied.map((m) => {
-              if (m.aoMap?.channel !== 1 && m.lightMap?.channel !== 1) return m;
-              const mc = m.clone();
-              resources.add(mc);
-              for (const slot of ['aoMap', 'lightMap']) {
-                const tex = mc[slot];
-                if (!tex || tex.channel !== 1) continue;
-                if (differs) {
-                  const rebaked = _reprojectUv1ToUv0Texture(tex, geometry, 128);
-                  if (rebaked) {
-                    resources.add(rebaked);
-                    mc[slot] = rebaked;
-                    continue;
-                  }
-                }
-                const t = tex.clone(); t.channel = 0; t.needsUpdate = true; resources.add(t); mc[slot] = t;
-              }
-              return mc;
-            });
-          }
-        }
-      } else if (bakeShaderGraphs) {
-        // No uv1 attribute present; clear channel=1 on aoMap/lightMap cleanly
-        copied = copied.map((m) => {
-          if (m.aoMap?.channel !== 1 && m.lightMap?.channel !== 1) return m;
-          const mc = m.clone();
-          resources.add(mc);
-          if (mc.aoMap?.channel === 1) { const t = mc.aoMap.clone(); t.channel = 0; resources.add(t); mc.aoMap = t; }
-          if (mc.lightMap?.channel === 1) { const t = mc.lightMap.clone(); t.channel = 0; resources.add(t); mc.lightMap = t; }
-          return mc;
-        });
-      }
-      const material = Array.isArray(original) ? copied : copied[0];
-      if (node.isInstancedMesh) {
-        if (preserveInstancing) {
-          const activeCount = Math.max(0, Math.min(node.count | 0, node.instanceMatrix?.count ?? 0));
-          if (activeCount <= 0) return;
-          const im = new THREE.InstancedMesh(geometry, material, activeCount);
-          im.name = node.name;
-          im.instanceMatrix.array.set(node.instanceMatrix.array.subarray(0, activeCount * 16));
-          im.instanceMatrix.needsUpdate = true;
-          if (node.instanceColor) {
-            im.instanceColor = new THREE.InstancedBufferAttribute(
-              new Float32Array(node.instanceColor.array.subarray(0, activeCount * 3)),
-              3
-            );
-            result.bakedInstanceColors += activeCount;
-          }
-          im.matrix.copy(node.matrixWorld);
-          im.matrixAutoUpdate = false;
-          out.add(im);
-          result.triangleCount += triangles;
-          result.meshCount++;
-          result.instanceCount = (result.instanceCount || 0) + activeCount;
-          return;
-        }
-        const instance = new THREE.Matrix4();
-        const instanceColor = new THREE.Color();
-        for (let i = 0; i < node.count; i++) {
-          node.getMatrixAt(i, instance);
-          let mat = material;
-          if (node.instanceColor) {
-            node.getColorAt(i, instanceColor);
-            mat = Array.isArray(material) ? material.map((m) => tintMaterial(m, instanceColor)) : tintMaterial(material, instanceColor);
-            result.bakedInstanceColors++;
-          }
-          addMesh(node, geometry, mat, instance.premultiply(node.matrixWorld));
-        }
-      } else {
-        addMesh(node, geometry, material, node.matrixWorld);
-        if (node.isSkinnedMesh) result.bakedSkinned++;
-      }
+      copyMesh(node, original);
       return;
     }
     let light;
@@ -679,6 +692,16 @@ export function buildTracingScene({ scene, rootContainer = null, lightsGroup = n
     const root = rootContainer || scene;
     refreshWorldMatrices(root, true);
     root.traverse((node) => visit(node, root));
+    if (preserveInstancing) {
+      budget = budgetSnapshot(pending, maxTriangles, maxInstances);
+      result.triangleCount = budget.triangleCount;
+      result.collapsedTriangles = budget.collapsedTriangles;
+      for (const node of pending) {
+        if (budget.routes.has(node)) copyMesh(node, unwrapMeshMaterial(node));
+      }
+      pending.length = 0;
+      budget = null;
+    }
     if (lightsGroup) {
       refreshWorldMatrices(lightsGroup, true);
       lightsGroup.traverse((node) => { if (node.isLight) visit(node, lightsGroup); });
