@@ -169,6 +169,8 @@ export async function openPrintDialog(app) {
     if (!plan) return;
     try {
       const layout = printPlacement(plan,options());
+      // Ignore sub-micrometre roundoff only in the UI, never in file coordinates.
+      if (Math.abs(layout.min.z) < 1e-5) layout.min.z = 0;
       const detailed = draw(canvas,plan,layout);
       count.textContent = plan.parts.length + (vi?' chi tiết':' parts') + (detailed?'':(vi?' · Chỉ hiện khung bao':' · Bounds only'));
       const below = layout.min.z < 0;
@@ -178,7 +180,9 @@ export async function openPrintDialog(app) {
         : (plan.mixed && axis.value === 'auto' ? (vi?'Cảnh hỗn hợp dùng Y. ':'Mixed sources use Y up. ') : '')
           + (plan.parts.length < 2 ? '' : place.value === 'bed'
             ? (vi?'Một mẫu giữ nguyên các khối, không giữ tên riêng. ':'One object keeps the shells, without individual names. ')
-            : (vi?'Mỗi phần có tên riêng. Slicer có thể đặt lại từng phần. ':'Named parts may move independently in the slicer. '))
+            : place.value === 'parts'
+              ? (vi?'Từng phần đã được tách và đặt xuống bàn. Vị trí lắp ráp thay đổi. ':'Parts spaced apart on the bed. Assembly positions change. ')
+              : (vi?'Giữ tọa độ thế giới. Có thể cần đặt lại từng phần. ':'World positions preserved. Some parts may need repositioning. '))
           + (vi?'Kiểm tra hướng, bàn in và phần đỡ trong slicer.':'Check orientation, bed size and supports in your slicer.');
       save.disabled = false;
     } catch (e) { fail(e); }

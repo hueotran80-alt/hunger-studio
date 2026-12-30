@@ -397,7 +397,20 @@ await test('3MF uses one bed transform across mirrored instances, preserves cont
     const volume = faces.slice(i*12,i*12+12).reduce((s,[a,b,c])=>s+points[a].dot(points[b].clone().cross(points[c]))/6,0);
     assert.ok(volume>0);
   }
-  assert.equal(writer.encode(plan,{separateParts:true}).meshCount,3);
+  const separate=writer.encode(plan,{separateParts:true});
+  assert.equal(separate.meshCount,3);
+  const boxes=Array.from(separate.xml.matchAll(/<vertices>([\s\S]+?)<\/vertices>/g),([,verts])=>
+    new THREE.Box3().setFromPoints(Array.from(verts.matchAll(/<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"/g),
+      m=>new THREE.Vector3(...m.slice(1).map(Number)))));
+  assert.equal(boxes.length,3);
+  for (const [i,box] of boxes.entries()) {
+    assert.ok(Math.abs(box.min.z)<1e-6,'each named part starts on the bed');
+    assert.ok(Math.abs(box.max.z-(i?14:6))<1e-5);
+    for (const prev of boxes.slice(0,i)) assert.ok(!prev.intersectsBox(box),'separate XY footprints');
+  }
+  const extent=boxes.reduce((b,p)=>b.union(p),new THREE.Box3());
+  assert.ok(extent.getSize(new THREE.Vector3()).distanceTo(separate.layout.size)<1e-5);
+  assert.equal(writer.encode(plan).xml,xml,'separate layout must not mutate the assembly');
   assert.ok(printPlacement(plan,{upAxis:'y'}).size.distanceTo(new THREE.Vector3(80,20,52))<1e-5);
   assert.ok(printPlacement(plan,{placeOnBed:false}).min.z<0);
   delete base.userData.cadSourceFormat;

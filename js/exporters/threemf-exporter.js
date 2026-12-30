@@ -40,8 +40,35 @@ function stepPart(mesh) {
   return data?.sourceFormat === 'occt-brep' && !!data.occtBrep && typeof data.cadSource?.name === 'string';
 }
 
-// One rigid transform for the whole build, never one offset per part. Auto
-// is a convention, not a claim that STEP defines a universal manufacturing up.
+function buildBounds({ min, max }, up) {
+  if (up === 'z') return new THREE.Box3(min.clone(),max.clone());
+  return new THREE.Box3(new THREE.Vector3(min.x,-max.z,min.y),new THREE.Vector3(max.x,-min.z,max.y));
+}
+
+// In separate mode the slicer treats every part as a new print. Preserve
+// orientation and scale, but give each its own first layer and XY footprint.
+function separateLayout(parts, up) {
+  const gap = 4; // mm of clearance between adjacent bounding boxes
+  const rows = parts.map(part => {
+    const box = buildBounds(part.bounds, up);
+    return { part, min:box.min, size:box.getSize(new THREE.Vector3()) };
+  }).sort((a,b)=>b.size.y-a.size.y);
+  const width = Math.sqrt(rows.reduce((a,{size:s})=>a+(s.x+gap)*(s.y+gap),0));
+  const offsets = new Map(), size = new THREE.Vector3();
+  let x=0, y=0;
+  for (const row of rows) {
+    if (x && x+row.size.x>width) {
+      y=size.y+gap;
+      x=0;
+    }
+    offsets.set(row.part, new THREE.Vector3(x,y,0).sub(row.min));
+    size.max(new THREE.Vector3(x,y,0).add(row.size));
+    x+=row.size.x+gap;
+  }
+  return { up, onBed:true, min:new THREE.Vector3(), size, offsets };
+}
+
+// An assembly moves as one object. Keep-world exchange never changes placement.
 export function printPlacement(plan, options = {}) {
   const { bounds, stepOnly } = plan;
   const axis = options.upAxis ?? (options.swapYZ == null ? 'auto' : options.swapYZ ? 'y' : 'z');
@@ -50,9 +77,8 @@ export function printPlacement(plan, options = {}) {
   // Preserve the low-level world-space exchange path for ordinary meshes and
   // explicit swapYZ callers. The print dialog always defaults to bed placement.
   const onBed = options.placeOnBed ?? (stepOnly && options.swapYZ == null);
-  const { min, max } = bounds;
-  const low = up === 'z' ? min.clone() : new THREE.Vector3(min.x, -max.z, min.y);
-  const high = up === 'z' ? max.clone() : new THREE.Vector3(max.x, -min.z, max.y);
+  if (onBed && options.separateParts && plan.parts.length > 1) return separateLayout(plan.parts, up);
+  const { min:low, max:high } = buildBounds(bounds, up);
   const size = high.sub(low);
   const offset = onBed ? low.clone().negate() : new THREE.Vector3();
   return { up, onBed, size, offset, min: low.add(offset) };
@@ -61,7 +87,7 @@ export function printPlacement(plan, options = {}) {
 export function printVertex(part, i, layout, p) {
   p.fromArray(part.positions, i).applyMatrix4(part.world);
   if (layout.up === 'y') p.set(p.x, -p.z, p.y);
-  return p.add(layout.offset);
+  return p.add(layout.offsets ? layout.offsets.get(part) : layout.offset);
 }
 
 export class ThreeMFExporter {
@@ -149,10 +175,12 @@ export class ThreeMFExporter {
         if (!Number.isFinite(det) || !det) throw new Error('Invalid or zero scale on 3MF part.');
         const reverse = (det < 0) !== (volume < 0);
         world.premultiply(new THREE.Matrix4().makeScale(scale, scale, scale));
+        const partBounds = new THREE.Box3();
         for (let i = 0; i < positions.length; i += 3) {
-          bounds.expandByPoint(vTmp.fromArray(positions, i).applyMatrix4(world));
+          partBounds.expandByPoint(vTmp.fromArray(positions, i).applyMatrix4(world));
         }
-        parts.push({ name: mesh.name, positions, indices, world, reverse, materialIds });
+        bounds.union(partBounds);
+        parts.push({ name: mesh.name, positions, indices, world, reverse, materialIds, bounds:partBounds });
       }
     }
     if (!parts.length || bounds.isEmpty()) throw new Error('No printable instances.');
