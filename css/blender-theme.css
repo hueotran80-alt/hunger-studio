@@ -7070,7 +7070,7 @@ body.workspace-motion .mocap-advanced-only {
   }
 }
 
-#project-discard {
+.studio-decision {
   margin: auto;
   max-width: calc(100vw - 24px);
   padding: 20px;
@@ -7080,9 +7080,9 @@ body.workspace-motion .mocap-advanced-only {
   color: var(--b-text-primary);
   font: inherit;
 }
-#project-discard::backdrop { background: rgb(0 0 0 / 55%); }
-#project-discard p { margin: 10px 0 18px; }
-#project-discard button {
+.studio-decision::backdrop { background: rgb(0 0 0 / 55%); }
+.studio-decision p { margin: 10px 0 18px; max-width: 44ch; overflow-wrap: anywhere; line-height: 1.5; }
+.studio-decision button {
   padding: 6px 12px;
   cursor: pointer;
   background: var(--b-bg-subtle);
@@ -7097,7 +7097,8 @@ body.workspace-motion .mocap-advanced-only {
   .blender-header-right { margin-left: auto; flex-wrap: wrap; flex-shrink: 1; }
   .blender-header .workspace-tabs { order: 1; flex: 1 0 100%; }
 }
-#project-discard button[value="replace"] { margin-left: 8px; background: var(--danger-action); color: white; }
+.studio-decision button[value="replace"] { margin-left: 8px; background: var(--danger-action); color: white; }
+.studio-decision button[value="send"] { margin-left: 8px; background: var(--b-accent-blue); color: white; }
 
 /* Track 5.3 Wave 2: Lazy Inspector tabs & 2C React Data Island */
 .inspector-tab-loading,

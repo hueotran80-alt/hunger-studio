@@ -12,12 +12,15 @@ import { checkBudget, triangleCount } from './geometry/geometry-budget.js';
 import { runModifierStack, geometryWorkerAvailable } from './geometry-worker-client.js';
 import { ModifierStackCommand } from './geometry-commands.js';
 import {
-  executeModifier,
+  executeModifier, normalizeModifierParams,
   MODIFIER_TYPES,
   getModifierDisplayName,
   prepareBooleanDescriptors,
   syncBooleanCuttersInScene
 } from './modifiers.js';
+
+import { initOpenSubdiv } from './geometry/opensubdiv-adapter.js';
+import { initManifold } from './geometry/manifold-adapter.js';
 
 const cache = new WeakMap(); // mesh -> { key, geometry }
 
@@ -103,6 +106,10 @@ export async function evaluateStack(mesh, { quality = 'final', signal, onProgres
     });
     geometry = decodeGeometry(res.out);
   } else {
+    const active = name => list.some(d => d.enabled !== false && MODIFIER_TYPES[d.type] === MODIFIER_TYPES[name]);
+    if (active('subdivision')) await initOpenSubdiv();
+    if (active('boolean')) await initManifold();
+    if (signal?.aborted) throw new DOMException('Modifier evaluation aborted', 'AbortError');
     geometry = evaluateStackSync(mesh, list, onProgress, quality);
   }
   cache.set(mesh, { key: keyOf(mesh, quality), geometry });
@@ -171,12 +178,12 @@ export function addModifier(mesh, type, params = {}, opts = {}) {
     type: normType,
     name: label,
     enabled: true,
-    params: { ...defaults, ...params }
+    params: { ...defaults, ...normalizeModifierParams(normType, params) }
   }), { description: `Add ${label} modifier`, ...opts });
 }
 
 export function updateModifier(mesh, index, params, opts = {}) {
-  return mutate(mesh, (l) => { l[index] = { ...l[index], params: { ...l[index].params, ...params } }; }, { description: 'Update modifier', ...opts });
+  return mutate(mesh, (l) => { l[index] = { ...l[index], params: { ...l[index].params, ...normalizeModifierParams(l[index].type, params) } }; }, { description: 'Update modifier', ...opts });
 }
 
 export function removeModifier(mesh, index, opts = {}) {
@@ -221,7 +228,7 @@ export async function scrubModifier(mesh, index, params, opts = {}) {
   const prevGeom = mesh.geometry;
   const list = cloneDesc(getStack(mesh));
   if (!list[index]) return mesh.geometry;
-  list[index] = { ...list[index], params: { ...list[index].params, ...params } };
+  list[index] = { ...list[index], params: { ...list[index].params, ...normalizeModifierParams(list[index].type, params) } };
   mesh.userData.modifierStack = list;
   const myRev = bumpRevision(mesh);
 

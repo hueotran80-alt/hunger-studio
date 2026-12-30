@@ -2,7 +2,7 @@
 
 > Chi tiết kiến trúc đích (Phương án B — Thương mại đóng mã, 0% GPL/AGPL, `OpenCASCADE.js` cô lập Worker `LGPL-2.1`) & bản đồ `KEEP / REPLACE / REMOVE` xem [`docs/ARCHITECTURE_FLOW.md`](docs/ARCHITECTURE_FLOW.md).
 > Sổ lỗi kiểm chứng & bộ đếm tiến độ xem [`AUDIT.md`](AUDIT.md).
-> Nguyên tắc điều hành: **1-Track-Only · Xóa trước thêm sau · Tốn token cho nghĩ & test, code càng ngắn gọn đơn giản càng tốt · Tạm đóng băng bật thanh toán SePay/LemonSqueezy trong 4–8 tuần đầu.**
+> Nguyên tắc điều hành: **1-Track-Only · Xóa trước thêm sau · Tốn token cho nghĩ & test, code càng ngắn gọn đơn giản càng tốt · Giữ chế độ miễn phí. Việc thu phí cần quyết định riêng của chủ dự án.**
 
 ---
 
@@ -18,6 +18,8 @@
 - [x] **Tích hợp `@pixiv/three-vrm@3.6.1` (MIT — `11/12/2026`):** Tạo [js/animation/vrm-adapter.js](js/animation/vrm-adapter.js) (331L, 0 DOM deps) hỗ trợ VRM 0.x/1.0, `rotateVRM0`, normalized humanoid bones, ARKit expressions, SpringBone runtime, `MToonMaterial` export swap, và `bakeVRMNormalizedToRawTrack` (`Registry(28c/110t/10p/9e)`).
 - [x] **Đóng trọn nhóm `AUD-ALG-07, 08, 09, 16, 17, 18` (`11/12/2026`):** Vá dứt điểm `AUD-ALG-07` (swing-twist `100% ± 0.5°`), `AUD-ALG-08` (low-pass `1 - exp(-2π*fc*dt)`, `_lastFps`, median 15f `heightScale`), `AUD-ALG-09` (`convexHull` không dịch 2×), `AUD-ALG-16` (`fullbody_ik`, `math.rs` NaN, `kinematic_opt` `has_scale`), `AUD-ALG-17` (NLA SLERP, spatial hash `mirrorWeightsX`, twist-aware IK, `MeshBVH({indirect:true})`, Driver `^`, F-Curve), `AUD-ALG-18` (kinematic `bake()`, unwrap Euler, accumulator, revolute `[-π, π]`).
 - [x] **Cổng ra Track 1 (`11/12/2026` — PASS 100%):** `npm run test:fast` (69/69), `npm run test:browser` (14/14, 205 checks), `npm run build` (`0` `.map`) & `test_dist_production.mjs` (9/9), và chạy thật `shuffle_dance.mp4` → `Mannequin_CC0.glb` & `vrm1_synthetic.vrm` → xuất GLB/BVH/MP4 (H.264) kiểm chứng sạch trên **Blender 4.5.16 LTS & Godot 4.7.2 headless**.
+
+> Các mốc dưới đây ghi lịch sử triển khai. Xem [phạm vi định dạng và cách kiểm tra độc lập](docs/MODEL_FIDELITY.md) cho hiện trạng. Repo hiện công khai, quyền tác giả giữ nguyên.
 
 ## Track 2 — Modeling, Engineering CAD, Sculpt & UV (Kiểm chứng lại ngày `13/12/2026`)
 - [x] **Tích hợp bộ OSS WASM + Worker cô lập (`13/12/2026`):** **`Manifold-3D`** (CSG), Pixar **`OpenSubdiv`** (Subdiv), **`xatlas`** (UV Unwrap/Pack + UV thật cho `Mannequin_CC0.glb`, gỡ planar fallback UV), **`meshoptimizer` + `@gltf-transform`** (Simplify/LOD/GLB + nén sparse Project JSON), **`AssimpJS`** (lazy DCC import), và **`OpenCASCADE.js` (`LGPL-2.1`)** cô lập tuyệt đối trong standalone lazy Worker [`js/workers/cad-occt-worker.js`](js/workers/cad-occt-worker.js) (`OCCT_IN_ASSETS=0`, đăng ký qua `CommandRegistry`).
@@ -41,7 +43,7 @@
 - **Cổng ra Track 4:** External Agent (Antigravity/Claude/Cursor) gọi thành công toàn bộ công cụ MCP đang bật trên cảnh thật. Với `studio_generate_3d`, kiểm tra cả hai transport trả đúng `E_DISABLED` trong thời gian hoãn 4.11.
 - **Chốt Track 4 tại [4.13](docs/track4/THESIS_DEMO.md).** Kiểm thử hồi quy ngoại tuyến chạy trong CI. Thử nghiệm tính phí chạy riêng khi có ngân sách được duyệt. Chuyển sang Track 5 sau khi PR 4.13 và CI trên `main` đều đạt.
 
-## Track 5 — Pro UI chuẩn Blender/Maya, Cá nhân hóa, Add-ons SDK & Mở Billing GA
+## Track 5 — Pro UI chuẩn Blender/Maya, Cá nhân hóa, Add-ons SDK (Billing GA đang tạm dừng)
 - **Track 5.3 (đã merge vào `main` @ `ba78bd9` qua PR #47, CI 4/4 xanh ngày 26/12/2026):**
   - **1C — Hybrid Workspace:** `dockview-core@8.11.1` (MIT) quản lý panel/tab/floating/resize ngoài; `WorkspaceAreaManager` (`area-bsp.js`) giữ quyền BSP split/join, Quad View và WebGPU scissor bên trong; 1 canvas duy nhất, schema v2 thống nhất (`workspace-schema.js`) giữ `areaTree` + `dockviewLayout` và tự suspend trong Motion / `<=1024px`.
   - **2C — Progressive React:** tách `inspector.js` 7.037L → 22 file `<=500L` với lazy tabs (`material`/`modifier`/`armature`/`data`) + `src/ui/inspector-island.tsx` (React 19 + Radix Tabs) chỉ mount trong tab `'data'`; `agent-ui.js` chờ readiness thật (`openTabAndWait`) thay ngủ cố định 80 ms; giữ Three.js/WebGPU, Timeline, Graph, UV, Shader imperative.
@@ -49,4 +51,4 @@
 - **Track 5.4 — UI Studio và bố cục thích ứng (PR #48).** Giữ mật độ công cụ, thống kê đối tượng và Edit Mode tại viewport và thanh trạng thái, Copilot bên trái, bảng điều khiển thích ứng trên điện thoại. Lớp hộp thoại dùng React, TypeScript, Zustand, Radix FocusScope và dialog gốc. Giữ controller và canvas hiện có. Tách Cloud, Video, Share và CSS theo chức năng. Kiểm chứng `AUD-UI-01` đến `AUD-UI-14` bằng test hành vi trên dev/dist.
   - **Backlog riêng theo quyết định 26/12/2026.** `AUD-HYG-07` giữ mở cho việc chia nhỏ các file lõi cũ. Khi sửa từng phân hệ, kiểm tra hành vi trước và sau khi tách. Phạm vi PR #48 chỉ gồm phần tách giao diện 5.4, không yêu cầu viết lại lõi để merge.
 - **Track 5.5 — [Add-ons SDK 1.0](docs/track5/ADDONS_SDK.md)** · Gói cục bộ do người dùng duyệt, Worker riêng, lệnh và bảng qua Command Registry, chỉnh cảnh có Undo, xác nhận xoá, xuất định dạng riêng, dữ liệu theo gói và khởi động an toàn. Không cấp mạng, quyền chạy mã trên luồng chính hoặc quyền truy cập trực tiếp vào ứng dụng.
-- Bật OAuth Google/GitHub, Reset Password, SePay/LemonSqueezy live (`freeMode: false`, vá `AUD-SEC-10`) & smoke check production GA.
+- Việc bật thanh toán thật và triển khai production cần xác nhận riêng. Giữ `freeMode: true`.

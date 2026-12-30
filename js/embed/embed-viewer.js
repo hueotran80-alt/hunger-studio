@@ -8,14 +8,31 @@
  *   index.html?view=embed&glb=...        (redirects to embed.html)
  */
 import * as THREE from 'three';
+import { fitDistance, playbackBounds } from './embed-framing.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { gunzipSync } from 'three/addons/libs/fflate.module.js';
+import { Gunzip } from 'three/addons/libs/fflate.module.js';
 import { createGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-loader-factory.js';
 import { updateVRMRuntime } from '../animation/vrm-adapter.js';
-import { parseEmbedLocation, decodeSharePayload, pickAnimationClip, normalizeHexColor } from './embed-core.js';
-import { USDZExporter } from '../exporters/usdz-exporter.js';
+import { parseEmbedLocation, decodeSharePayload, pickAnimationClip, normalizeHexColor, MAX_INLINE_MODEL_BYTES } from './embed-core.js';
 
 const MAX_PIXEL_RATIO = 2;
+
+// Older engines without DecompressionStream. Stream small compressed chunks
+// so a bogus gzip trailer cannot cause one unbounded output allocation.
+function gunzip(bytes) {
+  const size = new DataView(bytes.buffer,bytes.byteOffset).getUint32(bytes.length-4,true);
+  if (size > MAX_INLINE_MODEL_BYTES) throw new Error('Inline model is too large.');
+  const out = new Uint8Array(size);
+  let pos = 0;
+  const decoder = new Gunzip(chunk => {
+    if (chunk.length > out.length-pos) throw new Error('Invalid gzip output size.');
+    out.set(chunk,pos);
+    pos += chunk.length;
+  });
+  for (let i=0;i<bytes.length;i+=4096) decoder.push(bytes.subarray(i,i+4096), i+4096>=bytes.length);
+  if (pos !== size) throw new Error('Incomplete gzip payload.');
+  return out;
+}
 
 /**
  * Box3.setFromObject uses bind-pose geometry bounds, which are wrong for
@@ -194,6 +211,7 @@ export class EmbedViewer {
     this.controls.autoRotateSpeed = 1.1;
     this.controls.target.set(0, 1, 0);
     this.controls.addEventListener('start', () => { this._userMoved = true; });
+    this.controls.addEventListener('change', () => { this._needsFrame = true; });
 
     this.modelGroup = new THREE.Group();
     this.scene.add(this.modelGroup);
@@ -330,22 +348,29 @@ export class EmbedViewer {
 
   _resize() {
     if (!this.renderer || !this.camera) return;
+    this._needsFrame = true;
     const width = this.host.clientWidth || window.innerWidth || 1;
     const height = this.host.clientHeight || window.innerHeight || 1;
+    const changed = this.camera.aspect !== width/height;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    if (changed && this._frameBounds) this._frameCamera();
   }
 
   _startLoop() {
     this.renderer.setAnimationLoop(() => {
-      if (this.disposed) return;
+      if (this.disposed || !this.ready) return;
       const dt = Math.min(this._clock.getDelta(), 0.1);
+      // The share dialog hosts a second WebGL context. Do not queue an
+      // identical shadow + color pass behind the editor on every idle tick.
+      if (this.controls.enabled) this.controls.update(dt);
+      if (!this.playing && !this._needsFrame) return;
+      this._needsFrame = false;
       if (this.mixer && this.playing) this.mixer.update(dt);
       if (this.model?.userData?.vrm) updateVRMRuntime(this.model, this.playing ? dt : 0);
-      if (this.controls.enabled) this.controls.update();
       this.renderer.render(this.scene, this.camera);
     });
   }
@@ -363,7 +388,10 @@ export class EmbedViewer {
       return this;
     }
 
-    const gltfHandle = createGLTFLoader({ draco: true, vrm: true });
+    const gltfHandle = createGLTFLoader({
+      draco:true, vrm:true, selfContained:true,
+      maxDecodedBytes:this.src ? Infinity : MAX_INLINE_MODEL_BYTES,
+    });
     this._draco = gltfHandle;
 
     try {
@@ -378,7 +406,7 @@ export class EmbedViewer {
         });
       } else {
         this._setStatus('Decompressing model…');
-        const bytes = await decodeSharePayload(this.payload, { gunzip: (buffer) => gunzipSync(buffer) });
+        const bytes = await decodeSharePayload(this.payload, { gunzip });
         const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
         gltf = await gltfHandle.loader.parseAsync(buffer, '');
       }
@@ -402,6 +430,10 @@ export class EmbedViewer {
     const { root } = finalizeLoadedGLTF(gltf);
     if (!root) throw new Error('File does not contain any scene');
 
+    const bounds = new THREE.Box3().setFromObject(root);
+    if (bounds.isEmpty() || ![...bounds.min.toArray(),...bounds.max.toArray()].every(Number.isFinite)) {
+      throw new Error('File does not contain a visible, bounded model.');
+    }
     this.model = root;
     this.modelGroup.add(root);
     root.traverse((node) => {
@@ -416,9 +448,10 @@ export class EmbedViewer {
       }
     });
 
-    if (this.options.fit) this._fitModel(root);
+    if (this.options.fit) this._fitModel(root, pickAnimationClip(gltf.animations || [], this.options.clip));
     this._placeGround(root);
     this._setupAnimations(gltf.animations || []);
+    this._needsFrame = true;
 
     if (this.options.ui && this._els.controls) this._els.controls.hidden = false;
     if (this.options.ui && this._els.ar) this._els.ar.hidden = false;
@@ -436,25 +469,22 @@ export class EmbedViewer {
     });
   }
 
-  _fitModel(root) {
-    const box = computeWorldBounds(root);
+  _fitModel(root, clip) {
+    this.modelGroup.position.setScalar(0);
+    this.modelGroup.updateMatrixWorld(true);
+    const box = playbackBounds(root,clip,computeWorldBounds);
     if (box.isEmpty()) return;
+    this.modelGroup.position.y = -box.min.y;
+    this.modelGroup.updateMatrixWorld(true);
+    this._frameBounds = box.translate(this.modelGroup.position);
+    this._frameCamera();
+  }
 
-    const size = box.getSize(new THREE.Vector3());
-    root.position.y -= box.min.y;
-    root.updateWorldMatrix(true, true);
-
-    box.copy(computeWorldBounds(root));
-    const center = box.getCenter(new THREE.Vector3());
-    size.copy(box.getSize(new THREE.Vector3()));
-
-    const vFov = THREE.MathUtils.degToRad(this.camera.fov);
-    const aspect = this.camera.aspect || 1;
-    const fitHeight = size.y / (2 * Math.tan(vFov / 2));
-    const fitWidth = size.x / (2 * Math.tan(vFov / 2) * Math.max(aspect, 0.2));
-    const distance = Math.max(fitHeight, fitWidth, size.z / 2, 1e-4) * 1.45;
-    const direction = new THREE.Vector3(1, 0.45, 1).normalize();
-
+  _frameCamera() {
+    const center = this._frameBounds.getCenter(new THREE.Vector3());
+    const size = this._frameBounds.getSize(new THREE.Vector3());
+    const direction = new THREE.Vector3(1,0.45,1).normalize();
+    const distance = fitDistance(size, direction, this.camera, this.controls.autoRotate);
     this._homeTarget = center.clone();
     this._homePosition = center.clone().addScaledVector(direction, distance);
     this._homeDistance = distance;
@@ -464,7 +494,7 @@ export class EmbedViewer {
     this.controls.maxDistance = Math.max(distance * 25, 0.01);
     this.camera.near = Math.max(distance / 200, 1e-6);
     this.camera.far = Math.max(distance * 40, 0.01);
-    this.resetView();
+    if (!this._userMoved) this.resetView();
     this._aimLights(center, Math.max(size.x, size.y, size.z, 1e-4));
   }
 
@@ -530,6 +560,10 @@ export class EmbedViewer {
       this.action.stop();
       this.mixer.uncacheAction(this.action.getClip(), this.model);
     }
+    if (this.currentClip && this.options.fit && !this._userMoved) {
+      this._fitModel(this.model, clip);
+      this._placeGround(this.model);
+    }
     const action = this.mixer.clipAction(clip);
     action.reset();
     action.enabled = true;
@@ -540,8 +574,11 @@ export class EmbedViewer {
       : Boolean(this.playing);
     this.action = action;
     this.currentClip = clip;
+    this._needsFrame = true;
     this.playing = shouldPlay;
-    if (this.playing) action.play();
+    action.play();
+    action.paused = !this.playing;
+    this.mixer.update(0);
     this._syncPlayButton();
     this._emit('clipchange', { clip: clip.name });
     return true;
@@ -580,6 +617,7 @@ export class EmbedViewer {
     const duration = this.currentClip.duration || 0;
     const time = Math.min(Math.max(Number(seconds) || 0, 0), duration);
     this.action.time = time;
+    this._needsFrame = true;
     this.action.paused = !this.playing;
     this.mixer.update(0);
     if (this.model?.userData?.vrm) updateVRMRuntime(this.model, 0, { resetSpring: true });
@@ -588,6 +626,7 @@ export class EmbedViewer {
 
   resetView() {
     if (!this._homePosition || !this._homeTarget) return;
+    this._needsFrame = true;
     this.camera.position.copy(this._homePosition);
     this.controls.target.copy(this._homeTarget);
     this.camera.lookAt(this._homeTarget);
@@ -622,6 +661,7 @@ export class EmbedViewer {
     else if (action === 'seek') this.seek(data.time);
     else if (action === 'setclip') this.setClip(String(data.clip || ''));
     else if (action === 'setcamera' && this.camera && this.controls) {
+      this._userMoved = true;
       if (Array.isArray(data.position) && data.position.length >= 3 && data.position.every(Number.isFinite)) {
         this.camera.position.set(data.position[0], data.position[1], data.position[2]);
       }
@@ -674,9 +714,16 @@ export class EmbedViewer {
   }
 
   async exportUSDZ() {
-    if (!this.model) throw new Error('Model is not loaded yet');
+    const model = this.model;
+    if (this.disposed || !model) throw new Error('Model is not loaded yet');
+    // Only AR export needs the static pose baker and USDZ writer.
+    const { USDZExporter } = await import('../exporters/usdz-exporter.js');
+    if (this.disposed || this.model !== model) throw new Error('Model changed during USDZ export.');
     const exporter = new USDZExporter();
-    const res = await exporter.parseAsync(this.model);
+    // The floor offset belongs to the viewer. Keep the document's own
+    // transform (including VRM axis correction) when exporting the pose.
+    const res = await exporter.parseAsync(model, { previewParent: this.modelGroup });
+    if (this.disposed || this.model !== model) throw new Error('Model changed during USDZ export.');
     const bytes = res?.bytes instanceof Uint8Array ? res.bytes : (res instanceof Uint8Array ? res : null);
     if (!bytes || !bytes.byteLength) {
       throw new Error('Failed to generate USDZ archive');

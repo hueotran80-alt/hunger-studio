@@ -10,11 +10,12 @@
  */
 
 import * as THREE from 'three';
+import { encodeGeometry, decodeGeometry } from './geometry/geometry-codec.js';
 import { solidifyMesh, displaceMesh, smoothMesh, randomizeMesh } from './geometry/deform-ops.js';
 import { bevelMesh } from './geometry/bevel.js';
 import { subdivideCatmullClark } from './geometry/catmull-clark.js';
 import { booleanManifold, isManifoldReady } from './geometry/manifold-adapter.js';
-import { subdivideOpenSubdiv, isOpenSubdivReady } from './geometry/opensubdiv-adapter.js';
+import { subdivideOpenSubdiv, isOpenSubdivReady, buildSubdivisionCage } from './geometry/opensubdiv-adapter.js';
 import {
   decimateMesh,
   screwMesh,
@@ -449,10 +450,11 @@ export class SubdivisionModifier {
    */
   static execute(geometry, params = {}) {
     const p = { ...this.defaultParams, ...params };
-    const rawLevels = p._renderQuality ? (p.renderLevels ?? p.subdivisions ?? p.levels ?? 1) : (p.subdivisions ?? p.levels ?? 1);
+    const preview = params.subdivisions ?? params.levels ?? params.level ?? 1;
+    const rawLevels = p._renderQuality ? (params.renderLevels ?? preview) : preview;
     const levels = Math.max(0, Math.min(4, Math.floor(rawLevels)));
     if (levels <= 0) return geometry.clone();
-    const type = p.subdivisionType || (p.smooth === false ? 'simple' : 'catmull-clark');
+    const type = params.subdivisionType || (p.smooth === false ? 'simple' : 'catmull-clark');
 
     if (type !== 'simple' && isOpenSubdivReady()) {
       const osdOut = subdivideOpenSubdiv(geometry, {
@@ -469,7 +471,7 @@ export class SubdivisionModifier {
       throw new Error('Rigged subdivision requires OpenSubdiv with Catmull-Clark and no crease.');
     }
     return subdivideCatmullClark(geometry, {
-      levels,
+      cage: buildSubdivisionCage(geometry), levels,
       subdivisionType: type,
       crease: p.crease ?? 0.0,
       uvSmooth: p.uvSmooth !== false
@@ -610,68 +612,13 @@ export function performBoolean(brushA, brushB, op = 'difference') {
   brushA.updateWorldMatrix(true, false);
   brushB.updateWorldMatrix(true, false);
 
-  // In three-bvh-csg, SUBTRACTION is A - B (Blender Difference), while DIFFERENCE is symmetric XOR.
-  const OP_MAP = {
-    difference: SUBTRACTION,
-    subtract: SUBTRACTION,
-    union: UNION,
-    intersect: INTERSECTION,
-    xor: DIFFERENCE,
-  };
-  const opKey = (op || 'difference').toLowerCase();
-  const csgOp = OP_MAP[opKey] !== undefined ? OP_MAP[opKey] : SUBTRACTION;
-
-  const geoA = brushA.geometry.clone();
-  const geoB = brushB.geometry.clone();
-  if (!geoA.attributes.normal) geoA.computeVertexNormals();
-  if (!geoB.attributes.normal) geoB.computeVertexNormals();
-
-  // Primary Boolean kernel: Manifold-3D (Apache-2.0, guaranteed watertight + fast)
-  if (isManifoldReady()) {
-    const invA = new THREE.Matrix4().copy(brushA.matrixWorld).invert();
-    const relMatrix = invA.multiply(brushB.matrixWorld);
-    const localB = geoB.clone().applyMatrix4(relMatrix);
-    const manOut = booleanManifold(geoA, localB, opKey, { preserveGroups: false });
-    localB.dispose();
-    if (manOut) {
-      geoA.dispose();
-      geoB.dispose();
-      return manOut;
-    }
-  }
-
-  const hasUv = Boolean(geoA.attributes.uv && geoB.attributes.uv);
-
-  const a = new Brush(geoA);
-  a.updateMatrixWorld();
-  const b = new Brush(geoB);
-  b.updateMatrixWorld();
-
-  // Đưa cả 2 brush vào cùng hệ quy chiếu thế giới để CSG đúng vị trí thật.
-  a.matrixWorld.copy(brushA.matrixWorld);
-  a.matrix.copy(brushA.matrixWorld);
-  b.matrixWorld.copy(brushB.matrixWorld);
-  b.matrix.copy(brushB.matrixWorld);
-
-  const evaluator = new Evaluator();
-  evaluator.useGroups = false; // giữ 1 material để không vỡ multi-material
-  evaluator.attributes = hasUv ? ['position', 'normal', 'uv'] : ['position', 'normal'];
-
+  const relativeMatrix = new THREE.Matrix4().copy(brushA.matrixWorld).invert().multiply(brushB.matrixWorld);
   try {
-    const result = evaluator.evaluate(a, b, csgOp);
-    // result là Group/BufferGeometry trong world space — quy về local của brushA.
-    const geom = result.geometry || (result.children?.[0]?.geometry);
-    if (!geom) return null;
-    const invA = new THREE.Matrix4().copy(brushA.matrixWorld).invert();
-    const local = geom.clone().applyMatrix4(invA);
-    local.computeBoundingBox();
-    local.computeBoundingSphere();
-    if (local.attributes.position && local.attributes.position.count > 0) {
-      local.computeVertexNormals();
-    }
-    return local;
+    return BooleanModifier.execute(brushA.geometry, {
+      operation: op, cutterGeometry: brushB.geometry, relativeMatrix, strict: true,
+    });
   } catch (err) {
-    console.error('[Modifiers] Boolean failed:', err);
+    console.warn('[Modifiers] Boolean failed:', err.message);
     return null;
   }
 }
@@ -710,15 +657,9 @@ export async function performBooleanAsync(brushA, brushB, op = 'difference', { m
       brushA.matrixWorld.toArray(), brushB.matrixWorld.toArray(), op
     );
     if (!out) return null;
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(out.position, 3));
-    if (out.normal) geom.setAttribute('normal', new THREE.BufferAttribute(out.normal, 3));
-    if (out.uv) geom.setAttribute('uv', new THREE.BufferAttribute(out.uv, 2));
-    if (out.index) geom.setIndex(new THREE.BufferAttribute(out.index, 1));
-    geom.applyMatrix4(new THREE.Matrix4().copy(brushA.matrixWorld).invert());
+    const geom = decodeGeometry(out);
     geom.computeBoundingBox();
     geom.computeBoundingSphere();
-    geom.computeVertexNormals();
     return geom;
   } catch (err) {
     console.warn('[Modifiers] worker boolean failed, fallback CPU:', err?.message);
@@ -753,36 +694,18 @@ function _normalizeCSGAttributes(geomA, geomB) {
     geomB.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(countB * 2), 2));
   }
 
-  // three-bvh-csg requires identical attribute sets between brushA and brushB
-  for (const attr of ['color', 'tangent']) {
-    const aAttr = geomA.attributes[attr];
-    const bAttr = geomB.attributes[attr];
-    if (!aAttr || !bAttr || aAttr.itemSize !== bAttr.itemSize) {
-      if (aAttr) geomA.deleteAttribute(attr);
-      if (bAttr) geomB.deleteAttribute(attr);
+  // Both solvers interpolate UV sets and linear vertex colors at cuts.
+  for (const key of ['uv1', 'uv2', 'uv3', 'color']) {
+    const a = geomA.attributes[key];
+    if (!a) continue;
+    const b = geomB.attributes[key];
+    if (!b || a.itemSize !== b.itemSize) {
+      const data = new Float32Array(countB * a.itemSize);
+      if (key === 'color') data.fill(1);
+      geomB.setAttribute(key, new THREE.BufferAttribute(data, a.itemSize));
     }
   }
   return true;
-}
-
-function _decodeEncodedCutter(enc) {
-  if (!enc || !enc.position) return null;
-  const g = new THREE.BufferGeometry();
-  const posArr = enc.position instanceof Float32Array ? enc.position.slice() : new Float32Array(enc.position);
-  g.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-  if (enc.normal) {
-    const nArr = enc.normal instanceof Float32Array ? enc.normal.slice() : new Float32Array(enc.normal);
-    g.setAttribute('normal', new THREE.BufferAttribute(nArr, 3));
-  }
-  if (enc.uv) {
-    const uvArr = enc.uv instanceof Float32Array ? enc.uv.slice() : new Float32Array(enc.uv);
-    g.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
-  }
-  if (enc.index) {
-    const idxArr = enc.index instanceof Uint32Array ? enc.index.slice() : new Uint32Array(enc.index);
-    g.setIndex(new THREE.BufferAttribute(idxArr, 1));
-  }
-  return g;
 }
 
 /**
@@ -850,6 +773,8 @@ export function prepareBooleanDescriptors(hostMesh, descriptors, sceneManager = 
 
         if (normType === 'curve' && targetObj.userData?.curveData) {
           p._curveSpine = evaluateCurveSpine(targetObj.userData.curveData);
+        } else if (normType === 'boolean' || normType === 'bool') {
+          p._cutterEncoded = encodeGeometry(targetObj.geometry);
         } else {
           const cg = targetObj.geometry;
           const enc = {
@@ -860,8 +785,7 @@ export function prepareBooleanDescriptors(hostMesh, descriptors, sceneManager = 
             colorItemSize: cg.attributes.color?.itemSize || 3,
             index: cg.index ? new Uint32Array(cg.index.array) : null,
           };
-          if (normType === 'boolean' || normType === 'bool') p._cutterEncoded = enc;
-          else p._targetEncoded = enc;
+          p._targetEncoded = enc;
         }
       }
     }
@@ -1014,7 +938,7 @@ export class BooleanModifier {
 
     let cutterGeom = null;
     if (cfg._cutterEncoded?.position) {
-      cutterGeom = _decodeEncodedCutter(cfg._cutterEncoded);
+      cutterGeom = decodeGeometry(cfg._cutterEncoded);
       if (cutterGeom && Array.isArray(cfg._relativeMatrix) && cfg._relativeMatrix.length === 16) {
         cutterGeom.applyMatrix4(new THREE.Matrix4().fromArray(cfg._relativeMatrix));
       }
@@ -1047,47 +971,48 @@ export class BooleanModifier {
 
     if (!cutterGeom) return geometry.clone();
 
-    if (isManifoldReady() && cfg.solver !== 'bvh') {
-      const manOut = booleanManifold(geometry, cutterGeom, opKey, { preserveGroups: false });
-      if (manOut) {
-        cutterGeom.dispose();
-        return manOut;
-      }
-    }
-
+    // The modifier only returns geometry. Keep the host material indices;
+    // new faces use a real host slot, never the cutter's helper material.
+    const slots = new Set(geometry.groups.map(group => group.materialIndex));
+    const cutSlot = slots.has(cfg.cutMaterialIndex) ? cfg.cutMaterialIndex : (geometry.groups[0]?.materialIndex ?? 0);
+    cutterGeom.clearGroups();
     const geomA = geometry.clone();
-    if (!_normalizeCSGAttributes(geomA, cutterGeom)) {
-      geomA.dispose();
-      cutterGeom.dispose();
-      return geometry.clone();
-    }
-
-    const a = new Brush(geomA);
-    a.updateMatrixWorld();
-    const b = new Brush(cutterGeom);
-    b.updateMatrixWorld();
-
-    const evaluator = new Evaluator();
-    evaluator.useGroups = false;
-
     try {
-      const result = evaluator.evaluate(a, b, csgOp);
-      const out = result?.geometry || result?.children?.[0]?.geometry;
-      geomA.dispose();
-      cutterGeom.dispose();
-      if (!out || !out.attributes?.position?.count) {
-        return geometry.clone();
+      if (!_normalizeCSGAttributes(geomA, cutterGeom)) throw new Error('Invalid Boolean operands.');
+      let out;
+      if (isManifoldReady() && cfg.solver !== 'bvh') {
+        out = booleanManifold(geomA, cutterGeom, opKey, { preserveGroups: true, cutterMaterialOffset: cutSlot });
       }
-      out.clearGroups();
-      out.computeVertexNormals();
+      if (!out) {
+        // BVH compacts material indices. Pass stable tokens through it to
+        // recover the host slots even when the first group is cut away.
+        const a = new Brush(geomA), b = new Brush(cutterGeom);
+        const tokens = [];
+        for (const slot of slots) tokens[slot] = { slot };
+        tokens[cutSlot] ??= { slot: cutSlot };
+        a.material = tokens;
+        b.material = [tokens[cutSlot]];
+        a.updateMatrixWorld();
+        b.updateMatrixWorld();
+        const evaluator = new Evaluator();
+        evaluator.useGroups = true;
+        evaluator.attributes = ['position','normal','uv','uv1','uv2','uv3','color'].filter(key => geomA.attributes[key]);
+        const result = evaluator.evaluate(a, b, csgOp);
+        out = result.geometry;
+        for (const group of out.groups) group.materialIndex = result.material[group.materialIndex].slot;
+      }
+      if (!out?.attributes.position?.count) throw new Error('Boolean result is empty.');
+      out.normalizeNormals();
       out.computeBoundingBox();
       out.computeBoundingSphere();
       return out;
     } catch (err) {
+      if (cfg.strict) throw err;
       console.warn('[Modifiers] Boolean modifier evaluation skipped:', err?.message || err);
+      return geometry.clone();
+    } finally {
       geomA.dispose();
       cutterGeom.dispose();
-      return geometry.clone();
     }
   }
 }
@@ -1320,6 +1245,14 @@ export const MODIFIER_TYPES = {
   multires: MultiresModifier,
 };
 
+export function normalizeModifierParams(type, params = {}) {
+  if (MODIFIER_TYPES[type] !== SubdivisionModifier) return params;
+  const { level, levels, ...out } = params;
+  if (out.subdivisions == null && (levels ?? level) != null) out.subdivisions = levels ?? level;
+  if (params.smooth === false) out.subdivisionType ??= 'simple';
+  return out;
+}
+
 /**
  * Executes a single modifier on a geometry.
  * @param {THREE.BufferGeometry} geometry 
@@ -1372,6 +1305,7 @@ export function applyModifier(mesh, modifierType, params = {}) {
   const type = (modifierType || 'array').toLowerCase();
   const ModifierClass = MODIFIER_TYPES[type] || ArrayModifier;
   const defaults = ModifierClass.defaultParams || {};
+  params = normalizeModifierParams(type, params);
 
   const modifier = {
     id: `mod_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
@@ -1397,7 +1331,7 @@ export function updateModifier(mesh, modifierId, newParams = {}) {
 
   const mod = mesh.userData.modifierStack.find((m) => m.id === modifierId);
   if (mod) {
-    mod.params = { ...mod.params, ...newParams };
+    mod.params = { ...mod.params, ...normalizeModifierParams(mod.type, newParams) };
     recomputeModifiers(mesh);
   }
 }

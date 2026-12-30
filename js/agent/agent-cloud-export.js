@@ -107,9 +107,9 @@ export function createCloudExportTools(ctx, {
     return ctx.node(opts.targetId);
   };
 
-  const runModelExport = async (opts = {}, reqCtx, { serialize = true } = {}) => {
+  const runModelExport = async (opts = {}, reqCtx, { serialize = true, displayOnly = false } = {}) => {
     assertPlainObject(opts, 'options');
-    const allowed = ['format', 'targetId', 'selectionOnly', 'compression', 'meshoptLevel', 'webpQuality', 'maxTextureSize', 'lossyDataMaps', 'includeBase64', 'filename'];
+    const allowed = ['format', 'targetId', 'selectionOnly', 'selectionSpace', 'compression', 'meshoptLevel', 'webpQuality', 'maxTextureSize', 'lossyDataMaps', 'includeBase64', 'filename'];
     if (!reqCtx?.execCtx) allowed.push('signal', 'deadlineAtMs');
     assertArg(Object.keys(opts).every((k) => allowed.includes(k)), 'Unknown export option.');
     if (opts.includeBase64 !== undefined) assertArg(typeof opts.includeBase64 === 'boolean', 'includeBase64 must be a boolean.');
@@ -117,14 +117,19 @@ export function createCloudExportTools(ctx, {
     if (opts.filename !== undefined) assertArg(typeof opts.filename === 'string' && !opts.filename.includes('\0') && opts.filename.length <= 200, 'Invalid filename.');
     const format = opts.format ?? 'glb';
     const target = resolveExportTarget(opts);
+    if (opts.selectionSpace !== undefined) {
+      assertArg(target && !['bvh','json','wbs'].includes(format), 'selectionSpace requires a selected model.');
+    }
     assertArg(!target || !['json', 'wbs'].includes(format), 'Project formats require a whole-scene export.');
     const { signal, deadlineAtMs } = reqCtx?.execCtx || opts;
     const runOpts = {
       format,
+      displayOnly,
+      selectionSpace: opts.selectionSpace ?? 'world',
       compression: opts.compression ?? 'none',
       meshoptLevel: opts.meshoptLevel ?? 'medium',
       webpQuality: opts.webpQuality ?? 0.85,
-      maxTextureSize: opts.maxTextureSize ?? 1024,
+      maxTextureSize: opts.maxTextureSize,
       lossyDataMaps: opts.lossyDataMaps ?? false,
       ...(opts.filename ? { filename: opts.filename } : {}),
       signal,
@@ -305,7 +310,7 @@ export function createCloudExportTools(ctx, {
     uploadAsset: async (opts = {}, reqCtx) => {
       assertWritable(reqCtx, 'cloud.uploadAsset');
       assertPlainObject(opts, 'options');
-      const allowed = ['fileName', 'title', 'category', 'tags', 'description', 'public', 'confirm', 'targetId', 'selectionOnly', 'compression', 'meshoptLevel', 'webpQuality', 'maxTextureSize', 'lossyDataMaps'];
+      const allowed = ['fileName', 'title', 'category', 'tags', 'description', 'public', 'confirm', 'targetId', 'selectionOnly', 'selectionSpace', 'compression', 'meshoptLevel', 'webpQuality', 'maxTextureSize', 'lossyDataMaps'];
       assertArg(Object.keys(opts).every((k) => allowed.includes(k)), 'Unknown cloud.uploadAsset option.');
       if (opts.public !== undefined) assertArg(typeof opts.public === 'boolean', 'public must be a boolean (default false).');
       if (opts.confirm !== undefined) assertArg(typeof opts.confirm === 'boolean', 'confirm must be a boolean.');
@@ -319,13 +324,14 @@ export function createCloudExportTools(ctx, {
         format: 'glb',
         targetId: opts.targetId,
         selectionOnly: opts.selectionOnly,
+        selectionSpace: opts.selectionSpace,
         compression: opts.compression ?? 'none',
         meshoptLevel: opts.meshoptLevel ?? 'medium',
         webpQuality: opts.webpQuality ?? 0.85,
-        maxTextureSize: opts.maxTextureSize ?? 1024,
+        maxTextureSize: opts.maxTextureSize,
         lossyDataMaps: opts.lossyDataMaps ?? false,
         filename: fileName.toLowerCase().endsWith('.glb') ? fileName : `${fileName}.glb`,
-      }, reqCtx, { serialize: false });
+      }, reqCtx, { serialize: false, displayOnly: true });
       let dispatched = false;
       try {
         const res = await client.uploadAsset(rawGlb.bytes, rawGlb.filename, {

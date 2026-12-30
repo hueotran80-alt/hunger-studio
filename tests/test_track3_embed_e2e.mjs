@@ -150,9 +150,13 @@ const embedServer = http.createServer((req, res) => {
     res.end(animGlb);
     return;
   }
-  const rel = cleanUrl === '/' || cleanUrl === '/embed' || cleanUrl === '/embed/' ? 'embed.html' : cleanUrl.replace(/^\/+/, '');
-  const full = path.resolve(DIST, rel);
-  if (!full.startsWith(DIST) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+  const dev = cleanUrl.startsWith('/source/');
+  const base = dev ? ROOT : DIST;
+  const file = dev ? cleanUrl.slice('/source/'.length) : cleanUrl.replace(/^\/+/, '');
+  const rel = ['', 'embed', 'embed/'].includes(file) ? 'embed.html' : file;
+  const full = path.resolve(base, rel);
+  const allowed = !dev || /^(?:embed\.html|assets\/brand\/hunger-logo-64\.png|(?:vendor|js)\/[\w./-]+\.m?js)$/.test(rel);
+  if (!allowed || rel.split('/').includes('..') || !full.startsWith(base + path.sep) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
     res.writeHead(404, { 'Cross-Origin-Resource-Policy': 'cross-origin', 'Access-Control-Allow-Origin': '*' });
     res.end('Not found');
     return;
@@ -286,6 +290,27 @@ try {
     const forbidden = requestedEmbedUrls.filter((u) => /webgpu|cad-occt|iges-worker|three\.webgpu|shader-graph|agent\//i.test(u));
     assert.equal(forbidden.length, 0, `Embed must not request heavy editor chunks: ${forbidden.join(', ')}`);
     return `mobile=375px, retry->ready=ok, dispose=clean, requests=${requestedEmbedUrls.length} (0 heavy chunks)`;
+  });
+
+  // Vite replaces the import map. The source page must also resolve dynamic
+  // imports, including the AR writer when a viewer actually requests it.
+  await check('Source embed resolves modules and loads USDZ only on demand', async () => {
+    const start = requestedEmbedUrls.length;
+    await browser.navigate(`${embedOrigin}/source/embed.html?glb=/fixture-anim.glb&autoplay=0`, 200);
+    const result = await browser.evalAsync(`(async () => {
+      for (let n = 0; n < 120 && !window.studioEmbed?.ready; n++)
+        await new Promise(resolve => setTimeout(resolve, 100));
+      const viewer = window.studioEmbed;
+      if (!viewer?.ready) throw Error('Source embed did not boot');
+      const eager = performance.getEntriesByType('resource').some(x => /usdz|three-mesh-bvh/i.test(x.name));
+      const data = await viewer.exportUSDZ();
+      viewer.dispose();
+      return { eager, header: Array.from(data.slice(0,4)), size: data.byteLength };
+    })()`, 30000);
+    assert.equal(result.eager, false, 'AR dependencies loaded for normal GLB playback');
+    assert.deepEqual(result.header, [80, 75, 3, 4]);
+    assert.ok(requestedEmbedUrls.slice(start).includes('/source/js/exporters/usdz-exporter.js'));
+    return `source preview + USDZ ${result.size} B`;
   });
 } finally {
   await browser.close();

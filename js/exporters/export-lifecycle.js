@@ -28,12 +28,13 @@ export function utf8ByteLength(text) {
 }
 
 export function validateExportOptions({
-  format = 'glb', compression = 'none', meshoptLevel = 'medium',
+  format = 'glb', compression = 'none', meshoptLevel = 'medium', selectionSpace = 'world',
   webpQuality = 0.85, maxTextureSize = 1024, lossyDataMaps = false, quiet = false, binary,
 } = {}) {
   const invalid = message => { throw Object.assign(new Error(message), { code: 'E_INVALID_ARG' }); };
+  if (!['world', 'local'].includes(selectionSpace)) invalid('Unsupported selection coordinate space.');
   if (typeof format !== 'string' || !Object.hasOwn(EXPORT_FORMAT_SPECS, format)) invalid('Unsupported export format.');
-  if (!['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'].includes(compression)) {
+  if (!['none', 'auto', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'].includes(compression)) {
     invalid('Unsupported GLB compression mode.');
   }
   if (format !== 'glb' && compression !== 'none') invalid('Compression requires GLB format.');

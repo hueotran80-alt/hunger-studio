@@ -302,6 +302,13 @@ export async function dehydrateProjectBlobs(projectData, putBlobFn, options = {}
     return ref;
   };
 
+  const env = manifest.environment?.studio;
+  if (env?.hdr?.__blobRef) refs.add(env.hdr.__blobRef);
+  else if (env?.hdr?.b64) {
+    const { b64, format } = env.hdr;
+    env.hdr = { format, __blobRef: await storeBytes(base64ToBytes(b64), { kind: 'environment' }) };
+  }
+
   const maybeDehydrateNumeric = async (val, kind = 'f32') => {
     // Sparse fields are already packed. Externalizing only .data silently
     // drops the coordinates in .idx and the original length in .count.
@@ -473,6 +480,12 @@ export async function hydrateProjectBlobs(projectData, getBlobFn, options = {}) 
     hydratedCount += 1;
     return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   };
+
+  const env = data.environment?.studio;
+  if (env?.hdr?.__blobRef) {
+    const bytes = await loadRef(env.hdr.__blobRef, 'environment.studio.hdr');
+    if (bytes) env.hdr = { format: env.hdr.format, b64: bytesToBase64(bytes) };
+  }
 
   const hydrateNumeric = async (val, path, forModifierSource = false) => {
     if (!val || typeof val !== 'object' || !val.__blobRef) return val;

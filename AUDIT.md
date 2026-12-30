@@ -9,6 +9,22 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 30/12/2026 · Bảo toàn mô hình và tệp bàn giao, nền 057bdc3, thay đổi cục bộ. PASS `npm run build`, `npm run check:ui`, `node tests/test_dist_production.mjs` (11/11), `node tests/test_track3_embed_e2e.mjs` (4/4) và `node --import ./tests/three-resolve-hooks.mjs tests/test_wave1_interchange.mjs` (8/8). Mở lại WBS giữ 125 bản sao cùng vật đối chứng. Share tôn trọng hiển thị khi khóa chọn, giữ bề rộng 14,398375 m. OpenUSD đo 125 khối từ USDZ tạo qua Embed, sai lệch đỉnh dưới 0,0013 mm so với mẫu nguồn sau khi bỏ dịch sàn của trình xem. Tách các giới hạn và cách kiểm trong [MODEL_FIDELITY.md](docs/MODEL_FIDELITY.md).
+
+> Kiểm sản phẩm với nhãn 80 × 30 mm, cụm STEP có bản sao, hai chai có UV riêng cho AO, chuỗi WBS và tệp phụ. So PNG bằng FLIP, đối chiếu ngoài Studio bằng OCCT, lib3mf, Babylon.js, ufbx và OpenUSD. Ba vòng GLB Thê Húc V10b giữ số lượt đặt, 33 vật liệu, 66 ảnh nguyên byte và 81 liên kết. Cây có 786 nút sau tách phần theo vật liệu, không khẳng định đồng nhất tài liệu. Thử nghiệm nén riêng trên GLB nguồn kiểm 490/490 vùng dữ liệu. Chưa nghiệm thu chất lượng render, AR trên điện thoại hoặc dịch vụ chuyển đổi thực. `node scripts/check_publication.mjs` vẫn BLOCKED vì OpenSubdiv và ba video. Giữ miễn phí, chưa phát hành.
+
+> 29/12/2026 · Rà soát tính toàn vẹn mô hình trên nền 057bdc3, chưa sửa sản phẩm. **Cảnh báo mất dữ liệu khi mở lại**. GLB toàn cảnh do Studio xuất có thể mang cờ isSystemObject. Nhập lại, thêm một hộp kiểm soát, lưu WBS rồi mở cho kết quả chỉ còn hộp dù báo thành công. Bỏ riêng cờ trong GLB thử giữ đủ 126/126 đối tượng tính theo instance. Đã tái hiện STEP sai sau Apply Scale, nguồn B-Rep đi kèm GLB chia sẻ, sai đơn vị 3MF, mất trang UV và sai khoảng cách bản sao khi nén. Dừng nghiên cứu render theo yêu cầu chủ dự án. Đề xuất ưu tiên bảo toàn file nguồn trước khi tối ưu bản nhúng.
+
+> 29/12/2026 · Khảo sát thư viện render ngoài dự án trên nền 057bdc3. Đã tính lại 168 số đo từ 44 PNG. Với hai ô ảnh 96 × 72, ba seed ở 8 mẫu và đối chứng Hunger 128 mẫu, OIDN WebGPU 0.7.1 cho sai số FLIP thấp nhất ở vùng kính, ảnh chưa lọc gần đối chứng nhất ở vùng lá. Một lượt lọc Hunger tốt hơn bốn lượt theo FLIP ở cả hai vùng. Thử riêng hàm lấy mẫu mặt trời của @pmndrs/raytracer 0.3.0 trên CPU và WebGPU Intel. 4/512 mẫu vượt ngưỡng chẩn đoán 1e-5 ở đường kính 30°. Chưa chứng minh tương đương Cycles hay hiệu năng 4K. Chưa tích hợp thư viện, chưa sửa Sun Angle, chưa merge.
+
+> 29/12/2026 · Chẩn đoán bổ sung về ánh sáng, chưa sửa sản phẩm. Ở 057bdc3 và working tree, buildTracingScene tạo lại đèn mặt trời nhưng bỏ userData.angle. Đối chứng Node với Rust WASM, hộp trên mặt phẳng, 64 × 64, 8 mẫu, tắt khử nhiễu. Đổi 0° sang 6° qua snapshot cho 0 pixel khác. Khi chỉ khôi phục trường này trong bộ nhớ, 663 pixel thay đổi, trong đó 76 pixel chênh trên 20 mức màu. Phép thử Thê Húc trước dùng nguồn sáng khác nhau. Cần đối chiếu đường kính và bán góc trước khi kết luận về độ mềm bóng.
+
+> 29/12/2026 · Kiểm tra cuối hai P1 Thê Húc. PASS `node tests/test_asset_integrity_browser.mjs dist --case=transmission` và cùng lệnh cho dev. Khi chụp ba lần trong cùng khung hình, độ sáng ở tâm đổi 0 → 192 → 0 theo trạng thái vật chắn. Ảnh bỏ lá và ảnh khôi phục vật liệu lặp lại đúng. Trong 151 pixel đối chứng của Dot, số điểm thay đổi trên 20 mức màu khi bật lá tăng từ 0 lên 140 trên WebGL2 và đạt 135 trên WebGPU Intel. Bảy PNG WebGL2 khớp từng byte giữa dev và dist. PASS `python3 bench_out/the-huc-render/kiem-chung/verify.py` trên bộ bằng chứng cục bộ, 178 tệp. Đã phát hiện 20/20 thay đổi cố ý gây lỗi. Vẫn còn chênh lệch với Cycles về độ nhiễu, bóng và gợn nước. Chưa merge.
+
+> 28/12/2026 · Thê Húc, HUC-01 và HUC-02, kiểm tra cục bộ trên nền `057bdc3`. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_pathtrace_scene.mjs` (130/130), `node tests/test_track3_abi_color.mjs --offline`, `node tests/test_track3_lifetime_scale.mjs --offline`, `npm run build` và `node tests/test_asset_integrity_browser.mjs dev --case=tracing`. V10b đầy đủ trên máy có 38.427.562 tam giác tính cả bản sao. Bản xuất giữ đủ 704 mesh, lưu 1.997.473 tam giác sau khi chia sẻ hình học và loại 7.624 mặt có hai đỉnh trùng nhau khỏi bản sao render. PNG toàn cảnh Rust 576 × 720 đối chiếu Cycles cùng GLB, 16 mẫu mỗi pixel. Bản dist sau đổi giao thức worker khớp từng byte với PNG đối chứng 192 × 240 ở 2 mẫu. Chi phí thời gian còn cao khi máy phải dùng swap.
+
+> Mẫu nước/lá của Dot khớp 11/11 bufferView với V10b. PASS `node tests/test_asset_integrity_browser.mjs dev --case=transmission`. Kiểm tra BLEND có và không có lá trên WebGL2 SwiftShader và WebGPU Intel, giữ nguyên vật liệu và ưu tiên sắp xếp do tác giả đặt. Chưa có GLB LOD của Dot, chưa render toàn cảnh trên WebGPU, chưa chạy 4K hoặc CI cho bản sửa này. Chưa merge.
+
 > 28/12/2026 · Kiểm tra trước khi gửi PR Pre-GA. PASS `node tests/test_cloudflare_worker.mjs`, `node tests/test_cloud_client.mjs`, `node tests/test_pre_ga_mutations.mjs` và `node tests/test_pre_ga_postgres.mjs`. Worker với cấu hình mặc định trả `freeMode=true`, `billingEnabled=false`, chi phí lưu, tải lên và AI đều bằng 0. Migration chỉ chạy trong PostgreSQL tạm.
 
 > 28/12/2026 · Pre-GA trên `fix/pre-ga-integrity`, tách từ `main@10fd312` sau khi PR #52 merge. PASS `node tests/test_track0_release_integrity.mjs` 6/6 với phạm vi tệp Git, kiểm thêm tệp mới và tệp bị ép theo dõi trong thư mục bị bỏ qua. Đối chiếu 24/24 mẫu dữ liệu đóng gói và refit khớp trước sửa. PASS `.venv/bin/python -m unittest tests/test_security.py` 38/38 trong bản sao tách cấu hình, `npm run check:ui`, `npm run build` với 0 source map và `node tests/test_track54_panels.mjs` trên Chromium. Chưa triển khai hay mở thu phí.
@@ -338,6 +354,12 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 30/12/2026 · Kiểm tra độ trung thực khi dựng và trao đổi mô hình. Giữ nguyên các mục đăng ký và bộ đếm. 126 tệp trao đổi, 54 đối chiếu bằng bộ đọc khác và các ca Chromium là phạm vi bằng chứng riêng, không quy đổi thành mục đã đóng. Không đổi trạng thái phát hành.
+
+> 29/12/2026 · Khảo sát mô hình, CAD, UV, vật liệu và nhập xuất. Giữ nguyên bộ đếm của các mục đã đăng ký. Tám bộ kiểm thử Node hiện có đạt 54 ca, nhưng các phản chứng ngoài bộ này vẫn tái hiện được. Chưa đóng lỗi, chưa đổi quy tắc. Số P0 đang mở trong bảng không đại diện cho các phát hiện mới chờ phân loại ở mục 0.
+
+> 29/12/2026 · HUC-01 và HUC-02 là hai ca nghiệm thu cảnh ngoài dự án. Đã kiểm tra cả hai bản dev và dist. Ghi nhận riêng sai lệch Sun Angle đang điều tra. Khảo sát thư viện render chưa đóng mục nào. Giữ nguyên số mục AUD và trạng thái phát hành.
 
 > 28/12/2026 · Lần kiểm tra lại trước khi đưa Pre-GA lên CI giữ nguyên bộ đếm. Việc tích hợp mã nguồn không thay đổi quyết định tạm dừng thu phí.
 

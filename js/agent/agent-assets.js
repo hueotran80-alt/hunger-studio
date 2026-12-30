@@ -130,11 +130,8 @@ export function createAssetTools(ctx) {
       const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js');
       object = new OBJLoader(manager).parse(new TextDecoder().decode(buffer));
     } else {
-      const module = type === 'stl' ? await import('three/addons/loaders/STLLoader.js') : await import('three/addons/loaders/PLYLoader.js');
-      const Loader = module.STLLoader || module.PLYLoader;
-      const geometry = new Loader(manager).parse(buffer);
-      geometry.computeVertexNormals();
-      object = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xb7bec9, roughness: .65, vertexColors: !!geometry.attributes.color }));
+      const { readGeometryAsset } = await import('../exporters/simple-geometry.js');
+      object = await readGeometryAsset(type,buffer,manager);
     }
     if (opts.position) { assertArg(opts.position.length === 3 && opts.position.every(Number.isFinite), 'position must be [x,y,z].'); object.position.fromArray(opts.position); }
     if (opts.scale !== undefined) {

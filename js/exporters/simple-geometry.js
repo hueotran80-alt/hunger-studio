@@ -1,0 +1,75 @@
+import * as THREE from 'three';
+import { faceTriangles } from '../core/geometry/face-triangles.js';
+
+// PLY can have corner UVs and face colors, and can also contain just points.
+// A loader may de-index the triangles, so neither the index nor normals tell
+// us whether faces were present.
+function plyCorners(positions,indices) {
+  const vertices = Array.from(indices,i => new THREE.Vector3().fromArray(positions,3*i));
+  return faceTriangles(vertices,vertices.map((_,i)=>i)).flat();
+}
+
+export async function readGeometryAsset(type,buffer,manager) {
+  const loader = type === 'ply'
+    ? new (await import('three/addons/loaders/PLYLoader.js')).PLYLoader(manager)
+    : new (await import('three/addons/loaders/STLLoader.js')).STLLoader(manager);
+  if (type === 'ply') loader.triangulateFace = plyCorners;
+  const geometry = loader.parse(buffer);
+  const {position,normal,color} = geometry.attributes;
+  if (!position?.count || !position.array.every(Number.isFinite)) throw new Error('Missing or invalid vertex data.');
+  for (const a of Object.values(geometry.attributes)) {
+    if (a.count !== position.count || !a.array.every(Number.isFinite)) throw new Error('Invalid vertex attribute.');
+  }
+  const vertexColors = !!color;
+  if (type === 'ply' && !geometry.hasPlyFaces) {
+    return new THREE.Points(geometry,new THREE.PointsMaterial({
+      size: .05, vertexColors, color: vertexColors ? 0xffffff : 0x4fc3f7,
+    }));
+  }
+  if ((geometry.index?.count ?? position.count)%3 || geometry.index?.array.some(i => i >= position.count)) {
+    throw new Error('Invalid triangle indices.');
+  }
+  if (!normal || type === 'stl' && !normal.array.some(Boolean)) geometry.computeVertexNormals();
+  const opacity = geometry.alpha ?? 1;
+  return new THREE.Mesh(geometry,new THREE.MeshStandardMaterial({
+    color: vertexColors ? 0xffffff : (type === 'ply' ? 0x90a4ae : 0x8899aa),
+    vertexColors, opacity, transparent:opacity < 1, roughness:.5, metalness:type === 'ply' ? 0 : .2,
+  }));
+}
+
+// Use a shallow view for formats that bake world coordinates. A reflection
+// reverses the triangle winding but must never change the live index buffer.
+export function faceGeometry(mesh,world=true) {
+  const g = mesh.geometry;
+  if (!world || mesh.matrixWorld.determinant() >= 0) return g;
+  const count = g.index?.count ?? g.attributes.position.count;
+  const flipped = new THREE.BufferGeometry();
+  flipped.attributes = {...g.attributes};
+  const Index = g.attributes.position.count < 65535 ? Uint16Array : Uint32Array;
+  const ids = new Index(count);
+  for (let i=0;i<count;i+=3) {
+    ids[i] = g.index?.getX(i) ?? i;
+    ids[i+1] = g.index?.getX(i+2) ?? (i+2);
+    ids[i+2] = g.index?.getX(i+1) ?? (i+1);
+  }
+  flipped.setIndex(new THREE.BufferAttribute(ids,1));
+  return flipped;
+}
+
+export function preparePly(root,canExport,{ onlyVisible=true } = {}) {
+  const scene = new THREE.Group();
+  let mesh = false, points = false;
+  root[onlyVisible ? 'traverseVisible' : 'traverse'](o => {
+    if (!canExport(o)) return;
+    mesh ||= !!o.isMesh;
+    points ||= !!o.isPoints;
+    if (mesh && points) throw new Error('Export point clouds and triangle meshes separately to PLY.');
+    const item = o.isPoints ? new THREE.Points(o.geometry,o.material) : new THREE.Mesh(faceGeometry(o),o.material);
+    item.matrixAutoUpdate = false;
+    item.matrix.copy(o.matrixWorld);
+    scene.add(item);
+  });
+  if (!scene.children.length) throw new Error('No visible mesh or point cloud to export.');
+  scene.updateMatrixWorld(true);
+  return scene;
+}

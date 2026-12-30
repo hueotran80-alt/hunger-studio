@@ -2,7 +2,7 @@
 import './panel-strings.js';
 import { showPanel, hidePanel } from './panel-host.js';
 import { applyTranslations } from '../core/i18n.js';
-import { DEFAULT_OPTIONS, MAX_SHARE_BYTES, encodeSharePayload, serializeEmbedOptions, buildShareUrl, buildHostedEmbedUrl, buildIframeSnippet, shareSizeVerdict, payloadByteLength, utf8ByteLength } from '../embed/embed-core.js';
+import { DEFAULT_OPTIONS, MAX_SHARE_BYTES, MAX_INLINE_MODEL_BYTES, encodeSharePayload, serializeEmbedOptions, buildShareUrl, buildHostedEmbedUrl, buildIframeSnippet, shareSizeVerdict, utf8ByteLength } from '../embed/embed-core.js';
 import { LOCAL_HOSTS, formatBytes } from './share-options.js';
 import { shareViewMethods } from './share-view.js';
 
@@ -190,17 +190,20 @@ export class ShareDialog {
       }
     }
 
-    const payloadBytes = payloadByteLength(this.payload);
-    const verdict = shareSizeVerdict(payloadBytes);
+    const inlineUrl = !link && this.payload ? buildShareUrl(base, this.payload, this.options) : '';
+    const inlineBytes = utf8ByteLength(inlineUrl);
+    const verdict = shareSizeVerdict(inlineBytes);
 
-    if (!link && this.payload) {
-      if (verdict.level === 'too-large') {
+    if (!link && (this.payload || this.glbBlob)) {
+      if (!this.payload || verdict.level === 'too-large') {
         mode = 'too-large';
-        warning = `Model is too large for an inline link (${formatBytes(payloadBytes)} compressed > ` +
-          `${formatBytes(MAX_SHARE_BYTES)}). Download the .glb, upload to hosting/CDN, and paste the public URL above.`;
+        warning = (this.payload
+          ? `Inline URL ${formatBytes(inlineBytes)} exceeds the ${formatBytes(MAX_SHARE_BYTES)} limit. `
+          : 'The model exceeds the decoded size limit for inline links. ') +
+          'Download the GLB or provide a hosted URL. No upload was started.';
         warningTone = 'error';
       } else {
-        link = buildShareUrl(base, this.payload, this.options);
+        link = inlineUrl;
         mode = 'inline';
         if (verdict.level === 'warn') {
           warning = `Link is ${formatBytes(utf8ByteLength(link))} long; some chat apps may truncate it. ` +
@@ -213,6 +216,7 @@ export class ShareDialog {
     this.mode = mode;
 
     const hasLink = !!link;
+    this._dom.link.placeholder = this._dom.iframe.placeholder = '';
     this._dom.link.value = link || '';
     this._dom.iframe.value = hasLink
       ? buildIframeSnippet(link, { title: '3D Model — Hunger' })
@@ -238,25 +242,24 @@ export class ShareDialog {
       const kind = mode === 'hosted' ? 'public URL' : 'self-contained link';
       this._setStatus(`Ready · ${kind} ${formatBytes(utf8ByteLength(link))}.`, 'ok');
     } else if (mode === 'too-large' && !this.busy) {
-      this._setStatus(
-        `Could not build self-contained link (${formatBytes(payloadBytes)} compressed > ${formatBytes(MAX_SHARE_BYTES)}). ` +
-        'Download .glb or provide a public URL.',
-        ''
-      );
+      this._setStatus('GLB ready for download. Inline link exceeds the size limit.', '');
     }
   }
 
   _renderMeta() {
     if (!this._dom) return;
-    const objects = this.app.sceneManager?.getSelectableObjects?.() || [];
-    const meshes = objects.filter((object) => object.isMesh || object.isSkinnedMesh).length;
+    const { meshNodes, instances } = this.compressionStats || {};
     const glbSize = this.glbBlob ? this.glbBlob.size : 0;
     const linkSize = this.link ? utf8ByteLength(this.link) : 0;
-    const parts = [
-      `${meshes} meshes`,
-      glbSize ? `GLB ${formatBytes(glbSize)}` : 'GLB not exported',
-      linkSize ? `link ${formatBytes(linkSize)}` : 'no link'
-    ];
+    const parts = [];
+    if (this.mode === 'hosted') {
+      parts.push('Hosted GLB');
+    } else {
+      if (meshNodes) parts.push(`${meshNodes} ${meshNodes === 1 ? 'mesh' : 'meshes'}`);
+      if (instances) parts.push(`${instances} ${instances === 1 ? 'instance' : 'instances'}`);
+      parts.push(glbSize ? `GLB ${formatBytes(glbSize)}` : 'GLB not exported');
+    }
+    parts.push(linkSize ? `link ${formatBytes(linkSize)}` : 'no link');
     this._dom.meta.textContent = parts.join(' · ');
 
     const local = LOCAL_HOSTS.has(window.location.hostname);
@@ -274,6 +277,8 @@ export class ShareDialog {
   async _prepare() {
     this.busy = true;
     this.payload = '';
+    this.mode = 'none';
+    this.compressionStats = null;
     this.link = '';
     this.hostedUrl = '';
     this.glbBlob = null;
@@ -286,16 +291,11 @@ export class ShareDialog {
     this._dom.download.disabled = true;
     this._dom.open.disabled = true;
     this._dom.cloudUpload.disabled = true;
+    this._dom.warning.hidden = true;
+    this._dom.meta.textContent = '';
+    this._dom.note.textContent = '';
     this._paintOptions();
     this._setStatus('Exporting scene as .glb…');
-
-    const meshes = (this.app.sceneManager?.getSelectableObjects?.() || [])
-      .filter((object) => object.isMesh || object.isSkinnedMesh);
-    if (meshes.length === 0) {
-      this.busy = false;
-      this._setStatus('Scene has no meshes to share yet.', 'err');
-      return;
-    }
 
     const matcap = this.app.matcapStudio;
     const matcapWasOn = !!(matcap && matcap.isMatCapActive);
@@ -314,23 +314,23 @@ export class ShareDialog {
         binary: true,
         download: false,
         filename: 'web-blender-share.glb',
+        displayOnly: true,
         onlyVisible: true,
         quiet: true,
-        compression: 'quantize_webp'
+        compression: 'none', textureFormat: 'png', indexGeometries: false, deduplicateMaterials: false
       });
-      this.glbBlob = result.blob;
-      this.compressionStats = result.compressionStats || null;
-      const buffer = result.buffer instanceof ArrayBuffer
-        ? new Uint8Array(result.buffer)
-        : new Uint8Array(await result.blob.arrayBuffer());
-      if (result.compressionStats?.savingsPct > 0) {
-        this._setStatus(
-          `Compressed GLB ${formatBytes(result.compressionStats.rawBytes)} -> ${formatBytes(result.compressionStats.compressedBytes)} (-${result.compressionStats.savingsPct.toFixed(1)}%) · Packing link…`
-        );
-      } else {
-        this._setStatus('Compressing model…');
+      this._setStatus('Packing link…');
+      const { chooseGlbDelivery } = await import('../exporters/glb-delivery.js');
+      const raw = result.buffer instanceof ArrayBuffer ? result.buffer : await result.blob.arrayBuffer();
+      const delivery = await chooseGlbDelivery(raw, {}, buffer =>
+        buffer.byteLength > MAX_INLINE_MODEL_BYTES ? null : encodeSharePayload(buffer));
+      if (!delivery.stats.meshNodes) {
+        this._setStatus('Scene has no visible geometry to share yet.', 'err');
+        return;
       }
-      this.payload = await encodeSharePayload(buffer);
+      this.glbBlob = delivery.buffer === raw ? result.blob : new Blob([delivery.buffer], { type: result.blob.type });
+      this.compressionStats = delivery.stats;
+      this.payload = delivery.payload || '';
     } catch (error) {
       this._setStatus(`Failed to export .glb: ${error.message || error}`, 'err');
       return;

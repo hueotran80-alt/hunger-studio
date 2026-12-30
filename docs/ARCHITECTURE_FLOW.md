@@ -9,7 +9,7 @@
 
 ## 1. Kiến trúc Đích Toàn cảnh (Target Architecture — Phương án B)
 
-Mục tiêu: **Web 3D DCC thương mại đóng mã (`All Rights Reserved`)** — kết hợp sức mạnh Mesh DCC kiểu Blender + Engineering CAD công nghiệp, **100% tính toán chạy trên trình duyệt** (WASM + WebGPU + WebCodecs, GPU server = \$0), giao diện React/TS tách khỏi render loop, và **1 Backend SaaS duy nhất** trên Cloudflare Edge.
+Mục tiêu: **Web 3D DCC thương mại (`All Rights Reserved`)** — kết hợp sức mạnh Mesh DCC kiểu Blender + Engineering CAD công nghiệp, **tính toán 3D mặc định trên trình duyệt** (WASM + WebGPU + WebCodecs, GPU server = \$0), giao diện React/TS tách khỏi render loop, và **1 Backend SaaS duy nhất** trên Cloudflare Edge.
 
 ```mermaid
 flowchart TD
@@ -74,7 +74,9 @@ flowchart LR
 
 ## 3. Bản đồ Chuyển đổi Strangler-Fig (`KEEP` / `REPLACE` / `REMOVE`)
 
-Phân loại dựa trên **238.754 dòng non-test** hiện tại (`379/984` JS exports chưa được gọi, `34` file `>1.500` dòng):
+**Cập nhật 30/12/2026.** [Hợp đồng trao đổi mô hình](MODEL_FIDELITY.md) ghi đường xử lý đang dùng theo định dạng, phạm vi thay thế và giới hạn đã đo. Với mã còn phục vụ định dạng khác, quyết định thay thế áp dụng theo chức năng. Không loại bỏ một bộ đọc đang dùng trước khi có bằng chứng thay thế tương đương. Vẫn giữ chốt kiểm tra phát hành và điều kiện giấy phép của cả hai Worker OCCT.
+
+Phân loại lịch sử dựa trên **238.754 dòng non-test** (`379/984` JS exports chưa được gọi, `34` file `>1.500` dòng):
 
 | Chiến lược | Thành phần hiện tại (`file` / `module`) | Đích thay thế / hành động |
 | --- | --- | --- |

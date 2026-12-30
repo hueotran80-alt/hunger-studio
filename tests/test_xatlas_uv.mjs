@@ -86,6 +86,38 @@ test('xatlas remaps skinIndex, skinWeight, and morphAttributes via xref', () => 
   res.geometry.dispose();
 });
 
+test('A newly unwrapped 80 x 30 label stays legible on a square map, including the border', () => {
+  const plane = new THREE.PlaneGeometry(.08,.03);
+  const opts = { resolution:256, margin:.02 };
+  for (const g of [unwrapGeometryXatlasSync(plane,opts).geometry,unwrapMeshLSCM(plane,opts)]) {
+    const {uv} = g.attributes;
+    const corner = i => new THREE.Vector2().fromBufferAttribute(uv,g.index.getX(i));
+    const x = corner(2).sub(corner(0)), y = corner(0).sub(corner(1));
+    assert.ok(x.cross(y) > 0, 'no mirror');
+    assert.ok(Math.abs(x.length()/y.length()-8/3) < .025, 'do not stretch to fit a rectangle');
+    assert.ok(uv.array.every(v => .02-1e-6 <= v && v <= .98+1e-6));
+  }
+  for (const geo of [new THREE.BoxGeometry(1,1.25,.4),new THREE.SphereGeometry(.5,16,8),
+    new THREE.TorusGeometry(.48,.14,8,20),new THREE.CylinderGeometry(.5,.5,2,24)]) {
+    const g = unwrapGeometryXatlasSync(geo,opts).geometry;
+    const p = i => new THREE.Vector2().fromBufferAttribute(g.attributes.uv,g.index.getX(i));
+    for (let i = 0; i < g.index.count; i+=3) assert.ok(p(i+1).sub(p(i)).cross(p(i+2).sub(p(i))) > 0);
+  }
+});
+
+test('One oversized island and six atlas pages both refuse before changing the source', () => {
+  const plane = new THREE.PlaneGeometry(2,1);
+  const src = plane.attributes.uv.array.slice();
+  const unwrap = (g,texelsPerUnit) => unwrapGeometryXatlasSync(g,{resolution:128,padding:2,texelsPerUnit});
+  const {geometry:g,width} = unwrap(plane,48);
+  const edge = k => new THREE.Vector2().fromBufferAttribute(g.attributes.uv,g.index.getX(k));
+  assert.equal(width,128);
+  assert.ok(Math.abs(edge(0).distanceTo(edge(2))*width-96) < .001);
+  assert.throws(()=>unwrap(plane,200),/texels per unit/);
+  assert.throws(()=>unwrap(new THREE.BoxGeometry(2,2,2),48),/atlas pages/);
+  assert.deepEqual(plane.attributes.uv.array,src);
+});
+
 test('AUD-ALG-04: applyUVGeometryUpdate does NOT overwrite UV in-place when vertex order differs', () => {
   const g1 = new THREE.BoxGeometry(1, 1, 1);
   const g2 = g1.clone();
@@ -103,5 +135,5 @@ test('AUD-ALG-04: applyUVGeometryUpdate does NOT overwrite UV in-place when vert
 });
 
 if (!process.exitCode) {
-  console.log('\nAll 4 xatlas UV & AUD-ALG-04 tests passed!');
+  console.log('\nAll xatlas UV & AUD-ALG-04 tests passed!');
 }

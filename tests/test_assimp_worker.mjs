@@ -1,27 +1,11 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
-import { createRequire } from 'node:module';
+import { loadVendoredAssimpFactory } from './helpers/exchange-host.mjs';
 import {
   ASSIMP_SUPPORTED_EXTENSIONS,
   convertFilesToGlbWithAssimp,
   isAssimpWorkerActive,
 } from '../js/core/assimp-client.js';
 import { withGLTFLoader } from '../js/core/gltf-loader-factory.js';
-
-const require = createRequire(import.meta.url);
-const assimpPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../vendor/assimpjs/assimpjs.js');
-
-function loadVendoredAssimpFactory() {
-  const code = fs.readFileSync(assimpPath, 'utf8');
-  const mod = { exports: {} };
-  const fn = vm.runInThisContext(
-    `(function(module, exports, require, __filename, __dirname) { ${code}\nreturn module.exports || assimpjs; })`,
-    { filename: assimpPath }
-  );
-  return fn(mod, mod.exports, require, assimpPath, path.dirname(assimpPath));
-}
 
 async function test(name, fn) {
   try {

@@ -11,6 +11,7 @@
  */
 
 import * as THREE from 'three';
+import { faceTriangles } from './geometry/face-triangles.js';
 import { Command, AddObjectCommand } from './scene-manager.js';
 import { dataBlockRegistry } from './data-blocks.js';
 import { ensureBVH, ensureBVHAsync, refitBVH, disposeBVH, raycastMeshAccelerated } from './bvh-accelerator.js';
@@ -868,6 +869,8 @@ export class EditMode {
 
     const index = geom.index;
     const numTris = triangleCount(geom);
+    const slots = new Uint32Array(numTris);
+    for (const g of geom.groups) slots.fill(g.materialIndex || 0, g.start / 3, (g.start + g.count) / 3);
 
     // -----------------------------------------------------------------------
     // High-Performance Acceleration via Rust WASM Kernel (for dense sculpts > 12000 tris)
@@ -971,6 +974,13 @@ export class EditMode {
               }
             }
             this.triangleToFaceMap = triToFace;
+          }
+          for (let t = 0; t < numTris; t++) {
+            const f = this.faces[this.triangleToFaceMap[t]];
+            if (!f) continue;
+            f.materialIndex = slots[t];
+            if (uvAttr) f.uvs = [0, 1, 2].map(k => new THREE.Vector2().fromBufferAttribute(
+              uvAttr, index ? index.getX(t * 3 + k) : t * 3 + k));
           }
           this._applySeamFlagsToEdges();
           this._notifyStatsChanged();
@@ -1175,6 +1185,7 @@ export class EditMode {
       if (paired.has(cand.t1) || paired.has(cand.t2)) continue;
       const tri1 = rawTris[cand.t1];
       const tri2 = rawTris[cand.t2];
+      if (slots[tri1.origTri] !== slots[tri2.origTri]) continue;
       const quadVerts = cand.quadVerts;
 
       const centroid = new THREE.Vector3()
@@ -1192,6 +1203,7 @@ export class EditMode {
       const fId = this.faces.length;
       this.faces.push({
         id: fId,
+        materialIndex: slots[tri1.origTri],
         verts: quadVerts,
         a: quadVerts[0],
         b: quadVerts[1],
@@ -1220,6 +1232,7 @@ export class EditMode {
       const fId = this.faces.length;
       this.faces.push({
         id: fId,
+        materialIndex: slots[tri1.origTri],
         verts: [tri1.a, tri1.b, tri1.c],
         a: tri1.a,
         b: tri1.b,
@@ -1371,7 +1384,7 @@ export class EditMode {
    * @param {Array<THREE.Vector2|null>|null} [uvs=null]
    * @returns {Object}
    */
-  _createFaceRecord(id, vertIndices, uvs = null) {
+  _createFaceRecord(id, vertIndices, uvs = null, materialIndex = 0) {
     const centroid = new THREE.Vector3();
     for (const vi of vertIndices) {
       if (this.vertices[vi]) centroid.add(this.vertices[vi]);
@@ -1380,6 +1393,7 @@ export class EditMode {
     const normal = this._computeNewellNormal(vertIndices);
     return {
       id,
+      materialIndex,
       verts: vertIndices,
       a: vertIndices[0],
       b: vertIndices[1],
@@ -1433,6 +1447,7 @@ export class EditMode {
       vertexUVs: this.vertexUVs.map(uv => (uv ? uv.clone() : null)),
       faces: this.faces.map(f => ({
         id: f.id,
+        materialIndex: f.materialIndex,
         verts: [...f.verts],
         a: f.a,
         b: f.b,
@@ -1457,6 +1472,7 @@ export class EditMode {
     this.vertexUVs = snap.vertexUVs.map(uv => (uv ? uv.clone() : null));
     this.faces = snap.faces.map((f, idx) => ({
       id: idx,
+      materialIndex: f.materialIndex,
       verts: [...f.verts],
       a: f.verts[0],
       b: f.verts[1],
@@ -1639,11 +1655,11 @@ export class EditMode {
       return uv || this._averageUVs(f.uvs || []) || new THREE.Vector2(0, 0);
     };
 
-    // Fan-triangulate polygon faces; emit (vertex, UV) pairs as unique outputs.
+    const groups = [];
     for (const f of this.faces) {
-      const vCount = f.verts.length;
-      for (let k = 1; k < vCount - 1; k++) {
-        for (const c of [0, k, k + 1]) {
+      const start = triIndices.length;
+      for (const triangle of faceTriangles(this.vertices, f.verts)) {
+        for (const c of triangle) {
           const logical = f.verts[c];
           const v = this.vertices[logical];
           if (!v) continue;
@@ -1654,7 +1670,7 @@ export class EditMode {
             const uv = resolveUV(f, c);
             u = uv.x;
             vv = uv.y;
-            key = `${logical}|${Math.round(u * 1e4)}|${Math.round(vv * 1e4)}`;
+            key = `${logical}|${u}|${vv}`;
           }
 
           let outIdx = lookup.get(key);
@@ -1669,6 +1685,10 @@ export class EditMode {
         }
         triangleToFaceMap.push(f.id);
       }
+      const materialIndex = f.materialIndex ?? 0;
+      const count = triIndices.length - start;
+      if (groups.at(-1)?.materialIndex === materialIndex) groups.at(-1).count += count;
+      else if (count) groups.push({ start, count, materialIndex });
     }
 
     // Also preserve vertices used only by standalone loose edges
@@ -1735,14 +1755,7 @@ export class EditMode {
     newGeom.userData = carried;
 
     // Preserve original mesh groups only when they still span the rebuilt index count
-    if (oldGeom && Array.isArray(oldGeom.groups) && oldGeom.groups.length > 0) {
-      const oldGroupSum = oldGeom.groups.reduce((acc, g) => acc + (g?.count || 0), 0);
-      if (oldGroupSum === triIndices.length) {
-        newGeom.groups = oldGeom.groups.map((g) => ({ ...g }));
-      } else if (Array.isArray(this.targetMesh?.material) && triIndices.length > 0) {
-        newGeom.groups = [{ start: 0, count: triIndices.length, materialIndex: oldGeom.groups[0]?.materialIndex || 0 }];
-      }
-    }
+    if (oldGeom?.groups.length || Array.isArray(this.targetMesh.material)) newGeom.groups = groups;
 
     // Preserve Vertex Colors & Skin attributes across topological Edit Mode rebuilds (spatial nearest lookup)
     const oldPos = oldGeom?.attributes?.position;
@@ -2667,6 +2680,7 @@ export class EditMode {
           : sideUVs;
         this.faces.push({
           id: this.faces.length,
+          materialIndex: srcFace?.materialIndex,
           verts: negExt ? [v, u, uPrime, vPrime] : [u, v, vPrime, uPrime],
           a: negExt ? v : u,
           b: negExt ? u : v,
@@ -2901,6 +2915,7 @@ export class EditMode {
         ] : null;
         this.faces.push({
           id: this.faces.length,
+          materialIndex: f.materialIndex,
           verts: [u, v, vIn, uIn],
           a: u, b: v, c: vIn, d: uIn,
           normal: f.normal.clone(),
@@ -3065,7 +3080,7 @@ export class EditMode {
         const ringUVs = (uvU && uvV)
           ? [uvU.clone(), uvV.clone(), uvVIn ? uvVIn.clone() : null, uvUIn ? uvUIn.clone() : null]
           : null;
-        this.faces.push(this._createFaceRecord(this.faces.length, [u, v, vIn, uIn], ringUVs));
+        this.faces.push(this._createFaceRecord(this.faces.length, [u, v, vIn, uIn], ringUVs, b.face.materialIndex));
       }
 
       // Rewire component faces onto the inset boundary vertices while keeping interior vertices shared
@@ -3196,7 +3211,7 @@ export class EditMode {
             uvc(uvC),
             uvc(edgeMidUVs[prev])
           ] : null;
-          newFaces.push(this._createFaceRecord(0, q, qUV));
+          newFaces.push(this._createFaceRecord(0, q, qUV, f.materialIndex));
         }
       } else {
         // Triangle subdivision into 4 triangles
@@ -3217,7 +3232,7 @@ export class EditMode {
         ];
 
         for (const { verts: t, uvs } of tris) {
-          newFaces.push(this._createFaceRecord(0, t, hasUV ? uvs.map(uvc) : null));
+          newFaces.push(this._createFaceRecord(0, t, hasUV ? uvs.map(uvc) : null, f.materialIndex));
         }
       }
     }
@@ -3314,6 +3329,7 @@ export class EditMode {
           .multiplyScalar(1 / 3);
         newFaces.push({
           id: -1,
+          materialIndex: f.materialIndex,
           verts: [a, b, cIdx],
           a, b, c: cIdx, d: null,
           normal: f.normal.clone(),
@@ -3850,7 +3866,7 @@ export class EditMode {
           const raw = rec.reverseWinding ? [ua1, ua0, ub0, ub1] : [ua0, ua1, ub1, ub0];
           qUVs = raw.map(uv => (uv ? uv.clone() : null));
         }
-        newFaces.push(this._createFaceRecord(0, qVerts, qUVs));
+        newFaces.push(this._createFaceRecord(0, qVerts, qUVs, face.materialIndex));
       }
     }
 
@@ -3884,7 +3900,7 @@ export class EditMode {
         }
       }
       if (modified) {
-        updatedUntouched.push(this._createFaceRecord(0, nextVerts, nextUVs.some(Boolean) ? nextUVs : null));
+        updatedUntouched.push(this._createFaceRecord(0, nextVerts, nextUVs.some(Boolean) ? nextUVs : null, uf.materialIndex));
       } else {
         updatedUntouched.push(uf);
       }
@@ -4173,6 +4189,7 @@ export class EditMode {
         }
         survivingFaces.push({
           id: survivingFaces.length,
+          materialIndex: f.materialIndex,
           verts: filteredVs,
           a: filteredVs[0],
           b: filteredVs[1],
@@ -4489,8 +4506,8 @@ export class EditMode {
           polyArea2(loopA.outV) > 1e-10 &&
           polyArea2(loopB.outV) > 1e-10
         ) {
-          newFaces.push(this._createFaceRecord(newFaces.length, loopA.outV, loopA.outUV.some(Boolean) ? loopA.outUV : null));
-          newFaces.push(this._createFaceRecord(newFaces.length, loopB.outV, loopB.outUV.some(Boolean) ? loopB.outUV : null));
+          newFaces.push(this._createFaceRecord(newFaces.length, loopA.outV, loopA.outUV.some(Boolean) ? loopA.outUV : null, f.materialIndex));
+          newFaces.push(this._createFaceRecord(newFaces.length, loopB.outV, loopB.outUV.some(Boolean) ? loopB.outUV : null, f.materialIndex));
           totalSplits++;
         } else {
           newFaces.push(f);

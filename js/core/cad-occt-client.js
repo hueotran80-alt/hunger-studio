@@ -5,7 +5,10 @@
  * File: js/core/cad-occt-client.js
  */
 import * as THREE from 'three';
+import { cadSourceOf, cadTransform, stampBrep } from './cad-source.js';
 
+// All client lengths are in metres, including tessellation (0.08 mm).
+const DEFAULT_DEFLECTION = 0.00008;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_IDLE_TERMINATE_MS = 120_000;
 
@@ -132,7 +135,47 @@ function _buildGeometryFromTessellation(res) {
     ...(Array.isArray(res.matchedFaces) ? { matchedFaces: res.matchedFaces } : {}),
     ...(res.validBefore !== undefined ? { validBefore: Boolean(res.validBefore), validAfter: Boolean(res.validAfter) } : {}),
   };
+  if (res.brep) stampBrep(geom);
   return geom;
+}
+
+// Operations on a baked object must act on its current solid, not on the
+// original B-Rep. Do not overwrite the source retained by Undo or siblings.
+export async function localBrep(g, options = {}) {
+  const source = cadSourceOf(g);
+  const brep = g?.userData?.occtBrep;
+  if (!source || !brep) throw new Error('The edited mesh has no matching B-Rep.');
+  if (!source.matrix) return brep;
+  const op = cadTransform(new THREE.Matrix4().fromArray(source.matrix));
+  return (await _request('transformBrep', { brep, ...op }, [], options)).brep;
+}
+
+export async function importStepToObject(data, options = {}) {
+  const { roots, parts } = await _request('importAssembly', {
+    data, linearDeflection:options.linearDeflection ?? DEFAULT_DEFLECTION,
+    angularDeflection:options.angularDeflection ?? 0.4, includeBrep:options.includeBrep !== false,
+  }, data instanceof ArrayBuffer ? [data] : [], options);
+  const geometries = parts.map(part => {
+    const g = _buildGeometryFromTessellation(part);
+    if (g.userData.cadSource) g.userData.cadSource.name = part.name;
+    return g;
+  });
+  function build(n, inheritedColor = null) {
+    const color = n.color || inheritedColor;
+    let o;
+    if (n.children) {
+      o = new THREE.Group();
+      for (const child of n.children) o.add(build(child, color));
+    } else {
+      const m = new THREE.MeshStandardMaterial({ color:0xcbd5e1, roughness:0.42, metalness:0.18 });
+      if (color) m.color.setRGB(color[0],color[1],color[2],THREE.SRGBColorSpace);
+      o = new THREE.Mesh(geometries[n.prototype],m);
+    }
+    o.name = n.name || '';
+    if (n.matrix) o.applyMatrix4(new THREE.Matrix4().set(...n.matrix,0,0,0,1));
+    return o;
+  }
+  return build(roots.length === 1 ? roots[0] : { children:roots });
 }
 
 /** Import STEP text/bytes in isolated OCCT Worker -> THREE.BufferGeometry. */
@@ -140,7 +183,7 @@ export async function importStepToGeometry(data, options = {}) {
   const transfer = data instanceof ArrayBuffer ? [data] : [];
   const res = await _request('importStep', {
     data,
-    linearDeflection: options.linearDeflection ?? 0.00008,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
     includeBrep: Boolean(options.includeBrep),
   }, transfer, options);
@@ -154,7 +197,7 @@ export async function importBrepToGeometry(data, options = {}) {
     data,
     binary: Boolean(options.binary),
     fromIges: Boolean(options.fromIges),
-    linearDeflection: options.linearDeflection ?? (options.fromIges ? 0.00008 : 0.08),
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
     includeBrep: Boolean(options.includeBrep),
   }, transfer, options);
@@ -167,7 +210,7 @@ export async function createCadPrimitiveGeometry(primitive, params = {}, options
     primitive,
     params,
     filletRadius: options.filletRadius || 0,
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -180,7 +223,7 @@ export async function booleanCadBrep(brepA, brepB, op = 'cut', options = {}) {
     brepB,
     op,
     ...(options.matrixB ? { matrixB: options.matrixB, affineB: Boolean(options.affineB) } : {}),
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -192,7 +235,7 @@ export async function filletCadBrep(brep, options = {}) {
     brep,
     radius: options.radius,
     edgeSelector: options.edgeSelector ?? 'all',
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -206,7 +249,7 @@ export async function chamferCadBrep(brep, options = {}) {
     ...(Number.isFinite(options.angleDeg) ? { angleDeg: options.angleDeg } : {}),
     edgeSelector: options.edgeSelector ?? 'all',
     ...(options.faceSelector !== undefined ? { faceSelector: options.faceSelector } : {}),
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -220,7 +263,7 @@ export async function extrudeCadBrep(input = {}, options = {}) {
     ...(input.vector ? { vector: input.vector } : {}),
     ...(input.direction ? { direction: input.direction } : {}),
     ...(Number.isFinite(input.distance) ? { distance: input.distance } : {}),
-    linearDeflection: options.linearDeflection ?? input.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? input.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? input.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -236,7 +279,7 @@ export async function revolveCadBrep(input = {}, options = {}) {
     ...(input.axisDirection ? { axisDirection: input.axisDirection } : {}),
     ...(Number.isFinite(input.angleDeg) ? { angleDeg: input.angleDeg } : {}),
     ...(Number.isFinite(input.angleRad) ? { angleRad: input.angleRad } : {}),
-    linearDeflection: options.linearDeflection ?? input.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? input.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? input.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -250,7 +293,7 @@ export async function shellCadBrep(brep, options = {}) {
     faceSelector: options.faceSelector ?? null,
     ...(Number.isFinite(options.tolerance) ? { tolerance: options.tolerance } : {}),
     ...(options.joinType ? { joinType: options.joinType } : {}),
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);
@@ -271,7 +314,7 @@ export async function healCadBrep(brep, options = {}) {
   const res = await _request('cadHeal', {
     brep,
     unifySameDomain: Boolean(options.unifySameDomain),
-    linearDeflection: options.linearDeflection ?? 0.08,
+    linearDeflection: options.linearDeflection ?? DEFAULT_DEFLECTION,
     angularDeflection: options.angularDeflection ?? 0.4,
   }, [], options);
   return _buildGeometryFromTessellation(res);

@@ -11,6 +11,7 @@
  */
 
 import * as THREE from 'three';
+import { rigExportScope } from '../exporters/export-scope.js';
 import { zlibSync } from 'three/addons/libs/fflate.module.js';
 
 const FBX_TICKS_PER_SECOND = 46186158000;
@@ -64,22 +65,6 @@ function unwrapDeg(prevDeg, curDeg) {
 
 function fbxTick(sec) {
   return BigInt(Math.round(Math.max(0, sec) * FBX_TICKS_PER_SECOND));
-}
-
-function isExportableNode(node, root) {
-  if (!node) return false;
-  if (node !== root && node.userData) {
-    if (node.userData.isHelper || node.userData.isSystemObject || node.userData.isLightHelper) {
-      if (node.name !== 'Scene_Collection') return false;
-    }
-  }
-  if (
-    node.isTransformControls || node.isGridHelper || node.isCameraHelper ||
-    node.isPointLightHelper || node.isDirectionalLightHelper || node.isSpotLightHelper
-  ) {
-    return false;
-  }
-  return true;
 }
 
 function findRootBone(character) {
@@ -997,8 +982,9 @@ export function exportSceneToFBX(target, options = {}) {
   const savedTransforms = new Map();
   const euler = new THREE.Euler(0, 0, 0, 'ZYX');
 
+  const { content, transforms } = rigExportScope(target,options);
   const collectChildren = (node, parentId) => {
-    if (!isExportableNode(node, target)) return;
+    if (!content.has(node) && !transforms.has(node)) return;
 
     savedTransforms.set(node, {
       position: node.position.clone(),
@@ -1036,7 +1022,7 @@ export function exportSceneToFBX(target, options = {}) {
       return;
     }
 
-    if (node.isMesh) {
+    if (node.isMesh && content.has(node)) {
       const payload = buildGeometryPayload(node, scale);
       if (payload) {
         const id = allocId();

@@ -24,7 +24,7 @@ import {
   runPythonJson,
 } from './track4/test_helpers.mjs';
 
-const ALLOWED_MODES = ['none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'];
+const ALLOWED_MODES = ['none', 'auto', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp'];
 
 async function runCase(name, fn) {
   await fn();

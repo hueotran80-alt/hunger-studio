@@ -8,6 +8,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'meshoptimizer/decoder';
 import { registerVRMLoader, setupLoadedVRM } from '../animation/vrm-adapter.js';
+import { checkGltfResources } from './gltf-integrity.js';
 import { studioExtrasPlugin } from './gltf-extras.js';
 
 /**
@@ -41,6 +42,10 @@ export function createGLTFLoader(options = {}) {
 
   const loader = manager ? new GLTFLoader(manager) : new GLTFLoader();
   loader.register(studioExtrasPlugin);
+  loader.register(parser => ({
+    name:'StudioIntegrity',
+    async beforeRoot() { checkGltfResources(parser, options); },
+  }));
   if (crossOrigin) {
     loader.setCrossOrigin(crossOrigin);
   }

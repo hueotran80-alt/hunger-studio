@@ -122,3 +122,67 @@ export function refineVertexData(src, dst, subMesh, sources, corners) {
   dst.setAttribute('skinIndex', expand(new THREE.BufferAttribute(ids,4)));
   dst.setAttribute('skinWeight', expand(new THREE.BufferAttribute(w,4)));
 }
+
+let tangentSolver;
+export async function initUvTangents() {
+  if (tangentSolver) return;
+  const { MeshoptTangents } = await import('../../../vendor/meshoptimizer/meshopt_tangents.js');
+  if (MeshoptTangents.supported) {
+    await MeshoptTangents.ready;
+    tangentSolver = MeshoptTangents;
+  }
+}
+
+// The handedness belongs to a corner, not a position. Split only conflicts,
+// remapping all channels, skin weights and morph targets together.
+export function refreshUvTangents(g, uvName = 'uv') {
+  if (!g.attributes.tangent) return;
+  const { position, normal } = g.attributes;
+  const uv = g.attributes[uvName];
+  g.deleteAttribute('tangent');
+  delete g.morphAttributes.tangent;
+  // Three can derive its tangent frame from derivatives. Never leave stale
+  // data attached while the synchronous editor has no WASM solver.
+  if (!uv || !normal || !position || !tangentSolver) return;
+  const ids = g.index?.array;
+  const corners = tangentSolver.generateTangents(ids ? Uint32Array.from(ids) : null,
+    extractTightFloat32(position, 3), 3, extractTightFloat32(normal, 3), 3,
+    extractTightFloat32(uv, 2), 2, ['Compatible']);
+  if (!ids) {
+    g.setAttribute('tangent', new THREE.BufferAttribute(corners, 4));
+    return;
+  }
+  const count = position.count, first = new Int32Array(count).fill(-1);
+  const output = new Float32Array(count * 4);
+  let split, extra, remapped;
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i], k = 4 * i;
+    if (first[id] === -1) {
+      first[id] = k;
+      output.set(corners.subarray(k, k + 4), id * 4);
+      continue;
+    }
+    const a = first[id];
+    if (corners[k] === corners[a] && corners[k+1] === corners[a+1] &&
+        corners[k+2] === corners[a+2] && corners[k+3] === corners[a+3]) continue;
+    if (!split) { split = new Map(); extra = []; remapped = Uint32Array.from(ids); }
+    const key = id + ':' + corners.subarray(k, k+4).join(',');
+    if (!split.has(key)) { split.set(key, count + extra.length); extra.push(i); }
+    remapped[i] = split.get(key);
+  }
+  if (!extra) {
+    g.setAttribute('tangent', new THREE.BufferAttribute(output, 4));
+    return;
+  }
+  const sources = new Uint32Array(count + extra.length);
+  const tangents = new Float32Array(sources.length * 4);
+  tangents.set(output);
+  for (let i = 0; i < count; ++i) sources[i] = i;
+  extra.forEach((corner, i) => {
+    sources[count+i] = ids[corner];
+    tangents.set(corners.subarray(corner*4, corner*4+4), (count+i)*4);
+  });
+  remapVertexData(g, g, sources);
+  g.setIndex(new THREE.BufferAttribute(remapped, 1));
+  g.setAttribute('tangent', new THREE.BufferAttribute(tangents, 4));
+}

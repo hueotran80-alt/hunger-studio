@@ -12,6 +12,12 @@ function patchGLTFExporter(dstAddons) {
   const file = path.join(dstAddons, 'exporters/GLTFExporter.js');
   let txt = fs.readFileSync(file, 'utf8');
 
+  // Skip user-authored extras on display copies, retaining generated
+  // renderer parameters, pivots and morph target names.
+  const userData = 'serializeUserData( object, objectDef ) {';
+  txt = replaceExact(txt, 'public display copy', userData,
+    userData + '\n\n\t\tif ( this.options.displayOnly === true ) return;');
+
   txt = replaceExact(
     txt,
     'GLTFExporter.applyTextureTransform',

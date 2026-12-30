@@ -596,11 +596,11 @@ def studio_export_model(
     meshopt_level: str = "medium",
     lossy_data_maps: bool = False,
     webp_quality: float = 0.85,
-    max_texture_size: int = 1024,
+    max_texture_size: int | None = None,
 ) -> str:
     """
     Export the 3D scene in GLB, GLTF, OBJ, STL, PLY, JSON, FBX, USDZ, 3MF, STEP, BVH, or WBS format through CommandRegistry.runExporter.
-    Supports optional GLB compression ('none', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with meshopt_level, lossy_data_maps, webp_quality and max_texture_size.
+    Supports optional GLB compression ('none', 'auto', 'quantize', 'quantize_webp', 'meshopt', 'meshopt_webp') with meshopt_level, lossy_data_maps, webp_quality and max_texture_size.
     If save_path is provided, saves the file to disk.
     """
     props = MCP_TOOL_MAP["studio_export_model"]["inputSchema"]["properties"]
@@ -615,7 +615,7 @@ def studio_export_model(
         return _ExportFailure("E_INVALID_ARG", "lossy_data_maps must be boolean.")
     if type(webp_quality) not in (int, float) or not 0 <= webp_quality <= 1:
         return _ExportFailure("E_INVALID_ARG", "webp_quality must be between 0 and 1.")
-    if (type(max_texture_size) not in (int, float) or not 64 <= max_texture_size <= 4096
+    if max_texture_size is not None and (type(max_texture_size) not in (int, float) or not 64 <= max_texture_size <= 4096
             or int(max_texture_size) != max_texture_size):
         return _ExportFailure("E_INVALID_ARG", "max_texture_size must be an integer between 64 and 4096.")
     if not isinstance(save_path, str) or "\0" in save_path:
@@ -635,7 +635,8 @@ def studio_export_model(
         req_body = {
             "format": fmt, "compression": comp,
             "meshoptLevel": meshopt_level, "lossyDataMaps": lossy_data_maps,
-            "webpQuality": webp_quality, "maxTextureSize": int(max_texture_size),
+            "webpQuality": webp_quality,
+            **({"maxTextureSize": int(max_texture_size)} if max_texture_size is not None else {}),
             "timeoutMs": t_ms, "requestId": active[0] if active else uuid.uuid4().hex,
         }
         if fmt in ("stl", "ply"):

@@ -47,23 +47,64 @@ export function repairProjectNormals(root, objects = []) {
   });
 }
 
+// Three's ObjectLoader saves offset, rotation and repeat, but glTF also has
+// transforms that cannot be expressed by those fields in Three's order.
+export function projectTextureMatrices(root, graph, reading = false) {
+  if (!graph.textures?.length) return;
+  const textures = new Map(graph.textures.map(t => [t.uuid, t]));
+  const seen = new Set();
+  root.traverse(node => {
+    if (!node.material) return;
+    for (const material of [node.material].flat()) {
+      if (seen.has(material)) continue;
+      seen.add(material);
+      forEachMaterialTexture(material, texture => {
+        const def = textures.get(texture.uuid);
+        if (!def) return;
+        if (reading && def.studioUvMatrix != null) {
+          if (!vector(def.studioUvMatrix, 9)) throw new Error('Invalid project UV transform.');
+          texture.matrix.fromArray(def.studioUvMatrix);
+          texture.matrixAutoUpdate = false;
+        } else if (!reading && texture.matrixAutoUpdate === false) {
+          def.studioUvMatrix = texture.matrix.toArray();
+        }
+      });
+    }
+  });
+}
+
+export function validateSceneInventory(root, objects) {
+  const ids = new Map();
+  const visit = node => {
+    if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
+        (node.userData != null && !record(node.userData)) ||
+        (node.matrix != null && !vector(node.matrix, 16)) ||
+        (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
+    ids.set(node.uuid, node);
+    node.children?.forEach(visit);
+  };
+  visit(root);
+  // A legacy header has dimensions and names, but cannot recover a missing
+  // mesh, skin or its instance matrices. Stop before replacing the live scene.
+  for (const item of objects || []) {
+    // Older headers also listed paint/sculpt cursors outside the project.
+    if (!item.uuid || !['Mesh','Points'].includes(item.type) || item.userData?.isSystemHelper === true) continue;
+    const node = ids.get(item.uuid);
+    if (!node?.geometry || (item.type === 'Points') !== (node.type === 'Points') ||
+        (item.instanceCount != null &&
+        (node.type !== 'InstancedMesh' || node.count !== item.instanceCount ||
+         !(node.instanceMatrix?.array?.length >= node.count * 16)))) {
+      throw new Error(`Incomplete scene graph for "${item.name || item.uuid}". Check the original model or another project backup.`);
+    }
+  }
+}
+
 export function validateProject(data) {
   if (data.objects !== undefined && (!Array.isArray(data.objects) || !data.objects.every(item =>
     named(item) && ['position', 'rotation', 'scale'].every(k => item[k] == null || vector(item[k], 3))))) {
     throw new Error('Invalid project object or transform.');
   }
-  if (data.sceneGraph) {
-    const ids = new Set();
-    const visit = node => {
-      if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
-          (node.userData != null && !record(node.userData)) ||
-          (node.matrix != null && !vector(node.matrix, 16)) ||
-          (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
-      ids.add(node.uuid);
-      node.children?.forEach(visit);
-    };
-    visit(data.sceneGraph.object);
-  }
+  if (data.sceneGraph) validateSceneInventory(data.sceneGraph.object, data.objects);
   if (data.dataBlocks != null && !table(data.dataBlocks, (entries, key) =>
     key === 'version' ? Number.isInteger(entries) : table(entries, entry =>
     record(entry) && (entry.users == null || Array.isArray(entry.users))))) throw new Error('Invalid data blocks.');

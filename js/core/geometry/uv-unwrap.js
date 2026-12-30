@@ -13,7 +13,7 @@
 import * as THREE from 'three';
 import { isMeshKernelReady, solveLSCMIslandInWasm } from '../mesh-kernel-bridge.js';
 import { extractEdgeAdjacentUVIslands, makeChartsWritable } from './uv-charts.js';
-import { remapVertexData } from './vertex-data.js';
+import { remapVertexData, refreshUvTangents } from './vertex-data.js';
 import {
   initXatlas,
   isXatlasReady,
@@ -342,12 +342,16 @@ function updateSolverTag(target, rebuilt) {
 
 export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
   if (!rebuiltGeom) return null;
+  const channels = [meshOrGeom?.material].flat().filter(m => m?.normalMap).map(m => m.normalMap.channel ?? 0);
+  if (!channels.length || channels.includes(0)) refreshUvTangents(rebuiltGeom);
   if (meshOrGeom && meshOrGeom.isMesh) {
     const oldGeom = meshOrGeom.geometry;
 
     if (_geometriesShareExactVertexLayout(oldGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
       updateSolverTag(oldGeom, rebuiltGeom);
       oldGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
+      if (rebuiltGeom.attributes.tangent) oldGeom.setAttribute('tangent', rebuiltGeom.attributes.tangent);
+      else oldGeom.deleteAttribute('tangent');
       oldGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
       return oldGeom;
@@ -365,6 +369,8 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
     if (_geometriesShareExactVertexLayout(meshOrGeom, rebuiltGeom) && rebuiltGeom.attributes?.uv) {
       updateSolverTag(meshOrGeom, rebuiltGeom);
       meshOrGeom.setAttribute('uv', rebuiltGeom.attributes.uv);
+      if (rebuiltGeom.attributes.tangent) meshOrGeom.setAttribute('tangent', rebuiltGeom.attributes.tangent);
+      else meshOrGeom.deleteAttribute('tangent');
       meshOrGeom.attributes.uv.needsUpdate = true;
       rebuiltGeom.dispose();
       return meshOrGeom;
@@ -1192,9 +1198,8 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     !hasExplicitPins &&
     options.pack !== false
   ) {
-    const marginPx = Math.max(1, Math.round(Number(options.margin ?? 0.02) * 128));
     const { geometry: xatlasGeom } = unwrapGeometryXatlasSync(geometry, {
-      padding: marginPx,
+      margin: Number(options.margin ?? 0.02),
       rotateCharts: options.rotate !== false,
     });
     xatlasGeom.userData = { ...(xatlasGeom.userData || {}), _lscmAccelBackend: 'xatlas-wasm' };

@@ -365,19 +365,39 @@ await check('dist/ Video MP4 export (Rust Video Kernel WASM + WebCodecs + mp4-mu
 });
 
 await check('dist/ Share / Embed 3D preview works in COEP Studio AND external cross-origin site', async () => {
-  const sameOriginOk = await studioTab.evalJs(`(async () => {
+  const preview = await studioTab.evalJs(`(async () => {
     const dlg = await window.app._ensureShareDialog();
-    dlg.open();
-    let ok = false;
-    for (let i = 0; i < 60; i++) {
-      const f = document.querySelector('#ss-preview iframe');
-      if (f?.contentWindow?.studioEmbed?.ready) { ok = true; break; }
-      await new Promise(r => setTimeout(r, 200));
+    const root = window.sceneManager.rootContainer, T = window.THREE;
+    const previous = root.children.map(o => [o, o.visible]);
+    const copies = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshStandardMaterial(), 3);
+    copies.userData.locked = true;
+    for (let i = 0; i < copies.count; i++) copies.setMatrixAt(i, new T.Matrix4().makeTranslation(i*2,0,0));
+    try {
+      for (const [o] of previous) o.visible = false;
+      root.add(copies);
+      dlg.open();
+      for (let i = 0; i < 60; i++) {
+        const viewer = document.querySelector('#ss-preview iframe')?.contentWindow?.studioEmbed;
+        if (viewer?.ready) {
+          const counts = [];
+          viewer.model.traverse(o => { if (o.isMesh) counts.push(o.isInstancedMesh ? o.count : 1); });
+          return { counts, text: document.querySelector('#ss-meta').textContent };
+        }
+        if (!dlg.busy && !dlg.glbBlob) break;
+        await new Promise(r => setTimeout(r, 200));
+      }
+      return { error: dlg._dom.status.textContent };
+    } finally {
+      dlg.close();
+      root.remove(copies);
+      copies.dispose();
+      copies.geometry.dispose();
+      copies.material.dispose();
+      for (const [o, visible] of previous) o.visible = visible;
     }
-    dlg.close();
-    return ok;
   })()`);
-  assert.strictEqual(sameOriginOk, true, 'Same-origin COEP ShareDialog preview failed to boot');
+  assert.deepStrictEqual(preview.counts, [3], preview.error || 'Share preview must keep locked visible copies only');
+  assert.match(preview.text, /^1 mesh · 3 instances · /);
   assert.deepStrictEqual(studioTab.blocked, [], `COEP/CSP blocked: ${studioTab.blocked.join(', ')}`);
 
   const extTab = await openCdpTab(`http://localhost:${extPort}/`);

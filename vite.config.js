@@ -25,69 +25,14 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const vendor = (p) => path.resolve(root, 'vendor', p);
 
 /**
- * Build-only rewrite of the ONE unanalyzable dynamic import in the codebase:
- *   js/exporters/export-import.js -> import(`three/addons/${subpath}`)
- * Rollup cannot bundle template-literal imports; left as-is it would need the
- * import map at runtime (and load a SECOND three instance from vendor/CDN).
- * We replace it in memory with static imports of every subpath actually used
- * by _loadAddon() call sites. Unknown subpaths still fall through to the
- * existing CDN fallback (the thrown error is caught by _loadAddon).
- */
-const ADDON_SUBPATHS = [
-  'exporters/GLTFExporter.js',
-  'exporters/PLYExporter.js',
-  'loaders/GLTFLoader.js',
-  'loaders/DRACOLoader.js',
-  'loaders/FBXLoader.js',
-  'loaders/OBJLoader.js',
-  'loaders/STLLoader.js',
-  'loaders/PLYLoader.js',
-  // NOTE: loaders/ColladaLoader.js is NOT vendored; it intentionally falls
-  // through to the existing CDN fallback, exactly like the dev flow.
-];
-
-function bundleDynamicAddons() {
-  const needle = 'return await import(`three/addons/${subpath}`);';
-  const map =
-    'const __VITE_BUNDLED_ADDONS__ = {\n' +
-    ADDON_SUBPATHS.map(
-      (s) => `  ${JSON.stringify(s)}: () => import(${JSON.stringify('three/addons/' + s)}),`
-    ).join('\n') +
-    '\n};\n';
-  return {
-    name: 'bundle-dynamic-addons',
-    apply: 'build',
-    enforce: 'pre',
-    transform(code, id) {
-      const file = id.replace(/\?.*$/, '');
-      if (!file.endsWith('js/exporters/export-import.js')) return null;
-      if (!code.includes(needle)) {
-        this.error('export-import.js: expected dynamic addon import not found — review bundleDynamicAddons()');
-      }
-      let replaced = code.replace(
-        needle,
-        'const __addon = __VITE_BUNDLED_ADDONS__[subpath];' +
-        ' if (__addon) return await __addon();' +
-        " throw new Error('Addon not bundled: ' + subpath);"
-      );
-      // Keep the CDN fallbacks as runtime imports ( URLs with variables).
-      replaced = replaced
-        .replace('import(`https://cdn.jsdelivr.net/', 'import(/* @vite-ignore */ `https://cdn.jsdelivr.net/')
-        .replace('import(`https://esm.sh/', 'import(/* @vite-ignore */ `https://esm.sh/');
-      return { code: map + replaced, map: null };
-    },
-  };
-}
-
-/**
  * Build-only rewrite of js/core/geometry-worker.js so Rollup bundles MeshBVH,
  * three-bvh-csg and modifiers.js directly into the ES module worker chunk
  * (single unified THREE instance, zero runtime fetch/Blob URLs in dist/).
  * Dev mode (`python server.py`) continues using the in-memory rewrite untouched.
  */
 function bundleGeometryWorker() {
-  const startMarker = "const threeURL = new URL('../../vendor/three/three.module.js', import.meta.url).href;";
-  const endMarker = '  return { MeshBVH, ...csg, modifiers, manifoldAdapter, opensubdivAdapter, meshoptAdapter, xatlasAdapter };\n})();';
+  const startMarker = '// BEGIN DEV GEOMETRY IMPORTS';
+  const endMarker = '// END DEV GEOMETRY IMPORTS';
   return {
     name: 'bundle-geometry-worker',
     apply: 'build',
@@ -98,26 +43,17 @@ function bundleGeometryWorker() {
       const normalized = code.replace(/\r\n/g, '\n');
       const sIdx = normalized.indexOf(startMarker);
       const eIdx = normalized.indexOf(endMarker);
-      if (sIdx === -1 || eIdx === -1) {
+      if (sIdx === -1 || eIdx < sIdx || sIdx !== normalized.lastIndexOf(startMarker) || eIdx !== normalized.lastIndexOf(endMarker)) {
         this.error('geometry-worker.js: expected bootstrap markers not found — review bundleGeometryWorker()');
       }
       const replacement = [
-        "import { MeshBVH as __MeshBVH } from 'three-mesh-bvh';",
-        "import * as __csg from 'three-bvh-csg';",
-        "import * as __modifiers from './modifiers.js';",
-        "import * as __manifoldAdapter from './geometry/manifold-adapter.js';",
-        "import * as __opensubdivAdapter from './geometry/opensubdiv-adapter.js';",
-        "import * as __meshoptAdapter from './geometry/meshopt-adapter.js';",
-        "import * as __xatlasAdapter from './geometry/xatlas-adapter.js';",
+        "import { MeshBVH } from 'three-mesh-bvh';",
+        "import * as modifiers from './modifiers.js';",
+        "import * as manifoldAdapter from './geometry/manifold-adapter.js';",
+        "import * as opensubdivAdapter from './geometry/opensubdiv-adapter.js';",
+        "import * as meshoptAdapter from './geometry/meshopt-adapter.js';",
+        "import * as xatlasAdapter from './geometry/xatlas-adapter.js';",
         'const ready = (async () => {',
-        '  await Promise.allSettled([',
-        '    __manifoldAdapter.initManifold(),',
-        '    __opensubdivAdapter.initOpenSubdiv(),',
-        '    __meshoptAdapter.initMeshopt(),',
-        '    __xatlasAdapter.initXatlas(),',
-        '  ]);',
-        '  return { MeshBVH: __MeshBVH, ...__csg, modifiers: __modifiers, manifoldAdapter: __manifoldAdapter, opensubdivAdapter: __opensubdivAdapter, meshoptAdapter: __meshoptAdapter, xatlasAdapter: __xatlasAdapter };',
-        '})();',
       ].join('\n');
       const next = normalized.slice(0, sIdx) + replacement + normalized.slice(eIdx + endMarker.length);
       return { code: next, map: null };
@@ -216,7 +152,7 @@ function shipRuntimeAssets() {
           fs.copyFileSync(abs, dest);
         }
       }
-      for (const name of ['dockview-core', 'rapier', 'three-bvh-csg', 'three-mesh-bvh']) {
+      for (const name of ['dockview-core', 'rapier', 'three-bvh-csg', 'three-mesh-bvh', 'usd-gltf']) {
         const rel = 'vendor/' + name + '/LICENSE';
         fs.mkdirSync(path.dirname(path.join(outDir, rel)), {recursive: true});
         fs.copyFileSync(path.join(root, rel), path.join(outDir, rel));
@@ -436,7 +372,6 @@ export default defineConfig({
       configurePreviewServer(server) { addonWorkerPolicy(server,true); },
     },
     ...(useCloudflarePlugin ? [cloudflare()] : []),
-    bundleDynamicAddons(),
     bundleGeometryWorker(),
     stripImportMaps(),
     shipRuntimeAssets(),

@@ -7,7 +7,7 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { AgentError } from './agent-core.js';
-import { extractTightFloat32 } from '../core/geometry/vertex-data.js';
+import { extractTightFloat32, initUvTangents, refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { extractEdgeAdjacentUVIslands } from '../core/geometry/uv-charts.js';
 import { unwrapGeometryXatlas } from '../core/geometry/xatlas-adapter.js';
 import {
@@ -898,6 +898,17 @@ export function createUvDecalTools(ctx) {
     reqCtx.assertActive();
     let attached = false;
     try {
+      if (geometry.attributes.tangent) {
+        const normalChannels = new Set([mesh.material].flat().filter(m => m?.normalMap).map(m => m.normalMap.channel ?? 0));
+        if (!normalChannels.size) normalChannels.add(0);
+        if (normalChannels.has(channel)) {
+          if (normalChannels.size === 1) {
+            await initUvTangents();
+            reqCtx.assertActive();
+            refreshUvTangents(geometry, channelName(channel));
+          } else geometry.deleteAttribute('tangent');
+        }
+      }
       return await reqCtx.mutate(toolId, () => {
         const attr = geometry.getAttribute(channelName(channel));
         if (attr) attr.needsUpdate = true;
@@ -1012,9 +1023,9 @@ export function createUvDecalTools(ctx) {
         try {
           const padding = opts.padding !== undefined
             ? number(opts.padding, 'padding', 0, 64)
-            : Math.max(1, Math.round(margin * 128));
+            : undefined;
           const xatlasOpts = {
-            padding,
+            padding, margin, deferTangents: true,
             ...(opts.resolution !== undefined ? { resolution: number(opts.resolution, 'resolution', 0, 8192) } : {}),
             ...(opts.texelsPerUnit !== undefined ? { texelsPerUnit: number(opts.texelsPerUnit, 'texelsPerUnit', 0, 4096) } : {}),
             ...(opts.maxChartArea !== undefined ? { maxChartArea: number(opts.maxChartArea, 'maxChartArea', 0) } : {}),

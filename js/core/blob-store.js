@@ -115,6 +115,18 @@ export async function computeBlobRef(data) {
   return `fnv128-${fnv128Hex(bytes)}-${bytes.byteLength}`;
 }
 
+// Portable packages can originate in a context without Web Crypto.
+// Verify with the algorithm used by the writer, including the byte count.
+export async function verifyPackagedBlob(ref, bytes) {
+  const actual = ref.startsWith('fnv128-')
+    ? `fnv128-${fnv128Hex(bytes)}-${bytes.byteLength}`
+    : await computeBlobRef(bytes);
+  if (ref.startsWith('sha256-') && !actual.startsWith('sha256-')) {
+    throw new Error('Cannot verify this project here. Open Studio over HTTPS or localhost.');
+  }
+  if (actual !== ref) throw new Error('Damaged WBS data. Open another project backup.');
+}
+
 export class MemoryBlobBackend {
   constructor() {
     this.kind = 'memory';

@@ -5,9 +5,12 @@
  * Studio's verified glTF exporter/loader patches idempotently.
  */
 import fs from 'node:fs';
+import { patchUsdWriter } from './sync_three_usd_patches.mjs';
+import { patchPlyLoader } from './sync_three_ply_patches.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyStudioGltfPatches } from './sync_three_gltf_patches.mjs';
+import { patchGltfImages } from './sync_three_image_patches.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const srcBuild = path.join(ROOT, 'node_modules/three/build');
@@ -69,6 +72,8 @@ walkExisting(dstAddons);
 
 for (const rel of [
   'loaders/HDRLoader.js',
+  'loaders/3MFLoader.js',
+  'exporters/USDZExporter.js',
   'objects/SkyMesh.js',
   'utils/WebGLTextureUtils.js',
   'utils/WebGPUTextureUtils.js',
@@ -87,6 +92,24 @@ copy(
 );
 
 applyStudioGltfPatches(dstAddons);
+patchGltfImages(dstAddons);
+const ply = path.join(dstAddons,'loaders/PLYLoader.js');
+fs.writeFileSync(ply,patchPlyLoader(fs.readFileSync(ply,'utf8')));
+
+// Keep upstream geometry, material graphs and ZIP alignment. Let the host
+// supply encoded image bytes for DataTextures and runtimes without canvas.
+const writer = path.join(dstAddons,'exporters/USDZExporter.js');
+const usdz = patchUsdWriter(fs.readFileSync(writer,'utf8'));
+const pixelAnchor = 'const canvas = imageToCanvas(';
+if (!usdz.includes(pixelAnchor)) throw new Error('Check USDZ canvas bridge on upgrade.');
+fs.writeFileSync(writer, usdz.replace(pixelAnchor, () => [
+  'const encoded = await options.encodeImage?.( texture );',
+  '\t\t\tif ( encoded ) {',
+  "\t\t\t\tfiles[ 'textures/Texture_' + id + '.' + getTextureExtension( texture ) ] = encoded;",
+  '\t\t\t\tcontinue;',
+  '\t\t\t}',
+  '\t\t\t' + pixelAnchor,
+].join('\n')));
 
 const coreTxt = fs.readFileSync(path.join(dstThree, 'three.core.js'), 'utf8');
 const rev = coreTxt.match(/REVISION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '?';

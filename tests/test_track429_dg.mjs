@@ -425,7 +425,7 @@ test('D: clearScene during a cancelled GLB parse disposes both source and staged
   old.geometry.dispose();
   const source = old.geometry = new THREE.SphereGeometry(1, 16, 12).toNonIndexed();
   const gate = holdGlbRead(t), parsedMesh = captureParsedMesh(t, old.name), ac = new AbortController();
-  const pending = exp.exportGLTF(null, { signal: ac.signal }).catch(e => e.code);
+  const pending = exp.exportGLTF(null, { signal: ac.signal, indexGeometries: true }).catch(e => e.code);
   await Promise.race([gate.started, pending.then(() => assert.fail('did not reach GLB writer'))]);
   const indexed = parsedMesh().geometry;
   assert.ok(indexed !== source && indexed.index, 'optimization did not stage indexed geometry');

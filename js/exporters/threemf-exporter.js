@@ -8,11 +8,12 @@
  */
 
 import * as THREE from 'three';
+import { inEditorBranch } from './export-scope.js';
 import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 
 function fmt(n) {
-  const v = Math.abs(n) < 1e-6 ? 0 : n;
-  return Number.isInteger(v) ? String(v) : Number(v.toFixed(5)).toString();
+  if (!Number.isFinite(n)) throw new Error('Invalid 3MF coordinate.');
+  return Number(n.toPrecision(15)).toString();
 }
 
 function escapeXml(str) {
@@ -36,21 +37,25 @@ export class ThreeMFExporter {
   /**
    * @param {THREE.Object3D} target
    * @param {{ unitScaleToMm?: number, swapYZ?: boolean, onlyVisible?: boolean }} [options]
-   * @returns {{ bytes: Uint8Array, xml: string, meshCount: number, triangleCount: number }}
+   * @returns {Promise<{ bytes: Uint8Array, xml: string, meshCount: number, triangleCount: number }>}
    */
-  parse(target, options = {}) {
+  async parse(target, options = {}) {
     if (!target) throw new Error('ThreeMFExporter.parse requires a target Object3D/Scene.');
     const scale = Number(options.unitScaleToMm ?? 1000); // Three.js meters -> 3MF millimeters
     const swapYZ = options.swapYZ !== false; // Convert Three.js Y-up to 3MF Z-up bed
     const onlyVisible = options.onlyVisible !== false;
 
-    target.updateMatrixWorld(true);
+    if (!(scale > 0 && Number.isFinite(scale))) throw new Error('Invalid 3MF unit scale.');
+    const { initManifold, closedPrintMesh } = await import('../core/geometry/manifold-adapter.js');
+    await initManifold();
+    target.updateWorldMatrix(true,true);
 
     const meshes = [];
-    target.traverse((node) => {
+    const traverse = onlyVisible ? 'traverseVisible' : 'traverse';
+    target[traverse]((node) => {
       if (!node?.isMesh || !node.geometry?.attributes?.position) return;
-      if (node.userData?.isHelper || node.userData?.isSystemObject || node.userData?.isLightHelper) return;
-      if (onlyVisible && !node.visible) return;
+      if (inEditorBranch(node)) return;
+
       meshes.push(node);
     });
 
@@ -78,48 +83,70 @@ export class ThreeMFExporter {
     let totalTriangles = 0;
     let nextId = 2; // ID 1 reserved for <basematerials id="1">
 
+    const solids = new Map();
     for (const mesh of meshes) {
       const geom = mesh.geometry;
-      const posAttr = geom.attributes.position;
-      const indexAttr = geom.index;
-      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-      const matIdx = registerMat(mat);
-
-      const vertsXml = [];
-      for (let i = 0; i < posAttr.count; i += 1) {
-        vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
-        const x = vTmp.x * scale;
-        const y = (swapYZ ? -vTmp.z : vTmp.y) * scale;
-        const z = (swapYZ ? vTmp.y : vTmp.z) * scale;
-        vertsXml.push(`          <vertex x="${fmt(x)}" y="${fmt(y)}" z="${fmt(z)}" />`);
+      if (mesh.isSkinnedMesh || mesh.morphTargetInfluences?.some(Boolean)) {
+        throw new Error('Apply the current pose to a static mesh before exporting 3MF.');
       }
-
-      const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
-      totalTriangles += triCount;
-      const trisXml = [];
-      for (let t = 0; t < triCount; t += 1) {
-        const a = indexAttr ? indexAttr.getX(t * 3) : t * 3;
-        const b = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
-        const c = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
-        trisXml.push(`          <triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${matIdx}" />`);
+      if (!solids.has(geom)) {
+        try {
+          solids.set(geom, closedPrintMesh(geom));
+        } catch (err) {
+          throw new Error((mesh.name || 'Mesh') + ': 3MF requires a closed, oriented solid. ' + err.message);
+        }
       }
-
-      const objId = nextId++;
-      const objName = escapeXml(mesh.name || `Object_${objId}`);
-      objectXmlParts.push([
-        `    <object id="${objId}" name="${objName}" type="model" pid="1" pindex="${matIdx}">`,
-        '      <mesh>',
-        '        <vertices>',
-        ...vertsXml,
-        '        </vertices>',
-        '        <triangles>',
-        ...trisXml,
-        '        </triangles>',
-        '      </mesh>',
-        '    </object>',
-      ].join('\n'));
-      buildItems.push(`    <item objectid="${objId}" />`);
+      const { positions, indices, slots, volume } = solids.get(geom);
+      const slotIndices = new Map();
+      const material = slot => {
+        if (!slotIndices.has(slot)) {
+          const mat = Array.isArray(mesh.material) ? mesh.material[slot] : mesh.material;
+          if (!mat) throw new Error((mesh.name || 'Mesh') + ': missing material for slot ' + slot);
+          slotIndices.set(slot,registerMat(mat));
+        }
+        return slotIndices.get(slot);
+      };
+      const matIdx = material(slots[0]);
+      const count = mesh.isInstancedMesh ? mesh.count : 1;
+      for (let instance = 0; instance < count; instance++) {
+        const world = new THREE.Matrix4();
+        if (mesh.isInstancedMesh) mesh.getMatrixAt(instance,world);
+        world.premultiply(mesh.matrixWorld);
+        const det = world.determinant();
+        if (!Number.isFinite(det) || !det) throw new Error('Invalid or zero scale on 3MF part.');
+        const reverse = (det < 0) !== (volume < 0);
+        const vertsXml = [];
+        for (let i = 0; i < positions.length; i += 3) {
+          vTmp.fromArray(positions,i).applyMatrix4(world);
+          const x = vTmp.x * scale;
+          const y = (swapYZ ? -vTmp.z : vTmp.y) * scale;
+          const z = (swapYZ ? vTmp.y : vTmp.z) * scale;
+          vertsXml.push(`          <vertex x="${fmt(x)}" y="${fmt(y)}" z="${fmt(z)}" />`);
+        }
+        totalTriangles += slots.length;
+        const trisXml = [];
+        for (let i = 0; i < indices.length; i += 3) {
+          const a = indices[i], b = indices[i+(reverse?2:1)], c = indices[i+(reverse?1:2)];
+          trisXml.push(`          <triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${material(slots[i/3])}" />`);
+        }
+        const objId = nextId++;
+        const objName = escapeXml(mesh.name || `Object_${objId}`);
+        objectXmlParts.push([
+          `    <object id="${objId}" name="${objName}" type="model" pid="1" pindex="${matIdx}">`,
+          '      <mesh>',
+          '        <vertices>',
+          ...vertsXml,
+          '        </vertices>',
+          '        <triangles>',
+          ...trisXml,
+          '        </triangles>',
+          '      </mesh>',
+          '    </object>',
+        ].join('\n'));
+        buildItems.push(`    <item objectid="${objId}" />`);
+      }
     }
+    if (!buildItems.length) throw new Error('No printable instances.');
 
     const baseMatXml = [
       '    <basematerials id="1">',
@@ -168,7 +195,7 @@ export class ThreeMFExporter {
     return {
       bytes,
       xml: modelXml,
-      meshCount: meshes.length,
+      meshCount: buildItems.length,
       triangleCount: totalTriangles,
     };
   }

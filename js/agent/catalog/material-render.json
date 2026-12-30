@@ -191,11 +191,11 @@
       "properties": {
         "format": { "type": "string", "enum": ["glb", "gltf", "obj", "stl", "ply", "json", "fbx", "usdz", "3mf", "step", "bvh", "wbs"], "default": "glb" },
         "save_path": { "type": "string", "description": "Optional local file path hint (ignored in remote mode)", "default": "" },
-        "compression": { "type": "string", "enum": ["none", "quantize", "quantize_webp", "meshopt", "meshopt_webp"], "description": "GLB compression mode (none, quantize, quantize_webp, meshopt, meshopt_webp)", "default": "none" },
+        "compression": { "type": "string", "enum": ["none", "auto", "quantize", "quantize_webp", "meshopt", "meshopt_webp"], "description": "GLB compression mode (none, quantize, quantize_webp, meshopt, meshopt_webp)", "default": "none" },
         "meshopt_level": { "type": "string", "enum": ["medium", "high"], "description": "Meshopt compression level (medium or high)", "default": "medium" },
         "lossy_data_maps": { "type": "boolean", "description": "Allow lossy compression on normal/ORM maps", "default": false },
         "webp_quality": { "type": "number", "description": "WebP texture quality (0..1)", "default": 0.85 },
-        "max_texture_size": { "type": "integer", "description": "Maximum texture size in pixels", "default": 1024 }
+        "max_texture_size": { "type": "integer", "description": "Optional 64–4096 pixel limit. Omit to preserve the source resolution." }
       }
     },
     "target": { "kind": "action", "action": "export", "methods": ["export.glb", "export.model", "export.formats"] },

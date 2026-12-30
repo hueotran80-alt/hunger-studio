@@ -771,6 +771,8 @@ class GLTFWriter {
 	 */
 	serializeUserData( object, objectDef ) {
 
+		if ( this.options.displayOnly === true ) return;
+
 		if ( Object.keys( object.userData ).length === 0 ) return;
 
 		const options = this.options;
@@ -1359,7 +1361,7 @@ class GLTFWriter {
 				const bufferViewDef = {
 					buffer: writer.processBuffer( buffer ),
 					byteOffset: writer.byteOffset,
-					byteLength: buffer.byteLength
+					byteLength: blob.size
 				};
 
 				writer.byteOffset += buffer.byteLength;
@@ -1498,6 +1500,33 @@ class GLTFWriter {
 			if ( ! json.images ) json.images = [];
 
 			const imageDef = { mimeType: mimeType };
+
+			const stored = ! flipY && mimeType !== 'image/webp'
+				&& options.originalImage?.( image, options.maxTextureSize );
+			if ( stored ) {
+
+				imageDef.mimeType = stored.mimeType;
+				if ( stored.name ) imageDef.name = stored.name;
+				const blob = new Blob( [ stored.bytes ], { type: stored.mimeType } );
+				if ( options.binary ) {
+
+					pending.push( writer.processBufferViewImage( blob ).then( i => { imageDef.bufferView = i; } ) );
+
+				} else {
+
+					pending.push( new Promise( ( resolve, reject ) => {
+
+						const reader = new FileReader();
+						reader.onload = () => { imageDef.uri = reader.result; resolve(); };
+						reader.onerror = () => reject( reader.error );
+						reader.readAsDataURL( blob );
+
+					} ) );
+
+				}
+				return cachedImages[ key ] = json.images.push( imageDef ) - 1;
+
+			}
 
 			const canvas = getCanvas();
 

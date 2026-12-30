@@ -119,7 +119,7 @@ export async function buildBVHInWorker(geom, { maxLeafTris = 8 } = {}) {
   return data;
 }
 
-/** CSG boolean trong worker; trả về attribute arrays của geometry kết quả (world space). */
+/** CSG boolean trong worker; trả về attribute arrays của geometry kết quả (local space của A). */
 export async function csgInWorker(geomA, geomB, matrixA, matrixB, op) {
   const a = geometryPayload(geomA);
   const b = geometryPayload(geomB);

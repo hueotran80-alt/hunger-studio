@@ -1199,8 +1199,8 @@ export async function createAgent(app) {
       assertArg(Object.keys(opts).every(key => supported.includes(key)), 'Unknown GLB export option.');
       if (opts.includeBase64 !== undefined) assertArg(typeof opts.includeBase64 === 'boolean', 'includeBase64 must be a boolean.');
       const { signal, deadlineAtMs } = reqCtx.execCtx || opts;
-      const { compression = 'quantize_webp', meshoptLevel = 'medium', webpQuality = 0.85,
-        maxTextureSize = 1024, lossyDataMaps = false } = opts;
+      const { compression = 'auto', meshoptLevel = 'medium', webpQuality = 0.85,
+        maxTextureSize, lossyDataMaps = false } = opts;
       const out = await cloudExportBundle.exportExt.model({
         format: 'glb',
         compression,

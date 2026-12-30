@@ -12,6 +12,7 @@
 import { encodeGeometry as encode, decodeGeometry as geometryFrom, transferables } from './geometry/geometry-codec.js';
 import * as THREE from '../../vendor/three/three.module.js';
 
+// BEGIN DEV GEOMETRY IMPORTS
 const threeURL = new URL('../../vendor/three/three.module.js', import.meta.url).href;
 
 async function loadRewritten(url, replacements) {
@@ -30,7 +31,7 @@ const ready = (async () => {
   const csgURL = URL.createObjectURL(new Blob([
     csgCode.split("from 'three'").join(`from '${threeURL}'`).split("from 'three-mesh-bvh'").join(`from '${bvhURL}'`)
   ], { type: 'text/javascript' }));
-  const csg = await import(csgURL);
+
 
   const noiseURL = new URL('./geometry/noise.js', import.meta.url).href;
   const topologyURL = new URL('./geometry/mesh-topology.js', import.meta.url).href;
@@ -116,6 +117,7 @@ const ready = (async () => {
     [
       ["from 'three'", `from '${threeURL}'`],
       ["from 'three-bvh-csg'", `from '${csgURL}'`],
+      ["from './geometry/geometry-codec.js'", `from '${new URL('./geometry/geometry-codec.js', import.meta.url).href}'`],
       ["from './geometry/deform-ops.js'", `from '${deformOpsURL}'`],
       ["from './geometry/bevel.js'", `from '${bevelURL}'`],
       ["from './geometry/catmull-clark.js'", `from '${catmullURL}'`],
@@ -133,6 +135,7 @@ const ready = (async () => {
     import(meshoptAdapterURL),
     import(xatlasAdapterURL),
   ]);
+  // END DEV GEOMETRY IMPORTS
   await Promise.allSettled([
     manifoldAdapter.initManifold(),
     opensubdivAdapter.initOpenSubdiv(),
@@ -140,16 +143,9 @@ const ready = (async () => {
     xatlasAdapter.initXatlas(),
   ]);
 
-  return { MeshBVH, ...csg, modifiers, manifoldAdapter, opensubdivAdapter, meshoptAdapter, xatlasAdapter };
+  return { MeshBVH, modifiers, meshoptAdapter, xatlasAdapter };
 })();
 
-const OP_MAP = {
-  difference: 'SUBTRACTION',
-  subtract: 'SUBTRACTION',
-  union: 'ADDITION',
-  intersect: 'INTERSECTION',
-  xor: 'DIFFERENCE',
-};
 const cancelled = new Set();
 
 function encodeGeometry(geom) {
@@ -169,41 +165,18 @@ function buildBVH(payload, MeshBVH) {
 }
 
 function runCSG(payload, mods) {
-  const { Evaluator, Brush } = mods;
-  const geoA = geometryFrom(payload.a);
-  const geoB = geometryFrom(payload.b);
-  if (!geoA.attributes.normal) geoA.computeVertexNormals();
-  if (!geoB.attributes.normal) geoB.computeVertexNormals();
-
-  if (mods.manifoldAdapter?.isManifoldReady?.()) {
-    try {
-      const mA = new THREE.Matrix4().fromArray(payload.matrixA);
-      const mB = new THREE.Matrix4().fromArray(payload.matrixB);
-      const wA = geoA.clone();
-      const wB = geoB.clone();
-      wA.applyMatrix4(mA);
-      wB.applyMatrix4(mB);
-      const manifoldOut = mods.manifoldAdapter.booleanManifold(wA, wB, payload.op || 'difference', {
-        preserveGroups: Boolean(payload.preserveGroups),
-      });
-      wA.dispose();
-      wB.dispose();
-      if (manifoldOut) return encodeGeometry(manifoldOut);
-    } catch (_) { /* fallback to three-bvh-csg for open/non-manifold meshes */ }
+  const a = geometryFrom(payload.a), b = geometryFrom(payload.b);
+  try {
+    const relativeMatrix = new THREE.Matrix4().fromArray(payload.matrixA).invert()
+      .multiply(new THREE.Matrix4().fromArray(payload.matrixB));
+    const geometry = mods.modifiers.BooleanModifier.execute(a, {
+      operation: payload.op, cutterGeometry: b, relativeMatrix, strict: true,
+    });
+    return encodeGeometry(geometry);
+  } finally {
+    a.dispose();
+    b.dispose();
   }
-
-  const hasUv = Boolean(geoA.attributes.uv && geoB.attributes.uv);
-  const a = new Brush(geoA);
-  const b = new Brush(geoB);
-  a.matrixWorld.fromArray(payload.matrixA); a.matrix.fromArray(payload.matrixA);
-  b.matrixWorld.fromArray(payload.matrixB); b.matrix.fromArray(payload.matrixB);
-  const evaluator = new Evaluator();
-  evaluator.useGroups = false;
-  evaluator.attributes = hasUv ? ['position', 'normal', 'uv'] : ['position', 'normal'];
-  const result = evaluator.evaluate(a, b, mods[OP_MAP[payload.op] || 'SUBTRACTION']);
-  const geom = result.geometry || result.children?.[0]?.geometry;
-  if (!geom) return { out: null, transfer: [] };
-  return encodeGeometry(geom);
 }
 
 function runModifierStack(payload, modifiers, id) {

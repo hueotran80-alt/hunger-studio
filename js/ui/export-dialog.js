@@ -12,12 +12,12 @@ import { inspectSceneBudget } from '../core/scene-budget.js';
 const EXPORT_PRESETS = {
   web_share: {
     label: 'Web Share (Balanced)',
-    textureFormat: 'auto',
-    compression: 'quantize_webp',
+    textureFormat: 'png',
+    compression: 'auto',
     lossyDataMaps: false,
-    maxTextureSize: 1024,
-    indexGeometries: true,
-    deduplicateMaterials: true,
+    maxTextureSize: 0,
+    indexGeometries: false,
+    deduplicateMaterials: false,
     tier: 'architecture',
   },
   mobile_fast: {
@@ -31,12 +31,12 @@ const EXPORT_PRESETS = {
     tier: 'product',
   },
   dcc_lossless: {
-    label: 'DCC / Archive Lossless',
-    textureFormat: 'png',
+    label: 'DCC / Original size',
+    textureFormat: 'source',
     compression: 'none',
     lossyDataMaps: false,
-    maxTextureSize: 2048,
-    indexGeometries: true,
+    maxTextureSize: 0,
+    indexGeometries: false,
     deduplicateMaterials: false,
     tier: 'architecture',
   },
@@ -142,9 +142,9 @@ export class ExportOptionsDialog {
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <span data-i18n="panel.preset">Preset</span>
             <select id="exp-dlg-preset" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
-              <option value="web_share">Web Share (Color JPEG + Data PNG, 1024px)</option>
+              <option value="web_share">Web Share (original size, Auto)</option>
               <option value="mobile_fast">Mobile / Fast Embed (512px)</option>
-              <option value="dcc_lossless">DCC / Archive Lossless (All PNG, 2048px)</option>
+              <option value="dcc_lossless">DCC / Original size (source images, Float32)</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -155,35 +155,46 @@ export class ExportOptionsDialog {
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span>Export scope</span>
+            <select id="exp-dlg-scope" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
+              <option value="scene">Entire scene</option>
+              <option value="world">Selection · world position</option>
+              <option value="local">Selection · local coordinates</option>
+            </select>
+          </label>
+          <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <span data-i18n="panel.compression">GLB Compression</span>
             <select id="exp-dlg-compression" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
+              <option value="auto" selected>Auto (Float32 or lossless Meshopt)</option>
               <option value="none">None (Raw Float32)</option>
               <option value="quantize">Mesh Quantization (KHR)</option>
-              <option value="quantize_webp" selected>Quantize + WebP (Smallest)</option>
+              <option value="quantize_webp">Quantize + WebP (lossy)</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <span data-i18n="panel.texture">Texture Encoding</span>
             <select id="exp-dlg-texfmt" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="auto">Auto (JPEG Color + Lossless PNG Data)</option>
-              <option value="png">Lossless PNG (All Maps)</option>
+              <option value="png" selected>Lossless PNG (All Maps)</option>
+              <option value="source">Original embedded PNG/JPEG where possible</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <span data-i18n="panel.maxTexture">Max Texture Size</span>
             <select id="exp-dlg-maxtex" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
+              <option value="0" selected>Original size</option>
               <option value="512">512 px</option>
-              <option value="1024" selected>1024 px</option>
+              <option value="1024">1024 px</option>
               <option value="2048">2048 px</option>
             </select>
           </label>
           <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:var(--surface-0);border-radius:5px;border:1px solid var(--border-base);">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-              <input id="exp-dlg-index" type="checkbox" checked />
+              <input id="exp-dlg-index" type="checkbox" />
               <span>Weld &amp; Index static geometries (preserves multi-material groups)</span>
             </label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-              <input id="exp-dlg-dedup" type="checkbox" checked />
+              <input id="exp-dlg-dedup" type="checkbox" />
               <span>Deduplicate identical PBR materials (full physical signature)</span>
             </label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
@@ -227,16 +238,23 @@ export class ExportOptionsDialog {
       this._refreshBudget();
     });
 
+    const target = () => {
+      if ($('#exp-dlg-scope').value === 'scene') return null;
+      const selected = this.app.sceneManager.getSelectedObjects();
+      if (selected.length !== 1) throw new Error('Select one object or group before exporting.');
+      return selected[0];
+    };
     const collectOptions = (signal) => {
       const binary = $('#exp-dlg-binary').value === 'glb';
       return {
         binary,
+        selectionSpace: $('#exp-dlg-scope').value === 'local' ? 'local' : 'world',
         download: false,
         optimize: true,
         textureFormat: $('#exp-dlg-texfmt').value,
         compression: binary ? ($('#exp-dlg-compression').value || 'none') : 'none',
         lossyDataMaps: false,
-        maxTextureSize: Number($('#exp-dlg-maxtex').value) || 1024,
+        maxTextureSize: Number($('#exp-dlg-maxtex').value) || undefined,
         indexGeometries: $('#exp-dlg-index').checked,
         deduplicateMaterials: $('#exp-dlg-dedup').checked,
         signal,
@@ -276,7 +294,7 @@ export class ExportOptionsDialog {
       runBtn.disabled = true;
       try {
         const opts = collectOptions(ac.signal);
-        const res = await this.app.exporter.exportGLTF(null, { ...opts, download: false, quiet: true });
+        const res = await this.app.exporter.exportGLTF(target(), { ...opts, download: false, quiet: true });
         if (runGen !== this._exportCancelGen || ac.signal.aborted) return;
         renderCompSummary(res, opts.binary);
       } catch (err) {
@@ -310,7 +328,8 @@ export class ExportOptionsDialog {
         const opts = collectOptions(ac.signal);
         const binary = opts.binary;
         const t0 = performance.now();
-        const res = await this.app.exporter.exportGLTF(null, opts);
+        const subject = target();
+        const res = await this.app.exporter.exportGLTF(subject, opts);
         if (runGen !== this._exportCancelGen || ac.signal.aborted) return;
         renderCompSummary(res, binary);
         if (res?.blob) {
@@ -318,7 +337,7 @@ export class ExportOptionsDialog {
         }
         const exportMs = Math.round(performance.now() - t0);
         if ($('#exp-dlg-report').checked) {
-          const budget = this._computeBudget();
+          const budget = this._computeBudget(subject);
           const report = {
             filename: res?.filename || (binary ? 'blender_export.glb' : 'blender_export.gltf'),
             exportedBytes: res?.blob?.size || 0,
@@ -334,7 +353,9 @@ export class ExportOptionsDialog {
         this._exportAbort = null;
         this.close();
       } catch (err) {
-        if (err?.name !== 'AbortError') throw err;
+        if (err?.name !== 'AbortError' && runGen === this._exportCancelGen) {
+          $('#exp-dlg-status').textContent = err?.message || String(err);
+        }
       } finally {
         if (runGen === this._exportCancelGen) {
           this._busy = false;
@@ -347,8 +368,8 @@ export class ExportOptionsDialog {
     };
   }
 
-  _computeBudget() {
-    const root = this.app?.sceneManager?.rootContainer || this.app?.engine?.scene;
+  _computeBudget(subject = null) {
+    const root = subject || this.app?.sceneManager?.rootContainer || this.app?.engine?.scene;
     return inspectSceneBudget(root, { tier: 'architecture', renderer: this.app?.engine?.renderer || null });
   }
 
