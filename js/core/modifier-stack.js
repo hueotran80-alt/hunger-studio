@@ -11,6 +11,7 @@ import { encodeGeometry, decodeGeometry } from './geometry/geometry-codec.js';
 import { checkBudget, triangleCount } from './geometry/geometry-budget.js';
 import { runModifierStack, geometryWorkerAvailable } from './geometry-worker-client.js';
 import { ModifierStackCommand } from './geometry-commands.js';
+import { bevelCadSolid } from './cad-bevel.js';
 import {
   executeModifier, normalizeModifierParams,
   MODIFIER_TYPES,
@@ -23,6 +24,7 @@ import { initOpenSubdiv } from './geometry/opensubdiv-adapter.js';
 import { initManifold } from './geometry/manifold-adapter.js';
 
 const cache = new WeakMap(); // mesh -> { key, geometry }
+const pendingEdits = new WeakMap();
 
 const cloneDesc = (list) => (list || []).map((d) => ({ ...d, params: { ...(d.params || {}) } }));
 
@@ -61,8 +63,8 @@ function snapshot(mesh) {
   };
 }
 
-function evaluateStackSync(mesh, descriptors, onProgress, quality = 'final') {
-  let current = sourceOf(mesh).clone();
+function evaluateStackSync(mesh, source, descriptors, onProgress, quality = 'final') {
+  let current = source.clone();
   const total = descriptors.length;
   const renderQuality = quality === 'render';
   for (let i = 0; i < total; i++) {
@@ -83,13 +85,30 @@ function evaluateStackSync(mesh, descriptors, onProgress, quality = 'final') {
 }
 
 /** Evaluate stack trong worker (fallback đồng bộ trong Node/môi trường không Worker); trả về geometry mới (chưa gắn vào mesh). */
-export async function evaluateStack(mesh, { quality = 'final', signal, onProgress, descriptors, sceneManager } = {}) {
+export async function evaluateStack(mesh, { quality = 'final', signal, onProgress, descriptors, sceneManager, baseGeometry } = {}) {
   if (signal?.aborted) {
     throw Object.assign(new Error('Modifier evaluation aborted'), { name: 'AbortError' });
   }
   const rawList = descriptors || getStack(mesh);
-  const list = prepareBooleanDescriptors(mesh, rawList, sceneManager || null);
-  const encoded = encodeGeometry(sourceOf(mesh));
+  let list = prepareBooleanDescriptors(mesh, rawList, sceneManager || null);
+  let source = baseGeometry || sourceOf(mesh);
+  const revision = revisionOf(mesh);
+  const finish = geometry => {
+    if (revision === revisionOf(mesh) && !descriptors && !baseGeometry) cache.set(mesh, { key:keyOf(mesh,quality), geometry });
+    return geometry;
+  };
+  const activeList = list.filter(d => d.enabled !== false);
+  if (activeList.length === 0) return finish(source.clone());
+  const solid = d => d.type === 'bevel' && d.params?.cadSolid;
+  if (activeList.slice(1).some(solid)) throw new Error('CAD bevel must precede mesh modifiers.');
+  if (solid(activeList[0])) {
+    const budget = checkBudget({inputTriangles:triangleCount(source), descriptors:activeList});
+    if (!budget.ok) throw Object.assign(new Error(budget.reason), {budget});
+    source = await bevelCadSolid(source, activeList[0].params, signal);
+    if (activeList.length === 1) return finish(source);
+    list = activeList.slice(1);
+  }
+  const encoded = encodeGeometry(source);
   const budget = checkBudget({
     encoded,
     inputTriangles: triangleCount(encoded),
@@ -110,10 +129,9 @@ export async function evaluateStack(mesh, { quality = 'final', signal, onProgres
     if (active('subdivision')) await initOpenSubdiv();
     if (active('boolean')) await initManifold();
     if (signal?.aborted) throw new DOMException('Modifier evaluation aborted', 'AbortError');
-    geometry = evaluateStackSync(mesh, list, onProgress, quality);
+    geometry = evaluateStackSync(mesh, source, list, onProgress, quality);
   }
-  cache.set(mesh, { key: keyOf(mesh, quality), geometry });
-  return geometry;
+  return finish(geometry);
 }
 
 async function record(mesh, before, after, { sceneManager, description, recordHistory = true } = {}) {
@@ -129,29 +147,36 @@ async function record(mesh, before, after, { sceneManager, description, recordHi
   }));
 }
 
-async function mutate(mesh, fn, { sceneManager, description = 'Modifier stack', quality = 'final', signal, onProgress, recordHistory = true } = {}) {
+// Blur of the numeric field can start a worker evaluation in the same
+// gesture as Apply. Track its completion, including failure and history.
+async function trackEdit(mesh, operation) {
+  pendingEdits.set(mesh, operation);
+  try { return await operation; }
+  finally { if (pendingEdits.get(mesh) === operation) pendingEdits.delete(mesh); }
+}
+
+function mutate(mesh, fn, opts) {
+  return trackEdit(mesh, editStack(mesh, fn, opts));
+}
+
+async function editStack(mesh, fn, { sceneManager, description = 'Modifier stack', quality = 'final', signal, onProgress, recordHistory = true } = {}) {
   const before = snapshot(mesh);
-  // Giữ source gốc trước khi thay geometry bằng evaluated (nguồn sự thật).
-  if (!mesh.userData.baseGeometry) mesh.userData.baseGeometry = before.geometry;
+  mesh.userData.modifierStack ??= [];
   const list = cloneDesc(getStack(mesh));
   fn(list);
-  mesh.userData.modifierStack = list;
   const myRev = bumpRevision(mesh);
-  let geometry;
-  try {
-    geometry = await evaluateStack(mesh, { quality, signal, onProgress, sceneManager });
-  } catch (err) {
-    // Only roll back if no newer mutate() superseded this evaluation
-    if (revisionOf(mesh) === myRev) {
-      mesh.userData.modifierStack = cloneDesc(before.descriptors);
-      if (before.baseGeometry) mesh.userData.baseGeometry = before.baseGeometry;
-      else delete mesh.userData.baseGeometry;
-      mesh.geometry = before.geometry;
-      bumpRevision(mesh);
-    }
-    throw err;
+  // Keep the last accepted parameters and mesh together during worker
+  // evaluation. Save, Apply and Undo must never see a speculative solid.
+  const geometry = await evaluateStack(mesh, { quality, signal, onProgress, sceneManager, descriptors:list });
+  if (revisionOf(mesh) !== myRev || mesh.geometry !== before.geometry) {
+    geometry.dispose();
+    throw Object.assign(new Error('Modifier edit superseded'), {cancelled:true});
   }
+  mesh.userData.modifierStack = list;
+  if (list.length) mesh.userData.baseGeometry = before.baseGeometry || before.geometry;
+  else delete mesh.userData.baseGeometry;
   mesh.geometry = geometry;
+  cache.set(mesh, {key:keyOf(mesh,quality), geometry});
   const after = snapshot(mesh);
   await record(mesh, before, after, { sceneManager, description, recordHistory });
   syncBooleanCuttersInScene(sceneManager);
@@ -216,6 +241,7 @@ const scrubStates = new WeakMap();
  * @param {object} [opts] { sceneManager, description, signal, onProgress }
  */
 export async function scrubModifier(mesh, index, params, opts = {}) {
+  if (!getStack(mesh)[index]) return mesh.geometry;
   let state = scrubStates.get(mesh);
   if (!state) {
     state = { before: snapshot(mesh), opts: {}, timer: null };
@@ -223,33 +249,18 @@ export async function scrubModifier(mesh, index, params, opts = {}) {
   }
   state.opts = opts;
 
-  if (!mesh.userData.baseGeometry) mesh.userData.baseGeometry = mesh.geometry;
-  const prevDesc = cloneDesc(getStack(mesh));
-  const prevGeom = mesh.geometry;
-  const list = cloneDesc(getStack(mesh));
-  if (!list[index]) return mesh.geometry;
-  list[index] = { ...list[index], params: { ...list[index].params, ...normalizeModifierParams(list[index].type, params) } };
-  mesh.userData.modifierStack = list;
-  const myRev = bumpRevision(mesh);
-
+  if (state.timer) clearTimeout(state.timer);
+  const edit = updateModifier(mesh, index, params, { ...opts, recordHistory:false });
+  state.edit = edit;
   let geometry;
   try {
-    geometry = await evaluateStack(mesh, { ...opts, quality: opts.quality || 'final' });
-  } catch (err) {
-    if (revisionOf(mesh) === myRev) {
-      mesh.userData.modifierStack = prevDesc;
-      mesh.geometry = prevGeom;
-      bumpRevision(mesh);
+    geometry = await edit;
+  } finally {
+    if (state.edit === edit && scrubStates.get(mesh) === state) {
+      // Commit the last accepted preview even if the final input was rejected.
+      state.timer = setTimeout(() => { commitModifierScrub(mesh).catch(() => {}); }, 300);
     }
-    throw err;
   }
-  mesh.geometry = geometry;
-  syncBooleanCuttersInScene(opts.sceneManager);
-  fireGeometryChanged(mesh);
-
-  // Tự chốt sau khi ngừng kéo: gesture vẫn chỉ tốn 1 entry dù không có sự kiện `change`.
-  if (state.timer) clearTimeout(state.timer);
-  state.timer = setTimeout(() => { commitModifierScrub(mesh).catch(() => {}); }, 300);
   return geometry;
 }
 
@@ -285,37 +296,41 @@ export async function commitPreview(mesh, opts = {}) {
  * descriptor prefix bị bỏ (sửa bug bake chỉ bỏ đúng 1 modifier).
  */
 export async function bakeModifiers(mesh, upTo, opts = {}) {
+  const pending = pendingEdits.get(mesh);
+  if (pending) {
+    const edited = await pending;
+    if (mesh.geometry !== edited || pendingEdits.has(mesh)) {
+      throw new Error('The modifier changed before Apply. Check the result and retry.');
+    }
+  }
+  if (scrubStates.has(mesh)) await commitModifierScrub(mesh);
   const list = getStack(mesh);
   const end = upTo == null ? list.length - 1 : Math.min(upTo, list.length - 1);
   if (end < 0) return mesh.geometry;
   const before = snapshot(mesh);
-  const prevBase = mesh.userData.baseGeometry;
   const prefix = list.slice(0, end + 1);
   const suffix = cloneDesc(list.slice(end + 1));
   const myRev = bumpRevision(mesh);
-  let geometry;
+  const current = () => revisionOf(mesh) === myRev && mesh.geometry === before.geometry;
+  const bakedSource = await evaluateStack(mesh, { ...opts, descriptors:prefix });
+  let geometry = bakedSource;
   try {
-    const bakedSource = await evaluateStack(mesh, { ...opts, descriptors: prefix });
-    if (revisionOf(mesh) !== myRev) {
-      return mesh.geometry;
-    }
-    mesh.userData.baseGeometry = bakedSource;
-    mesh.userData.modifierStack = suffix;
-    cache.delete(mesh);
-    geometry = suffix.length ? await evaluateStack(mesh, opts) : bakedSource;
-    if (revisionOf(mesh) !== myRev) {
-      return mesh.geometry;
+    if (current() && suffix.length) {
+      geometry = await evaluateStack(mesh, { ...opts, descriptors:suffix, baseGeometry:bakedSource });
     }
   } catch (err) {
-    if (revisionOf(mesh) === myRev) {
-      mesh.userData.baseGeometry = prevBase;
-      mesh.userData.modifierStack = cloneDesc(before.descriptors);
-      mesh.geometry = before.geometry;
-      cache.delete(mesh);
-      bumpRevision(mesh);
-    }
+    bakedSource.dispose();
     throw err;
   }
+  if (!current()) {
+    if (geometry !== bakedSource) geometry.dispose();
+    bakedSource.dispose();
+    throw Object.assign(new Error('Modifier application superseded'), {cancelled:true});
+  }
+  if (suffix.length) mesh.userData.baseGeometry = bakedSource;
+  else delete mesh.userData.baseGeometry;
+  mesh.userData.modifierStack = suffix;
+  cache.delete(mesh);
   mesh.geometry = geometry;
   await record(mesh, before, snapshot(mesh), { ...opts, description: 'Bake modifiers' });
   syncBooleanCuttersInScene(opts.sceneManager);

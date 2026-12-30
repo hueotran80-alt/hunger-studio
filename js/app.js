@@ -1990,7 +1990,8 @@ class BlenderApp {
       this.editMode?.subdivide();
     });
     blurOnMouseClick(document.getElementById('btn-edit-bevel'), () => {
-      this.editMode?.bevel();
+      if (this.modelingSuite) return this.modelingSuite.runBevelWithAdjust();
+      try { this.editMode?.bevel(); } catch (err) { this.notify(err.message, 'warning'); }
     });
     blurOnMouseClick(document.getElementById('btn-edit-poke'), () => {
       this.editMode?.pokeFaces();

@@ -502,6 +502,7 @@ export class BevelModifier {
    * @returns {THREE.BufferGeometry}
    */
   static execute(geometry, params = {}) {
+    if (params.cadSolid) throw new Error('CAD bevel requires the asynchronous modifier stack.');
     return bevelMesh(geometry, { ...this.defaultParams, ...params });
   }
 }

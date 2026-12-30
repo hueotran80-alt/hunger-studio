@@ -25,17 +25,17 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const vendor = (p) => path.resolve(root, 'vendor', p);
 
 /**
- * Build-only rewrite of js/core/geometry-worker.js so Rollup bundles MeshBVH,
+ * Vite serves or bundles js/core/geometry-worker.js with MeshBVH,
  * three-bvh-csg and modifiers.js directly into the ES module worker chunk
  * (single unified THREE instance, zero runtime fetch/Blob URLs in dist/).
- * Dev mode (`python server.py`) continues using the in-memory rewrite untouched.
+ * Raw Python hosting still needs the in-memory rewrite. Vite's dev server
+ * already resolves imports, so re-wrapping them in blob URLs breaks paths.
  */
 function bundleGeometryWorker() {
   const startMarker = '// BEGIN DEV GEOMETRY IMPORTS';
   const endMarker = '// END DEV GEOMETRY IMPORTS';
   return {
     name: 'bundle-geometry-worker',
-    apply: 'build',
     enforce: 'pre',
     transform(code, id) {
       const file = id.replace(/\?.*$/, '').replace(/\\/g, '/');

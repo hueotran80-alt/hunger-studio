@@ -14,18 +14,15 @@
  */
 
 import * as THREE from 'three';
+import { positionGrid, checkBevelTopology } from './mesh-precision.js';
 
 /**
  * Spatial edge key invariant to vertex indexing/order.
  */
 export function bevelEdgeCoordKey(v0, v1) {
-  const k0 = `${Math.round(v0.x * 100000)},${Math.round(v0.y * 100000)},${Math.round(v0.z * 100000)}`;
-  const k1 = `${Math.round(v1.x * 100000)},${Math.round(v1.y * 100000)},${Math.round(v1.z * 100000)}`;
+  const k0 = [v0.x,v0.y,v0.z].map(Math.fround).join(',');
+  const k1 = [v1.x,v1.y,v1.z].map(Math.fround).join(',');
   return k0 < k1 ? `${k0}|${k1}` : `${k1}|${k0}`;
-}
-
-function coordKey(x, y, z) {
-  return `${Math.round(x * 100000)},${Math.round(y * 100000)},${Math.round(z * 100000)}`;
 }
 
 function edgePairKey(a, b) {
@@ -43,7 +40,7 @@ function computePolygonNormal(verts, weldedVertices) {
     n.add(new THREE.Vector3().crossVectors(e1, e2));
   }
   const len = n.length();
-  return len > 1e-12 ? n.divideScalar(len) : new THREE.Vector3(0, 1, 0);
+  return len > 0 ? n.divideScalar(len) : new THREE.Vector3(0, 1, 0);
 }
 
 function isSimpleConvexOrQuasiPlanar(verts, weldedVertices, normal) {
@@ -60,7 +57,7 @@ function isSimpleConvexOrQuasiPlanar(verts, weldedVertices, normal) {
     const p2 = weldedVertices[verts[(k + 1) % verts.length]];
     e1.subVectors(p1, p0);
     e2.subVectors(p2, p1);
-    cr.crossVectors(e1, e2);
+    cr.crossVectors(e1.normalize(), e2.normalize());
     const d = cr.dot(normal);
     if (d > 1e-7) posSigns++;
     else if (d < -1e-7) negSigns++;
@@ -284,14 +281,31 @@ function interpolateProfilePoint(pStart, pEnd, pOrig, frac, segCount, prof) {
 }
 
 /**
- * Computes planar corner intersection offset for corner k of polygon poly.
+ * Concave faces and faces with holes stay split into convex pieces. Cross
+ * their internal diagonals to find the actual inset lines. Every corner
+ * sharing this planar fan must move to the same point.
  */
-function computePlanarCornerOffset(poly, k, polyEdges, beveledEdges, weldedVertices, effectiveWidth) {
-  const vs = poly.verts;
-  const m = vs.length;
-  const vPrev = vs[(k - 1 + m) % m];
-  const vCur = vs[k];
-  const vNext = vs[(k + 1) % m];
+function boundaryNeighbor(poly, k, dir, polys, polyEdges) {
+  const v = poly.verts[k];
+  let face = poly;
+  for (let i=0; i<=polys.length; i++) {
+    const a = face.verts;
+    const other = a[(k + dir + a.length) % a.length];
+    const edge = polyEdges.get(edgePairKey(v,other));
+    if (edge?.faces.length !== 2) return other;
+    const adjacent = polys[edge.faces[0] === face.id ? edge.faces[1] : edge.faces[0]];
+    if (poly.normal.dot(adjacent.normal) < 1-1e-9) return other;
+    if (adjacent === poly) return v;
+    face = adjacent;
+    k = face.verts.indexOf(v);
+  }
+  return v;
+}
+
+function computePlanarCornerOffset(poly, k, polys, polyEdges, beveledEdges, weldedVertices, effectiveWidth) {
+  const vCur = poly.verts[k];
+  const vPrev = boundaryNeighbor(poly, k, -1, polys, polyEdges);
+  const vNext = boundaryNeighbor(poly, k, 1, polys, polyEdges);
 
   const pPrev = weldedVertices[vPrev];
   const pCur = weldedVertices[vCur];
@@ -374,6 +388,9 @@ export function bevelMesh(geometry, params = {}) {
     return geometry;
   }
 
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(segments)) {
+    throw new Error('Bevel width and resolution must be positive finite numbers.');
+  }
   const segCount = Math.max(1, Math.min(8, Math.floor(segments)));
   const prof = Math.max(0.0, Math.min(1.0, profile));
   const angleLimitRad = (angleLimitDeg * Math.PI) / 180.0;
@@ -389,6 +406,7 @@ export function bevelMesh(geometry, params = {}) {
   }
 
   // 1. Weld positions spatially
+  const { key: coordKey, step } = positionGrid(posAttr);
   const pMap = new Map();
   const weldedVertices = [];
   const triVerts = new Uint32Array(numTris * 3);
@@ -476,6 +494,7 @@ export function bevelMesh(geometry, params = {}) {
 
   if (beveledEdges.size === 0) {
     nonIndexed.dispose();
+    if (selectedSet) throw new Error('Select an edge between non-coplanar faces to bevel.');
     return geometry.clone();
   }
 
@@ -489,9 +508,8 @@ export function bevelMesh(geometry, params = {}) {
   for (const e of edgeList) {
     if (!beveledVertSet.has(e.v0) && !beveledVertSet.has(e.v1)) continue;
     const len = weldedVertices[e.v0].distanceTo(weldedVertices[e.v1]);
-    if (len > 1e-6) minEdgeLen = Math.min(minEdgeLen, len);
+    if (len > step) minEdgeLen = Math.min(minEdgeLen, len);
   }
-  if (!Number.isFinite(minEdgeLen) || minEdgeLen <= 1e-6) minEdgeLen = 1.0;
   const effectiveWidth = clampOverlap ? Math.min(width, minEdgeLen * 0.45) : width;
 
   // 6. Compute corner offset positions on every polygon
@@ -505,7 +523,9 @@ export function bevelMesh(geometry, params = {}) {
     polyCornerPos[fi] = new Array(m);
     polyCornerUV[fi] = new Array(m);
     for (let k = 0; k < m; k++) {
-      polyCornerPos[fi][k] = computePlanarCornerOffset(poly, k, polyEdges, beveledEdges, weldedVertices, effectiveWidth);
+      polyCornerPos[fi][k] = beveledVertSet.has(poly.verts[k])
+        ? computePlanarCornerOffset(poly, k, polys, polyEdges, beveledEdges, weldedVertices, effectiveWidth)
+        : weldedVertices[poly.verts[k]];
       polyCornerUV[fi][k] = poly.uvs && poly.uvs[k] ? poly.uvs[k].clone() : null;
     }
   }
@@ -533,7 +553,7 @@ export function bevelMesh(geometry, params = {}) {
     const cross = new THREE.Vector3()
       .subVectors(p1, p0)
       .cross(new THREE.Vector3().subVectors(p2, p0));
-    if (cross.lengthSq() < 1e-16) return;
+    if (cross.lengthSq() < step ** 4) return;
 
     if (refNormal && cross.dot(refNormal) < 0) {
       const tmpP = p1; p1 = p2; p2 = tmpP;
@@ -752,7 +772,7 @@ export function bevelMesh(geometry, params = {}) {
     // Deduplicate coincident positions (e.g. from un-beveled adjacent edges)
     const uniq = [];
     for (const c of corners) {
-      if (!uniq.some(u => u.pos.distanceToSquared(c.pos) < 1e-10)) {
+      if (!uniq.some(u => u.pos.distanceToSquared(c.pos) < step * step)) {
         uniq.push(c);
       }
     }
@@ -945,5 +965,6 @@ export function bevelMesh(geometry, params = {}) {
   outGeom.computeBoundingBox();
   outGeom.computeBoundingSphere();
 
+  checkBevelTopology(geometry, outGeom);
   return outGeom;
 }

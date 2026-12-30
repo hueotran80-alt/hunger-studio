@@ -18,6 +18,7 @@ import { ensureBVH, ensureBVHAsync, refitBVH, disposeBVH, raycastMeshAccelerated
 import { uvAtlas } from './geometry/uv-atlas.js';
 import { initMeshKernel, isMeshKernelReady, weldAndExtractTopology, subdivideMesh } from './mesh-kernel-bridge.js';
 import { bevelMesh, bevelEdgeCoordKey } from './geometry/bevel.js';
+import { positionGrid } from './geometry/mesh-precision.js';
 import { isDescendantOf, syncViewportModeOptions } from './mode-resolver.js';
 import {
   edgeSpatialKeyFromVectors,
@@ -66,7 +67,7 @@ export class MeshEditCommand extends Command {
     this._executedOnce = true;
     this.mesh.geometry.dispose();
     this.mesh.geometry = cloneGeometrySnapshot(this.newGeometry);
-    this.mesh.geometry.computeVertexNormals();
+    if (!this.mesh.geometry.attributes.normal) this.mesh.geometry.computeVertexNormals();
     if (this.mesh.geometry.attributes?.position) {
       this.mesh.geometry.attributes.position.needsUpdate = true;
     }
@@ -98,7 +99,7 @@ export class MeshEditCommand extends Command {
     if (!this.mesh) return;
     this.mesh.geometry.dispose();
     this.mesh.geometry = cloneGeometrySnapshot(this.oldGeometry);
-    this.mesh.geometry.computeVertexNormals();
+    if (!this.mesh.geometry.attributes.normal) this.mesh.geometry.computeVertexNormals();
     if (this.mesh.geometry.attributes?.position) {
       this.mesh.geometry.attributes.position.needsUpdate = true;
     }
@@ -776,9 +777,9 @@ export class EditMode {
     }
     this._disposeVisualHelpers();
 
-    // Commit final mesh normals and bounds
+    // Preserve imported CAD face normals on a selection-only edit or Undo.
     if (this.targetMesh && this.targetMesh.geometry) {
-      this.targetMesh.geometry.computeVertexNormals();
+      if (!this.targetMesh.geometry.userData.occtBrep) this.targetMesh.geometry.computeVertexNormals();
       this.targetMesh.geometry.computeBoundingBox();
       this.targetMesh.geometry.computeBoundingSphere();
     }
@@ -876,11 +877,12 @@ export class EditMode {
     // -----------------------------------------------------------------------
     // High-Performance Acceleration via Rust WASM Kernel (for dense sculpts > 12000 tris)
     // -----------------------------------------------------------------------
+    const grid = positionGrid(pos);
     if (isMeshKernelReady() && pos.count >= 3 && numTris > DENSE_TRIANGLES) {
       const wasmRes = weldAndExtractTopology(
         pos.array,
         index ? index.array : null,
-        0.0001
+        grid.step
       );
       if (wasmRes) {
         const { vertices: wVerts, indices: wIndices, edges: wEdges, normals: wNormals, map: wMap } = wasmRes;
@@ -993,13 +995,10 @@ export class EditMode {
     const outToLogical = new Int32Array(pos.count);
     outToLogical.fill(-1);
 
-    // Spatial hash for vertex welding (tolerance 1e-4)
+    // Same scale-relative seam welding as the displayed topology.
     const coordMap = new Map();
     const getWeldedIndex = (x, y, z, srcIdx) => {
-      const kx = Math.round(x * 10000);
-      const ky = Math.round(y * 10000);
-      const kz = Math.round(z * 10000);
-      const key = `${kx}_${ky}_${kz}`;
+      const key = grid.key(x, y, z);
 
       if (coordMap.has(key)) {
         const existing = coordMap.get(key);
@@ -1491,7 +1490,13 @@ export class EditMode {
     this.selectedVertices = new Set(snap.selectedVertices.filter(v => v >= 0 && v < this.vertices.length));
     this.selectedEdges = new Set(snap.selectedEdges.filter(e => e >= 0 && e < this.edges.length));
     this.selectedFaces = new Set(snap.selectedFaces.filter(f => f >= 0 && f < this.faces.length));
-    this.rebuildGeometry();
+    if (snap.preserveBuffer) {
+      // MeshEditCommand has restored the exact indexed geometry and CAD
+      // data. Rebuilding from welded faces would create a different mesh.
+      this._buildTopology(this.targetMesh);
+    } else {
+      this.rebuildGeometry();
+    }
     ensureBVH(this.targetMesh);
     this.updateVisuals();
     this.updateGizmoProxy();
@@ -1518,6 +1523,7 @@ export class EditMode {
     if (this.sceneManager && oldGeom) {
       const newGeom = cloneGeometrySnapshot(this.targetMesh.geometry);
       const newSnap = this._captureTopologySnapshot();
+      if (oldSnap?.preserveBuffer) newSnap.preserveBuffer = true;
       const editCmd = new MeshEditCommand(
         this.targetMesh,
         oldGeom,
@@ -1551,7 +1557,9 @@ export class EditMode {
     if (!this.sceneManager || !this.targetMesh || !Array.isArray(this.sceneManager.undoStack)) return false;
     const top = this.sceneManager.undoStack[this.sceneManager.undoStack.length - 1];
     if (top instanceof MeshEditCommand && top.mesh === this.targetMesh) {
-      top.updateNewState(this.targetMesh.geometry, this._captureTopologySnapshot());
+      const snapshot = this._captureTopologySnapshot();
+      if (top.options?.oldSnapshot?.preserveBuffer) snapshot.preserveBuffer = true;
+      top.updateNewState(this.targetMesh.geometry, snapshot);
       return true;
     }
     return false;
@@ -3519,14 +3527,12 @@ export class EditMode {
    * Selection-scoped True Bevel (Blender Ctrl+B).
    * Bevels selected edges/faces/vertices (or all sharp edges when none selected)
    * with 1..8 segments and corner mitering via bevelMesh().
-   * @param {number} [width=0.08]
-   * @param {number} [segments=1]
    */
-  bevel(width = 0.08, segments = 1) {
-    if (!this.isActive || !this.targetMesh || this.faces.length === 0) return;
-
-    const oldGeom = this.targetMesh.geometry.clone();
+  bevelInput() {
+    if (!this.isActive || !this.targetMesh || !this.faces.length) return null;
+    const oldGeom = cloneGeometrySnapshot(this.targetMesh.geometry);
     const oldSnap = this._captureTopologySnapshot();
+    oldSnap.preserveBuffer = true;
 
     let selectedEdgeKeys = null;
     if (this.selectionMode === 'edge' && this.selectedEdges.size > 0) {
@@ -3573,13 +3579,21 @@ export class EditMode {
       }
     }
 
-    const beveledGeom = bevelMesh(oldGeom, {
-      width: Math.max(0.005, width),
-      segments: Math.max(1, Math.min(8, Math.round(segments))),
-      profile: 0.5,
-      clampOverlap: true,
-      limitMethod: 'none',
-      selectedEdgeKeys: selectedEdgeKeys && selectedEdgeKeys.size > 0 ? selectedEdgeKeys : null
+    if (selectedEdgeKeys?.size === 0) throw new Error('No usable edges in the selection.');
+    return {oldGeom, oldSnap, selectedEdgeKeys};
+  }
+
+  bevel(width = 0.08, segments = 1, input = this.bevelInput()) {
+    if (!input || !this.isActive || !this.targetMesh) return;
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(segments)) {
+      throw new Error('Bevel width and resolution must be positive finite numbers.');
+    }
+    // F9 evaluates the immutable input first. A failed cut must never
+    // overwrite the last valid mesh, selection or command.
+    const {oldGeom, oldSnap, selectedEdgeKeys, cut} = input;
+    const count = Math.max(1, Math.min(8, Math.round(segments)));
+    const beveledGeom = cut ? cut(width, count) : bevelMesh(oldGeom, {
+      width, segments:count, profile:0.5, clampOverlap:true, limitMethod:'none', selectedEdgeKeys
     });
 
     if (beveledGeom && beveledGeom !== oldGeom) {

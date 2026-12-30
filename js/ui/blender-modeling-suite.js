@@ -20,6 +20,7 @@
  */
 
 import * as THREE from 'three';
+import { bevelPreset, prepareEdgeCut } from '../core/cad-bevel.js';
 import {
   mergeBufferGeometries
 } from '../core/modifiers.js';
@@ -792,13 +793,18 @@ export class BlenderModelingSuite {
           const k = e.target.dataset.key;
           const v = parseFloat(e.target.value);
           if (!Number.isFinite(v)) return;
+          const previous = params[k];
           params[k] = v;
+          if (onUpdate(params) === false) params[k] = previous;
           this.lastOpPanel.querySelectorAll(`[data-key="${k}"]`).forEach((peer) => {
-            if (peer !== e.target) peer.value = String(v);
+            if (peer !== e.target) peer.value = String(params[k]);
           });
-          onUpdate(params);
         });
         inp.addEventListener('change', (e) => {
+          if (this.lastOp !== op) return;
+          // Allow partial numbers while typing. On commit show only the
+          // accepted value, also when the operation rejected a dimension.
+          e.target.value = String(params[e.target.dataset.key]);
           if (e.target.type === 'range') e.target.blur();
         });
       });
@@ -2294,29 +2300,51 @@ export class BlenderModelingSuite {
     );
   }
 
-  runBevelWithAdjust(initialOffset = 0.08, initialSegments = 2) {
+  async runBevelWithAdjust(initialOffset, initialSegments = 2) {
     if (!this.editMode?.isActive || !this.editMode.targetMesh) return;
     const em = this.editMode;
-    const baseSnap = em._captureTopologySnapshot();
-
-    em.bevel(initialOffset, initialSegments);
+    const mesh = em.targetMesh, original = mesh.geometry;
+    initialOffset ??= bevelPreset(mesh).width;
+    let source;
+    try {
+      source = em.bevelInput();
+      if (!source) return;
+      source.cut = await prepareEdgeCut(em);
+      if (!em.isActive || em.targetMesh !== mesh || mesh.geometry !== original ||
+          em.selectionMode !== source.oldSnap.selectionMode ||
+          !source.oldSnap.selectedEdges.every(i => em.selectedEdges.has(i)) ||
+          source.oldSnap.selectedEdges.length !== em.selectedEdges.size) return;
+      em.bevel(initialOffset, initialSegments, source);
+    } catch (err) {
+      this._notify(err.message);
+      return;
+    }
+    const command = this.sceneManager.undoStack.at(-1);
+    let lastGeometry = mesh.geometry;
 
     this._showAdjustMeshEditOp(
       'Bevel Edges',
       [
-        { key: 'width', label: 'Width (m)', min: 0.01, max: 0.6, step: 0.01, default: initialOffset },
+        { key: 'width', label: 'Width (m)', min: 0.000001, max: 0.6, step: 0.000001, default: initialOffset },
         { key: 'segments', label: 'Segments', min: 1, max: 8, step: 1, default: initialSegments }
       ],
       { width: initialOffset, segments: initialSegments },
       (p) => {
-        if (!em.isActive || !em.targetMesh) return;
-        em._restoreTopologySnapshot(baseSnap);
+        if (!em.isActive || em.targetMesh !== mesh || mesh.geometry !== lastGeometry ||
+            this.sceneManager.undoStack.at(-1) !== command) return false;
         const prevSuppress = em._suppressUndo;
-        em._suppressUndo = true;
-        em.bevel(p.width, p.segments);
-        em._suppressUndo = prevSuppress;
-        em._updateTopUndoCommand();
-        this.sceneManager.requestRender();
+        try {
+          em._suppressUndo = true;
+          em.bevel(p.width, p.segments, source);
+          em._updateTopUndoCommand();
+          lastGeometry = mesh.geometry;
+          this.sceneManager.requestRender();
+        } catch (err) {
+          this._notify(err.message);
+          return false;
+        } finally {
+          em._suppressUndo = prevSuppress;
+        }
       }
     );
   }
@@ -2638,7 +2666,7 @@ export class BlenderModelingSuite {
     return [
       { label: 'Extrude Region / Edge / Vert', shortcut: 'E', action: () => this.runExtrudeWithAdjust(0.5) },
       { label: 'Inset Faces', shortcut: 'I', action: () => this.runInsetWithAdjust(0.25) },
-      { label: 'Bevel', shortcut: 'Ctrl+B', action: () => this.runBevelWithAdjust(0.08, 2) },
+      { label: 'Bevel', shortcut: 'Ctrl+B', action: () => this.runBevelWithAdjust() },
       { label: 'Make Edge / Face (Fill)', shortcut: 'F', action: () => this.editMode?.fillOrMakeFace() },
       { label: 'Knife Cut', shortcut: 'K', action: () => this.editMode?.knife() },
       { label: 'Loop Cut', shortcut: 'Ctrl+R', action: () => this.runLoopCutWithAdjust() },
@@ -3203,7 +3231,7 @@ export class BlenderModelingSuite {
     }, true);
     document.getElementById('btn-edit-bevel')?.addEventListener('click', (e) => {
       e.stopImmediatePropagation();
-      this.runBevelWithAdjust(0.08, 2);
+      this.runBevelWithAdjust();
     }, true);
 
     // Global Blender Modeling Shortcuts:
@@ -3241,7 +3269,7 @@ export class BlenderModelingSuite {
         }
       } else if (key === 'b' && e.ctrlKey && this.editMode?.isActive) {
         e.preventDefault();
-        this.runBevelWithAdjust(0.08, 2);
+        this.runBevelWithAdjust();
       }
     });
   }

@@ -26,6 +26,7 @@ export class ModifierStackCommand {
     const mesh = this.mesh;
     mesh.userData.modifierStack = (snap.descriptors || []).map((d) => ({ ...d, params: { ...(d.params || {}) } }));
     if (snap.baseGeometry) mesh.userData.baseGeometry = snap.baseGeometry;
+    else delete mesh.userData.baseGeometry;
     mesh.geometry = snap.geometry;
     this.onApply?.(mesh, snap);
   }

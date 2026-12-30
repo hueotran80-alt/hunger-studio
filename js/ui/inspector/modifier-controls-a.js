@@ -315,8 +315,11 @@ export function renderCoreModifierControlsA(mod, body, onParamChange) {
   }
 
   if (mod.type === 'bevel') {
-    const width = mod.params.width ?? 0.08;
-    const segments = mod.params.segments ?? 1;
+    const cad = mod.params.cadSolid === true;
+    const width = Number(mod.params.width ?? 0.08);
+    const segments = Number(mod.params.segments ?? 1);
+    const unit = cad ? 1000 : 1;
+    const displayWidth = value => Number((value * unit).toFixed(cad ? 3 : 6));
     const profile = mod.params.profile ?? 0.5;
     const clampOverlap = mod.params.clampOverlap !== false;
     const limitMethod = mod.params.limitMethod || 'none';
@@ -325,21 +328,23 @@ export function renderCoreModifierControlsA(mod, body, onParamChange) {
 
     body.innerHTML = `
       <div class="prop-row">
-        <span class="prop-label">Width</span>
-        <div class="prop-slider-wrap">
-          <input type="range" class="prop-slider" id="mod-bev-width" min="0.005" max="0.5" step="0.005" value="${width}" />
-          <span class="prop-slider-val" id="mod-bev-width-val">${width.toFixed(3)}m</span>
+        <label class="prop-label" for="mod-bev-width-val">${cad ? (segments === 1 ? 'Width (mm)' : 'Radius (mm)') : 'Width (m)'}</label>
+        <div class="prop-slider-wrap prop-field-group">
+          <input type="range" class="prop-slider" id="mod-bev-width" aria-label="Bevel width in metres" min="0.000001" max="${cad ? Math.max(.01,width) : .5}" step="0.000001" value="${width}" />
+          <div class="scrub-input-wrap" style="flex:0 0 74px">
+            <input type="number" class="scrub-input" id="mod-bev-width-val" min="${unit * .000001}" max="${unit * .5}" step="any" value="${displayWidth(width)}" />
+          </div>
         </div>
       </div>
 
       <div class="prop-row">
-        <span class="prop-label">Segments</span>
+        <label class="prop-label" for="mod-bev-seg">${cad ? 'Resolution' : 'Segments'}</label>
         <div class="prop-slider-wrap">
           <input type="range" class="prop-slider" id="mod-bev-seg" min="1" max="8" step="1" value="${segments}" />
           <span class="prop-slider-val" id="mod-bev-seg-val">${segments}</span>
         </div>
       </div>
-
+      ${cad ? '<div class="prop-hint">CAD · Local dimensions<br>1 chamfer · 2–8 round fillet</div>' : `
       <div class="prop-row">
         <span class="prop-label">Profile</span>
         <div class="prop-slider-wrap">
@@ -379,19 +384,25 @@ export function renderCoreModifierControlsA(mod, body, onParamChange) {
           <input type="checkbox" class="prop-checkbox" id="mod-bev-harden" ${hardenNormals ? 'checked' : ''} />
           <span style="font-size: 11px; color: var(--b-text-secondary);">Match adjacent flat face normals</span>
         </label>
-      </div>
+      </div>`}
     `;
 
-    body.querySelector('#mod-bev-width').addEventListener('input', (e) => {
-      const val = parseFloat(e.target.value);
-      body.querySelector('#mod-bev-width-val').textContent = `${val.toFixed(3)}m`;
-      onParamChange({ width: val });
-    });
-    body.querySelector('#mod-bev-seg').addEventListener('input', (e) => {
-      const val = parseInt(e.target.value, 10);
-      body.querySelector('#mod-bev-seg-val').textContent = val;
-      onParamChange({ segments: val });
-    });
+    const slider = body.querySelector('#mod-bev-width');
+    const field = body.querySelector('#mod-bev-width-val');
+    const resolution = body.querySelector('#mod-bev-seg');
+    slider.oninput = () => { field.value = displayWidth(slider.valueAsNumber); };
+    resolution.oninput = () => { body.querySelector('#mod-bev-seg-val').textContent = resolution.value; };
+    field.onchange = () => {
+      if (!field.value || !field.reportValidity()) { field.value = displayWidth(slider.valueAsNumber); return; }
+      const value = field.valueAsNumber / unit;
+      if (value > Number(slider.max)) slider.max = value;
+      slider.value = value;
+      onParamChange({ width:value });
+    };
+    // Rebuild the exact solid on release, not once per pointer pixel.
+    slider.addEventListener(cad ? 'change' : 'input', () => onParamChange({ width:slider.valueAsNumber }));
+    resolution.addEventListener(cad ? 'change' : 'input', () => onParamChange({ segments:resolution.valueAsNumber }));
+    if (cad) return true;
     body.querySelector('#mod-bev-prof').addEventListener('input', (e) => {
       const val = parseFloat(e.target.value);
       body.querySelector('#mod-bev-prof-val').textContent = val.toFixed(2);

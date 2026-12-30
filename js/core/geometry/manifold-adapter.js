@@ -5,7 +5,6 @@
  * File: js/core/geometry/manifold-adapter.js
  */
 import * as THREE from 'three';
-import createManifoldModule from 'manifold-3d';
 
 let _mod = null;
 let _initPromise = null;
@@ -44,6 +43,7 @@ export async function initManifold() {
       } else {
         opts.locateFile = (file) => _resolveWasmPath(file);
       }
+      const { default:createManifoldModule } = await import('manifold-3d');
       const mod = await createManifoldModule(opts);
       mod.setup();
       _mod = mod;
@@ -59,6 +59,36 @@ export async function initManifold() {
 /** @returns {boolean} */
 export function isManifoldReady() {
   return Boolean(_mod);
+}
+
+// Editing a plain tessellation (no UVs, color layers or groups) is distinct
+// from editing the exact CAD solid. Do not carry stale B-Rep data into it.
+export function trimSolid(geometry, planes) {
+  const spec = { includeNormals:false, includeUVs:false, extras:[] };
+  const input = _geometryToManifoldMesh(_mod, geometry, spec);
+  if (!input) throw new Error('No solid to bevel.');
+  let solid = new _mod.Manifold(input.mesh);
+  try {
+    const volume = solid.volume();
+    for (const { normal, offset } of planes) {
+      const next = solid.trimByPlane(normal.toArray(), offset);
+      solid.delete();
+      solid = next;
+    }
+    if (solid.status() !== 'NoError' || !(solid.volume() > 0 && solid.volume() < volume)) {
+      throw new Error('This cut cannot produce a smaller closed solid.');
+    }
+    const indexed = _manifoldMeshToGeometry(solid.getMesh(), input.idToMaterial, spec);
+    // Face corners need separate normals along the chamfer.
+    const result = indexed.toNonIndexed();
+    indexed.dispose();
+    result.computeVertexNormals();
+    result.computeBoundingBox();
+    result.computeBoundingSphere();
+    return result;
+  } finally {
+    solid.delete();
+  }
 }
 
 /**

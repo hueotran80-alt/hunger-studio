@@ -1,6 +1,5 @@
 import { extractTightFloat32, remapVertexData, initUvTangents, refreshUvTangents } from './vertex-data.js';
 import * as THREE from 'three';
-import createXAtlas from 'xatlas-wasm';
 
 let _xatlasMod = null;
 let _xatlasInitPromise = null;
@@ -38,7 +37,10 @@ export async function initXatlas() {
       const { fileURLToPath } = await import(/* @vite-ignore */ 'node:url');
       opts.wasmBinary = await readFile(fileURLToPath(_resolveWasmPath('xatlas.wasm')));
     }
-    const [atlas] = await Promise.all([createXAtlas(opts), initUvTangents()]);
+    const [atlas] = await Promise.all([
+      import('xatlas-wasm').then(({default:createXAtlas}) => createXAtlas(opts)),
+      initUvTangents(),
+    ]);
     _xatlasMod = atlas;
     return _xatlasMod;
   })().catch((err) => {

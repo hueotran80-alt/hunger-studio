@@ -7,7 +7,6 @@
  */
 import { refineVertexData, remapAttribute } from './vertex-data.js';
 import * as THREE from 'three';
-import OpenSubdivFactory from '@nasedkinpv/opensubdiv-wasm';
 
 let _osd = null;
 let _initPromise = null;
@@ -50,6 +49,7 @@ export async function initOpenSubdiv() {
       } else {
         opts.locateFile = (file) => _resolveWasmPath(file);
       }
+      const { default:OpenSubdivFactory } = await import('@nasedkinpv/opensubdiv-wasm');
       _osd = await OpenSubdivFactory(opts);
       return _osd;
     } catch (err) {

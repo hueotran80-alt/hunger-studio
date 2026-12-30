@@ -5,6 +5,7 @@
 import { escapeHtml } from '../../core/escape-html.js';
 import { getModifierStack } from '../../core/modifiers.js';
 import * as ModifierStack from '../../core/modifier-stack.js';
+import { bevelPreset } from '../../core/cad-bevel.js';
 import { renderCoreModifierControlsA } from './modifier-controls-a.js';
 import { renderCoreModifierControlsB } from './modifier-controls-b.js';
 import { renderScrewModifierControls, renderWeightedNormalModifierControls, renderProModifierControls } from './modifier-controls-pro.js';
@@ -64,6 +65,10 @@ function renderModifierControls(insp, mesh, mod, body) {
   const onParamChange = (newParams) => {
     const idx = getModifierStack(mesh).findIndex((m) => m.id === mod.id);
     if (idx < 0) return;
+    if (mod.type === 'bevel' && mod.params.cadSolid) {
+      runStackOp(insp, ModifierStack.updateModifier(mesh, idx, newParams, { sceneManager:insp.sceneManager }));
+      return;
+    }
     runStackOp(insp, ModifierStack.scrubModifier(mesh, idx, newParams, {
       sceneManager: insp.sceneManager,
       description: 'Update modifier'
@@ -181,6 +186,10 @@ export function renderTab(insp) {
   }
 
   const mesh = insp.targetObject;
+  if (insp._stackTarget !== mesh) {
+    insp._stackError = null;
+    insp._stackTarget = mesh;
+  }
   const stack = getModifierStack(mesh);
 
   const topBar = document.createElement('div');
@@ -227,7 +236,7 @@ export function renderTab(insp) {
     const type = e.target.value;
     if (!type) return;
     e.target.value = '';
-    let initParams = {};
+    let initParams = type === 'bevel' ? bevelPreset(mesh) : {};
     if (type === 'boolean') {
       const selected = typeof insp.sceneManager?.getSelectedObjects === 'function'
         ? insp.sceneManager.getSelectedObjects()
@@ -249,7 +258,7 @@ export function renderTab(insp) {
 
   if (insp._stackError) {
     const errDiv = document.createElement('div');
-    errDiv.style.cssText = 'color:var(--status-danger, #e06c75); font-size:11px; padding:6px 8px; border:1px solid var(--status-danger, #5a2a2a); border-radius:4px; margin-bottom:6px;';
+    errDiv.style.cssText = 'overflow-wrap:anywhere;color:var(--status-danger, #e06c75); font-size:11px; padding:6px 8px; border:1px solid var(--status-danger, #5a2a2a); border-radius:4px; margin-bottom:6px;';
     errDiv.textContent = insp._stackError;
     insp.contentBody.appendChild(errDiv);
   }

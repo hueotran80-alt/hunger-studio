@@ -44,8 +44,10 @@ const ready = (async () => {
   ], { type: 'text/javascript' }));
 
   const bevelCode = await (await fetch(new URL('./geometry/bevel.js', import.meta.url).href)).text();
+  const precisionURL = new URL('./geometry/mesh-precision.js', import.meta.url).href;
   const bevelURL = URL.createObjectURL(new Blob([
     bevelCode
+      .split("from './mesh-precision.js'").join(`from '${precisionURL}'`)
       .split("from 'three'").join(`from '${threeURL}'`)
       .split("from './mesh-topology.js'").join(`from '${topologyURL}'`)
   ], { type: 'text/javascript' }));
@@ -72,14 +74,14 @@ const ready = (async () => {
   const manifoldAdapterURL = URL.createObjectURL(new Blob([
     (await (await fetch(new URL('./geometry/manifold-adapter.js', import.meta.url).href)).text())
       .split("from 'three'").join(`from '${threeURL}'`)
-      .split("from 'manifold-3d'").join(`from '${manifoldPkgURL}'`)
+      .split("'manifold-3d'").join(`'${manifoldPkgURL}'`)
   ], { type: 'text/javascript' }));
 
   const opensubdivAdapterURL = URL.createObjectURL(new Blob([
     (await (await fetch(new URL('./geometry/opensubdiv-adapter.js', import.meta.url).href)).text())
       .split("from './vertex-data.js'").join(`from '${vertexDataURL}'`)
       .split("from 'three'").join(`from '${threeURL}'`)
-      .split("from '@nasedkinpv/opensubdiv-wasm'").join(`from '${opensubdivPkgURL}'`)
+      .split("'@nasedkinpv/opensubdiv-wasm'").join(`'${opensubdivPkgURL}'`)
   ], { type: 'text/javascript' }));
 
   const meshoptAdapterURL = URL.createObjectURL(new Blob([
@@ -93,7 +95,7 @@ const ready = (async () => {
     (await (await fetch(new URL('./geometry/xatlas-adapter.js', import.meta.url).href)).text())
       .split("from './vertex-data.js'").join(`from '${vertexDataURL}'`)
       .split("from 'three'").join(`from '${threeURL}'`)
-      .split("from 'xatlas-wasm'").join(`from '${xatlasPkgURL}'`)
+      .split("'xatlas-wasm'").join(`'${xatlasPkgURL}'`)
   ], { type: 'text/javascript' }));
 
   const hardSurfaceCode = await (await fetch(new URL('./geometry/hard-surface-ops.js', import.meta.url).href)).text();
