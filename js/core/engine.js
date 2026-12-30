@@ -239,7 +239,7 @@ export class Engine {
     perspective.aspect = paneAspect;
     const tangent = Math.tan(THREE.MathUtils.degToRad(perspective.getEffectiveFOV()) / 2);
     const rawDistSq = source.position.distanceToSquared(target);
-    const distance = Math.max(1e-7, Math.sqrt(rawDistSq));
+    const orthoHeight = Math.abs(orthographic.top - orthographic.bottom) / (2 * (orthographic.zoom || 1));
     const next = source.isPerspectiveCamera ? orthographic : perspective;
     next.position.copy(source.position);
     next.quaternion.copy(source.quaternion);
@@ -254,15 +254,21 @@ export class Engine {
     next.layers.mask = source.layers.mask;
 
     if (next.isOrthographicCamera) {
-      const halfHeight = Math.max(1e-8, distance * tangent);
+      // At the orbit pivot the perspective view has no extent. Recover
+      // the previous orthographic framing and back away along the eye
+      // axis. A valid close-up, even a sub-mm one, keeps its own scale.
+      let halfHeight = Math.sqrt(rawDistSq) * tangent;
+      if (!(halfHeight > 0 && Number.isFinite(halfHeight))) {
+        halfHeight = orthoHeight > 0 && Number.isFinite(orthoHeight) ? orthoHeight : 1;
+        next.position.set(0, 0, halfHeight / tangent).applyQuaternion(source.quaternion).add(target);
+      }
       next.top = halfHeight;
       next.bottom = -halfHeight;
       next.left = -halfHeight * paneAspect;
       next.right = halfHeight * paneAspect;
       next.zoom = 1;
     } else {
-      const orthoSpan = Math.abs(orthographic.top - orthographic.bottom);
-      const nextDistance = Math.max(1e-7, orthoSpan / Math.max(1e-8, 2 * (orthographic.zoom || 1) * tangent));
+      const nextDistance = Math.max(1e-7, orthoHeight / Math.max(1e-8, tangent));
       let direction;
       if (rawDistSq < 1e-16) {
         direction = new THREE.Vector3(0, 0, 1).applyQuaternion(source.quaternion);

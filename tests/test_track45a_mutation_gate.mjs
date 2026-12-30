@@ -67,8 +67,8 @@ function esm(id, targetFile, targetProbe, reason, anchor, replace) {
 
 const MUTATIONS = [
   esm('M-45A-01', 'js/workers/cad-occt-worker.js', 'CAD-01', /Filleted 2x2x2 box volume must be < 7\.9/,
-    /edgeHandles = kernel\.getSubShapes\(shape, 'edge'\);/,
-    (hit) => `edgeHandles = (${hit}, []);`),
+    /const radius = Number\(payload\.filletRadius\);/,
+    (hit) => `const radius = (${hit}, 0);`),
 
   esm('M-45A-02', 'js/workers/cad-occt-worker.js', 'CAD-01', /Expected exactly 4 Z-axis edges/,
     /const score = \(subType === 'edge' \|\| !signedAxis\) \? Math\.abs\(dot\) : dot;\n\s*if \(score < cosTol - 1e-9\) continue;/,
@@ -115,8 +115,8 @@ const MUTATIONS = [
     (hit) => `else if (m === 'diagnose') { (${hit}); commandPayload = { action: 'agent', method: 'uv.list', args: [aid] };`),
 
   esm('M-45A-13', 'js/agent/agent-uv-decal.js', 'RUST-PERF-01', /uv\.diagnose must use rust-wasm backend/,
-    /if \(!forceJs && isMeshKernelReady\(\)\) \{\n\s*const wasmMetrics = diagnoseUVInWasm\(/,
-    (hit) => `if ((${hit}, false) && !forceJs && isMeshKernelReady()) { const wasmMetrics = diagnoseUVInWasm(`),
+    /if \(wasmMetrics\) return wasmMetrics;/,
+    (hit) => `if (wasmMetrics) { (${hit}); }`),
 
   esm('M-45A-14', 'js/agent/agent-uv-decal.js', 'RUST-PERF-01', /uv\.selectRegion must use rust-wasm backend/,
     /if \(!forceJs && !region\.forceJs && wasmDescriptor && isMeshKernelReady\(\)\) \{/,
