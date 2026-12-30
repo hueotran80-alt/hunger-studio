@@ -9,6 +9,12 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 30/12/2026 · Đã sửa và kiểm lại bảy phát hiện từ Dot trên các tệp mẫu. WBS v6 giữ màu tuyến tính, lựa chọn clip và tư thế. Kiểm thêm hoàn tác màu, nét vẽ đúng mặt, đóng gói UV chữ nhật, ba vòng xuất GLB vùng chọn, vị trí 3MF và Share có bản tương thích. PASS `npm run build`, `npm run check:ui`, `node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs` (7/7 trong 25 bộ liên quan), `node tests/test_studio_workflows.mjs dist`, `node tests/test_dist_production.mjs` (11/11), `node --import ./tests/three-resolve-hooks.mjs tests/test_track3_embed_e2e.mjs` (4/4) và `node tests/test_asset_integrity_browser.mjs dist --case=uv` cùng hai lượt glb và paint.
+
+> Trên Chrome 159 với SwiftShader, đối chiếu ngoài Studio bằng Blender 4.5.16, OCCT, lib3mf, PrusaSlicer 2.9.8 và bộ đọc tham chiếu Meshopt. 30 GLB có 0 lỗi, 123 cảnh báo tiếp tuyến cùng loại và số lượng như nguồn theo từng tệp, 3 cảnh báo nhóm cha phát sinh ở Fox toàn cảnh. Xuất riêng Fox qua ba vòng giữ 26 nút và không có cảnh báo. Chưa đo GPU, in vật lý hoặc xác nhận phát hành. Hồ sơ cục bộ Hunger-Model-Fixes-2026-12-30. Xem [hướng dẫn bàn giao](docs/MODEL_FIDELITY.md).
+
+> 30/12/2026 · Kiểm chứng hồ sơ Dot trước sửa. Tám ZIP, 570 tệp khớp checksum. Bản B e89c7ef khớp bộ thay đổi trước khi ghi nhật ký. Trên Chrome 159, WBS mở lại cắt hệ số phản xạ từ 2 xuống 1 và chuyển Survey thành Run ở cùng frame 15, lệch vị trí 22/24 xương. Danh sách Action không hiện ba clip. CAD mở lại giữ ba solid STEP. 3MF hợp lệ trên B nhưng sai tư thế đặt in của mẫu. Pack Islands làm méo 8/12 tam giác ở atlas 3:2. Share tạo URL quá lớn cho MOC17 trong khi đối chứng giữ cùng pixel mở được ở cùng hạn mức. Chưa sửa sản phẩm. Hồ sơ ngoài repo Hunger-Dot-Recheck-2026-12-30, PASS `shasum -a 256 -c SHA256SUMS` và đối chiếu lại `python3 -B measure.py` với 8 gói nguồn.
+
 > 30/12/2026 · Bảo toàn mô hình và tệp bàn giao, nền 057bdc3, thay đổi cục bộ. PASS `npm run build`, `npm run check:ui`, `node tests/test_dist_production.mjs` (11/11), `node tests/test_track3_embed_e2e.mjs` (4/4) và `node --import ./tests/three-resolve-hooks.mjs tests/test_wave1_interchange.mjs` (8/8). Mở lại WBS giữ 125 bản sao cùng vật đối chứng. Share tôn trọng hiển thị khi khóa chọn, giữ bề rộng 14,398375 m. OpenUSD đo 125 khối từ USDZ tạo qua Embed, sai lệch đỉnh dưới 0,0013 mm so với mẫu nguồn sau khi bỏ dịch sàn của trình xem. Tách các giới hạn và cách kiểm trong [MODEL_FIDELITY.md](docs/MODEL_FIDELITY.md).
 
 > Kiểm sản phẩm với nhãn 80 × 30 mm, cụm STEP có bản sao, hai chai có UV riêng cho AO, chuỗi WBS và tệp phụ. So PNG bằng FLIP, đối chiếu ngoài Studio bằng OCCT, lib3mf, Babylon.js, ufbx và OpenUSD. Ba vòng GLB Thê Húc V10b giữ số lượt đặt, 33 vật liệu, 66 ảnh nguyên byte và 81 liên kết. Cây có 786 nút sau tách phần theo vật liệu, không khẳng định đồng nhất tài liệu. Thử nghiệm nén riêng trên GLB nguồn kiểm 490/490 vùng dữ liệu. Chưa nghiệm thu chất lượng render, AR trên điện thoại hoặc dịch vụ chuyển đổi thực. `node scripts/check_publication.mjs` vẫn BLOCKED vì OpenSubdiv và ba video. Giữ miễn phí, chưa phát hành.
@@ -354,6 +360,10 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 30/12/2026 · Đã kiểm lại trên các mẫu Dot sau sửa. Giữ nguyên bộ đếm, không đóng mục AUD dựa vào kết quả của bộ hồ sơ bên ngoài.
+
+> 30/12/2026 · Nghiệm thu Dot là hồ sơ ngoài, giữ nguyên số đếm và trạng thái các mục AUD. Chưa duyệt phát hành.
 
 > 30/12/2026 · Kiểm tra độ trung thực khi dựng và trao đổi mô hình. Giữ nguyên các mục đăng ký và bộ đếm. 126 tệp trao đổi, 54 đối chiếu bằng bộ đọc khác và các ca Chromium là phạm vi bằng chứng riêng, không quy đổi thành mục đã đóng. Không đổi trạng thái phát hành.
 

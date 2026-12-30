@@ -39,6 +39,9 @@ async function operate(ctx,mode){
     document.getElementById('uv-unwrap-mode').value=m==='pack'?'smart':m;
     document.getElementById(m==='pack'?'btn-uv-pack':'btn-uv-unwrap').click();
   },mode);
+  if (mode === 'pack' && await ctx.ev('!!document.querySelector("#studio-decision[open]")')) {
+    await ctx.click('#studio-decision .studio-primary');
+  }
   const result=await ctx.run(snapshot);
   assert.equal(result.history,previous.history+1,mode+' did not create one undo step');
   requirePacked(result);
@@ -177,6 +180,18 @@ export async function checkUV(ctx,tmp){
     if(mode==='smart')assert.equal(projected.backend,undefined,'stale LSCM solver tag');
     if(file==='smart-uv-cube.wbs'||file==='smart'){
       result.paint=await paintOpposites(ctx);
+      // An import notification used to obscure the buttons until its timer
+      // expired. Require a real pointer hit while it is still mounted.
+      const held = await run(snapshot);
+      await run(()=>app.exporter.showToast('Import complete','success'));
+      await ctx.click('#btn-uv-pack');
+      await ctx.until('document.querySelector("#studio-decision[open] .studio-toast")');
+      await ctx.click('#studio-decision form button[type=button]');
+      await ctx.until('!document.querySelector("#studio-decision")');
+      assert.deepEqual(await run(snapshot),held,'cancel changed the painted mesh or history');
+      await operate(ctx,'pack');
+      await ev('sceneManager.undo();true');
+      assert.deepEqual((await run(snapshot)).uv,held.uv);
       const saved=await save(ctx,tmp,'uv-repacked');
       await reset();
       await load(saved);

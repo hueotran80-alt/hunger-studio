@@ -281,21 +281,26 @@ async function transformBytes(bytes, transform, limit = Infinity) {
  * Encodes model bytes as `z<gzip-base64url>` (or `r<raw-base64url>` when
  * compression is unavailable or larger than the input).
  * @param {Uint8Array|ArrayBuffer} input
- * @returns {Promise<string>}
+ * @param {number} maxLength Remaining ASCII characters including the format flag.
+ * @returns {Promise<string|null>} null if neither encoding fits.
  */
-export async function encodeSharePayload(input) {
+export async function encodeSharePayload(input, maxLength = Infinity) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (!bytes.byteLength) throw new Error('Empty model payload');
+  // One flag plus unpadded base64url. Stop collecting gzip output when it
+  // cannot fit, before building two multi-megabyte strings for a hosted GLB.
+  const byteBudget = Math.floor((maxLength - 1) * 3 / 4);
   if (typeof CompressionStream === 'function') {
     try {
-      const gz = await transformBytes(bytes, new CompressionStream('gzip'));
-      if (gz.byteLength + 8 < bytes.byteLength) {
+      const gz = await transformBytes(bytes, new CompressionStream('gzip'), byteBudget);
+      if (bytes.byteLength > byteBudget || gz.byteLength + 8 < bytes.byteLength) {
         return `z${toBase64Url(bytesToBase64(gz))}`;
       }
     } catch (_) {
       // Fall through to raw base64url.
     }
   }
+  if (bytes.byteLength > byteBudget) return null;
   return `r${toBase64Url(bytesToBase64(bytes))}`;
 }
 

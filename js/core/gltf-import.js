@@ -3,6 +3,7 @@
  * raced with cancellation. Its last owner must release even a late result.
  */
 import { createExecutionContext } from './execution-lifecycle.js';
+import { firstPlayableClip } from '../animation/clip-selection.js';
 import { createMutationGuard } from './mutation-guard.js';
 import { computeCommandBytes } from './history-bus.js';
 import { visitObjectHistoryResources } from './history-resource-budget.js';
@@ -368,7 +369,8 @@ export function commitGLTF(ctx, { assertActive, sameScene, assertFresh }) {
         sm.addObject(model, null, false, false);
         check();
         if (model.animations?.length && timeline) {
-          timeline.attachClip?.(model, model.animations[0], { evaluate: false, syncRange: !keepScene || !studio });
+          const first = firstPlayableClip(model);
+          if (first) timeline.attachClip?.(model, first, { evaluate: false, syncRange: !keepScene || !studio });
           check();
           timeline.emit?.('animationsImported', { object: model, animations: model.animations });
           check();

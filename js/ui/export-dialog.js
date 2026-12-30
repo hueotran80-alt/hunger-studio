@@ -12,7 +12,7 @@ import { inspectSceneBudget } from '../core/scene-budget.js';
 const EXPORT_PRESETS = {
   web_share: {
     label: 'Web Share (Balanced)',
-    textureFormat: 'png',
+    textureFormat: 'source',
     compression: 'auto',
     lossyDataMaps: false,
     maxTextureSize: 0,
@@ -175,8 +175,8 @@ export class ExportOptionsDialog {
             <span data-i18n="panel.texture">Texture Encoding</span>
             <select id="exp-dlg-texfmt" style="width:230px;background:var(--surface-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:5px 8px;">
               <option value="auto">Auto (JPEG Color + Lossless PNG Data)</option>
-              <option value="png" selected>Lossless PNG (All Maps)</option>
-              <option value="source">Original embedded PNG/JPEG where possible</option>
+              <option value="png">Lossless PNG (All Maps)</option>
+              <option value="source" selected>Source PNG/JPEG or lossless PNG</option>
             </select>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -206,7 +206,8 @@ export class ExportOptionsDialog {
           <div id="exp-dlg-comp-summary" style="display:none;padding:7px 10px;background:var(--semantic-ok-bg, rgba(16,185,129,0.14));border:1px solid var(--semantic-ok-border, rgba(16,185,129,0.36));border-radius:5px;color:var(--text-primary);font-size:11.5px;font-variant-numeric:tabular-nums;"></div>
           <div id="exp-dlg-status" style="font-size:11px;color:var(--semantic-warn);min-height:14px;"></div>
           <div style="font-size:11px;color:var(--text-muted);">
-            Normal, Roughness, Metalness &amp; AO maps are always exported as lossless PNG to preserve surface shading precision.
+            Web Share keeps eligible PNG/JPEG images and strips extras. Auto may require a Meshopt decoder.
+            Choose DCC for editors without Meshopt. Mobile resizes textures and uses lossy compression.
           </div>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;background:var(--surface-0);border-top:1px solid var(--border-base);">
@@ -251,6 +252,7 @@ export class ExportOptionsDialog {
         selectionSpace: $('#exp-dlg-scope').value === 'local' ? 'local' : 'world',
         download: false,
         optimize: true,
+        displayOnly: $('#exp-dlg-preset').value === 'web_share',
         textureFormat: $('#exp-dlg-texfmt').value,
         compression: binary ? ($('#exp-dlg-compression').value || 'none') : 'none',
         lossyDataMaps: false,
@@ -270,6 +272,7 @@ export class ExportOptionsDialog {
         const pct = Math.abs(stats.savingsPct).toFixed(1);
         const parts = [`${formatExportBytes(stats.rawBytes)} -> ${formatExportBytes(stats.compressedBytes)} (${sign}${pct}%)`];
         const details = [];
+        if (stats.meshoptCompressed) details.push('Meshopt decoder required');
         if (stats.quantizedMeshes > 0) details.push(`${stats.quantizedMeshes} mesh quantized`);
         if (stats.webpImages > 0) details.push(`${stats.webpImages} WebP`);
         if (details.length) parts.push(details.join(' · '));

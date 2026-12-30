@@ -33,21 +33,56 @@ function colorTo3mfHex(mat) {
   return alpha < 255 ? `#${hex}${alpha.toString(16).padStart(2, '0').toUpperCase()}` : `#${hex}`;
 }
 
+function stepPart(mesh) {
+  if (mesh.userData.cadSourceFormat === 'step') return true;
+  // Only the legacy STEP assembly reader stamped a named B-Rep prototype.
+  const data = mesh.geometry.userData;
+  return data?.sourceFormat === 'occt-brep' && !!data.occtBrep && typeof data.cadSource?.name === 'string';
+}
+
+// One rigid transform for the whole build, never one offset per part. Auto
+// is a convention, not a claim that STEP defines a universal manufacturing up.
+export function printPlacement(plan, options = {}) {
+  const { bounds, stepOnly } = plan;
+  const axis = options.upAxis ?? (options.swapYZ == null ? 'auto' : options.swapYZ ? 'y' : 'z');
+  if (!['auto', 'y', 'z'].includes(axis)) throw new Error('Invalid 3MF source up axis.');
+  const up = axis === 'auto' ? (stepOnly ? 'z' : 'y') : axis;
+  // Preserve the low-level world-space exchange path for ordinary meshes and
+  // explicit swapYZ callers. The print dialog always defaults to bed placement.
+  const onBed = options.placeOnBed ?? (stepOnly && options.swapYZ == null);
+  const { min, max } = bounds;
+  const low = up === 'z' ? min.clone() : new THREE.Vector3(min.x, -max.z, min.y);
+  const high = up === 'z' ? max.clone() : new THREE.Vector3(max.x, -min.z, max.y);
+  const size = high.sub(low);
+  const offset = onBed ? low.clone().negate() : new THREE.Vector3();
+  return { up, onBed, size, offset, min: low.add(offset) };
+}
+
+export function printVertex(part, i, layout, p) {
+  p.fromArray(part.positions, i).applyMatrix4(part.world);
+  if (layout.up === 'y') p.set(p.x, -p.z, p.y);
+  return p.add(layout.offset);
+}
+
 export class ThreeMFExporter {
-  /**
-   * @param {THREE.Object3D} target
-   * @param {{ unitScaleToMm?: number, swapYZ?: boolean, onlyVisible?: boolean }} [options]
-   * @returns {Promise<{ bytes: Uint8Array, xml: string, meshCount: number, triangleCount: number }>}
-   */
+  async init() {
+    const { initManifold, closedPrintMesh } = await import('../core/geometry/manifold-adapter.js');
+    await initManifold();
+    this.closedPrintMesh = closedPrintMesh;
+    return this;
+  }
+
   async parse(target, options = {}) {
+    await this.init();
+    return this.encode(this.prepare(target, options), options);
+  }
+
+  prepare(target, options = {}) {
     if (!target) throw new Error('ThreeMFExporter.parse requires a target Object3D/Scene.');
     const scale = Number(options.unitScaleToMm ?? 1000); // Three.js meters -> 3MF millimeters
-    const swapYZ = options.swapYZ !== false; // Convert Three.js Y-up to 3MF Z-up bed
     const onlyVisible = options.onlyVisible !== false;
 
     if (!(scale > 0 && Number.isFinite(scale))) throw new Error('Invalid 3MF unit scale.');
-    const { initManifold, closedPrintMesh } = await import('../core/geometry/manifold-adapter.js');
-    await initManifold();
     target.updateWorldMatrix(true,true);
 
     const meshes = [];
@@ -77,11 +112,9 @@ export class ThreeMFExporter {
       return idx;
     };
 
-    const objectXmlParts = [];
-    const buildItems = [];
+    const parts = [];
+    const bounds = new THREE.Box3();
     const vTmp = new THREE.Vector3();
-    let totalTriangles = 0;
-    let nextId = 2; // ID 1 reserved for <basematerials id="1">
 
     const solids = new Map();
     for (const mesh of meshes) {
@@ -91,7 +124,7 @@ export class ThreeMFExporter {
       }
       if (!solids.has(geom)) {
         try {
-          solids.set(geom, closedPrintMesh(geom));
+          solids.set(geom, this.closedPrintMesh(geom));
         } catch (err) {
           throw new Error((mesh.name || 'Mesh') + ': 3MF requires a closed, oriented solid. ' + err.message);
         }
@@ -106,7 +139,7 @@ export class ThreeMFExporter {
         }
         return slotIndices.get(slot);
       };
-      const matIdx = material(slots[0]);
+      const materialIds = slots.map(material);
       const count = mesh.isInstancedMesh ? mesh.count : 1;
       for (let instance = 0; instance < count; instance++) {
         const world = new THREE.Matrix4();
@@ -115,38 +148,64 @@ export class ThreeMFExporter {
         const det = world.determinant();
         if (!Number.isFinite(det) || !det) throw new Error('Invalid or zero scale on 3MF part.');
         const reverse = (det < 0) !== (volume < 0);
-        const vertsXml = [];
+        world.premultiply(new THREE.Matrix4().makeScale(scale, scale, scale));
         for (let i = 0; i < positions.length; i += 3) {
-          vTmp.fromArray(positions,i).applyMatrix4(world);
-          const x = vTmp.x * scale;
-          const y = (swapYZ ? -vTmp.z : vTmp.y) * scale;
-          const z = (swapYZ ? vTmp.y : vTmp.z) * scale;
-          vertsXml.push(`          <vertex x="${fmt(x)}" y="${fmt(y)}" z="${fmt(z)}" />`);
+          bounds.expandByPoint(vTmp.fromArray(positions, i).applyMatrix4(world));
         }
-        totalTriangles += slots.length;
-        const trisXml = [];
-        for (let i = 0; i < indices.length; i += 3) {
-          const a = indices[i], b = indices[i+(reverse?2:1)], c = indices[i+(reverse?1:2)];
-          trisXml.push(`          <triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${material(slots[i/3])}" />`);
-        }
-        const objId = nextId++;
-        const objName = escapeXml(mesh.name || `Object_${objId}`);
-        objectXmlParts.push([
-          `    <object id="${objId}" name="${objName}" type="model" pid="1" pindex="${matIdx}">`,
-          '      <mesh>',
-          '        <vertices>',
-          ...vertsXml,
-          '        </vertices>',
-          '        <triangles>',
-          ...trisXml,
-          '        </triangles>',
-          '      </mesh>',
-          '    </object>',
-        ].join('\n'));
-        buildItems.push(`    <item objectid="${objId}" />`);
+        parts.push({ name: mesh.name, positions, indices, world, reverse, materialIds });
       }
     }
-    if (!buildItems.length) throw new Error('No printable instances.');
+    if (!parts.length || bounds.isEmpty()) throw new Error('No printable instances.');
+    const stepOnly = meshes.every(stepPart);
+    return { parts, baseMaterials, bounds, stepOnly, mixed: !stepOnly && meshes.some(stepPart) };
+  }
+
+  encode(plan, options = {}) {
+    const { baseMaterials, parts } = plan;
+    const layout = printPlacement(plan, options);
+    const objectXmlParts = [];
+    const buildItems = [];
+    const vTmp = new THREE.Vector3();
+    let totalTriangles = 0;
+    let nextId = 2; // ID 1 reserved for <basematerials id="1">
+    // PrusaSlicer expands even a single <components> build item into separate
+    // print jobs. A raised component would then have no first layer. Keep
+    // independent closed shells and face colors inside one print object, with
+    // no boolean union or vertex welding across component boundaries.
+    const single = layout.onBed && options.separateParts !== true && parts.length > 1;
+    let vertsXml = [], trisXml = [];
+    for (const part of parts) {
+      const { positions, indices, reverse, materialIds } = part;
+      const start = vertsXml.length;
+      for (let i = 0; i < positions.length; i += 3) {
+        const { x, y, z } = printVertex(part, i, layout, vTmp);
+        vertsXml.push(`          <vertex x="${fmt(x)}" y="${fmt(y)}" z="${fmt(z)}" />`);
+      }
+      totalTriangles += materialIds.length;
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = start + indices[i], b = start + indices[i+(reverse?2:1)], c = start + indices[i+(reverse?1:2)];
+        trisXml.push(`          <triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${materialIds[i/3]}" />`);
+      }
+      if (single && part !== parts.at(-1)) continue;
+      const objId = nextId++;
+      const objName = single ? 'Assembly' : escapeXml(part.name || `Object_${objId}`);
+      const defaultMaterial = single ? parts[0].materialIds[0] : materialIds[0];
+      objectXmlParts.push([
+        `    <object id="${objId}" name="${objName}" type="model" pid="1" pindex="${defaultMaterial}">`,
+        '      <mesh>',
+        '        <vertices>',
+        ...vertsXml,
+        '        </vertices>',
+        '        <triangles>',
+        ...trisXml,
+        '        </triangles>',
+        '      </mesh>',
+        '    </object>',
+      ].join('\n'));
+      buildItems.push(`    <item objectid="${objId}" />`);
+      vertsXml = [];
+      trisXml = [];
+    }
 
     const baseMatXml = [
       '    <basematerials id="1">',
@@ -196,6 +255,8 @@ export class ThreeMFExporter {
       bytes,
       xml: modelXml,
       meshCount: buildItems.length,
+      partCount: parts.length,
+      layout,
       triangleCount: totalTriangles,
     };
   }

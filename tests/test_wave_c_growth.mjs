@@ -300,6 +300,10 @@ await test('Inline delivery decodes to the same Float32 attributes and uses the 
   assert.ok(stats.meshoptCompressed && buffer.byteLength < raw.byteLength);
   const link = await chooseGlbDelivery(raw,{},encodeSharePayload);
   assert.equal(link.payload.length,Math.min((await encodeSharePayload(raw)).length,(await encodeSharePayload(buffer)).length));
+  // A link that cannot be copied must not influence the file download.
+  const tooBig = await chooseGlbDelivery(raw,{}, data => encodeSharePayload(data,64));
+  assert.equal(tooBig.payload,null);
+  assert.deepEqual(new Uint8Array(tooBig.buffer),new Uint8Array(buffer));
   const bytes = await decodeSharePayload(link.payload);
   assert.deepEqual(bytes,new Uint8Array(link.buffer));
   for (const data of [buffer, link.buffer]) {

@@ -1,11 +1,11 @@
 /**
  * Wave 0 automated verification suite:
  * - Content-addressed BlobStore (OPFS -> IndexedDB -> Memory fallback, dedup, GC)
- * - Project schema versioning & migration (v1, v2 flat, v3, v4 -> v5; forward v99)
+ * - Project schema versioning & migration (v1, v2 flat, v3, v4, v5 -> v6; forward v99)
  * - Binary blob dehydration & hydration (Float32 attributes, modifierSources, images)
  * - Unified DataBlockRegistry (Alt+D linking, makeSingleUser, propagateMeshData, shared-geometry disposal guard)
  * - AutosaveManager crash recovery (rolling 3-slot checkpoints, corrupt-latest fallback, session sentinel, dirty revision gating)
- * - StudioExporter Schema v5 JSON & `.wbs` ZIP archive round-trip
+ * - StudioExporter Schema v6 JSON & `.wbs` ZIP archive round-trip
  */
 
 import assert from 'node:assert/strict';
@@ -240,7 +240,7 @@ await test('BlobStore prefers OPFS, falls back to IndexedDB if OPFS write fails'
 // ---------------------------------------------------------------------------
 // 2. Project Migrator & Dehydration tests
 // ---------------------------------------------------------------------------
-await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4 -> v5 and handles v99 safely', async () => {
+await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4, v5 -> v6 and handles v99 safely', async () => {
   // v1 bare draft
   const v1 = { version: 1, objects: [{ name: 'LegacyCube' }] };
   assert.equal(detectProjectSchemaVersion(v1), 1);
@@ -259,7 +259,7 @@ await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4 -> v5 and h
   };
   const m2 = migrateProjectData(v2);
   assert.equal(m2.sourceVersion, 2);
-  assert.equal(m2.targetVersion, 5);
+  assert.equal(m2.targetVersion, CURRENT_PROJECT_SCHEMA);
   assert.deepEqual(m2.data.camera, { fov: 63, position: [8, 6, 11] });
 
   // v4 with modifierSources
@@ -270,8 +270,15 @@ await test('ProjectMigrator detects and migrates v1, v2 flat, v3, v4 -> v5 and h
   };
   const m4 = migrateProjectData(v4);
   assert.equal(m4.sourceVersion, 4);
-  assert.equal(m4.data.meta.schemaVersion, 5);
+  assert.equal(m4.data.meta.schemaVersion, CURRENT_PROJECT_SCHEMA);
   assert.equal(m4.data.meta.migratedFrom, 4);
+
+  const v5 = { meta: { schemaVersion: 5 }, sceneGraph: { object: { type: 'Group' } } };
+  const m5 = migrateProjectData(v5);
+  assert.equal(m5.data.meta.schemaVersion, 6);
+  assert.equal(m5.data.meta.migratedFrom, 5);
+  assert.equal(v5.meta.schemaVersion, 5);
+  assert.deepEqual(m5.data.sceneGraph, v5.sceneGraph);
 
   // Forward schema v99
   const v99 = { meta: { format: 'web-blender-studio-project', schemaVersion: 99 }, objects: [] };
@@ -478,9 +485,9 @@ await test('AutosaveManager startAutosave skips save when getRevision is unchang
 });
 
 // ---------------------------------------------------------------------------
-// 5. StudioExporter v5 JSON & .wbs ZIP round-trip + Alt+D persistence
+// 5. StudioExporter v6 JSON & .wbs ZIP round-trip + Alt+D persistence
 // ---------------------------------------------------------------------------
-await test('StudioExporter v5 JSON & .wbs ZIP package preserve shared Alt+D geometry, modifier baseGeometry, and custom vertices', async () => {
+await test('StudioExporter v6 JSON & .wbs ZIP package preserve shared Alt+D geometry, modifier baseGeometry, and custom vertices', async () => {
   dataBlockRegistry.clear();
   const sceneA = new THREE.Scene();
   const smA = new SceneManager(sceneA);

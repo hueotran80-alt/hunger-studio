@@ -41,7 +41,9 @@ export const shareViewMethods = {
               <button id="ss-copy-iframe" type="button" disabled data-i18n="panel.iframe">Copy iframe</button>
               <button id="ss-open" type="button" disabled data-i18n="panel.tab">Open New Tab</button>
               <button id="ss-download" type="button" disabled data-i18n="panel.downloadGlb">Download .glb</button>
+              <button id="ss-compatible" type="button" hidden disabled data-i18n="panel.compatibleGlb">GLB without Meshopt</button>
             </div>
+            <div id="ss-decoder" class="ss-note" data-i18n="panel.decoderHint" hidden></div>
 
             <label class="ss-field" for="ss-link"><span data-i18n="panel.shareLink">Share Link</span>
               <textarea id="ss-link" rows="3" readonly data-i18n-placeholder="panel.preparing" placeholder="Preparing…"></textarea>
@@ -78,6 +80,8 @@ export const shareViewMethods = {
       copyIframe: overlay.querySelector('#ss-copy-iframe'),
       open: overlay.querySelector('#ss-open'),
       download: overlay.querySelector('#ss-download'),
+      compatible: overlay.querySelector('#ss-compatible'),
+      decoder: overlay.querySelector('#ss-decoder'),
       link: overlay.querySelector('#ss-link'),
       iframe: overlay.querySelector('#ss-iframe'),
       status: overlay.querySelector('#ss-status'),
@@ -157,6 +161,9 @@ export const shareViewMethods = {
     this._dom.download.addEventListener('click', () => {
       if (!this.glbBlob) return;
       this.app.exporter?.triggerDownload(this.glbBlob, 'web-blender-share.glb');
+    });
+    this._dom.compatible.addEventListener('click', () => {
+      if (this.compatibleBlob) this.app.exporter?.triggerDownload(this.compatibleBlob, 'web-blender-compatible.glb');
     });
   },
 };

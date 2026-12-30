@@ -109,7 +109,13 @@ async function inspector() {
   assert.equal(await ev('document.activeElement.closest(".scrub-input-wrap")?.dataset.axis'),'y');
   await keyPress('Escape');
   console.log('PASS local dimensions, GLB, selected world bounds, undo/redo, Esc, Tab');
+  const rowsFit=await run(()=>['mat-roughness','mat-metalness'].every(id=>{
+    const row=document.getElementById(id).closest('.prop-row');
+    return row.scrollWidth<=row.clientWidth+1 && row.querySelector('input').getBoundingClientRect().width>0;
+  }));
+  assert.ok(rowsFit,'Quick PBR value or pin is outside its row');
   await run(()=>{
+    subject.material.color.setRGB(.247,.109,.035);
     for (const [id,v] of [['mat-color-input','#9a7752'],['mat-roughness','.78'],['mat-metalness','0']]) {
       const f=document.getElementById(id);f.value=v;
       for(const event of ['input','change']) f.dispatchEvent(new Event(event,{bubbles:true}));
@@ -121,6 +127,7 @@ async function inspector() {
   assert.deepEqual(await ev('[subject.material===oldMat,oldMat.color.getHexString(),oldMat.roughness,oldMat.metalness,!!oldMat.userData.isDefaultClay,!!document.querySelector("#btn-create-mat")]'),[true,'9a7752',.78,0,false,false]);
   await ev('sceneManager.undo();sceneManager.undo();true');
   assert.equal(await ev('!!subject.material.userData.isDefaultClay'),true);
+  assert.deepEqual(await ev('subject.material.color.toArray()'),[.247,.109,.035],'Undo quantized linear RGB');
   await ev('sceneManager.redo();sceneManager.redo();true');
   assert.deepEqual(await ev('[subject.material.color.getHexString(),subject.material.roughness,subject.material.userData.isDefaultClay]'),['9a7752',.78,false]);
   console.log('PASS Quick PBR preserves material identity, values and undo/redo');

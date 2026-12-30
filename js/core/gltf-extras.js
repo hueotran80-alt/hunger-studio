@@ -9,7 +9,7 @@ const localFields = [
   // These control ownership, persistence or editing in Studio. In particular
   // a re-imported Scene_Collection must never become a disposable helper.
   'isSystemObject', 'isSystemHelper', 'isHelper', 'isLightHelper', 'selectable', 'dataBlockIds',
-  'occtBrep', 'cadMeta', 'cadSource', '_uvSeams', '_gltfDocument', '__proto__',
+  'occtBrep', 'cadMeta', 'cadSource', 'cadSourceFormat', '_uvSeams', '_gltfDocument', '__proto__',
   'agentId', 'collectionId', 'collectionRenderable', 'collectionHoldout',
   '_baseEnvMapIntensity', '_lastGlobalEnvIntensity',
 ];

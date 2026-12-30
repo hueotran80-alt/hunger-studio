@@ -432,8 +432,8 @@ export function paintLayer2DAtUV({
   const W = layer.width;
   const H = layer.height;
   const data = layer.data;
-  const uW = u - Math.floor(u);
-  const vW = v - Math.floor(v);
+  const uW = u === 1 ? 1 : u - Math.floor(u);
+  const vW = v === 1 ? 1 : v - Math.floor(v);
   const cx = uW * W;
   const cy = (1.0 - vW) * H;
   const r = Math.max(1, radiusPx);
@@ -979,6 +979,9 @@ export class PaintModeManager {
     const layer = info?.stack?.getActiveLayer(slotKey);
     if (!layer) return 0;
 
+    // The layer brush expects V=1 at the top. glTF maps start at V=0.
+    // Convert once for both the dab and smear sampling, without changing UVs.
+    if (info.slot.texture.flipY === false) v = 1 - v;
     const beginNew = options.beginStroke || !this._strokeDirtyTiles;
     if (beginNew) {
       this._strokeDirtyTiles = new Map();
@@ -1014,8 +1017,8 @@ export class PaintModeManager {
 
   sampleRgbaAtUV(layer, u, v) {
     if (!layer) return [255, 255, 255, 255];
-    const uW = u - Math.floor(u);
-    const vW = v - Math.floor(v);
+    const uW = u === 1 ? 1 : u - Math.floor(u);
+    const vW = v === 1 ? 1 : v - Math.floor(v);
     const px = Math.max(0, Math.min(layer.width - 1, Math.floor(uW * layer.width)));
     const py = Math.max(0, Math.min(layer.height - 1, Math.floor((1 - vW) * layer.height)));
     const i4 = (py * layer.width + px) * 4;

@@ -9,6 +9,10 @@
  */
 
 import * as THREE from 'three';
+import { uvAtlas, uvPaintSlot } from '../core/geometry/uv-atlas.js';
+import { getLang } from '../core/i18n.js';
+import { requestDecision } from './decision.js';
+import { toast } from './notices.js';
 import {
   pointSpatialKey,
   normalizeSeamSet,
@@ -106,6 +110,8 @@ export class UVEditorUI {
     this.viewZoom = 1.0;
     this.viewCenterU = 0.5;
     this.viewCenterV = 0.5;
+    this._aspect = 1;
+    this._vDir = -1;
     this._cssWidth = 380;
     this._cssHeight = 380;
     this._dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
@@ -458,7 +464,7 @@ export class UVEditorUI {
   }
 
   _getBasePixelScale() {
-    return Math.min(this._cssWidth, this._cssHeight) * 0.78 * this.viewZoom;
+    return Math.min(this._cssWidth / this._aspect, this._cssHeight) * 0.78 * this.viewZoom;
   }
 
   uvToScreen(u, v) {
@@ -466,8 +472,8 @@ export class UVEditorUI {
     const cx = this._cssWidth * 0.5;
     const cy = this._cssHeight * 0.5;
     return [
-      cx + (u - this.viewCenterU) * scale,
-      cy - (v - this.viewCenterV) * scale
+      cx + (u - this.viewCenterU) * scale * this._aspect,
+      cy + this._vDir * (v - this.viewCenterV) * scale
     ];
   }
 
@@ -476,8 +482,8 @@ export class UVEditorUI {
     const cx = this._cssWidth * 0.5;
     const cy = this._cssHeight * 0.5;
     return [
-      this.viewCenterU + (px - cx) / scale,
-      this.viewCenterV - (py - cy) / scale
+      this.viewCenterU + (px - cx) / (scale * this._aspect),
+      this.viewCenterV + this._vDir * (py - cy) / scale
     ];
   }
 
@@ -496,28 +502,15 @@ export class UVEditorUI {
     return this._checkerCanvases.get(kind) || null;
   }
 
-  _getActiveTextureImage(mesh) {
-    if (!mesh || !mesh.material) return null;
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    const mat = mats.find((m) => m) || mats[0];
-    if (!mat) return null;
+  _getActiveTextureImage(mesh, atlas) {
+    if (!mesh?.material) return null;
 
     const slot = this.texSlotSelect ? this.texSlotSelect.value : 'diffuse';
     if (slot === 'none') return null;
     if (slot === 'color_grid') return { image: this._getProceduralCanvas('color_grid'), flipY: true };
     if (slot === 'uv_grid') return { image: this._getProceduralCanvas('uv_grid'), flipY: true };
 
-    let tex = null;
-    if (slot === 'diffuse') {
-      const saved = mesh.userData?._savedPreCheckerMaps;
-      if (saved && saved[0] !== undefined) tex = saved[0];
-      else tex = mat.map;
-    } else if (slot === 'alpha') tex = mat.alphaMap;
-    else if (slot === 'normal') tex = mat.normalMap;
-    else if (slot === 'roughness') tex = mat.roughnessMap;
-    else if (slot === 'metalness') tex = mat.metalnessMap;
-    else if (slot === 'bump') tex = mat.bumpMap;
-    else if (slot === 'ao') tex = mat.aoMap;
+    const tex = atlas.show ? atlas.texture : null;
 
     const img = tex?.image || null;
     if (!img) return null;
@@ -544,16 +537,23 @@ export class UVEditorUI {
   }
 
   togglePaint2D(forceState = null) {
-    const next = forceState === null ? !this.paint2DEnabled : Boolean(forceState);
+    let next = forceState === null ? !this.paint2DEnabled : Boolean(forceState);
+    if (next) {
+      const mesh = this._getActiveMesh();
+      if (this.checker3DEnabled) this.toggleChecker3D(false);
+      const slot = uvPaintSlot(mesh, this.texSlotSelect?.value);
+      if (!slot || !mesh || !window.paintMode) {
+        next = false;
+        toast(getLang() === 'vi' ? 'Chọn lưới và bản đồ có thể vẽ trên UV0.' :
+          'Select a mesh and a paintable UV0 map.', 'warn');
+      } else {
+        try { window.paintMode.ensureMaterialAndSlot(mesh, slot); }
+        catch (err) { next = false; toast(err.message, 'warn'); }
+      }
+    }
     this.paint2DEnabled = next;
     if (typeof document !== 'undefined') {
       document.getElementById('btn-uv-paint-mode')?.classList.toggle('active', next);
-    }
-    if (next) {
-      const mesh = this._getActiveMesh();
-      if (mesh && typeof window !== 'undefined' && window.paintMode) {
-        window.paintMode.ensureMaterialAndSlot(mesh, window.paintMode.activeSlot || 'baseColor');
-      }
     }
     this.render();
     return next;
@@ -561,6 +561,7 @@ export class UVEditorUI {
 
   toggleChecker3D(forceState = null) {
     const next = forceState === null ? !this.checker3DEnabled : Boolean(forceState);
+    if (next && this.paint2DEnabled) this.togglePaint2D(false);
     if (next === this.checker3DEnabled && (!next || this._checker3DMesh === this._getActiveMesh())) {
       return this.checker3DEnabled;
     }
@@ -945,10 +946,11 @@ export class UVEditorUI {
 
     const cos = Math.cos(angleRad);
     const sin = Math.sin(angleRad);
+    const { aspect } = uvAtlas(mesh, this.texSlotSelect?.value);
     for (const i of indices) {
       const dx = uvAttr.getX(i) - cx;
       const dy = uvAttr.getY(i) - cy;
-      uvAttr.setXY(i, cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+      uvAttr.setXY(i, cx + dx * cos - dy * sin / aspect, cy + dx * sin * aspect + dy * cos);
     }
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
@@ -1100,8 +1102,14 @@ export class UVEditorUI {
     const m = margin !== null
       ? Number(margin)
       : Number(document.getElementById('uv-pack-margin')?.value ?? 0.02);
-    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate: true, averageScale: true });
-    if (!ok) return false;
+    const { aspect } = uvAtlas(mesh, this.texSlotSelect?.value);
+    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate: true, averageScale: true, aspect });
+    if (!ok) {
+      oldGeom.dispose();
+      toast(getLang() === 'vi' ? 'Không xếp được các đảo UV. Kiểm tra UV và giảm khoảng cách.' :
+        'Cannot fit the islands. Check the UVs and reduce the margin.', 'warn');
+      return false;
+    }
     this.clearSelection();
     this._pushUVCommand(mesh, oldGeom, 'Pack UV Islands');
     this.render();
@@ -1319,19 +1327,21 @@ export class UVEditorUI {
     this.render();
   }
 
-  exportUVLayoutPNG(size = 1024, triggerDownload = true) {
+  exportUVLayoutPNG(size, triggerDownload = true) {
     const mesh = this._getActiveMesh();
     const geom = mesh?.geometry;
     const uvAttr = geom?.attributes?.uv;
     if (!uvAttr || typeof document === 'undefined') return null;
 
     const c = document.createElement('canvas');
-    c.width = size;
-    c.height = size;
+    const { aspect, texture, width, height } = uvAtlas(mesh, this.texSlotSelect?.value);
+    size ??= texture ? Math.min(4096, Math.max(width, height)) : 1024;
+    c.width = Math.max(1, Math.round(size * Math.min(1, aspect)));
+    c.height = Math.max(1, Math.round(size / Math.max(1, aspect)));
     const ctx = c.getContext('2d');
     if (!ctx) return null;
 
-    ctx.clearRect(0, 0, size, size);
+    const row = i => (texture?.flipY === false ? uvAttr.getY(i) : 1 - uvAttr.getY(i)) * c.height;
     const index = geom.index;
     const triCount = index ? Math.floor(index.count / 3) : Math.floor(uvAttr.count / 3);
 
@@ -1344,9 +1354,9 @@ export class UVEditorUI {
       const i0 = index ? index.getX(t * 3 + 0) : t * 3 + 0;
       const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
       const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-      const x0 = uvAttr.getX(i0) * size, y0 = (1 - uvAttr.getY(i0)) * size;
-      const x1 = uvAttr.getX(i1) * size, y1 = (1 - uvAttr.getY(i1)) * size;
-      const x2 = uvAttr.getX(i2) * size, y2 = (1 - uvAttr.getY(i2)) * size;
+      const x0 = uvAttr.getX(i0) * c.width, y0 = row(i0);
+      const x1 = uvAttr.getX(i1) * c.width, y1 = row(i1);
+      const x2 = uvAttr.getX(i2) * c.width, y2 = row(i2);
       ctx.moveTo(x0, y0);
       ctx.lineTo(x1, y1);
       ctx.lineTo(x2, y2);
@@ -1436,10 +1446,10 @@ export class UVEditorUI {
     } else if (st.mode === 'rotate') {
       let rad = 0;
       if (parsedNum !== null) {
-        rad = (-parsedNum * Math.PI) / 180;
+        rad = this._vDir * parsedNum * Math.PI / 180;
       } else {
-        const a0 = Math.atan2(st.startCursorV - st.pivotV, st.startCursorU - st.pivotU);
-        const a1 = Math.atan2(cursorV - st.pivotV, cursorU - st.pivotU);
+        const a0 = Math.atan2(st.startCursorV - st.pivotV, (st.startCursorU - st.pivotU)*this._aspect);
+        const a1 = Math.atan2(cursorV - st.pivotV, (cursorU - st.pivotU)*this._aspect);
         rad = (a1 - a0) * scaleMult;
       }
       const cos = Math.cos(rad);
@@ -1447,7 +1457,7 @@ export class UVEditorUI {
       for (const [vi, [u0, v0]] of st.startUVMap.entries()) {
         const dx = u0 - st.pivotU;
         const dy = v0 - st.pivotV;
-        uvAttr.setXY(vi, st.pivotU + dx * cos - dy * sin, st.pivotV + dx * sin + dy * cos);
+        uvAttr.setXY(vi, st.pivotU + dx*cos - dy*sin/this._aspect, st.pivotV + dx*sin*this._aspect + dy*cos);
       }
       hudText = `UV Rotate (R): ${((-rad * 180) / Math.PI).toFixed(1)}° · Type angle · LMB/Enter Confirm`;
     } else if (st.mode === 'scale') {
@@ -1455,8 +1465,8 @@ export class UVEditorUI {
       if (parsedNum !== null) {
         factor = parsedNum;
       } else {
-        const d0 = Math.max(0.03, Math.hypot(st.startCursorU - st.pivotU, st.startCursorV - st.pivotV));
-        const d1 = Math.hypot(cursorU - st.pivotU, cursorV - st.pivotV);
+        const d0 = Math.max(0.03, Math.hypot((st.startCursorU - st.pivotU)*this._aspect, st.startCursorV - st.pivotV));
+        const d1 = Math.hypot((cursorU - st.pivotU)*this._aspect, cursorV - st.pivotV);
         factor = 1 + (d1 / d0 - 1) * scaleMult;
       }
       const sx = st.axis === 'y' ? 1 : factor;
@@ -1717,13 +1727,16 @@ export class UVEditorUI {
     bindBtn('btn-uv-paint-mode', () => this.togglePaint2D());
     bindBtn('btn-uv-live-unwrap', () => this.toggleLiveUnwrap());
     bindBtn('btn-uv-home', () => this.frameAll());
-    bindBtn('btn-uv-export-png', () => this.exportUVLayoutPNG(1024, true));
+    bindBtn('btn-uv-export-png', () => this.exportUVLayoutPNG());
 
     document.querySelectorAll('.uv-mode-btn[data-uv-mode]').forEach((btn) => {
       btn.addEventListener('click', () => this.setSelectionMode(btn.dataset.uvMode));
     });
 
-    this.texSlotSelect?.addEventListener('change', () => this.render());
+    this.texSlotSelect?.addEventListener('change', () => {
+      if (this.paint2DEnabled) this.togglePaint2D(false);
+      else this.render();
+    });
     this.stretchSelect?.addEventListener('change', (e) => this.setStretchMode(e.target.value));
 
     // Toolbar row 2
@@ -1735,7 +1748,17 @@ export class UVEditorUI {
     bindBtn('btn-uv-align-project', () => this.alignFrontAndProject());
     bindBtn('btn-uv-mark-seam', () => this.markSeamFrom3D(false));
     bindBtn('btn-uv-clear-seam', () => this.markSeamFrom3D(true));
-    bindBtn('btn-uv-pack', () => this.packIslands());
+    bindBtn('btn-uv-pack', async () => {
+      const mesh = this._getActiveMesh();
+      const { texture, width, height } = uvAtlas(mesh, this.texSlotSelect?.value);
+      if (texture && mesh.geometry?.attributes?.uv) {
+        const message = getLang() === 'vi'
+          ? `Xếp lại UV trên ảnh ${width} × ${height}? Hình và nhãn trên ảnh sẽ giữ nguyên vị trí. Chúng có thể lệch trên mô hình. Có thể Hoàn tác.`
+          : `Pack UVs for ${width} × ${height}? This moves UVs without moving the artwork. Labels may shift on the model. You can undo this change.`;
+        if (!await requestDecision(message, { danger:true }) || mesh !== this._getActiveMesh()) return;
+      }
+      this.packIslands();
+    });
     bindBtn('btn-uv-average-scale', () => this.averageIslandsScale());
     bindBtn('btn-uv-pin', () => this.pinSelected(false));
     bindBtn('btn-uv-unpin', () => this.pinSelected(true));
@@ -1840,9 +1863,11 @@ export class UVEditorUI {
         if (e.button === 0) {
           const mesh = this._getActiveMesh();
           if (this.paint2DEnabled && mesh && typeof window !== 'undefined' && window.paintMode) {
-            this._pointerState = { kind: 'paint2d' };
+            const slot = uvPaintSlot(mesh, this.texSlotSelect?.value);
+            if (!slot) return this.togglePaint2D(false);
+            this._pointerState = { kind: 'paint2d', mesh, slot };
             this.canvas.setPointerCapture?.(e.pointerId);
-            window.paintMode.paint2DAtUV(u, v, { mesh, beginStroke: true });
+            window.paintMode.paint2DAtUV(u, v, { mesh, slot, beginStroke: true });
             this.render();
             return;
           }
@@ -1889,9 +1914,9 @@ export class UVEditorUI {
         const dy = py - this._pointerState.startY;
 
         if (this._pointerState.kind === 'paint2d') {
-          const mesh = this._getActiveMesh();
-          if (mesh && typeof window !== 'undefined' && window.paintMode) {
-            window.paintMode.paint2DAtUV(u, v, { mesh, beginStroke: false });
+          const { mesh, slot } = this._pointerState;
+          if (this.paint2DEnabled && mesh === this._getActiveMesh() && window.paintMode) {
+            window.paintMode.paint2DAtUV(u, v, { mesh, slot, beginStroke: false });
           }
           this.render();
           return;
@@ -1899,8 +1924,8 @@ export class UVEditorUI {
 
         if (this._pointerState.kind === 'pan') {
           const scale = Math.max(1e-6, this._getBasePixelScale());
-          this.viewCenterU = this._pointerState.origCenterU - dx / scale;
-          this.viewCenterV = this._pointerState.origCenterV + dy / scale;
+          this.viewCenterU = this._pointerState.origCenterU - dx / (scale * this._aspect);
+          this.viewCenterV = this._pointerState.origCenterV - this._vDir * dy / scale;
           this.render();
           return;
         }
@@ -1934,8 +1959,8 @@ export class UVEditorUI {
         const mesh = this._getActiveMesh();
 
         if (st.kind === 'paint2d') {
-          if (mesh && typeof window !== 'undefined' && window.paintMode) {
-            window.paintMode.commitTextureStroke(mesh, 'UV 2D Texture Paint');
+          if (st.mesh && typeof window !== 'undefined' && window.paintMode) {
+            window.paintMode.commitTextureStroke(st.mesh, 'UV 2D Texture Paint');
           }
           return;
         }
@@ -2072,6 +2097,26 @@ export class UVEditorUI {
     const W = this._cssWidth;
     const H = this._cssHeight;
     const dpr = this._dpr;
+    const mesh = this._getActiveMesh();
+    const atlas = uvAtlas(mesh, this.texSlotSelect?.value);
+    this._aspect = atlas.aspect;
+    const texEntry = this._getActiveTextureImage(mesh, atlas);
+    // Keep labels upright. Project UVs with the image's real origin instead
+    // of turning the image upside down under a fixed Y-up wireframe.
+    const vDown = (texEntry?.flipY ?? atlas.texture?.flipY) === false;
+    this._vDir = vDown ? 1 : -1;
+    const layout = document.getElementById('btn-uv-export-png');
+    if (layout) {
+      const title = atlas.texture
+        ? 'Export layout PNG at image size (up to 4096 px on the long side)'
+        : 'Export layout PNG · 1024×1024';
+      if (layout.title !== title) layout.title = title;
+    }
+    const pack = document.getElementById('btn-uv-pack');
+    if (pack) {
+      const label = atlas.texture ? `Pack Islands · ${atlas.width}×${atlas.height}` : 'Pack Islands';
+      if (pack.textContent !== label) pack.textContent = label;
+    }
 
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2081,20 +2126,21 @@ export class UVEditorUI {
     ctx.fillRect(0, 0, W, H);
 
     // Draw background grid over whole stage + [0,1] tile
-    const [tx0, ty1] = this.uvToScreen(0, 1); // Top-left of [0,1] square
-    const [tx1, ty0] = this.uvToScreen(1, 0); // Bottom-right of [0,1] square
+    const [tx0, ty0] = this.uvToScreen(0, 0);
+    const [tx1, ty1] = this.uvToScreen(1, 1);
+    const topY = Math.min(ty0, ty1);
     const tileW = tx1 - tx0;
-    const tileH = ty0 - ty1;
+    const tileH = Math.abs(ty0 - ty1);
 
     // Subtle global UV grid lines
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
     ctx.lineWidth = 1;
-    const [uMin, vMax] = this.screenToUv(0, 0);
-    const [uMax, vMin] = this.screenToUv(W, H);
+    const [uMin, vTop] = this.screenToUv(0, 0);
+    const [uMax, vBottom] = this.screenToUv(W, H);
     const startU = Math.floor(uMin);
     const endU = Math.ceil(uMax);
-    const startV = Math.floor(vMin);
-    const endV = Math.ceil(vMax);
+    const startV = Math.floor(Math.min(vTop, vBottom));
+    const endV = Math.ceil(Math.max(vTop, vBottom));
     ctx.beginPath();
     for (let u = startU; u <= endU; u++) {
       const [sx] = this.uvToScreen(u, 0);
@@ -2109,46 +2155,34 @@ export class UVEditorUI {
     ctx.stroke();
 
     // [0, 1] UV Tile checkerboard + optional image
-    const mesh = this._getActiveMesh();
-    const texEntry = this._getActiveTextureImage(mesh);
     ctx.save();
     ctx.beginPath();
-    ctx.rect(tx0, ty1, tileW, tileH);
+    ctx.rect(tx0, topY, tileW, tileH);
     ctx.clip();
 
     const sqs = 8;
-    const sw = tileW / sqs;
-    const sh = tileH / sqs;
+    const sw = Math.min(tileW,tileH) / sqs, sh = sw;
     ctx.fillStyle = '#272930';
-    ctx.fillRect(tx0, ty1, tileW, tileH);
+    ctx.fillRect(tx0, topY, tileW, tileH);
     ctx.fillStyle = '#1f2127';
     ctx.beginPath();
-    for (let y = 0; y < sqs; y++) {
-      for (let x = 0; x < sqs; x++) {
+    for (let y = 0; y < tileH/sh; y++) {
+      for (let x = 0; x < tileW/sw; x++) {
         if ((x + y) % 2 !== 0) {
-          ctx.rect(tx0 + x * sw, ty1 + y * sh, sw + 0.6, sh + 0.6);
+          ctx.rect(tx0 + x * sw, topY + y * sh, sw + 0.6, sh + 0.6);
         }
       }
     }
     ctx.fill();
     if (texEntry && texEntry.image) {
-      if (texEntry.flipY === false) {
-        // glTF textures have flipY=false: row 0 sits at v=0 (bottom = ty0)
-        ctx.save();
-        ctx.translate(0, ty1 + ty0);
-        ctx.scale(1, -1);
-        ctx.drawImage(texEntry.image, tx0, ty1, tileW, tileH);
-        ctx.restore();
-      } else {
-        ctx.drawImage(texEntry.image, tx0, ty1, tileW, tileH);
-      }
+      ctx.drawImage(texEntry.image, tx0, topY, tileW, tileH);
     }
     ctx.restore();
 
     // Crisp [0, 1] tile border
     ctx.strokeStyle = '#525766';
     ctx.lineWidth = 1.2;
-    ctx.strokeRect(tx0, ty1, tileW, tileH);
+    ctx.strokeRect(tx0, topY, tileW, tileH);
 
     // Axis markers inside tile origin (Red U, Green V)
     ctx.strokeStyle = 'rgba(239, 68, 68, 0.75)';
@@ -2188,11 +2222,11 @@ export class UVEditorUI {
     const posAttr = geom.attributes.position;
     const index = geom.index;
     const seamKeys = normalizeSeamSet(geom.userData?._uvSeams);
-    const cacheKey = `${geom.uuid}:${uvAttr.version}:${posAttr?.version || 0}:${index?.version || 0}:${seamKeys.size}:${this.stretchMode}`;
+    const cacheKey = `${geom.uuid}:${uvAttr.version}:${posAttr?.version || 0}:${index?.version || 0}:${seamKeys.size}:${this.stretchMode}:${atlas.aspect}:${vDown}`;
     if (!this._geomCache || this._geomCache.key !== cacheKey) {
       const islands = extractUVIslandsFromGeometry(geom);
-      const stretchScores = this.stretchMode !== 'off' ? computeUVStretch(geom, this.stretchMode) : null;
-      const flippedCount = countFlippedUVTriangles(geom);
+      const stretchScores = this.stretchMode !== 'off' ? computeUVStretch(geom, this.stretchMode, atlas.aspect) : null;
+      const flippedCount = countFlippedUVTriangles(geom, vDown);
       const triCountAll = index ? Math.floor(index.count / 3) : Math.floor(uvAttr.count / 3);
       const seamEdgePairSet = new Set();
       if (seamKeys.size > 0 && posAttr) {
@@ -2237,8 +2271,8 @@ export class UVEditorUI {
       for (const vi of [i0, i1, i2]) {
         if (!projectedFlag[vi]) {
           projectedFlag[vi] = 1;
-          screenX[vi] = cx + (uvAttr.getX(vi) - this.viewCenterU) * scale;
-          screenY[vi] = cy - (uvAttr.getY(vi) - this.viewCenterV) * scale;
+          screenX[vi] = cx + (uvAttr.getX(vi) - this.viewCenterU) * scale * this._aspect;
+          screenY[vi] = cy + this._vDir * (uvAttr.getY(vi) - this.viewCenterV) * scale;
         }
       }
     }

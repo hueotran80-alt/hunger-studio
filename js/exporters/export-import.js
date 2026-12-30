@@ -1,4 +1,6 @@
 import {toast} from '../ui/notices.js';
+import { writeClipSelections, prepareProjectClips } from './project-clips.js';
+import { firstPlayableClip } from '../animation/clip-selection.js';
 /**
  * Web Blender Studio - Exporters & Importers Module
  * File: js/exporters/export-import.js
@@ -30,7 +32,7 @@ import {
   hydrateProjectBlobs,
 } from '../core/project-migrator.js';
 import { computeBlobRef, verifyPackagedBlob, blobStore } from '../core/blob-store.js';
-import { validateProject, validateSceneInventory, disposePrepared, repairProjectNormals, projectTextureMatrices } from './project-validation.js';
+import { validateProject, validateSceneInventory, disposePrepared, repairProjectNormals, projectMaterialState } from './project-validation.js';
 import { prepareExchangeUVs, samplerHints } from './texture-coordinates.js';
 import { dataBlockRegistry, forEachMaterialTexture } from '../core/data-blocks.js';
 import { glbImage, projectImageSource } from '../core/gltf-images.js';
@@ -1007,7 +1009,7 @@ export class StudioExporter {
    * @returns {string} JSON string
    */
   /**
-   * Build the structured v5 project payload without stringifying or downloading.
+   * Build the structured v6 project payload without stringifying or downloading.
    * Shared by exportProjectJSON, exportProjectPackage (.wbs), and autosave.
    * @param {Object} [options]
    * @returns {Object}
@@ -1208,7 +1210,8 @@ export class StudioExporter {
         }
         const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON()));
         validateSceneInventory(rawGraph.object, projectData.objects);
-        projectTextureMatrices(root, rawGraph);
+        projectMaterialState(root, rawGraph);
+        writeClipSelections(rawGraph, timeline);
         // r187 serializes sheen textures itself. Omit the default Infinity
         // instead of converting it into a null transmission uniform.
         for (const m of rawGraph.materials || []) {
@@ -1356,7 +1359,7 @@ export class StudioExporter {
     if (camera.isPerspectiveCamera && Number.isFinite(saved.fov) && saved.fov > 0 && saved.fov < 180) {
       camera.fov = saved.fov;
     }
-    const near = Number.isFinite(saved.near) && (camera.isOrthographicCamera ? saved.near >= 0 : saved.near > 0)
+    const near = Number.isFinite(saved.near) && (camera.isOrthographicCamera || saved.near > 0)
       ? saved.near : camera.near;
     const far = Number.isFinite(saved.far) ? saved.far : camera.far;
     if (far > near) {
@@ -1380,7 +1383,10 @@ export class StudioExporter {
     if (finiteArray(saved.up, 3) && Math.hypot(...saved.up) > 0 && Number.isFinite(Math.hypot(...saved.up))) {
       camera.up.fromArray(saved.up);
     }
-    if (controls && finiteArray(saved.target, 3)) controls.target.fromArray(saved.target);
+    if (controls && finiteArray(saved.target, 3)) {
+      controls.target.fromArray(saved.target);
+      engine.fitOrbitLimits?.(camera, controls, camera.position.distanceTo(controls.target), true);
+    }
     controls?.update();
 
     if (finiteArray(saved.quaternion, 4)) {
@@ -1561,6 +1567,8 @@ export class StudioExporter {
     // Parse the saved scene graph BEFORE touching the live scene: a truncated or
     // corrupt project file must never destroy the work currently on screen.
     let preloadedGraph = null;
+    let importedClips = [];
+    let packedPhysical = false;
     if (data.sceneGraph) {
       try {
         const loader = new THREE.ObjectLoader();
@@ -1576,9 +1584,11 @@ export class StudioExporter {
           throw new Error('Invalid scene root.');
         }
         preloadedGraph = await loader.parseAsync(graph);
-        projectTextureMatrices(preloadedGraph, graph, true);
+        packedPhysical = projectMaterialState(preloadedGraph, graph, migration.sourceVersion);
         repairProjectNormals(preloadedGraph, data.objects);
+        importedClips = prepareProjectClips(preloadedGraph, graph, migration.sourceVersion);
       } catch (err) {
+        if (preloadedGraph) disposePrepared([preloadedGraph]);
         throw new Error(
           'Unable to read scene from project file (the file may be corrupted or truncated). ' +
           'The current scene has been preserved. Details: ' + (err && err.message ? err.message : err)
@@ -1854,14 +1864,13 @@ export class StudioExporter {
               console.warn('[StudioExporter] Skipped corrupted animationData:', err.message);
             }
           }
-          if (typeof timeline.attachClip === 'function') {
-            restoreRoot.traverse((node) => {
-              if (Array.isArray(node.animations)) {
-                node.animations.forEach((clip) => {
-                  try { timeline.attachClip(node, clip); } catch (_) { /* orphan track */ }
-                });
-              }
-            });
+          if (importedClips.length && typeof timeline.attachClip === 'function') {
+            for (const { node, clip, loop } of importedClips) {
+              timeline.attachClip(node, clip, { loop, syncRange: false, evaluate: false });
+            }
+            // Evaluate the saved frame only after all layers are restored.
+            // Appending a project must leave existing mixers untouched.
+            if (clearExisting) timeline.seek?.(timeline.currentFrame, true);
           }
         }
 
@@ -1916,6 +1925,17 @@ export class StudioExporter {
           }
         }));
       }
+      const vi = typeof document !== 'undefined' && document.documentElement?.lang === 'vi';
+      const warn = message => {
+        migration.warnings.push(message);
+        this.showToast(message, 'warn');
+      };
+      if (packedPhysical) warn(vi
+        ? 'Tệp chỉ lưu màu vật liệu 8 bit. Hãy nhập lại mô hình gốc nếu cần giữ màu HDR.'
+        : 'This file stored 8-bit material colours. Reimport the source model to recover HDR values.');
+      if (importedClips.some(binding => binding.usedDefault)) warn(vi
+        ? 'Tệp chưa lưu clip đang chọn. Đã dùng clip phát được đầu tiên. Hãy kiểm tra trên Timeline.'
+        : 'No active clip was saved. The first playable clip was selected. Check the Timeline.');
       console.log(`[StudioExporter] Restored v${data.meta?.schemaVersion || CURRENT_PROJECT_SCHEMA} scene graph with ${count} meshes.`);
       return {
         success: true,
@@ -2109,7 +2129,7 @@ export class StudioExporter {
 
   // The parser owns its detached inputs until the actual callback. Cancellation
   // settles the caller promptly without rolling back or disposing live edits.
-  _parseGLTF(exporter, target, options) {
+  async _parseGLTF(exporter, target, options) {
     if (this._exportInProgress) {
       throw Object.assign(new Error('Another glTF/GLB export is already in progress.'), { code: 'E_BUSY' });
     }
@@ -2130,16 +2150,21 @@ export class StudioExporter {
       }
     };
 
-    let exportableClips;
+    let exportableClips, originalImage;
     try {
       const restore = this._prepareExportState(exportTarget, 'gltf', { hideHelpers: true });
       try {
         assertExportActive(options);
         exportableClips = this._collectGltfExportClips(exportTarget, options);
         stage = captureGltfExport(exportTarget, options);
-        if (target) stage.target = placeSelection(target, stage.target, options.selectionSpace);
-        else if (exportTarget === this.sceneManager?.rootContainer && exportTarget.userData?.isSystemObject) {
-          stage.target = asGltfDocument(exportTarget, stage.target, exportableClips);
+        const snapshot = stage.target;
+        if (target) stage.target = placeSelection(target, snapshot, options.selectionSpace);
+        const documentRoot = target ? target.userData._gltfDocument
+          : exportTarget === this.sceneManager?.rootContainer && exportTarget.userData?.isSystemObject;
+        // A selected document can reuse its scene only when world placement
+        // did not add a transformed parent. Leave actual model groups intact.
+        if (documentRoot && stage.target === snapshot) {
+          stage.target = asGltfDocument(exportTarget, snapshot, exportableClips);
         }
       } finally { restore(); }
       assertExportActive(options);
@@ -2147,6 +2172,12 @@ export class StudioExporter {
         restoreGltfOpt = this._prepareOptimizedGltfExport(stage.target, options);
       }
       prepareExchangeUVs(stage.target, { onlyVisible: options.onlyVisible !== false });
+      if (!options.textureFormat || options.textureFormat === 'source') {
+        if (options.displayOnly) {
+          const { prepareShareImages } = await import('./share-images.js');
+          originalImage = await prepareShareImages(stage.target, options);
+        } else originalImage = glbImage;
+      }
     } catch (err) {
       restoreAll();
       throw err;
@@ -2165,8 +2196,7 @@ export class StudioExporter {
           animations: exportableClips,
           onlyVisible: options.onlyVisible !== false,
           displayOnly: options.displayOnly === true,
-          originalImage: !options.displayOnly && (!options.textureFormat || options.textureFormat === 'source')
-            ? glbImage : undefined,
+          originalImage,
           truncateDrawRange: true,
           maxTextureSize: options.maxTextureSize ?? Infinity,
         });
@@ -2972,26 +3002,30 @@ export class StudioExporter {
     });
   }
 
-  /**
-   * Export scene or target object to 3MF (`.3mf`) for 3D printing slicers.
-   */
-  async export3MF(target = null, options = {}) {
+  async prepare3MF(target = null, options = {}) {
+    assertExportActive(options);
+    const exporter = await new ThreeMFExporter().init();
+    assertExportActive(options);
+    const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
+    return this._withExportableScene(exportTarget, '3mf', () =>
+      exporter.prepare(exportHierarchy(exportTarget,target,options,'3mf'), options));
+  }
+
+  // The dialog encodes the same detached, manifold-checked geometry it shows.
+  finish3MF(plan, options = {}) {
     assertExportActive(options);
     const filename = options.filename || 'blender_export.3mf';
-    const download = options.download !== false;
-    const exportTarget = target || (this.sceneManager?.rootContainer || this.scene);
+    const res = new ThreeMFExporter().encode(plan, options);
+    const blob = new Blob([res.bytes], { type: 'model/3mf' });
+    if (options.download !== false) this.triggerDownload(blob, filename);
+    if (!options.quiet) {
+      this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB · ${res.triangleCount} tris)`, 'success');
+    }
+    return { ...res, blob, filename };
+  }
 
-    return this._withExportableSceneAsync(exportTarget, '3mf', async () => {
-      const exporter = new ThreeMFExporter();
-      const res = await exporter.parse(exportHierarchy(exportTarget,target,options,'3mf'), options);
-      assertExportActive(options);
-      const blob = new Blob([res.bytes], { type: 'model/3mf' });
-      if (download) this.triggerDownload(blob, filename);
-      if (!options.quiet) {
-        this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB · ${res.triangleCount} tris)`, 'success');
-      }
-      return { ...res, blob, filename };
-    });
+  async export3MF(target = null, options = {}) {
+    return this.finish3MF(await this.prepare3MF(target, options), options);
   }
 
   /**
@@ -4048,9 +4082,8 @@ export class StudioExporter {
       const timeline = this._resolveTimelineEngine();
       if (timeline) {
         // Gắn clip đầu tiên để nút Play của timeline phát được ngay sau khi import.
-        if (typeof timeline.attachClip === 'function') {
-          timeline.attachClip(loadedObject, usableAnimations[0]);
-        }
+        const first = firstPlayableClip(loadedObject);
+        if (first) timeline.attachClip?.(loadedObject, first);
         timeline.emit('animationsImported', { object: loadedObject, animations: usableAnimations });
       }
     }

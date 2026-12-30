@@ -22,7 +22,7 @@ import { unzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 
 import { exportSceneToFBX, exportClipToFBX } from '../js/animation/fbx-exporter.js';
 import { USDZExporter } from '../js/exporters/usdz-exporter.js';
-import { ThreeMFExporter } from '../js/exporters/threemf-exporter.js';
+import { ThreeMFExporter, printPlacement } from '../js/exporters/threemf-exporter.js';
 import { StudioExporter } from '../js/exporters/export-import.js';
 import { SceneManager } from '../js/core/scene-manager.js';
 import {
@@ -369,6 +369,45 @@ await test('USDZExporter emits uncompressed ZIP with 64-byte aligned file offset
 // ---------------------------------------------------------------------------
 // 5. 3MF Exporter
 // ---------------------------------------------------------------------------
+await test('3MF uses one bed transform across mirrored instances, preserves contact, colors and explicit axis overrides', async () => {
+  const root = new THREE.Group();
+  root.position.set(-.04,.012,-.002);
+  const base = new THREE.Mesh(new THREE.BoxGeometry(.08,.052,.006), new THREE.MeshStandardMaterial({color:0x00ffaa}));
+  const parts = new THREE.InstancedMesh(new THREE.BoxGeometry(.01,.012,.014), new THREE.MeshStandardMaterial({color:0x111111}), 2);
+  base.userData.cadSourceFormat = parts.userData.cadSourceFormat = 'step';
+  parts.setMatrixAt(0,new THREE.Matrix4().makeTranslation(-.025,0,.01));
+  parts.setMatrixAt(1,new THREE.Matrix4().makeScale(-1,1,1).setPosition(.025,0,.01));
+  root.add(base,parts);
+  const writer = await new ThreeMFExporter().init();
+  const plan = writer.prepare(root);
+  parts.visible = false;
+  base.position.z = 34; // File and preview must bind to the same immutable plan.
+  const result = writer.encode(plan);
+  const {xml} = result;
+  assert.equal(result.meshCount,1);
+  assert.equal(result.partCount,3);
+  assert.equal(result.layout.up,'z');
+  const points = Array.from(xml.matchAll(/<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"/g),m=>new THREE.Vector3(...m.slice(1).map(Number)));
+  const faces = Array.from(xml.matchAll(/<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)" pid="1" p1="(\d+)"/g),m=>m.slice(1).map(Number));
+  assert.deepEqual(new Set(faces.map(f=>f[3])),new Set([0,1]));
+  assert.equal(points.length,24);
+  for (const [i,low,high] of [[0,0,6],[1,6,20],[2,6,20]]) {
+    const box = new THREE.Box3().setFromPoints(points.slice(i*8,i*8+8));
+    assert.ok(Math.abs(box.min.z-low)<1e-5 && Math.abs(box.max.z-high)<1e-5);
+    const volume = faces.slice(i*12,i*12+12).reduce((s,[a,b,c])=>s+points[a].dot(points[b].clone().cross(points[c]))/6,0);
+    assert.ok(volume>0);
+  }
+  assert.equal(writer.encode(plan,{separateParts:true}).meshCount,3);
+  assert.ok(printPlacement(plan,{upAxis:'y'}).size.distanceTo(new THREE.Vector3(80,20,52))<1e-5);
+  assert.ok(printPlacement(plan,{placeOnBed:false}).min.z<0);
+  delete base.userData.cadSourceFormat;
+  parts.visible = true;
+  const mixed=writer.prepare(root);
+  assert.ok(mixed.mixed && printPlacement(mixed).up==='y');
+  parts.setMatrixAt(1,new THREE.Matrix4().makeScale(1,0,1));
+  assert.throws(()=>writer.prepare(root),/zero scale/);
+});
+
 await test('ThreeMFExporter produces valid .3mf OPC archive with millimeter vertices & triangles', async () => {
   const root = new THREE.Group();
   const mesh = new THREE.Mesh(

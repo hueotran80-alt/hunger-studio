@@ -10,6 +10,7 @@
  */
 
 import * as THREE from 'three';
+import { clipTrackBinds } from './clip-selection.js';
 import {
   evaluateFCurve,
   resolveFCurvePoints,
@@ -893,7 +894,7 @@ export class TimelineEngine extends EventEmitter {
         boneTracks.push({ boneName: bone.boneName, rotationTrack, positionTrack });
       }
       const attached = this.clips.get(uuid);
-      const clip = attached?.clip || null;
+      const clip = attached?.sourceClip || attached?.clip || null;
       const activeActionId = this.activeActionByObject.get(uuid) || null;
       const nlaList = this.nlaTracks.get(uuid);
       const nlaTracks = Array.isArray(nlaList) && nlaList.length > 0
@@ -1177,14 +1178,8 @@ export class TimelineEngine extends EventEmitter {
 
     // Chỉ giữ track trỏ tới node có thật trong vật thể — track mồ côi khiến mixer
     // không bind được gì và người dùng thấy nhân vật đứng yên.
-    const usableTracks = clip.tracks.filter((track) => {
-      try {
-        const { nodeName } = THREE.PropertyBinding.parseTrackName(track.name);
-        return !!THREE.PropertyBinding.findNode(object, nodeName);
-      } catch (err) {
-        return false;
-      }
-    });
+    const transforms = [];
+    const usableTracks = clip.tracks.filter(track => clipTrackBinds(object, track, transforms));
     if (usableTracks.length === 0) {
       console.warn(`[TimelineEngine] Clip "${clip.name}" has no tracks targeting any node in "${object.name}"`);
       return null;
@@ -1195,6 +1190,13 @@ export class TimelineEngine extends EventEmitter {
 
     this.detachClip(object);
 
+    // The preceding action has just restored the original values. A WBS
+    // must not bake its currently sampled arm/leg into the next action.
+    const rest = new Map();
+    for (const [node, key] of transforms) {
+      if (!rest.has(node.uuid)) rest.set(node.uuid, { node, fields: {} });
+      rest.get(node.uuid).fields[key] = node[key].toArray();
+    }
     const mixer = new THREE.AnimationMixer(object);
     const action = mixer.clipAction(usableClip);
     // `loop: false` must survive: a one-shot clip holds its last pose at the end
@@ -1205,7 +1207,7 @@ export class TimelineEngine extends EventEmitter {
     action.play();
 
     const duration = usableClip.duration > 0 ? usableClip.duration : 0;
-    const entry = { object, clip: usableClip, mixer, action, duration };
+    const entry = { object, clip: usableClip, sourceClip: clip, rest, mixer, action, duration };
     this.clips.set(object.uuid, entry);
 
     if (options.syncRange !== false && duration > 0) {

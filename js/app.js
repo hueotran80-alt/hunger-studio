@@ -1630,7 +1630,10 @@ class BlenderApp {
         : 'Select one CAD part or assembly to export STEP.');
       return this.commandRegistry.runExporter('step', selected[0]);
     });
-    bindExport('3mf', () => this.exporter.export3MF());
+    bindExport('3mf', async () => {
+      const { openPrintDialog } = await import('./ui/print-dialog.js');
+      return openPrintDialog(this);
+    });
     bindExport('gamepack', () => this.exporter.exportGamePackGLB());
     bindExport('obj', () => this.exporter.exportOBJ());
     bindExport('stl', () => this.exporter.exportSTL());

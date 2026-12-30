@@ -172,6 +172,9 @@ export async function importStepToObject(data, options = {}) {
       o = new THREE.Mesh(geometries[n.prototype],m);
     }
     o.name = n.name || '';
+    // STEP coordinates are kept in the source frame. This is provenance,
+    // not a guarantee about which direction the designer chose for printing.
+    o.userData.cadSourceFormat = 'step';
     if (n.matrix) o.applyMatrix4(new THREE.Matrix4().set(...n.matrix,0,0,0,1));
     return o;
   }

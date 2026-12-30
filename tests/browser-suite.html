@@ -1098,7 +1098,7 @@
 
           const json = win.app.exporter.exportProjectJSON({ download: false });
           const data = JSON.parse(json);
-          if (data.meta.schemaVersion !== 5) throw new Error(`schema=${data.meta.schemaVersion}`);
+          if (data.meta.schemaVersion !== 6) throw new Error(`schema=${data.meta.schemaVersion}`);
           if (!data.sceneGraph) throw new Error('thiếu sceneGraph');
           if (data.lights.some((light) => /KeyLight|FillLight|RimLight|AmbientLight/.test(light.name))) {
             throw new Error('project JSON chứa đèn studio hệ thống');
@@ -1245,7 +1245,7 @@
 
           sm.clearScene();
           const res = await exporter.importProjectJSON(pkg.bytes);
-          if (!res?.success || res.schema !== 5) throw new Error(`import .wbs thất bại: ${JSON.stringify(res)}`);
+          if (!res?.success || res.schema !== 6) throw new Error(`import .wbs thất bại: ${JSON.stringify(res)}`);
 
           const all = sm.getAllObjects().filter((o) => o.isMesh);
           if (all.length !== 2) throw new Error(`cần 2 mesh, nhận ${all.length}`);
@@ -1277,7 +1277,7 @@
           }
           const usdz = await exporter.exportUSDZ(sphere, { download: false, quiet: true });
           if (!usdz?.bytes?.length || !usdz.usda.includes('UsdPreviewSurface')) throw new Error('exportUSDZ lỗi');
-          const mf = exporter.export3MF(sphere, { download: false, quiet: true });
+          const mf = await exporter.export3MF(sphere, { download: false, quiet: true });
           if (!mf?.bytes?.length || mf.triangleCount < 12) throw new Error('export3MF lỗi');
           const pack = await exporter.exportGamePackGLB(sphere, { download: false, quiet: true });
           if (!pack?.buffer || pack.report?.lodMeshes !== 3 || pack.report?.collisionMeshes !== 1) {

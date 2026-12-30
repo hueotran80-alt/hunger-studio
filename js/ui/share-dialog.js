@@ -14,6 +14,7 @@ export class ShareDialog {
     this.options = { ...DEFAULT_OPTIONS };
     this.payload = '';
     this.glbBlob = null;
+    this.compatibleBlob = null;
     this.hostedUrl = '';
     this.link = '';
     this.mode = 'none';
@@ -199,7 +200,9 @@ export class ShareDialog {
         mode = 'too-large';
         warning = (this.payload
           ? `Inline URL ${formatBytes(inlineBytes)} exceeds the ${formatBytes(MAX_SHARE_BYTES)} limit. `
-          : 'The model exceeds the decoded size limit for inline links. ') +
+          : this.glbBlob.size > MAX_INLINE_MODEL_BYTES
+            ? 'The model exceeds the decoded size limit for inline links. '
+            : `The model cannot fit in a ${formatBytes(MAX_SHARE_BYTES)} inline link. `) +
           'Download the GLB or provide a hosted URL. No upload was started.';
         warningTone = 'error';
       } else {
@@ -225,6 +228,7 @@ export class ShareDialog {
     this._dom.copyIframe.disabled = !hasLink;
     this._dom.open.disabled = !hasLink && !this.glbBlob;
     this._dom.download.disabled = !this.glbBlob;
+    this._dom.compatible.disabled = this._dom.compatible.hidden = this._dom.decoder.hidden = !this.compatibleBlob;
     this._dom.cloudUpload.disabled = !this.glbBlob || this.busy;
 
     if (warning) {
@@ -258,6 +262,7 @@ export class ShareDialog {
       if (meshNodes) parts.push(`${meshNodes} ${meshNodes === 1 ? 'mesh' : 'meshes'}`);
       if (instances) parts.push(`${instances} ${instances === 1 ? 'instance' : 'instances'}`);
       parts.push(glbSize ? `GLB ${formatBytes(glbSize)}` : 'GLB not exported');
+      if (this.compatibleBlob) parts.push('Meshopt · DCC ' + formatBytes(this.compatibleBlob.size));
     }
     parts.push(linkSize ? `link ${formatBytes(linkSize)}` : 'no link');
     this._dom.meta.textContent = parts.join(' · ');
@@ -282,6 +287,7 @@ export class ShareDialog {
     this.link = '';
     this.hostedUrl = '';
     this.glbBlob = null;
+    this.compatibleBlob = null;
     this._revokePreviewBlob();
     this._dom.hosted.value = '';
     this._dom.link.value = '';
@@ -289,6 +295,7 @@ export class ShareDialog {
     this._dom.copyLink.disabled = true;
     this._dom.copyIframe.disabled = true;
     this._dom.download.disabled = true;
+    this._dom.compatible.disabled = this._dom.compatible.hidden = this._dom.decoder.hidden = true;
     this._dom.open.disabled = true;
     this._dom.cloudUpload.disabled = true;
     this._dom.warning.hidden = true;
@@ -297,54 +304,47 @@ export class ShareDialog {
     this._paintOptions();
     this._setStatus('Exporting scene as .glb…');
 
-    const matcap = this.app.matcapStudio;
-    const matcapWasOn = !!(matcap && matcap.isMatCapActive);
-    const rigSystem = this.app.rigSystem || (typeof window !== 'undefined' ? window.rigSystem : null);
-    const wpMesh = rigSystem?.isWeightPaintMode ? rigSystem.weightPaintMesh : null;
-    const wpBone = rigSystem?.activeBone || null;
-    const lodMgr = this.app.engine?.lodManager || null;
-    let lodSaved = null;
+    // exportGLTF takes a detached full-resolution snapshot, including PBR
+    // materials. Leave viewport modes alone while compression is pending.
+    const controller = this._preparing = new AbortController();
+    const { signal } = controller;
     try {
-      if (matcapWasOn) matcap.toggleMatCapMode(false);
-      if (wpMesh) rigSystem.disableWeightPaintMode?.();
-      if (lodMgr && typeof lodMgr.forceLOD0 === 'function') {
-        lodSaved = lodMgr.forceLOD0();
-      }
       const result = await this.app.exporter.exportGLTF(null, {
+        signal,
         binary: true,
         download: false,
         filename: 'web-blender-share.glb',
         displayOnly: true,
         onlyVisible: true,
         quiet: true,
-        compression: 'none', textureFormat: 'png', indexGeometries: false, deduplicateMaterials: false
+        compression: 'none', textureFormat: 'source', indexGeometries: false, deduplicateMaterials: false
       });
+      if (signal.aborted) return;
       this._setStatus('Packing link…');
       const { chooseGlbDelivery } = await import('../exporters/glb-delivery.js');
       const raw = result.buffer instanceof ArrayBuffer ? result.buffer : await result.blob.arrayBuffer();
-      const delivery = await chooseGlbDelivery(raw, {}, buffer =>
-        buffer.byteLength > MAX_INLINE_MODEL_BYTES ? null : encodeSharePayload(buffer));
+      const overhead = utf8ByteLength(buildShareUrl(this._embedBaseUrl(), 'z', this.options)) - 1;
+      const delivery = await chooseGlbDelivery(raw, { signal }, buffer =>
+        buffer.byteLength > MAX_INLINE_MODEL_BYTES ? null : encodeSharePayload(buffer, MAX_SHARE_BYTES - overhead));
       if (!delivery.stats.meshNodes) {
         this._setStatus('Scene has no visible geometry to share yet.', 'err');
         return;
       }
+      if (signal.aborted || !this.overlay || this.overlay.hidden) return;
+      // Same sanitized snapshot as the link. Never re-export the live scene
+      // (which may have changed) or expose the original user's upload.
+      this.compatibleBlob = delivery.stats.meshoptCompressed ? result.blob : null;
       this.glbBlob = delivery.buffer === raw ? result.blob : new Blob([delivery.buffer], { type: result.blob.type });
       this.compressionStats = delivery.stats;
       this.payload = delivery.payload || '';
     } catch (error) {
-      this._setStatus(`Failed to export .glb: ${error.message || error}`, 'err');
+      if (!signal.aborted) this._setStatus(`Failed to export .glb: ${error.message || error}`, 'err');
       return;
     } finally {
-      if (lodSaved && lodMgr && typeof lodMgr.restoreLODs === 'function') {
-        try { lodMgr.restoreLODs(lodSaved); } catch (_) {}
-      }
-      if (wpMesh) {
-        try { rigSystem?.enableWeightPaintMode?.(wpMesh, wpBone); } catch (_) {}
-      }
-      if (matcapWasOn) {
-        try { matcap.toggleMatCapMode(true); } catch (_) {}
-      }
+      this._preparing = null;
       this.busy = false;
+      // Closing and immediately reopening must never publish the old scene.
+      if (signal.aborted && this.overlay && !this.overlay.hidden) void this._prepare();
     }
 
     this._regenerate();
@@ -391,8 +391,15 @@ export class ShareDialog {
   close() {
     if (!this.overlay) return;
     hidePanel(this.overlay);
+    this._preparing?.abort();
     clearTimeout(this._regenTimer);
     const frame = this._dom?.preview?.querySelector('iframe');
+    this.compatibleBlob = null;
+    if (!this.busy || this._preparing) {
+      this.glbBlob = this.compressionStats = null;
+      this.payload = this.link = '';
+      this._dom.iframe.value = this._dom.link.value = '';
+    }
     if (frame) frame.src = 'about:blank';
     if (this._dom?.preview) {
       this._dom.preview.innerHTML = '<div class="ss-preview-empty" data-i18n="panel.noPreview">No preview yet</div>';

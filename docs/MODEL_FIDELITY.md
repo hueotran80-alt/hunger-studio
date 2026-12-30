@@ -6,14 +6,23 @@ Cập nhật ngày 30/12/2026. Tài liệu áp dụng cho đường nhập, ch�
 
 | Mục tiêu | Định dạng và dữ liệu giữ lại | Giới hạn cần nói với người nhận |
 | --- | --- | --- |
-| Tiếp tục chỉnh sửa trong Hunger | WBS giữ cấu trúc cảnh, ảnh và lớp vẽ, nguồn CAD hợp lệ, biến đổi UV và môi trường được đóng gói. Mở bản sao trên phiên mới trước khi bỏ bản gốc. | Chỉ khôi phục được dữ liệu có trong tệp. Nếu cảnh, hình học hoặc blob bị thiếu, phải giữ cảnh đang làm và báo lỗi. |
+| Tiếp tục chỉnh sửa trong Hunger | WBS giữ cấu trúc cảnh, ảnh và lớp vẽ, nguồn CAD hợp lệ, biến đổi UV, môi trường được đóng gói, RGB tuyến tính và clip đang phát trên từng mô hình. Mở bản sao trên phiên mới trước khi bỏ bản gốc. | WBS cũ có thể đã cắt màu HDR hoặc thiếu lựa chọn clip. Nhập lại nguồn gốc để lấy giá trị đã mất. Bản cũ thiếu lựa chọn dùng clip đầu tiên có thể phát. |
 | Gia công CAD | STEP cho chi tiết hoặc cụm được chọn. OCCT/XCAF xử lý B-Rep, đơn vị, màu chi tiết, vị trí và bản sao. Mô hình hiển thị dùng mét. Đọc lại STEP bằng công cụ khác, đo theo mm. | Sau sửa lưới làm mất quan hệ với khối chính xác, phải từ chối STEP từ nguồn cũ. Không dựng B-Rep giả từ hộp bao. Thuộc tính theo từng mặt và lịch sử thiết kế phụ thuộc phần mềm nguồn. |
-| In 3D | 3MF cho các khối, màu cơ bản và kích thước. Biên xuất đổi Y lên thành Z lên và mét thành mm. Kiểm từng khối kín, hướng mặt và thể tích sau tam giác hóa. | Không thay STEP cho bề mặt cong. STL chỉ có tam giác, không có đơn vị chuẩn hay PBR. Chọn đúng đơn vị trong slicer. |
+| In 3D | 3MF dùng mm. Hộp thoại mặc định đặt cả cụm lên bàn và giữ khoảng cách giữa các khối. Auto chọn Z với cụm STEP được nhận diện, chọn Y với cảnh Studio hoặc hỗn hợp. Xem kích thước XYZ, chọn lại trục nếu cần. | Mỗi thiết kế STEP có thể dùng hệ trục khác nhau. Mẫu chung giữ các khối và màu mặt, bỏ tên riêng. Xuất từng phần giữ tên nhưng slicer có thể đặt lại từng phần. Kiểm hướng, độ hở, phần đỡ và bàn in trong slicer. Giữ STEP để trao đổi mặt cong chính xác. |
 | Chia sẻ mô hình và chuyển động | GLB cho PBR, UV, hệ xương, biến dạng và clip có thể trao đổi. Kiểm cả đường glTF rời cùng các tệp phụ. FBX là lựa chọn cho lưới và rig khi ứng dụng đích hỗ trợ. | GLB chia sẻ loại dữ liệu điều khiển nội bộ và nguồn CAD. Không giả định FBX truyền đủ shader, GLB giữ mọi modifier, hoặc mọi trình xem đọc được extension nén. |
 | AR và trao đổi cảnh USD | USDZ dùng UsdPreviewSurface, giữ các bộ UV của mẫu đã thử. Với nhân vật, xuất hình học ở tư thế hiện tại. | Không hứa chuyển rig, đầy đủ đồ thị shader hay mọi phép kết hợp lớp USD. Kiểm bằng OpenUSD ngoài sản phẩm. |
 | Lưới đơn giản | OBJ đơn giữ hình học, normal và UV. Khi nhập OBJ kèm MTL và ảnh, chọn cả gói, ưu tiên ZIP giữ cây thư mục. PLY cho lưới hoặc điểm, màu đỉnh và normal có sẵn. | OBJ đơn không kèm bộ vật liệu. PLY không gói PBR và không xuất chung mây điểm với tam giác. Các định dạng lưới tĩnh lấy tư thế hiện tại. |
 
 Với GLB, OBJ, STL, PLY, USDZ, 3MF và FBX, mặc định xuất phần hiện. Tùy chọn `onlyVisible: false` thêm đối tượng bị ẩn. Thành phần chỉ để thao tác trong trình sửa luôn được loại khỏi tệp trao đổi. Hệ xương của lưới hiện cần giữ cả đường biến đổi dẫn tới khớp bị ẩn. Chọn thiếu xương cho GLB hoặc FBX phải báo lỗi. STEP đi theo cụm CAD được chọn. WBS lưu cả đối tượng người dùng đã ẩn.
+
+## Thao tác cần kiểm trước khi bàn giao
+
+- **WBS v6** lưu các kênh màu tuyến tính và lựa chọn clip riêng cho từng mô hình. Khi mở tệp cũ, kiểm tra cảnh báo về màu 8 bit và clip mặc định. Nếu cần HDR, lấy lại từ nguồn rồi lưu thành bản mới. Lưu đè lên tệp cũ không khôi phục được dữ liệu đã mất. Tệp v6 thiếu màu bắt buộc hoặc mất lựa chọn clip bị từ chối trước khi thay cảnh.
+- **Xuất riêng một mô hình** bằng DCC / Original size và Selection · world position để giữ vị trí trong cảnh. Chọn cả nhóm chứa rig và bộ xương. Entire scene gồm cả camera và các mô hình khác đang hiện. Khi kiểm ba vòng, nhập chính tệp vừa xuất, so cả số nút, nhóm cha và biến đổi thế giới.
+- **Cảnh báo GLB** cần đối chiếu cả nguồn và đích. Nếu nguồn có normal map nhưng thiếu tiếp tuyến, trình nhận có thể tính tiếp tuyến khác. Kiểm dưới ánh sáng xiên ở đường nối UV. Khi xuất cả cảnh, lưới gắn xương có thể nằm trong một nhóm. Nếu xuất hiện `NODE_SKINNED_MESH_NON_ROOT`, kiểm tư thế sau nhập ở vài mốc của từng clip vì trình nhận có thể bỏ qua biến đổi của nhóm cha.
+- **Clip nhập từ GLB** nằm trong mục Clip trên Timeline khi chọn mô hình hoặc xương con. Các Action tự tạo có danh sách riêng. Đổi clip, tua đến khung cần duyệt, lưu WBS và kiểm lại tên clip, tư thế, FPS, phạm vi, lặp. Chọn No clip nếu muốn giữ thư viện mà không phát.
+- **UV và nhãn** dùng kích thước của ảnh trên UV0. Pack Islands xoay và xếp theo pixel, không vẽ lại nhãn. Với ảnh đã duyệt, hãy lưu bản sao trước khi xếp. Kiểm chữ, vòng tròn và thử vẽ lệch tâm. glTF có gốc V ở trên. Export Layout theo kích thước ảnh với cạnh dài tối đa 4096 px. Nếu không có ảnh thì dùng ô vuông 1024 px.
+- **Share** bỏ dữ liệu nội bộ. Bản Web có thể giữ nguyên PNG/JPEG đủ điều kiện, còn ảnh có metadata ngoài dữ liệu cần thiết được mã hóa lại từ pixel. Tên đối tượng, vật liệu và nội dung nhìn thấy vẫn có thể nhận diện dự án. Khi Share chọn Meshopt, dùng nút GLB without Meshopt cho phần mềm thiếu bộ giải mã. Hai tệp xuất từ cùng một bản chụp cảnh. Với nguồn cần biên tập, lưu thêm WBS và dùng DCC / Original size.
 
 ## Đường xử lý đang dùng
 
@@ -30,6 +39,8 @@ Với GLB, OBJ, STL, PLY, USDZ, 3MF và FBX, mặc định xuất phần hiện.
 
 ## Cách nghiệm thu lại
 
+- Kiểm dữ liệu dự án bằng `node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs` và tỉ lệ atlas bằng `node --import ./tests/three-resolve-hooks.mjs tests/test_uv_chart_integrity.mjs`. Với ảnh chữ nhật, đo biến dạng sau khi đổi UV thành pixel. Kiểm tra cả nét vẽ lệch tâm trên mô hình thật và tệp đã xuất. Đường xử lý atlas không vuông dùng JavaScript khi kernel chỉ hỗ trợ UV vuông.
+- Với Share, đo riêng số byte GLB, số byte của URL đầy đủ và dữ liệu trình xem tải ở lượt đầu hoặc từ bộ nhớ đệm. Nếu cả hai liên kết vượt 96 KiB, chọn tệp tải xuống nhỏ hơn. Trình xem Hunger nạp cùng bộ giải mã Meshopt cho hai trường hợp. Phần mềm khác có thể không hỗ trợ bộ giải mã này.
 1. Nhập cụm STEP có hai bản sao cùng nguồn. Đổi tỉ lệ một bản, Apply, bo cạnh, Undo, Redo, lưu và mở lại WBS. Xuất STEP và 3MF qua menu. So số chi tiết, vị trí, màu và thể tích từng khối bằng OCCT và lib3mf độc lập.
 2. Đặt nhãn có chữ và vòng tròn lên mặt 80 × 30 mm. Kiểm tra chữ đúng chiều, hình tròn, hai UV riêng cho nhãn và AO, vẽ một lớp rồi lưu. Mở GLB thường và nén ở trình xem thứ hai. Tắt tự xoay và kiểm tra thao tác với bản nhúng.
 3. Với mô hình nhiều bản sao, nhập GLB, xuất lại, thêm vật đối chứng, lưu WBS rồi mở ở phiên mới. So số bản sao, ma trận từng bản, tam giác, ảnh và cách gán texture. Kiểm cả tệp lỗi khi đang có cảnh chưa lưu. Thử tách nhóm, chọn từng chi tiết và Undo.

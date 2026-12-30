@@ -15,6 +15,7 @@ import { faceTriangles } from './geometry/face-triangles.js';
 import { Command, AddObjectCommand } from './scene-manager.js';
 import { dataBlockRegistry } from './data-blocks.js';
 import { ensureBVH, ensureBVHAsync, refitBVH, disposeBVH, raycastMeshAccelerated } from './bvh-accelerator.js';
+import { uvAtlas } from './geometry/uv-atlas.js';
 import { initMeshKernel, isMeshKernelReady, weldAndExtractTopology, subdivideMesh } from './mesh-kernel-bridge.js';
 import { bevelMesh, bevelEdgeCoordKey } from './geometry/bevel.js';
 import { isDescendantOf, syncViewportModeOptions } from './mode-resolver.js';
@@ -5538,7 +5539,11 @@ export class EditMode {
       if (!geom.attributes.uv) {
         rebuilt = unwrapMeshLSCM(geom, { seamKeys, pinnedMap, ...options });
       } else {
-        packUVIslandsInPlace(geom, { margin: options.margin ?? 0.02, rotate: options.rotate !== false, averageScale: options.averageScale !== false });
+        const aspect = options.aspect ?? uvAtlas(this.targetMesh).aspect;
+        if (!packUVIslandsInPlace(geom, { ...options, aspect })) {
+          oldGeom.dispose();
+          return false;
+        }
         rebuilt = geom;
       }
     } else if (method === 'average') {

@@ -85,6 +85,7 @@ export function captureGltfExport(root, options) {
       source: new THREE.TextureSource(imageCopy(texture.image)),
       userData: copyExtras(texture.userData),
     }).clone());
+    if (options.displayOnly) copy.name = '';
     textureCopies.set(texture, copy);
     copy.mipmaps = texture.mipmaps.map(imageCopy);
     return copy;
@@ -200,7 +201,7 @@ export function asGltfDocument(source, snapshot, clips) {
   };
   if (!canPromote(snapshot)) return snapshot;
   let root = snapshot;
-  if (source.children.length === 1 && source.children[0].userData._gltfDocument &&
+  if (source.userData.isSystemObject && source.children.length === 1 && source.children[0].userData._gltfDocument &&
       canPromote(snapshot.children[0])) root = snapshot.children[0];
   const scene = new THREE.Scene();
   scene.name = root.name;

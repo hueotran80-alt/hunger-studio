@@ -47,17 +47,44 @@ export function repairProjectNormals(root, objects = []) {
   });
 }
 
-// Three's ObjectLoader saves offset, rotation and repeat, but glTF also has
-// transforms that cannot be expressed by those fields in Three's order.
-export function projectTextureMatrices(root, graph, reading = false) {
-  if (!graph.textures?.length) return;
-  const textures = new Map(graph.textures.map(t => [t.uuid, t]));
+// Keep Three's compatibility fields for older readers. Material.toJSON uses
+// packed sRGB (lossy even for colours in [0,1]) and texture TRS cannot express
+// every glTF texture matrix. Both corrections belong to the shared resource.
+const linearSlots = ['color', 'emissive', 'specular', 'specularColor', 'sheenColor', 'attenuationColor', 'blendColor'];
+export function projectMaterialState(root, graph, sourceVersion) {
+  const reading = sourceVersion !== undefined;
+  let packedPhysical = false;
+  const materials = new Map((graph.materials || []).map(m => [m.uuid, m]));
+  const textures = new Map((graph.textures || []).map(t => [t.uuid, t]));
   const seen = new Set();
   root.traverse(node => {
     if (!node.material) return;
     for (const material of [node.material].flat()) {
-      if (seen.has(material)) continue;
+      if (!material || seen.has(material)) continue;
       seen.add(material);
+      const m = materials.get(material.uuid);
+      if (m) {
+        if (!reading) {
+          const colors = {};
+          for (const slot of linearSlots) {
+            if (material[slot]?.isColor) colors[slot] = material[slot].toArray();
+          }
+          if (Object.keys(colors).length) m.studioLinearColors = colors;
+        }
+        if (reading && linearSlots.some(k => typeof m[k] === 'number' && material[k]?.isColor &&
+          m.studioLinearColors?.[k] === undefined)) {
+          if (sourceVersion === 6) throw new Error('Missing linear material color.');
+          if (material.isMeshPhysicalMaterial) packedPhysical = true;
+        }
+        if (m.studioLinearColors !== undefined) {
+          if (!table(m.studioLinearColors, (rgb, k) =>
+            linearSlots.includes(k) && material[k]?.isColor && vector(rgb, 3))) {
+            throw new Error('Invalid linear material color.');
+          }
+          if (reading) for (const [k, rgb] of Object.entries(m.studioLinearColors)) material[k].fromArray(rgb);
+        }
+      }
+      if (!textures.size) continue;
       forEachMaterialTexture(material, texture => {
         const def = textures.get(texture.uuid);
         if (!def) return;
@@ -71,6 +98,7 @@ export function projectTextureMatrices(root, graph, reading = false) {
       });
     }
   });
+  return packedPhysical;
 }
 
 export function validateSceneInventory(root, objects) {
@@ -79,6 +107,9 @@ export function validateSceneInventory(root, objects) {
     if (!named(node) || typeof node.uuid !== 'string' || !node.uuid || ids.has(node.uuid) ||
         (node.userData != null && !record(node.userData)) ||
         (node.matrix != null && !vector(node.matrix, 16)) ||
+        (node.position !== undefined && !vector(node.position, 3)) ||
+        (node.scale !== undefined && !vector(node.scale, 3)) ||
+        (node.quaternion !== undefined && !vector(node.quaternion, 4)) ||
         (node.children != null && !Array.isArray(node.children))) throw new Error('Invalid scene node.');
     ids.set(node.uuid, node);
     node.children?.forEach(visit);

@@ -86,11 +86,23 @@ dialog.studio-sheet[open] { display: flex; flex-direction: column; }
 .studio-notices { position:fixed; bottom:18px; right:18px; z-index:var(--z-toast); width:min(360px,90vw); pointer-events:none; list-style:none; padding:0; margin:0; }
 .studio-toast { pointer-events:auto; display:flex; align-items:center; justify-content:space-between; padding:10px 14px; margin-top:6px; overflow-wrap:anywhere; border-left:3px solid var(--accent-primary); }
 .studio-toast[data-tone=error] { border-left-color:var(--semantic-danger); }
+.studio-toast[data-tone=warn] { border-left-color:var(--semantic-warn); }
 .studio-toast[data-tone=success] { border-left-color:var(--semantic-ok); }
 .hunger-ctx-pin-popup { position:fixed; padding:4px; z-index:calc(var(--z-modal) + 1); }
 .hunger-ctx-pin-btn { display:flex; align-items:center; gap:6px; }
 #studio-decision { width:min(420px,92vw); }
-#studio-decision h2 { padding:20px; overflow-wrap:anywhere; }
+#print-3mf { width:min(560px,94vw); }
+/* The shared notice host moves inside native modals. Keep their actions clear. */
+#studio-decision .studio-notices, #print-3mf .studio-notices { display:none; }
+#print-3mf canvas { width:100%; height:auto; background:#191d23; flex-shrink:0; }
+#print-3mf .print-controls { display:flex; flex-wrap:wrap; gap:10px; padding:16px 20px 4px; }
+#print-3mf label { flex:1 0 140px; min-width:0; color:var(--text-secondary); font-size:12px; }
+#print-3mf select { display:block; width:100%; height:30px; margin-top:5px; background:var(--surface-2); border:1px solid var(--border-strong); border-radius:4px; color:var(--text-primary); }
+#print-3mf output { font-variant-numeric:tabular-nums; font-weight:600; }
+#print-3mf .warning { color:#f59c73; }
+#print-3mf small { padding:0 20px 16px; }
+#print-3mf button:disabled { opacity:.55; cursor:default; }
+#studio-decision h2 { padding:20px; white-space:pre-line; overflow-wrap:anywhere; }
 #studio-decision input { margin:0 20px 18px; width:calc(100% - 40px); }
 #wbs-info-dialog-backdrop { display:grid; place-items:center; }
 #wbs-info-dialog-backdrop > div { padding:20px; width:min(460px,92vw); max-height:82dvh; overflow:auto; }

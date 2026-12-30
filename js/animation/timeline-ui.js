@@ -1,4 +1,5 @@
 import {requestDecision} from '../ui/decision.js';
+import { clipOwner, clipTrackBinds } from './clip-selection.js';
 /**
  * Web Blender Studio - Interactive Timeline UI & Dope Sheet
  * Mounts to '#dock-timeline' and coordinates with TimelineEngine:
@@ -194,6 +195,10 @@ export class TimelineUI {
           </div>
 
           <div class="tl-divider"></div>
+
+          <label class="tl-clip-picker" hidden title="Animation clips on the selected model">
+            Clip <select id="tl-clip-select" class="tl-select" aria-label="Model animation clip"></select>
+          </label>
 
           <!-- Middle: Keyframe Actions -->
           <div class="tl-toolbar-group tl-action-group">
@@ -396,6 +401,7 @@ export class TimelineUI {
       kfModal: this.container.querySelector('#tl-kf-modal'),
       modeTabs: this.container.querySelectorAll('.tl-mode-btn'),
       actionBar: this.container.querySelector('#tl-action-bar'),
+      clipSelect: this.container.querySelector('#tl-clip-select'),
       actionSelect: this.container.querySelector('#tl-action-select'),
       btnActionNew: this.container.querySelector('#tl-btn-action-new'),
       btnActionDup: this.container.querySelector('#tl-btn-action-dup'),
@@ -506,6 +512,36 @@ export class TimelineUI {
     el.modeTabs?.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.setViewMode(btn.dataset.tlMode || 'dopesheet');
+      });
+    });
+
+    const toolbar = this.container.querySelector('.timeline-toolbar');
+    toolbar?.addEventListener('wheel', e => {
+      if (e.deltaX || e.ctrlKey || e.shiftKey || !e.deltaY || e.target.matches('input, select')) return;
+      const before = toolbar.scrollLeft;
+      toolbar.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+      if (toolbar.scrollLeft !== before) e.preventDefault();
+    }, { passive: false });
+
+    el.clipSelect?.addEventListener('change', () => {
+      const owner = this._clipOwner();
+      if (!owner) return;
+      const next = owner.animations.find(clip => clip.uuid === el.clipSelect.value);
+      if (el.clipSelect.value && !next) return;
+      const previous = this.engine.clips.get(owner.uuid);
+      const before = previous?.sourceClip || previous?.clip;
+      if (before === next) return;
+      const loop = !previous?.action.clampWhenFinished;
+      const apply = clip => {
+        if (clip) this.engine.attachClip(owner, clip, { loop, syncRange: false, evaluate: false });
+        else this.engine.detachClip(owner);
+        this.engine.seek(this.engine.currentFrame);
+      };
+      apply(next);
+      this.sceneManager?.recordExecutedCommand?.({
+        description: 'Change model clip',
+        execute: () => apply(next),
+        undo: () => apply(before),
       });
     });
 
@@ -918,7 +954,34 @@ export class TimelineUI {
     this._updateTrackView();
   }
 
+  _clipOwner() {
+    const active = this.sceneManager?.getActiveObject?.();
+    if (active) return clipOwner(active);
+    const clips = this.engine.clips;
+    return clips?.size === 1 ? clips.values().next().value.object : null;
+  }
+
+  _syncClipPicker() {
+    const select = this.elements.clipSelect;
+    if (!select) return;
+    const owner = this._clipOwner();
+    select.parentElement.hidden = !owner?.animations?.length;
+    if (select.parentElement.hidden) return;
+    const entry = this.engine.clips.get(owner.uuid);
+    const selected = entry?.sourceClip || entry?.clip;
+    const options = [new Option('No clip', '')];
+    for (const [index, clip] of owner.animations.entries()) {
+      const label = (index + 1) + ' · ' + (clip.name || 'Clip');
+      const option = new Option(label, clip.uuid);
+      option.disabled = !clip.tracks.some(track => clipTrackBinds(owner, track));
+      options.push(option);
+    }
+    select.replaceChildren(...options);
+    select.value = selected?.uuid || '';
+  }
+
   _syncActionBar() {
+    this._syncClipPicker();
     const sel = this.elements.actionSelect;
     if (!sel) return;
     const target = this._getActiveTargetObject();
