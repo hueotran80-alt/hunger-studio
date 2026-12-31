@@ -392,7 +392,9 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
 // normal-map channel. Rebuild the frame once, before publishing the edit.
 export function projectMeshUVs(mesh, method, options) {
   const { geometry } = mesh;
-  const opts = { solver:'lscm', ...options, deferTangents:true };
+  // Keep automatic charting available. unwrapMeshLSCM honors explicit
+  // solver requests, seams and pins before delegating to a ready xatlas.
+  const opts = { ...options, deferTangents:true };
   let next;
   switch (method) {
     case 'smart': next = smartUVProjectGeometry(geometry, opts); break;

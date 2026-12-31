@@ -151,6 +151,19 @@ test('LSCM solves and packs in image pixels, retaining UV1 on rectangular atlase
   }
 });
 
+function assertPins(g,pinnedMap){
+  const {position:p,uv}=g.attributes;
+  const checked=new Set();
+  for(let i=0;i<p.count;i++){
+    const key=pointSpatialKey(p.getX(i),p.getY(i),p.getZ(i));
+    const pin=pinnedMap.get(key);
+    if(!pin)continue;
+    assert.ok(Math.hypot(pin[0]-uv.getX(i),pin[1]-uv.getY(i))<1e-6);
+    checked.add(key);
+  }
+  assert.equal(checked.size,pinnedMap.size);
+}
+
 test('rectangular LSCM respects non-horizontal pins even for a single triangle',async()=>{
   assert.ok(await initMeshKernel());
   for(const aspect of [.5,2]) for(const triangles of [1,2]) for(const forceJsSolver of [true,false]) for(const vDown of [true,false]){
@@ -159,13 +172,7 @@ test('rectangular LSCM respects non-horizontal pins even for a single triangle',
     const pinnedMap=new Map([[pointSpatialKey(-.5,.5,0),[.25,.5]], [pointSpatialKey(.5,.5,0),[.38,.65]]]);
     const out=unwrapMeshLSCM(src,{aspect,pinnedMap,forceJsSolver,vDown});
     assert.equal(countFlippedUVTriangles(out,vDown),0);
-    const {position:p,uv}=out.attributes;
-    let checked=0;
-    for(let i=0;i<p.count;i++){
-      const pin=pinnedMap.get(pointSpatialKey(p.getX(i),p.getY(i),0));
-      if(pin){assert.ok(Math.hypot(pin[0]-uv.getX(i),pin[1]-uv.getY(i))<1e-6);checked++;}
-    }
-    assert.equal(checked,2);
+    assertPins(out,pinnedMap);
     assertConformal(out,aspect);
   }
 });
@@ -368,6 +375,22 @@ test('warmed xatlas, forced JS and seams retain distinct paths and no overlap',a
   const g=new THREE.BoxGeometry(2,2,2);
   const warm=unwrapMeshLSCM(g);
   assert.equal(warm.userData._lscmAccelBackend,'xatlas-wasm');boxCheck(warm);
+  // Exercise the editor's shared entry point, not just the low-level solver.
+  const box=new THREE.Mesh(g.clone());
+  assert.ok(projectMeshUVs(box,'lscm',{}));
+  assert.equal(box.geometry.userData._lscmAccelBackend,'xatlas-wasm');boxCheck(box.geometry);
+  for(const aspect of [2,.5]){
+    const mesh=new THREE.Mesh(mappedQuad(-1));
+    const uv1=mesh.geometry.toNonIndexed().attributes.uv1.array;
+    assert.ok(projectMeshUVs(mesh,'lscm',{aspect,vDown:true}));
+    const result=mesh.geometry;
+    assert.equal(result.userData._lscmAccelBackend,'xatlas-wasm');
+    assertConformal(result,aspect,1.003);
+    assert.equal(countFlippedUVTriangles(result,true),0);
+    assert.deepEqual(result.toNonIndexed().attributes.uv1.array,uv1);
+    const t=result.attributes.tangent;
+    for(let i=0;i<t.count;i++)assert.equal(t.getW(i),-1);
+  }
   const forced=unwrapMeshLSCM(g,{forceJsSolver:true});
   assert.equal(forced.userData._lscmAccelBackend,'js');boxCheck(forced);
   boxCheck(smartUVProjectGeometry(g));
@@ -377,6 +400,17 @@ test('warmed xatlas, forced JS and seams retain distinct paths and no overlap',a
   assert.notEqual(cut.userData._lscmAccelBackend,'xatlas-wasm');
   assert.equal(cut.attributes.position.count,6);
   requirePacked(read(cut),2);
+  const seamed=new THREE.Mesh(plane);
+  assert.ok(projectMeshUVs(seamed,'lscm',{}));
+  assert.notEqual(seamed.geometry.userData._lscmAccelBackend,'xatlas-wasm');
+  assert.equal(seamed.geometry.attributes.position.count,6);
+  requirePacked(read(seamed.geometry),2);
+  const pinned=new THREE.Mesh(new THREE.PlaneGeometry());
+  const pinnedMap=new Map([[pointSpatialKey(-.5,.5,0),[.25,.5]],[pointSpatialKey(.5,.5,0),[.38,.65]]]);
+  assert.ok(projectMeshUVs(pinned,'lscm',{pinnedMap,aspect:2}));
+  assert.notEqual(pinned.geometry.userData._lscmAccelBackend,'xatlas-wasm');
+  assertPins(pinned.geometry,pinnedMap);
+  assertConformal(pinned.geometry,2);
 });
 
 test('agent projections preserve real pixel density and orientation on top-left rectangular images',async()=>{

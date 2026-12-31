@@ -9,6 +9,8 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 31/12/2026 · PR #55, Unwrap chính từ giao diện. Sau khi nạp xatlas, hàm chung của Edit Mode và UV Editor vẫn ép LSCM. Tái hiện ở Chromium và bằng lưới thử gọi thẳng `projectMeshUVs`. Đã trả lại chọn tự động, tôn trọng yêu cầu thuật toán, đường cắt và điểm ghim. PASS `node tests/test_asset_integrity_browser.mjs dist --case uv` sau `npm run build`, cả ba ca từ 30 cặp chồng xuống 0. PASS `node tests/test_track53_inspector_agent.mjs dist` ở 6.356.546 byte. PASS `REQUIRE_NO_SKIPS=1 node --import ./tests/three-resolve-hooks.mjs --test --test-concurrency=1 tests/test_{uv_chart_integrity,track429_abc,gltf_variants,project_fidelity,cad_roundtrip,xatlas_uv}.mjs` với 81/81, gồm cả tiếp tuyến trên ảnh ngang và dọc.
+
 > 31/12/2026 · PR #55, CI 52892118386. Tái hiện Layout tải 6.387.199 byte JS khi mở, vượt ngưỡng 6.376.225. Chỉ nạp phần lệnh UV/Decal của Agent khi gọi. Giữ bộ tạo tiếp tuyến sẵn sàng cho thao tác UV trực tiếp. PASS `npm run build`, `node tests/test_track53_inspector_agent.mjs dist` với 6.356.560 byte, một lệnh bị hủy độc lập khi nạp và một lệnh đọc đúng UV của lưới. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track45a_mutation_gate.mjs` với 15/15 mutation bị phát hiện đúng nguyên nhân.
 
 > 31/12/2026 · Đưa bảy sửa đổi về tính toàn vẹn mô hình lên nhánh `fix/model-delivery-fidelity` từ `66698ba`. Trước khi ghi nhật ký, cả 44 tệp khớp SHA-256 của bản đã kiểm. PASS `python3 -B verify_delivery.py` trong gói nghiệm thu sau giải nén, gồm 18 tệp GLB, WBS, 3MF và 12 chi tiết in. Bộ bằng chứng nằm ngoài kho mã. Xem kết quả CI theo từng commit trên GitHub Actions.
@@ -377,7 +379,7 @@
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
 
-> 31/12/2026 · PR #55 giữ nguyên bộ đếm AUD và ngưỡng khởi động Layout. Kiểm tra tích hợp bảy sửa đổi và phần nạp lệnh UV/Decal không thay đổi điều kiện phát hành.
+> 31/12/2026 · PR #55 giữ nguyên bộ đếm AUD và ngưỡng khởi động Layout. Kiểm tra tích hợp bảy sửa đổi, phần nạp lệnh UV/Decal và đường chọn xatlas không thay đổi điều kiện phát hành.
 
 > 31/12/2026 · Bảy lỗi tái hiện từ hồ sơ nghiệm thu sau PR #54 được theo dõi bằng tệp sản phẩm và các ca hồi quy. Giữ nguyên số mục AUD đã mở và đã đóng. Kết quả cục bộ không thay thế điều kiện phát hành.
 
