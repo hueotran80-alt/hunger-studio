@@ -232,7 +232,11 @@ function restoreTree({ sm, timeline }, tree, check) {
       node.position.copy(pose.position);
       node.quaternion.copy(pose.quaternion);
       node.scale.copy(pose.scale);
-      if (pose.morph) node.morphTargetInfluences = pose.morph.slice();
+      // PropertyBinding retains this exact array when the mixer is restored.
+      if (pose.morph) {
+        const weights = node.morphTargetInfluences ??= [];
+        for (let i = 0; i < pose.morph.length; i++) weights[i] = pose.morph[i];
+      }
       node.updateMatrix();
     }
     if (playback) {
@@ -370,7 +374,7 @@ export function commitGLTF(ctx, { assertActive, sameScene, assertFresh }) {
         check();
         if (model.animations?.length && timeline) {
           const first = firstPlayableClip(model);
-          if (first) timeline.attachClip?.(model, first, { evaluate: false, syncRange: !keepScene || !studio });
+          if (first) timeline.attachClip?.(model, first, { evaluate: 'clip', syncRange: !keepScene || !studio });
           check();
           timeline.emit?.('animationsImported', { object: model, animations: model.animations });
           check();

@@ -15,22 +15,16 @@ import { faceTriangles } from './geometry/face-triangles.js';
 import { Command, AddObjectCommand } from './scene-manager.js';
 import { dataBlockRegistry } from './data-blocks.js';
 import { ensureBVH, ensureBVHAsync, refitBVH, disposeBVH, raycastMeshAccelerated } from './bvh-accelerator.js';
-import { uvAtlas } from './geometry/uv-atlas.js';
+import { toast } from '../ui/notices.js';
+import { atlasMetric, tangentMaterials } from './geometry/uv-atlas.js';
 import { initMeshKernel, isMeshKernelReady, weldAndExtractTopology, subdivideMesh } from './mesh-kernel-bridge.js';
 import { bevelMesh, bevelEdgeCoordKey } from './geometry/bevel.js';
 import { positionGrid } from './geometry/mesh-precision.js';
 import { isDescendantOf, syncViewportModeOptions } from './mode-resolver.js';
 import {
   edgeSpatialKeyFromVectors,
-  unwrapMeshLSCM,
-  smartUVProjectGeometry,
-  cubeProjectGeometry,
-  cylinderProjectGeometry,
-  sphereProjectGeometry,
-  resetUVsGeometry,
+  projectMeshUVs,
   packUVIslandsInPlace,
-  averageIslandsScaleInPlace,
-  applyUVGeometryUpdate,
   cloneGeometryUserData,
   cloneGeometrySnapshot
 } from './geometry/uv-unwrap.js';
@@ -5548,37 +5542,19 @@ export class EditMode {
       }
     }
 
-    let rebuilt = null;
-    if (method === 'pack') {
-      if (!geom.attributes.uv) {
-        rebuilt = unwrapMeshLSCM(geom, { seamKeys, pinnedMap, ...options });
-      } else {
-        const aspect = options.aspect ?? uvAtlas(this.targetMesh).aspect;
-        if (!packUVIslandsInPlace(geom, { ...options, aspect })) {
-          oldGeom.dispose();
-          return false;
-        }
-        rebuilt = geom;
+    const opts = { ...atlasMetric(this.targetMesh), seamKeys, pinnedMap, ...options };
+    try {
+      const ok = method === 'pack' && geom.attributes.uv
+        ? packUVIslandsInPlace(geom, { ...opts, material:tangentMaterials(this.targetMesh) })
+        : projectMeshUVs(this.targetMesh, method, opts);
+      if (!ok) {
+        oldGeom.dispose();
+        return false;
       }
-    } else if (method === 'average') {
-      if (geom.attributes.uv) averageIslandsScaleInPlace(geom);
-      rebuilt = geom;
-    } else if (method === 'smart') {
-      rebuilt = smartUVProjectGeometry(geom, { seamKeys, ...options });
-    } else if (method === 'cube') {
-      rebuilt = cubeProjectGeometry(geom, { seamKeys, ...options });
-    } else if (method === 'cylinder') {
-      rebuilt = cylinderProjectGeometry(geom, { seamKeys, ...options });
-    } else if (method === 'sphere') {
-      rebuilt = sphereProjectGeometry(geom, { seamKeys, ...options });
-    } else if (method === 'reset') {
-      rebuilt = resetUVsGeometry(geom);
-    } else {
-      rebuilt = unwrapMeshLSCM(geom, { seamKeys, pinnedMap, ...options });
-    }
-
-    if (rebuilt && rebuilt !== geom) {
-      applyUVGeometryUpdate(this.targetMesh, rebuilt);
+    } catch (error) {
+      oldGeom.dispose();
+      toast(error.message, 'warn');
+      return false;
     }
     this._syncSeamKeysToGeometry(this.targetMesh.geometry.userData);
     this._buildTopology(this.targetMesh);

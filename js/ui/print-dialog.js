@@ -159,6 +159,7 @@ export async function openPrintDialog(app) {
     source.value = 'selected';
   } else source.disabled = true;
   let plan;
+  const controller = new AbortController();
   const options = () => ({ upAxis:axis.value, placeOnBed:place.value !== 'world', separateParts:place.value === 'parts' });
   function fail(error) {
     save.disabled = true;
@@ -184,6 +185,12 @@ export async function openPrintDialog(app) {
               ? (vi?'Từng phần đã được tách và đặt xuống bàn. Vị trí lắp ráp thay đổi. ':'Parts spaced apart on the bed. Assembly positions change. ')
               : (vi?'Giữ tọa độ thế giới. Có thể cần đặt lại từng phần. ':'World positions preserved. Some parts may need repositioning. '))
           + (vi?'Kiểm tra hướng, bàn in và phần đỡ trong slicer.':'Check orientation, bed size and supports in your slicer.');
+      if (plan.refinements?.length) {
+        const n = plan.refinements.length;
+        note.textContent += vi
+          ? ` Đã chia lại lưới từ ${n} khối CAD cho bản in. Cảnh gốc giữ nguyên.`
+          : ` Rebuilt the print mesh from ${n} CAD solid${n === 1 ? '' : 's'}. The scene is unchanged.`;
+      }
       save.disabled = false;
     } catch (e) { fail(e); }
   }
@@ -194,7 +201,7 @@ export async function openPrintDialog(app) {
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
     status.textContent = vi?'Đang kiểm tra khối kín…':'Checking closed solids…';
     try {
-      const next = await app.exporter.prepare3MF(source.value === 'selected' ? target : null);
+      const next = await app.exporter.prepare3MF(source.value === 'selected' ? target : null, { signal:controller.signal });
       if (!dialog.open) return;
       plan = next;
       axis.options[0].textContent = (vi?'Tự chọn · ':'Auto · ') + (plan.stepOnly?'Z (STEP)':'Y (Studio)');
@@ -218,5 +225,8 @@ export async function openPrintDialog(app) {
     const closed = new Promise(resolve => { dialog.onclose = () => resolve(); });
     void prepare();
     await closed;
-  } finally { dialog.remove(); }
+  } finally {
+    controller.abort();
+    dialog.remove();
+  }
 }

@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { cadSourceOf, cadTransform, stampBrep } from './cad-source.js';
 
 // All client lengths are in metres, including tessellation (0.08 mm).
-const DEFAULT_DEFLECTION = 0.00008;
+export const DEFAULT_DEFLECTION = 0.00008;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_IDLE_TERMINATE_MS = 120_000;
 

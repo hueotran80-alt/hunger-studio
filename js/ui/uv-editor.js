@@ -9,7 +9,8 @@
  */
 
 import * as THREE from 'three';
-import { uvAtlas, uvPaintSlot } from '../core/geometry/uv-atlas.js';
+import { uvAtlas, uvPaintSlot, atlasMetric, tangentMaterials } from '../core/geometry/uv-atlas.js';
+import { refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { getLang } from '../core/i18n.js';
 import { requestDecision } from './decision.js';
 import { toast } from './notices.js';
@@ -17,18 +18,12 @@ import {
   pointSpatialKey,
   normalizeSeamSet,
   extractUVIslandsFromGeometry,
-  averageIslandsScaleInPlace,
   packUVIslandsInPlace,
-  unwrapMeshLSCM,
   smartUVProjectGeometry,
-  cubeProjectGeometry,
-  cylinderProjectGeometry,
-  sphereProjectGeometry,
-  resetUVsGeometry,
+  projectMeshUVs,
   computeUVStretch,
   countFlippedUVTriangles,
   renderUVCheckerToCanvas,
-  applyUVGeometryUpdate,
   cloneGeometrySnapshot
 } from '../core/geometry/uv-unwrap.js';
 import { MeshEditCommand } from '../core/edit-mode.js';
@@ -201,8 +196,19 @@ export class UVEditorUI {
     }
   }
 
-  _pushUVCommand(mesh, oldGeom, description = 'Edit UVs') {
-    if (!mesh || !this.sceneManager) return;
+  _pushUVCommand(mesh, oldGeom, description = 'Edit UVs', frameUpdated = false) {
+    if (!mesh || !this.sceneManager) return false;
+    try {
+      if (!frameUpdated) refreshUvTangents(mesh.geometry, 'uv', tangentMaterials(mesh));
+    } catch (error) {
+      mesh.geometry.dispose();
+      mesh.geometry = oldGeom;
+      this._syncEditModeTopology(mesh, true);
+      this.render();
+      this.sceneManager.requestRender?.();
+      toast(error.message, 'warn');
+      return false;
+    }
     this._syncEditModeTopology(mesh, true);
     const newGeom = cloneGeometrySnapshot(mesh.geometry);
     const byteSize = (oldGeom?.attributes?.position?.array?.byteLength || 0) * 3;
@@ -217,6 +223,7 @@ export class UVEditorUI {
       window.dispatchEvent(new CustomEvent('blender:geometryChanged', { detail: mesh }));
     }
     this.sceneManager?.requestRender?.();
+    return true;
   }
 
   _syncEditModeTopology(mesh, preserveSelection = false) {
@@ -890,8 +897,9 @@ export class UVEditorUI {
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
 
-    if (saveUndo) this._pushUVCommand(mesh, oldGeom, 'Move UV');
-    else this._syncEditModeTopology(mesh, false);
+    if (saveUndo) {
+      if (!this._pushUVCommand(mesh, oldGeom, 'Move UV')) return false;
+    } else this._syncEditModeTopology(mesh, false);
     this.render();
     this.sceneManager?.requestRender?.();
     return true;
@@ -920,8 +928,9 @@ export class UVEditorUI {
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
 
-    if (saveUndo) this._pushUVCommand(mesh, oldGeom, 'Scale UV');
-    else this._syncEditModeTopology(mesh, false);
+    if (saveUndo) {
+      if (!this._pushUVCommand(mesh, oldGeom, 'Scale UV')) return false;
+    } else this._syncEditModeTopology(mesh, false);
     this.render();
     this.sceneManager?.requestRender?.();
     return true;
@@ -955,8 +964,9 @@ export class UVEditorUI {
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
 
-    if (saveUndo) this._pushUVCommand(mesh, oldGeom, 'Rotate UV');
-    else this._syncEditModeTopology(mesh, false);
+    if (saveUndo) {
+      if (!this._pushUVCommand(mesh, oldGeom, 'Rotate UV')) return false;
+    } else this._syncEditModeTopology(mesh, false);
     this.render();
     this.sceneManager?.requestRender?.();
     return true;
@@ -982,7 +992,7 @@ export class UVEditorUI {
     }
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
-    this._pushUVCommand(mesh, oldGeom, 'Flip U');
+    if (!this._pushUVCommand(mesh, oldGeom, 'Flip U')) return false;
     this.render();
     return true;
   }
@@ -1007,7 +1017,7 @@ export class UVEditorUI {
     }
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
-    this._pushUVCommand(mesh, oldGeom, 'Flip V');
+    if (!this._pushUVCommand(mesh, oldGeom, 'Flip V')) return false;
     this.render();
     return true;
   }
@@ -1043,7 +1053,7 @@ export class UVEditorUI {
     }
     uvAttr.needsUpdate = true;
     this._updatePinnedPositionsFromUVs(mesh, indices);
-    this._pushUVCommand(mesh, oldGeom, 'Fit UV to 0-1');
+    if (!this._pushUVCommand(mesh, oldGeom, 'Fit UV to 0-1')) return false;
     this.render();
     return true;
   }
@@ -1077,22 +1087,15 @@ export class UVEditorUI {
       uvAttr.setXY(i, rx + nu * rw, ry + nv * rh);
     }
     uvAttr.needsUpdate = true;
-    if (saveUndo) this._pushUVCommand(mesh, oldGeom, 'Map UV to Rect');
-    else this._syncEditModeTopology(mesh, false);
+    if (saveUndo) {
+      if (!this._pushUVCommand(mesh, oldGeom, 'Map UV to Rect')) return false;
+    } else this._syncEditModeTopology(mesh, false);
     this.render();
     return true;
   }
 
   resetUV() {
-    const mesh = this._getActiveMesh();
-    if (!mesh?.geometry) return false;
-    const oldGeom = cloneGeometrySnapshot(mesh.geometry);
-    const rebuilt = resetUVsGeometry(mesh.geometry);
-    applyUVGeometryUpdate(mesh, rebuilt);
-    this.clearSelection();
-    this._pushUVCommand(mesh, oldGeom, 'Reset UVs');
-    this.render();
-    return true;
+    return this.unwrap('reset');
   }
 
   packIslands(margin = null) {
@@ -1104,28 +1107,21 @@ export class UVEditorUI {
       : Number(document.getElementById('uv-pack-margin')?.value ?? 0.02);
     const { aspect } = uvAtlas(mesh, this.texSlotSelect?.value);
     const rotate = document.getElementById('uv-pack-rotate')?.checked ?? true;
-    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate, averageScale: true, aspect });
+    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate, averageScale: true, aspect, material: tangentMaterials(mesh) });
     if (!ok) {
       oldGeom.dispose();
-      toast(getLang() === 'vi' ? 'Không xếp được các đảo UV. Kiểm tra UV và giảm khoảng cách.' :
-        'Cannot fit the islands. Check the UVs and reduce the margin.', 'warn');
+      toast(getLang() === 'vi' ? 'Đã hủy xếp UV. Kiểm tra khoảng cách, pháp tuyến và tiếp tuyến của lưới.' :
+        'UV pack cancelled. Check the margin, mesh normals and tangents.', 'warn');
       return false;
     }
     this.clearSelection();
-    this._pushUVCommand(mesh, oldGeom, 'Pack UV Islands');
+    if (!this._pushUVCommand(mesh, oldGeom, 'Pack UV Islands', true)) return false;
     this.render();
     return true;
   }
 
   averageIslandsScale() {
-    const mesh = this._getActiveMesh();
-    if (!mesh?.geometry?.attributes?.uv) return false;
-    const oldGeom = cloneGeometrySnapshot(mesh.geometry);
-    const ok = averageIslandsScaleInPlace(mesh.geometry);
-    if (!ok) return false;
-    this._pushUVCommand(mesh, oldGeom, 'Average Islands Scale');
-    this.render();
-    return true;
+    return this.unwrap('average');
   }
 
   markSeamFrom3D(clear = false) {
@@ -1189,8 +1185,9 @@ export class UVEditorUI {
     }
     uvAttr.needsUpdate = true;
 
-    if (!opts.skipUndo) this._pushUVCommand(mesh, oldGeom, 'Project UV from View');
-    else this._syncEditModeTopology(mesh, false);
+    if (!opts.skipUndo) {
+      if (!this._pushUVCommand(mesh, oldGeom, 'Project UV from View')) return false;
+    } else this._syncEditModeTopology(mesh, false);
     this.render();
     return true;
   }
@@ -1241,6 +1238,7 @@ export class UVEditorUI {
   unwrap(mode = 'lscm', options = {}) {
     const mesh = this._getActiveMesh();
     if (!mesh || !mesh.geometry) return false;
+    options = { ...atlasMetric(mesh, this.texSlotSelect?.value), ...options };
 
     const em = this._getEditMode();
     if (em?.isActive && em.targetMesh === mesh && ['lscm', 'smart', 'cube', 'cylinder', 'sphere', 'pack', 'average', 'reset'].includes(mode)) {
@@ -1249,11 +1247,12 @@ export class UVEditorUI {
         margin: Number(document.getElementById('uv-pack-margin')?.value ?? 0.02),
         ...options
       });
-      this.clearSelection();
+      if (ok) this.clearSelection();
       this.render();
       return ok;
     }
 
+    if (mode === 'pack') return this.packIslands(options.margin);
     const geom = mesh.geometry;
     const pos = geom.attributes.position;
     if (!pos) return false;
@@ -1264,19 +1263,18 @@ export class UVEditorUI {
     const pinnedMap = this._getPinnedMap(geom);
     const margin = Number(options.margin ?? document.getElementById('uv-pack-margin')?.value ?? 0.02);
 
-    let rebuilt = null;
-    if (mode === 'lscm') {
-      rebuilt = unwrapMeshLSCM(geom, { seamKeys, pinnedMap, margin, ...options });
-    } else if (mode === 'smart') {
-      rebuilt = smartUVProjectGeometry(geom, { seamKeys, margin, angleLimitDeg: 66, ...options });
-    } else if (mode === 'cube') {
-      rebuilt = cubeProjectGeometry(geom, { seamKeys, margin, ...options });
-    } else if (mode === 'cylinder') {
-      rebuilt = cylinderProjectGeometry(geom, { seamKeys, ...options });
-    } else if (mode === 'sphere') {
-      rebuilt = sphereProjectGeometry(geom, { seamKeys, ...options });
-    } else if (mode === 'reset') {
-      rebuilt = resetUVsGeometry(geom);
+    const project = ['lscm','smart','cube','cylinder','sphere','reset','average'].includes(mode);
+    if (project) {
+      try {
+        if (!projectMeshUVs(mesh, mode, { seamKeys, pinnedMap, margin, ...options })) {
+          oldGeom.dispose();
+          return false;
+        }
+      } catch (error) {
+        oldGeom.dispose();
+        toast(error.message, 'warn');
+        return false;
+      }
     } else {
       // Planar top
       const box = new THREE.Box3().setFromBufferAttribute(pos);
@@ -1292,11 +1290,9 @@ export class UVEditorUI {
       uvAttr.needsUpdate = true;
     }
 
-    if (rebuilt && rebuilt !== geom) {
-      applyUVGeometryUpdate(mesh, rebuilt);
-    }
     this.clearSelection();
-    this._pushUVCommand(mesh, oldGeom, `UV Unwrap (${mode})`);
+    const label = mode === 'reset' ? 'Reset UVs' : mode === 'average' ? 'Average Islands Scale' : `UV Unwrap (${mode})`;
+    if (!this._pushUVCommand(mesh, oldGeom, label, project)) return false;
     this.render();
     return true;
   }
@@ -1491,7 +1487,10 @@ export class UVEditorUI {
     if (!st) return false;
     this._modalState = null;
     this._updatePinnedPositionsFromUVs(st.mesh, st.targetSet);
-    this._pushUVCommand(st.mesh, st.preGeom, `UV ${st.mode}`);
+    if (!this._pushUVCommand(st.mesh, st.preGeom, `UV ${st.mode}`)) {
+      this._updateModalHUD();
+      return false;
+    }
     if (this.liveUnwrap && st.mesh.geometry?.userData?._uvPinned && Object.keys(st.mesh.geometry.userData._uvPinned).length >= 2) {
       this.unwrap('lscm');
     }
@@ -1754,8 +1753,8 @@ export class UVEditorUI {
       const { texture, width, height } = uvAtlas(mesh, this.texSlotSelect?.value);
       if (texture && mesh.geometry?.attributes?.uv) {
         const message = getLang() === 'vi'
-          ? `Xếp lại UV trên ảnh ${width} × ${height}? Hình và nhãn trên ảnh sẽ giữ nguyên vị trí. Chúng có thể lệch trên mô hình. Có thể Hoàn tác.`
-          : `Pack UVs for ${width} × ${height}? This moves UVs without moving the artwork. Labels may shift on the model. You can undo this change.`;
+          ? `Xếp lại UV0 trên ảnh ${width} × ${height}? Ảnh gốc giữ nguyên nên nhãn, họa tiết và chi tiết nổi có thể lệch hoặc giãn trên mô hình. Chọn Hủy để giữ bề mặt hiện tại. Bạn có thể hoàn tác sau khi xếp.`
+          : `Pack UV0 for ${width} × ${height}? The images stay in place, so labels, patterns and normal map details may shift or stretch. Cancel to keep the current surface. You can undo after packing.`;
         if (!await requestDecision(message, { danger:true }) || mesh !== this._getActiveMesh()) return;
       }
       this.packIslands();

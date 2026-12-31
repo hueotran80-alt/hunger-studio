@@ -4,6 +4,8 @@
  */
 import * as THREE from 'three';
 import { escapeHtml } from '../../core/escape-html.js';
+import { shouldAlignBaseUpload } from '../../core/texture-sampling.js';
+import { getLang } from '../../core/i18n.js';
 
 export function buildPartSelectorHtml(editableMeshes, targetMesh, matArray, matSlotIdx) {
   if (editableMeshes.length <= 1 && !(matArray && matArray.length > 1)) return '';
@@ -291,6 +293,15 @@ export function buildFullMaterialHtml(insp, mat, partSelectorHtml, hasAnyImporte
           </div>
           <input type="file" id="mat-file-diffuse" aria-label="Upload Base Color (Diffuse) Texture" accept="image/*" style="font-size: 10px; color: var(--b-text-secondary); flex: 1; min-width: 0;" />
         </div>
+        ${mat.map?.image?.src && !mat.userData?.proceduralMap ? `
+          <label class="prop-checkbox-wrap">
+            <input type="checkbox" class="prop-checkbox" id="mat-diffuse-flipy" ${mat.map.flipY ? 'checked' : ''} />
+            ${getLang() === 'vi' ? 'Lật dọc ảnh màu' : 'Flip base color vertically'}
+          </label>
+          ${shouldAlignBaseUpload(mat) ? `<small>${getLang() === 'vi'
+            ? 'Ảnh thay mới sẽ theo chiều của các bản đồ PBR cùng UV.'
+            : 'A replacement will follow the other PBR maps on this UV set.'}</small>` : ''}
+        ` : ''}
       </div>
 
       <div style="margin-bottom: 8px; padding: 6px; background: var(--surface-2, rgba(0,0,0,0.22)); border-radius: 4px; border: 1px solid var(--b-border-dark);">

@@ -1,5 +1,7 @@
 import {toast} from '../ui/notices.js';
 import { writeClipSelections, prepareProjectClips } from './project-clips.js';
+import { exportVariants, serializeVariants, restoreVariants } from '../core/gltf-variants.js';
+import { variantMaterials, copyVariants } from '../core/material-variants.js';
 import { firstPlayableClip } from '../animation/clip-selection.js';
 /**
  * Web Blender Studio - Exporters & Importers Module
@@ -233,7 +235,7 @@ export class StudioExporter {
     const textures = new Map();
     try {
       root.traverse((object) => {
-        if (object.material) for (const material of [object.material].flat()) {
+        if (object.material) for (const material of [object.material, variantMaterials(object)].flat()) {
           forEachMaterialTexture(material, texture => {
             if (textures.has(texture)) return;
             const proxy = projectImageSource(texture.source, bytes => this._bytesToBase64(bytes));
@@ -1213,7 +1215,8 @@ export class StudioExporter {
           const sg = instSys.serializeScatterGroups(root);
           if (Object.keys(sg).length > 0) projectData.scatterGroups = sg;
         }
-        const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root, () => root.toJSON(), options.canvasIds));
+        const rawGraph = this._withoutSystemHelpers(root, () => this._withPlainUserData(root,
+          () => serializeVariants(root, root.toJSON()), options.canvasIds));
         validateSceneInventory(rawGraph.object, projectData.objects, projectData.scatterGroups);
         projectSceneState(root, rawGraph);
         writeClipSelections(rawGraph, timeline);
@@ -1584,7 +1587,11 @@ export class StudioExporter {
     let packedPhysical = false;
     if (data.sceneGraph) {
       try {
-        const loader = new THREE.ObjectLoader();
+        const loader = new class extends THREE.ObjectLoader {
+          parseMaterials(json, textures) {
+            return this.materials = super.parseMaterials(json, textures);
+          }
+        }();
         const graph = this._decodeSceneGraphBinary(data.sceneGraph);
         for (const material of graph?.materials || []) {
           if (material.type === 'MeshPhysicalMaterial' && material.attenuationDistance === null) {
@@ -1597,6 +1604,7 @@ export class StudioExporter {
           throw new Error('Invalid scene root.');
         }
         preloadedGraph = await loader.parseAsync(graph);
+        restoreVariants(preloadedGraph, graph.studioVariants, loader.materials);
         packedPhysical = projectSceneState(preloadedGraph, graph, migration.sourceVersion);
         repairProjectNormals(preloadedGraph, data.objects);
         importedClips = prepareProjectClips(preloadedGraph, graph, migration.sourceVersion);
@@ -2102,6 +2110,7 @@ export class StudioExporter {
     try {
       const exporter = new GLTFExporter();
       exporter.register?.(samplerHints);
+      exporter.register?.(exportVariants);
       const result = await runExportStage(options, () => this._parseGLTF(exporter, target, options));
       assertExportActive(options);
       let buffer = result;
@@ -2582,7 +2591,7 @@ export class StudioExporter {
     const dataMapTextures = new Set();
     exportTarget.traverse((obj) => {
       if (!(obj.isMesh || obj.isInstancedMesh) || !obj.material) return;
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      const mats = [obj.material, variantMaterials(obj)].flat();
       for (const m of mats) {
         if (!m) continue;
         for (const slot of DATA_SLOTS) {
@@ -2868,6 +2877,7 @@ export class StudioExporter {
       exportTarget.traverse((obj) => {
         assertExportActive(options);
         if (!(obj.isMesh || obj.isInstancedMesh)) return;
+        copyVariants(obj, obj, touchMaterial);
         if (obj.material) {
           if (Array.isArray(obj.material)) {
             const orig = obj.material;

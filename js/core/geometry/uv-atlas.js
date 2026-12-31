@@ -1,3 +1,12 @@
+import { editableMaterial } from '../editable-material.js';
+import { variantMaterials } from '../material-variants.js';
+
+// Inactive glTF variants share the same TANGENT attribute as the default.
+export function tangentMaterials(mesh) {
+  if (!mesh?.isMesh) return [];
+  return [editableMaterial(mesh), variantMaterials(mesh)].flat();
+}
+
 // The editor changes UV0. A checker is a visual aid, not a replacement
 // for the real image dimensions. Respect the selected material slot's map.
 const slots = { diffuse:'map', normal:'normalMap', alpha:'alphaMap', roughness:'roughnessMap',
@@ -15,7 +24,8 @@ export function uvPaintSlot(mesh, slot = 'diffuse') {
 }
 
 export function uvAtlas(mesh, slot = 'diffuse', channel = 0) {
-  const materials = Array.isArray(mesh?.material) ? mesh.material : [mesh?.material];
+  const material = mesh && editableMaterial(mesh);
+  const materials = Array.isArray(material) ? material : [material];
   const prior = mesh?.userData?._savedPreCheckerMaps;
   const selected = slots[slot];
   for (const key of new Set([selected, ...Object.values(slots)])) {
@@ -32,4 +42,9 @@ export function uvAtlas(mesh, slot = 'diffuse', channel = 0) {
     }
   }
   return { aspect:1, show:false };
+}
+
+export function atlasMetric(mesh, slot, channel) {
+  const { aspect, texture } = uvAtlas(mesh, slot, channel);
+  return { aspect, vDown: texture?.flipY === false };
 }

@@ -254,6 +254,43 @@ test('replacing an image keeps its actual origin, UV channel, transform and samp
   assert.equal(next('normal').colorSpace,THREE.NoColorSpace);
 });
 
+test('new base color corrects a legacy upload only with matching independent texture evidence', () => {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  const mat = mesh.material;
+  const base = mat.map = new THREE.Texture();
+  const replace = () => {
+    const t = new THREE.Texture();
+    prepareMapReplacement(t,mesh,mat,'diffuse',1,1);
+    return t.flipY;
+  };
+  const pbr = () => {
+    const t = new THREE.Texture({width:1,height:1});
+    t.flipY = false;
+    t.userData.mimeType = 'image/png';
+    return t;
+  };
+  mat.roughnessMap = mat.metalnessMap = pbr();
+  assert.equal(replace(),true,'one packed image is not independent confirmation');
+  mat.normalMap = pbr();
+  assert.equal(replace(),false);
+  const normal = mat.normalMap.image;
+  mat.normalMap.image = mat.roughnessMap.image;
+  assert.equal(replace(),true,'different wrappers around the same image');
+  mat.normalMap.image = normal;
+  assert.equal(base.flipY,true,'no edit to the old texture or other consumers');
+  mat.normalMap.channel = 1;
+  assert.equal(replace(),true,'different UV set');
+  mat.normalMap.channel = 0;
+  mat.normalMap.offset.x = .25;
+  assert.equal(replace(),true,'different transform');
+  mat.normalMap.offset.x = 0;
+  mat.normalMap.flipY = true;
+  assert.equal(replace(),true,'conflicting directions');
+  mat.normalMap.flipY = false;
+  base.userData.studioExplicitFlipY = true;
+  assert.equal(replace(),true,'respect manual orientation');
+});
+
 test('WBS keeps editable modifier CAD input distinct from its evaluated geometry', async () => {
   const p=project(), q=project();
   const mesh=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());

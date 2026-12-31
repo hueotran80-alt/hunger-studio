@@ -380,7 +380,7 @@ await test('3MF uses one bed transform across mirrored instances, preserves cont
   parts.setMatrixAt(1,new THREE.Matrix4().makeScale(-1,1,1).setPosition(.025,0,.01));
   root.add(base,parts);
   const writer = await new ThreeMFExporter().init();
-  const plan = writer.prepare(root);
+  const plan = await writer.prepare(root);
   parts.visible = false;
   base.position.z = 34; // File and preview must bind to the same immutable plan.
   const result = writer.encode(plan);
@@ -416,10 +416,10 @@ await test('3MF uses one bed transform across mirrored instances, preserves cont
   assert.ok(printPlacement(plan,{placeOnBed:false}).min.z<0);
   delete base.userData.cadSourceFormat;
   parts.visible = true;
-  const mixed=writer.prepare(root);
+  const mixed=await writer.prepare(root);
   assert.ok(mixed.mixed && printPlacement(mixed).up==='y');
   parts.setMatrixAt(1,new THREE.Matrix4().makeScale(1,0,1));
-  assert.throws(()=>writer.prepare(root),/zero scale/);
+  await assert.rejects(writer.prepare(root), /zero scale/);
 });
 
 await test('ThreeMFExporter produces valid .3mf OPC archive with millimeter vertices & triangles', async () => {

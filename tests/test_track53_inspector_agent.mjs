@@ -25,6 +25,8 @@ let b;
 try {
   b = await launchStudioBrowser();
   await b.call('Network.enable');
+  // Unbundled dev modules exceed Chromium's default resource timing buffer.
+  await b.call('Page.addScriptToEvaluateOnNewDocument', { source: 'performance.setResourceTimingBufferSize(2000)' });
   await b.call('Network.setBlockedURLs', { urls: ['https://*', 'wss://*'] });
   await b.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
   await b.navigate(`${server.baseUrl}/index.html?workspace=layout&lang=en`, 900);
@@ -67,6 +69,29 @@ try {
     );
   }
   console.log('PASS Wave 2 cold-boot isolation + budget', { mode, jsBytes: booted.jsBytes, deltaVs52: booted.jsBytes - BASELINE_52_JS_BYTES });
+
+  // Concurrent first callers share the module, never their cancellation scope.
+  const firstUV = await ev(`(async () => {
+    const mesh = window.inspector.targetObject;
+    const original = mesh.geometry;
+    const uv = original.getAttribute('uv');
+    const before = Array.from(uv.array);
+    const { agentId } = (await window.agent.scene.find()).data.find(o => o.uuid === mesh.uuid);
+    const loads = () => performance.getEntriesByType('resource').filter(r => r.name.includes('agent-uv-decal')).length;
+    const cold = loads();
+    const ac = new AbortController();
+    const write = window.agent._invokeWithContext('uv.transform', [agentId, { offset: [0.25, 0] }], { signal: ac.signal });
+    const read = window.agent.uv.list(agentId);
+    ac.abort();
+    const [cancelled, result] = await Promise.all([write, read]);
+    return {
+      cold, loaded: loads(), cancelled: cancelled.error?.code,
+      intact: mesh.geometry === original && before.every((v, i) => uv.array[i] === v),
+      correct: result.ok && result.data.meshAgentId === agentId && result.data.channels[0]?.vertices === uv.count,
+    };
+  })()`);
+  assert.deepEqual(firstUV, { cold: 0, loaded: 1, cancelled: 'E_CANCELLED', intact: true, correct: true });
+  console.log('PASS UV agent first use, independent cancellation and live mesh channel count');
 
   // 1. Progressive React 2C Data Diagnostics Island mount, interaction & clean unmount
   const reactCheck = await ev(`(async () => {

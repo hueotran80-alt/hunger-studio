@@ -2284,7 +2284,7 @@ class GLTFWriter {
 
 		await this._invokeAllAsync( function ( ext ) {
 
-			ext.writeMesh && ext.writeMesh( mesh, meshDef );
+			return ext.writeMesh && ext.writeMesh( mesh, meshDef );
 
 		} );
 

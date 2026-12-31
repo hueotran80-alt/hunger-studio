@@ -7,7 +7,6 @@ import { verifyAndConsumeVoiceApproval } from '../ai/voice/voice-approval-author
 import { AgentUI } from './agent-ui.js';
 import { AgentManifest, API_TOOL_DEFS, SHORTCUTS } from './agent-manifest.js';
 import { createAssetTools } from './agent-assets.js';
-import { createUvDecalTools } from './agent-uv-decal.js';
 import { createCadTools } from './agent-cad.js';
 import { createEditAndModifierTools } from './agent-edit.js';
 import { createShaderTools } from './agent-shader.js';
@@ -67,12 +66,16 @@ export async function createAgent(app) {
   };
   // Xương KHÔNG bị đổi tên: track animation (mocap, clip của file .glb) bind theo
   // tên xương, đổi tên một cái là cả hoạt cảnh im lặng không chạy.
-  ctx.assignHierarchy = root => root.traverse(o => {
+  const registerNode = o => {
     if (o.userData?.isSystemObject || o.userData?.isHelper) return;
     ctx.ids.assign(o);
+    // Naming the loader's internal aim would turn it into authored content
+    // on every export. Keep real names, including user edits, intact.
+    if (o.userData?._gltfLightAim && o.parent?.target === o) return;
     if (!o.isBone && !o.userData?.isSkeletonRoot) o.name = uniqueName(o, o.name);
-  });
-  ctx.scan().forEach(o => { ctx.ids.assign(o); if (!o.isBone) o.name = uniqueName(o, o.name); });
+  };
+  ctx.assignHierarchy = root => root.traverse(registerNode);
+  ctx.scan().forEach(registerNode);
   sm.on('objectAdded', ({ object }) => ctx.assignHierarchy(object));
   ctx.node = id => {
     const o = ctx.scan().find(o => ctx.ids.assign(o) === id);
@@ -974,17 +977,32 @@ export async function createAgent(app) {
     },
     performance: () => ({ fps: Number(document.getElementById('stat-fps')?.textContent) || 0, drawCalls: app.engine.renderer.isWebGPURenderer ? app.engine.renderer.info.render.drawCalls : app.engine.renderer.info.render.calls, tris: app.engine.renderer.info.render.triangles, textures: app.engine.renderer.info.memory.textures, gpuMemMB: null })
   }, { inspectSheet: { passReqCtx: true } });
-  const uvDecal = createUvDecalTools(ctx);
-  const uv = namespace('uv', uvDecal.uv, {
+  // Keep tool discovery synchronous. Only the first UV/decal request needs
+  // the agent adapter. The editor's synchronous UV tools stay ready at boot.
+  let uvDecal;
+  const surfaceNamespace = (name, opts) => {
+    const method = key => async (reqCtx, ...args) => {
+      if (!uvDecal) {
+        const epoch = sm._sceneEpoch;
+        const { createUvDecalTools } = await import('./agent-uv-decal.js');
+        reqCtx.assertActive();
+        if (epoch !== sm._sceneEpoch) throw new AgentError('E_CANCELLED', 'Scene changed while loading UV tools.');
+        uvDecal ??= createUvDecalTools(ctx);
+      }
+      return uvDecal[name][key](reqCtx, ...args);
+    };
+    return namespace(name, Object.fromEntries(Object.keys(opts).map(key => [key, method(key)])), opts);
+  };
+  const uv = surfaceNamespace('uv', {
     list: { passReqCtx: true },
     diagnose: { passReqCtx: true },
-    selectRegion: { passReqCtx: true },
     unwrap: { passReqCtx: true, bucket: 'scene' },
     project: { passReqCtx: true, bucket: 'scene' },
     pack: { passReqCtx: true, bucket: 'scene' },
     transform: { passReqCtx: true, bucket: 'scene' },
+    selectRegion: { passReqCtx: true },
   });
-  const decal = namespace('decal', uvDecal.decal, { project: { passReqCtx: true, bucket: 'scene' } });
+  const decal = surfaceNamespace('decal', { project: { passReqCtx: true, bucket: 'scene' } });
   const editMod = createEditAndModifierTools(ctx);
   const edit = namespace('edit', editMod.edit, Object.fromEntries(
     Object.keys(editMod.edit).map(k => [k, { passReqCtx: true, bucket: k === 'status' ? null : 'scene' }])

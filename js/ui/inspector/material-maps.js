@@ -4,7 +4,7 @@
  */
 import * as THREE from 'three';
 import { TEX_SLOTS } from './material-pbr-controls.js';
-import { copySampling } from '../../core/texture-sampling.js';
+import { copySampling, shouldAlignBaseUpload } from '../../core/texture-sampling.js';
 
 const mapKeys = { diffuse:'map', alpha:'alphaMap', normal:'normalMap', roughness:'roughnessMap' };
 
@@ -14,6 +14,10 @@ export function prepareMapReplacement(texture, mesh, mat, slot, tileU, tileV) {
   const source = mat[mapKeys[slot]];
   if (source) {
     copySampling(texture, source);
+    if (slot === 'diffuse') {
+      if (shouldAlignBaseUpload(mat)) texture.flipY = false;
+      if (source.userData?.studioExplicitFlipY) texture.userData.studioExplicitFlipY = true;
+    }
   } else {
     const related = slot === 'roughness' ? mat.metalnessMap : slot === 'alpha' ? mat.map : null;
     if (related) copySampling(texture, related);
@@ -117,6 +121,23 @@ export function bindMaterialMaps(ctx, card) {
   card.body.querySelector('#btn-mat-project-face')?.addEventListener('click', () => {
     window.uvEditor?.alignFrontAndProject(targetMesh);
   });
+
+  bindUndoableControl(card.body.querySelector('#mat-diffuse-flipy'), 'Flip Base Color vertically', (e) => {
+    const mat = getMat();
+    // The same texture may be used by other materials and undo snapshots.
+    const texture = mat.map.clone();
+    texture.flipY = e.target.checked;
+    texture.userData.studioExplicitFlipY = true;
+    texture.needsUpdate = true;
+    mat.map = texture;
+    mat.needsUpdate = true;
+    smRef?.requestRender?.();
+    smRef?.emit?.('sceneChanged', { source: 'inspector:texture-origin' });
+    insp.render();
+    window.dispatchEvent(new CustomEvent('blender:textureUpdated', {
+      detail: { mesh: targetMesh, slot: 'diffuse', texture }
+    }));
+  }, { event: 'change' });
 
   card.body.querySelector('#mat-file-diffuse')?.addEventListener('change', (e) => {
     if (e.target.files?.[0]) loadAndApplyTexture(e.target.files[0], 'diffuse');

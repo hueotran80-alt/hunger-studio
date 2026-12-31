@@ -135,25 +135,46 @@ export async function initUvTangents() {
 
 // The handedness belongs to a corner, not a position. Split only conflicts,
 // remapping all channels, skin weights and morph targets together.
-export function refreshUvTangents(g, uvName = 'uv') {
+export function refreshUvTangents(g, uvName = 'uv', material) {
   if (!g.attributes.tangent) return;
+  const channels = new Set();
+  for (const mat of [material].flat()) {
+    for (const map of [mat?.normalMap, mat?.clearcoatNormalMap]) {
+      if (map) channels.add(map.channel ?? 0);
+    }
+  }
+  if (!channels.size) channels.add(0);
+  if (!channels.has(uvName === 'uv' ? 0 : Number(uvName.slice(2)))) return;
+  if (channels.size > 1 || g.morphAttributes.tangent?.length) {
+    throw new Error('This UV edit needs multiple tangent frames. The original mesh was preserved.');
+  }
   const { position, normal } = g.attributes;
   const uv = g.attributes[uvName];
-  g.deleteAttribute('tangent');
-  delete g.morphAttributes.tangent;
-  // Three can derive its tangent frame from derivatives. Never leave stale
-  // data attached while the synchronous editor has no WASM solver.
-  if (!uv || !normal || !position || !tangentSolver) return;
+  // Losing the explicit frame also changes the normal texture convention on export.
+  if (!tangentSolver || !position || normal?.count !== position.count || uv?.count !== position.count) {
+    throw new Error('Cannot rebuild tangents. Check mesh normals, UVs and WebAssembly support.');
+  }
   const ids = g.index?.array;
   const corners = tangentSolver.generateTangents(ids ? Uint32Array.from(ids) : null,
     extractTightFloat32(position, 3), 3, extractTightFloat32(normal, 3), 3,
     extractTightFloat32(uv, 2), 2, ['Compatible']);
+  if (corners.length !== 4 * (ids?.length ?? position.count) || !corners.every(Number.isFinite)) {
+    throw new Error('Tangent generation returned an invalid frame.');
+  }
   if (!ids) {
     g.setAttribute('tangent', new THREE.BufferAttribute(corners, 4));
     return;
   }
   const count = position.count, first = new Int32Array(count).fill(-1);
   const output = new Float32Array(count * 4);
+  // No corner references unused vertices. Keep their original frame.
+  if (g.attributes.tangent.count === count) {
+    const a = g.attributes.tangent;
+    for (let i = 0; i < count; ++i) {
+      output[i*4] = a.getX(i); output[i*4+1] = a.getY(i);
+      output[i*4+2] = a.getZ(i); output[i*4+3] = a.getW(i);
+    }
+  }
   let split, extra, remapped;
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i], k = 4 * i;

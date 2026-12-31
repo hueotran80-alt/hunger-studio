@@ -148,6 +148,8 @@ function checkChartDensity(mesh,positions,density) {
 }
 
 function _runXatlas(mod, geometry, options = {}) {
+  const { aspect = 1, vDown = false } = options;
+  if (!Number.isFinite(aspect) || aspect <= 0) invalidAtlas('Invalid UV atlas aspect ratio.');
   const posAttr = geometry?.attributes?.position;
   if (!posAttr || posAttr.count < 3) invalidAtlas('Select a surface to unwrap.');
 
@@ -212,6 +214,8 @@ function _runXatlas(mod, geometry, options = {}) {
 
     atlas.computeCharts(chartOptions);
     const side = packSquare(atlas,packOptions,options.padding == null ? options.margin : undefined);
+    // Retain xatlas's absolute texel density and border on the short side.
+    const pageWidth = side * Math.max(1,aspect), pageHeight = side * Math.max(1,1/aspect);
     const outMesh = atlas.getMesh(0);
     const width = atlas.width || 0;
     const height = atlas.height || 0;
@@ -230,8 +234,9 @@ function _runXatlas(mod, geometry, options = {}) {
       if (v.atlasIndex > 0) invalidAtlas('UV needs multiple pages. Increase resolution or reduce texels per unit.');
       xref[i] = v.xref;
       if (v.atlasIndex >= 0) {
-        outUv[i * 2] = (v.uv[0] + (side-width)/2) / side;
-        outUv[i * 2 + 1] = (v.uv[1] + (side-height)/2) / side;
+        outUv[i * 2] = (v.uv[0] + (pageWidth-width)/2) / pageWidth;
+        const y = (v.uv[1] + (pageHeight-height)/2) / pageHeight;
+        outUv[i * 2 + 1] = vDown ? 1-y : y;
       } else if (uvAttr) {
         // xatlas ignores zero-area faces. Don't erase their source UVs.
         outUv[i*2] = uvAttr.getX(v.xref);
@@ -266,9 +271,9 @@ function _runXatlas(mod, geometry, options = {}) {
     return {
       geometry: outGeom,
       chartCount: outMesh.chartCount || atlas.chartCount || 0,
-      utilization:utilization * width * height / (side*side),
-      width:side,
-      height:side,
+      utilization:utilization * width * height / (pageWidth*pageHeight),
+      width:pageWidth,
+      height:pageHeight,
     };
   } finally {
     atlas.destroy();
