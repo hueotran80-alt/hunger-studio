@@ -5532,22 +5532,13 @@ export class EditMode {
     this._syncSeamKeysToGeometry(this.targetMesh.geometry.userData);
     const geom = this.targetMesh.geometry;
     const seamKeys = this.uvSeams;
-    let pinnedMap = options.pinnedMap instanceof Map ? options.pinnedMap : null;
-    if (!pinnedMap && geom.userData?._uvPinned && typeof geom.userData._uvPinned === 'object') {
-      pinnedMap = new Map();
-      for (const [k, uvPair] of Object.entries(geom.userData._uvPinned)) {
-        if (Array.isArray(uvPair) && uvPair.length >= 2) {
-          pinnedMap.set(k, [Number(uvPair[0]) || 0, Number(uvPair[1]) || 0]);
-        }
-      }
-    }
-
-    const opts = { ...atlasMetric(this.targetMesh), seamKeys, pinnedMap, ...options };
+    const opts = { ...atlasMetric(this.targetMesh), seamKeys, ...options };
     try {
       const ok = method === 'pack' && geom.attributes.uv
         ? packUVIslandsInPlace(geom, { ...opts, material:tangentMaterials(this.targetMesh) })
         : projectMeshUVs(this.targetMesh, method, opts);
       if (!ok) {
+        if (method === 'pack') toast('Cannot pack UVs. Check pins, overlaps and margin.', 'warn');
         oldGeom.dispose();
         return false;
       }

@@ -123,8 +123,8 @@ const MUTATIONS = [
     (hit) => `if ((${hit}, false) && !forceJs && !region.forceJs && wasmDescriptor && isMeshKernelReady()) {`),
 
   esm('M-45A-15', 'js/core/geometry/uv-unwrap.js', 'UV-01', /LSCM must run through rust-wasm solver/,
-    /if \(wasmSolved\) return \{ \.\.\.wasmSolved, accelBackend: 'rust-wasm' \};/,
-    (hit) => `if ((${hit}, false) && wasmSolved) return { ...wasmSolved, accelBackend: 'rust-wasm' };`),
+    /if \(wasmSolved\) \{/,
+    (hit) => `if (wasmSolved && (${hit}, false)) {`),
 ];
 
 async function runSingleProbe(targetId, deps = {}) {

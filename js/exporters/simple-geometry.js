@@ -1,5 +1,24 @@
 import * as THREE from 'three';
 import { faceTriangles } from '../core/geometry/face-triangles.js';
+import { stlSourceScale } from './stl-geometry.js';
+
+// FBXLoader exposes centimetres per unit but leaves distances in file units.
+// Put the conversion outside animated transforms, including a collapsed root.
+export function fbxInMetres(object, warn) {
+  const cm = object.userData.unitScaleFactor;
+  if (!(Number.isFinite(cm) && cm > 0)) {
+    warn?.('Missing or invalid FBX units. Assuming metres.');
+    return object;
+  }
+  if (cm === 100) return object;
+  const root = new THREE.Group();
+  root.scale.setScalar(cm / 100);
+  root.add(object);
+  root.animations = object.animations;
+  object.animations = [];
+  root.updateMatrixWorld(true);
+  return root;
+}
 
 // PLY can have corner UVs and face colors, and can also contain just points.
 // A loader may de-index the triangles, so neither the index nor normals tell
@@ -15,6 +34,7 @@ export async function readGeometryAsset(type,buffer,manager) {
     : new (await import('three/addons/loaders/STLLoader.js')).STLLoader(manager);
   if (type === 'ply') loader.triangulateFace = plyCorners;
   const geometry = loader.parse(buffer);
+  if (type === 'stl' && stlSourceScale(buffer) === .001) geometry.scale(.001,.001,.001);
   const {position,normal,color} = geometry.attributes;
   if (!position?.count || !position.array.every(Number.isFinite)) throw new Error('Missing or invalid vertex data.');
   for (const a of Object.values(geometry.attributes)) {

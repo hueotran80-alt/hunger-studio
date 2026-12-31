@@ -38,52 +38,139 @@ function plainJpeg(b, width, height) {
   return false;
 }
 
-async function plainPng(b, width, height) {
-  // 8-bit grayscale / RGB, no palette, transparent pixels, interlace,
-  // ancillary chunks, trailing files or unused bytes after the zlib stream.
-  if (b.length < 57 || ![137,80,78,71,13,10,26,10].every((x,i)=>b[i]===x)) return false;
+// Validate the complete container and bound inflation by the decoded image
+// dimensions. Only the re-encoding path may discard non-image metadata.
+async function pngRows(b, width, height, rgba = false) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) return;
+  if (b.length < 57 || ![137,80,78,71,13,10,26,10].every((x,i)=>b[i]===x)) return;
+  if (rgba && (width > 4096 || height > 4096 || b[25] !== 6)) return;
   const data = new DataView(b.buffer,b.byteOffset,b.byteLength);
   if (data.getUint32(8) !== 13 || data.getUint32(12) !== 0x49484452 ||
       data.getUint32(16) !== width || data.getUint32(20) !== height ||
-      b[24] !== 8 || ![0,2].includes(b[25]) || b[26] || b[27] || b[28] ||
-      data.getUint32(29) !== crc32(b.subarray(12,29))) return false;
+      b[24] !== 8 || (!rgba && ![0,2].includes(b[25])) || b[26] || b[27] || b[28] ||
+      data.getUint32(29) !== crc32(b.subarray(12,29))) return;
   const chunks = [];
-  let pos = 33;
+  let pos = 33, ended = false;
   while (pos + 12 < b.length) {
     const length = data.getUint32(pos);
-    if (data.getUint32(pos+4) !== 0x49444154 || pos+length+12 > b.length || chunks.length >= 4096) return false;
-    if (data.getUint32(pos+8+length) !== crc32(b.subarray(pos+4,pos+8+length))) return false;
-    chunks.push(b.subarray(pos+8,pos+8+length));
+    if (pos+length+12 > b.length || chunks.length >= 4096) return;
+    if (data.getUint32(pos+8+length) !== crc32(b.subarray(pos+4,pos+8+length))) return;
+    if (data.getUint32(pos+4) === 0x49444154 && !ended) {
+      chunks.push(b.subarray(pos+8,pos+8+length));
+    } else {
+      const tag = String.fromCharCode(...b.subarray(pos+4,pos+8));
+      if (!rgba || !['tEXt','zTXt','iTXt','pHYs','tIME','sRGB'].includes(tag)) return;
+      if (chunks.length) ended = true;
+    }
     pos += length+12;
   }
   if (pos+12 !== b.length || data.getUint32(pos) || data.getUint32(pos+4) !== 0x49454e44 ||
-      data.getUint32(pos+8) !== 0xae426082 || !chunks.length) return false;
-  const stride = 1 + width*(b[25] === 2 ? 3 : 1);
+      data.getUint32(pos+8) !== 0xae426082 || !chunks.length) return;
+  const stride = 1 + width*(rgba ? 4 : (b[25] === 2 ? 3 : 1));
+  const rows = rgba && new Uint8Array(stride*height);
   const reader = new Blob(chunks).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
   let count = 0;
   while (true) {
     const { value, done } = await reader.read();
-    if (done) return count === stride*height;
+    if (done) return count === stride*height ? rows || true : null;
+    if (count + value.length > stride*height) { await reader.cancel(); return; }
+    if (rows) rows.set(value,count);
     count += value.length;
-    if (count > stride*height) { await reader.cancel(); return false; }
   }
+}
+
+function paeth(a,b,c) {
+  const x = Math.abs(b-c), y = Math.abs(a-c), z = Math.abs(a+b-c-c);
+  return x <= y && x <= z ? a : y <= z ? b : c;
+}
+
+// Canvas round-trips premultiply RGB, losing edge colours at small alpha.
+// Decode straight RGBA before removing hidden pixels. Never copy a filter
+// choice or compressed payload from the private source into the result.
+function unfilter(rows, stride) {
+  for (let start = 0; start < rows.length; start += stride) {
+    const f = rows[start];
+    if (f > 4) return false;
+    if (!f) continue;
+    for (let i=start+1; i<start+stride; i++) {
+      const a = i-start>4 ? rows[i-4] : 0;
+      const b = start ? rows[i-stride] : 0;
+      const c = start && i-start>4 ? rows[i-stride-4] : 0;
+      rows[i] += f===1 ? a : f===2 ? b : f===3 ? (a+b)>>1 : paeth(a,b,c);
+    }
+  }
+  return true;
+}
+
+// Two distance passes extend visible edge colours through the transparent
+// texels sampled by mipmaps. Fully clear images become transparent black.
+function bleed(rows, width, height) {
+  // The decoder caps width + height at 8192. Blend equally distant
+  // samples instead of extending a hard colour seam into smaller mips.
+  const stride = width*4+1, distances = new Uint16Array(width*height);
+  function extend(i, j, src, offset) {
+    const d = distances[src]+1;
+    if (d > distances[i]) return;
+    for (let k=j; k<j+3; ++k) {
+      rows[k] = d === distances[i] ? (rows[k]+rows[k+offset]+1) >> 1 : rows[k+offset];
+    }
+    distances[i] = d;
+  }
+  for (let i=0, j=1; i<distances.length; ++i,j+=4) {
+    if (i && i%width===0) ++j;
+    if (rows[j+3]) continue;
+    rows[j] = rows[j+1] = rows[j+2] = 0;
+    distances[i] = width+height;
+    if (i%width) extend(i,j,i-1,-4);
+    if (i>=width) extend(i,j,i-width,-stride);
+  }
+  for (let i=distances.length-1, j=rows.length-4; i>=0; --i,j-=4) {
+    if ((i+1)%width===0 && i!==distances.length-1) --j;
+    if (rows[j+3]) continue;
+    if ((i+1)%width) extend(i,j,i+1,4);
+    if (i+width<distances.length) extend(i,j,i+width,stride);
+  }
+}
+
+export async function publicColorPng(bytes,width,height) {
+  try {
+    const rows = await pngRows(bytes,width,height,true), stride = width*4+1;
+    if (!rows || !unfilter(rows,stride)) return;
+    bleed(rows,width,height);
+    for (let start=0; start<rows.length; start+=stride) {
+      rows[start]=1; // Sub
+      for (let i=start+stride-1; i>start+4; --i) rows[i] -= rows[i-4];
+    }
+    const stream = new Blob([rows]).stream().pipeThrough(new CompressionStream('deflate'));
+    const data = new Uint8Array(await new Response(stream).arrayBuffer());
+    const out = new Uint8Array(data.length+57), view = new DataView(out.buffer);
+    out.set(bytes.subarray(0,33));
+    view.setUint32(33,data.length);
+    view.setUint32(37,0x49444154);
+    out.set(data,41);
+    view.setUint32(41+data.length,crc32(out.subarray(37,41+data.length)));
+    out.set(bytes.subarray(-12),45+data.length);
+    return out;
+  } catch { return; } // Unsupported layouts/codecs use the pixel-only fallback.
 }
 
 export async function shareableImage(bytes, mime, width, height) {
   try {
-    if (mime === 'image/png') return await plainPng(bytes,width,height);
+    if (mime === 'image/png') return !!await pngRows(bytes,width,height);
     return mime === 'image/jpeg' && plainJpeg(bytes,width,height);
   } catch { return false; }
 }
 
 export async function prepareShareImages(root, options) {
-  const images = new Set(), safe = new WeakMap();
+  const images = new Map(), safe = new WeakMap();
   root.traverseVisible(node => {
-    for (const m of [node.material].flat()) if (m) forEachMaterialTexture(m, texture => {
-      if (!texture.flipY && texture.image) images.add(texture.image);
+    for (const m of [node.material].flat()) if (m) forEachMaterialTexture(m, (texture,slot) => {
+      if (texture.flipY || !texture.image) return;
+      const color = slot === 'map' && (m.alphaTest > 0 || m.transparent === true);
+      images.set(texture.image, color && images.get(texture.image) !== false);
     });
   });
-  for (const image of images) {
+  for (const [image,color] of images) {
     assertExportActive(options);
     const source = glbImage(image, options.maxTextureSize ?? Infinity);
     if (!source) continue;
@@ -91,6 +178,10 @@ export async function prepareShareImages(root, options) {
     const src = image.src;
     if (await shareableImage(bytes, mimeType, image.width, image.height)) {
       safe.set(image, { src, bytes, mimeType });
+    } else if (color && mimeType === 'image/png') {
+      const clean = await publicColorPng(bytes,image.width,image.height);
+      assertExportActive(options);
+      if (clean) safe.set(image,{ src, bytes:clean, mimeType });
     }
   }
   return image => {

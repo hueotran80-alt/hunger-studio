@@ -8,6 +8,15 @@ import { copyVariants, variantBinding } from '../core/material-variants.js';
 import { isEditorNode, rigExportScope } from './export-scope.js';
 import { StaticGeometryGenerator } from 'three-mesh-bvh';
 
+export function lightNames(writer) {
+  return { writeNode(object, def) {
+    const index = def.extensions?.KHR_lights_punctual?.light;
+    if (index !== undefined && typeof object._gltfLightName === 'string') {
+      writer.json.extensions.KHR_lights_punctual.lights[index].name = object._gltfLightName;
+    }
+  }};
+}
+
 function copyExtras(data, isLight) {
   if (!data) return {};
   try { return JSON.parse(JSON.stringify(portableExtras(data, isLight))); }
@@ -144,6 +153,7 @@ export function captureGltfExport(root, options) {
     // Redirect that clone through the export-owned texture copier instead.
     if (node.isInstancedMesh) fields.morphTexture = null;
     const copy = copyExportNode(node, fields);
+    if (node.isLight && !options.displayOnly) copy._gltfLightName = node.userData._gltfLightName;
     if (node.geometry?.isBufferGeometry) {
       // Three caches meshes by geometry and default material. Two primitives
       // can share both while having different variant mappings.

@@ -1636,7 +1636,10 @@ class BlenderApp {
     });
     bindExport('gamepack', () => this.exporter.exportGamePackGLB());
     bindExport('obj', () => this.exporter.exportOBJ());
-    bindExport('stl', () => this.exporter.exportSTL());
+    bindExport('stl', async () => {
+      const { openPrintDialog } = await import('./ui/print-dialog.js');
+      return openPrintDialog(this, 'stl');
+    });
     bindExport('ply', () => this.exporter.exportPLY());
 
     document.getElementById('btn-export-glb-options')?.addEventListener('click', async (e) => {

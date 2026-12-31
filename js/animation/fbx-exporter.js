@@ -6,11 +6,13 @@
  * File: js/animation/fbx-exporter.js
  *
  * Default output emits standards-compliant Binary FBX 7.4 (`bytes: Uint8Array`)
- * accepted natively by Blender 4.x, Unreal, Unity, Maya & Three.js `FBXLoader`.
+ * for DCC interchange and Three.js FBXLoader.
  * Pass `{ format: 'ascii' }` to emit legacy ASCII FBX 7.4 text (`fbx: string`).
  */
 
 import * as THREE from 'three';
+import { alignFbxSkin } from './fbx-bind-frame.js';
+import { collectBoundClips } from './clip-targets.js';
 import { rigExportScope } from '../exporters/export-scope.js';
 import { zlibSync } from 'three/addons/libs/fflate.module.js';
 
@@ -46,8 +48,8 @@ const P = (propName, type1, type2, flag, ...vals) =>
   N('P', [S(propName), S(type1), S(type2), S(flag), ...vals]);
 
 function fmt(n) {
-  const v = Math.abs(n) < 1e-6 ? 0 : n;
-  return Number.isInteger(v) ? String(v) : Number(v.toFixed(5)).toString();
+  if (!Number.isFinite(n)) throw new Error('Invalid number in FBX property.');
+  return String(n);
 }
 
 function sanitizeFbxName(name, fallback = 'Node') {
@@ -65,21 +67,6 @@ function unwrapDeg(prevDeg, curDeg) {
 
 function fbxTick(sec) {
   return BigInt(Math.round(Math.max(0, sec) * FBX_TICKS_PER_SECOND));
-}
-
-function findRootBone(character) {
-  if (!character) return null;
-  let hipsCandidate = null;
-  let firstBone = null;
-  character.traverse((o) => {
-    if (!o.isBone) return;
-    if (!firstBone) firstBone = o;
-    const n = (o.name || '').toLowerCase();
-    if (!hipsCandidate && (n.includes('hips') || n.includes('pelvis') || n === 'j_bip_c_hips')) {
-      hipsCandidate = o;
-    }
-  });
-  return hipsCandidate || firstBone;
 }
 
 function buildGeometryPayload(mesh, scale) {
@@ -484,8 +471,7 @@ function buildSkinDeformer(objects, connections, allocId, meshEntry, boneIdMap, 
   );
   buildConn(connections, 'OO', skinId, meshEntry.geoId);
 
-  mesh.updateMatrixWorld(true);
-  const meshBindWorld = mesh.bindMatrix ? mesh.bindMatrix.clone() : mesh.matrixWorld.clone();
+  const meshBindWorld = meshEntry.bindWorld;
   if (scale !== 1) {
     meshBindWorld.elements[12] *= scale;
     meshBindWorld.elements[13] *= scale;
@@ -523,8 +509,12 @@ function buildSkinDeformer(objects, connections, allocId, meshEntry, boneIdMap, 
         N('Weights', [dArr(bucket.weights)]),
       );
     }
+    // The cluster stores the mesh bind frame relative to its link. The
+    // BindPose records above, in contrast, are both in world coordinates.
+    if (!tmpMat.determinant()) throw new Error('Invalid bind matrix for '+boneEntry.name);
+    const relative = tmpMat.clone().invert().multiply(meshBindWorld);
     clusterChildren.push(
-      N('Transform', [dArr(meshBindWorld.elements)]),
+      N('Transform', [dArr(relative.elements)]),
       N('TransformLink', [dArr(tmpMat.elements)]),
     );
 
@@ -616,7 +606,7 @@ function buildStrictlyIncreasingTicks(frameCount, duration, frameTime) {
   const ticks = new BigInt64Array(frameCount);
   let prev = -1n;
   for (let f = 0; f < frameCount; f += 1) {
-    const t = Math.min(duration, f * frameTime);
+    const t = f === frameCount-1 ? duration : f * frameTime;
     let tk = fbxTick(t);
     if (tk <= prev) tk = prev + 1n;
     ticks[f] = tk;
@@ -917,7 +907,9 @@ function writeAsciiNode(lines, node, depth) {
     return;
   }
 
-  const propStr = props.map(formatAsciiProp).join(', ');
+  // Readers like FBXLoader normalize the first space in a P field to "_".
+  // A vector must be one tight field, e.g. 0,1,0 rather than 0, 1, 0.
+  const propStr = props.map(formatAsciiProp).join(node.name === 'P' ? ',' : ', ');
   if (hasBlock) {
     lines.push(`${indent}${node.name}: ${propStr} {`);
     if (node.children) {
@@ -958,7 +950,7 @@ export function serializeFbxAscii(rootNodes) {
  * Defaults to Binary FBX (`bytes: Uint8Array`) compatible with Blender 4.x & FBXLoader.
  *
  * @param {THREE.Object3D} target
- * @param {{fps?:number, scale?:number, unitScaleFactor?:number, format?:'binary'|'ascii'|'both', includeFingers?:boolean, animations?:THREE.AnimationClip[], clip?:THREE.AnimationClip, clipName?:string}} [options]
+ * @param {{fps?:number, scale?:number, unitScaleFactor?:number, format?:'binary'|'ascii'|'both', includeFingers?:boolean, includeMeshes?:boolean, animations?:THREE.AnimationClip[], clip?:THREE.AnimationClip, clipName?:string}} [options]
  */
 export function exportSceneToFBX(target, options = {}) {
   if (!target) {
@@ -982,7 +974,20 @@ export function exportSceneToFBX(target, options = {}) {
   const savedTransforms = new Map();
   const euler = new THREE.Euler(0, 0, 0, 'ZYX');
 
+  const unitQuaternion = new THREE.Quaternion();
   const { content, transforms } = rigExportScope(target,options);
+  const skeletonOnly = options.includeMeshes === false;
+  if (skeletonOnly) {
+    const paths = new Set();
+    for (const joint of [...content,...transforms]) {
+      if (!joint.isBone) continue;
+      for (let node = joint; node && !paths.has(node); node = node.parent) {
+        paths.add(node);
+        if (node === target) break;
+      }
+    }
+    for (const node of content) if (!paths.has(node)) content.delete(node);
+  }
   const collectChildren = (node, parentId) => {
     if (!content.has(node) && !transforms.has(node)) return;
 
@@ -998,7 +1003,7 @@ export function exportSceneToFBX(target, options = {}) {
       const id = allocId();
       const attrId = allocId();
       const name = sanitizeFbxName(node.name, `Bone_${boneEntries.length}`);
-      euler.setFromQuaternion(node.quaternion, 'ZYX');
+      euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(), 'ZYX');
       const entry = {
         bone: node,
         id,
@@ -1008,13 +1013,6 @@ export function exportSceneToFBX(target, options = {}) {
         restPos: node.position.clone().multiplyScalar(scale),
         restRotDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
         restScale: node.scale.clone(),
-        rotX: [],
-        rotY: [],
-        rotZ: [],
-        posX: [],
-        posY: [],
-        posZ: [],
-        prevRot: [NaN, NaN, NaN],
       };
       boneEntries.push(entry);
       boneMap.set(node, entry);
@@ -1022,13 +1020,13 @@ export function exportSceneToFBX(target, options = {}) {
       return;
     }
 
-    if (node.isMesh && content.has(node)) {
+    if (!skeletonOnly && node.isMesh && content.has(node)) {
       const payload = buildGeometryPayload(node, scale);
       if (payload) {
         const id = allocId();
         const geoId = allocId();
         const name = sanitizeFbxName(node.name, `Mesh_${meshEntries.length}`);
-        euler.setFromQuaternion(node.quaternion, 'ZYX');
+        euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(), 'ZYX');
         const entry = {
           mesh: node,
           id,
@@ -1036,13 +1034,10 @@ export function exportSceneToFBX(target, options = {}) {
           parentId,
           name,
           payload,
+          bindWorld: alignFbxSkin(node, target, payload, scale),
           restPos: node.position.clone().multiplyScalar(scale),
           restRotDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
           restScale: node.scale.clone(),
-          posX: [], posY: [], posZ: [],
-          rotX: [], rotY: [], rotZ: [],
-          prevRot: [NaN, NaN, NaN],
-          morphCurves: payload.shapes.map(() => []),
           channelByMorphIndex: new Map(),
         };
         meshEntries.push(entry);
@@ -1052,10 +1047,10 @@ export function exportSceneToFBX(target, options = {}) {
     }
 
     let curParent = parentId;
-    if (node !== target && !node.isLight && !node.isCamera) {
+    if (!node.isScene && !node.isLight && !node.isCamera && !node.userData?.isSystemObject) {
       const id = allocId();
       const name = sanitizeFbxName(node.name, `Group_${groupEntries.length}`);
-      euler.setFromQuaternion(node.quaternion, 'ZYX');
+      euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(), 'ZYX');
       groupEntries.push({
         node,
         id,
@@ -1082,15 +1077,9 @@ export function exportSceneToFBX(target, options = {}) {
     for (const c of options.animations) if (c && !clips.includes(c)) clips.push(c);
   }
   if (clips.length === 0) {
-    const seen = new Set();
-    target.traverse((o) => {
-      for (const c of o.animations || []) {
-        if (c && !seen.has(c) && c.tracks?.length) {
-          seen.add(c);
-          clips.push(c);
-        }
-      }
-    });
+    const library = new Map();
+    target.traverse(node => collectBoundClips(node, library));
+    clips.push(...library.values());
   }
 
   const primaryClipName = sanitizeFbxName(options.clipName || clips[0]?.name || '');
@@ -1188,20 +1177,32 @@ export function exportSceneToFBX(target, options = {}) {
     const clip = clips[ci];
     const clipName = sanitizeFbxName(ci === 0 && options.clipName ? options.clipName : (clip.name || `Clip_${ci}`));
     const duration = Math.max(frameTime, Number(clip.duration) || 0);
-    const frameCount = Math.max(1, Math.round(duration * fps) + 1);
+    const frameCount = Math.max(2, Math.ceil(duration * fps - 1e-5) + 1);
     lastFrameCount = Math.max(lastFrameCount, frameCount);
 
-    for (const b of boneEntries) {
-      b.posX = []; b.posY = []; b.posZ = [];
-      b.rotX = []; b.rotY = []; b.rotZ = [];
-      b.prevRot = [NaN, NaN, NaN];
+    // Resolve actual track owners once. Baking every group or every mesh
+    // would add constant channels that override unrelated animation.
+    const driven = new Map();
+    for (const track of clip.tracks) {
+      const binding = THREE.PropertyBinding.parseTrackName(track.name);
+      let node = THREE.PropertyBinding.findNode(target,binding.nodeName);
+      if (binding.objectName === 'bones') node = node?.skeleton?.getBoneByName(binding.objectIndex);
+      if (!node) continue;
+      if (!driven.has(node)) driven.set(node,new Set());
+      driven.get(node).add(binding.propertyName);
     }
-    for (const m of meshEntries) {
-      m.posX = []; m.posY = []; m.posZ = [];
-      m.rotX = []; m.rotY = []; m.rotZ = [];
-      m.prevRot = [NaN, NaN, NaN];
-      m.morphCurves = m.payload.shapes.map(() => []);
+    const curves = [];
+    for (const entry of [...groupEntries, ...boneEntries, ...meshEntries]) {
+      const node = entry.node || entry.bone || entry.mesh;
+      const keys = driven.get(node);
+      if (!keys) continue;
+      const add = (axis, property) => curves.push({id:entry.id,node,axis,property,values:[[],[],[]]});
+      if (keys.has('position')) add('T','Lcl Translation');
+      if (keys.has('quaternion') || keys.has('rotation')) add('R','Lcl Rotation');
+      if (keys.has('scale')) add('S','Lcl Scaling');
     }
+    const morphMeshes = meshEntries.filter(m => driven.get(m.mesh)?.has('morphTargetInfluences'));
+    for (const m of morphMeshes) m.morphCurves = m.payload.shapes.map(() => []);
 
     const mixer = new THREE.AnimationMixer(target);
     const action = mixer.clipAction(clip);
@@ -1215,37 +1216,26 @@ export function exportSceneToFBX(target, options = {}) {
     const ticks = buildStrictlyIncreasingTicks(frameCount, duration, frameTime);
     try {
       for (let f = 0; f < frameCount; f += 1) {
-        const t = Math.min(duration, f * frameTime);
+        const t = f === frameCount-1 ? duration : f * frameTime;
         mixer.setTime(t);
         target.updateMatrixWorld(true);
 
-        for (const b of boneEntries) {
-          b.posX.push(b.bone.position.x * scale);
-          b.posY.push(b.bone.position.y * scale);
-          b.posZ.push(b.bone.position.z * scale);
-          euler.setFromQuaternion(b.bone.quaternion, 'ZYX');
-          const rx = unwrapDeg(b.prevRot[0], euler.x * RAD2DEG);
-          const ry = unwrapDeg(b.prevRot[1], euler.y * RAD2DEG);
-          const rz = unwrapDeg(b.prevRot[2], euler.z * RAD2DEG);
-          b.prevRot = [rx, ry, rz];
-          b.rotX.push(rx);
-          b.rotY.push(ry);
-          b.rotZ.push(rz);
+        for (const {node,axis,values} of curves) {
+          if (axis === 'R') {
+            euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(),'ZYX');
+            values[0].push(unwrapDeg(values[0][f-1],euler.x*RAD2DEG));
+            values[1].push(unwrapDeg(values[1][f-1],euler.y*RAD2DEG));
+            values[2].push(unwrapDeg(values[2][f-1],euler.z*RAD2DEG));
+          } else {
+            const vector = axis === 'T' ? node.position : node.scale;
+            const factor = axis === 'T' ? scale : 1;
+            values[0].push(vector.x*factor);
+            values[1].push(vector.y*factor);
+            values[2].push(vector.z*factor);
+          }
         }
 
-        for (const m of meshEntries) {
-          m.posX.push(m.mesh.position.x * scale);
-          m.posY.push(m.mesh.position.y * scale);
-          m.posZ.push(m.mesh.position.z * scale);
-          euler.setFromQuaternion(m.mesh.quaternion, 'ZYX');
-          const rx = unwrapDeg(m.prevRot[0], euler.x * RAD2DEG);
-          const ry = unwrapDeg(m.prevRot[1], euler.y * RAD2DEG);
-          const rz = unwrapDeg(m.prevRot[2], euler.z * RAD2DEG);
-          m.prevRot = [rx, ry, rz];
-          m.rotX.push(rx);
-          m.rotY.push(ry);
-          m.rotZ.push(rz);
-
+        for (const m of morphMeshes) {
           m.payload.shapes.forEach((sh, si) => {
             const pct = Number(m.mesh.morphTargetInfluences?.[sh.index] ?? 0) * 100;
             m.morphCurves[si].push(pct);
@@ -1286,25 +1276,15 @@ export function exportSceneToFBX(target, options = {}) {
     );
     buildConn(connections, 'OO', layerId, stackId);
 
-    for (const b of boneEntries) {
-      buildCurveNode3(objects, connections, allocId, layerId, b.id, 'T', 'Lcl Translation', b.posX, b.posY, b.posZ, ticks);
-      buildCurveNode3(objects, connections, allocId, layerId, b.id, 'R', 'Lcl Rotation', b.rotX, b.rotY, b.rotZ, ticks);
+    for (const {id,axis,property,values} of curves) {
+      buildCurveNode3(objects, connections, allocId, layerId, id, axis, property, ...values, ticks);
     }
 
-    for (const m of meshEntries) {
-      const trackTargetsMesh = clip.tracks.some((tr) => tr.name.startsWith(`${m.mesh.name}.`) || tr.name.startsWith('.'));
-      if (trackTargetsMesh || boneEntries.length === 0) {
-        buildCurveNode3(objects, connections, allocId, layerId, m.id, 'T', 'Lcl Translation', m.posX, m.posY, m.posZ, ticks);
-        buildCurveNode3(objects, connections, allocId, layerId, m.id, 'R', 'Lcl Rotation', m.rotX, m.rotY, m.rotZ, ticks);
-      }
-
+    for (const m of morphMeshes) {
       m.payload.shapes.forEach((sh, si) => {
         const chId = m.channelByMorphIndex.get(sh.index);
         if (!chId) return;
         const arr = m.morphCurves[si];
-        const hasMorphTrack = clip.tracks.some((tr) => tr.name.includes(`morphTargetInfluences[${sh.index}]`) || tr.name.includes(`morphTargetInfluences[${sh.name}]`));
-        if (!hasMorphTrack && arr.every((v) => Math.abs(v) < 1e-6)) return;
-
         const cnId = allocId();
         const curveId = allocId();
         objects.push(
@@ -1361,231 +1341,14 @@ export function exportClipToFBX(character, clip, options = {}) {
   if (!character || !clip) {
     throw new Error('exportClipToFBX requires both a rigged character and an AnimationClip.');
   }
-  const rootBone = findRootBone(character);
-  if (!rootBone) {
+  if (!character.getObjectByProperty('isBone',true)) {
     throw new Error('No THREE.Bone hierarchy found on character.');
   }
-
-  let hasMeshes = false;
-  if (options.includeMeshes !== false) {
-    character.traverse((o) => {
-      if (o.isMesh && o.geometry?.attributes?.position) hasMeshes = true;
-    });
-  }
-  if (hasMeshes) {
-    const out = exportSceneToFBX(character, { ...options, clip });
-    return {
-      ...out,
-      duration: Math.max(out.frameTime, Number(clip.duration) || 0),
-    };
-  }
-
-  const fps = Math.max(10, Math.min(120, Number(options.fps) || 30));
-  const scale = Number(options.scale ?? 1.0);
-  const unitScaleFactor = Number(options.unitScaleFactor ?? 100.0);
-  const includeFingers = options.includeFingers !== false;
-  const format = options.format || 'binary';
-  const frameTime = 1 / fps;
-  const duration = Math.max(frameTime, Number(clip.duration) || 0);
-  const frameCount = Math.max(1, Math.round(duration * fps) + 1);
-  const clipName = sanitizeFbxName(options.clipName || clip.name || 'MocapClip');
-
-  const savedTransforms = new Map();
-  character.traverse((o) => {
-    if (o.isBone || o === character) {
-      savedTransforms.set(o, {
-        position: o.position.clone(),
-        quaternion: o.quaternion.clone(),
-        scale: o.scale.clone(),
-      });
-    }
-  });
-
-  let nextId = 1000000;
-  const allocId = () => ++nextId;
-
-  const bones = [];
-  const collectBoneChildren = (bone) => {
-    const rawKids = (bone.children || []).filter((c) => c.isBone);
-    if (includeFingers) return rawKids;
-    return rawKids.filter((c) => !/thumb|index|middle|ring|pinky/i.test(c.name || ''));
-  };
-
-  character.updateMatrixWorld(true);
-  const armRelMat = new THREE.Matrix4();
-  const armRelPos = new THREE.Vector3();
-  const armRelQuat = new THREE.Quaternion();
-  const armRelScaleVec = new THREE.Vector3(1, 1, 1);
-  if (rootBone.parent && rootBone.parent !== character) {
-    armRelMat.copy(character.matrixWorld).invert().multiply(rootBone.parent.matrixWorld);
-  } else if (rootBone.parent === character) {
-    const chQuat = new THREE.Quaternion();
-    const chPos = new THREE.Vector3();
-    const chScale = new THREE.Vector3(1, 1, 1);
-    character.matrixWorld.decompose(chPos, chQuat, chScale);
-    armRelMat.compose(new THREE.Vector3(0, 0, 0), new THREE.Quaternion(), chScale);
-  }
-  armRelMat.decompose(armRelPos, armRelQuat, armRelScaleVec);
-  const armScale = (Math.abs(armRelScaleVec.x) + Math.abs(armRelScaleVec.y) + Math.abs(armRelScaleVec.z)) / 3 || 1;
-  const effectiveScale = scale * armScale;
-
-  const euler = new THREE.Euler(0, 0, 0, 'ZYX');
-  const tmpQuat = new THREE.Quaternion();
-  const walk = (bone, parentId, isRoot) => {
-    const id = allocId();
-    const attrId = allocId();
-    const name = sanitizeFbxName(bone.name, `Bone_${bones.length}`);
-    const restPos = isRoot
-      ? bone.position.clone().applyMatrix4(armRelMat).multiplyScalar(scale)
-      : bone.position.clone().multiplyScalar(effectiveScale);
-    if (isRoot) {
-      tmpQuat.copy(armRelQuat).multiply(bone.quaternion);
-    } else {
-      tmpQuat.copy(bone.quaternion);
-    }
-    euler.setFromQuaternion(tmpQuat, 'ZYX');
-    const entry = {
-      bone,
-      id,
-      attrId,
-      parentId,
-      isRoot,
-      name,
-      restPos,
-      restRotDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
-      restScale: new THREE.Vector3(1, 1, 1),
-      rotX: [],
-      rotY: [],
-      rotZ: [],
-      posX: isRoot ? [] : null,
-      posY: isRoot ? [] : null,
-      posZ: isRoot ? [] : null,
-      prevRot: [NaN, NaN, NaN],
-    };
-    bones.push(entry);
-    for (const kid of collectBoneChildren(bone)) {
-      walk(kid, id, false);
-    }
-  };
-  walk(rootBone, 0, true);
-
-  const mixer = new THREE.AnimationMixer(character);
-  const action = mixer.clipAction(clip);
-  action.reset();
-  action.enabled = true;
-  action.setEffectiveWeight(1.0);
-  action.setLoop(THREE.LoopOnce, 1);
-  action.clampWhenFinished = true;
-  action.play();
-
-  const ticks = buildStrictlyIncreasingTicks(frameCount, duration, frameTime);
-  const rootPosWorld = new THREE.Vector3();
-
-  try {
-    for (let f = 0; f < frameCount; f += 1) {
-      const t = Math.min(duration, f * frameTime);
-      mixer.setTime(t);
-      character.updateMatrixWorld(true);
-
-      for (const entry of bones) {
-        const b = entry.bone;
-        if (entry.isRoot) {
-          rootPosWorld.copy(b.position).applyMatrix4(armRelMat).multiplyScalar(scale);
-          entry.posX.push(rootPosWorld.x);
-          entry.posY.push(rootPosWorld.y);
-          entry.posZ.push(rootPosWorld.z);
-          tmpQuat.copy(armRelQuat).multiply(b.quaternion);
-        } else {
-          tmpQuat.copy(b.quaternion);
-        }
-
-        euler.setFromQuaternion(tmpQuat, 'ZYX');
-        const rx = unwrapDeg(entry.prevRot[0], euler.x * RAD2DEG);
-        const ry = unwrapDeg(entry.prevRot[1], euler.y * RAD2DEG);
-        const rz = unwrapDeg(entry.prevRot[2], euler.z * RAD2DEG);
-        entry.prevRot = [rx, ry, rz];
-        entry.rotX.push(rx);
-        entry.rotY.push(ry);
-        entry.rotZ.push(rz);
-      }
-    }
-  } finally {
-    action.stop();
-    mixer.stopAllAction();
-    mixer.uncacheRoot(character);
-    for (const [obj, tr] of savedTransforms.entries()) {
-      obj.position.copy(tr.position);
-      obj.quaternion.copy(tr.quaternion);
-      obj.scale.copy(tr.scale);
-    }
-    character.updateMatrixWorld(true);
-  }
-
-  const stackId = allocId();
-  const layerId = allocId();
-  const stopTick = ticks[ticks.length - 1] || fbxTick(duration);
-  const rootNodes = buildFbxHeaderNodes(fps, clipName, unitScaleFactor);
-  const objects = [];
-  const connections = [];
-
-  for (const entry of bones) {
-    objects.push(
-      N('NodeAttribute', [L(entry.attrId), OName(entry.name, 'NodeAttribute'), S('LimbNode')], [
-        N('TypeFlags', [S('Skeleton')]),
-      ]),
-      N('Model', [L(entry.id), OName(entry.name, 'Model'), S('LimbNode')], [
-        N('Version', [I(232)]),
-        buildModelTransformProps(entry.restPos, entry.restRotDeg, entry.restScale),
-        N('Shading', [C('Y')]),
-        N('Culling', [S('CullingOff')]),
-      ]),
-    );
-    buildConn(connections, 'OO', entry.id, entry.parentId);
-    buildConn(connections, 'OO', entry.attrId, entry.id);
-  }
-
-  objects.push(
-    N('AnimationStack', [L(stackId), OName(clipName, 'AnimStack'), S('')], [
-      N('Properties70', [], [
-        P('LocalStart', 'KTime', 'Time', '', L(0)),
-        P('LocalStop', 'KTime', 'Time', '', L(stopTick)),
-        P('ReferenceStart', 'KTime', 'Time', '', L(0)),
-        P('ReferenceStop', 'KTime', 'Time', '', L(stopTick)),
-      ]),
-    ]),
-    N('AnimationLayer', [L(layerId), OName('BaseLayer', 'AnimLayer'), S('')], [], true),
-  );
-  buildConn(connections, 'OO', layerId, stackId);
-
-  for (const entry of bones) {
-    if (entry.isRoot) {
-      buildCurveNode3(objects, connections, allocId, layerId, entry.id, 'T', 'Lcl Translation', entry.posX, entry.posY, entry.posZ, ticks);
-    }
-    buildCurveNode3(objects, connections, allocId, layerId, entry.id, 'R', 'Lcl Rotation', entry.rotX, entry.rotY, entry.rotZ, ticks);
-  }
-
-  rootNodes.push(
-    N('Objects', [], objects, true),
-    N('Connections', [], connections, true),
-  );
-
-  const wantAscii = format === 'ascii' || format === 'both' || options.includeAscii;
-  const wantBinary = format !== 'ascii';
-  const fbxText = wantAscii ? serializeFbxAscii(rootNodes) : null;
-  const bytes = wantBinary ? serializeFbxBinary(rootNodes) : TEXT_ENCODER.encode(fbxText);
-
-  return {
-    bytes,
-    fbx: fbxText,
-    format: wantBinary ? 'binary' : 'ascii',
-    meshCount: 0,
-    boneCount: bones.length,
-    blendShapeCount: 0,
-    clipCount: 1,
-    frameCount,
-    frameTime,
-    duration,
-  };
+  // Armature-only clips also need animated parents, non-root translations
+  // and scale. Use the same sampler and transform hierarchy as a full rig.
+  const out = exportSceneToFBX(character, { ...options, clip });
+  if (!out.boneCount) throw new Error('The selection contains no exportable bones.');
+  return { ...out, duration:Math.max(out.frameTime, Number(clip.duration) || 0) };
 }
 
 export default exportClipToFBX;

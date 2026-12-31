@@ -12,6 +12,7 @@ import { computeCommandBytes } from './history-bus.js';
 import { commandGeometrySnapshots, materialHistoryResources, visitObjectHistoryResources } from './history-resource-budget.js';
 import { editableMaterial, setEditableMaterial } from './editable-material.js';
 import { copyVariants, variantMaterials } from './material-variants.js';
+import { retargetDuplicate } from '../animation/clip-targets.js';
 
 // Three.js dispose() dispatches arbitrary application listeners synchronously.
 // A broken listener must not undo an already published edit or strand the rest
@@ -815,6 +816,7 @@ export class SceneManager extends EventEmitter {
       if (child.isSkinnedMesh) hasSkin = true;
     });
     const clone = hasSkin ? cloneSkinned(source) : source.clone(true);
+    retargetDuplicate(clone,sourceNodes);
     // Preserve links within the copied subtree, never back to its source.
     const copied = new Map();
     const copyMaterial = m => {

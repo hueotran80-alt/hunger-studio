@@ -1,5 +1,6 @@
 import { LoopOnce } from 'three';
 import { clipTrackBinds, firstPlayableClip } from '../animation/clip-selection.js';
+import { bindClipTargets } from '../animation/clip-targets.js';
 
 // Three serializes a library of clips. The selected clip and playback mode
 // belong to each instance, including instances sharing the same library.
@@ -54,6 +55,7 @@ export function prepareProjectClips(root, graph, sourceVersion) {
   const bindings = [];
   root.traverse(node => {
     if (node === root) return;
+    if (node.animations.length) node.animations = bindClipTargets(node,node.animations,{legacy:true});
     const selection = selections.get(node.uuid);
     if (selection === null) return;
     if (selection === undefined) {

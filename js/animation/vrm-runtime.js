@@ -381,8 +381,10 @@ export function bakeVRMNormalizedToRawTrack(vrm, clip) {
     const raw = humanoid.getRawBoneNode?.(bName);
     if (!norm || !raw) continue;
     pairs.push({ bName, norm, raw });
-    if (norm !== raw && norm.name) {
+    if (norm !== raw) {
       const entry = { bName, norm, raw };
+      normLookup.set(norm.uuid, entry);
+      if (!norm.name) continue;
       normLookup.set(norm.name, entry);
       normLookup.set(THREE.PropertyBinding.sanitizeNodeName(norm.name), entry);
     }

@@ -3,6 +3,7 @@ import { writeClipSelections, prepareProjectClips } from './project-clips.js';
 import { exportVariants, serializeVariants, restoreVariants } from '../core/gltf-variants.js';
 import { variantMaterials, copyVariants } from '../core/material-variants.js';
 import { firstPlayableClip } from '../animation/clip-selection.js';
+import { bindClipTargets, collectBoundClips } from '../animation/clip-targets.js';
 /**
  * Web Blender Studio - Exporters & Importers Module
  * File: js/exporters/export-import.js
@@ -14,13 +15,14 @@ import { firstPlayableClip } from '../animation/clip-selection.js';
  * - High-Res Viewport Screenshot & Render to PNG with resolution multipliers (1x, 2x, 4x) and transparent background options.
  */
 
-import { readGeometryAsset, preparePly, faceGeometry } from './simple-geometry.js';
+import { readGeometryAsset, preparePly, faceGeometry, fbxInMetres } from './simple-geometry.js';
+import { captureStl, encodeStl } from './stl-geometry.js';
 import { withLocalAssets } from './local-assets.js';
 import { cadSourceOf } from '../core/cad-source.js';
 import * as THREE from 'three';
 import { assertExportActive, runExportStage, validateExportOptions } from './export-lifecycle.js';
 import { inEditorBranch, isEditorNode } from './export-scope.js';
-import { asGltfDocument, captureGltfExport, exportHierarchy, placeSelection } from './gltf-export-snapshot.js';
+import { asGltfDocument, captureGltfExport, exportHierarchy, lightNames, placeSelection } from './gltf-export-snapshot.js';
 import { isUnassignedClay } from '../core/editable-material.js';
 import { sunSettings } from '../render/studio-lighting.js';
 import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
@@ -818,187 +820,32 @@ export class StudioExporter {
    * @param {THREE.Object3D|null} target 
    * @param {Object} [options]
    * @param {boolean} [options.binary=true] Binary STL is standard for Cura/Prusa 3D printing
-   * @param {string} [options.filename='model.stl']
+   * @param {'m'|'mm'} [options.unit='m'] Raw exchange uses metres. The print sheet selects mm.
+   * @param {string} [options.filename='blender_print.stl']
    * @param {boolean} [options.download=true]
    * @returns {ArrayBuffer|string}
    */
   exportSTL(target = null, options = {}) {
     assertExportActive(options);
-    const {
-      binary = true,
-      filename = 'blender_print.stl',
-      download = true
-    } = options;
+    return this.finishSTL(this.prepareSTL(target,options),options);
+  }
 
-    return this._withExportableScene(target || this.sceneManager?.rootContainer || this.scene, 'stl', (exportRoot) => {
-    const meshes = this._collectMeshes(exportHierarchy(exportRoot,target,options,'stl'),options);
-    if (meshes.length === 0) {
-      const msg = 'No printable 3D meshes found to export as STL.';
-      console.warn('[StudioExporter]', msg);
-      return binary ? new ArrayBuffer(0) : '';
-    }
-
-    // Pre-calculate total triangle count across all meshes
-    let totalTriangles = 0;
-    for (const mesh of meshes) {
-      const geom = mesh.geometry;
-      if (!geom || !geom.getAttribute('position')) continue;
-      if (geom.getIndex()) {
-        totalTriangles += geom.getIndex().count / 3;
-      } else {
-        totalTriangles += geom.getAttribute('position').count / 3;
-      }
-    }
-
-    totalTriangles = Math.floor(totalTriangles);
-
-    if (binary) {
-      // Binary STL format:
-      // 80 bytes: Header
-      // 4 bytes: uint32 triangle count
-      // 50 bytes per triangle:
-      //   - normal: 3x float32 (12 bytes)
-      //   - v1: 3x float32 (12 bytes)
-      //   - v2: 3x float32 (12 bytes)
-      //   - v3: 3x float32 (12 bytes)
-      //   - attribute byte count: uint16 (2 bytes) = 0
-      const bufferSize = 84 + totalTriangles * 50;
-      const buffer = new ArrayBuffer(bufferSize);
-      const dataView = new DataView(buffer);
-
-      // Write 80-byte header string
-      const headerStr = 'Binary STL export from Web Blender Studio for 3D Printing';
-      for (let i = 0; i < 80; i++) {
-        if (i < headerStr.length) {
-          dataView.setUint8(i, headerStr.charCodeAt(i));
-        } else {
-          dataView.setUint8(i, 0);
-        }
-      }
-
-      // Write triangle count at byte 80
-      dataView.setUint32(80, totalTriangles, true);
-
-      let offset = 84;
-      const vA = new THREE.Vector3();
-      const vB = new THREE.Vector3();
-      const vC = new THREE.Vector3();
-      const edge1 = new THREE.Vector3();
-      const edge2 = new THREE.Vector3();
-      const normal = new THREE.Vector3();
-
-      for (const mesh of meshes) {
-        const geom = faceGeometry(mesh);
-        if (!geom) continue;
-        const posAttr = geom.getAttribute('position');
-        const indexAttr = geom.getIndex();
-        if (!posAttr) continue;
-
-        mesh.updateMatrixWorld(true);
-
-        const writeTriangle = (idxA, idxB, idxC) => {
-          vA.fromBufferAttribute(posAttr, idxA).applyMatrix4(mesh.matrixWorld);
-          vB.fromBufferAttribute(posAttr, idxB).applyMatrix4(mesh.matrixWorld);
-          vC.fromBufferAttribute(posAttr, idxC).applyMatrix4(mesh.matrixWorld);
-
-          // Calculate facet normal
-          edge1.subVectors(vB, vA);
-          edge2.subVectors(vC, vA);
-          normal.crossVectors(edge1, edge2).normalize();
-
-          // Write normal
-          dataView.setFloat32(offset, normal.x, true); offset += 4;
-          dataView.setFloat32(offset, normal.y, true); offset += 4;
-          dataView.setFloat32(offset, normal.z, true); offset += 4;
-
-          // Write vertices vA, vB, vC
-          dataView.setFloat32(offset, vA.x, true); offset += 4;
-          dataView.setFloat32(offset, vA.y, true); offset += 4;
-          dataView.setFloat32(offset, vA.z, true); offset += 4;
-
-          dataView.setFloat32(offset, vB.x, true); offset += 4;
-          dataView.setFloat32(offset, vB.y, true); offset += 4;
-          dataView.setFloat32(offset, vB.z, true); offset += 4;
-
-          dataView.setFloat32(offset, vC.x, true); offset += 4;
-          dataView.setFloat32(offset, vC.y, true); offset += 4;
-          dataView.setFloat32(offset, vC.z, true); offset += 4;
-
-          // Attribute byte count = 0
-          dataView.setUint16(offset, 0, true); offset += 2;
-        };
-
-        if (indexAttr) {
-          for (let i = 0; i < indexAttr.count; i += 3) {
-            writeTriangle(indexAttr.getX(i), indexAttr.getX(i + 1), indexAttr.getX(i + 2));
-          }
-        } else {
-          for (let i = 0; i < posAttr.count; i += 3) {
-            writeTriangle(i, i + 1, i + 2);
-          }
-        }
-      }
-
-      if (download) {
-        this.triggerDownload(new Blob([buffer], { type: 'application/octet-stream' }), filename);
-      }
-      return buffer;
-    } else {
-      // ASCII STL format
-      let output = `solid BlenderStudioModel\n`;
-      const vA = new THREE.Vector3();
-      const vB = new THREE.Vector3();
-      const vC = new THREE.Vector3();
-      const edge1 = new THREE.Vector3();
-      const edge2 = new THREE.Vector3();
-      const normal = new THREE.Vector3();
-
-      for (const mesh of meshes) {
-        const geom = faceGeometry(mesh);
-        if (!geom) continue;
-        const posAttr = geom.getAttribute('position');
-        const indexAttr = geom.getIndex();
-        if (!posAttr) continue;
-
-        mesh.updateMatrixWorld(true);
-
-        const writeFacet = (idxA, idxB, idxC) => {
-          vA.fromBufferAttribute(posAttr, idxA).applyMatrix4(mesh.matrixWorld);
-          vB.fromBufferAttribute(posAttr, idxB).applyMatrix4(mesh.matrixWorld);
-          vC.fromBufferAttribute(posAttr, idxC).applyMatrix4(mesh.matrixWorld);
-
-          edge1.subVectors(vB, vA);
-          edge2.subVectors(vC, vA);
-          normal.crossVectors(edge1, edge2).normalize();
-
-          output += `  facet normal ${normal.x.toExponential(6)} ${normal.y.toExponential(6)} ${normal.z.toExponential(6)}\n`;
-          output += `    outer loop\n`;
-          output += `      vertex ${vA.x.toExponential(6)} ${vA.y.toExponential(6)} ${vA.z.toExponential(6)}\n`;
-          output += `      vertex ${vB.x.toExponential(6)} ${vB.y.toExponential(6)} ${vB.z.toExponential(6)}\n`;
-          output += `      vertex ${vC.x.toExponential(6)} ${vC.y.toExponential(6)} ${vC.z.toExponential(6)}\n`;
-          output += `    endloop\n`;
-          output += `  endfacet\n`;
-        };
-
-        if (indexAttr) {
-          for (let i = 0; i < indexAttr.count; i += 3) {
-            writeFacet(indexAttr.getX(i), indexAttr.getX(i + 1), indexAttr.getX(i + 2));
-          }
-        } else {
-          for (let i = 0; i < posAttr.count; i += 3) {
-            writeFacet(i, i + 1, i + 2);
-          }
-        }
-      }
-
-      output += `endsolid BlenderStudioModel\n`;
-
-      if (download) {
-        this.triggerDownload(new Blob([output], { type: 'text/plain;charset=utf-8' }), filename);
-      }
-      return output;
-    }
+  prepareSTL(target = null, options = {}) {
+    const root = target || this.sceneManager?.rootContainer || this.scene;
+    return this._withExportableScene(root, 'stl', () => {
+      const placed = exportHierarchy(root,target,options,'stl');
+      return captureStl(this._collectMeshes(placed,options));
     });
+  }
+
+  finishSTL(plan, options = {}) {
+    assertExportActive(options);
+    const file = encodeStl(plan,options);
+    if (options.download !== false && (file.byteLength || file.length)) {
+      const type = typeof file === 'string' ? 'text/plain;charset=utf-8' : 'application/octet-stream';
+      this.triggerDownload(new Blob([file], {type}), options.filename || 'blender_print.stl');
+    }
+    return file;
   }
 
   // =========================================================================
@@ -2110,6 +1957,7 @@ export class StudioExporter {
     try {
       const exporter = new GLTFExporter();
       exporter.register?.(samplerHints);
+      exporter.register?.(lightNames);
       exporter.register?.(exportVariants);
       const result = await runExportStage(options, () => this._parseGLTF(exporter, target, options));
       assertExportActive(options);
@@ -2247,7 +2095,7 @@ export class StudioExporter {
       }
     }
 
-    const knownClips = new Set(clips);
+    const library = new Map();
     const exportNodeNames = new Set();
     const exportNodePaths = new Set();
     const collectNodePaths = (node, slashPrefix, dotPrefix) => {
@@ -2264,13 +2112,7 @@ export class StudioExporter {
       if (curSlash) exportNodePaths.add(curSlash);
       if (curDot) exportNodePaths.add(curDot);
       if (curSanSlash) exportNodePaths.add(curSanSlash);
-      if (node.animations && node.animations.length > 0) {
-        node.animations.forEach((clip) => {
-          if (!clip || knownClips.has(clip) || !clip.tracks || clip.tracks.length === 0) return;
-          knownClips.add(clip);
-          clips.push(clip);
-        });
-      }
+      collectBoundClips(node, library);
       const children = node.children || [];
       for (let i = 0; i < children.length; i++) {
         collectNodePaths(children[i], curSlash, curDot);
@@ -2278,6 +2120,7 @@ export class StudioExporter {
     };
     collectNodePaths(exportTarget, '', '');
 
+    clips = [...new Set([...clips,...library.keys()])].map(clip => library.get(clip) || clip);
     const vrmRoots = collectVRMRoots(exportTarget);
     if (vrmRoots.length > 0 && clips.length > 0) {
       clips = clips.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
@@ -3242,6 +3085,7 @@ export class StudioExporter {
       group = await withLocalAssets(options.vfs,options.primary,manager =>
         new FBXLoader(manager).parse(payload.data,''));
     }
+    group = fbxInMetres(group, message => this.showToast(message,'warn'));
     return this._integrateImportedObject(group,name,group.animations);
   }
 
@@ -4009,44 +3853,6 @@ export class StudioExporter {
     return new THREE.AnimationClip('WebBlenderAction', Math.max(maxTime, 0.033), tracks);
   }
 
-  /**
-   * GLTFLoader phải đổi tên node khi tên bị trùng (import lần 2, nhân bản):
-   * `mixamorigHips` → `mixamorigHips_001`. Track của clip vẫn mang tên cũ nên
-   * AnimationMixer không tìm thấy node → hoạt cảnh im lặng không chạy. Hàm này
-   * ánh xạ lại tên track, chỉ khi có **đúng một** node khớp tiền tố.
-   * @param {THREE.Object3D} root
-   * @param {THREE.AnimationClip} clip
-   * @returns {THREE.AnimationClip} clip gốc hoặc clip đã đổi tên track
-   */
-  _remapClipTrackNames(root, clip) {
-    if (!root || !clip || !Array.isArray(clip.tracks) || clip.tracks.length === 0) return clip;
-
-    const names = [];
-    root.traverse((node) => { if (node.name) names.push(node.name); });
-
-    let changed = false;
-    const tracks = clip.tracks.map((track) => {
-      let nodeName;
-      try {
-        ({ nodeName } = THREE.PropertyBinding.parseTrackName(track.name));
-      } catch (err) {
-        return track;
-      }
-      if (!nodeName || THREE.PropertyBinding.findNode(root, nodeName)) return track;
-
-      const matches = names.filter((name) => name.startsWith(`${nodeName}_`) && /^_\d+$/.test(name.slice(nodeName.length)));
-      if (matches.length !== 1) return track;
-
-      changed = true;
-      const renamed = track.clone();
-      renamed.name = `${matches[0]}${track.name.slice(nodeName.length)}`;
-      return renamed;
-    });
-
-    if (!changed) return clip;
-    return new THREE.AnimationClip(clip.name, clip.duration, tracks, clip.blendMode);
-  }
-
   _isDescendantOf(child, parent) {
     let cur = child.parent;
     while (cur) {
@@ -4063,6 +3869,7 @@ export class StudioExporter {
 
   _prepareImportedObject(loadedObject, name, animations) {
     const sm = this.sceneManager;
+    const usableAnimations = bindClipTargets(loadedObject, animations, {legacy:true});
 
     if (!loadedObject.name || loadedObject.name === 'Scene' || loadedObject.name === '') {
       loadedObject.name = sm ? sm.generateUniqueName(name.replace(/\.[^/.]+$/, '')) : name;
@@ -4090,8 +3897,6 @@ export class StudioExporter {
       }
     });
 
-    // GLTFLoader can suffix duplicate bone names: remap tracks before publishing.
-    const usableAnimations = animations?.map(clip => this._remapClipTrackNames(loadedObject, clip)) || [];
     if (usableAnimations.length) loadedObject.animations = usableAnimations;
     return { root: loadedObject, hasImportedTextureOrColor, usableAnimations };
   }

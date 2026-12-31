@@ -10,6 +10,7 @@
 
 import * as THREE from 'three';
 import { uvAtlas, uvPaintSlot, atlasMetric, tangentMaterials } from '../core/geometry/uv-atlas.js';
+import { uvPins, movePins } from '../core/geometry/uv-pins.js';
 import { refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { getLang } from '../core/i18n.js';
 import { requestDecision } from './decision.js';
@@ -196,10 +197,13 @@ export class UVEditorUI {
     }
   }
 
-  _pushUVCommand(mesh, oldGeom, description = 'Edit UVs', frameUpdated = false) {
+  _pushUVCommand(mesh, oldGeom, description = 'Edit UVs', frameUpdated = false, saveUndo = true) {
     if (!mesh || !this.sceneManager) return false;
     try {
-      if (!frameUpdated) refreshUvTangents(mesh.geometry, 'uv', tangentMaterials(mesh));
+      if (!frameUpdated) {
+        movePins(oldGeom,mesh.geometry);
+        refreshUvTangents(mesh.geometry, 'uv', tangentMaterials(mesh), oldGeom);
+      }
     } catch (error) {
       mesh.geometry.dispose();
       mesh.geometry = oldGeom;
@@ -210,6 +214,10 @@ export class UVEditorUI {
       return false;
     }
     this._syncEditModeTopology(mesh, true);
+    if (!saveUndo) {
+      oldGeom.dispose();
+      return true;
+    }
     const newGeom = cloneGeometrySnapshot(mesh.geometry);
     const byteSize = (oldGeom?.attributes?.position?.array?.byteLength || 0) * 3;
     const cmd = new MeshEditCommand(mesh, oldGeom, newGeom, description, (m) => {
@@ -775,19 +783,6 @@ export class UVEditorUI {
     return true;
   }
 
-  _getPinnedMap(geometry) {
-    const obj = geometry?.userData?._uvPinned;
-    const map = new Map();
-    if (obj && typeof obj === 'object') {
-      for (const [k, coords] of Object.entries(obj)) {
-        if (Array.isArray(coords) && coords.length >= 2) {
-          map.set(k, [Number(coords[0]) || 0, Number(coords[1]) || 0]);
-        }
-      }
-    }
-    return map;
-  }
-
   pinSelected(unpin = false) {
     const mesh = this._getActiveMesh();
     const geom = mesh?.geometry;
@@ -800,9 +795,8 @@ export class UVEditorUI {
       : new Set();
     if (targetVerts.size === 0) return false;
 
-    geom.userData = geom.userData || {};
-    geom.userData._uvPinned = geom.userData._uvPinned || {};
-    const store = geom.userData._uvPinned;
+    const before = geom.userData._uvPinned;
+    const store = { ...before };
 
     // Detect spatial keys split across a UV seam (multiple distinct UV coordinates at same 3D pos)
     const spatialUvCounts = new Map();
@@ -836,34 +830,27 @@ export class UVEditorUI {
         }
       }
     }
-    this.render();
+    const same = Object.keys(before || {}).length === Object.keys(store).length &&
+      Object.entries(store).every(([k,v]) => before?.[k]?.[0] === v[0] && before?.[k]?.[1] === v[1]);
+    if (same) return false;
+    const apply = pins => {
+      const data = { ...mesh.geometry.userData };
+      if (pins) data._uvPinned = pins;
+      else delete data._uvPinned;
+      mesh.geometry.userData = data;
+      this.render();
+    };
+    const after = Object.keys(store).length ? store : undefined;
+    const command = {
+      description: unpin ? 'Unpin UV' : 'Pin UV',
+      bytes: (Object.keys(before || {}).length + Object.keys(store).length) * 96,
+      execute: () => apply(after), undo: () => apply(before),
+    };
+    // The editor records an applied edit. execute() is replayed on Redo.
+    command.execute();
+    try { this.sceneManager.executeCommand(command); }
+    catch (error) { command.undo(); throw error; }
     return true;
-  }
-
-  _updatePinnedPositionsFromUVs(mesh, vertSet) {
-    const geom = mesh?.geometry;
-    const pos = geom?.attributes?.position;
-    const uv = geom?.attributes?.uv;
-    const store = geom?.userData?._uvPinned;
-    if (!pos || !uv || !store) return;
-
-    const prevMap = this._modalState?.startUVMap;
-    for (const vi of vertSet) {
-      const key = pointSpatialKey(pos.getX(vi), pos.getY(vi), pos.getZ(vi));
-      const nu = uv.getX(vi);
-      const nv = uv.getY(vi);
-      if (store[key]) {
-        store[key] = [nu, nv];
-      }
-      const prev = prevMap?.get(vi);
-      if (prev) {
-        const oldTag = `${key}@${Math.round(prev[0] * 1000)}_${Math.round(prev[1] * 1000)}`;
-        if (store[oldTag]) {
-          delete store[oldTag];
-          store[`${key}@${Math.round(nu * 1000)}_${Math.round(nv * 1000)}`] = [nu, nv];
-        }
-      }
-    }
   }
 
   // =========================================================================
@@ -888,18 +875,15 @@ export class UVEditorUI {
     const uvAttr = this._ensureWritableUV(mesh);
     if (!uvAttr) return false;
     this._backupInitialUVs(mesh);
-    const oldGeom = saveUndo ? cloneGeometrySnapshot(mesh.geometry) : null;
+    const oldGeom = cloneGeometrySnapshot(mesh.geometry);
 
     const indices = this._getTargetUVIndicesForTransform(uvAttr);
     for (const i of indices) {
       uvAttr.setXY(i, uvAttr.getX(i) + du, uvAttr.getY(i) + dv);
     }
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(mesh, indices);
 
-    if (saveUndo) {
-      if (!this._pushUVCommand(mesh, oldGeom, 'Move UV')) return false;
-    } else this._syncEditModeTopology(mesh, false);
+    if (!this._pushUVCommand(mesh, oldGeom, 'Move UV', false, saveUndo)) return false;
     this.render();
     this.sceneManager?.requestRender?.();
     return true;
@@ -910,7 +894,7 @@ export class UVEditorUI {
     const uvAttr = this._ensureWritableUV(mesh);
     if (!uvAttr) return false;
     this._backupInitialUVs(mesh);
-    const oldGeom = saveUndo ? cloneGeometrySnapshot(mesh.geometry) : null;
+    const oldGeom = cloneGeometrySnapshot(mesh.geometry);
 
     const indices = this._getTargetUVIndicesForTransform(uvAttr);
     if (indices.length === 0) return false;
@@ -926,11 +910,8 @@ export class UVEditorUI {
       uvAttr.setXY(i, cx + (uvAttr.getX(i) - cx) * factor, cy + (uvAttr.getY(i) - cy) * factor);
     }
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(mesh, indices);
 
-    if (saveUndo) {
-      if (!this._pushUVCommand(mesh, oldGeom, 'Scale UV')) return false;
-    } else this._syncEditModeTopology(mesh, false);
+    if (!this._pushUVCommand(mesh, oldGeom, 'Scale UV', false, saveUndo)) return false;
     this.render();
     this.sceneManager?.requestRender?.();
     return true;
@@ -941,7 +922,7 @@ export class UVEditorUI {
     const uvAttr = this._ensureWritableUV(mesh);
     if (!uvAttr) return false;
     this._backupInitialUVs(mesh);
-    const oldGeom = saveUndo ? cloneGeometrySnapshot(mesh.geometry) : null;
+    const oldGeom = cloneGeometrySnapshot(mesh.geometry);
 
     const indices = this._getTargetUVIndicesForTransform(uvAttr);
     if (indices.length === 0) return false;
@@ -962,11 +943,8 @@ export class UVEditorUI {
       uvAttr.setXY(i, cx + dx * cos - dy * sin / aspect, cy + dx * sin * aspect + dy * cos);
     }
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(mesh, indices);
 
-    if (saveUndo) {
-      if (!this._pushUVCommand(mesh, oldGeom, 'Rotate UV')) return false;
-    } else this._syncEditModeTopology(mesh, false);
+    if (!this._pushUVCommand(mesh, oldGeom, 'Rotate UV', false, saveUndo)) return false;
     this.render();
     this.sceneManager?.requestRender?.();
     return true;
@@ -991,7 +969,6 @@ export class UVEditorUI {
       uvAttr.setX(i, mid * 2 - uvAttr.getX(i));
     }
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(mesh, indices);
     if (!this._pushUVCommand(mesh, oldGeom, 'Flip U')) return false;
     this.render();
     return true;
@@ -1016,7 +993,6 @@ export class UVEditorUI {
       uvAttr.setY(i, mid * 2 - uvAttr.getY(i));
     }
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(mesh, indices);
     if (!this._pushUVCommand(mesh, oldGeom, 'Flip V')) return false;
     this.render();
     return true;
@@ -1052,7 +1028,6 @@ export class UVEditorUI {
       uvAttr.setXY(i, offU + (uvAttr.getX(i) - minU) * scale, offV + (uvAttr.getY(i) - minV) * scale);
     }
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(mesh, indices);
     if (!this._pushUVCommand(mesh, oldGeom, 'Fit UV to 0-1')) return false;
     this.render();
     return true;
@@ -1063,7 +1038,7 @@ export class UVEditorUI {
     const uvAttr = this._ensureWritableUV(mesh);
     if (!uvAttr) return false;
     this._backupInitialUVs(mesh);
-    const oldGeom = saveUndo ? cloneGeometrySnapshot(mesh.geometry) : null;
+    const oldGeom = cloneGeometrySnapshot(mesh.geometry);
 
     let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
     for (let i = 0; i < uvAttr.count; i++) {
@@ -1087,9 +1062,7 @@ export class UVEditorUI {
       uvAttr.setXY(i, rx + nu * rw, ry + nv * rh);
     }
     uvAttr.needsUpdate = true;
-    if (saveUndo) {
-      if (!this._pushUVCommand(mesh, oldGeom, 'Map UV to Rect')) return false;
-    } else this._syncEditModeTopology(mesh, false);
+    if (!this._pushUVCommand(mesh, oldGeom, 'Map UV to Rect', false, saveUndo)) return false;
     this.render();
     return true;
   }
@@ -1107,10 +1080,14 @@ export class UVEditorUI {
       : Number(document.getElementById('uv-pack-margin')?.value ?? 0.02);
     const { aspect } = uvAtlas(mesh, this.texSlotSelect?.value);
     const rotate = document.getElementById('uv-pack-rotate')?.checked ?? true;
-    const ok = packUVIslandsInPlace(mesh.geometry, { margin: m, rotate, averageScale: true, aspect, material: tangentMaterials(mesh) });
+    const pinnedMap = uvPins(mesh.geometry);
+    const ok = packUVIslandsInPlace(mesh.geometry, { margin:m, rotate, averageScale:true, aspect, pinnedMap, material:tangentMaterials(mesh) });
     if (!ok) {
       oldGeom.dispose();
-      toast(getLang() === 'vi' ? 'Đã hủy xếp UV. Kiểm tra khoảng cách, pháp tuyến và tiếp tuyến của lưới.' :
+      if (pinnedMap.size) toast(getLang() === 'vi'
+        ? 'Không thể xếp trong một ô mà vẫn giữ ghim. Kiểm tra vị trí ghim, phần chồng và khoảng cách.'
+        : 'Cannot fit the pinned UV layout in one tile. Check pins, overlaps and margin.', 'warn');
+      else toast(getLang() === 'vi' ? 'Đã hủy xếp UV. Kiểm tra khoảng cách, pháp tuyến và tiếp tuyến của lưới.' :
         'UV pack cancelled. Check the margin, mesh normals and tangents.', 'warn');
       return false;
     }
@@ -1243,7 +1220,7 @@ export class UVEditorUI {
     const em = this._getEditMode();
     if (em?.isActive && em.targetMesh === mesh && ['lscm', 'smart', 'cube', 'cylinder', 'sphere', 'pack', 'average', 'reset'].includes(mode)) {
       const ok = em.unwrap(mode, {
-        pinnedMap: this._getPinnedMap(mesh.geometry),
+        pinnedMap: uvPins(mesh.geometry),
         margin: Number(document.getElementById('uv-pack-margin')?.value ?? 0.02),
         ...options
       });
@@ -1260,7 +1237,7 @@ export class UVEditorUI {
     const oldGeom = cloneGeometrySnapshot(geom);
 
     const seamKeys = normalizeSeamSet(geom.userData?._uvSeams);
-    const pinnedMap = this._getPinnedMap(geom);
+    const pinnedMap = uvPins(geom);
     const margin = Number(options.margin ?? document.getElementById('uv-pack-margin')?.value ?? 0.02);
 
     const project = ['lscm','smart','cube','cylinder','sphere','reset','average'].includes(mode);
@@ -1475,7 +1452,6 @@ export class UVEditorUI {
     }
 
     uvAttr.needsUpdate = true;
-    this._updatePinnedPositionsFromUVs(st.mesh, st.targetSet);
     st.lastHUD = hudText;
     this._updateModalHUD();
     this.render();
@@ -1486,7 +1462,6 @@ export class UVEditorUI {
     const st = this._modalState;
     if (!st) return false;
     this._modalState = null;
-    this._updatePinnedPositionsFromUVs(st.mesh, st.targetSet);
     if (!this._pushUVCommand(st.mesh, st.preGeom, `UV ${st.mode}`)) {
       this._updateModalHUD();
       return false;
@@ -1509,7 +1484,6 @@ export class UVEditorUI {
         uvAttr.setXY(vi, u0, v0);
       }
       uvAttr.needsUpdate = true;
-      this._updatePinnedPositionsFromUVs(st.mesh, st.targetSet);
       this._syncEditModeTopology(st.mesh, false);
     }
     this._updateModalHUD();

@@ -13,7 +13,7 @@ export const ERROR_CODES = Object.freeze([
   'E_PERMISSION', 'E_NOT_FOUND', 'E_INVALID_ARG', 'E_DISABLED', 'E_TIMEOUT',
   'E_EXPORT', 'E_BUSY', 'E_CANCELLED', 'E_DISCONNECTED', 'E_IDEMPOTENCY_CONFLICT',
   'E_CORS', 'E_TOO_LARGE', 'E_UNSUPPORTED', 'E_NEEDS_CONFIRM', 'E_TX_CONFLICT', 'E_HISTORY_DRIFT',
-  'E_CONFLICT', 'E_CLOUD',
+  'E_CONFLICT', 'E_CLOUD', 'E_DEPENDENCY',
   'E_VIDEO_OP', 'E_LOOKDEV_OP', 'E_DIAG_OP', 'E_LOD_OP', 'E_COLLECTION_OP',
   'E_CAD_OP', 'E_MODIFIER_OP', 'E_SHADER_OP', 'E_BAKE_OP',
   'E_TIMELINE_OP', 'E_RIG_OP', 'E_PHYSICS_OP'
@@ -30,6 +30,11 @@ export class AgentError extends Error {
       this.outcomeUnknown = true;
     }
   }
+}
+
+export function dependencyError(name) {
+  return new AgentError('E_DEPENDENCY', 'Could not load the built-in ' + name + '.',
+    'Retry the operation. If loading still fails, save the project and reload Studio.');
 }
 
 export const ok = (data) => ({ ok: true, data: data === undefined ? null : data });

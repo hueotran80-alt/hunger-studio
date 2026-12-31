@@ -91,17 +91,17 @@ dialog.studio-sheet[open] { display: flex; flex-direction: column; }
 .hunger-ctx-pin-popup { position:fixed; padding:4px; z-index:calc(var(--z-modal) + 1); }
 .hunger-ctx-pin-btn { display:flex; align-items:center; gap:6px; }
 #studio-decision { width:min(420px,92vw); }
-#print-3mf { width:min(560px,94vw); }
+.studio-sheet.print-sheet { width:min(560px,94vw); }
 /* The shared notice host moves inside native modals. Keep their actions clear. */
-#studio-decision .studio-notices, #print-3mf .studio-notices { display:none; }
-#print-3mf canvas { width:100%; height:auto; background:#191d23; flex-shrink:0; }
-#print-3mf .print-controls { display:flex; flex-wrap:wrap; gap:10px; padding:16px 20px 4px; }
-#print-3mf label { flex:1 0 140px; min-width:0; color:var(--text-secondary); font-size:12px; }
-#print-3mf select { display:block; width:100%; height:30px; margin-top:5px; background:var(--surface-2); border:1px solid var(--border-strong); border-radius:4px; color:var(--text-primary); }
-#print-3mf output { font-variant-numeric:tabular-nums; font-weight:600; }
-#print-3mf .warning { color:#f59c73; }
-#print-3mf small { padding:0 20px 16px; }
-#print-3mf button:disabled { opacity:.55; cursor:default; }
+#studio-decision .studio-notices, .studio-sheet.print-sheet .studio-notices { display:none; }
+.studio-sheet.print-sheet canvas { width:100%; height:auto; background:#191d23; flex-shrink:0; }
+.studio-sheet.print-sheet .print-controls { display:flex; flex-wrap:wrap; gap:10px; padding:16px 20px 4px; }
+.studio-sheet.print-sheet label { flex:1 0 140px; min-width:0; color:var(--text-secondary); font-size:12px; }
+.studio-sheet.print-sheet select { display:block; width:100%; height:30px; margin-top:5px; background:var(--surface-2); border:1px solid var(--border-strong); border-radius:4px; color:var(--text-primary); }
+.studio-sheet.print-sheet output { font-variant-numeric:tabular-nums; font-weight:600; }
+.studio-sheet.print-sheet .warning { color:#f59c73; }
+.studio-sheet.print-sheet small { padding:0 20px 16px; }
+.studio-sheet.print-sheet button:disabled { opacity:.55; cursor:default; }
 #studio-decision h2 { padding:20px; white-space:pre-line; overflow-wrap:anywhere; }
 #studio-decision input { margin:0 20px 18px; width:calc(100% - 40px); }
 #wbs-info-dialog-backdrop { display:grid; place-items:center; }

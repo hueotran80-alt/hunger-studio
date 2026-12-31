@@ -127,6 +127,7 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_glb_animation.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_asset_roundtrip.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_exchange.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_gltf_variants.mjs || status=1
 else
   echo "FAIL: node not found"
@@ -370,6 +371,7 @@ echo "== 34/68  Blender-Standard UV Pipeline (Seams, LSCM, Smart Project, Projec
 if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_uv_unwrap.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_uv_chart_integrity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_surface.mjs || status=1
 else
   echo "FAIL: node not found"
   status=1

@@ -624,14 +624,25 @@ export class EmbedViewer {
     return true;
   }
 
+  _setView(position, target) {
+    const { camera, controls } = this;
+    // Consume residual pan and orbit before setting an absolute view.
+    // update(0) also avoids an extra autorotation step outside the frame loop.
+    if (controls.enableDamping) {
+      controls.enableDamping = false;
+      try { controls.update(0); } finally { controls.enableDamping = true; }
+    }
+    camera.position.copy(position);
+    controls.target.copy(target);
+    camera.lookAt(target);
+    camera.updateProjectionMatrix();
+    controls.update(0);
+    this._needsFrame = true;
+  }
+
   resetView() {
     if (!this._homePosition || !this._homeTarget) return;
-    this._needsFrame = true;
-    this.camera.position.copy(this._homePosition);
-    this.controls.target.copy(this._homeTarget);
-    this.camera.lookAt(this._homeTarget);
-    this.camera.updateProjectionMatrix();
-    this.controls.update();
+    this._setView(this._homePosition, this._homeTarget);
     this._userMoved = false;
     this._emit('viewreset', {});
   }
@@ -662,15 +673,9 @@ export class EmbedViewer {
     else if (action === 'setclip') this.setClip(String(data.clip || ''));
     else if (action === 'setcamera' && this.camera && this.controls) {
       this._userMoved = true;
-      if (Array.isArray(data.position) && data.position.length >= 3 && data.position.every(Number.isFinite)) {
-        this.camera.position.set(data.position[0], data.position[1], data.position[2]);
-      }
-      if (Array.isArray(data.target) && data.target.length >= 3 && data.target.every(Number.isFinite)) {
-        this.controls.target.set(data.target[0], data.target[1], data.target[2]);
-      }
-      this.camera.lookAt(this.controls.target);
-      this.camera.updateProjectionMatrix();
-      this.controls.update();
+      const vector = (value, current) => Array.isArray(value) && value.length >= 3 && value.every(Number.isFinite)
+        ? new THREE.Vector3().fromArray(value) : current.clone();
+      this._setView(vector(data.position, this.camera.position), vector(data.target, this.controls.target));
     } else if (action === 'reset') this.resetView();
     else if (action === 'state') { /* reply below */ }
     else handled = false;

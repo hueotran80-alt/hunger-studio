@@ -371,6 +371,28 @@ test('invalid linear data fails before scene replacement, old numeric material f
   assert.equal(p.sm.rootContainer.getObjectByName('A').material.color.getHex(), def.color);
 });
 
+test('nested and hemisphere light RGB survives WBS without losing linear precision', async () => {
+  const p = project(), g = new THREE.Group(), a = new THREE.PointLight(), b = new THREE.HemisphereLight();
+  a.color.setRGB(.8, .9, 1);
+  b.color.setRGB(1, .7, .4);
+  b.groundColor.setRGB(.00013, 1.38, .6042);
+  g.add(a,b);
+  p.sm.addObject(g, null, true, false);
+  const q = project();
+  await q.exporter.importProjectPackage((await p.exporter.exportProjectPackage({ download:false })).bytes);
+  const node = x => q.sm.rootContainer.getObjectByProperty('uuid',x.uuid);
+  for (const src of [a,b]) assert.deepEqual(node(src).color,src.color);
+  assert.deepEqual(node(b).groundColor,b.groundColor);
+  const raw = p.exporter.exportProjectData(), live = node(a);
+  const def = raw.sceneGraph.object.children[0].children[0];
+  def.studioLinearColors = {color:[1,2,null]};
+  await assert.rejects(q.exporter.importProjectJSON(JSON.stringify(raw)), /linear light color/);
+  assert.equal(node(a),live);
+  delete def.studioLinearColors;
+  await q.exporter.importProjectJSON(JSON.stringify(raw));
+  assert.equal(node(a).color.getHex(),a.color.getHex());
+});
+
 function animation(value, path = '.position') {
   return new THREE.AnimationClip('Same name', 2, [
     new THREE.VectorKeyframeTrack(path, [0,2], [0,0,0, value, 0,0]),

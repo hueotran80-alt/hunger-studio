@@ -13,6 +13,7 @@
 import * as THREE from 'three';
 import { isMeshKernelReady, solveLSCMIslandInWasm } from '../mesh-kernel-bridge.js';
 import { extractEdgeAdjacentUVIslands, makeChartsWritable } from './uv-charts.js';
+import { pointSpatialKey, uvPins, fixedCharts, packAroundPins, validPinnedTile } from './uv-pins.js';
 import { tangentMaterials } from './uv-atlas.js';
 import { remapVertexData, initUvTangents, refreshUvTangents } from './vertex-data.js';
 import {
@@ -28,18 +29,7 @@ export { initXatlas, isXatlasReady, unwrapGeometryXatlas as unwrapWithXatlas, un
 // tools load, independently of the Modifier panel and the xatlas solver.
 await initUvTangents().catch(error => console.warn('[UV] Tangent generator unavailable', error));
 
-const QUANT = 1e5;
-
-/**
- * Quantized spatial key for a 3D vertex coordinate.
- * Survives vertex splitting across UV seams and normal splits.
- */
-export function pointSpatialKey(x, y, z) {
-  const qx = Math.round(x * QUANT) || 0;
-  const qy = Math.round(y * QUANT) || 0;
-  const qz = Math.round(z * QUANT) || 0;
-  return `${qx},${qy},${qz}`;
-}
+export { pointSpatialKey } from './uv-pins.js';
 
 /**
  * Canonical sorted spatial key for a 3D edge segment (a <-> b).
@@ -345,10 +335,10 @@ function updateSolverTag(target, rebuilt) {
   else delete target.userData._lscmAccelBackend;
 }
 
-export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
+export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom, before) {
   if (!rebuiltGeom) return null;
   try {
-    refreshUvTangents(rebuiltGeom, 'uv', tangentMaterials(meshOrGeom));
+    refreshUvTangents(rebuiltGeom, 'uv', tangentMaterials(meshOrGeom), before);
   } catch (error) {
     if (rebuiltGeom !== (meshOrGeom?.geometry ?? meshOrGeom)) rebuiltGeom.dispose();
     throw error;
@@ -392,8 +382,10 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
 // normal-map channel. Rebuild the frame once, before publishing the edit.
 export function projectMeshUVs(mesh, method, options) {
   const { geometry } = mesh;
-  // Keep automatic charting available. unwrapMeshLSCM honors explicit
-  // solver requests, seams and pins before delegating to a ready xatlas.
+  if (method !== 'lscm' && uvPins(geometry).size) {
+    throw new Error('Use LSCM or unpin before replacing the UV layout.');
+  }
+  // A named editor command must not change when an unrelated tool warms xatlas.
   const opts = { ...options, deferTangents:true };
   let next;
   switch (method) {
@@ -409,9 +401,10 @@ export function projectMeshUVs(mesh, method, options) {
         return false;
       }
       break;
-    default: next = unwrapMeshLSCM(geometry, opts);
+    case 'lscm': next = unwrapMeshLSCM(geometry, { ...opts, solver:'lscm' }); break;
+    default: throw new Error('Unknown UV projection: ' + method);
   }
-  return !!applyUVGeometryUpdate(mesh, next);
+  return !!applyUVGeometryUpdate(mesh, next, method === 'average' ? geometry : null);
 }
 
 // ============================================================================
@@ -737,7 +730,15 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, {forceJ
       flatTris[t * 3 + 2] = tri[2];
     }
     const wasmSolved = solveLSCMIslandInWasm(localPos, flatTris, pinFlags, pinUvs, usedUserPins);
-    if (wasmSolved) return { ...wasmSolved, accelBackend: 'rust-wasm' };
+    if (wasmSolved) {
+      // The kernel operates on Float32. Carry the exact constraints through
+      // the inverse image transform before rounding the final stored UVs.
+      if (usedUserPins) for (const i of pinnedLocal.keys()) {
+        wasmSolved.u[i] = uOut[i];
+        wasmSolved.v[i] = vOut[i];
+      }
+      return { ...wasmSolved, accelBackend: 'rust-wasm' };
+    }
   }
 
   const dim = freeVertCount * 2;
@@ -1075,22 +1076,27 @@ function findOptimalIslandRotation(uvAttr, vertIndices, stepCount = 12) {
  * guaranteeing zero overlapping island bounding boxes.
  */
 export function packUVIslandsInPlace(geometry, options = {}) {
-  const margin = Math.max(0, Math.min(0.15, Number(options.margin ?? 0.02)));
+  const margin = Number(options.margin ?? 0.02);
   const aspect = Number(options.aspect ?? 1);
-  if (!Number.isFinite(margin) || !Number.isFinite(aspect) || aspect <= 0) return false;
+  if (!(margin >= 0 && margin < .5) || !Number.isFinite(aspect) || aspect <= 0) return false;
   const rotate = options.rotate !== false;
   const averageScale = options.averageScale !== false;
 
   const islands = extractUVIslandsFromGeometry(geometry, options.charts);
   if (islands.length === 0) return false;
+  const pins = options.pinnedMap ?? uvPins(geometry);
+  const fixed = pins.size ? fixedCharts(geometry, islands, pins) : new Set();
+  if (!fixed) return false;
+  const movable = islands.filter(chart => !fixed.has(chart));
+  if (!movable.length) return validPinnedTile(geometry);
   // Keep the loaded geometry untouched until every island fits. Different
   // charts may share vertex indices at corners. Give each its own scratch
   // coordinates before rotating in the image's pixel metric.
   const input = geometry.attributes.uv;
-  const count = islands.reduce((n,i) => n+i.verts.length,0);
+  const count = movable.reduce((n,i) => n+i.verts.length,0);
   const uvAttr = new THREE.BufferAttribute(new Float64Array(count*2), 2);
   let next = 0;
-  const charts = islands.map(island => ({
+  const charts = movable.map(island => ({
     ...island, destination: island.verts,
     verts: island.verts.map(v => {
       uvAttr.setXY(next, input.getX(v), input.getY(v));
@@ -1136,7 +1142,12 @@ export function packUVIslandsInPlace(geometry, options = {}) {
 
   const usable = 1 - margin * 2;
   const limitX = width*usable, limitY = height*usable;
+  const obstacles = Array.from(fixed, island => ({
+    x:(island.minU-margin)*width, right:(island.maxU-margin)*width,
+    y:(island.minV-margin)*height, top:(island.maxV-margin)*height,
+  })).sort((a,b) => a.x-b.x);
   const tryPackAtScale = (scale, gap) => {
+    if (obstacles.length) return packAroundPins(items, obstacles, scale, gap, limitX, limitY);
 
     let cursorX = 0;
     let cursorY = 0;
@@ -1203,15 +1214,16 @@ export function packUVIslandsInPlace(geometry, options = {}) {
   // A chart split replaces the other buffers, never edits them in place.
   const updateFrame = geometry.hasAttribute('tangent') && !options.deferTangents &&
     !geometry.hasAttribute('__uv0_stash');
-  const target = updateFrame ? new THREE.BufferGeometry() : geometry;
-  if (updateFrame) {
+  const staged = updateFrame || fixed.size > 0;
+  const target = staged ? new THREE.BufferGeometry() : geometry;
+  if (staged) {
     target.index = geometry.index;
     target.attributes = { ...geometry.attributes };
     target.morphAttributes = { ...geometry.morphAttributes };
     target.morphTargetsRelative = geometry.morphTargetsRelative;
   }
   let output = makeChartsWritable(target, islands);
-  if (updateFrame && output === input) {
+  if (staged && output === input) {
     output = input.clone();
     target.setAttribute('uv', output);
   }
@@ -1226,13 +1238,16 @@ export function packUVIslandsInPlace(geometry, options = {}) {
     }
   }
   output.needsUpdate = true;
+  if (fixed.size && (!validPinnedTile(target) || !fixedCharts(target,islands,pins))) return false;
   if (updateFrame) {
     try {
-      refreshUvTangents(target, 'uv', options.material);
+      refreshUvTangents(target, 'uv', options.material, options.charts ? null : geometry);
     } catch (error) {
       console.warn('[UV] Pack cancelled', error);
       return false;
     }
+  }
+  if (staged) {
     geometry.dispose();
     geometry.index = target.index;
     geometry.attributes = target.attributes;
@@ -1270,10 +1285,11 @@ function splitCharts(geometry, topo, cornerUVs, charts, {aspect = 1, vDown}) {
 
 function packNewCharts(geometry, charts, options) {
   if (!packUVIslandsInPlace(geometry, {
-    charts, margin:options.margin, aspect:options.aspect, rotate:options.rotate,
+    charts, pinnedMap:options.pinnedMap, margin:options.margin, aspect:options.aspect, rotate:options.rotate,
     averageScale:options.averageScale, deferTangents:options.deferTangents, material:options.material,
   })) {
     geometry.dispose();
+    if (options.pinnedMap?.size) throw new Error('Cannot fit the pinned UV layout in one tile. Check pins, overlaps and margin.');
     throw new Error('Cannot unwrap without valid UVs and tangents. Check normals and atlas margin.');
   }
 }
@@ -1284,8 +1300,8 @@ function packNewCharts(geometry, charts, options) {
  */
 export function unwrapMeshLSCM(geometry, options = {}) {
   const seamSet = normalizeSeamSet(options.seamKeys ?? geometry.userData?._uvSeams);
-  const pinnedMap = options.pinnedMap instanceof Map ? options.pinnedMap : null;
-  const hasExplicitPins = Boolean(pinnedMap && pinnedMap.size >= 2);
+  const pinnedMap = options.pinnedMap ?? uvPins(geometry);
+  const hasExplicitPins = pinnedMap.size > 0;
   if (
     isXatlasReady() && !options.forceJsSolver &&
     options.solver !== 'lscm' &&
@@ -1310,11 +1326,10 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     return emptyClone;
   }
 
-  const cornerUVs = new Float32Array(topo.triCount * 6);
+  const cornerUVs = hasExplicitPins ? new Float64Array(topo.triCount * 6) : new Float32Array(topo.triCount * 6);
   const existingUv = geometry.attributes?.uv || null;
 
   const charts = [];
-  let anyPinnedIsland = false;
   let wasmIslandCount = 0;
   let jsIslandCount = 0;
   let smartFallbackCount = 0;
@@ -1341,7 +1356,7 @@ export function unwrapMeshLSCM(geometry, options = {}) {
 
     // Count pins that actually belong to THIS island
     let islandPinMatches = 0;
-    if (pinnedMap && pinnedMap.size >= 2) {
+    if (hasExplicitPins) {
       for (let li = 0; li < islandMeta.localToGlobal.length; li++) {
         const k = topo.weldedVerts[islandMeta.localToGlobal[li]].key;
         const hint = cornerClusterHint?.get(li);
@@ -1351,11 +1366,20 @@ export function unwrapMeshLSCM(geometry, options = {}) {
       }
     }
 
-    if (islandMeta.hasBoundary || islandPinMatches >= 2) {
-      const { u, v, usedUserPins, accelBackend } = solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, options);
+    // One pin fixes a translation, not a scale and rotation. Keep this
+    // chart in its existing orientation rather than assigning two new anchors.
+    if (islandPinMatches === 1 && existingUv) {
+      for (const t of triList) for (let k=0; k<3; ++k) {
+        const i = topo.triRaw[t][k], v = existingUv.getY(i);
+        cornerUVs[t*6+2*k] = existingUv.getX(i) * (options.aspect ?? 1);
+        cornerUVs[t*6+2*k+1] = options.vDown ? 1-v : v;
+      }
+      charts.push({ tris:triList });
+      jsIslandCount++;
+    } else if (islandMeta.hasBoundary || islandPinMatches >= 2) {
+      const { u, v, accelBackend } = solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, options);
       if (accelBackend === 'rust-wasm') wasmIslandCount += 1;
       else jsIslandCount += 1;
-      if (usedUserPins) anyPinnedIsland = true;
       for (const t of triList) {
         const [l0, l1, l2] = islandMeta.triLocalByGlobal.get(t);
         cornerUVs[t * 6 + 0] = u[l0];
@@ -1374,9 +1398,8 @@ export function unwrapMeshLSCM(geometry, options = {}) {
   }
 
   const rebuilt = splitCharts(geometry, topo, cornerUVs, charts, options);
-  const respectPins = options.respectPins !== false;
-  if (options.pack !== false && !(anyPinnedIsland && respectPins && !options.forcePackPinned)) {
-    packNewCharts(rebuilt, charts, options);
+  if (options.pack !== false) {
+    packNewCharts(rebuilt, charts, { ...options, pinnedMap });
   } else if (!options.deferTangents) {
     refreshUvTangents(rebuilt, 'uv', options.material);
   }

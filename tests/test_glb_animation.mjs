@@ -328,7 +328,7 @@ await test('Đổi tên track khi node bị trùng tên (_001) sau khi import', 
   const clip = new THREE.AnimationClip('Take', 1, [
     new THREE.QuaternionKeyframeTrack('Spine.quaternion', [0, 1], [0, 0, 0, 1, 0.2, 0, 0, 0.98]),
   ]);
-  const remapped = exporter._remapClipTrackNames(sceneRoot, clip);
+  const remapped = exporter._prepareImportedObject(sceneRoot, 'rig', [clip]).usableAnimations[0];
   assert(remapped !== clip, 'không trả clip mới dù tên track đã lệch');
   assert(remapped.tracks[0].name === 'Spine_001.quaternion', `tên track: ${remapped.tracks[0].name}`);
 
@@ -337,7 +337,7 @@ await test('Đổi tên track khi node bị trùng tên (_001) sau khi import', 
   const lone = new THREE.Bone();
   lone.name = 'Hips';
   clean.add(lone);
-  assert(exporter._remapClipTrackNames(clean, clip) === clip, 'clip bị đổi dù không cần');
+  assert(exporter._prepareImportedObject(clean, 'rig', [clip]).usableAnimations[0] === clip, 'clip bị đổi dù không cần');
 });
 
 await test('Xuất GLB khôi phục vật liệu PBR gốc sau MatCap và trả lại MatCap cho viewport', async () => {

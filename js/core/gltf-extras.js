@@ -17,7 +17,7 @@ const localFields = [
 // The viewport also caches live Object3Ds in light.userData. Dropping the
 // children alone still embeds their complete Three JSON in node extras.
 const lightFields = ['lightHelper', 'lightHelperSelected', 'influenceOverlay',
-  'showInfluence', '_shadowDesired', '_shadowSuppressedByBudget'];
+  'showInfluence', '_shadowDesired', '_shadowSuppressedByBudget', '_gltfLightName'];
 
 export function portableExtras(data, isLight = false) {
   const result = { ...data };
@@ -58,6 +58,15 @@ export function studioExtrasPlugin(parser) {
       for (const scene of scenes || []) {
         scene.userData._gltfDocument = true;
         scene.traverse(node => {
+          if (node.isLight) {
+            // The scene node and the emitter definition have independent
+            // labels. GLTFLoader assigns the node label to the live light.
+            const def = parser.json.nodes?.[parser.associations?.get(node)?.nodes];
+            const index = def?.extensions?.KHR_lights_punctual?.light;
+            const name = parser.json.extensions?.KHR_lights_punctual?.lights?.[index]?.name;
+            delete node.userData._gltfLightName;
+            if (typeof name === 'string' && name !== def?.name) node.userData._gltfLightName = name;
+          }
           if (node.isDirectionalLight || node.isSpotLight) {
             // A reused glTF light can be cloned with target detached from
             // its child. Only the generated aim lacks a glTF association.
