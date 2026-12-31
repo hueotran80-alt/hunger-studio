@@ -12,7 +12,11 @@ export function writeClipSelections(graph, timeline) {
   }
   function visit(def) {
     const transform = rest.get(def.uuid);
-    if (transform?.node.matrixAutoUpdate) {
+    if (transform?.fields.morphTargetInfluences && def.morphTargetInfluences) {
+      // Sparse values only restore the individual shapes driven by this clip.
+      Object.assign(def.morphTargetInfluences, transform.fields.morphTargetInfluences);
+    }
+    if (transform?.node.matrixAutoUpdate && (transform.fields.position || transform.fields.quaternion || transform.fields.scale)) {
       // ObjectLoader accepts either matrix or TRS. Decomposing a sampled
       // float quaternion matrix introduces scale drift at each reopen.
       delete def.matrix;

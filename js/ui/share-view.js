@@ -11,7 +11,7 @@ export const shareViewMethods = {
         <div class="ss-head">
           <div>
             <h2 id="ss-title" data-i18n="panel.share">Share &amp; Embed 3D Model</h2>
-            <p id="ss-sub" data-i18n="panel.shareInfo">Export the scene as .glb and generate a lightweight 3D viewer link.</p>
+            <p id="ss-sub" data-i18n="panel.shareInfo"></p>
           </div>
           <button id="ss-close" type="button" data-i18n-aria="panel.close" aria-label="Close">×</button>
         </div>

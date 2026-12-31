@@ -12,6 +12,10 @@ function patchGLTFExporter(dstAddons) {
   const file = path.join(dstAddons, 'exporters/GLTFExporter.js');
   let txt = fs.readFileSync(file, 'utf8');
 
+  // Ensure async material-variant writes finish before the buffer is sealed.
+  const meshHook = 'ext.writeMesh && ext.writeMesh( mesh, meshDef );';
+  txt = replaceExact(txt, 'GLTFExporter.awaitMeshPlugins', meshHook, 'return ' + meshHook);
+
   // Skip user-authored extras on display copies, retaining generated
   // renderer parameters, pivots and morph target names.
   const userData = 'serializeUserData( object, objectDef ) {';

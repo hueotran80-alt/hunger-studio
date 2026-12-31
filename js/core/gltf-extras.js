@@ -9,14 +9,27 @@ const localFields = [
   // These control ownership, persistence or editing in Studio. In particular
   // a re-imported Scene_Collection must never become a disposable helper.
   'isSystemObject', 'isSystemHelper', 'isHelper', 'isLightHelper', 'selectable', 'dataBlockIds',
-  'occtBrep', 'cadMeta', 'cadSource', 'cadSourceFormat', '_uvSeams', '_gltfDocument', '__proto__',
+  'occtBrep', 'cadMeta', 'cadSource', 'cadSourceFormat', '_uvSeams', '_gltfDocument', '_gltfLightAim', '__proto__',
   'agentId', 'collectionId', 'collectionRenderable', 'collectionHoldout',
-  '_baseEnvMapIntensity', '_lastGlobalEnvIntensity',
+  '_baseEnvMapIntensity', '_lastGlobalEnvIntensity', 'studioExplicitFlipY',
 ];
 
-export function portableExtras(data) {
+// The viewport also caches live Object3Ds in light.userData. Dropping the
+// children alone still embeds their complete Three JSON in node extras.
+const lightFields = ['lightHelper', 'lightHelperSelected', 'influenceOverlay',
+  'showInfluence', '_shadowDesired', '_shadowSuppressedByBudget'];
+
+export function portableExtras(data, isLight = false) {
   const result = { ...data };
   for (const name of localFields) delete result[name];
+  if (isLight) for (const name of lightFields) delete result[name];
+  // Older files may have leaked primitive-local indices into node extras.
+  // The missing document table cannot be reconstructed from those indices.
+  if (result.gltfExtensions?.KHR_materials_variants) {
+    const { KHR_materials_variants, ...others } = result.gltfExtensions;
+    if (Object.keys(others).length) result.gltfExtensions = others;
+    else delete result.gltfExtensions;
+  }
   // A GLB carries the evaluated instances, never a live scatter controller.
   // Stale flags from older exports would discard them during WBS restore.
   if (result.isScatterGroup) {
@@ -32,7 +45,9 @@ export function portableExtras(data) {
 // properties (including nested properties), extensions and VRM plugin state.
 export function studioExtrasPlugin(parser) {
   const clean = def => {
-    if (def.extras && typeof def.extras === 'object') def.extras = portableExtras(def.extras);
+    if (def.extras && typeof def.extras === 'object') {
+      def.extras = portableExtras(def.extras, !!def.extensions?.KHR_lights_punctual);
+    }
   };
   return {
     name: 'StudioExtras',
@@ -43,6 +58,15 @@ export function studioExtrasPlugin(parser) {
       for (const scene of scenes || []) {
         scene.userData._gltfDocument = true;
         scene.traverse(node => {
+          if (node.isDirectionalLight || node.isSpotLight) {
+            // A reused glTF light can be cloned with target detached from
+            // its child. Only the generated aim lacks a glTF association.
+            const aim = node.children.find(c => c.type === 'Object3D' && !parser.associations.has(c));
+            if (aim) {
+              node.target = aim;
+              aim.userData._gltfLightAim = true;
+            }
+          }
           // Three clones a material on primitives without tangents to
           // invert the normal scale. With no tangent-space map the clone
           // just breaks linked edits. Use the source index, never the name.

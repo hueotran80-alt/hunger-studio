@@ -9,6 +9,8 @@
 
 import * as THREE from 'three';
 import { inEditorBranch } from './export-scope.js';
+import { assertExportActive } from './export-lifecycle.js';
+import { capturePrintSource, refinePrintSolid } from './print-cad.js';
 import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 
 function fmt(n) {
@@ -100,10 +102,48 @@ export class ThreeMFExporter {
 
   async parse(target, options = {}) {
     await this.init();
-    return this.encode(this.prepare(target, options), options);
+    return this.encode(await this.prepare(target, options), options);
   }
 
-  prepare(target, options = {}) {
+  async prepare(target, options = {}) {
+    assertExportActive(options);
+    // Capture everything before yielding. The editor restores visibility
+    // and temporary export transforms as soon as this method returns.
+    const { placements, pending, ...plan } = this._capture(target, options);
+    const refinements = [];
+    if (pending.length) {
+      const cad = await import('../core/cad-occt-client.js');
+      for (const entry of pending) {
+        try {
+          const { solid, ...receipt } = await refinePrintSolid(entry.source, cad, this.closedPrintMesh, options);
+          entry.solid = solid;
+          refinements.push({ name:entry.name, ...receipt });
+        } catch (error) {
+          assertExportActive(options);
+          if (error.name === 'AbortError') throw error;
+          throw new Error(entry.name + ': 3MF requires a closed, oriented solid. ' + error.message, { cause:error });
+        }
+      }
+    }
+    assertExportActive(options);
+    const bounds = new THREE.Box3();
+    const v = new THREE.Vector3();
+    const parts = placements.map(({ name, entry, world, mirrored, palette }) => {
+      const { positions, indices, slots, volume } = entry.solid;
+      const reverse = mirrored !== (volume < 0);
+      const partBounds = new THREE.Box3();
+      for (let i = 0; i < positions.length; i += 3) {
+        partBounds.expandByPoint(v.fromArray(positions, i).applyMatrix4(world));
+      }
+      bounds.union(partBounds);
+      palette.ids ??= slots.map(slot => palette.slots.get(slot));
+      return { name, positions, indices, world, reverse, materialIds:palette.ids, bounds:partBounds };
+    });
+    if (!parts.length || bounds.isEmpty()) throw new Error('No printable instances.');
+    return { ...plan, parts, bounds, refinements };
+  }
+
+  _capture(target, options) {
     if (!target) throw new Error('ThreeMFExporter.parse requires a target Object3D/Scene.');
     const scale = Number(options.unitScaleToMm ?? 1000); // Three.js meters -> 3MF millimeters
     const onlyVisible = options.onlyVisible !== false;
@@ -138,10 +178,7 @@ export class ThreeMFExporter {
       return idx;
     };
 
-    const parts = [];
-    const bounds = new THREE.Box3();
-    const vTmp = new THREE.Vector3();
-
+    const placements = [], pending = [];
     const solids = new Map();
     for (const mesh of meshes) {
       const geom = mesh.geometry;
@@ -150,22 +187,24 @@ export class ThreeMFExporter {
       }
       if (!solids.has(geom)) {
         try {
-          solids.set(geom, this.closedPrintMesh(geom));
+          solids.set(geom, { solid: this.closedPrintMesh(geom) });
         } catch (err) {
-          throw new Error((mesh.name || 'Mesh') + ': 3MF requires a closed, oriented solid. ' + err.message);
+          const source = capturePrintSource(geom);
+          const name = mesh.name || 'Mesh';
+          if (!source) throw new Error(name + ': 3MF requires a closed, oriented solid. ' + err.message);
+          const entry = { source, name };
+          solids.set(geom, entry);
+          pending.push(entry);
         }
       }
-      const { positions, indices, slots, volume } = solids.get(geom);
-      const slotIndices = new Map();
-      const material = slot => {
-        if (!slotIndices.has(slot)) {
-          const mat = Array.isArray(mesh.material) ? mesh.material[slot] : mesh.material;
-          if (!mat) throw new Error((mesh.name || 'Mesh') + ': missing material for slot ' + slot);
-          slotIndices.set(slot,registerMat(mat));
-        }
-        return slotIndices.get(slot);
-      };
-      const materialIds = slots.map(material);
+      const entry = solids.get(geom);
+      const palette = { slots:new Map() };
+      for (const slot of entry.solid?.slots ?? [entry.source.slot]) {
+        if (palette.slots.has(slot)) continue;
+        const mat = Array.isArray(mesh.material) ? mesh.material[slot] : mesh.material;
+        if (!mat) throw new Error((mesh.name || 'Mesh') + ': missing material for slot ' + slot);
+        palette.slots.set(slot, registerMat(mat));
+      }
       const count = mesh.isInstancedMesh ? mesh.count : 1;
       for (let instance = 0; instance < count; instance++) {
         const world = new THREE.Matrix4();
@@ -173,19 +212,12 @@ export class ThreeMFExporter {
         world.premultiply(mesh.matrixWorld);
         const det = world.determinant();
         if (!Number.isFinite(det) || !det) throw new Error('Invalid or zero scale on 3MF part.');
-        const reverse = (det < 0) !== (volume < 0);
         world.premultiply(new THREE.Matrix4().makeScale(scale, scale, scale));
-        const partBounds = new THREE.Box3();
-        for (let i = 0; i < positions.length; i += 3) {
-          partBounds.expandByPoint(vTmp.fromArray(positions, i).applyMatrix4(world));
-        }
-        bounds.union(partBounds);
-        parts.push({ name: mesh.name, positions, indices, world, reverse, materialIds, bounds:partBounds });
+        placements.push({ name:mesh.name, entry, world, mirrored:det < 0, palette });
       }
     }
-    if (!parts.length || bounds.isEmpty()) throw new Error('No printable instances.');
     const stepOnly = meshes.every(stepPart);
-    return { parts, baseMaterials, bounds, stepOnly, mixed: !stepOnly && meshes.some(stepPart) };
+    return { placements, pending, baseMaterials, stepOnly, mixed: !stepOnly && meshes.some(stepPart) };
   }
 
   encode(plan, options = {}) {

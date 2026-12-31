@@ -9,6 +9,12 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 31/12/2026 · Đưa bảy sửa đổi về tính toàn vẹn mô hình lên nhánh `fix/model-delivery-fidelity` từ `66698ba`. Trước khi ghi nhật ký, cả 44 tệp khớp SHA-256 của bản đã kiểm. PASS `python3 -B verify_delivery.py` trong gói nghiệm thu sau giải nén, gồm 18 tệp GLB, WBS, 3MF và 12 chi tiết in. Bộ bằng chứng nằm ngoài kho mã. Xem kết quả CI theo từng commit trên GitHub Actions.
+
+> 31/12/2026 · Sửa bảy lỗi bàn giao sau PR #54 trên nền `66698ba`, đang ở nhánh cục bộ. PASS `npm run build`, `npm run check:ui`, `git diff --check` và `REQUIRE_NO_SKIPS=1 node --import ./tests/three-resolve-hooks.mjs --test --test-concurrency=1 tests/test_uv_chart_integrity.mjs tests/test_track429_abc.mjs tests/test_gltf_variants.mjs tests/test_project_fidelity.mjs tests/test_cad_roundtrip.mjs` (80/80). Trên Chrome 159 và Blender 4.5.16, Pack UV0 cho cùng tiếp tuyến dù mở Modifier trước hay sau. Giữ UV0 và tạo UV1 riêng khi cần giữ đúng họa tiết. Đã kiểm chiều nhãn khi thay ảnh trong WBS cũ, tư thế ngay lúc nhập clip, UV chữ nhật và bốn vòng GLB giữ 4 nút, 7 vật liệu, 5 biến thể. Chỉ xuất 3MF từ B-Rep còn khớp khi cần chia lại lưới. lib3mf và PrusaSlicer đọc được cả hai mẫu STEP và WBS. Cụm Coupling còn cảnh báo khi cắt lớp. Chưa in vật lý, chưa chạy CI toàn bộ hay phát hành.
+
+> 31/12/2026 · Nghiệm thu độc lập sau PR #54 tại `66698ba`. Bốn ca gốc đạt đúng phạm vi. WBS cũ vẫn lật ảnh mới khi thay nhãn. RobotExpressive sai tư thế ngay sau nhập. Cùng F06 của Dot, Pack trực tiếp và Pack sau mở Modifier cho hai GLB có cùng UV nhưng khác tiếp tuyến và normal map. Blender xác nhận khác bề mặt. Sofa mất biến thể, thêm một nút con ở đèn mỗi vòng GLB. LSCM còn lệch tỉ lệ ảnh chữ nhật, 3MF Coupling bị chặn đúng ở mặc định. Chỉ nghiệm thu, chưa thay đổi mã sản phẩm.
+
 > 30/12/2026 · PR #54, kiểm tra ảnh chụp. CI 52761784705 qua 14/14 bộ trình duyệt với 206 kiểm tra rồi dừng vì mutation tìm tên biến camera cũ. Chuyển kiểm tra 30 vị trí thay thế lên trước lúc mở Chromium. Tại máy, kiểm riêng `capture quality` với Chromium phần mềm. Mã gốc PASS, bỏ `prepareCapture(source)` bị bắt đúng vì viewport chưa kết thúc điều hướng. Thử thiếu và trùng vị trí đều bị chặn. Kết quả cục bộ này chỉ tính một mutation.
 
 > 30/12/2026 · PR #54, lượt Chromium. Tái hiện sáu ca đỏ trong `browser-suite` và `lod-instancing-suite`. Kiểm lại riêng từng ca bằng Chromium phần mềm. WBS giữ đủ ma trận sau vẽ và xoá. GLB không mang cờ nhóm chỉnh sửa. Hai lần lưu bản nháp giữ nguyên các kênh RGBA ảnh màu và normal của mẫu 512 × 512. Đối chiếu camera theo ma trận khi vẽ và khi trả lại viewport, kiểm cặp mặt cắt, khóa sao chép liên kết quá dài và đọc lớp USDA từ USDZ. PASS `npm run build` và `node --import ./tests/three-resolve-hooks.mjs` với từng tệp `tests/test_{project_fidelity,asset_roundtrip,wave0_storage,wave1_interchange,wave1_bleeding_fixes,track2_data_integrity,room_lighting,p1_hardening}.mjs`. Kết quả này chỉ tính các ca cục bộ đã chạy.
@@ -368,6 +374,12 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 31/12/2026 · Khi chuyển bản sửa sang kiểm tra tích hợp, giữ nguyên trạng thái các mục AUD độc lập. Không thay đổi điều kiện phát hành.
+
+> 31/12/2026 · Bảy lỗi tái hiện từ hồ sơ nghiệm thu sau PR #54 được theo dõi bằng tệp sản phẩm và các ca hồi quy. Giữ nguyên số mục AUD đã mở và đã đóng. Kết quả cục bộ không thay thế điều kiện phát hành.
+
+> 31/12/2026 · Giữ nguyên số mục và trạng thái khi kiểm chứng lại hồ sơ Dot. Phân biệt kết quả của ca gốc với các trường hợp chưa đạt khi bàn giao, không đóng thêm mục dựa trên kiểm tra cấu trúc tệp.
 
 > 30/12/2026 · Năm lỗi bàn giao từ hồ sơ B/C và sáu ca hồi quy Chromium trong PR #54 có đối chứng riêng. Giữ nguyên bộ đếm AUD và các mục chờ xác minh độc lập.
 

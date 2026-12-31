@@ -4,12 +4,13 @@
 import * as THREE from 'three';
 import { assertExportActive } from './export-lifecycle.js';
 import { portableExtras } from '../core/gltf-extras.js';
+import { copyVariants, variantBinding } from '../core/material-variants.js';
 import { isEditorNode, rigExportScope } from './export-scope.js';
 import { StaticGeometryGenerator } from 'three-mesh-bvh';
 
-function copyExtras(data) {
+function copyExtras(data, isLight) {
   if (!data) return {};
-  try { return JSON.parse(JSON.stringify(portableExtras(data))); }
+  try { return JSON.parse(JSON.stringify(portableExtras(data, isLight))); }
   catch (_) { return {}; } // As in Three: omit non-JSON extras, not the model.
 }
 
@@ -41,6 +42,7 @@ export function captureGltfExport(root, options) {
   if (!content.has(root)) throw new Error('No visible model to export.');
   const nodes = new Map();
   const geometryCopies = new Map();
+  const variantSets = new Map();
   const materialCopies = new Map();
   const textureCopies = new Map();
   const imageCopies = new Map();
@@ -131,7 +133,7 @@ export function captureGltfExport(root, options) {
       copy.visible = true;
       return attach(node,copy);
     }
-    const fields = { userData: copyExtras(node.userData), children: [], animations: [] };
+    const fields = { userData: copyExtras(node.userData, node.isLight), children: [], animations: [] };
     if (node.isScene) {
       Object.assign(fields, { background: null, environment: null, overrideMaterial: null });
     }
@@ -143,15 +145,26 @@ export function captureGltfExport(root, options) {
     if (node.isInstancedMesh) fields.morphTexture = null;
     const copy = copyExportNode(node, fields);
     if (node.geometry?.isBufferGeometry) {
-      if (!geometryCopies.has(node.geometry)) {
+      // Three caches meshes by geometry and default material. Two primitives
+      // can share both while having different variant mappings.
+      const binding = !options.displayOnly && variantBinding(node);
+      let key = node.geometry;
+      if (binding) {
+        // Instances of the same primitive still share their vertex data.
+        if (!variantSets.has(binding.set)) variantSets.set(binding.set,variantSets.size);
+        key = JSON.stringify([node.geometry.id, variantSets.get(binding.set),
+          binding.mappings.map(({material, ...m}) => [material.id, m])]);
+      }
+      if (!geometryCopies.has(key)) {
         const geometry = own(new THREE.BufferGeometry().copy(node.geometry));
         geometry.userData = copyExtras(node.geometry.userData);
-        geometryCopies.set(node.geometry, geometry);
+        geometryCopies.set(key, geometry);
       }
-      copy.geometry = geometryCopies.get(node.geometry);
+      copy.geometry = geometryCopies.get(key);
     }
     if (node.material) {
       copy.material = Array.isArray(node.material) ? node.material.map(materialCopy) : materialCopy(node.material);
+      if (!options.displayOnly) copyVariants(node, copy, materialCopy);
     }
     if (node.isInstancedMesh && node.morphTexture) copy.morphTexture = textureCopy(node.morphTexture);
     return attach(node,copy);
@@ -161,8 +174,39 @@ export function captureGltfExport(root, options) {
     // UUID-keyed animation channels resolve against the detached graph too.
     copy.uuid = node.uuid;
     nodes.set(node, copy);
+    const generatedAim = node.target?.parent === node && node.target.userData._gltfLightAim;
+    if (generatedAim) copy.target = null;
     for (const child of node.children) {
+      // KHR_lights_punctual encodes direction via local -Z. Three creates
+      // an aim helper on every import. Never discard an authored sibling
+      // (even one at exactly the same coordinates) or a parent of real data.
+      if (generatedAim && child === node.target && !child.name && !child.children.length &&
+          !child.animations.length && !Object.keys(portableExtras(child.userData)).length) {
+        continue;
+      }
       if (content.has(child) || transforms.has(child)) copy.add(nodeCopy(child));
+    }
+    if (generatedAim) {
+      const aim = node.target.position.clone().multiply(node.scale);
+      if (!aim.lengthSq()) throw new Error('A light target must differ from the light position.');
+      if (aim.x !== 0 || aim.y !== 0 || aim.z > 0) {
+        // A user moved the target. Keep the original transform, animation
+        // and authored children on the parent and aim just the emitter.
+        const pivot = new THREE.Group();
+        pivot.copy(shallowSource(node, { children:[], animations:[], userData:copy.userData }), false);
+        pivot.uuid = node.uuid;
+        nodes.set(node,pivot);
+        if (copy.children.length) pivot.add(...copy.children.slice());
+        copy.uuid = THREE.MathUtils.generateUUID();
+        copy.name = '';
+        copy.position.set(0,0,0);
+        copy.scale.set(1,1,1);
+        copy.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,-1),node.target.position.clone().normalize());
+        copy.updateMatrix();
+        copy.userData = {};
+        pivot.add(copy);
+        return pivot;
+      }
     }
     return copy;
   }

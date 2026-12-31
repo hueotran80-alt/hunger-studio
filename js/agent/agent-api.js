@@ -67,12 +67,16 @@ export async function createAgent(app) {
   };
   // Xương KHÔNG bị đổi tên: track animation (mocap, clip của file .glb) bind theo
   // tên xương, đổi tên một cái là cả hoạt cảnh im lặng không chạy.
-  ctx.assignHierarchy = root => root.traverse(o => {
+  const registerNode = o => {
     if (o.userData?.isSystemObject || o.userData?.isHelper) return;
     ctx.ids.assign(o);
+    // Naming the loader's internal aim would turn it into authored content
+    // on every export. Keep real names, including user edits, intact.
+    if (o.userData?._gltfLightAim && o.parent?.target === o) return;
     if (!o.isBone && !o.userData?.isSkeletonRoot) o.name = uniqueName(o, o.name);
-  });
-  ctx.scan().forEach(o => { ctx.ids.assign(o); if (!o.isBone) o.name = uniqueName(o, o.name); });
+  };
+  ctx.assignHierarchy = root => root.traverse(registerNode);
+  ctx.scan().forEach(registerNode);
   sm.on('objectAdded', ({ object }) => ctx.assignHierarchy(object));
   ctx.node = id => {
     const o = ctx.scan().find(o => ctx.ids.assign(o) === id);

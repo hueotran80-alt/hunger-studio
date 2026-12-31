@@ -13,7 +13,8 @@
 import * as THREE from 'three';
 import { isMeshKernelReady, solveLSCMIslandInWasm } from '../mesh-kernel-bridge.js';
 import { extractEdgeAdjacentUVIslands, makeChartsWritable } from './uv-charts.js';
-import { remapVertexData, refreshUvTangents } from './vertex-data.js';
+import { tangentMaterials } from './uv-atlas.js';
+import { remapVertexData, initUvTangents, refreshUvTangents } from './vertex-data.js';
 import {
   initXatlas,
   isXatlasReady,
@@ -22,6 +23,10 @@ import {
 } from './xatlas-adapter.js';
 
 export { initXatlas, isXatlasReady, unwrapGeometryXatlas as unwrapWithXatlas, unwrapGeometryXatlasSync as unwrapWithXatlasSync };
+
+// UV commands are synchronous. Resolve the tangent generator when the UV
+// tools load, independently of the Modifier panel and the xatlas solver.
+await initUvTangents().catch(error => console.warn('[UV] Tangent generator unavailable', error));
 
 const QUANT = 1e5;
 
@@ -342,8 +347,12 @@ function updateSolverTag(target, rebuilt) {
 
 export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
   if (!rebuiltGeom) return null;
-  const channels = [meshOrGeom?.material].flat().filter(m => m?.normalMap).map(m => m.normalMap.channel ?? 0);
-  if (!channels.length || channels.includes(0)) refreshUvTangents(rebuiltGeom);
+  try {
+    refreshUvTangents(rebuiltGeom, 'uv', tangentMaterials(meshOrGeom));
+  } catch (error) {
+    if (rebuiltGeom !== (meshOrGeom?.geometry ?? meshOrGeom)) rebuiltGeom.dispose();
+    throw error;
+  }
   if (meshOrGeom && meshOrGeom.isMesh) {
     const oldGeom = meshOrGeom.geometry;
 
@@ -377,6 +386,30 @@ export function applyUVGeometryUpdate(meshOrGeom, rebuiltGeom) {
     }
   }
   return rebuiltGeom;
+}
+
+// Edit Mode and the UV panel must use the same solver, pin convention and
+// normal-map channel. Rebuild the frame once, before publishing the edit.
+export function projectMeshUVs(mesh, method, options) {
+  const { geometry } = mesh;
+  const opts = { solver:'lscm', ...options, deferTangents:true };
+  let next;
+  switch (method) {
+    case 'smart': next = smartUVProjectGeometry(geometry, opts); break;
+    case 'cube': next = cubeProjectGeometry(geometry, opts); break;
+    case 'cylinder': next = cylinderProjectGeometry(geometry, opts); break;
+    case 'sphere': next = sphereProjectGeometry(geometry, opts); break;
+    case 'reset': next = resetUVsGeometry(geometry); break;
+    case 'average':
+      next = cloneGeometrySnapshot(geometry);
+      if (!averageIslandsScaleInPlace(next)) {
+        next.dispose();
+        return false;
+      }
+      break;
+    default: next = unwrapMeshLSCM(geometry, opts);
+  }
+  return !!applyUVGeometryUpdate(mesh, next);
 }
 
 // ============================================================================
@@ -584,7 +617,7 @@ function pickFarthestPinPair(weldedVerts, localToGlobal, candidates) {
  * Solves LSCM on a single open topological island with >= 2 boundary / pinned vertices.
  * Returns { u: Float64Array, v: Float64Array } indexed by local vertex [0..V-1].
  */
-function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint = null, forceJsSolver = false) {
+function solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, {forceJsSolver, aspect = 1, vDown}) {
   const { localToGlobal, localTris, boundaryVerts } = islandMeta;
   const V = localToGlobal.length;
   const uOut = new Float64Array(V);
@@ -593,7 +626,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
   if (V < 3 || localTris.length === 0) return { u: uOut, v: vOut, usedUserPins: false, accelBackend: 'js' };
 
   // Special fast exact flattening for single-triangle islands
-  if (localTris.length === 1) {
+  if (localTris.length === 1 && !(pinnedMap?.size >= 2)) {
     const [a, b, c] = localTris[0];
     const p0 = topo.weldedVerts[localToGlobal[a]];
     const p1 = topo.weldedVerts[localToGlobal[b]];
@@ -668,8 +701,10 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap = null, cornerClusterHint =
   for (let li = 0; li < V; li++) {
     if (pinnedLocal.has(li)) {
       const [pu, pv] = pinnedLocal.get(li);
-      uOut[li] = pu;
-      vOut[li] = pv;
+      // Both solvers operate in equal-length pixel axes. Persisted pins,
+      // including the seam lookup above, are in normalized texture UVs.
+      uOut[li] = usedUserPins ? pu * aspect : pu;
+      vOut[li] = usedUserPins && vDown ? 1 - pv : pv;
     } else {
       freeSlot[li] = freeVertCount++;
     }
@@ -1162,7 +1197,22 @@ export function packUVIslandsInPlace(geometry, options = {}) {
 
   if (!bestPlacements || !uvAttr.array.every(Number.isFinite)) return false;
 
-  const output = makeChartsWritable(geometry, islands);
+  // Stage changes that may fail while rebuilding the normal-map frame.
+  // A chart split replaces the other buffers, never edits them in place.
+  const updateFrame = geometry.hasAttribute('tangent') && !options.deferTangents &&
+    !geometry.hasAttribute('__uv0_stash');
+  const target = updateFrame ? new THREE.BufferGeometry() : geometry;
+  if (updateFrame) {
+    target.index = geometry.index;
+    target.attributes = { ...geometry.attributes };
+    target.morphAttributes = { ...geometry.morphAttributes };
+    target.morphTargetsRelative = geometry.morphTargetsRelative;
+  }
+  let output = makeChartsWritable(target, islands);
+  if (updateFrame && output === input) {
+    output = input.clone();
+    target.setAttribute('uv', output);
+  }
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     const pl = bestPlacements[i];
@@ -1174,7 +1224,18 @@ export function packUVIslandsInPlace(geometry, options = {}) {
     }
   }
   output.needsUpdate = true;
-  refreshUvTangents(geometry);
+  if (updateFrame) {
+    try {
+      refreshUvTangents(target, 'uv', options.material);
+    } catch (error) {
+      console.warn('[UV] Pack cancelled', error);
+      return false;
+    }
+    geometry.dispose();
+    geometry.index = target.index;
+    geometry.attributes = target.attributes;
+    geometry.morphAttributes = target.morphAttributes;
+  }
   return true;
 }
 
@@ -1194,10 +1255,25 @@ function projectClusters(topo, triList, angle, charts, cornerUVs) {
   }
 }
 
-function splitCharts(geometry, topo, cornerUVs, charts) {
+function splitCharts(geometry, topo, cornerUVs, charts, {aspect = 1, vDown}) {
+  if (!Number.isFinite(aspect) || aspect <= 0) throw new Error('Invalid UV atlas aspect ratio.');
+  for (let i = 0; i < cornerUVs.length; i+=2) {
+    cornerUVs[i] /= aspect;
+    if (vDown) cornerUVs[i+1] = 1 - cornerUVs[i+1];
+  }
   const ids = new Int32Array(topo.triCount);
   charts.forEach(({ tris }, id) => { for (const t of tris) ids[t] = id; });
   return buildSplitUVGeometry(geometry, topo.triRaw, cornerUVs, ids);
+}
+
+function packNewCharts(geometry, charts, options) {
+  if (!packUVIslandsInPlace(geometry, {
+    charts, margin:options.margin, aspect:options.aspect, rotate:options.rotate,
+    averageScale:options.averageScale, deferTangents:options.deferTangents, material:options.material,
+  })) {
+    geometry.dispose();
+    throw new Error('Cannot unwrap without valid UVs and tangents. Check normals and atlas margin.');
+  }
 }
 
 /**
@@ -1218,6 +1294,8 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     const { geometry: xatlasGeom } = unwrapGeometryXatlasSync(geometry, {
       margin: Number(options.margin ?? 0.02),
       rotateCharts: options.rotate !== false,
+      deferTangents: options.deferTangents,
+      aspect: options.aspect, vDown: options.vDown,
     });
     xatlasGeom.userData = { ...(xatlasGeom.userData || {}), _lscmAccelBackend: 'xatlas-wasm' };
     return xatlasGeom;
@@ -1230,7 +1308,6 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     return emptyClone;
   }
 
-  const margin = Number(options.margin ?? 0.02);
   const cornerUVs = new Float32Array(topo.triCount * 6);
   const existingUv = geometry.attributes?.uv || null;
 
@@ -1273,7 +1350,7 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     }
 
     if (islandMeta.hasBoundary || islandPinMatches >= 2) {
-      const { u, v, usedUserPins, accelBackend } = solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, Boolean(options.forceJsSolver));
+      const { u, v, usedUserPins, accelBackend } = solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, options);
       if (accelBackend === 'rust-wasm') wasmIslandCount += 1;
       else jsIslandCount += 1;
       if (usedUserPins) anyPinnedIsland = true;
@@ -1294,14 +1371,12 @@ export function unwrapMeshLSCM(geometry, options = {}) {
     }
   }
 
-  const rebuilt = splitCharts(geometry, topo, cornerUVs, charts);
+  const rebuilt = splitCharts(geometry, topo, cornerUVs, charts, options);
   const respectPins = options.respectPins !== false;
   if (options.pack !== false && !(anyPinnedIsland && respectPins && !options.forcePackPinned)) {
-    packUVIslandsInPlace(rebuilt, {
-      charts, margin,
-      rotate: options.rotate !== false,
-      averageScale: options.averageScale !== false
-    });
+    packNewCharts(rebuilt, charts, options);
+  } else if (!options.deferTangents) {
+    refreshUvTangents(rebuilt, 'uv', options.material);
   }
   const actualAccelBackend = wasmIslandCount > 0 && jsIslandCount === 0 && smartFallbackCount === 0
     ? 'rust-wasm'
@@ -1351,15 +1426,14 @@ function extractIslandSmartClusters(topo, triList, angleLimitDeg = 66) {
  */
 export function smartUVProjectGeometry(geometry, options = {}) {
   const angleLimitDeg = Number(options.angleLimitDeg ?? 66);
-  const margin = Number(options.margin ?? 0.02);
   const topo = extractWeldedTopology(geometry, options.seamKeys, angleLimitDeg);
   if (topo.triCount === 0) return geometry.clone();
 
   const cornerUVs = new Float32Array(topo.triCount * 6);
   const charts = [];
   for (const island of topo.islands) projectClusters(topo, island, angleLimitDeg, charts, cornerUVs);
-  const rebuilt = splitCharts(geometry, topo, cornerUVs, charts);
-  packUVIslandsInPlace(rebuilt, { charts, margin, rotate: true, averageScale: true });
+  const rebuilt = splitCharts(geometry, topo, cornerUVs, charts, options);
+  packNewCharts(rebuilt, charts, options);
   return rebuilt;
 }
 
@@ -1408,7 +1482,7 @@ export function cubeProjectGeometry(geometry, options = {}) {
 
   const rebuilt = buildSplitUVGeometry(geometry, topo.triRaw, cornerUVs);
   if (options.pack) {
-    packUVIslandsInPlace(rebuilt, { margin: 0.02, rotate: false, averageScale: false });
+    packUVIslandsInPlace(rebuilt, { margin: 0.02, rotate: false, averageScale: false, deferTangents: options.deferTangents });
   }
   return rebuilt;
 }

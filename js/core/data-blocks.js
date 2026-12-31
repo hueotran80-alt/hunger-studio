@@ -9,6 +9,7 @@
  */
 
 import { editableMaterial, setEditableMaterial } from './editable-material.js';
+import { variantMaterials } from './material-variants.js';
 
 export const DATA_BLOCK_KINDS = ['meshes', 'materials', 'images', 'actions', 'curves', 'collections'];
 
@@ -330,6 +331,7 @@ export class DataBlockRegistry {
         if (!node || this._isNodeExcludedByRoot(node, excludeObject) || !isUserSceneObject(node)) return;
         const ud = node.userData || {};
         if (matMatches(node.material) ||
+            matMatches(variantMaterials(node)) ||
             matMatches(ud._weightPaintMat) ||
             matMatches(ud._origMaterial) ||
             matMatches(ud.__originalMaterial) ||
@@ -367,7 +369,7 @@ export class DataBlockRegistry {
       sceneRoot.traverse((node) => {
         if (shared || !node || this._isNodeExcludedByRoot(node, excludeObject) || !isUserSceneObject(node)) return;
         const ud = node.userData || {};
-        for (const holder of [node.material, ud._weightPaintMat, ud._origMaterial, ud.__originalMaterial, ud.__importedMaterial, ud.__boolOrigMaterial]) {
+        for (const holder of [node.material, variantMaterials(node), ud._weightPaintMat, ud._origMaterial, ud.__originalMaterial, ud.__importedMaterial, ud.__boolOrigMaterial]) {
           if (!holder) continue;
           if (Array.isArray(holder)) holder.forEach(checkMat);
           else checkMat(holder);

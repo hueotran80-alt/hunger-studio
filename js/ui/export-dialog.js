@@ -205,10 +205,7 @@ export class ExportOptionsDialog {
           <div id="exp-dlg-budget" style="padding:8px 10px;background:var(--surface-input);border-radius:5px;border:1px solid var(--border-base);line-height:1.5;color:var(--text-secondary);font-variant-numeric:tabular-nums;"></div>
           <div id="exp-dlg-comp-summary" style="display:none;padding:7px 10px;background:var(--semantic-ok-bg, rgba(16,185,129,0.14));border:1px solid var(--semantic-ok-border, rgba(16,185,129,0.36));border-radius:5px;color:var(--text-primary);font-size:11.5px;font-variant-numeric:tabular-nums;"></div>
           <div id="exp-dlg-status" style="font-size:11px;color:var(--semantic-warn);min-height:14px;"></div>
-          <div style="font-size:11px;color:var(--text-muted);">
-            Web Share keeps eligible PNG/JPEG images and strips extras. Auto may require a Meshopt decoder.
-            Choose DCC for editors without Meshopt. Mobile resizes textures and uses lossy compression.
-          </div>
+          <div data-i18n="panel.exportHandoff" style="font-size:11px;line-height:1.4;color:var(--text-secondary);"></div>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;background:var(--surface-0);border-top:1px solid var(--border-base);">
           <button id="exp-dlg-estimate" style="margin-right:auto;padding:6px 12px;background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;cursor:pointer;font-size:12px;" data-i18n="panel.estimate">Estimate Size</button>
@@ -221,6 +218,13 @@ export class ExportOptionsDialog {
     this.overlay = overlay;
 
     const $ = (id) => overlay.querySelector(id);
+    // An estimate belongs to one preset and selection. A late estimate for
+    // DCC must never label a new Web Share export (or vice versa).
+    let settingsVersion = 0;
+    overlay.addEventListener('change', () => {
+      settingsVersion++;
+      $('#exp-dlg-comp-summary').style.display = 'none';
+    });
     $('#exp-dlg-close').onclick = () => this.close();
     $('#exp-dlg-cancel').onclick = () => this.close();
     overlay.addEventListener('click', (e) => { if (e.target === overlay) this.close(); });
@@ -272,14 +276,14 @@ export class ExportOptionsDialog {
         const pct = Math.abs(stats.savingsPct).toFixed(1);
         const parts = [`${formatExportBytes(stats.rawBytes)} -> ${formatExportBytes(stats.compressedBytes)} (${sign}${pct}%)`];
         const details = [];
-        if (stats.meshoptCompressed) details.push('Meshopt decoder required');
+        if (stats.meshoptCompressed) details.push(t('panel.needsMeshopt'));
         if (stats.quantizedMeshes > 0) details.push(`${stats.quantizedMeshes} mesh quantized`);
         if (stats.webpImages > 0) details.push(`${stats.webpImages} WebP`);
         if (details.length) parts.push(details.join(' · '));
         summaryEl.textContent = parts.join(' — ');
         summaryEl.style.display = 'block';
       } else if (res?.blob) {
-        summaryEl.textContent = `Estimated output: ${formatExportBytes(res.blob.size)} (uncompressed)`;
+        summaryEl.textContent = `${t('panel.estimatedRaw')} · ${formatExportBytes(res.blob.size)}`;
         summaryEl.style.display = 'block';
       }
     };
@@ -292,16 +296,17 @@ export class ExportOptionsDialog {
       this._exportAbort = ac;
       const estBtn = $('#exp-dlg-estimate');
       const runBtn = $('#exp-dlg-run');
-      estBtn.textContent = 'Estimating...';
+      estBtn.textContent = t('panel.estimating');
       estBtn.disabled = true;
       runBtn.disabled = true;
+      const version = settingsVersion;
       try {
         const opts = collectOptions(ac.signal);
         const res = await this.app.exporter.exportGLTF(target(), { ...opts, download: false, quiet: true });
-        if (runGen !== this._exportCancelGen || ac.signal.aborted) return;
+        if (runGen !== this._exportCancelGen || ac.signal.aborted || version !== settingsVersion) return;
         renderCompSummary(res, opts.binary);
       } catch (err) {
-        if (err?.name !== 'AbortError') {
+        if (err?.name !== 'AbortError' && version === settingsVersion && runGen === this._exportCancelGen) {
           const statusEl = $('#exp-dlg-status');
           if (statusEl) statusEl.textContent = `Estimate failed: ${err?.message || err}`;
         }
@@ -309,7 +314,7 @@ export class ExportOptionsDialog {
         if (runGen === this._exportCancelGen) {
           this._busy = false;
           this._exportAbort = null;
-          estBtn.textContent = 'Estimate Size';
+          estBtn.textContent = t('panel.estimate');
           estBtn.disabled = false;
           runBtn.disabled = false;
         }
@@ -334,7 +339,6 @@ export class ExportOptionsDialog {
         const subject = target();
         const res = await this.app.exporter.exportGLTF(subject, opts);
         if (runGen !== this._exportCancelGen || ac.signal.aborted) return;
-        renderCompSummary(res, binary);
         if (res?.blob) {
           this.app.exporter.triggerDownload(res.blob, res.filename || (binary ? 'blender_export.glb' : 'blender_export.gltf'));
         }
@@ -378,22 +382,23 @@ export class ExportOptionsDialog {
 
   _refreshBudget() {
     if (!this.overlay) return;
+    this.overlay.querySelector('#exp-dlg-comp-summary').style.display = 'none';
     const el = this.overlay.querySelector('#exp-dlg-budget');
     if (!el) return;
     const b = this._computeBudget();
     const color = b.status === 'ok' ? '#34d399' : (b.status === 'warn' ? '#fbbf24' : '#f87171');
     el.innerHTML = `
       <div style="display:flex;justify-content:space-between;">
-        <span>Triangles (Unique / Rendered):</span>
+        <span data-i18n="panel.geometryStats">${t('panel.geometryStats')}</span>
         <strong>${b.uniqueTris.toLocaleString()} / ${b.renderedTris.toLocaleString()}</strong>
       </div>
       <div style="display:flex;justify-content:space-between;">
-        <span>Draw Calls · Materials · Images:</span>
+        <span data-i18n="panel.activeStats">${t('panel.activeStats')}</span>
         <strong>${b.drawCalls} · ${b.uniqueMaterials} · ${b.uniqueImages} (${b.colorMapCount}C / ${b.dataMapCount}D)</strong>
       </div>
       <div style="display:flex;justify-content:space-between;">
-        <span>Geom RAM · Tex VRAM · Est. GLB:</span>
-        <strong style="color:${color};">${b.uniqueGeomMB} MB · ${b.textureVRAM_MB} MB · ~${b.estimatedGlbMB} MB</strong>
+        <span data-i18n="panel.memoryStats">${t('panel.memoryStats')}</span>
+        <strong style="color:${color};">${b.uniqueGeomMB} MB · ${b.textureVRAM_MB} MB</strong>
       </div>
       ${b.warnings.length ? `<div style="margin-top:5px;color:var(--semantic-warn);font-size:11px;">Warning: ${b.warnings[0]}</div>` : ''}
     `;

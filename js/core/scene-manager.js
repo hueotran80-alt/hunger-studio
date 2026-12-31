@@ -11,6 +11,7 @@ import { textureLeaseRegistry } from '../render/texture-lease-registry.js';
 import { computeCommandBytes } from './history-bus.js';
 import { commandGeometrySnapshots, materialHistoryResources, visitObjectHistoryResources } from './history-resource-budget.js';
 import { editableMaterial, setEditableMaterial } from './editable-material.js';
+import { copyVariants, variantMaterials } from './material-variants.js';
 
 // Three.js dispose() dispatches arbitrary application listeners synchronously.
 // A broken listener must not undo an already published edit or strand the rest
@@ -814,12 +815,21 @@ export class SceneManager extends EventEmitter {
       if (child.isSkinnedMesh) hasSkin = true;
     });
     const clone = hasSkin ? cloneSkinned(source) : source.clone(true);
+    // Preserve links within the copied subtree, never back to its source.
+    const copied = new Map();
+    const copyMaterial = m => {
+      if (m && !copied.has(m)) copied.set(m, m.clone());
+      return copied.get(m) ?? m;
+    };
 
     // Three clones userData through JSON. Read geometry and canonical material
     // from the original nodes, not from the copied preview/serialized backup.
     let index = 0;
     clone.traverse(child => {
       const original = sourceNodes[index++];
+      if (original.target?.parent === original && child.target) {
+        child.target = child.children[original.children.indexOf(original.target)];
+      }
       child.userData = { ...child.userData };
       delete child.userData.id; // Generate fresh id
       delete child.userData.__originalMaterial;
@@ -830,10 +840,11 @@ export class SceneManager extends EventEmitter {
         child.userData.modifierStack = child.userData.modifierStack.map((d) => ({ ...d, params: { ...(d.params || {}) } }));
       }
       child.userData.stackRevision = 0;
-      if (child.isMesh) {
+      if (child.isMesh || child.isLine || child.isPoints) {
         if (child.geometry) child.geometry = child.geometry.clone();
         const material = editableMaterial(original);
-        child.material = Array.isArray(material) ? material.map(m => m?.clone() ?? m) : (material?.clone() ?? material);
+        child.material = Array.isArray(material) ? material.map(copyMaterial) : copyMaterial(material);
+        copyVariants(original, child, copyMaterial);
       }
     });
 
@@ -1373,6 +1384,7 @@ export class SceneManager extends EventEmitter {
     if (!node) return;
     const holders = [
       node.material,
+      variantMaterials(node),
       node.userData?._weightPaintMat,
       node.userData?._origMaterial,
       node.userData?.__originalMaterial,
@@ -2544,6 +2556,7 @@ export class SceneManager extends EventEmitter {
 
       // Materials & Textures (skip shared materials/textures in scene or history)
       disposeMaterialEntry(child.material);
+      disposeMaterialEntry(variantMaterials(child));
       if (child.userData) {
         disposeMaterialEntry(child.userData._weightPaintMat);
         disposeMaterialEntry(child.userData._origMaterial);

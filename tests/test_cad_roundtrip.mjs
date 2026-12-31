@@ -8,7 +8,8 @@ import {
   importStepToGeometry, importStepToObject, localBrep, filletCadBrep,
   inspectCadBrep, terminateOcctWorker,
 } from '../js/core/cad-occt-client.js';
-import { bakeGeometry } from '../js/core/cad-source.js';
+import { bakeGeometry, stampBrep } from '../js/core/cad-source.js';
+import { ThreeMFExporter } from '../js/exporters/threemf-exporter.js';
 
 globalThis.self = {};
 await import('../js/workers/cad-occt-worker.js');
@@ -116,6 +117,51 @@ test('STEP assembly preserves sRGB, placement and references, including an edite
 test('STEP export does not round thin parts up to 1 mm',async()=>{
   const restored = await importStepToGeometry(await step(new T.Mesh(new T.BoxGeometry(.010,.00005,.020))));
   assert.ok(Math.abs(restored.boundingBox.getSize(new T.Vector3()).y - .00005)<1e-8);
+});
+
+test('3MF recovers a failed display tessellation once from the intact B-Rep, without changing the cage', async () => {
+  const box = new T.Mesh(new T.BoxGeometry(.01,.02,.03));
+  const g = await importStepToGeometry(await step(box), { includeBrep:true });
+  // Simulate a tessellator that omitted one face before the editor received it.
+  g.setIndex(Array.from(g.index.array.slice(3)));
+  stampBrep(g);
+  const mesh = new T.Mesh(bakeGeometry(g,new T.Matrix4().makeTranslation(.02,0,0)));
+  const base = mesh.geometry;
+  const badIndex = base.index.array.slice();
+  const twin = mesh.clone();
+  twin.material = new T.MeshStandardMaterial({color:0x1a823a});
+  twin.position.x = .05;
+  const writer = await new ThreeMFExporter().init();
+  assert.throws(() => writer.closedPrintMesh(base));
+  const pending = writer.prepare(new T.Group().add(mesh,twin));
+  twin.position.x = 100;
+  twin.material.color.set(0);
+  const plan = await pending;
+  assert.equal(plan.refinements.length,1);
+  assert.equal(plan.parts.length,2);
+  assert.ok(plan.refinements[0].volumeError < 1e-6);
+  assert.ok(Math.abs(plan.parts[0].bounds.min.x - 15) < 1e-4);
+  assert.ok(Math.abs(plan.parts[1].bounds.min.x - 65) < 1e-4);
+  assert.equal(plan.baseMaterials[plan.parts[1].materialIds[0]].color,'#1A823A');
+  assert.equal(plan.parts[0].indices.length,36);
+  assert.deepEqual(base.index.array,badIndex);
+  assert.throws(() => writer.closedPrintMesh(base));
+  const controller = new AbortController();
+  const cancelled = writer.prepare(mesh,{signal:controller.signal});
+  controller.abort();
+  await assert.rejects(cancelled,{name:'AbortError'});
+  base.attributes.position.setX(0,.1); // edit without setting needsUpdate
+  await assert.rejects(writer.prepare(mesh),/closed/);
+  mesh.geometry = g;
+  g.addGroup(0,3,0);
+  g.addGroup(3,g.index.count-3,1);
+  await assert.rejects(writer.prepare(mesh),/closed/);
+  g.clearGroups();
+  g.userData.occtBrep = (await importStepToGeometry(await step(
+    new T.Mesh(new T.BoxGeometry(.02,.01,.03))), {includeBrep:true})).userData.occtBrep;
+  await assert.rejects(writer.prepare(mesh),/bounds and volume/);
+  delete g.userData.cadSource;
+  await assert.rejects(writer.prepare(mesh),/closed/);
 });
 
 // A symmetric round-trip alone cannot detect exporting and importing the wrong unit.

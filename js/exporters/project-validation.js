@@ -1,4 +1,5 @@
 import { forEachMaterialTexture } from '../core/data-blocks.js';
+import { variantMaterials } from '../core/material-variants.js';
 import { CylinderGeometry } from 'three';
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -60,6 +61,10 @@ export function projectSceneState(root, graph, sourceVersion) {
   if (!Array.isArray(ids)) throw new Error('Invalid glTF document references.');
   const documents = new Set(ids);
   if (documents.size !== ids.length) throw new Error('Duplicate glTF document reference.');
+  const aimIds = graph.studioLightAims ?? [];
+  if (!Array.isArray(aimIds)) throw new Error('Invalid glTF light targets.');
+  const aims = new Set(aimIds);
+  if (aims.size !== aimIds.length) throw new Error('Duplicate glTF light target.');
   let packedPhysical = false;
   const materials = new Map((graph.materials || []).map(m => [m.uuid, m]));
   const textures = new Map((graph.textures || []).map(t => [t.uuid, t]));
@@ -67,12 +72,17 @@ export function projectSceneState(root, graph, sourceVersion) {
   root.traverse(node => {
     if (reading) {
       delete node.userData._gltfDocument;
+      delete node.userData._gltfLightAim;
+      if (node.parent?.target === node && (node.parent.isDirectionalLight || node.parent.isSpotLight) &&
+          node.type === 'Object3D' && aims.delete(node.uuid)) node.userData._gltfLightAim = true;
       if (node !== root && node.isGroup && documents.delete(node.uuid)) node.userData._gltfDocument = true;
+    } else if (node.userData._gltfLightAim && node.parent?.target === node) {
+      (graph.studioLightAims ??= []).push(node.uuid);
     } else if (node !== root && node.isGroup && node.userData._gltfDocument === true) {
       (graph.studioGltfDocuments ??= []).push(node.uuid);
     }
     if (!node.material) return;
-    for (const material of [node.material].flat()) {
+    for (const material of [node.material, variantMaterials(node)].flat()) {
       if (!material || seen.has(material)) continue;
       seen.add(material);
       const m = materials.get(material.uuid);
@@ -112,6 +122,7 @@ export function projectSceneState(root, graph, sourceVersion) {
     }
   });
   if (documents.size) throw new Error('Missing glTF document group.');
+  if (aims.size) throw new Error('Missing glTF light target.');
   return packedPhysical;
 }
 
@@ -210,7 +221,7 @@ export function disposePrepared(nodes) {
   const resources = new Set();
   for (const root of nodes) root.traverse(node => {
     if (node.geometry) resources.add(node.geometry);
-    for (const m of [node.material, node.userData?.__importedMaterial].flat()) {
+    for (const m of [node.material, node.userData?.__importedMaterial, variantMaterials(node)].flat()) {
       if (!m) continue;
       resources.add(m);
       forEachMaterialTexture(m, texture => resources.add(texture));

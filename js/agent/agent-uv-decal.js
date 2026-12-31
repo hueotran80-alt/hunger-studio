@@ -9,7 +9,7 @@ import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { AgentError } from './agent-core.js';
 import { extractTightFloat32, initUvTangents, refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { extractEdgeAdjacentUVIslands } from '../core/geometry/uv-charts.js';
-import { uvAtlas } from '../core/geometry/uv-atlas.js';
+import { uvAtlas, atlasMetric, tangentMaterials } from '../core/geometry/uv-atlas.js';
 import { unwrapGeometryXatlas } from '../core/geometry/xatlas-adapter.js';
 import {
   unwrapMeshLSCM,
@@ -915,15 +915,9 @@ export function createUvDecalTools(ctx) {
     let attached = false;
     try {
       if (geometry.attributes.tangent) {
-        const normalChannels = new Set([mesh.material].flat().filter(m => m?.normalMap).map(m => m.normalMap.channel ?? 0));
-        if (!normalChannels.size) normalChannels.add(0);
-        if (normalChannels.has(channel)) {
-          if (normalChannels.size === 1) {
-            await initUvTangents();
-            reqCtx.assertActive();
-            refreshUvTangents(geometry, channelName(channel));
-          } else geometry.deleteAttribute('tangent');
-        }
+        await initUvTangents();
+        reqCtx.assertActive();
+        refreshUvTangents(geometry, channelName(channel), tangentMaterials(mesh));
       }
       return await reqCtx.mutate(toolId, () => {
         const attr = geometry.getAttribute(channelName(channel));
@@ -1025,6 +1019,7 @@ export function createUvDecalTools(ctx) {
 
       const mesh = ctx.mesh(id);
       const original = geometryOf(mesh);
+      const { aspect, vDown } = atlasMetric(mesh, 'diffuse', channel);
 
       if (method === 'xatlas') {
         if (!forceJs) await initMeshKernel().catch(() => {});
@@ -1041,7 +1036,7 @@ export function createUvDecalTools(ctx) {
             ? number(opts.padding, 'padding', 0, 64)
             : undefined;
           const xatlasOpts = {
-            padding, margin, deferTangents: true,
+            padding, margin, aspect, vDown, deferTangents: true,
             ...(opts.resolution !== undefined ? { resolution: number(opts.resolution, 'resolution', 0, 8192) } : {}),
             ...(opts.texelsPerUnit !== undefined ? { texelsPerUnit: number(opts.texelsPerUnit, 'texelsPerUnit', 0, 4096) } : {}),
             ...(opts.maxChartArea !== undefined ? { maxChartArea: number(opts.maxChartArea, 'maxChartArea', 0) } : {}),
@@ -1087,7 +1082,7 @@ export function createUvDecalTools(ctx) {
         let outGeom;
         try {
           outGeom = unwrapMeshLSCM(src, {
-            solver: 'lscm',
+            solver: 'lscm', aspect, vDown, deferTangents: true,
             seamKeys: opts.seamKeys ?? mesh.userData?.uvSeams ?? null,
             margin,
             rotate: opts.rotate !== false,
@@ -1141,12 +1136,12 @@ export function createUvDecalTools(ctx) {
             const face = faces[index];
             face.indices.forEach((vertex, i) => {
               const relative = face.points[i].clone().sub(origin);
-              attribute.setXY(vertex, relative.dot(frame.u), relative.dot(frame.v));
+              attribute.setXY(vertex, relative.dot(frame.u) / aspect, relative.dot(frame.v) * (vDown ? -1 : 1));
             });
           }
         }
         geometry.setAttribute(channelName(channel), attribute);
-        const packed = shelfPack(charts, attribute, faces, margin, false);
+        const packed = shelfPack(charts, attribute, faces, margin, false, aspect);
         const quality = measureAtlas(mesh, geometry, channel, input);
         return await commitUVGeometry(reqCtx, 'uv.unwrap', id, mesh, geometry, channel, { method, ...packed, quality });
       } catch (err) {

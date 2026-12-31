@@ -8,6 +8,9 @@ export function clipTrackBinds(object, track, transforms) {
         ['position', 'quaternion', 'scale'].includes(propertyName)) {
       transforms.push([node, propertyName]);
     }
+    if (transforms && node?.morphTargetInfluences && !objectName && propertyName === 'morphTargetInfluences') {
+      transforms.push([node, propertyName, propertyIndex]);
+    }
     return !!node;
   } catch {
     return false;

@@ -4,13 +4,55 @@ import fs from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import * as THREE from 'three';
 import {smartUVProjectGeometry,unwrapMeshLSCM,packUVIslandsInPlace,averageIslandsScaleInPlace,
-  extractUVIslandsFromGeometry,edgeSpatialKey,initXatlas,cubeProjectGeometry,buildSplitUVGeometry} from '../js/core/geometry/uv-unwrap.js';
+  extractUVIslandsFromGeometry,edgeSpatialKey,initXatlas,cubeProjectGeometry,buildSplitUVGeometry,pointSpatialKey} from '../js/core/geometry/uv-unwrap.js';
 import {auditUV,requirePacked} from './helpers/uv-triangle-audit.mjs';
 import {uvAtlas,uvPaintSlot} from '../js/core/geometry/uv-atlas.js';
-import {countFlippedUVTriangles} from '../js/core/geometry/uv-unwrap.js';
+import {countFlippedUVTriangles,projectMeshUVs} from '../js/core/geometry/uv-unwrap.js';
+import {initMeshKernel} from '../js/core/mesh-kernel-bridge.js';
 import {PaintModeManager} from '../js/core/paint-mode.js';
 import {SceneManager} from '../js/core/scene-manager.js';
 import {createUvDecalTools} from '../js/agent/agent-uv-decal.js';
+import {setVariantBinding} from '../js/core/material-variants.js';
+
+function mappedQuad(sign) {
+  const g = new THREE.PlaneGeometry(1, 1);
+  const uv = g.attributes.uv;
+  if (sign < 0) for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i));
+  g.setAttribute('uv1', uv.clone());
+  // Intentionally stale. Keeping this attribute without regenerating it must fail.
+  g.setAttribute('tangent', new THREE.Float32BufferAttribute(Array(4).fill([0,1,0,-sign]).flat(), 4));
+  return g;
+}
+
+function packQuad(sign) {
+  const g = mappedQuad(sign), uv1 = g.attributes.uv1.array.slice();
+  assert.ok(packUVIslandsInPlace(g, {rotate:false}));
+  assert.deepEqual(g.attributes.uv1.array, uv1);
+  assert.ok(g.attributes.tangent, 'Pack discarded the normal map basis');
+  const t = g.attributes.tangent;
+  for (let i=0; i<t.count; ++i) {
+    assert.ok(t.getX(i)>.99999 && Math.abs(t.getY(i))<1e-6 && Math.abs(t.getZ(i))<1e-6);
+    assert.equal(t.getW(i),sign);
+  }
+  return [g.attributes.uv.array,t.array,g.index.array];
+}
+
+test('Pack UV0 preserves a normal map using another UV set', () => {
+  const g = mappedQuad(-1), original = g.attributes.tangent.array.slice();
+  assert.ok(packUVIslandsInPlace(g, {material:{normalMap:{channel:1}}}));
+  assert.deepEqual(g.attributes.tangent.array, original);
+});
+
+test('Pack never commits a partial edit if tangent generation fails', t => {
+  t.mock.method(console,'warn',()=>{});
+  const g = mappedQuad(-1), before = g.clone();
+  g.deleteAttribute('normal');
+  assert.equal(packUVIslandsInPlace(g),false);
+  for (const attr of ['uv','uv1','position','tangent']) {
+    assert.deepEqual(g.attributes[attr].array,before.attributes[attr].array);
+  }
+  assert.deepEqual(g.index.array,before.index.array);
+});
 
 test('agent measures real non-square texels and rotates charts without stretching or changing UV1', async () => {
   for (const forceJs of [true,false]) for (const [width,height] of [[1536,1024],[512,1024]]) {
@@ -72,6 +114,88 @@ test('winding in the editor is relative to the image origin and still flags an a
   const idx=g.index.array;
   [idx[0],idx[1]]=[idx[1],idx[0]];
   assert.equal(countFlippedUVTriangles(g,true),1);
+});
+
+// Compare all three edges per triangle. Axis-aligned UV bounds alone pass
+// for a stretched square turned through 45 degrees.
+function assertConformal(g,aspect,limit=1.00002) {
+  const {position:p,uv} = g.attributes;
+  for (let i=0;i<(g.index?.count??p.count);i+=3) {
+    const ids=[i,i+1,i+2].map(k=>g.index?.getX(k)??k);
+    const scales=ids.map((a,j)=>{
+      const b=ids[(j+1)%3];
+      const pixel=Math.hypot(aspect*(uv.getX(a)-uv.getX(b)),uv.getY(a)-uv.getY(b));
+      return pixel/Math.hypot(p.getX(a)-p.getX(b),p.getY(a)-p.getY(b),p.getZ(a)-p.getZ(b));
+    });
+    const ratio=Math.max(...scales)/Math.min(...scales);
+    assert.ok(ratio<=limit, 'density ratio '+ratio+' on aspect '+aspect);
+  }
+}
+
+test('LSCM solves and packs in image pixels, retaining UV1 on rectangular atlases', async()=>{
+  assert.ok(await initMeshKernel());
+  for (const aspect of [2,.5,1.5,1]) for (const forceJsSolver of [true,false]) {
+    const src = new THREE.PlaneGeometry(2,1);
+    src.setAttribute('uv1',src.attributes.uv.clone());
+    const output = unwrapMeshLSCM(src,{aspect,solver:'lscm',forceJsSolver});
+    assert.equal(output.userData._lscmAccelBackend,forceJsSolver?'js':'rust-wasm');
+    assertConformal(output,aspect);
+    assert.ok(packUVIslandsInPlace(output,{aspect,rotate:false}));
+    assertConformal(output,aspect);
+    assert.deepEqual(output.toNonIndexed().attributes.uv1.array,src.toNonIndexed().attributes.uv1.array);
+    const map=new THREE.Texture({width:aspect*512,height:512});
+    const mesh=new THREE.Mesh(src,new THREE.MeshStandardMaterial({map}));
+    const {uv}=createUvDecalTools({mesh:()=>mesh,changed(){}});
+    await uv.unwrap({assertActive(){},mutate:(_,f)=>f()},'x',{method:'lscm',forceJs:forceJsSolver});
+    assertConformal(mesh.geometry,aspect);
+  }
+});
+
+test('rectangular LSCM respects non-horizontal pins even for a single triangle',async()=>{
+  assert.ok(await initMeshKernel());
+  for(const aspect of [.5,2]) for(const triangles of [1,2]) for(const forceJsSolver of [true,false]) for(const vDown of [true,false]){
+    const src=new THREE.PlaneGeometry(1,1);
+    if(triangles===1) src.setIndex([0,2,1]);
+    const pinnedMap=new Map([[pointSpatialKey(-.5,.5,0),[.25,.5]], [pointSpatialKey(.5,.5,0),[.38,.65]]]);
+    const out=unwrapMeshLSCM(src,{aspect,pinnedMap,forceJsSolver,vDown});
+    assert.equal(countFlippedUVTriangles(out,vDown),0);
+    const {position:p,uv}=out.attributes;
+    let checked=0;
+    for(let i=0;i<p.count;i++){
+      const pin=pinnedMap.get(pointSpatialKey(p.getX(i),p.getY(i),0));
+      if(pin){assert.ok(Math.hypot(pin[0]-uv.getX(i),pin[1]-uv.getY(i))<1e-6);checked++;}
+    }
+    assert.equal(checked,2);
+    assertConformal(out,aspect);
+  }
+});
+
+test('an unrepresentable tangent update leaves the original UVs and geometry untouched',()=>{
+  const g=mappedQuad(1);
+  const mesh=new THREE.Mesh(g,[0,1].map(channel=>({normalMap:{channel}})));
+  const original=g.clone();
+  for (const method of ['lscm','reset','smart']) {
+    assert.throws(()=>projectMeshUVs(mesh,method,{aspect:2}),/multiple tangent frames/);
+    assert.equal(mesh.geometry,g);
+    for (const k of Object.keys(original.attributes)) {
+      assert.deepEqual(g.attributes[k].array,original.attributes[k].array);
+    }
+  }
+});
+
+test('inactive variants and clearcoat normals keep the frame of the UV channel they sample',()=>{
+  for (const slot of ['normalMap','clearcoatNormalMap']) {
+    const mesh=new THREE.Mesh(mappedQuad(-1),new THREE.MeshPhysicalMaterial());
+    const original=mesh.geometry.attributes.tangent.array.slice();
+    const alt=new THREE.MeshPhysicalMaterial();
+    alt[slot]=new THREE.Texture();
+    alt[slot].channel=1;
+    setVariantBinding(mesh,{variants:[{name:'Coat'}]},[{variants:[0],material:alt}]);
+    assert.ok(projectMeshUVs(mesh,'lscm',{aspect:2}));
+    assert.deepEqual(mesh.geometry.attributes.tangent.array,original);
+    mesh.material.normalMap=new THREE.Texture();
+    assert.throws(()=>projectMeshUVs(mesh,'lscm',{aspect:2}),/multiple tangent frames/);
+  }
 });
 
 test('Packing tilted UVs preserves every edge ratio in pixel space on wide, tall and square images', () => {
@@ -218,6 +342,7 @@ test('nearly coincident UV seams are not rounded away during split or rediscover
 });
 
 test('failed xatlas load still yields usable UVs, then initialization can retry',async t=>{
+  const coldPack = [-1,1].map(packQuad);
   const readFile=fs.readFile;
   const failed=t.mock.method(fs,'readFile',async (file,...args)=>{
     if(String(file).endsWith('xatlas.wasm'))throw Error('xatlas unavailable');
@@ -234,6 +359,7 @@ test('failed xatlas load still yields usable UVs, then initialization can retry'
     syncBuiltinESMExports();
   }
   await initXatlas();
+  assert.deepEqual([-1,1].map(packQuad),coldPack);
   assert.equal(unwrapMeshLSCM(new THREE.BoxGeometry()).userData._lscmAccelBackend,'xatlas-wasm');
 });
 
@@ -251,6 +377,21 @@ test('warmed xatlas, forced JS and seams retain distinct paths and no overlap',a
   assert.notEqual(cut.userData._lscmAccelBackend,'xatlas-wasm');
   assert.equal(cut.attributes.position.count,6);
   requirePacked(read(cut),2);
+});
+
+test('agent projections preserve real pixel density and orientation on top-left rectangular images',async()=>{
+  await initXatlas();
+  for (const method of ['lscm','smart','cube','xatlas']) for (const aspect of [2,.5]) {
+    const map=new THREE.Texture({width:aspect*512,height:512});
+    map.flipY=false;
+    const mesh=new THREE.Mesh(mappedQuad(-1),new THREE.MeshStandardMaterial({map}));
+    const {uv}=createUvDecalTools({mesh:()=>mesh,changed(){}});
+    await uv.unwrap({assertActive(){},mutate:(_,fn)=>fn()},'quad',{method});
+    assert.equal(countFlippedUVTriangles(mesh.geometry,true),0,method);
+    assertConformal(mesh.geometry,aspect,method==='xatlas'?1.003:1.0001);
+    const t=mesh.geometry.attributes.tangent;
+    for(let i=0;i<t.count;i++) assert.equal(t.getW(i),-1,method);
+  }
 });
 
 test('rotations, mirrors, zero gaps, real cut edges and duplicated triangle corners',()=>{

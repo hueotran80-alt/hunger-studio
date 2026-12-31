@@ -1168,7 +1168,7 @@ export class TimelineEngine extends EventEmitter {
    * đứng yên dù đã có clip.
    * @param {THREE.Object3D} object
    * @param {THREE.AnimationClip} clip
-   * @param {{ syncRange?: boolean, evaluate?: boolean, loop?: boolean }} [options] syncRange: nới endFrame cho đủ clip
+   * @param {{ syncRange?: boolean, evaluate?: boolean|'clip', loop?: boolean }} [options] syncRange: nới endFrame cho đủ clip
    * @returns {Object|null} entry trong this.clips
    */
   attachClip(object, clip, options = {}) {
@@ -1193,9 +1193,16 @@ export class TimelineEngine extends EventEmitter {
     // The preceding action has just restored the original values. A WBS
     // must not bake its currently sampled arm/leg into the next action.
     const rest = new Map();
-    for (const [node, key] of transforms) {
+    for (const [node, key, index] of transforms) {
       if (!rest.has(node.uuid)) rest.set(node.uuid, { node, fields: {} });
-      rest.get(node.uuid).fields[key] = node[key].toArray();
+      const { fields } = rest.get(node.uuid);
+      if (key === 'morphTargetInfluences') {
+        if (index == null) fields[key] = node[key].slice();
+        else {
+          const i = node.morphTargetDictionary?.[index] ?? Number(index);
+          if (Number.isInteger(i) && i >= 0 && i < node[key].length) (fields[key] ??= [])[i] = node[key][i];
+        }
+      } else fields[key] = node[key].toArray();
     }
     const mixer = new THREE.AnimationMixer(object);
     const action = mixer.clipAction(usableClip);
@@ -1217,9 +1224,14 @@ export class TimelineEngine extends EventEmitter {
       }
     }
 
-    // A staged import must not overwrite unrelated live edits by re-evaluating
-    // the entire scene. Normal interactive attachment still seeks immediately.
-    if (options.evaluate !== false) {
+    // A newly imported clip must be sampled before publication, but evaluating
+    // the whole timeline here would overwrite unrelated live edits. History
+    // replay still uses false and restores the captured pose itself.
+    if (options.evaluate === 'clip') {
+      mixer.setTime(this._clipTime(this.currentFrame));
+      object.updateWorldMatrix(true, true);
+      for (const { root } of collectVRMRoots(object)) updateVRMRuntime(root, 0, { resetSpring: true });
+    } else if (options.evaluate !== false) {
       this.evaluate(this.currentFrame);
       this._updateSceneVRMs(0, { resetSpring: true });
       this._lastVrmFrame = this.currentFrame;
@@ -1261,13 +1273,13 @@ export class TimelineEngine extends EventEmitter {
     return entry ? entry.clip : null;
   }
 
-  /**
-   * Đặt thời điểm của mọi clip gắn trên vật thể theo frame timeline.
-   * @param {number} frame
-   */
+  _clipTime(frame) {
+    return Math.max(0, (frame - this.startFrame) / this.fps);
+  }
+
   _evaluateClips(frame) {
     if (this.clips.size === 0) return;
-    const time = Math.max(0, (frame - this.startFrame) / this.fps);
+    const time = this._clipTime(frame);
     // A lone clip has no competing timeline writes. Reconcile once more
     // after a layer is removed (e.g. a driver that ran after the clip).
     const layered = this.tracks.size > 0 || this.nlaTracks.size > 0 || this.clips.size > 1 ||

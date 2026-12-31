@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { uvMatrix, requireSharedSampling } from '../core/texture-sampling.js';
+import { copyVariants } from '../core/material-variants.js';
 
 // The editable Three matrix is T*S*R. glTF KHR_texture_transform and USD
 // UsdTransform2d scale before rotating. Neither can directly encode shear.
@@ -79,6 +80,7 @@ export function prepareExchangeUVs(root, { usd = false, onlyVisible = true } = {
       return output;
     }
     mesh.material = Array.isArray(mesh.material) ? mesh.material.map(adjust) : adjust(mesh.material);
+    if (!usd) copyVariants(mesh, mesh, adjust);
   });
 }
 

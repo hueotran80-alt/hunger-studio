@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import * as THREE from 'three';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { withFileReaderStub } from './track4/test_helpers.mjs';
 import { makeGLB, fixture, names, cameraState, state, disposals, pauseDecode, changes } from './track4/gltf-import-fixture.mjs';
 
 test('positive control: direct StudioExporter.importGLTF integrates a real animated GLB', async t => {
@@ -17,6 +19,52 @@ test('positive control: direct StudioExporter.importGLTF integrates a real anima
   assert.equal(f.timeline.clips.get(model.uuid).clip.name, 'Walk');
   assert.equal(f.sm.activeObject, model);
   assert.equal(f.sm.undoStack.length, 1);
+});
+
+test('first imported sample is local, subframe-accurate and survives history without baking the rest pose', async t => {
+  const { old, timeline, exp, sm } = fixture(t);
+  const g = new THREE.PlaneGeometry();
+  g.morphTargetsRelative = true;
+  g.morphAttributes.position = [g.attributes.position.clone()];
+  const mesh = new THREE.Mesh(g,new THREE.MeshStandardMaterial());
+  mesh.name = 'Face';
+  mesh.morphTargetInfluences[0] = .125;
+  const scene = new THREE.Scene();
+  scene.add(mesh);
+  const clip = new THREE.AnimationClip('Talk',1,[
+    new THREE.VectorKeyframeTrack('Face.position',[0,1],[2,0,0, 6,0,0]),
+    new THREE.NumberKeyframeTrack('Face.morphTargetInfluences',[0,1],[.25,.75]),
+  ]);
+  const buffer = await withFileReaderStub(() => new GLTFExporter().parseAsync(scene,{binary:true,animations:[clip]}));
+  timeline.fps = 30;
+  timeline.setFrameRange(3,30);
+  timeline.seek(10.5);
+  old.position.set(33,44,55); // unsaved live edit on an unrelated keyframed object
+  const model = await exp.importGLTF(buffer);
+  const face = model.getObjectByName('Face');
+  const check = (x,w) => {
+    assert.equal(face.position.x,x);
+    assert.equal(face.morphTargetInfluences[0],w);
+  };
+  assert.deepEqual(old.position.toArray(),[33,44,55]);
+  check(3,.375);
+  assert.equal(timeline.clips.get(model.uuid).action.time,.25);
+  const bytes = (await exp.exportProjectPackage({download:false})).bytes;
+  sm.undo();
+  sm.redo();
+  check(3,.375);
+  timeline.seek(18);
+  check(4,.5);
+  timeline.seek(3);
+  check(2,.25);
+  const second = fixture(t);
+  await second.exp.importProjectPackage(bytes);
+  const loaded = second.sm.rootContainer.getObjectByName('Face');
+  assert.equal(loaded.position.x,3);
+  assert.equal(loaded.morphTargetInfluences[0],.375);
+  second.timeline.detachClip(second.sm.rootContainer.getObjectByName(model.name));
+  assert.equal(loaded.position.x,0);
+  assert.equal(loaded.morphTargetInfluences[0],.125);
 });
 for (const before of [true, false]) {
   test('P0-01 timeout ' + (before ? 'before decode' : 'during decode') + ': no mutation or redo ghost', async t => {

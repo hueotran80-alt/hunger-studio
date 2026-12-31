@@ -1,7 +1,7 @@
 // Share GLB and embed links. Keep upload, object URL ownership and teardown together.
 import './panel-strings.js';
 import { showPanel, hidePanel } from './panel-host.js';
-import { applyTranslations } from '../core/i18n.js';
+import { applyTranslations, t } from '../core/i18n.js';
 import { DEFAULT_OPTIONS, MAX_SHARE_BYTES, MAX_INLINE_MODEL_BYTES, encodeSharePayload, serializeEmbedOptions, buildShareUrl, buildHostedEmbedUrl, buildIframeSnippet, shareSizeVerdict, utf8ByteLength } from '../embed/embed-core.js';
 import { LOCAL_HOSTS, formatBytes } from './share-options.js';
 import { shareViewMethods } from './share-view.js';
@@ -262,7 +262,7 @@ export class ShareDialog {
       if (meshNodes) parts.push(`${meshNodes} ${meshNodes === 1 ? 'mesh' : 'meshes'}`);
       if (instances) parts.push(`${instances} ${instances === 1 ? 'instance' : 'instances'}`);
       parts.push(glbSize ? `GLB ${formatBytes(glbSize)}` : 'GLB not exported');
-      if (this.compatibleBlob) parts.push('Meshopt · DCC ' + formatBytes(this.compatibleBlob.size));
+      if (this.compatibleBlob) parts.push('Meshopt · ' + t('panel.compatibleGlb') + ' ' + formatBytes(this.compatibleBlob.size));
     }
     parts.push(linkSize ? `link ${formatBytes(linkSize)}` : 'no link');
     this._dom.meta.textContent = parts.join(' · ');
