@@ -133,9 +133,50 @@ export async function initUvTangents() {
   }
 }
 
+// A pack or affine UV edit keeps face order, even if it splits indices.
+// Recomputing W from scratch would lose the convention of the baked image.
+// Transfer handedness by the change in UV orientation. Keep authored XYZ
+// exactly when the constant-V direction (the U tangent) is unchanged.
+function transferFrame(before, after, channel, corners) {
+  const a = before.attributes[channel], b = after.attributes[channel];
+  const { position, tangent, normal } = before.attributes;
+  if (!a || !normal || tangent?.count !== position.count ||
+      (before.index?.count ?? position.count) * 4 !== corners.length) return;
+  const ids = before.index?.array, next = after.index?.array;
+  const p = new THREE.Vector3(), e = new THREE.Vector3(), du = new THREE.Vector3();
+  const t = new THREE.Vector3(), n = new THREE.Vector3();
+  for (let i = 0; i < corners.length/4; i += 3) {
+    const x = ids?.[i] ?? i, y = ids?.[i+1] ?? i+1, z = ids?.[i+2] ?? i+2;
+    const u = next?.[i] ?? i, v = next?.[i+1] ?? i+1, w = next?.[i+2] ?? i+2;
+    const dy = a.getY(y)-a.getY(x), dz = a.getY(z)-a.getY(x);
+    const dv = b.getY(v)-b.getY(u), dw = b.getY(w)-b.getY(u);
+    const det = (a.getX(y)-a.getX(x))*dz - (a.getX(z)-a.getX(x))*dy;
+    const dest = (b.getX(v)-b.getX(u))*dw - (b.getX(w)-b.getX(u))*dv;
+    if (!det || !dest) continue;
+    const hand = Math.sign(det)*Math.sign(dest);
+    // Allow for the rounding of two Float32 endpoints in the packed tile.
+    const sameAxis = Math.abs(dy*dw-dz*dv) <= 2**-22 * (Math.abs(dy)+Math.abs(dz)+Math.abs(dv)+Math.abs(dw));
+    const direction = hand * Math.sign(dy*dv + dz*dw);
+    p.fromBufferAttribute(position,x);
+    du.fromBufferAttribute(position,y).sub(p).multiplyScalar(dz)
+      .addScaledVector(e.fromBufferAttribute(position,z).sub(p),-dy).normalize();
+    for (let j = i; j < i+3; ++j) {
+      const k = ids?.[j] ?? j, sign = tangent.getW(k);
+      t.fromBufferAttribute(tangent,k);
+      n.fromBufferAttribute(normal,k);
+      // Invalid/obsolete buffers (including a tangent perpendicular to U)
+      // keep the newly generated frame.
+      if (!(Math.abs(sign) === 1 && Math.abs(t.lengthSq()-1) < .01 &&
+            Math.abs(t.dot(n)) < .01 && Math.abs(t.dot(du)) > 1e-7)) continue;
+      if (sameAxis && direction) t.multiplyScalar(direction).toArray(corners,4*j);
+      corners[4*j+3] = sign * hand;
+    }
+  }
+}
+
 // The handedness belongs to a corner, not a position. Split only conflicts,
 // remapping all channels, skin weights and morph targets together.
-export function refreshUvTangents(g, uvName = 'uv', material) {
+export function refreshUvTangents(g, uvName = 'uv', material, before) {
   if (!g.attributes.tangent) return;
   const channels = new Set();
   for (const mat of [material].flat()) {
@@ -161,6 +202,7 @@ export function refreshUvTangents(g, uvName = 'uv', material) {
   if (corners.length !== 4 * (ids?.length ?? position.count) || !corners.every(Number.isFinite)) {
     throw new Error('Tangent generation returned an invalid frame.');
   }
+  if (before) transferFrame(before, g, uvName, corners);
   if (!ids) {
     g.setAttribute('tangent', new THREE.BufferAttribute(corners, 4));
     return;

@@ -170,7 +170,14 @@ test('rectangular LSCM respects non-horizontal pins even for a single triangle',
     const src=new THREE.PlaneGeometry(1,1);
     if(triangles===1) src.setIndex([0,2,1]);
     const pinnedMap=new Map([[pointSpatialKey(-.5,.5,0),[.25,.5]], [pointSpatialKey(.5,.5,0),[.38,.65]]]);
-    const out=unwrapMeshLSCM(src,{aspect,pinnedMap,forceJsSolver,vDown});
+    const opts={aspect,pinnedMap,forceJsSolver,vDown};
+    const out=unwrapMeshLSCM(src,{...opts,pack:false});
+    if (aspect===.5 && vDown) {
+      // The third vertex is at U=-.05. A free solve is valid, but this
+      // pinned chart cannot fit a single tile without moving its pins.
+      assert.ok(out.attributes.uv.array.some(c=>c<0));
+      assert.throws(()=>unwrapMeshLSCM(src,opts),/pinned UV layout/);
+    } else assertPins(unwrapMeshLSCM(src,opts),pinnedMap);
     assert.equal(countFlippedUVTriangles(out,vDown),0);
     assertPins(out,pinnedMap);
     assertConformal(out,aspect);
@@ -378,13 +385,14 @@ test('warmed xatlas, forced JS and seams retain distinct paths and no overlap',a
   // Exercise the editor's shared entry point, not just the low-level solver.
   const box=new THREE.Mesh(g.clone());
   assert.ok(projectMeshUVs(box,'lscm',{}));
-  assert.equal(box.geometry.userData._lscmAccelBackend,'xatlas-wasm');boxCheck(box.geometry);
+  assert.equal(box.geometry.userData._lscmAccelBackend,'js');boxCheck(box.geometry);
+  assert.deepEqual(box.geometry.attributes.uv.array,unwrapMeshLSCM(g,{forceJsSolver:true}).attributes.uv.array);
   for(const aspect of [2,.5]){
     const mesh=new THREE.Mesh(mappedQuad(-1));
     const uv1=mesh.geometry.toNonIndexed().attributes.uv1.array;
     assert.ok(projectMeshUVs(mesh,'lscm',{aspect,vDown:true}));
     const result=mesh.geometry;
-    assert.equal(result.userData._lscmAccelBackend,'xatlas-wasm');
+    assert.equal(result.userData._lscmAccelBackend,'rust-wasm');
     assertConformal(result,aspect,1.003);
     assert.equal(countFlippedUVTriangles(result,true),0);
     assert.deepEqual(result.toNonIndexed().attributes.uv1.array,uv1);

@@ -124,7 +124,7 @@ test('light gizmos do not travel in GLB extras or replace authored metadata',()=
   const ext='KHR_lights_punctual';
   const e=project(), {root}=await e.prepareGLTF(sample(d=>{
     d.extensionsUsed.push(ext);
-    d.extensions[ext]={lights:[{type:'directional'}]};
+    d.extensions[ext]={lights:[{type:'directional',name:'Sun source'}]};
     d.nodes.push({name:'Key',extras:{label:{lightHelper:'author'}},extensions:{[ext]:{light:0}}});
     d.scenes[0].nodes.push(3);
   }));
@@ -134,6 +134,9 @@ test('light gizmos do not travel in GLB extras or replace authored metadata',()=
   lamp.userData._shadowDesired=true;
   const doc=await glb(e,root);
   const l=doc.nodes.find(n=>n.extensions?.[ext]);
+  assert.equal(l.name,'Key');
+  assert.equal(doc.extensions[ext].lights[0].name,'Sun source');
+  assert.ok(!JSON.stringify(doc).includes('_gltfLightName'));
   assert.deepEqual(l.extras.label,{lightHelper:'author'});
   assert.equal(l.children,undefined);
   for (const field of ['lightHelper','influenceOverlay','showInfluence','lightHelperSelected','_shadowDesired']) {
@@ -141,6 +144,12 @@ test('light gizmos do not travel in GLB extras or replace authored metadata',()=
   }
   assert.equal(lamp.userData.lightHelper,helper);
   assert.equal(lamp.userData.showInfluence,true);
+  e.sceneManager.addObject(root);
+  const next = project();
+  await next.importProjectPackage((await e.exportProjectPackage({download:false})).bytes);
+  const reopened = await glb(next,next.sceneManager.rootContainer);
+  assert.equal(reopened.extensions[ext].lights[0].name,'Sun source');
+  assert.equal(reopened.nodes.find(n=>n.extensions?.[ext]).name,'Key');
 }));
 
 test('an edited aim changes the light direction and keeps user content on the original parent',()=>withFileReaderStub(async()=>{

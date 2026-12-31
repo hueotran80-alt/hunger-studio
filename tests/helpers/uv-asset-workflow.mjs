@@ -152,6 +152,7 @@ export async function checkUV(ctx,tmp){
   const {ev,folder,run,load,stage,record,shot,reset,assertClean}=ctx;
   await ctx.size(1440,1000);
   const results=[];
+  let coldUV;
   const cases=folder?[
     ['fresh-lscm-cube.wbs','lscm',12],
     ['smart-uv-cube-before-pack.wbs','pack',12],
@@ -176,7 +177,11 @@ export async function checkUV(ctx,tmp){
     await ev('sceneManager.redo();true');
     assert.deepEqual((await run(snapshot)).uv,packed.uv);
     const result={file,mode,baseline,projected:auditUV(projected),packed:auditUV(packed),backend:projected.backend};
-    if(mode==='lscm')assert.equal(projected.backend,warm?'xatlas-wasm':'js','unexpected unwrap backend');
+    if(mode==='lscm'){
+      assert.equal(projected.backend,'js','closed unseamed Cube must use the LSCM planar fallback');
+      if(!folder && !warm)coldUV=projected.uv;
+      if(!folder && warm)assert.deepEqual(projected.uv,coldUV,'warming xatlas changed the LSCM command');
+    }
     if(mode==='smart')assert.equal(projected.backend,undefined,'stale LSCM solver tag');
     if(file==='smart-uv-cube.wbs'||file==='smart'){
       result.paint=await paintOpposites(ctx);

@@ -9,6 +9,14 @@
 
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 31/12/2026 · Đưa bản sửa trao đổi mô hình sau PR #55 từ `8350736` lên nhánh `fix/model-interchange-uv-animation`. Trước khi cập nhật nhật ký, đã đối chiếu tên và SHA-256 của 37 tệp với bản nghiệm thu. PASS `git diff HEAD --check` và `npm run check:docs`. Ảnh mẫu, tệp bên nhận và hồ sơ gốc được lưu ngoài kho mã. Xem kết quả CI theo commit trên GitHub Actions.
+
+> 31/12/2026 · Sau PR #55, nhánh cục bộ `fix/model-interchange-uv-animation` từ `8350736`. Đã sửa đơn vị FBX, STL in, gắn xương, chuyển động nhóm cha và tỷ lệ FBX, đích morph khi trùng tên, tiếp tuyến gốc, ghim UV và cách chọn LSCM. Giữ RGB tuyến tính của đèn WBS, phân biệt lỗi nạp công cụ với hủy thao tác, giữ màu thấy được trên PNG có alpha khi Share. Sửa thêm Reset trong Embed khi camera còn trượt. PASS `npm run build`, `node --import ./tests/three-resolve-hooks.mjs --test --test-concurrency=1 tests/test_delivery_exchange.mjs tests/test_delivery_surface.mjs`, `node --import ./tests/three-resolve-hooks.mjs tests/test_track45a_mutation_gate.mjs`, `node tests/test_asset_integrity_browser.mjs dev --case uv`, `node tests/test_asset_integrity_browser.mjs dist --case uv`, `node tests/test_track53_inspector_agent.mjs dist` và `node tests/test_track3_embed_e2e.mjs`. Không đổi ngưỡng JS. Chưa merge.
+
+> Đã kiểm lại tệp của Dot bằng Blender 4.5.16, PrusaSlicer 2.9.8, glTF Transform và trình đọc Three.js. PASS `/bin/zsh "$W/replay.zsh" evidence` từ gói đối chiếu cục bộ và so lại `overview.json`. Không thấy lỗi định dạng trên 30 GLB, có cảnh báo ở 14 tệp. Đo 83 tư thế và so thêm với nội suy glTF. Atlas mẫu sau mở lại lệch ghim 0 px. Share giữ 409.037 điểm màu có alpha dương, tạo lại màu ẩn nên ảnh lọc mipmap vẫn lệch ở viền. Xem [phạm vi](docs/MODEL_FIDELITY.md). Chưa thử in vật lý hay chạy full CI.
+
+> 31/12/2026 · Kiểm chứng độc lập sau PR #55 tại `8350736`, chỉ nghiệm thu. Đính chính kết luận về Unwrap bên dưới. Cùng nút LSCM trên dist tạo 72/72 giá trị UV khác nhau ở Cube tùy xatlas đã nạp hay chưa. Pack có thể đảo toàn bộ dấu W của tiếp tuyến trên Mirror dù ảnh normal giữ nguyên. Ghim một đảo chưa bảo vệ phần còn lại của atlas. Các luồng bàn giao còn bị chặn gồm trùng tên khi xuất morph GLB, đơn vị FBX, liên kết xương FBX và đơn vị STL in. Hai tệp FBX thử riêng mất chuyển động từ nhóm cha hoặc kênh tỷ lệ khi mở bằng Blender. Cần đo lại tệp xuất thật sau sửa. Bản sao thay ma trận và góc xoay chỉ để xác định nguyên nhân.
+
 > 31/12/2026 · PR #55, Unwrap chính từ giao diện. Sau khi nạp xatlas, hàm chung của Edit Mode và UV Editor vẫn ép LSCM. Tái hiện ở Chromium và bằng lưới thử gọi thẳng `projectMeshUVs`. Đã trả lại chọn tự động, tôn trọng yêu cầu thuật toán, đường cắt và điểm ghim. PASS `node tests/test_asset_integrity_browser.mjs dist --case uv` sau `npm run build`, cả ba ca từ 30 cặp chồng xuống 0. PASS `node tests/test_track53_inspector_agent.mjs dist` ở 6.356.546 byte. PASS `REQUIRE_NO_SKIPS=1 node --import ./tests/three-resolve-hooks.mjs --test --test-concurrency=1 tests/test_{uv_chart_integrity,track429_abc,gltf_variants,project_fidelity,cad_roundtrip,xatlas_uv}.mjs` với 81/81, gồm cả tiếp tuyến trên ảnh ngang và dọc.
 
 > 31/12/2026 · PR #55, CI 52892118386. Tái hiện Layout tải 6.387.199 byte JS khi mở, vượt ngưỡng 6.376.225. Chỉ nạp phần lệnh UV/Decal của Agent khi gọi. Giữ bộ tạo tiếp tuyến sẵn sàng cho thao tác UV trực tiếp. PASS `npm run build`, `node tests/test_track53_inspector_agent.mjs dist` với 6.356.560 byte, một lệnh bị hủy độc lập khi nạp và một lệnh đọc đúng UV của lưới. PASS `node --import ./tests/three-resolve-hooks.mjs tests/test_track45a_mutation_gate.mjs` với 15/15 mutation bị phát hiện đúng nguyên nhân.
@@ -378,6 +386,12 @@
 ---
 
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 31/12/2026 · Kiểm tra bàn giao sau PR #55 giữ nguyên bộ đếm AUD và yêu cầu CI. Không thay đổi cấu hình phát hành hay thu phí.
+
+> 31/12/2026 · Bản sửa cục bộ sau PR #55 được đối chiếu theo bảy P1, ba P2, hai trường hợp FBX bổ sung và Reset trong Embed. Giữ nguyên trạng thái và bộ đếm AUD. Kết quả từng tệp không mở rộng phạm vi bảo đảm của định dạng.
+
+> 31/12/2026 · Đối chiếu sau PR #55 ghi nhận bảy P1 và ba P2 theo hồ sơ Dot. Các ca trùng được gom theo lỗi. Giữ nguyên trạng thái và bộ đếm AUD trong phiên chỉ nghiệm thu.
 
 > 31/12/2026 · PR #55 giữ nguyên bộ đếm AUD và ngưỡng khởi động Layout. Kiểm tra tích hợp bảy sửa đổi, phần nạp lệnh UV/Decal và đường chọn xatlas không thay đổi điều kiện phát hành.
 

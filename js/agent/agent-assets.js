@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AgentError, assertArg } from './agent-core.js';
 import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
+import { fbxInMetres } from '../exporters/simple-geometry.js';
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const TYPES = ['glb', 'gltf', 'vrm', 'fbx', 'obj', 'stl', 'ply', 'hdr', 'exr', 'texture'];
@@ -125,7 +126,8 @@ export function createAssetTools(ctx) {
       }, { manager, dracoDecoderPath: new URL('vendor/three/addons/libs/draco/gltf/', local).href });
     } else if (type === 'fbx') {
       const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js');
-      object = new FBXLoader(manager).parse(buffer, base); clips = object.animations || [];
+      object = fbxInMetres(new FBXLoader(manager).parse(buffer, base), message => ctx.app.exporter.showToast(message,'warn'));
+      clips = object.animations || [];
     } else if (type === 'obj') {
       const { OBJLoader } = await import('three/addons/loaders/OBJLoader.js');
       object = new OBJLoader(manager).parse(new TextDecoder().decode(buffer));
@@ -136,7 +138,9 @@ export function createAssetTools(ctx) {
     if (opts.position) { assertArg(opts.position.length === 3 && opts.position.every(Number.isFinite), 'position must be [x,y,z].'); object.position.fromArray(opts.position); }
     if (opts.scale !== undefined) {
       assertArg(Number.isFinite(opts.scale) || (Array.isArray(opts.scale) && opts.scale.length === 3 && opts.scale.every(Number.isFinite)), 'scale must be a number or [x,y,z].');
-      if (Array.isArray(opts.scale)) object.scale.fromArray(opts.scale); else object.scale.setScalar(opts.scale);
+      const factor = Array.isArray(opts.scale) ? new THREE.Vector3().fromArray(opts.scale) : new THREE.Vector3().setScalar(opts.scale);
+      if (type === 'fbx') object.scale.multiply(factor);
+      else object.scale.copy(factor);
     }
     const name = opts.name || file?.name?.replace(/\.[^.]+$/, '') || new URL(url, local).pathname.split('/').pop().replace(/\.[^.]+$/, '') || 'Imported_Model';
     const result = await activeCtx.mutate('Import asset', () => {
@@ -145,7 +149,7 @@ export function createAssetTools(ctx) {
       if (ctx.scan().length + importedCount > 5000) throw new AgentError('E_TOO_LARGE', 'Scene object limit reached.');
       ctx.app.exporter._integrateImportedObject(object, name, clips);
       ctx.assignHierarchy(object);
-      object.animations = clips;
+      clips = object.animations;
       const assetId = `asset_${++counter}`;
       const textures = [], bones = [];
       object.traverse(o => {

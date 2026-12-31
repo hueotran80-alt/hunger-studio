@@ -1,0 +1,262 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { crc32 } from 'node:zlib';
+import { PNG } from 'pngjs';
+import * as T from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EmbedViewer } from '../js/embed/embed-viewer.js';
+import { createUvDecalTools } from '../js/agent/agent-uv-decal.js';
+import { toErrorObject } from '../js/agent/agent-core.js';
+import { publicColorPng } from '../js/exporters/share-images.js';
+import { refreshUvTangents } from '../js/core/geometry/vertex-data.js';
+import { pointSpatialKey, uvPinKey, uvPins, movePins } from '../js/core/geometry/uv-pins.js';
+import { packUVIslandsInPlace, projectMeshUVs, unwrapMeshLSCM } from '../js/core/geometry/uv-unwrap.js';
+import { requirePacked } from './helpers/uv-triangle-audit.mjs';
+import { UVEditorUI } from '../js/ui/uv-editor.js';
+import { SceneManager } from '../js/core/scene-manager.js';
+
+test('Embed reset and setCamera stop a running orbit and pan, retaining user settings',()=>{
+  const v=Object.create(EmbedViewer.prototype);
+  const camera=v.camera=new T.PerspectiveCamera();
+  v._homePosition=camera.position.set(2,3,4).clone();
+  v._homeTarget=new T.Vector3(0,.25,0);
+  const c=v.controls=new OrbitControls(camera);
+  c.domElement={clientHeight:500};
+  c.enableDamping=true; c.dampingFactor=.075;
+  v._emit=()=>{}; v.getState=()=>({});
+  const check=(position,target)=>{
+    for (let i=0;i<120;i++) {
+      assert.ok(camera.position.distanceTo(position)<1e-10,'old rotation changed the requested camera');
+      assert.ok(c.target.distanceTo(target)<1e-10,'old pan changed the requested target');
+      c.update(1/60);
+    }
+    assert.equal(c.enableDamping,true);
+    assert.equal(c.dampingFactor,.075);
+    assert.equal(v._needsFrame,true);
+  };
+  c.rotateLeft(.8); c.pan(50,55);
+  v.resetView();
+  check(v._homePosition,v._homeTarget);
+  const set=data=>v._handleMessage({data:{type:'studio-embed',action:'setCamera',...data}});
+  const goal=new T.Vector3(1,0,0);
+  c.rotateUp(.4); c.pan(-12,18); v._needsFrame=false;
+  const pos=camera.position.clone();
+  set({target:goal.toArray()});
+  check(pos,goal);
+  c.rotateLeft(.5);
+  set({position:[4,1,2]});
+  check(new T.Vector3(4,1,2),goal);
+});
+
+function tools(g) {
+  const mesh=new T.Mesh(g,new T.MeshStandardMaterial());
+  const {uv}=createUvDecalTools({mesh:()=>mesh,changed(){}});
+  const req={assertActive(){},mutate:(_,fn)=>fn()};
+  return {mesh,uv,req};
+}
+function projection() {
+  const mesh=new T.Mesh(new T.BoxGeometry());
+  assert.equal(projectMeshUVs(mesh,'lscm'),true);
+  assert.notEqual(mesh.geometry.userData._lscmAccelBackend,'xatlas-wasm');
+  return mesh.geometry.attributes.uv.array.slice();
+}
+test('local xatlas fetch failure is retryable and cannot change LSCM or commit an edit',async t=>{
+  const before=projection(), g=new T.BoxGeometry();
+  const {mesh,uv,req}=tools(g);
+  const real=fs.readFile;
+  const mock=t.mock.method(fs,'readFile',async (file,...a)=>{
+    if (String(file).endsWith('xatlas.wasm')) throw new TypeError('Failed to fetch');
+    return real(file,...a);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(uv.unwrap(req,'m',{method:'xatlas',forceJs:true}),e=>{
+      const err=toErrorObject(e,'uv.unwrap');
+      assert.equal(err.code,'E_DEPENDENCY');
+      assert.match(err.hint,/retry/i);
+      assert.doesNotMatch(err.hint,/allowlist|proxy|https?:/i);
+      return true;
+    });
+    assert.equal(mesh.geometry,g);
+    assert.equal(toErrorObject(new TypeError('Failed to fetch'),'assets.importURL').code,'E_CORS');
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const out=await uv.unwrap(req,'m',{method:'xatlas',forceJs:true});
+  assert.equal(out.accelBackend,'xatlas-wasm');
+  assert.notEqual(mesh.geometry,g);
+  assert.deepEqual(projection(),before);
+});
+
+function tile() {
+  const g=new T.BufferGeometry();
+  g.setAttribute('position',new T.Float32BufferAttribute(
+    [0,0,0, 1,0,0, 1,1,0, 0,1,0, 2,0,0, 3,0,0, 3,1,0, 2,1,0],3));
+  g.setIndex([0,1,2,0,2,3,4,5,6,4,6,7]);
+  g.computeVertexNormals();
+  const uv=new T.Float32BufferAttribute(
+    [.125,.125, .375,.125, .375,.375, .125,.375, 0,0, 1,0, 1,1, 0,1],2);
+  g.setAttribute('uv',uv);
+  g.setAttribute('uv1',uv.clone());
+  g.userData._uvPinned={[pointSpatialKey(0,0,0)]:[.125,.125],[pointSpatialKey(1,0,0)]:[.375,.125]};
+  return g;
+}
+function check(g) {
+  const {uv,position}=g.attributes;
+  requirePacked({uv:Array.from(uv.array),indices:g.index && Array.from(g.index.array)},4);
+  const found=new Set(), pins=uvPins(g);
+  for (let i=0;i<position.count;i++) {
+    const id=pointSpatialKey(position.getX(i),position.getY(i),position.getZ(i));
+    if (!pins.has(id)) continue;
+    assert.deepEqual([uv.getX(i),uv.getY(i)],pins.get(id));
+    found.add(id);
+  }
+  assert.equal(found.size,pins.size);
+}
+test('one or two pins anchor a chart while free charts still have to fit and avoid it',async()=>{
+  for (const single of [false,true]) {
+    const g=tile();
+    if (single) delete g.userData._uvPinned[pointSpatialKey(1,0,0)];
+    const original=g.attributes.uv.array.slice();
+    const unwrapped=unwrapMeshLSCM(g,{solver:'lscm',forceJsSolver:true});
+    check(unwrapped);
+    assert.ok(packUVIslandsInPlace(unwrapped,{rotate:true}));
+    check(unwrapped);
+    assert.deepEqual(g.attributes.uv.array,original);
+    const {mesh,uv,req}=tools(g);
+    await uv.pack(req,'m',{forceJs:true});
+    check(mesh.geometry);
+    const pinned=mesh.geometry.userData._uvPinned;
+    await uv.pack(req,'m',{channel:1,forceJs:true});
+    assert.deepEqual(mesh.geometry.userData._uvPinned,pinned);
+    check(mesh.geometry);
+    await assert.rejects(uv.unwrap(req,'m',{method:'xatlas'}),/Unpin/i);
+  }
+});
+test('out-of-tile, conflicting and stale pins leave topology and coordinates intact',async()=>{
+  for (const mode of ['outside','overlap','missing']) {
+    const g=tile(),pins=g.userData._uvPinned;
+    if (mode==='outside') g.attributes.uv.setY(2,1.01);
+    if (mode==='overlap') pins[pointSpatialKey(2,0,0)]=[0,0];
+    if (mode==='missing') pins[pointSpatialKey(0,0,0)]=[.78,.82];
+    const before=g.clone();
+    assert.equal(packUVIslandsInPlace(g),false);
+    const {mesh,uv,req}=tools(g);
+    await assert.rejects(uv.pack(req,'m',{forceJs:true}),/pinned UV/);
+    assert.equal(mesh.geometry,g);
+    assert.deepEqual(g.index.array,before.index.array);
+    assert.deepEqual(g.attributes.uv.array,before.attributes.uv.array);
+    assert.deepEqual(g.userData,before.userData);
+  }
+});
+
+test('a deliberate edit follows the correct side of a UV seam without leaving a stale pin',async()=>{
+  const g=tile(), k=pointSpatialKey(0,0,0);
+  g.attributes.position.setXYZ(4,0,0,0);
+  g.userData._uvPinned={[uvPinKey(k,.125,.125)]:[.125,.125]};
+  const moved=g.clone();
+  moved.attributes.uv.setXY(0,.25,.25);
+  movePins(g,moved);
+  assert.deepEqual(g.userData._uvPinned,{[uvPinKey(k,.125,.125)]:[.125,.125]});
+  assert.deepEqual(moved.userData._uvPinned,{[uvPinKey(k,.25,.25)]:[.25,.25]});
+  const {mesh,uv,req}=tools(g);
+  await uv.transform(req,'m',{offset:[.125,.125],forceJs:true});
+  assert.deepEqual(mesh.geometry.userData._uvPinned,moved.userData._uvPinned);
+});
+
+test('pin and unpin apply immediately and undo independently even after a geometry replacement',()=>{
+  const sm=new SceneManager(new T.Scene()), mesh=new T.Mesh(tile());
+  delete mesh.geometry.userData._uvPinned;
+  const sibling=mesh.geometry.clone();
+  sm.addObject(mesh,null,true,true);
+  const ui=Object.assign(Object.create(UVEditorUI.prototype),{
+    sceneManager:sm, selectedUVVertices:new Set([0,1]), _getActiveMesh:()=>mesh,
+    render(){},
+  });
+  assert.ok(ui.pinSelected());
+  assert.equal(uvPins(mesh.geometry).size,2);
+  assert.equal(uvPins(sibling).size,0);
+  const h=sm.undoStack.length;
+  assert.equal(ui.pinSelected(),false);
+  assert.equal(sm.undoStack.length,h);
+  mesh.geometry=mesh.geometry.clone();
+  sm.undo(); assert.equal(uvPins(mesh.geometry).size,0);
+  sm.redo(); assert.equal(uvPins(mesh.geometry).size,2);
+  ui.pinSelected(true); assert.equal(uvPins(mesh.geometry).size,0);
+  sm.undo(); assert.equal(uvPins(mesh.geometry).size,2);
+  sm.redo(); assert.equal(uvPins(mesh.geometry).size,0);
+});
+
+test('authored tangent sign survives pack and positive rotation, flips only on reflection',async()=>{
+  const plane=()=>{
+    const g=new T.PlaneGeometry(1,1);
+    const u=g.attributes.uv;
+    for (let i=0;i<u.count;i++) u.setX(i,u.getX(i)*.25);
+    g.setAttribute('tangent',new T.Float32BufferAttribute(Array(4).fill([1,0,0,-1]).flat(),4));
+    return g;
+  };
+  const g=plane(), start=g.attributes.tangent.array.slice();
+  assert.ok(packUVIslandsInPlace(g,{rotate:false}));
+  assert.deepEqual(g.attributes.tangent.array,start);
+  assert.ok(packUVIslandsInPlace(g,{rotate:true}));
+  const rotated=g.attributes.tangent;
+  for (let i=0;i<rotated.count;i++) {
+    assert.ok(Math.abs(rotated.getY(i))>.999);
+    assert.equal(rotated.getW(i),-1);
+  }
+  const prior=plane(), flipped=prior.clone(), uv=flipped.attributes.uv;
+  for (let i=0;i<uv.count;i++) uv.setX(i,1-uv.getX(i));
+  refreshUvTangents(flipped,'uv',null,prior);
+  const t=flipped.attributes.tangent;
+  for (let i=0;i<t.count;i++) { assert.equal(t.getX(i),-1); assert.equal(t.getW(i),1); }
+  for (const forceJs of [false,true]) {
+    const {mesh,uv,req}=tools(plane());
+    await uv.pack(req,'m',{forceJs,rotate:false});
+    const attr=mesh.geometry.attributes.tangent;
+    for (let i=0;i<attr.count;i++) { assert.equal(attr.getX(i),1); assert.equal(attr.getW(i),-1); }
+  }
+});
+
+function png(filterType,secret,alpha=[0,0,0,1,255,0,0,128,0,0,0,0]) {
+  const data=Buffer.from(alpha.flatMap((a,i)=>a?[i*7,155,231,a]:[secret,65,23,0]));
+  const raw=PNG.sync.write({width:4,height:3,data},{filterType});
+  const text=Buffer.from('Meta\0hidden text '+secret);
+  const chunk=Buffer.alloc(12+text.length);
+  chunk.writeUInt32BE(text.length); chunk.write('tEXt',4); text.copy(chunk,8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4,-4)),chunk.length-4);
+  return Buffer.concat([raw.subarray(0,33),chunk,raw.subarray(33)]);
+}
+test('Share keeps straight alpha edges exactly, independent of PNG filters, text and invisible RGB',async()=>{
+  const control=await publicColorPng(png(0,3),4,3);
+  assert.ok(control);
+  for (const f of [0,1,2,3,4]) {
+    const input=png(f,100+f), output=await publicColorPng(input,4,3);
+    assert.deepEqual(output,control);
+    assert.equal(Buffer.from(output).includes('tEXt'),false);
+    const a=PNG.sync.read(input).data,b=PNG.sync.read(Buffer.from(output)).data;
+    for (let i=0;i<a.length;i+=4) {
+      assert.equal(b[i+3],a[i+3]);
+      if (a[i+3]) assert.deepEqual(b.subarray(i,i+4),a.subarray(i,i+4));
+      else assert.deepEqual([b[i+1],b[i+2]],[155,231]);
+    }
+  }
+  // A transparent pixel between two coloured edges must not pick the first
+  // scan direction, or retain any of the source RGB at zero alpha.
+  for (const [width,height] of [[3,1],[1,3]]) {
+    const pair=Buffer.from([200,10,0,153, 37,27,62,0, 10,20,194,255]);
+    const encoded=PNG.sync.write({width,height,data:pair});
+    const clean=await publicColorPng(encoded,width,height);
+    const pixels=PNG.sync.read(Buffer.from(clean)).data;
+    assert.deepEqual([...pixels.subarray(4,8)],[105,15,97,0]);
+  }
+  const all=await publicColorPng(png(4,80,new Array(12).fill(0)),4,3);
+  assert.deepEqual(PNG.sync.read(Buffer.from(all)).data,Buffer.alloc(48));
+  const bad=png(0,3);
+  assert.ok(!await publicColorPng(bad,3,4));
+  assert.ok(!await publicColorPng(Buffer.concat([bad,Buffer.from('x')]),4,3));
+  bad[bad.length-14]^=1;
+  assert.ok(!await publicColorPng(bad,4,3));
+});

@@ -65,6 +65,14 @@ export function projectSceneState(root, graph, sourceVersion) {
   if (!Array.isArray(aimIds)) throw new Error('Invalid glTF light targets.');
   const aims = new Set(aimIds);
   if (aims.size !== aimIds.length) throw new Error('Duplicate glTF light target.');
+  // Light.toJSON also packs linear RGB into sRGB8. Match the actual saved
+  // nodes by UUID so excluded system lights never enter the project.
+  const lights = new Map();
+  function collectLights(def) {
+    if (def.type?.endsWith('Light')) lights.set(def.uuid, def);
+    for (const child of def.children || []) collectLights(child);
+  }
+  if (graph.object) collectLights(graph.object);
   let packedPhysical = false;
   const materials = new Map((graph.materials || []).map(m => [m.uuid, m]));
   const textures = new Map((graph.textures || []).map(t => [t.uuid, t]));
@@ -80,6 +88,27 @@ export function projectSceneState(root, graph, sourceVersion) {
       (graph.studioLightAims ??= []).push(node.uuid);
     } else if (node !== root && node.isGroup && node.userData._gltfDocument === true) {
       (graph.studioGltfDocuments ??= []).push(node.uuid);
+    }
+    if (node.isLight && lights.has(node.uuid)) {
+      const def = lights.get(node.uuid);
+      if (reading) {
+        delete node.userData._gltfLightName;
+        if (def.studioLightName !== undefined) {
+          if (typeof def.studioLightName !== 'string') throw new Error('Invalid light definition name.');
+          node.userData._gltfLightName = def.studioLightName;
+        }
+      } else {
+        if (typeof node.userData._gltfLightName === 'string') def.studioLightName = node.userData._gltfLightName;
+        def.studioLinearColors = { color:node.color.toArray() };
+        if (node.groundColor?.isColor) def.studioLinearColors.groundColor = node.groundColor.toArray();
+      }
+      const colors = def.studioLinearColors;
+      // Older files only contain the quantized Three compatibility fields.
+      if (colors !== undefined) {
+        if (!table(colors, (rgb,k) => (k === 'color' || k === 'groundColor') && node[k]?.isColor && vector(rgb,3)) ||
+            !colors.color || (node.groundColor?.isColor && !colors.groundColor)) throw new Error('Invalid linear light color.');
+        if (reading) for (const [k,rgb] of Object.entries(colors)) node[k].fromArray(rgb);
+      }
     }
     if (!node.material) return;
     for (const material of [node.material, variantMaterials(node)].flat()) {

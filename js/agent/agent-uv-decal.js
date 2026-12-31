@@ -6,13 +6,15 @@
  */
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
-import { AgentError } from './agent-core.js';
+import { AgentError, dependencyError } from './agent-core.js';
 import { extractTightFloat32, initUvTangents, refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { extractEdgeAdjacentUVIslands } from '../core/geometry/uv-charts.js';
 import { uvAtlas, atlasMetric, tangentMaterials } from '../core/geometry/uv-atlas.js';
-import { unwrapGeometryXatlas } from '../core/geometry/xatlas-adapter.js';
+import { uvPins, movePins } from '../core/geometry/uv-pins.js';
+import { initXatlas, unwrapGeometryXatlasSync } from '../core/geometry/xatlas-adapter.js';
 import {
   unwrapMeshLSCM,
+  packUVIslandsInPlace,
   computeUVStretch,
   countFlippedUVTriangles,
 } from '../core/geometry/uv-unwrap.js';
@@ -914,10 +916,15 @@ export function createUvDecalTools(ctx) {
     reqCtx.assertActive();
     let attached = false;
     try {
+      if (!channel && toolId === 'uv.transform') movePins(mesh.geometry,geometry);
       if (geometry.attributes.tangent) {
-        await initUvTangents();
+        await initUvTangents().catch(() => {
+          reqCtx.assertActive();
+          throw dependencyError('UV tangent generator');
+        });
         reqCtx.assertActive();
-        refreshUvTangents(geometry, channelName(channel), tangentMaterials(mesh));
+        const previous = toolId === 'uv.pack' || toolId === 'uv.transform' ? mesh.geometry : null;
+        refreshUvTangents(geometry, channelName(channel), tangentMaterials(mesh), previous);
       }
       return await reqCtx.mutate(toolId, () => {
         const attr = geometry.getAttribute(channelName(channel));
@@ -1020,6 +1027,10 @@ export function createUvDecalTools(ctx) {
       const mesh = ctx.mesh(id);
       const original = geometryOf(mesh);
       const { aspect, vDown } = atlasMetric(mesh, 'diffuse', channel);
+      const pinnedMap = channel === 0 ? uvPins(original) : new Map();
+      if (pinnedMap.size && !['lscm','conformal'].includes(method)) {
+        unsupported('Only LSCM supports pinned UVs. Unpin before replacing this layout.');
+      }
 
       if (method === 'xatlas') {
         if (!forceJs) await initMeshKernel().catch(() => {});
@@ -1045,7 +1056,10 @@ export function createUvDecalTools(ctx) {
             rotateCharts: opts.rotateCharts ?? opts.rotate ?? true,
             bruteForce: Boolean(opts.bruteForce),
           };
-          result = await unwrapGeometryXatlas(src, xatlasOpts);
+          const atlas = await initXatlas().catch(() => null);
+          reqCtx.assertActive();
+          if (!atlas) throw dependencyError('xatlas WebAssembly module');
+          result = unwrapGeometryXatlasSync(src, xatlasOpts);
         } finally {
           if (src !== original) src.dispose?.();
         }
@@ -1082,7 +1096,7 @@ export function createUvDecalTools(ctx) {
         let outGeom;
         try {
           outGeom = unwrapMeshLSCM(src, {
-            solver: 'lscm', aspect, vDown, deferTangents: true,
+            solver: 'lscm', aspect, vDown, deferTangents: true, pinnedMap,
             seamKeys: opts.seamKeys ?? mesh.userData?.uvSeams ?? null,
             margin,
             rotate: opts.rotate !== false,
@@ -1159,6 +1173,7 @@ export function createUvDecalTools(ctx) {
       const o = tuple(offset, 2, 'offset');
       const directions = { front: [0, 0, 1], back: [0, 0, -1], right: [1, 0, 0], left: [-1, 0, 0], top: [0, 1, 0], bottom: [0, -1, 0] };
       const mesh = ctx.mesh(id);
+      if (!channel && uvPins(mesh.geometry).size) unsupported('Unpin before projecting a new UV layout.');
       const geometry = editableGeometry(geometryOf(mesh));
       try {
         let normal;
@@ -1230,6 +1245,23 @@ export function createUvDecalTools(ctx) {
       const mesh = ctx.mesh(id);
       const original = geometryOf(mesh);
       uvOf(original, channel);
+      const pinnedMap = channel === 0 ? uvPins(original) : new Map();
+      if (pinnedMap.size) {
+        const geometry = original.clone();
+        try {
+          const { aspect } = uvAtlas(mesh, 'diffuse', channel);
+          if (!packUVIslandsInPlace(geometry,{ margin, rotate, averageScale, pinnedMap, aspect, deferTangents:true })) {
+            invalid('Cannot fit the pinned UV layout in one tile. Check pins, overlaps and margin.');
+          }
+          const quality = measureAtlas(mesh, geometry, channel, input);
+          return await commitUVGeometry(reqCtx, 'uv.pack', id, mesh, geometry, channel, {
+            charts:quality.islands, margin, rotate, averageScale, accelBackend:'js', quality,
+          });
+        } catch (err) {
+          geometry.dispose();
+          throw err;
+        }
+      }
       if (!forceJs) await initMeshKernel().catch(() => {});
       reqCtx.assertActive();
 
