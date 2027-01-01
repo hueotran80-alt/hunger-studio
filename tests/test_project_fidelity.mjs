@@ -341,7 +341,7 @@ test('shared, untextured HDR colors survive inspector undo, JSON and three WBS s
       : (await p.exporter.exportProjectPackage({ download:false })).bytes;
     p = project();
     const imported = await p.exporter.importProjectJSON(archive);
-    assert.equal(imported.schema, 6);
+    assert.equal(imported.schema, 7);
     assert.deepEqual(p.warnings, []);
     const first = p.sm.rootContainer.getObjectByName('A');
     assert.equal(first.material, p.sm.rootContainer.getObjectByName('B').material);
@@ -365,7 +365,7 @@ test('invalid linear data fails before scene replacement, old numeric material f
   data.meta.schemaVersion = 5;
   const result = await p.exporter.importProjectJSON(JSON.stringify(data));
   assert.equal(result.migratedFrom, 5);
-  assert.equal(result.schema, 6);
+  assert.equal(result.schema, 7);
   assert.match(result.warnings[0], /8-bit.*HDR/);
   assert.deepEqual(p.warnings, result.warnings);
   assert.equal(p.sm.rootContainer.getObjectByName('A').material.color.getHex(), def.color);
@@ -389,7 +389,11 @@ test('nested and hemisphere light RGB survives WBS without losing linear precisi
   await assert.rejects(q.exporter.importProjectJSON(JSON.stringify(raw)), /linear light color/);
   assert.equal(node(a),live);
   delete def.studioLinearColors;
+  await assert.rejects(q.exporter.importProjectJSON(JSON.stringify(raw)), /Missing linear light color/);
+  assert.equal(node(a),live);
+  raw.meta.schemaVersion = 6;
   await q.exporter.importProjectJSON(JSON.stringify(raw));
+  assert.match(q.warnings.at(-1), /lights.*8-bit/);
   assert.equal(node(a).color.getHex(),a.color.getHex());
 });
 

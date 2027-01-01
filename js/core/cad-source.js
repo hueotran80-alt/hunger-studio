@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { crc32 } from './crc32.js';
 
 // A change detector for the evaluated cage. UV, color and material edits
 // do not change the solid. Always read the data, including in-place edits
@@ -51,8 +52,12 @@ function primitiveSource(g) {
   }
 }
 
-export function stampBrep(g) {
-  g.userData.cadSource = { stamp: cageStamp(g) };
+function brepStamp(text) {
+  return typeof text === 'string' ? crc32(new TextEncoder().encode(text)) : undefined;
+}
+
+export function stampBrep(g, linearDeflection) {
+  g.userData.cadSource = { stamp:cageStamp(g), brepStamp:brepStamp(g.userData.occtBrep), linearDeflection };
 }
 
 export function cadSourceOf(g) {
@@ -60,6 +65,7 @@ export function cadSourceOf(g) {
   const saved = g.userData?.cadSource;
   if (saved) {
     if (saved.stamp !== cageStamp(g)) return null;
+    if (saved.brepStamp !== undefined && saved.brepStamp !== brepStamp(g.userData.occtBrep)) return null;
     if (saved.matrix && (saved.matrix.length !== 16 || !saved.matrix.every(Number.isFinite))) return null;
     return saved;
   }

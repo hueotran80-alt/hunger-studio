@@ -1117,7 +1117,7 @@
 
           const json = win.app.exporter.exportProjectJSON({ download: false });
           const data = JSON.parse(json);
-          if (data.meta.schemaVersion !== 6) throw new Error(`schema=${data.meta.schemaVersion}`);
+          if (data.meta.schemaVersion !== 7) throw new Error(`schema=${data.meta.schemaVersion}`);
           if (!data.sceneGraph) throw new Error('thiếu sceneGraph');
           if (data.lights.some((light) => /KeyLight|FillLight|RimLight|AmbientLight/.test(light.name))) {
             throw new Error('project JSON chứa đèn studio hệ thống');

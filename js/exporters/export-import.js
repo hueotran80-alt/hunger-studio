@@ -22,7 +22,7 @@ import { cadSourceOf } from '../core/cad-source.js';
 import * as THREE from 'three';
 import { assertExportActive, runExportStage, validateExportOptions } from './export-lifecycle.js';
 import { inEditorBranch, isEditorNode } from './export-scope.js';
-import { asGltfDocument, captureGltfExport, exportHierarchy, lightNames, placeSelection } from './gltf-export-snapshot.js';
+import { asGltfDocument, captureGltfExport, exportHierarchy, exchangeNames, placeSelection } from './gltf-export-snapshot.js';
 import { isUnassignedClay } from '../core/editable-material.js';
 import { sunSettings } from '../render/studio-lighting.js';
 import { stageGLTF, commitGLTF } from '../core/gltf-import.js';
@@ -823,18 +823,20 @@ export class StudioExporter {
    * @param {'m'|'mm'} [options.unit='m'] Raw exchange uses metres. The print sheet selects mm.
    * @param {string} [options.filename='blender_print.stl']
    * @param {boolean} [options.download=true]
-   * @returns {ArrayBuffer|string}
+   * @param {number} [options.cadToleranceMm] Rebuild eligible CAD solids for printing.
+   * @returns {ArrayBuffer|string|Promise<ArrayBuffer|string>} Async for CAD print refinement.
    */
   exportSTL(target = null, options = {}) {
     assertExportActive(options);
-    return this.finishSTL(this.prepareSTL(target,options),options);
+    const plan = this.prepareSTL(target,options);
+    return plan.then ? plan.then(value => this.finishSTL(value,options)) : this.finishSTL(plan,options);
   }
 
   prepareSTL(target = null, options = {}) {
     const root = target || this.sceneManager?.rootContainer || this.scene;
     return this._withExportableScene(root, 'stl', () => {
       const placed = exportHierarchy(root,target,options,'stl');
-      return captureStl(this._collectMeshes(placed,options));
+      return captureStl(this._collectMeshes(placed,options),options);
     });
   }
 
@@ -1431,7 +1433,7 @@ export class StudioExporter {
     // corrupt project file must never destroy the work currently on screen.
     let preloadedGraph = null;
     let importedClips = [];
-    let packedPhysical = false;
+    let packedPhysical = false, packedLight = false;
     if (data.sceneGraph) {
       try {
         const loader = new class extends THREE.ObjectLoader {
@@ -1452,7 +1454,7 @@ export class StudioExporter {
         }
         preloadedGraph = await loader.parseAsync(graph);
         restoreVariants(preloadedGraph, graph.studioVariants, loader.materials);
-        packedPhysical = projectSceneState(preloadedGraph, graph, migration.sourceVersion);
+        ({ packedPhysical, packedLight } = projectSceneState(preloadedGraph, graph, migration.sourceVersion));
         repairProjectNormals(preloadedGraph, data.objects);
         importedClips = prepareProjectClips(preloadedGraph, graph, migration.sourceVersion);
       } catch (err) {
@@ -1804,6 +1806,9 @@ export class StudioExporter {
         migration.warnings.push(message);
         this.showToast(message, 'warn');
       };
+      if (packedLight) warn(vi
+        ? 'Một số đèn chỉ còn màu 8 bit trong bản lưu cũ. Hãy kiểm tra lại màu đèn trước khi xuất.'
+        : 'Some lights only have 8-bit colour in this older file. Check their colours before export.');
       if (packedPhysical) warn(vi
         ? 'Tệp chỉ lưu màu vật liệu 8 bit. Hãy nhập lại mô hình gốc nếu cần giữ màu HDR.'
         : 'This file stored 8-bit material colours. Reimport the source model to recover HDR values.');
@@ -1957,7 +1962,7 @@ export class StudioExporter {
     try {
       const exporter = new GLTFExporter();
       exporter.register?.(samplerHints);
-      exporter.register?.(lightNames);
+      exporter.register?.(exchangeNames);
       exporter.register?.(exportVariants);
       const result = await runExportStage(options, () => this._parseGLTF(exporter, target, options));
       assertExportActive(options);
@@ -2044,16 +2049,19 @@ export class StudioExporter {
         }
       } finally { restore(); }
       assertExportActive(options);
+      if (typeof ImageData !== 'undefined' && typeof document !== 'undefined') {
+        const { prepareRasterInputs } = await import('./straight-image.js');
+        await prepareRasterInputs(stage.target, options);
+        assertExportActive(options);
+      }
       if (options.optimize !== false) {
         restoreGltfOpt = this._prepareOptimizedGltfExport(stage.target, options);
       }
       prepareExchangeUVs(stage.target, { onlyVisible: options.onlyVisible !== false });
-      if (!options.textureFormat || options.textureFormat === 'source') {
-        if (options.displayOnly) {
-          const { prepareShareImages } = await import('./share-images.js');
-          originalImage = await prepareShareImages(stage.target, options);
-        } else originalImage = glbImage;
-      }
+      if (options.displayOnly) {
+        const { prepareShareImages } = await import('./share-images.js');
+        originalImage = await prepareShareImages(stage.target, options);
+      } else if (!options.textureFormat || options.textureFormat === 'source') originalImage = glbImage;
     } catch (err) {
       restoreAll();
       throw err;
@@ -2835,8 +2843,9 @@ export class StudioExporter {
       const payload = res.format === 'ascii' && res.fbx != null ? res.fbx : res.bytes;
       const mime = res.format === 'ascii' ? 'text/plain;charset=utf-8' : 'application/octet-stream';
       const blob = new Blob([payload], { type: mime });
+      if (!options.quiet && res.warnings.length) this.showToast(res.warnings.join(' '),'warn');
       if (download) this.triggerDownload(blob, filename);
-      if (!options.quiet) {
+      if (!options.quiet && !res.warnings.length) {
         this.showToast(`Exported ${filename} (${res.meshCount} meshes · ${res.boneCount} bones · ${res.blendShapeCount} shapes)`, 'success');
       }
       return { ...res, blob, filename };

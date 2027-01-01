@@ -480,8 +480,19 @@ await test('EditMode handleRaycast chọn đúng mặt trên mesh chia lưới (
   }
 });
 
+await test('restoring a camera while stopped cannot recursively redraw from an OrbitControls change', () => {
+  let draws=0;
+  const engine=Object.assign(Object.create(Engine.prototype), {renderer:{},scene:{},camera:{},isRunning:false,
+    _render() { if (++draws>1) throw Error('re-entry'); this.requestRender(); }});
+  engine.requestRender();
+  assert.equal(draws,1);
+  engine._render=()=>{throw Error('renderer failure');};
+  assert.throws(()=>engine.requestRender(),/renderer failure/);
+  engine._render=()=>{draws++;}; engine.requestRender(); assert.equal(draws,2);
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} MOUSE INTERACTION TESTS FAILED`);
   process.exit(1);
 }
-console.log('\nALL 10 MOUSE INTERACTION REGRESSION TESTS PASSED');
+console.log('\nALL MOUSE INTERACTION REGRESSION TESTS PASSED');

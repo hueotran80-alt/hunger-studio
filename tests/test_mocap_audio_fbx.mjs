@@ -327,6 +327,7 @@ await test('exportClipToFBX emits valid Binary FBX 7.4 round-tripped by Three.js
   assert.ok(new TextDecoder().decode(out.bytes.subarray(0, 18)) === 'Kaydara FBX Binary');
   assert.equal(out.boneCount, 6);
   assert.equal(out.frameCount, 31);
+  assert.equal(out.maxKeyCount, 33, 'also samples source keys at 0.25 and 0.75 seconds');
 
   // Verify non-destructive export restored original character pose identically
   assert.ok(hips.position.distanceTo(savedHipsPos) < 1e-6, 'hips position restored');

@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 import { uvAtlas, uvPaintSlot, atlasMetric, tangentMaterials } from '../core/geometry/uv-atlas.js';
-import { uvPins, movePins } from '../core/geometry/uv-pins.js';
+import { uvPins, movePins, uvPinKey } from '../core/geometry/uv-pins.js';
 import { refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { getLang } from '../core/i18n.js';
 import { requestDecision } from './decision.js';
@@ -316,7 +316,7 @@ export class UVEditorUI {
   }
 
   /**
-   * Clusters buffer vertex indices sharing the same 3D position AND UV (within 1e-4),
+   * Clusters buffer vertex indices sharing the same 3D position AND stored UV,
    * matching Blender's Sticky "Shared Vertex" selection while keeping UV seams split.
    */
   _buildVertexClusters(geometry) {
@@ -328,8 +328,7 @@ export class UVEditorUI {
     const vertToGroup = new Array(count);
     for (let i = 0; i < count; i++) {
       const pk = pointSpatialKey(pos.getX(i), pos.getY(i), pos.getZ(i));
-      const uk = `${Math.round(uv.getX(i) * 1e4)}_${Math.round(uv.getY(i) * 1e4)}`;
-      const gKey = `${pk}|${uk}`;
+      const gKey = uvPinKey(pk, uv.getX(i), uv.getY(i));
       let list = groups.get(gKey);
       if (!list) {
         list = [];
@@ -796,39 +795,16 @@ export class UVEditorUI {
     if (targetVerts.size === 0) return false;
 
     const before = geom.userData._uvPinned;
-    const store = { ...before };
-
-    // Detect spatial keys split across a UV seam (multiple distinct UV coordinates at same 3D pos)
-    const spatialUvCounts = new Map();
-    for (let i = 0; i < pos.count; i++) {
-      const sk = pointSpatialKey(pos.getX(i), pos.getY(i), pos.getZ(i));
-      const cTag = `${Math.round(uv.getX(i) * 1000)}_${Math.round(uv.getY(i) * 1000)}`;
-      let set = spatialUvCounts.get(sk);
-      if (!set) {
-        set = new Set();
-        spatialUvCounts.set(sk, set);
-      }
-      set.add(cTag);
-    }
+    const store = Object.fromEntries(uvPins(geom));
 
     for (const vi of targetVerts) {
       const key = pointSpatialKey(pos.getX(vi), pos.getY(vi), pos.getZ(vi));
       const u = uv.getX(vi);
       const v = uv.getY(vi);
-      const cTag = `${Math.round(u * 1000)}_${Math.round(v * 1000)}`;
-      const clusterKey = `${key}@${cTag}`;
-      const isSplitSeam = (spatialUvCounts.get(key)?.size || 1) > 1;
-      if (unpin) {
-        delete store[clusterKey];
-        if (!isSplitSeam) delete store[key];
-      } else {
-        if (isSplitSeam) {
-          delete store[key];
-          store[clusterKey] = [u, v];
-        } else {
-          store[key] = [u, v];
-        }
-      }
+      const clusterKey = uvPinKey(key,u,v);
+      delete store[key];
+      if (unpin) delete store[clusterKey];
+      else store[clusterKey] = [u,v];
     }
     const same = Object.keys(before || {}).length === Object.keys(store).length &&
       Object.entries(store).every(([k,v]) => before?.[k]?.[0] === v[0] && before?.[k]?.[1] === v[1]);
@@ -2226,7 +2202,7 @@ export class UVEditorUI {
     if (this.islandCountEl) this.islandCountEl.textContent = `Islands: ${islands.length}`;
 
     const visibleTris = this._getVisibleTriangleList(mesh);
-    const pinnedObj = geom.userData?._uvPinned || {};
+    const pins = uvPins(geom);
 
     // Project visible vertices ONCE per frame
     const scale = this._getBasePixelScale();
@@ -2375,7 +2351,7 @@ export class UVEditorUI {
     let visibleVertCount = 0;
     for (let vi = 0; vi < vCount; vi++) if (projectedFlag[vi]) visibleVertCount++;
     const drawAllUnselected = visibleVertCount <= 3500;
-    const hasPins = Object.keys(pinnedObj).length > 0;
+    const hasPins = pins.size > 0;
 
     if (this.selectionMode === 'vertex' && drawAllUnselected) {
       ctx.fillStyle = '#cbd5e1';
@@ -2405,9 +2381,7 @@ export class UVEditorUI {
       for (let vi = 0; vi < vCount; vi++) {
         if (!projectedFlag[vi] || vi >= posAttr.count) continue;
         const pk = pointSpatialKey(posAttr.getX(vi), posAttr.getY(vi), posAttr.getZ(vi));
-        const cu = Math.round(uvAttr.getX(vi) * 1000);
-        const cv = Math.round(uvAttr.getY(vi) * 1000);
-        if (pinnedObj[`${pk}@${cu}_${cv}`] || pinnedObj[pk]) {
+        if (pins.has(uvPinKey(pk,uvAttr.getX(vi),uvAttr.getY(vi))) || pins.has(pk)) {
           ctx.beginPath();
           ctx.arc(screenX[vi], screenY[vi], 4.4, 0, Math.PI * 2);
           ctx.fill();

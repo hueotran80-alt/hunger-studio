@@ -6,7 +6,7 @@
  */
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
-import { AgentError, dependencyError } from './agent-core.js';
+import { AgentError, dependencyError, guardUVWrite } from './agent-core.js';
 import { extractTightFloat32, initUvTangents, refreshUvTangents } from '../core/geometry/vertex-data.js';
 import { extractEdgeAdjacentUVIslands } from '../core/geometry/uv-charts.js';
 import { uvAtlas, atlasMetric, tangentMaterials } from '../core/geometry/uv-atlas.js';
@@ -914,39 +914,34 @@ function remapChannelFromUv0(outGeom, channel, hadOrigUv0) {
 export function createUvDecalTools(ctx) {
   const commitUVGeometry = async (reqCtx, toolId, id, mesh, geometry, channel, extra = {}) => {
     reqCtx.assertActive();
-    let attached = false;
-    try {
-      if (!channel && toolId === 'uv.transform') movePins(mesh.geometry,geometry);
-      if (geometry.attributes.tangent) {
-        await initUvTangents().catch(() => {
-          reqCtx.assertActive();
-          throw dependencyError('UV tangent generator');
-        });
+    // Each caller owns its draft through this await and disposes it on rejection.
+    if (!channel && toolId === 'uv.transform') movePins(mesh.geometry,geometry);
+    if (geometry.attributes.tangent) {
+      await initUvTangents().catch(() => {
         reqCtx.assertActive();
-        const previous = toolId === 'uv.pack' || toolId === 'uv.transform' ? mesh.geometry : null;
-        refreshUvTangents(geometry, channelName(channel), tangentMaterials(mesh), previous);
-      }
-      return await reqCtx.mutate(toolId, () => {
-        const attr = geometry.getAttribute(channelName(channel));
-        if (attr) attr.needsUpdate = true;
-        mesh.geometry = geometry;
-        attached = true;
-        ctx.changed();
-        const vertCount = geometry.getAttribute('position').count;
-        const triCount = (geometry.index?.count ?? vertCount) / 3;
-        return {
-          meshAgentId: id,
-          channel,
-          attribute: channelName(channel),
-          vertices: vertCount,
-          faces: triCount,
-          ...extra,
-        };
-      }, { txMode: 'deep' });
-    } catch (err) {
-      if (!attached) geometry.dispose?.();
-      throw err;
+        throw dependencyError('UV tangent generator');
+      });
+      reqCtx.assertActive();
+      const previous = toolId === 'uv.pack' || toolId === 'uv.transform' ? mesh.geometry : null;
+      refreshUvTangents(geometry, channelName(channel), tangentMaterials(mesh), previous);
     }
+    return await reqCtx.mutate(toolId, () => {
+      reqCtx.assertUVWrite();
+      const attr = geometry.getAttribute(channelName(channel));
+      if (attr) attr.needsUpdate = true;
+      mesh.geometry = geometry;
+      ctx.changed();
+      const vertCount = geometry.getAttribute('position').count;
+      const triCount = (geometry.index?.count ?? vertCount) / 3;
+      return {
+        meshAgentId: id,
+        channel,
+        attribute: channelName(channel),
+        vertices: vertCount,
+        faces: triCount,
+        ...extra,
+      };
+    }, { txMode: 'deep' });
   };
 
   const uv = {
@@ -998,6 +993,7 @@ export function createUvDecalTools(ctx) {
 
     async unwrap(reqCtx, id, input = {}) {
       assertWritable(reqCtx, 'uv.unwrap');
+      reqCtx = guardUVWrite(ctx, reqCtx, id);
       const opts = options(input, [
         'method', 'angleLimit', 'margin', 'channel', 'padding', 'resolution',
         'texelsPerUnit', 'maxChartArea', 'normalDeviationWeight', 'normalSeamWeight',
@@ -1166,6 +1162,7 @@ export function createUvDecalTools(ctx) {
 
     async project(reqCtx, id, input = {}) {
       assertWritable(reqCtx, 'uv.project');
+      reqCtx = guardUVWrite(ctx, reqCtx, id);
       const { from = 'front', channel = 0, scale = [1, 1], offset = [0, 0] } =
         options(input, ['from', 'channel', 'scale', 'offset']);
       channelName(channel);
@@ -1234,6 +1231,7 @@ export function createUvDecalTools(ctx) {
 
     async pack(reqCtx, id, input = {}) {
       assertWritable(reqCtx, 'uv.pack');
+      reqCtx = guardUVWrite(ctx, reqCtx, id);
       const { margin = 0.02, rotate = true, averageScale = false, channel = 0, forceJs = false, textureResolution = 1024 } =
         options(input, ['margin', 'rotate', 'averageScale', 'channel', 'forceJs', 'textureResolution']);
       number(margin, 'margin', 0, 0.49);
@@ -1320,6 +1318,7 @@ export function createUvDecalTools(ctx) {
 
     async transform(reqCtx, id, input = {}) {
       assertWritable(reqCtx, 'uv.transform');
+      reqCtx = guardUVWrite(ctx, reqCtx, id);
       const { channel = 0, offset = [0, 0], scale = [1, 1], rotation = 0, region = null, forceJs = false } =
         options(input, ['channel', 'offset', 'scale', 'rotation', 'region', 'forceJs']);
       const o = tuple(offset, 2, 'offset');

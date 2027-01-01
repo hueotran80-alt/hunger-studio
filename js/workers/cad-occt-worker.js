@@ -45,6 +45,7 @@ function _tessellateShape(kernel, shape, opts = {}) {
     indices: mesh.indices,
     vertexCount: mesh.vertexCount,
     triangleCount: mesh.triangleCount,
+    linearDeflection,
     bounds,
     brep,
     valid,

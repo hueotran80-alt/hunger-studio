@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
 import {writeFileSync} from 'node:fs';
+import {PNG} from 'pngjs';
 import {decodePngRgbaNode} from '../track4/visual_assertions.mjs';
 
 // Evaluate after the asynchronous import has published its tiers. Count the
@@ -156,8 +157,63 @@ async function verifyRedraw(ctx,label){
   return changed;
 }
 
+// One image, one sampler. A mask used on the colour surface must have no
+// effect on the same RGB samples used as normals, even when resized or flipped.
+async function checkChannelRoles(ctx,tmp) {
+  const attr=new Float32Array([0,0,0, 1,0,0, 0,1,0, 0,0, 1,0, 0,1]);
+  const rgba=Buffer.alloc(128*64*4);
+  for(let i=0;i<rgba.length/4;i++)rgba.set([32,157,211,[0,3,150,255][i%4]],i*4);
+  const png=PNG.sync.write({width:128,height:64,data:rgba});
+  const file=join(tmp,'channels.gltf');
+  writeFileSync(file,JSON.stringify({
+    asset:{version:'2.0'},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0,name:'ChannelProbe'}],
+    meshes:[{primitives:[{attributes:{POSITION:0,TEXCOORD_0:1},material:0}]}],
+    buffers:[{byteLength:attr.byteLength,uri:'data:application/octet-stream;base64,'+Buffer.from(attr.buffer).toString('base64')}],
+    bufferViews:[{buffer:0,byteLength:36},{buffer:0,byteOffset:36,byteLength:24}],
+    accessors:[{bufferView:0,componentType:5126,type:'VEC3',count:3,min:[0,0,0],max:[1,1,0]},
+      {bufferView:1,componentType:5126,type:'VEC2',count:3}],
+    materials:[{alphaMode:'BLEND',normalTexture:{index:0},pbrMetallicRoughness:{baseColorTexture:{index:0}}}],
+    textures:[{source:0}],images:[{uri:'data:image/png;base64,'+png.toString('base64')}],
+  }));
+  await ctx.upload('gltf',file);
+  await ctx.until('sceneManager.rootContainer.getObjectByName("ChannelProbe")?.material?.normalMap?.image?.width===128');
+  for(const [share,limit,flip] of [[false,128,false],[true,128,false],[true,64,false],[false,64,false],[true,128,true]]){
+    const result=await ctx.run(async(displayOnly,maxTextureSize,invert)=>{
+      const mesh=sceneManager.rootContainer.getObjectByName('ChannelProbe');
+      const m=mesh.material, original=m.normalMap.image;
+      if(invert)m.normalScale.x=-1;
+      const {buffer}=await app.exporter.exportGLTF(mesh,{binary:true,compression:'none',textureFormat:'source',
+        displayOnly,maxTextureSize,download:false,quiet:true});
+      return {glb:btoa(String.fromCharCode(...new Uint8Array(buffer))),colorSpace:m.map.colorSpace,
+        normalSpace:m.normalMap.colorSpace,detached:m.normalMap.image===original&&m.map.image===original};
+    },share,limit,flip);
+    assert.deepEqual([result.colorSpace,result.normalSpace,result.detached],['srgb','',true]);
+    const b=Buffer.from(result.glb,'base64'), end=20+b.readUInt32LE(12);
+    const g=JSON.parse(b.toString('utf8',20,end));
+    const mat=g.materials[g.meshes[0].primitives[0].material];
+    const image=ref=>{
+      const view=g.bufferViews[g.images[g.textures[ref.index].source].bufferView];
+      const start=end+8+(view.byteOffset??0);
+      return PNG.sync.read(b.subarray(start,start+view.byteLength));
+    };
+    const base=image(mat.pbrMetallicRoughness.baseColorTexture), normals=image(mat.normalTexture);
+    assert.deepEqual([normals.width,normals.height],[limit,limit/2]);
+    for(let i=0;i<normals.data.length;i+=4){
+      assert.deepEqual([...normals.data.subarray(i,i+3)],[flip?223:32,157,211]);
+      if(limit===128){
+        assert.equal(base.data[i+3],rgba[i+3]);
+        if(rgba[i+3])assert.deepEqual(base.data.subarray(i,i+4),rgba.subarray(i,i+4));
+      }
+    }
+  }
+  ctx.assertClean();
+  console.log('PASS',ctx.stage,'shared mask / normal, DCC, Share, resize and tangent signs');
+  await ctx.reset();
+}
+
 export async function checkGlb(ctx,tmp){
   const {stage,folder,out,run,ev,until,reset,upload,wait,shot,record,assertClean}=ctx;
+  if(!folder)await checkChannelRoles(ctx,tmp);
   const names=folder?['wisp-uv-paint.wbs','pr51-wisp-paint-reexport.glb','wisp-glb-no-live-modifier-metadata.glb','second-import.glb','wisp-uv-paint.glb']:['synthetic.glb'];
   const modes=folder?['none','quantize_webp']:['quantize_webp'];
   for(const name of names)for(const mode of modes){

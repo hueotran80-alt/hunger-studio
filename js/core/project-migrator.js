@@ -3,13 +3,13 @@
  * File: js/core/project-migrator.js
  *
  * Pure DOM-free module responsible for:
- *  - Detecting project schema versions (v1..v6+)
- *  - Migrating legacy projects cleanly to CURRENT_PROJECT_SCHEMA (v6)
+ *  - Detecting project schema versions (v1..v7+)
+ *  - Migrating legacy projects cleanly to CURRENT_PROJECT_SCHEMA (v7)
  *  - Dehydrating heavy binary buffers & embedded images into content-addressed blobs
  *    for OPFS/IndexedDB autosave and `.wbs` ZIP project packages, and hydrating them back.
  */
 
-export const CURRENT_PROJECT_SCHEMA = 6;
+export const CURRENT_PROJECT_SCHEMA = 7;
 export const PROJECT_FORMAT_ID = 'web-blender-studio-project';
 
 function clonePlain(value) {
@@ -130,7 +130,7 @@ export function detectProjectSchemaVersion(raw) {
 }
 
 /**
- * Migrates any v1..v6 project JSON to CURRENT_PROJECT_SCHEMA (v6).
+ * Migrates any v1..v7 project JSON to CURRENT_PROJECT_SCHEMA (v7).
  * Preserves legacy `sceneGraph`-absent flat v2 objects and keeps camera fields
  * untouched so `_restoreViewportCamera` can validate/reject invalid camera values.
  *
@@ -231,6 +231,8 @@ export function migrateProjectData(raw) {
   // v5 -> v6: a packed colour cannot recover HDR, and a clip library does
   // not say which clip was active. Resolve these only after loading resources
   // and binding tracks, using sourceVersion to distinguish old and corrupt files.
+  // v6 -> v7: linear light colours became mandatory. Do not invent missing
+  // values during migration. The scene reader can warn for older files.
 
   if (!data.meta || typeof data.meta !== 'object') data.meta = {};
   data.meta.format = PROJECT_FORMAT_ID;

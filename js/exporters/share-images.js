@@ -1,5 +1,8 @@
-import { glbImage } from '../core/gltf-images.js';
+import { pngRaster } from '../core/png-raster.js';
+import { straightPixels } from './straight-image.js';
+import { glbImage, imageRole } from '../core/gltf-images.js';
 import { forEachMaterialTexture } from '../core/data-blocks.js';
+import { variantMaterials } from '../core/material-variants.js';
 import { assertExportActive } from './export-lifecycle.js';
 import { crc32 } from '../core/crc32.js';
 
@@ -132,26 +135,44 @@ function bleed(rows, width, height) {
   }
 }
 
+// Create a fresh PNG. Neither ancillary chunks, row padding, palette entries
+// nor deflate data may escape from the original file.
+async function encodeRows(rows,width,height,channels) {
+  const stride = width*channels+1;
+  for (let start=0; start<rows.length; start+=stride) {
+    rows[start]=1; // Sub
+    for (let i=start+stride-1; i>start+channels; --i) rows[i] -= rows[i-channels];
+  }
+  const stream = new Blob([rows]).stream().pipeThrough(new CompressionStream('deflate'));
+  const data = new Uint8Array(await new Response(stream).arrayBuffer());
+  return pngRaster(data,width,height,channels);
+}
+
 export async function publicColorPng(bytes,width,height) {
   try {
-    const rows = await pngRows(bytes,width,height,true), stride = width*4+1;
-    if (!rows || !unfilter(rows,stride)) return;
+    const rows = await pngRows(bytes,width,height,true);
+    if (!rows || !unfilter(rows,width*4+1)) return;
     bleed(rows,width,height);
-    for (let start=0; start<rows.length; start+=stride) {
-      rows[start]=1; // Sub
-      for (let i=start+stride-1; i>start+4; --i) rows[i] -= rows[i-4];
+    return await encodeRows(rows,width,height,4);
+  } catch { return; }
+}
+
+export function publicPixelPng(pixels,width,height,role) {
+  const channels = role === 'alpha' || role === 'rgba' ? 4 : 3;
+  const stride = width*channels+1;
+  const rows = new Uint8Array(stride*height);
+  for (let y=0, src=0; y<height; y++) {
+    for (let j=y*stride+1; j<(y+1)*stride; j+=channels,src+=4) {
+      if (role !== 'alpha') {
+        rows[j] = pixels[src];
+        rows[j+1] = pixels[src+1];
+        rows[j+2] = pixels[src+2];
+      }
+      if (channels === 4) rows[j+3] = pixels[src+3];
     }
-    const stream = new Blob([rows]).stream().pipeThrough(new CompressionStream('deflate'));
-    const data = new Uint8Array(await new Response(stream).arrayBuffer());
-    const out = new Uint8Array(data.length+57), view = new DataView(out.buffer);
-    out.set(bytes.subarray(0,33));
-    view.setUint32(33,data.length);
-    view.setUint32(37,0x49444154);
-    out.set(data,41);
-    view.setUint32(41+data.length,crc32(out.subarray(37,41+data.length)));
-    out.set(bytes.subarray(-12),45+data.length);
-    return out;
-  } catch { return; } // Unsupported layouts/codecs use the pixel-only fallback.
+  }
+  if (role === 'rgba') bleed(rows,width,height);
+  return encodeRows(rows,width,height,channels);
 }
 
 export async function shareableImage(bytes, mime, width, height) {
@@ -163,29 +184,43 @@ export async function shareableImage(bytes, mime, width, height) {
 
 export async function prepareShareImages(root, options) {
   const images = new Map(), safe = new WeakMap();
-  root.traverseVisible(node => {
-    for (const m of [node.material].flat()) if (m) forEachMaterialTexture(m, (texture,slot) => {
-      if (texture.flipY || !texture.image) return;
-      const color = slot === 'map' && (m.alphaTest > 0 || m.transparent === true);
-      images.set(texture.image, color && images.get(texture.image) !== false);
+  root[options.onlyVisible === false ? 'traverse' : 'traverseVisible'](node => {
+    for (const m of [node.material, ...variantMaterials(node)].flat()) if (m) forEachMaterialTexture(m, (texture,slot) => {
+      const image = texture.image;
+      if (texture.flipY || !image || texture.userData.mimeType === 'image/jpeg' && options.textureFormat === 'auto') return;
+      let roles = images.get(image);
+      if (!roles) images.set(image,roles = new Map());
+      const role = imageRole(m,slot);
+      if (!roles.has(role)) roles.set(role,[]);
+      roles.get(role).push(texture);
     });
   });
-  for (const [image,color] of images) {
+  for (const [image,roles] of images) {
     assertExportActive(options);
     const source = glbImage(image, options.maxTextureSize ?? Infinity);
     if (!source) continue;
     const { bytes, mimeType } = source;
-    const src = image.src;
-    if (await shareableImage(bytes, mimeType, image.width, image.height)) {
-      safe.set(image, { src, bytes, mimeType });
-    } else if (color && mimeType === 'image/png') {
-      const clean = await publicColorPng(bytes,image.width,image.height);
+    const { width, height, src } = image;
+    const plain = await shareableImage(bytes, mimeType, width, height);
+    let pixels;
+    for (const [role,textures] of roles) {
       assertExportActive(options);
-      if (clean) safe.set(image,{ src, bytes:clean, mimeType });
+      let output;
+      if (plain && role !== 'alpha') {
+        output = { src, bytes, mimeType, role };
+      } else {
+        let clean = role === 'rgba' && mimeType === 'image/png' && await publicColorPng(bytes,width,height);
+        if (!clean) {
+          pixels ??= await straightPixels(image,source);
+          clean = await publicPixelPng(pixels,width,height,role);
+        }
+        output = { src, bytes:clean, mimeType:'image/png', role };
+      }
+      for (const texture of textures) safe.set(texture,output);
     }
   }
-  return image => {
-    const stored = safe.get(image);
-    if (stored && image.src === stored.src && !image.srcset) return { bytes:stored.bytes, mimeType:stored.mimeType };
+  return (image,limit,texture) => {
+    const stored = safe.get(texture);
+    if (stored && image.src === stored.src && !image.srcset) return stored;
   };
 }

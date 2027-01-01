@@ -10,7 +10,7 @@ const localFields = [
   // a re-imported Scene_Collection must never become a disposable helper.
   'isSystemObject', 'isSystemHelper', 'isHelper', 'isLightHelper', 'selectable', 'dataBlockIds',
   'occtBrep', 'cadMeta', 'cadSource', 'cadSourceFormat', '_uvSeams', '_gltfDocument', '_gltfLightAim', '__proto__',
-  'agentId', 'collectionId', 'collectionRenderable', 'collectionHoldout',
+  'agentId', 'collectionId', 'collectionRenderable', 'collectionHoldout', '_gltfLabel',
   '_baseEnvMapIntensity', '_lastGlobalEnvIntensity', 'studioExplicitFlipY',
 ];
 
@@ -41,6 +41,13 @@ export function portableExtras(data, isLight = false) {
   return result;
 }
 
+// Binding paths need Three's unique, sanitized names until the writer has
+// resolved every animation target. A later editor rename takes precedence.
+export function originalLabel(node) {
+  const label = node.userData?._gltfLabel;
+  if (node.name === label?.binding && typeof label?.name === 'string') return label.name;
+}
+
 // Filter before Three copies extras into userData. Preserve user-defined
 // properties (including nested properties), extensions and VRM plugin state.
 export function studioExtrasPlugin(parser) {
@@ -58,10 +65,14 @@ export function studioExtrasPlugin(parser) {
       for (const scene of scenes || []) {
         scene.userData._gltfDocument = true;
         scene.traverse(node => {
+          const def = parser.json?.nodes?.[parser.associations?.get(node)?.nodes];
+          delete node.userData._gltfLabel;
+          if (typeof def?.name === 'string' && def.name !== node.name) {
+            node.userData._gltfLabel = { name:def.name, binding:node.name };
+          }
           if (node.isLight) {
             // The scene node and the emitter definition have independent
             // labels. GLTFLoader assigns the node label to the live light.
-            const def = parser.json.nodes?.[parser.associations?.get(node)?.nodes];
             const index = def?.extensions?.KHR_lights_punctual?.light;
             const name = parser.json.extensions?.KHR_lights_punctual?.lights?.[index]?.name;
             delete node.userData._gltfLightName;
