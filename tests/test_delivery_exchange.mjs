@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as T from 'three';
+import { PNG } from 'pngjs';
+import { studioExtrasPlugin } from '../js/core/gltf-extras.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { exportSceneToFBX, exportClipToFBX } from '../js/animation/fbx-exporter.js';
@@ -47,6 +49,129 @@ function block(name) {
   return m;
 }
 const vec=(name,end,start=[0,0,0],t=1) => new T.VectorKeyframeTrack(name,[0,t],[...start,...end]);
+
+test('FBX carries complete linear key runs and preserves a turn between frames for both transforms and morphs', () => {
+  const root=new T.Group(), m=block('Panel');
+  root.add(m);
+  const delta=m.geometry.attributes.position.clone();
+  delta.name='Bend';
+  m.geometry.morphAttributes.position=[delta];
+  m.updateMorphTargets();
+  const times=[0,.127,.41];
+  const clip=new T.AnimationClip('Pulse',-1,[
+    new T.VectorKeyframeTrack('Panel.position',times,[0,0,0, 2,0,0, -1,0,0]),
+    new T.NumberKeyframeTrack('Panel.morphTargetInfluences[0]',times,[0,.9,0]),
+  ]);
+  const out=exportSceneToFBX(root,{clip,format:'both',fps:24});
+  const curves=out.fbx.split(/\n\tAnimationCurve: /).slice(1);
+  assert.equal(curves.length,4);
+  for (const block of curves) {
+    const arrays=Object.fromEntries([...block.split('\n\t}')[0].matchAll(/(Key\w+): \*\d+ \{\s*a: ([^\n]+)/g)]
+      .map(([,key,list])=>[key,list.split(',').map(Number)]));
+    assert.deepEqual(arrays.KeyAttrFlags,[4]);
+    assert.deepEqual(arrays.KeyAttrDataFloat,[0,0,0,0]);
+    assert.deepEqual(arrays.KeyAttrRefCount,[arrays.KeyTime.length]);
+    assert.equal(arrays.KeyTime.length,arrays.KeyValueFloat.length);
+    assert.ok(arrays.KeyTime.every((k,i,a)=>i===0 || k>a[i-1]));
+  }
+  const parsed=readFbx(out), panel=parsed.getObjectByName('Panel');
+  const stop=seek(parsed,parsed.animations[0],times[1]);
+  near(panel.position.x,2);
+  near(panel.morphTargetInfluences[0],.9);
+  stop();
+});
+
+test('FBX stores embedded pixels, explicit bindings and transformed UVs without editing a shared source',()=>{
+  const mesh=new T.Mesh(new T.PlaneGeometry(),new T.MeshStandardMaterial({roughness:.9}));
+  const pixel=Uint8Array.of(38,131,175,255, 193,183,22,255);
+  const map=new T.DataTexture(pixel,2,1);
+  map.offset.set(.25,.125);map.repeat.set(.5,.75);
+  mesh.material.map=map;
+  mesh.material.normalMap=map;
+  mesh.material.emissiveMap=map;
+  const {fbx,bytes,warnings}=exportSceneToFBX(mesh,{format:'both'});
+  assert.deepEqual(warnings,[]);
+  const images=Array.from(fbx.matchAll(/Content: ,\s*"([^"]+)"/g),m=>Buffer.from(m[1],'base64'));
+  assert.equal(images.length,2,'normal and colour require independent views');
+  for(const img of images){
+    assert.deepEqual(PNG.sync.read(img).data,Buffer.from(pixel));
+    assert.ok(Buffer.from(bytes).includes(img));
+  }
+  for(const slot of ['NormalMap','DiffuseColor','EmissiveColor']){
+    assert.ok(fbx.split('\n').some(l=>l.includes('C: "OP"')&&l.endsWith('"'+slot+'"')),slot);
+  }
+  const uvs=fbx.match(/\bUV: \*8 \{\s*a: ([^\n]+)/)[1].split(',').map(Number);
+  assert.deepEqual(uvs,[.25,.125,.75,.125, .25,.875,.75,.875]);
+  assert.deepEqual([...mesh.geometry.attributes.uv.array],[0,1,1,1,0,0,1,0]);
+  const alt=map.clone();alt.channel=1;mesh.material.normalMap=alt;
+  const other=exportSceneToFBX(mesh,{format:'both'});
+  assert.match(other.warnings.join(' '),/normalMap/);
+  assert.ok(!other.fbx.includes('"NormalMap"'));
+});
+
+test('FBX pivots and offsets stay editable without applying them to the origin twice',()=>{
+  const p=block('Pivot');
+  p.position.set(.4,-.2,.02);p.rotation.set(.1,.25,-.3,'ZYX');p.scale.set(1.3,.8,1.7);
+  p.material.roughness=.9;
+  const data=p.userData.transformData={rotationPivot:[.1,0,.3],scalingPivot:[0,-.1,.2],
+    rotationOffset:[.04,.09,0],scalingOffset:[.01,.08,-.2]};
+  const out=exportSceneToFBX(new T.Group().add(p));
+  const back=readFbx(out).getObjectByName('Pivot');
+  for(const key of Object.keys(data))assert.deepEqual(back.userData.transformData[key],data[key]);
+  near(back.material.shininess,1);
+  p.updateMatrix();back.updateMatrix();
+  back.matrix.elements.forEach((x,i)=>near(x,p.matrix.elements[i]));
+});
+
+test('FBX reimport preserves control points through three rounds, including coincident but separate corners',()=>{
+  const g=new T.PlaneGeometry(1,1);
+  // One extra face uses duplicate coordinates with separate control points.
+  for (const [name,attr] of Object.entries(g.attributes)) {
+    const values=Array.from(attr.array);
+    for (const i of [0,2,1]) values.push(...attr.array.subarray(i*attr.itemSize,(i+1)*attr.itemSize));
+    g.setAttribute(name,new T.Float32BufferAttribute(values,attr.itemSize));
+  }
+  g.setIndex([...g.index.array,4,5,6]);
+  const shape=g.attributes.position.clone();
+  shape.setZ(2,.1);shape.setZ(5,-.2);shape.name='shape';
+  g.morphAttributes.position=[shape];
+  let root=new T.Group().add(new T.Mesh(g,new T.MeshStandardMaterial()));
+  root.children[0].name='Panel';
+  const corners=(geo,a)=>Array.from(geo.index?.array??Array.from({length:a.count},(_,i)=>i),
+    i=>Array.from(a.array.subarray(i*a.itemSize,(i+1)*a.itemSize)));
+  for(let round=0;round<3;round++){
+    root=fbxInMetres(readFbx(exportSceneToFBX(root)));
+    const next=root.getObjectByName('Panel').geometry;
+    assert.equal(next.attributes.position.count,7);
+    assert.equal(next.index.count,9);
+    for(const k of Object.keys(g.attributes)) assert.deepEqual(corners(next,next.attributes[k]),corners(g,g.attributes[k]));
+    const deltas=corners(next,next.morphAttributes.position[0]);
+    near(deltas[1][2],.1);near(deltas[7][2],-.2);
+    assert.equal(next.index.getX(1),next.index.getX(3));
+    assert.notEqual(next.index.getX(0),next.index.getX(6));
+    assert.equal(next.FBX_ControlPoints,undefined);
+  }
+});
+
+test('FBX loading keeps per-corner UV seams, normals and skin or morph splits',()=>{
+  const root=new T.Group();
+  for(const split of ['uv','normal','skinWeight','morph']){
+    const g=new T.PlaneGeometry().toNonIndexed();
+    g.FBX_ControlPoints=[0,2,1,2,3,1];
+    g.setAttribute('skinWeight',new T.Float32BufferAttribute(new Float32Array(6*4),4));
+    g.morphAttributes.position=[g.attributes.position.clone()];
+    const attr=split==='morph'?g.morphAttributes.position[0]:g.attributes[split];
+    attr.setX(3,.125);
+    const obj=new T.Mesh(g);
+    root.add(obj);
+  }
+  fbxInMetres(root);
+  for(const {geometry:g} of root.children){
+    assert.equal(g.attributes.position.count,5);
+    assert.notEqual(g.index.getX(1),g.index.getX(3));
+    assert.equal(g.index.getX(2),g.index.getX(5));
+  }
+});
 
 test('FBX authored centimetres convert once outside animated parent, mesh scale and last partial frame', () => {
   const parent=new T.Group(), m=block('Target');
@@ -163,6 +288,30 @@ const pulse = name => new T.AnimationClip('Pulse',1,[
 function doc(buffer) {
   return JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,20,new DataView(buffer).getUint32(12,true))));
 }
+
+test('node labels survive WBS without poisoning animation bindings or overriding an editor rename', async()=>{
+  await withFileReaderStub(async()=>{
+    const {sm,exp}=project(), again=project();
+    const group=new T.Group(), panel=block('Rack_01'),other=block('Rack_01_1');
+    other.userData._gltfLabel={binding:other.name,name:'spoof'};
+    group.add(panel,other);
+    const label='Rack.01 [hot]';
+    const plugin=studioExtrasPlugin({json:{nodes:[{name:label},{name:label}]},
+      associations:new Map([[panel,{nodes:0}],[other,{nodes:1}]])});
+    await plugin.afterRoot({scenes:[group]});
+    sm.addObject(group,null,true,true);
+    const round=await exp.exportProjectPackage({download:false});
+    await again.exp.importProjectPackage(round.bytes);
+    const nodes=async()=>doc((await again.exp.exportGLTF(null,{quiet:true,download:false})).buffer).nodes;
+    const first=await nodes();
+    assert.equal(first.filter(n=>n.name===label).length,2);
+    assert.ok(first.every(n=>!n.extras?._gltfLabel));
+    again.scene.getObjectByName('Rack_01_1').name='New Label';
+    const second=await nodes();
+    assert.equal(second.filter(n=>n.name===label).length,1);
+    assert.ok(second.some(n=>n.name==='New Label'));
+  });
+});
 
 test('GLB morph binds before collision, survives rename, duplication, WBS and GLB delivery',async()=>{
   await withFileReaderStub(async()=>{

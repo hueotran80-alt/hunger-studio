@@ -1,7 +1,7 @@
 import { consumeAddonApproval } from '../core/registry-policy.js';
 import * as THREE from 'three';
 import { assertExportActive, exportBase64, exportFailure, validateExportOptions } from '../exporters/export-lifecycle.js';
-import { AgentError, dependencyError, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
+import { AgentError, dependencyError, guardUVWrite, assertArg, toErrorObject, ok, IdRegistry, LogBuffer, EventBus, RateLimiter, TxManager, vec, colorHex, fnv1a, stableStringify, toPlain } from './agent-core.js';
 import { acquireSceneWriteLease, getActiveSceneWriteLease, tryAcquireSceneWriteLeaseSync } from '../core/mutation-guard.js';
 import { verifyAndConsumeVoiceApproval } from '../ai/voice/voice-approval-authority.js';
 import { AgentUI } from './agent-ui.js';
@@ -983,10 +983,12 @@ export async function createAgent(app) {
   const surfaceNamespace = (name, opts) => {
     const method = key => async (reqCtx, ...args) => {
       if (!uvDecal) {
+        if (name === 'uv' && opts[key].bucket === 'scene') reqCtx = guardUVWrite(ctx, reqCtx, args[0]);
         const epoch = sm._sceneEpoch;
         const adapter = await import('./agent-uv-decal.js').catch(() => null);
         reqCtx.assertActive();
         if (epoch !== sm._sceneEpoch) throw new AgentError('E_CANCELLED', 'Scene changed while loading UV tools.');
+        reqCtx.assertUVWrite?.();
         if (!adapter) throw dependencyError('UV and decal tools');
         uvDecal ??= adapter.createUvDecalTools(ctx);
       }

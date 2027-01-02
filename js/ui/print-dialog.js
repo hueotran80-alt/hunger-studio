@@ -1,6 +1,7 @@
 import { Vector3 } from 'three';
 import { getLang } from '../core/i18n.js';
 import { printPlacement, printVertex } from '../exporters/threemf-exporter.js';
+import { PRINT_TOLERANCE_MM } from '../exporters/print-cad.js';
 
 const mm = x => Number(x.toPrecision(5)).toString();
 
@@ -153,12 +154,21 @@ export async function openPrintDialog(app, format = '3mf') {
           <option value="m">${vi?'m · Trao đổi':'m · Exchange'}</option>
         </select>
       </label>` : ''}
+      <label hidden>${vi?'Sai số dây cung CAD':'CAD chord target'}
+        <select id="print-tolerance">
+          <option value="0.05">0.05 mm</option>
+          <option value="${PRINT_TOLERANCE_MM}" selected>${PRINT_TOLERANCE_MM} mm</option>
+          <option value="0.01">0.01 mm</option>
+        </select>
+      </label>
     </div>
     <output role="status"></output>
     <small></small>
     <footer><button type="button">${vi?'Hủy':'Cancel'}</button>
     <button type="button" class="studio-primary" disabled>${vi?'Xuất':'Export'} ${format.toUpperCase()}</button></footer>`;
-  const [source,axis,place,unit] = dialog.querySelectorAll('select');
+  const [source,axis,place] = dialog.querySelectorAll('select');
+  const unit = dialog.querySelector('#print-unit');
+  const tolerance = dialog.querySelector('#print-tolerance');
   const [cancel,save] = dialog.querySelectorAll('button');
   const canvas = dialog.querySelector('canvas');
   const status = dialog.querySelector('output'), note = dialog.querySelector('small');
@@ -211,6 +221,8 @@ export async function openPrintDialog(app, format = '3mf') {
       }
       if (plan.refinements?.length) {
         const n = plan.refinements.length;
+        const triangles = plan.parts.reduce((sum,p) => sum+p.indices.length/3,0);
+        count.textContent += ' · '+triangles.toLocaleString(vi?'vi':'en')+(vi?' tam giác':' triangles');
         note.textContent += vi
           ? ` Đã chia lại lưới từ ${n} khối CAD cho bản in. Cảnh gốc giữ nguyên.`
           : ` Rebuilt the print mesh from ${n} CAD solid${n === 1 ? '' : 's'}. The scene is unchanged.`;
@@ -220,22 +232,25 @@ export async function openPrintDialog(app, format = '3mf') {
   }
   async function prepare() {
     plan = null;
-    save.disabled = source.disabled = true;
+    save.disabled = source.disabled = tolerance.disabled = true;
     count.textContent = note.textContent = '';
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
     status.textContent = stl ? '' : (vi?'Đang kiểm tra khối kín…':'Checking closed solids…');
     try {
       const root = source.value === 'selected' ? target : null;
-      const next = stl ? app.exporter.prepareSTL(root) : await app.exporter.prepare3MF(root, { signal:controller.signal });
+      const request = {signal:controller.signal,cadToleranceMm:Number(tolerance.value)};
+      const next = await (stl ? app.exporter.prepareSTL(root,request) : app.exporter.prepare3MF(root,request));
       if (!next.parts.length) throw new Error(vi?'Không có lưới để in.':'No printable mesh.');
       if (!dialog.open) return;
       plan = next;
+      tolerance.parentElement.hidden = !plan.refinements?.length;
       if (!stl) axis.options[0].textContent = (vi?'Tự chọn · ':'Auto · ') + (plan.stepOnly?'Z (STEP)':'Y (Studio)');
       refresh();
     } catch (e) { fail(e); }
-    finally { source.disabled = !target; }
+    finally { source.disabled = !target; tolerance.disabled = false; }
   }
   source.onchange = prepare;
+  tolerance.onchange = prepare;
   axis.onchange = place.onchange = refresh;
   cancel.onclick = () => dialog.close();
   save.onclick = () => {

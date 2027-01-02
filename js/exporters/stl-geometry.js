@@ -1,5 +1,6 @@
 import { Box3, Matrix4, Vector3 } from 'three';
 import { printPlacement, printVertex } from './threemf-exporter.js';
+import { capturePrintSource, includePlacement, refinePrintEntries } from './print-cad.js';
 
 // STL has no standard unit field. Only recognize our own explicit marker when
 // reading back a print. Leave all unmarked exchange files in their native units.
@@ -10,10 +11,25 @@ export function stlSourceScale(buffer) {
 
 // Use the same bed coordinates as 3MF, without requiring a closed B-Rep.
 // Snapshot the geometry because the user may keep the print sheet open.
-export function captureStl(meshes) {
+export function captureStl(meshes, options = {}) {
   const parts = [], bounds = new Box3(), point = new Vector3();
+  const pending = new Map();
   for (const mesh of meshes) {
     mesh.updateWorldMatrix(true, false);
+    // Raw STL exchange remains synchronous. The print sheet requests
+    // precision explicitly, using the same B-Rep path as printable 3MF.
+    let entry;
+    if (options.cadToleranceMm !== undefined && mesh.geometry.userData.cadSource &&
+        !mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.some(Boolean)) {
+      entry = pending.get(mesh.geometry);
+      if (!entry) {
+        const source = capturePrintSource(mesh.geometry);
+        if (source) {
+          entry = { source, name:mesh.name || 'Mesh', parts:[] };
+          pending.set(mesh.geometry,entry);
+        }
+      }
+    }
     const { attributes, index } = mesh.geometry;
     const count = attributes.position.count;
     const positions = new Float32Array(count * 3);
@@ -31,6 +47,13 @@ export function captureStl(meshes) {
       if (mesh.isInstancedMesh) mesh.getMatrixAt(i,world);
       world.premultiply(mesh.matrixWorld).premultiply(new Matrix4().makeScale(1000,1000,1000));
       const box = new Box3();
+      if (entry) {
+        includePlacement(entry.source,world);
+        const part = {world, reverse:world.determinant()<0, bounds:box};
+        entry.parts.push(part);
+        parts.push(part);
+        continue;
+      }
       for (let j = 0; j < positions.length; j += 3) {
         if (used && !used[j/3]) continue;
         point.fromArray(positions,j).applyMatrix4(world);
@@ -41,7 +64,22 @@ export function captureStl(meshes) {
       parts.push({world, positions, indices, reverse:world.determinant()<0, bounds:box});
     }
   }
-  return {parts, bounds};
+  if (!pending.size) return {parts, bounds};
+  const entries = [...pending.values()].filter(entry=>entry.parts.length);
+  return refinePrintEntries(entries,options).then(refinements=>{
+    for (const { solid,parts:instances } of entries) {
+      for (const part of instances) {
+        part.positions = solid.positions;
+        part.indices = solid.indices;
+        part.reverse = part.reverse !== (solid.volume < 0);
+        for (let i=0; i<solid.positions.length; i+=3) {
+          part.bounds.expandByPoint(point.fromArray(solid.positions,i).applyMatrix4(part.world));
+        }
+        bounds.union(part.bounds);
+      }
+    }
+    return {parts, bounds, refinements};
+  });
 }
 
 export function encodeStl(plan, {binary=true, unit='m', upAxis='z', placeOnBed=false, separateParts=false}={}) {

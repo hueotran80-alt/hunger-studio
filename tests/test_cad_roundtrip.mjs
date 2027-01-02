@@ -8,8 +8,9 @@ import {
   importStepToGeometry, importStepToObject, localBrep, filletCadBrep,
   inspectCadBrep, terminateOcctWorker,
 } from '../js/core/cad-occt-client.js';
-import { bakeGeometry, stampBrep } from '../js/core/cad-source.js';
+import { bakeGeometry, stampBrep, cadSourceOf } from '../js/core/cad-source.js';
 import { ThreeMFExporter } from '../js/exporters/threemf-exporter.js';
+import { captureStl } from '../js/exporters/stl-geometry.js';
 
 globalThis.self = {};
 await import('../js/workers/cad-occt-worker.js');
@@ -159,12 +160,44 @@ test('3MF recovers a failed display tessellation once from the intact B-Rep, wit
   g.clearGroups();
   g.userData.occtBrep = (await importStepToGeometry(await step(
     new T.Mesh(new T.BoxGeometry(.02,.01,.03))), {includeBrep:true})).userData.occtBrep;
+  assert.equal(cadSourceOf(g),null,'changed B-Rep must invalidate the source even if vertex data is unchanged');
+  await assert.rejects(writer.prepare(mesh),/closed/);
+  delete g.userData.cadSource.brepStamp; // legacy WBS, still protected by the independent bounds comparison
   await assert.rejects(writer.prepare(mesh),/bounds and volume/);
   delete g.userData.cadSource;
   await assert.rejects(writer.prepare(mesh),/closed/);
 });
 
 // A symmetric round-trip alone cannot detect exporting and importing the wrong unit.
+test('CAD printing also refines a closed display mesh at the largest copy scale, without altering raw STL',async()=>{
+  const source=new T.Mesh(new T.CylinderGeometry(.05,.05,.04,24));
+  const g=await importStepToGeometry(await step(source),{includeBrep:true,linearDeflection:.001,angularDeflection:.7});
+  const old=g.index.array.slice(), before=g.userData.occtBrep;
+  const a=new T.Mesh(g),b=a.clone(), all=new T.Group().add(a,b);
+  b.scale.set(-3,2,3);b.position.x=.35;
+  const writer=await new ThreeMFExporter().init();
+  assert.ok(writer.closedPrintMesh(g).volume);
+  const options={cadToleranceMm:.01};
+  const raw=captureStl([a,b]);
+  assert.deepEqual(raw.parts[0].indices,old);
+  const model=await writer.prepare(all,options);
+  const stl=await captureStl([a,b],options);
+  for (const plan of [model,stl]) {
+    assert.equal(plan.refinements.length,1);
+    const r=plan.refinements[0];
+    assert.ok(r.linearDeflection*3000<=.010001);
+    assert.ok(r.volumeError<.005);
+    assert.ok(plan.parts[0].indices.length>old.length);
+    assert.equal(plan.parts[0].indices,plan.parts[1].indices);
+    assert.notEqual(plan.parts[0].reverse,plan.parts[1].reverse);
+    assert.ok(Math.abs(plan.bounds.max.x-500)<.02);
+  }
+  assert.deepEqual(stl.parts[0].indices,model.parts[0].indices);
+  assert.equal(g.userData.occtBrep,before);
+  assert.deepEqual(g.index.array,old);
+  await assert.rejects(writer.prepare(a,{cadToleranceMm:-1}),/tolerance/);
+});
+
 test('STEP units describe physical dimensions in independent OCCT millimetres', async () => {
   const {OcctKernel} = await import('../vendor/occt-worker/index.js');
   const kernel = await OcctKernel.init();

@@ -458,6 +458,44 @@ function arraysContentEqual(a, b) {
   return true;
 }
 
+function geometryLayoutChanged(b, a) {
+  if (b.index !== a.index || b.groups !== a.groups || !sameArr(b.drawRange,a.drawRange) || b.uvSeams !== a.uvSeams) return true;
+  for (const k of new Set([...Object.keys(b.attrs), ...Object.keys(a.attrs)])) if (b.attrs[k] !== a.attrs[k]) return true;
+  for (const k of new Set([...Object.keys(b.morph), ...Object.keys(a.morph)])) if (!sameArr(b.morph[k],a.morph[k])) return true;
+  return false;
+}
+
+// Capture only the target before the first lazy import. Neither object UUID
+// nor BufferAttribute.version detects all edits (e.g. setXYZ during Edit Mode).
+export function guardUVWrite(ctx, request, id) {
+  if (request.assertUVWrite || request.execCtx?.readOnly) return request;
+  request.assertActive();
+  const mesh = ctx.mesh(id), g = mesh.geometry, epoch = ctx.sceneManager?._sceneEpoch;
+  if (!g?.isBufferGeometry || mesh.isInstancedMesh) return request;
+  const previous = captureGeometry(g, { used:0 });
+  const metadata = () => JSON.stringify([g.userData?._uvPinned, mesh.userData?.stackRevision,
+    g.morphTargetsRelative, mesh.userData?.uvSeams], (_,v) => v instanceof Set ? [...v] : v);
+  const before = metadata();
+  const cancel = () => { throw new AgentError('E_CANCELLED', 'Mesh changed while preparing UVs. Retry on the current mesh.'); };
+  const active = () => {
+    request.assertActive();
+    if (ctx.sceneManager?._sceneEpoch !== epoch || mesh.geometry !== g) cancel();
+  };
+  const assertUVWrite = () => {
+    active();
+    let current;
+    try { current = ctx.mesh(id); }
+    catch (error) {
+      if (error.code === 'E_NOT_FOUND' || error.code === 'E_INVALID_ARG') cancel();
+      throw error;
+    }
+    if (current !== mesh) cancel();
+    if (metadata() !== before || geometryLayoutChanged(previous, captureGeometry(g, null))) cancel();
+    for (const [attr,copy] of previous.copies) if (!attr.array || !arraysContentEqual(copy,attr.array)) cancel();
+  };
+  return Object.create(request, {assertActive:{value:active}, assertUVWrite:{value:assertUVWrite}});
+}
+
 function captureAutoLODEntry(o, lodManager) {
   const ud = o?.userData || {};
   const hasAutoLOD = Object.prototype.hasOwnProperty.call(ud, 'autoLOD');
@@ -750,11 +788,7 @@ export class SceneSnapshotter {
 
     before.geos.forEach((b, g) => {
       const a = now.geos.get(g) || captureGeometry(g, null);
-      let changed = b.index !== a.index || b.groups !== a.groups || !sameArr(b.drawRange, a.drawRange) || b.uvSeams !== a.uvSeams;
-      const names = new Set([...Object.keys(b.attrs), ...Object.keys(a.attrs)]);
-      names.forEach(n => { if (b.attrs[n] !== a.attrs[n]) changed = true; });
-      const mk = new Set([...Object.keys(b.morph), ...Object.keys(a.morph)]);
-      mk.forEach(k => { if (!sameArr(b.morph[k], a.morph[k])) changed = true; });
+      let changed = geometryLayoutChanged(b, a);
       // In-place edits (deep snapshots only)
       let afterCopies = null;
       if (b.copies) {

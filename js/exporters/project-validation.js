@@ -1,5 +1,6 @@
 import { forEachMaterialTexture } from '../core/data-blocks.js';
 import { variantMaterials } from '../core/material-variants.js';
+import { originalLabel } from '../core/gltf-extras.js';
 import { CylinderGeometry } from 'three';
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -67,13 +68,13 @@ export function projectSceneState(root, graph, sourceVersion) {
   if (aims.size !== aimIds.length) throw new Error('Duplicate glTF light target.');
   // Light.toJSON also packs linear RGB into sRGB8. Match the actual saved
   // nodes by UUID so excluded system lights never enter the project.
-  const lights = new Map();
-  function collectLights(def) {
-    if (def.type?.endsWith('Light')) lights.set(def.uuid, def);
-    for (const child of def.children || []) collectLights(child);
+  const nodes = new Map();
+  function collectNodes(def) {
+    nodes.set(def.uuid, def);
+    for (const child of def.children || []) collectNodes(child);
   }
-  if (graph.object) collectLights(graph.object);
-  let packedPhysical = false;
+  if (graph.object) collectNodes(graph.object);
+  let packedPhysical = false, packedLight = false;
   const materials = new Map((graph.materials || []).map(m => [m.uuid, m]));
   const textures = new Map((graph.textures || []).map(t => [t.uuid, t]));
   const seen = new Set();
@@ -89,8 +90,15 @@ export function projectSceneState(root, graph, sourceVersion) {
     } else if (node !== root && node.isGroup && node.userData._gltfDocument === true) {
       (graph.studioGltfDocuments ??= []).push(node.uuid);
     }
-    if (node.isLight && lights.has(node.uuid)) {
-      const def = lights.get(node.uuid);
+    const def = nodes.get(node.uuid);
+    if (reading) {
+      delete node.userData._gltfLabel;
+      if (def?.studioNodeLabel !== undefined) {
+        if (typeof def.studioNodeLabel !== 'string') throw new Error('Invalid glTF node label.');
+        node.userData._gltfLabel = { name:def.studioNodeLabel, binding:node.name };
+      }
+    } else if (def && originalLabel(node) !== undefined) def.studioNodeLabel = originalLabel(node);
+    if (node.isLight && def) {
       if (reading) {
         delete node.userData._gltfLightName;
         if (def.studioLightName !== undefined) {
@@ -104,7 +112,10 @@ export function projectSceneState(root, graph, sourceVersion) {
       }
       const colors = def.studioLinearColors;
       // Older files only contain the quantized Three compatibility fields.
-      if (colors !== undefined) {
+      if (colors === undefined) {
+        if (sourceVersion >= 7) throw new Error('Missing linear light color.');
+        packedLight = true;
+      } else {
         if (!table(colors, (rgb,k) => (k === 'color' || k === 'groundColor') && node[k]?.isColor && vector(rgb,3)) ||
             !colors.color || (node.groundColor?.isColor && !colors.groundColor)) throw new Error('Invalid linear light color.');
         if (reading) for (const [k,rgb] of Object.entries(colors)) node[k].fromArray(rgb);
@@ -125,7 +136,7 @@ export function projectSceneState(root, graph, sourceVersion) {
         }
         if (reading && linearSlots.some(k => typeof m[k] === 'number' && material[k]?.isColor &&
           m.studioLinearColors?.[k] === undefined)) {
-          if (sourceVersion === 6) throw new Error('Missing linear material color.');
+          if (sourceVersion >= 6) throw new Error('Missing linear material color.');
           if (material.isMeshPhysicalMaterial) packedPhysical = true;
         }
         if (m.studioLinearColors !== undefined) {
@@ -152,7 +163,7 @@ export function projectSceneState(root, graph, sourceVersion) {
   });
   if (documents.size) throw new Error('Missing glTF document group.');
   if (aims.size) throw new Error('Missing glTF light target.');
-  return packedPhysical;
+  return { packedPhysical, packedLight };
 }
 
 // The authoritative scatter array holds one 4×4 transform per instance.

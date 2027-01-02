@@ -60,7 +60,7 @@ export function prepareProjectClips(root, graph, sourceVersion) {
     if (selection === null) return;
     if (selection === undefined) {
       if (!node.animations.length) return;
-      if (sourceVersion === 6) throw new Error('Missing active animation clip selection.');
+      if (sourceVersion >= 6) throw new Error('Missing active animation clip selection.');
       const first = firstPlayableClip(node);
       if (first) bindings.push({ node, clip: first, loop: true, usedDefault: node.animations.length > 1 });
       return;

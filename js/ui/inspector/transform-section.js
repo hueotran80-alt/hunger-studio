@@ -2,7 +2,7 @@
  * Inspector Identity, Transform Scrubbing & Undoable Transaction Engine.
  * Extracted from js/ui/inspector.js (Track 5.3 Wave 2).
  */
-import * as THREE from 'three';
+import { localSize } from './local-dimensions.js';
 import { escapeHtml } from '../../core/escape-html.js';
 import { TransformCommand } from '../../core/scene-manager.js';
 
@@ -44,26 +44,6 @@ export function createScrubGroupHTML(property, axis, value, unit) {
       <input type="text" class="scrub-input" aria-label="${escapeHtml(property)} ${escapeHtml(axis)}" value="${num}" autocomplete="off" spellcheck="false" />
     </div>
   `;
-}
-
-// Measure in the object's own axes. Descendant transforms contribute, but
-// rotation/translation of the object and transforms of its ancestors do not.
-function localSize(root) {
-  const bounds = new THREE.Box3(), part = new THREE.Box3();
-  function visit(obj, matrix) {
-    if (obj.userData?.isHelper || obj.userData?.isGizmo) return;
-    const source = obj.isInstancedMesh || obj.isSkinnedMesh ? obj : obj.geometry;
-    if (source) {
-      if (!source.boundingBox) source.computeBoundingBox?.();
-      if (source.boundingBox) bounds.union(part.copy(source.boundingBox).applyMatrix4(matrix));
-    }
-    for (const child of obj.children || []) {
-      if (child.matrixAutoUpdate) child.updateMatrix();
-      visit(child, new THREE.Matrix4().multiplyMatrices(matrix, child.matrix));
-    }
-  }
-  if (root) visit(root, new THREE.Matrix4());
-  return bounds.getSize(new THREE.Vector3());
 }
 
 export function getDimensions(obj) {
@@ -307,6 +287,7 @@ export function setupScrubHandlers(insp, containerEl) {
         obj.updateMatrixWorld(true);
         insp.sceneManager?.requestRender?.();
       } else {
+        if (prop === 'dim') applyPropValue(insp, prop, axis, parsed);
         // Publish without remounting the inspector between Tab and focus.
         insp.isEditingInput = true;
         try { commitUndo(saved); } finally { insp.isEditingInput = false; }
@@ -355,13 +336,14 @@ export function setupScrubHandlers(insp, containerEl) {
 export function updateRelatedFields(insp, changedProp) {
   if (!insp.contentBody || !insp.targetObject) return;
   const wraps = insp.contentBody.querySelectorAll('.scrub-input-wrap');
+  let dimensions;
   wraps.forEach((wrap) => {
     const p = wrap.dataset.prop;
     const a = wrap.dataset.axis;
     const u = wrap.dataset.unit || '';
     const inp = wrap.querySelector('.scrub-input');
     if (p !== changedProp && inp && document.activeElement !== inp) {
-      const v = insp.getCurrentPropValue(p, a);
+      const v = p === 'dim' ? (dimensions ??= getDimensions(insp.targetObject))[a] : insp.getCurrentPropValue(p, a);
       inp.value = display(v, u);
     }
   });
@@ -393,7 +375,7 @@ export function applyPropValue(insp, prop, axis, val) {
   } else if (prop === 'scale' && insp.targetObject.scale) {
     insp.targetObject.scale[axis] = Math.max(0.0001, val);
   } else if (prop === 'dim') {
-    const base = localSize(insp.targetObject)[axis];
+    const base = localSize(insp.targetObject, !insp.isEditingInput)[axis];
     if (base > 0 && val > 0 && Number.isFinite(val / base)) {
       channel[axis] = (previous < 0 ? -1 : 1) * (val / base);
     }
@@ -434,13 +416,14 @@ export function updateTransformFields(insp) {
   if (!insp.contentBody || !insp.targetObject) return;
 
   const wraps = insp.contentBody.querySelectorAll('.scrub-input-wrap');
+  let dimensions;
   wraps.forEach((wrap) => {
     const prop = wrap.dataset.prop;
     const axis = wrap.dataset.axis;
     const unit = wrap.dataset.unit || '';
     const input = wrap.querySelector('.scrub-input');
     if (document.activeElement === input) return;
-    const val = insp.getCurrentPropValue(prop, axis);
+    const val = prop === 'dim' ? (dimensions ??= getDimensions(insp.targetObject))[axis] : insp.getCurrentPropValue(prop, axis);
     input.value = display(val, unit);
   });
 }

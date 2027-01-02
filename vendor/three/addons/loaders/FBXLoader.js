@@ -1805,6 +1805,7 @@ class GeometryParser {
 		if ( geoNode.attrName ) geo.name = geoNode.attrName;
 
 		const geoInfo = this.parseGeoNode( geoNode, skeleton );
+		geo.FBX_ControlPoints = geoInfo.controlPoints = [];
 		const buffers = this.genBuffers( geoInfo );
 
 		const positionAttribute = new Float32BufferAttribute( buffers.vertex, 3 );
@@ -2261,6 +2262,12 @@ class GeometryParser {
 		}
 
 		for ( const [ i0, i1, i2 ] of triangles ) {
+
+			if ( geoInfo.controlPoints ) {
+
+				geoInfo.controlPoints.push( facePositionIndexes[ i0 * 3 ] / 3, facePositionIndexes[ i1 * 3 ] / 3, facePositionIndexes[ i2 * 3 ] / 3 );
+
+			}
 
 			buffers.vertex.push( geoInfo.vertexPositions[ facePositionIndexes[ i0 * 3 ] ] );
 			buffers.vertex.push( geoInfo.vertexPositions[ facePositionIndexes[ i0 * 3 + 1 ] ] );

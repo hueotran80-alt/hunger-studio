@@ -7,7 +7,17 @@
 
 ---
 
+
+> 01/01/2027 · Bàn giao bản sửa sau PR #56 từ `6f439b0` trên nhánh `fix/model-editing-and-asset-exchange`. Trước khi ghi nhật ký, đã đối chiếu đường dẫn và SHA-256 của cả 47 tệp với bản nghiệm thu. Hình ảnh và mô hình đối chứng được giữ ngoài kho. Kết quả CI theo từng commit trên GitHub Actions.
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
+
+> 02/01/2027 · PR #57, lần CI trên `982b6e0` dừng ở ca Linked Duplicate do bộ kiểm ZIP còn đòi WBS v6. Kiểm JSON và WBS cùng yêu cầu v7. Tệp vừa ghi phải mở lại với phiên bản nguồn khớp manifest, không qua di trú, giữ liên kết hình học đến khi tách bằng Make Single-User. PASS `node tests/run_browser_suites.mjs browser` với SwiftShader (48/48), `node --import ./tests/three-resolve-hooks.mjs tests/test_wave0_storage.mjs` (11/11) và `node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs` (18/18), gồm kiểm tương thích v6.
+
+> 01/01/2027 · Bản sửa cục bộ sau PR #56 từ `6f439b0`. Unwrap hủy khi lưới hoặc cảnh thay đổi trong lúc chờ. Ghim UV phân biệt hai góc sát nhau. Local Size đo đỉnh thực. Tách vai trò màu và normal qua nhập, Share và Embed. FBX giữ mô tả đường cong, mốc khóa gốc, pivot, ảnh và điểm điều khiển khi nhập lại. Chia lưới in từ B-Rep theo mm, giữ tên glTF và kiểm màu đèn từ WBS v7. Vẫn đọc v6 với cảnh báo khi thiếu màu tuyến tính. PASS `npm run build`, `node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_exchange.mjs` (12/12), `node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_surface.mjs` (12/12), `node tests/test_asset_integrity_browser.mjs dist --case glb` và `node tests/test_asset_integrity_browser.mjs dist --case uv`. Đã kiểm cả hai ca trên dev.
+
+> Đối chiếu bằng tệp Dot, Blender 4.5.16, Godot 4.8, ufbx, glTF Validator, OCCT và lib3mf. Ba vòng FBX của avatar giữ 4.651 đỉnh, 41 xương, 7 clip. Sai số bề mặt lớn nhất ngoài lưới 30 Hz còn 1,024 mm trên 42 mẫu. Share giữ RGB ở 32.768 texel normal. Lưới in từ WBS mức 0,01 mm hụt 0,05229% thể tích vòng. Xem [phạm vi bảo toàn](docs/MODEL_FIDELITY.md). Hồ sơ và ảnh so sánh lưu ngoài kho. Chưa chạy full CI, chưa merge.
+
+> 01/01/2027 · Nghiệm thu độc lập sau PR #56 trên `6f439b0` đối chiếu `8350736`. Trong 13 ca của Dot, 6 ca đạt trong phạm vi đã đo, 7 ca đạt một phần. Còn năm vấn đề P1 có đối chứng trên bản cũ. Unwrap có thể ghi đè lưới vừa sửa, Local Size nhóm sai kích thước, một ảnh dùng cho cả màu và normal bị đọc sai, Share đổi RGB của normal và FBX động thiếu thuộc tính đường cong. Đã đối chiếu dữ liệu gốc, Chromium cục bộ, Blender, Godot và ufbx. Reset Embed trả đúng khung ban đầu trên hai bản WaterBottle. Chỉ rà soát, chưa sửa mã sản phẩm.
 
 > 31/12/2026 · Đưa bản sửa trao đổi mô hình sau PR #55 từ `8350736` lên nhánh `fix/model-interchange-uv-animation`. Trước khi cập nhật nhật ký, đã đối chiếu tên và SHA-256 của 37 tệp với bản nghiệm thu. PASS `git diff HEAD --check` và `npm run check:docs`. Ảnh mẫu, tệp bên nhận và hồ sơ gốc được lưu ngoài kho mã. Xem kết quả CI theo commit trên GitHub Actions.
 
@@ -385,7 +395,15 @@
 
 ---
 
+
+> 01/01/2027 · Giữ nguyên các mục AUD khi đưa bản sửa dữ liệu mô hình lên PR. Không thay đổi cấu hình triển khai, thu phí hoặc tiêu chí kiểm tra.
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 02/01/2027 · PR #57 đồng bộ kiểm tra WBS với phiên bản tệp hiện hành. Không đổi mã sản phẩm, bộ đếm AUD hoặc điều kiện chạy CI trong lần sửa kiểm thử này.
+
+> 01/01/2027 · Đã kiểm bản sửa cho năm P1 và năm nhóm P2 sau PR #56, kể cả trường hợp tăng số đỉnh khi nhập lại FBX. Giữ nguyên trạng thái và bộ đếm AUD. Chưa thay đổi điều kiện phát hành.
+
+> 01/01/2027 · Giữ nguyên bộ đếm AUD. Năm phát hiện sau PR #56 được tính theo nguyên nhân. Ba ca A2, C1, C2 cùng gặp lỗi đọc FBX. Chưa đóng thêm mục nào.
 
 > 31/12/2026 · Kiểm tra bàn giao sau PR #55 giữ nguyên bộ đếm AUD và yêu cầu CI. Không thay đổi cấu hình phát hành hay thu phí.
 

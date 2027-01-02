@@ -13,7 +13,7 @@
 import * as THREE from 'three';
 import { isMeshKernelReady, solveLSCMIslandInWasm } from '../mesh-kernel-bridge.js';
 import { extractEdgeAdjacentUVIslands, makeChartsWritable } from './uv-charts.js';
-import { pointSpatialKey, uvPins, fixedCharts, packAroundPins, validPinnedTile } from './uv-pins.js';
+import { pointSpatialKey, uvPins, uvClusterTag, fixedCharts, packAroundPins, validPinnedTile } from './uv-pins.js';
 import { tangentMaterials } from './uv-atlas.js';
 import { remapVertexData, initUvTangents, refreshUvTangents } from './vertex-data.js';
 import {
@@ -670,7 +670,7 @@ function solveLSCMIsland(topo, islandMeta, pinnedMap, cornerClusterHint, {forceJ
           const hint = cornerClusterHint.get(li);
           if (!hint) continue;
           const [cu, cv] = hint.split('_').map(Number);
-          const d = Math.hypot((cu / 1000) - targetUv[0], (cv / 1000) - targetUv[1]);
+          const d = Math.hypot(cu - targetUv[0], cv - targetUv[1]);
           if (d < bestDist) {
             bestDist = d;
             bestLv = li;
@@ -1346,9 +1346,7 @@ export function unwrapMeshLSCM(geometry, options = {}) {
         for (let k = 0; k < 3; k++) {
           const lv = lTri[k];
           if (!cornerClusterHint.has(lv) && rawTri[k] < existingUv.count) {
-            const cu = Math.round(existingUv.getX(rawTri[k]) * 1000);
-            const cv = Math.round(existingUv.getY(rawTri[k]) * 1000);
-            cornerClusterHint.set(lv, `${cu}_${cv}`);
+            cornerClusterHint.set(lv, uvClusterTag(existingUv.getX(rawTri[k]),existingUv.getY(rawTri[k])));
           }
         }
       }

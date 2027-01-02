@@ -5,13 +5,40 @@ export function pointSpatialKey(x,y,z) {
   return qx + ',' + qy + ',' + qz;
 }
 
+// Use the same UVs that are stored by BufferGeometry and WBS. A grid
+// rounded to 1/1000 can weld opposite sides of a narrow seam.
+export function uvClusterTag(u,v) {
+  return Math.fround(u) + '_' + Math.fround(v);
+}
 export function uvPinKey(key,u,v) {
-  return key + '@' + Math.round(u*1000) + '_' + Math.round(v*1000);
+  return key + '@' + uvClusterTag(u,v);
 }
 
 export function uvPins(geometry) {
   const saved = geometry?.userData?._uvPinned;
-  return new Map(Object.entries(saved || {}).filter(([key]) => /^-?\d+,-?\d+,-?\d+(?:@-?\d+_-?\d+)?$/.test(key)));
+  const pins = new Map();
+  if (!saved) return pins;
+  const legacy = new Map();
+  for (const [id,anchor] of Object.entries(saved)) {
+    const [key,tag] = id.split('@');
+    if (!/^-?\d+,-?\d+,-?\d+$/.test(key)) continue;
+    if (tag === undefined) legacy.set(key,anchor);
+    else if (Array.isArray(anchor) && anchor.length === 2 && anchor.every(Number.isFinite) &&
+      tag === Math.round(anchor[0]*1000) + '_' + Math.round(anchor[1]*1000)) {
+      pins.set(uvPinKey(key,...anchor),anchor);
+    } else pins.set(id,anchor);
+  }
+  // Older projects also stored just XYZ if two UVs rounded to the same
+  // cluster. Disambiguate using the saved anchor, without altering the undo state.
+  const {position:p,uv} = geometry.attributes;
+  const split = new Set();
+  if (legacy.size && p && uv) for (let i=0;i<p.count;i++) {
+    const key = pointSpatialKey(p.getX(i),p.getY(i),p.getZ(i));
+    const a = legacy.get(key);
+    if (Array.isArray(a) && (uv.getX(i)!==Math.fround(a[0]) || uv.getY(i)!==Math.fround(a[1]))) split.add(key);
+  }
+  for (const [key,a] of legacy) pins.set(split.has(key) ? uvPinKey(key,a[0],a[1]) : key,a);
+  return pins;
 }
 
 // A user transform moves selected pins, including seam pins. Resolve against

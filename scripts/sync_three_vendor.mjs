@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import { patchUsdWriter } from './sync_three_usd_patches.mjs';
 import { patchPlyLoader } from './sync_three_ply_patches.mjs';
+import { patchFbxLoader } from './sync_three_fbx_patches.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyStudioGltfPatches } from './sync_three_gltf_patches.mjs';
@@ -93,6 +94,8 @@ copy(
 
 applyStudioGltfPatches(dstAddons);
 patchGltfImages(dstAddons);
+const fbx = path.join(dstAddons,'loaders/FBXLoader.js');
+fs.writeFileSync(fbx,patchFbxLoader(fs.readFileSync(fbx,'utf8')));
 const ply = path.join(dstAddons,'loaders/PLYLoader.js');
 fs.writeFileSync(ply,patchPlyLoader(fs.readFileSync(ply,'utf8')));
 

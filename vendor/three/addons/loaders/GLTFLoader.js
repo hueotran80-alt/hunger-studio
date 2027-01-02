@@ -62,6 +62,7 @@ import {
 	Vector2,
 	Vector3,
 	VectorKeyframeTrack,
+	NoColorSpace,
 	SRGBColorSpace,
 	InstancedBufferAttribute
 } from '../../three.module.js';
@@ -3529,9 +3530,30 @@ class GLTFParser {
 
 			if ( ! texture ) return null;
 
+			const role = colorSpace ?? NoColorSpace;
+			const bindings = parser.textureBindings ??= new WeakMap();
+			let roles = bindings.get( texture );
+			if ( ! roles ) {
+
+				roles = new Map();
+				bindings.set( texture, roles );
+
+			}
+			if ( ! roles.has( role ) ) {
+
+				const view = roles.size ? texture.clone() : texture;
+				view.colorSpace = role;
+				parser.associations.set( view, parser.associations.get( texture ) );
+				roles.set( role, view );
+
+			}
+			texture = roles.get( role );
+
 			if ( mapDef.texCoord !== undefined && mapDef.texCoord > 0 ) {
 
+				const original = texture;
 				texture = texture.clone();
+				parser.associations.set( texture, parser.associations.get( original ) );
 				texture.channel = mapDef.texCoord;
 
 			}
@@ -3547,12 +3569,6 @@ class GLTFParser {
 					parser.associations.set( texture, gltfReference );
 
 				}
-
-			}
-
-			if ( colorSpace !== undefined ) {
-
-				texture.colorSpace = colorSpace;
 
 			}
 

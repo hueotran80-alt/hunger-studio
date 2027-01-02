@@ -14,7 +14,7 @@ export function capturePrintSource(g) {
   if (group && (group.start || group.count !== count)) return null;
   const copy = new THREE.BufferGeometry().setAttribute('position', g.attributes.position.clone());
   if (g.index) copy.setIndex(g.index.clone());
-  copy.userData = { occtBrep, cadSource:{ stamp:cadSource.stamp, matrix:cadSource.matrix?.slice() } };
+  copy.userData = { occtBrep, cadSource:{ ...cadSource, matrix:cadSource.matrix?.slice() } };
   copy.computeBoundingBox();
   return { geometry:copy, slot:group?.materialIndex ?? 0 };
 }
@@ -23,11 +23,50 @@ export function capturePrintSource(g) {
 // optional. The original closed-solid requirement is never relaxed.
 const MAX_TRIANGLES = 300_000;
 const MAX_ATTEMPTS = 6;
+export const PRINT_TOLERANCE_MM = 0.02;
 
-export async function refinePrintSolid(source, cad, closedPrintMesh, options) {
+// The world matrix already includes the file unit conversion. An upper
+// bound on the largest singular value also covers shear from nested scales.
+// For shared geometry use the tightest request of all printed instances.
+export function includePlacement(source, world) {
+  const m = new THREE.Matrix3().setFromMatrix4(world);
+  const a = m.clone().transpose().multiply(m).elements.map(Math.abs);
+  const stretch = Math.sqrt(Math.max(a[0]+a[1]+a[2],a[3]+a[4]+a[5],a[6]+a[7]+a[8]));
+  if (!Number.isFinite(stretch) || !stretch) throw new Error('Invalid CAD print scale.');
+  source.mmPerUnit = Math.max(source.mmPerUnit || 0, stretch);
+}
+
+export async function refinePrintEntries(pending, options, check) {
+  const refinements = [];
+  if (!pending.length) return refinements;
+  const cad = await import('../core/cad-occt-client.js');
+  if (!check) {
+    const manifold = await import('../core/geometry/manifold-adapter.js');
+    await manifold.initManifold();
+    check = manifold.closedPrintMesh;
+  }
+  for (const entry of pending) {
+    try {
+      const { solid, ...receipt } = await refinePrintSolid(entry.source,cad,check,options);
+      entry.solid = solid;
+      refinements.push({ name:entry.name, ...receipt });
+    } catch (error) {
+      assertExportActive(options);
+      if (error.name === 'AbortError') throw error;
+      throw new Error(entry.name + ': expected a closed, oriented CAD solid. ' + error.message, { cause:error });
+    }
+  }
   assertExportActive(options);
-  const { geometry, slot } = source;
-  const { signal } = options;
+  return refinements;
+}
+
+async function refinePrintSolid(source, cad, closedPrintMesh, options) {
+  assertExportActive(options);
+  const { geometry, slot, mmPerUnit } = source;
+  const { signal, cadToleranceMm = PRINT_TOLERANCE_MM } = options;
+  if (!Number.isFinite(cadToleranceMm) || cadToleranceMm < 0.001 || cadToleranceMm > 0.1) {
+    throw new Error('CAD chord tolerance must be between 0.001 and 0.1 mm.');
+  }
   const brep = await cad.localBrep(geometry, { signal });
   assertExportActive(options);
   const exact = await cad.inspectCadBrep(brep, { signal, includeEdges:false, includeFaces:false });
@@ -38,15 +77,18 @@ export async function refinePrintSolid(source, cad, closedPrintMesh, options) {
 
   // All dimensions are in metres. 6V/A is the side of an equivalent cube.
   // Halve chord error and reduce the angular step with its square root.
-  const start = Math.min(cad.DEFAULT_DEFLECTION / 4, (6 * volume / surfaceArea) / 500);
-  const matrix = geometry.userData.cadSource.matrix;
+  const start = Math.min(cadToleranceMm / mmPerUnit, (6 * volume / surfaceArea) / 500);
+  // The original cage can be intentionally coarse. Its import tolerance
+  // only bounds this cross-check, never the requested print resolution.
+  const { matrix, linearDeflection:display, brepStamp } = geometry.userData.cadSource;
   const scale = matrix ? new THREE.Matrix4().fromArray(matrix).getMaxScaleOnAxis() : 1;
-  const tolerance = 2 * cad.DEFAULT_DEFLECTION * Math.max(1, scale);
+  const originalDeflection = brepStamp !== undefined && Number.isFinite(display) ? display : 0;
+  const tolerance = 2 * Math.max(cad.DEFAULT_DEFLECTION,originalDeflection) * Math.max(1, scale);
   const original = geometry.boundingBox;
   for (let i = 0; i < MAX_ATTEMPTS; ++i) {
     const linearDeflection = start / 2 ** i;
     if (linearDeflection < 5e-7) break;
-    const angularDeflection = Math.max(0.05, 0.2 / Math.sqrt(2 ** i));
+    const angularDeflection = THREE.MathUtils.clamp(0.2 * Math.sqrt(linearDeflection / 0.00002),0.05,0.4);
     assertExportActive(options);
     const candidate = await cad.importBrepToGeometry(brep, { signal, linearDeflection, angularDeflection });
     try {
@@ -61,7 +103,8 @@ export async function refinePrintSolid(source, cad, closedPrintMesh, options) {
       if (!(error <= 0.005 && box.min.distanceTo(original.min) <= tolerance &&
             box.max.distanceTo(original.max) <= tolerance)) continue;
       solid.slots.fill(slot);
-      return { solid, attempts:i + 1, linearDeflection, angularDeflection, volumeError:error };
+      return { solid, attempts:i + 1, linearDeflection, angularDeflection, volumeError:error,
+        targetMm:cadToleranceMm, chordMm:linearDeflection * mmPerUnit };
     } finally {
       candidate.dispose();
     }

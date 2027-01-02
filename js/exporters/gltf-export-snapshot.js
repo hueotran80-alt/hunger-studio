@@ -3,13 +3,15 @@
 // no export-only object, material or geometry is installed in the scene during parse.
 import * as THREE from 'three';
 import { assertExportActive } from './export-lifecycle.js';
-import { portableExtras } from '../core/gltf-extras.js';
+import { originalLabel, portableExtras } from '../core/gltf-extras.js';
+import { imageRole } from '../core/gltf-images.js';
 import { copyVariants, variantBinding } from '../core/material-variants.js';
 import { isEditorNode, rigExportScope } from './export-scope.js';
 import { StaticGeometryGenerator } from 'three-mesh-bvh';
 
-export function lightNames(writer) {
+export function exchangeNames(writer) {
   return { writeNode(object, def) {
+    if (typeof object._gltfLabel === 'string') def.name = object._gltfLabel;
     const index = def.extensions?.KHR_lights_punctual?.light;
     if (index !== undefined && typeof object._gltfLightName === 'string') {
       writer.json.extensions.KHR_lights_punctual.lights[index].name = object._gltfLightName;
@@ -89,15 +91,17 @@ export function captureGltfExport(root, options) {
     return copy;
   }
 
-  function textureCopy(texture) {
-    if (textureCopies.has(texture)) return textureCopies.get(texture);
+  function textureCopy(texture, role) {
+    let views = textureCopies.get(texture);
+    if (!views) textureCopies.set(texture, views = new Map());
+    if (views.has(role)) return views.get(role);
     assertExportActive(options);
     const copy = own(shallowSource(texture, {
       source: new THREE.TextureSource(imageCopy(texture.image)),
       userData: copyExtras(texture.userData),
     }).clone());
     if (options.displayOnly) copy.name = '';
-    textureCopies.set(texture, copy);
+    views.set(role, copy);
     copy.mipmaps = texture.mipmaps.map(imageCopy);
     return copy;
   }
@@ -114,7 +118,9 @@ export function captureGltfExport(root, options) {
       ? new OffscreenCanvas(width, height) : document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    const pixels = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
+    const pixels = new Uint8ClampedArray(data);
+    // Alpha is unused on a glTF normal. Canvas would erase RGB at alpha 0.
+    for (let i=3; i<pixels.length; i+=4) pixels[i] = 255;
     canvas.getContext('2d').putImageData(new ImageData(pixels, width, height), 0, 0);
     map.image = canvas;
   }
@@ -128,7 +134,7 @@ export function captureGltfExport(root, options) {
     // The standard glTF materials use direct texture slots; the existing VRM
     // preparation has already resolved its MToon uniform samplers.
     for (const key of Object.keys(copy)) {
-      if (copy[key]?.isTexture) copy[key] = textureCopy(copy[key]);
+      if (copy[key]?.isTexture) copy[key] = textureCopy(copy[key], imageRole(copy,key));
     }
     prepareNormalMap(copy.normalMap);
     return copy;
@@ -153,6 +159,7 @@ export function captureGltfExport(root, options) {
     // Redirect that clone through the export-owned texture copier instead.
     if (node.isInstancedMesh) fields.morphTexture = null;
     const copy = copyExportNode(node, fields);
+    copy._gltfLabel = originalLabel(node);
     if (node.isLight && !options.displayOnly) copy._gltfLightName = node.userData._gltfLightName;
     if (node.geometry?.isBufferGeometry) {
       // Three caches meshes by geometry and default material. Two primitives
@@ -279,6 +286,7 @@ export function placeSelection(source, copy, space = 'world', stopBefore = null)
       if (p.matrix.equals(identity)) continue;
       const wrapper = new THREE.Group();
       wrapper.name = p.name;
+      wrapper._gltfLabel = originalLabel(p);
       wrapper.position.copy(p.position);
       wrapper.quaternion.copy(p.quaternion);
       wrapper.scale.copy(p.scale);

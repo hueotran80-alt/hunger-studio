@@ -11,6 +11,8 @@
  */
 
 import * as THREE from 'three';
+import { fbxMaps } from './fbx-maps.js';
+import { exportBase64 } from '../exporters/export-lifecycle.js';
 import { alignFbxSkin } from './fbx-bind-frame.js';
 import { collectBoundClips } from './clip-targets.js';
 import { rigExportScope } from '../exporters/export-scope.js';
@@ -69,13 +71,12 @@ function fbxTick(sec) {
   return BigInt(Math.round(Math.max(0, sec) * FBX_TICKS_PER_SECOND));
 }
 
-function buildGeometryPayload(mesh, scale) {
+function buildGeometryPayload(mesh, scale, maps) {
   const geom = mesh.geometry;
   const posAttr = geom?.attributes?.position;
   if (!posAttr || posAttr.count < 3) return null;
 
   const normAttr = geom.attributes.normal || null;
-  const uvAttr = geom.attributes.uv || null;
   const colorAttr = geom.attributes.color || null;
   const indexAttr = geom.index || null;
   const vertCount = posAttr.count;
@@ -90,7 +91,6 @@ function buildGeometryPayload(mesh, scale) {
   const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(vertCount / 3);
   const polyIndices = new Int32Array(triCount * 3);
   const normals = new Float64Array(triCount * 9);
-  const uvIndex = uvAttr ? new Int32Array(triCount * 3) : null;
   const colors = colorAttr ? new Float64Array(triCount * 12) : null;
 
   const matIndices = new Int32Array(triCount);
@@ -146,12 +146,6 @@ function buildGeometryPayload(mesh, scale) {
       }
     }
 
-    if (uvIndex) {
-      uvIndex[t * 3] = ia;
-      uvIndex[t * 3 + 1] = ib;
-      uvIndex[t * 3 + 2] = ic;
-    }
-
     if (colors) {
       const idx3 = [ia, ib, ic];
       for (let k = 0; k < 3; k += 1) {
@@ -170,14 +164,7 @@ function buildGeometryPayload(mesh, scale) {
     }
   }
 
-  let uvs = null;
-  if (uvAttr) {
-    uvs = new Float64Array(vertCount * 2);
-    for (let i = 0; i < vertCount; i += 1) {
-      uvs[i * 2] = uvAttr.getX(i);
-      uvs[i * 2 + 1] = uvAttr.getY(i);
-    }
-  }
+  const { uvs, uvIndex } = maps.uvLayer(mesh,polyIndices,matIndices);
 
   // Morph targets (BlendShapes)
   const morphPosList = geom.morphAttributes?.position || [];
@@ -251,10 +238,45 @@ function buildGeometryPayload(mesh, scale) {
   };
 }
 
-function buildModelTransformProps(pos, rotDeg, scl) {
+function readPivots(node) {
+  const data = node.userData?.transformData;
+  if (!data) return;
+  const fields = {};
+  for (const key of ['rotationPivot','scalingPivot','rotationOffset','scalingOffset']) {
+    const v = data[key];
+    if (Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) fields[key] = new THREE.Vector3(...v);
+  }
+  if (Object.keys(fields).length) return fields;
+}
+
+// FBXLoader has already applied the pivots to the local origin. Invert that
+// translation at the current rotation and scale, including each baked pose.
+function localTranslation(node, fields) {
+  if (!fields) return node.position;
+  const { rotationPivot:rp, scalingPivot:sp, rotationOffset:ro, scalingOffset:so } = fields;
+  const delta = new THREE.Vector3();
+  if (sp) delta.copy(sp).multiply(node.scale).sub(sp);
+  if (so) delta.sub(so);
+  if (rp) delta.add(rp);
+  delta.applyQuaternion(node.quaternion.clone().normalize());
+  if (rp) delta.sub(rp);
+  if (ro) delta.sub(ro);
+  return delta.add(node.position);
+}
+
+function buildModelTransformProps(entry, scale) {
+  const node = entry.node || entry.bone || entry.mesh;
+  const pos = localTranslation(node,entry.pivots).clone().multiplyScalar(scale);
+  const rot = new THREE.Euler().setFromQuaternion(node.quaternion.clone().normalize(), 'ZYX');
+  const rotDeg = [rot.x * RAD2DEG,rot.y * RAD2DEG,rot.z * RAD2DEG];
+  const scl = node.scale;
+  const pivots = Object.entries(entry.pivots || {}).map(([key,v]) =>
+    P(key[0].toUpperCase()+key.slice(1),'Vector3D','','',D(v.x*scale),D(v.y*scale),D(v.z*scale)));
+
   return N('Properties70', [], [
     P('InheritType', 'enum', '', '', I(1)),
     P('RotationOrder', 'enum', '', '', I(0)),
+    ...pivots,
     P('Lcl Translation', 'Lcl Translation', '', 'A', D(pos.x), D(pos.y), D(pos.z)),
     P('Lcl Rotation', 'Lcl Rotation', '', 'A', D(rotDeg[0]), D(rotDeg[1]), D(rotDeg[2])),
     P('Lcl Scaling', 'Lcl Scaling', '', 'A', D(scl.x), D(scl.y), D(scl.z)),
@@ -271,8 +293,10 @@ function buildMaterialNode(mat, matId, idx) {
   const emSrgb = { r: em.r, g: em.g, b: em.b };
   if (typeof em.getRGB === 'function') em.getRGB(emSrgb, THREE.SRGBColorSpace);
 
-  const roughness = Number.isFinite(mat?.roughness) ? mat.roughness : 0.5;
-  const shininess = Math.max(2, Math.round((1 - roughness) * 64));
+  // Keep an authored Phong exponent. For PBR, use the reversible gloss
+  // mapping used by DCC readers of the FBX Shininess property.
+  const gloss = 1 - THREE.MathUtils.clamp(mat?.roughness ?? 0.5, 0, 1);
+  const shininess = Number.isFinite(mat?.shininess) ? mat.shininess : 100 * gloss * gloss;
   const opacity = mat?.transparent && Number.isFinite(mat?.opacity) ? mat.opacity : 1;
   const emFactor = Number.isFinite(mat?.emissiveIntensity) ? mat.emissiveIntensity : 1;
 
@@ -286,6 +310,8 @@ function buildMaterialNode(mat, matId, idx) {
       P('EmissiveColor', 'Color', '', 'A', D(emSrgb.r), D(emSrgb.g), D(emSrgb.b)),
       P('EmissiveFactor', 'Number', '', 'A', D(emFactor)),
       P('SpecularColor', 'Color', '', 'A', D(0.5), D(0.5), D(0.5)),
+      P('ReflectionFactor', 'Number', '', 'A', D(mat?.metalness ?? mat?.reflectivity ?? 0)),
+      P('Shininess', 'Number', '', 'A', D(shininess)),
       P('ShininessExponent', 'Number', '', 'A', D(shininess)),
       P('Opacity', 'Number', '', 'A', D(opacity)),
     ]),
@@ -296,6 +322,46 @@ function buildConn(connections, type, src, dst, prop = null) {
   const args = [ConnType(type), L(src), L(dst)];
   if (prop !== null && prop !== undefined) args.push(S(prop));
   connections.push(N('C', args));
+}
+
+function connectMaps(bindings, matId, objects, connections, media, allocId) {
+  for (const {source,property,tex} of bindings) {
+    // Colour space belongs to the binding. A normal and diffuse texture
+    // must not force a shared image into one colour space on import.
+    const role = property === 'NormalMap' ? 'data' : 'color';
+    if (!media.has(source)) media.set(source,new Map());
+    const views = media.get(source);
+    if (!views.has(role)) {
+      const id = allocId();
+      const name = 'Image_' + id;
+      const filename = name + '.' + (source.mimeType === 'image/jpeg' ? 'jpg' : source.mimeType.slice(6));
+      views.set(role,{ id,name,filename });
+      objects.push(N('Video', [L(id), OName(name,'Video'), S('Clip')], [
+        N('Type',[S('Clip')]),
+        N('Filename',[S(filename)]),
+        N('RelativeFilename',[S(filename)]),
+        N('Content',[{ t:'R',v:source.bytes }]),
+      ]));
+    }
+    const image = views.get(role);
+    const id = allocId();
+    const name = property + '_' + id;
+    objects.push(N('Texture', [L(id), OName(name,'Texture'), S('')], [
+      N('Type',[S('TextureVideoClip')]),
+      N('Version',[I(202)]),
+      N('TextureName',[OName(name,'Texture')]),
+      N('Properties70',[],[
+        P('UVSet','KString','','',S('UVMap')),
+        P('WrapModeU','enum','','',I(tex.wrapS === THREE.ClampToEdgeWrapping ? 1 : 0)),
+        P('WrapModeV','enum','','',I(tex.wrapT === THREE.ClampToEdgeWrapping ? 1 : 0)),
+      ]),
+      N('Media',[OName(image.name,'Video')]),
+      N('FileName',[S(image.filename)]),
+      N('RelativeFilename',[S(image.filename)]),
+    ]));
+    buildConn(connections,'OO',image.id,id);
+    buildConn(connections,'OP',id,matId,property);
+  }
 }
 
 function buildMeshGeometryNodes(objects, connections, allocId, entry) {
@@ -526,6 +592,21 @@ function buildSkinDeformer(objects, connections, allocId, meshEntry, boneIdMap, 
   });
 }
 
+// FBX run-length encodes the interpolation and four tangent fields. Our
+// evaluated transforms and blend shapes are piecewise linear in FBX.
+function linearCurve(id,ticks,values) {
+  if (ticks.length !== values.length || !ticks.length) throw new Error('Invalid FBX key data.');
+  return N('AnimationCurve', [L(id), OName('', 'AnimCurve'), S('')], [
+    N('Default', [D(0)]),
+    N('KeyVer', [I(4008)]),
+    N('KeyTime', [lArr(ticks)]),
+    N('KeyValueFloat', [fArr(values)]),
+    N('KeyAttrFlags', [iArr([4])]),
+    N('KeyAttrDataFloat', [fArr([0,0,0,0])]),
+    N('KeyAttrRefCount', [iArr([ticks.length])]),
+  ]);
+}
+
 function buildCurveNode3(objects, connections, allocId, layerId, modelId, attrType, propName, valuesX, valuesY, valuesZ, ticksBig) {
   const cnId = allocId();
   objects.push(
@@ -539,14 +620,7 @@ function buildCurveNode3(objects, connections, allocId, layerId, modelId, attrTy
   );
   for (const [axis, arr] of [['d|X', valuesX], ['d|Y', valuesY], ['d|Z', valuesZ]]) {
     const cId = allocId();
-    objects.push(
-      N('AnimationCurve', [L(cId), OName('', 'AnimCurve'), S('')], [
-        N('Default', [D(0)]),
-        N('KeyVer', [I(4008)]),
-        N('KeyTime', [lArr(ticksBig)]),
-        N('KeyValueFloat', [fArr(arr)]),
-      ]),
-    );
+    objects.push(linearCurve(cId,ticksBig,arr));
     buildConn(connections, 'OP', cId, cnId, axis);
   }
   buildConn(connections, 'OO', cnId, layerId);
@@ -602,17 +676,25 @@ function buildFbxHeaderNodes(fps, clipName, unitScaleFactor) {
   ];
 }
 
-function buildStrictlyIncreasingTicks(frameCount, duration, frameTime) {
-  const ticks = new BigInt64Array(frameCount);
-  let prev = -1n;
-  for (let f = 0; f < frameCount; f += 1) {
-    const t = f === frameCount-1 ? duration : f * frameTime;
-    let tk = fbxTick(t);
-    if (tk <= prev) tk = prev + 1n;
-    ticks[f] = tk;
-    prev = tk;
+// The bake grid approximates curves but must never miss an authored key
+// between frames. Track times are Float32. Prefer those over the equivalent
+// grid time to avoid nearly coincident keys when reopening an FBX.
+function sampleTimes(clip, duration, fps) {
+  const samples = new Map();
+  for (let f=0; f<duration*fps; f++) samples.set(Math.fround(f/fps),f/fps);
+  for (const track of clip.tracks) {
+    for (const time of track.times) {
+      if (time > 0 && time < duration) samples.set(Math.fround(time), time);
+    }
   }
-  return ticks;
+  samples.set(Math.fround(duration),duration);
+  const times = [...samples.values()].sort((a,b) => a-b);
+  const ticks = new BigInt64Array(times.length);
+  for (let i=0; i<times.length; i++) {
+    const tick = fbxTick(times[i]);
+    ticks[i] = i && tick <= ticks[i-1] ? ticks[i-1]+1n : tick;
+  }
+  return { times, ticks };
 }
 
 // =========================================================================
@@ -751,6 +833,11 @@ function writeBinaryProperty(w, prop) {
     case 'D':
       w.writeUint8(68); // 'D'
       w.writeFloat64(prop.v);
+      return;
+    case 'R':
+      w.writeUint8(82);
+      w.writeUint32(prop.v.byteLength);
+      w.writeBytes(prop.v);
       return;
     case 'S': {
       const bytes = TEXT_ENCODER.encode(prop.v);
@@ -894,6 +981,10 @@ function writeAsciiNode(lines, node, depth) {
   const props = node.props || [];
   const hasBlock = Boolean(node.children || node.forceBlock);
 
+  if (props[0]?.t === 'R') {
+    lines.push(indent + node.name + ': ,', indent + '\t"' + exportBase64(props[0].v,{},Infinity) + '"');
+    return;
+  }
   if (props.length === 1 && ['i', 'l', 'f', 'd'].includes(props[0].t) && !hasBlock) {
     const arr = props[0].v;
     const joined = props[0].t === 'l' || props[0].t === 'i'
@@ -967,6 +1058,7 @@ export function exportSceneToFBX(target, options = {}) {
   let nextId = 1000000;
   const allocId = () => ++nextId;
 
+  const maps = fbxMaps();
   const boneEntries = [];
   const boneMap = new Map();
   const meshEntries = [];
@@ -1003,16 +1095,13 @@ export function exportSceneToFBX(target, options = {}) {
       const id = allocId();
       const attrId = allocId();
       const name = sanitizeFbxName(node.name, `Bone_${boneEntries.length}`);
-      euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(), 'ZYX');
       const entry = {
         bone: node,
         id,
         attrId,
         parentId,
         name,
-        restPos: node.position.clone().multiplyScalar(scale),
-        restRotDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
-        restScale: node.scale.clone(),
+        pivots: readPivots(node),
       };
       boneEntries.push(entry);
       boneMap.set(node, entry);
@@ -1021,12 +1110,11 @@ export function exportSceneToFBX(target, options = {}) {
     }
 
     if (!skeletonOnly && node.isMesh && content.has(node)) {
-      const payload = buildGeometryPayload(node, scale);
+      const payload = buildGeometryPayload(node, scale, maps);
       if (payload) {
         const id = allocId();
         const geoId = allocId();
         const name = sanitizeFbxName(node.name, `Mesh_${meshEntries.length}`);
-        euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(), 'ZYX');
         const entry = {
           mesh: node,
           id,
@@ -1035,9 +1123,7 @@ export function exportSceneToFBX(target, options = {}) {
           name,
           payload,
           bindWorld: alignFbxSkin(node, target, payload, scale),
-          restPos: node.position.clone().multiplyScalar(scale),
-          restRotDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
-          restScale: node.scale.clone(),
+          pivots: readPivots(node),
           channelByMorphIndex: new Map(),
         };
         meshEntries.push(entry);
@@ -1050,15 +1136,12 @@ export function exportSceneToFBX(target, options = {}) {
     if (!node.isScene && !node.isLight && !node.isCamera && !node.userData?.isSystemObject) {
       const id = allocId();
       const name = sanitizeFbxName(node.name, `Group_${groupEntries.length}`);
-      euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(), 'ZYX');
       groupEntries.push({
         node,
         id,
         parentId,
         name,
-        restPos: node.position.clone().multiplyScalar(scale),
-        restRotDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
-        restScale: node.scale.clone(),
+        pivots: readPivots(node),
       });
       curParent = id;
     }
@@ -1094,7 +1177,7 @@ export function exportSceneToFBX(target, options = {}) {
     objects.push(
       N('Model', [L(g.id), OName(g.name, 'Model'), S('Null')], [
         N('Version', [I(232)]),
-        buildModelTransformProps(g.restPos, g.restRotDeg, g.restScale),
+        buildModelTransformProps(g, scale),
         N('Shading', [C('Y')]),
         N('Culling', [S('CullingOff')]),
       ]),
@@ -1110,7 +1193,7 @@ export function exportSceneToFBX(target, options = {}) {
       ]),
       N('Model', [L(b.id), OName(b.name, 'Model'), S('LimbNode')], [
         N('Version', [I(232)]),
-        buildModelTransformProps(b.restPos, b.restRotDeg, b.restScale),
+        buildModelTransformProps(b, scale),
         N('Shading', [C('Y')]),
         N('Culling', [S('CullingOff')]),
       ]),
@@ -1120,12 +1203,12 @@ export function exportSceneToFBX(target, options = {}) {
   }
 
   // Mesh models, Geometries, Materials, Skin Deformers & BlendShapes
-  const matCache = new Map();
+  const matCache = new Map(), media = new Map();
   for (const mEntry of meshEntries) {
     objects.push(
       N('Model', [L(mEntry.id), OName(mEntry.name, 'Model'), S('Mesh')], [
         N('Version', [I(232)]),
-        buildModelTransformProps(mEntry.restPos, mEntry.restRotDeg, mEntry.restScale),
+        buildModelTransformProps(mEntry, scale),
         N('Shading', [C('T')]),
         N('Culling', [S('CullingOff')]),
       ]),
@@ -1144,6 +1227,7 @@ export function exportSceneToFBX(target, options = {}) {
         matId = allocId();
         if (mat) matCache.set(mat, matId);
         objects.push(buildMaterialNode(mat, matId, matCache.size));
+        connectMaps(maps.bindings(mat),matId,objects,connections,media,allocId);
       }
       buildConn(connections, 'OO', matId, mEntry.id);
     });
@@ -1171,14 +1255,17 @@ export function exportSceneToFBX(target, options = {}) {
   }
 
   // Sample & emit Animations (non-destructive)
-  let lastFrameCount = 0;
+  let lastFrameCount = 0, maxKeyCount = 0;
   const frameTime = 1 / fps;
   for (let ci = 0; ci < clips.length; ci += 1) {
     const clip = clips[ci];
     const clipName = sanitizeFbxName(ci === 0 && options.clipName ? options.clipName : (clip.name || `Clip_${ci}`));
-    const duration = Math.max(frameTime, Number(clip.duration) || 0);
-    const frameCount = Math.max(2, Math.ceil(duration * fps - 1e-5) + 1);
-    lastFrameCount = Math.max(lastFrameCount, frameCount);
+    const duration = Number.isFinite(clip.duration) && clip.duration > 0 ? clip.duration : frameTime;
+    const { times, ticks } = sampleTimes(clip,duration,fps);
+    // The UI reports frames at the selected FPS. Subframe keys improve
+    // the interpolation without changing that duration or frame rate.
+    lastFrameCount = Math.max(lastFrameCount, 2, Math.ceil(duration*fps - 1e-5)+1);
+    maxKeyCount = Math.max(maxKeyCount,times.length);
 
     // Resolve actual track owners once. Baking every group or every mesh
     // would add constant channels that override unrelated animation.
@@ -1196,8 +1283,8 @@ export function exportSceneToFBX(target, options = {}) {
       const node = entry.node || entry.bone || entry.mesh;
       const keys = driven.get(node);
       if (!keys) continue;
-      const add = (axis, property) => curves.push({id:entry.id,node,axis,property,values:[[],[],[]]});
-      if (keys.has('position')) add('T','Lcl Translation');
+      const add = (axis, property) => curves.push({id:entry.id,node,pivots:entry.pivots,axis,property,values:[[],[],[]]});
+      if (keys.has('position') || (entry.pivots && (keys.has('quaternion') || keys.has('rotation') || keys.has('scale')))) add('T','Lcl Translation');
       if (keys.has('quaternion') || keys.has('rotation')) add('R','Lcl Rotation');
       if (keys.has('scale')) add('S','Lcl Scaling');
     }
@@ -1213,21 +1300,19 @@ export function exportSceneToFBX(target, options = {}) {
     action.clampWhenFinished = true;
     action.play();
 
-    const ticks = buildStrictlyIncreasingTicks(frameCount, duration, frameTime);
     try {
-      for (let f = 0; f < frameCount; f += 1) {
-        const t = f === frameCount-1 ? duration : f * frameTime;
-        mixer.setTime(t);
+      for (let f = 0; f < times.length; f += 1) {
+        mixer.setTime(times[f]);
         target.updateMatrixWorld(true);
 
-        for (const {node,axis,values} of curves) {
+        for (const {node,pivots,axis,values} of curves) {
           if (axis === 'R') {
             euler.setFromQuaternion(unitQuaternion.copy(node.quaternion).normalize(),'ZYX');
             values[0].push(unwrapDeg(values[0][f-1],euler.x*RAD2DEG));
             values[1].push(unwrapDeg(values[1][f-1],euler.y*RAD2DEG));
             values[2].push(unwrapDeg(values[2][f-1],euler.z*RAD2DEG));
           } else {
-            const vector = axis === 'T' ? node.position : node.scale;
+            const vector = axis === 'T' ? localTranslation(node,pivots) : node.scale;
             const factor = axis === 'T' ? scale : 1;
             values[0].push(vector.x*factor);
             values[1].push(vector.y*factor);
@@ -1291,12 +1376,7 @@ export function exportSceneToFBX(target, options = {}) {
           N('AnimationCurveNode', [L(cnId), OName('DeformPercent', 'AnimCurveNode'), S('')], [
             N('Properties70', [], [P('d|DeformPercent', 'Number', '', 'A', D(arr[0] || 0))]),
           ]),
-          N('AnimationCurve', [L(curveId), OName('', 'AnimCurve'), S('')], [
-            N('Default', [D(0)]),
-            N('KeyVer', [I(4008)]),
-            N('KeyTime', [lArr(ticks)]),
-            N('KeyValueFloat', [fArr(arr)]),
-          ]),
+          linearCurve(curveId,ticks,arr),
         );
         buildConn(connections, 'OO', cnId, layerId);
         buildConn(connections, 'OP', cnId, chId, 'DeformPercent');
@@ -1319,11 +1399,13 @@ export function exportSceneToFBX(target, options = {}) {
     bytes,
     fbx: fbxText,
     format: wantBinary ? 'binary' : 'ascii',
+    warnings: [...maps.warnings],
     meshCount: meshEntries.length,
     boneCount: boneEntries.length,
     blendShapeCount: totalBlendShapes,
     clipCount: clips.length,
     frameCount: lastFrameCount,
+    maxKeyCount,
     frameTime,
   };
 }

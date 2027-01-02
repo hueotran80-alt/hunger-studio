@@ -135,7 +135,7 @@ function _buildGeometryFromTessellation(res) {
     ...(Array.isArray(res.matchedFaces) ? { matchedFaces: res.matchedFaces } : {}),
     ...(res.validBefore !== undefined ? { validBefore: Boolean(res.validBefore), validAfter: Boolean(res.validAfter) } : {}),
   };
-  if (res.brep) stampBrep(geom);
+  if (res.brep) stampBrep(geom,res.linearDeflection);
   return geom;
 }
 

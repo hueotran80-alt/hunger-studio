@@ -2,9 +2,54 @@ import * as THREE from 'three';
 import { faceTriangles } from '../core/geometry/face-triangles.js';
 import { stlSourceScale } from './stl-geometry.js';
 
+// FBX has separate control points and polygon corners. Recover the original
+// sharing only when all corner attributes agree. Never weld by distance.
+function restoreFbxIndex(geometry) {
+  const points = geometry?.FBX_ControlPoints;
+  if (!points) return;
+  delete geometry.FBX_ControlPoints;
+  const attrs = [...Object.values(geometry.attributes), ...Object.values(geometry.morphAttributes).flat()];
+  if (geometry.index || !geometry.attributes.normal || !points.length ||
+      attrs.some(a => a.isInterleavedBufferAttribute || a.count !== points.length)) return;
+  const equal = (a,b) => {
+    for (const {array,itemSize:n} of attrs) {
+      for (let k=0; k<n; k++) if (array[a*n+k] !== array[b*n+k]) return false;
+    }
+    return true;
+  };
+  // Reuse the loader's temporary list for the final corner-to-row indices.
+  const byPoint = new Map(), rows = new Uint32Array(points.length);
+  let count = 0;
+  for (let i=0; i<points.length; i++) {
+    let key = points[i], row = byPoint.get(key);
+    if (row !== undefined && !equal(rows[row],i)) {
+      // Only seams need a second key. The common smooth case stays numeric.
+      for (const {array,itemSize:n} of attrs) key += ':' + array.subarray(i*n,i*n+n).join(',');
+      row = byPoint.get(key);
+    }
+    if (row === undefined) {
+      row = count++;
+      byPoint.set(key,row);
+      rows[row] = i;
+    }
+    points[i] = row;
+  }
+  if (count === points.length) return;
+  for (const a of attrs) {
+    const n = a.itemSize, data = new a.array.constructor(count*n);
+    for (let i=0; i<count; i++) {
+      for (let k=0; k<n; k++) data[i*n+k] = a.array[rows[i]*n+k];
+    }
+    a.array = data;
+    a.count = count;
+  }
+  geometry.setIndex(points);
+}
+
 // FBXLoader exposes centimetres per unit but leaves distances in file units.
 // Put the conversion outside animated transforms, including a collapsed root.
 export function fbxInMetres(object, warn) {
+  object.traverse(node => restoreFbxIndex(node.geometry));
   const cm = object.userData.unitScaleFactor;
   if (!(Number.isFinite(cm) && cm > 0)) {
     warn?.('Missing or invalid FBX units. Assuming metres.');

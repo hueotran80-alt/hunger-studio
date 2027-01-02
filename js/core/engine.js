@@ -2372,7 +2372,11 @@ export class Engine {
     // Renderer initialization requests the first draw when it completes.
     if (this.renderer.isWebGPURenderer && !this._rendererReady) return;
     if (!this.isRunning || typeof requestAnimationFrame !== 'function') {
-      this._render();
+      // A camera restore can dispatch 'change' from controls.update()
+      // inside this draw. When stopped there is no RAF to coalesce it.
+      if (this._drawingSync) return;
+      this._drawingSync = true;
+      try { this._render(); } finally { this._drawingSync = false; }
       return;
     }
     if (this.animationFrameId === null) {

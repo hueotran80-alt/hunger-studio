@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 import { inEditorBranch } from './export-scope.js';
 import { assertExportActive } from './export-lifecycle.js';
-import { capturePrintSource, refinePrintSolid } from './print-cad.js';
+import { capturePrintSource, includePlacement, refinePrintEntries } from './print-cad.js';
 import { zipSync, strToU8 } from 'three/addons/libs/fflate.module.js';
 
 function fmt(n) {
@@ -110,22 +110,7 @@ export class ThreeMFExporter {
     // Capture everything before yielding. The editor restores visibility
     // and temporary export transforms as soon as this method returns.
     const { placements, pending, ...plan } = this._capture(target, options);
-    const refinements = [];
-    if (pending.length) {
-      const cad = await import('../core/cad-occt-client.js');
-      for (const entry of pending) {
-        try {
-          const { solid, ...receipt } = await refinePrintSolid(entry.source, cad, this.closedPrintMesh, options);
-          entry.solid = solid;
-          refinements.push({ name:entry.name, ...receipt });
-        } catch (error) {
-          assertExportActive(options);
-          if (error.name === 'AbortError') throw error;
-          throw new Error(entry.name + ': 3MF requires a closed, oriented solid. ' + error.message, { cause:error });
-        }
-      }
-    }
-    assertExportActive(options);
+    const refinements = await refinePrintEntries(pending,options,this.closedPrintMesh);
     const bounds = new THREE.Box3();
     const v = new THREE.Vector3();
     const parts = placements.map(({ name, entry, world, mirrored, palette }) => {
@@ -186,15 +171,17 @@ export class ThreeMFExporter {
         throw new Error('Apply the current pose to a static mesh before exporting 3MF.');
       }
       if (!solids.has(geom)) {
-        try {
-          solids.set(geom, { solid: this.closedPrintMesh(geom) });
-        } catch (err) {
-          const source = capturePrintSource(geom);
-          const name = mesh.name || 'Mesh';
-          if (!source) throw new Error(name + ': 3MF requires a closed, oriented solid. ' + err.message);
+        // A watertight display mesh can still be much coarser than the
+        // requested print resolution. Prefer the matching editable solid.
+        const source = capturePrintSource(geom);
+        const name = mesh.name || 'Mesh';
+        if (source) {
           const entry = { source, name };
-          solids.set(geom, entry);
+          solids.set(geom,entry);
           pending.push(entry);
+        } else {
+          try { solids.set(geom, { solid:this.closedPrintMesh(geom) }); }
+          catch (err) { throw new Error(name + ': 3MF requires a closed, oriented solid. ' + err.message); }
         }
       }
       const entry = solids.get(geom);
@@ -213,6 +200,7 @@ export class ThreeMFExporter {
         const det = world.determinant();
         if (!Number.isFinite(det) || !det) throw new Error('Invalid or zero scale on 3MF part.');
         world.premultiply(new THREE.Matrix4().makeScale(scale, scale, scale));
+        if (entry.source) includePlacement(entry.source,world);
         placements.push({ name:mesh.name, entry, world, mirrored:det < 0, palette });
       }
     }

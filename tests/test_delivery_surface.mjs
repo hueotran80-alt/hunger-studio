@@ -9,7 +9,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EmbedViewer } from '../js/embed/embed-viewer.js';
 import { createUvDecalTools } from '../js/agent/agent-uv-decal.js';
 import { toErrorObject } from '../js/agent/agent-core.js';
-import { publicColorPng } from '../js/exporters/share-images.js';
+import { publicColorPng, publicPixelPng } from '../js/exporters/share-images.js';
+import { withGLTFLoader } from '../js/core/gltf-loader-factory.js';
 import { refreshUvTangents } from '../js/core/geometry/vertex-data.js';
 import { pointSpatialKey, uvPinKey, uvPins, movePins } from '../js/core/geometry/uv-pins.js';
 import { packUVIslandsInPlace, projectMeshUVs, unwrapMeshLSCM } from '../js/core/geometry/uv-unwrap.js';
@@ -56,6 +57,32 @@ function tools(g) {
   const req={assertActive(){},mutate:(_,fn)=>fn()};
   return {mesh,uv,req};
 }
+test('a pending UV write owns its original live mesh, not a later edit or scene', async () => {
+  for (const change of ['replace','in-place','pin','scene','remove','lease']) {
+    const mesh = new T.Mesh(new T.BoxGeometry()), original = mesh.geometry;
+    const sceneManager = { _sceneEpoch:3 };
+    let live = mesh, writes = 0;
+    const { uv } = createUvDecalTools({ mesh:()=>live, sceneManager, changed(){writes++;} });
+    const req = {
+      assertActive(){},
+      mutate:(_,fn) => {
+        // A competing editor can finish while the command is acquiring its lease.
+        if (change === 'lease') mesh.geometry = new T.BoxGeometry(1,1,1,2,2,2);
+        return fn();
+      }
+    };
+    const pending = uv.unwrap(req,'m',{method:'cube'});
+    if (change === 'replace') mesh.geometry = new T.BoxGeometry(1,1,1,2,2,2);
+    if (change === 'in-place') original.attributes.position.setX(0,0.375);
+    if (change === 'pin') original.userData._uvPinned = { '0,0,0':[0,0] };
+    if (change === 'scene') sceneManager._sceneEpoch++;
+    if (change === 'remove') live = null;
+    await assert.rejects(pending, { code:'E_CANCELLED' }, change);
+    assert.equal(writes,0);
+    if (change === 'replace' || change === 'lease') assert.equal(mesh.geometry.index.count,144);
+    else assert.equal(mesh.geometry,original);
+  }
+});
 function projection() {
   const mesh=new T.Mesh(new T.BoxGeometry());
   assert.equal(projectMeshUVs(mesh,'lscm'),true);
@@ -190,6 +217,31 @@ test('pin and unpin apply immediately and undo independently even after a geomet
   sm.redo(); assert.equal(uvPins(mesh.geometry).size,0);
 });
 
+test('distinct seam corners closer than the old rounding interval can be pinned, packed and reopened',()=>{
+  for (const offset of [.0004,.00003]) for (const legacy of ['fresh','plain','rounded']) {
+    const g=tile(), {position:p,uv}=g.attributes;
+    delete g.userData._uvPinned;
+    p.setXYZ(4,0,0,0); uv.setXY(4,.125+offset,.125);
+    const sm=new SceneManager(new T.Scene()), mesh=new T.Mesh(g);
+    sm.addObject(mesh,null,true,true);
+    const ui=Object.assign(Object.create(UVEditorUI.prototype),{
+      sceneManager:sm,selectedUVVertices:new Set([0]),_getActiveMesh:()=>mesh,render(){},
+    });
+    assert.deepEqual([...ui._expandVertexSetByClusters(g,ui.selectedUVVertices)],[0]);
+    if (legacy==='fresh') assert.ok(ui.pinSelected());
+    else g.userData._uvPinned={[legacy==='plain'?'0,0,0':'0,0,0@125_125']:[.125,.125]};
+    const original=JSON.stringify(g.userData._uvPinned);
+    assert.ok(packUVIslandsInPlace(g,{margin:.02,rotate:true}));
+    assert.equal(JSON.stringify(g.userData._uvPinned),original);
+    assert.equal(g.attributes.uv.getX(0),.125);
+    assert.ok(Math.abs(g.attributes.uv.getX(4)-.125)>offset);
+    assert.ok(ui.pinSelected(true));
+    assert.equal(uvPins(g).size,0);
+    sm.undo();
+    assert.equal(uvPins(g).size,1);
+  }
+});
+
 test('authored tangent sign survives pack and positive rotation, flips only on reflection',async()=>{
   const plane=()=>{
     const g=new T.PlaneGeometry(1,1);
@@ -229,6 +281,48 @@ function png(filterType,secret,alpha=[0,0,0,1,255,0,0,128,0,0,0,0]) {
   chunk.writeUInt32BE(crc32(chunk.subarray(4,-4)),chunk.length-4);
   return Buffer.concat([raw.subarray(0,33),chunk,raw.subarray(33)]);
 }
+
+test('the same glTF sampler supports both color and data without mutating another slot or its UVs',async()=>{
+  for (const reverse of [false,true]) {
+    const base=new T.Texture({width:4,height:3});
+    const root=await withGLTFLoader(loader=>loader.parseAsync({
+      asset:{version:'2.0'},scenes:[{}],extensionsUsed:['KHR_texture_transform'],
+    },''),{draco:false,vrm:false});
+    const p=root.parser, params={};
+    p.associations.set(base,{textures:0});
+    // Use the real parser's assignment and transform paths, without a DOM decoder.
+    p.getDependency=async (type,index)=>{assert.equal(type,'texture');assert.equal(index,0);return base;};
+    const inputs=[['map',T.SRGBColorSpace],['normalMap'],['roughnessMap'],['emissiveMap',T.SRGBColorSpace]];
+    for (const [name,space] of reverse?inputs.reverse():inputs) await p.assignTexture(params,name,{index:0},space);
+    await p.assignTexture(params,'aoMap',{index:0,texCoord:1,extensions:{KHR_texture_transform:{offset:[.125,.25]}}});
+    assert.notEqual(params.map,params.normalMap);
+    assert.equal(params.map.source,params.normalMap.source);
+    assert.equal(params.map,params.emissiveMap);
+    assert.equal(params.normalMap,params.roughnessMap);
+    assert.equal(params.map.colorSpace,T.SRGBColorSpace);
+    assert.equal(params.normalMap.colorSpace,T.NoColorSpace);
+    assert.equal(params.aoMap.colorSpace,T.NoColorSpace);
+    assert.deepEqual(params.aoMap.offset.toArray(),[.125,.25]);
+    assert.equal(params.aoMap.channel,1);
+    assert.equal(params.normalMap.channel,0);
+    assert.deepEqual(params.map.offset.toArray(),[0,0]);
+    for (const tex of Object.values(params)) assert.deepEqual(p.associations.get(tex),{textures:0});
+  }
+});
+test('one source can carry independent colour, opaque data and alpha-only roles without leaking unused channels', async()=>{
+  const a=Uint8Array.from([104,118,255,0, 49,52,198,1, 87,67,124,173, 11,41,83,255]);
+  for(const role of ['data','color','alpha','rgba']){
+    const out=await publicPixelPng(a,2,2,role);
+    const b=PNG.sync.read(Buffer.from(out)).data;
+    for(let i=0;i<16;i+=4){
+      if(role==='alpha')assert.deepEqual([...b.subarray(i,i+3)],[0,0,0]);
+      else if(role==='rgba'&&!a[i+3])assert.notDeepEqual([...b.subarray(i,i+3)],[...a.subarray(i,i+3)]);
+      else assert.deepEqual([...b.subarray(i,i+3)],[...a.subarray(i,i+3)]);
+      assert.equal(b[i+3],role==='alpha'||role==='rgba'?a[i+3]:255);
+    }
+  }
+});
+
 test('Share keeps straight alpha edges exactly, independent of PNG filters, text and invisible RGB',async()=>{
   const control=await publicColorPng(png(0,3),4,3);
   assert.ok(control);

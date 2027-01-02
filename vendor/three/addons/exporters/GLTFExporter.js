@@ -1479,7 +1479,7 @@ class GLTFWriter {
 	 * @param {string} mimeType export format
 	 * @return {number}     Index of the processed texture in the "images" array
 	 */
-	processImage( image, format, flipY, mimeType = 'image/png' ) {
+	processImage( image, format, flipY, mimeType = 'image/png', stored, colorSpace ) {
 
 		if ( image !== null ) {
 
@@ -1493,7 +1493,7 @@ class GLTFWriter {
 
 			const cachedImages = cache.images.get( image );
 
-			const key = mimeType + ':flipY/' + flipY.toString();
+			const key = mimeType + ':flipY/' + flipY.toString() + ':' + ( stored?.role ?? colorSpace );
 
 			if ( cachedImages[ key ] !== undefined ) return cachedImages[ key ];
 
@@ -1501,8 +1501,6 @@ class GLTFWriter {
 
 			const imageDef = { mimeType: mimeType };
 
-			const stored = ! flipY && mimeType !== 'image/webp'
-				&& options.originalImage?.( image, options.maxTextureSize );
 			if ( stored ) {
 
 				imageDef.mimeType = stored.mimeType;
@@ -1672,9 +1670,10 @@ class GLTFWriter {
 
 		}
 
-		const mimeType = map.userData.mimeType;
+		const stored = ! map.flipY && options.originalImage?.( map.image, options.maxTextureSize, map );
+		const mimeType = stored?.mimeType || map.userData.mimeType;
 
-		const imageIndex = this.processImage( map.image, map.format, map.flipY, mimeType );
+		const imageIndex = this.processImage( map.image, map.format, map.flipY, mimeType, stored, map.colorSpace );
 
 		const textureDef = {
 			sampler: this.processSampler( map )
