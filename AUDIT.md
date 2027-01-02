@@ -11,6 +11,12 @@
 > 01/01/2027 · Bàn giao bản sửa sau PR #56 từ `6f439b0` trên nhánh `fix/model-editing-and-asset-exchange`. Trước khi ghi nhật ký, đã đối chiếu đường dẫn và SHA-256 của cả 47 tệp với bản nghiệm thu. Hình ảnh và mô hình đối chứng được giữ ngoài kho. Kết quả CI theo từng commit trên GitHub Actions.
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 02/01/2027 · Chuẩn bị PR từ `36448d2`. Đã đối chiếu SHA-256 của 63 tệp với bản nghiệm thu trước khi thêm ghi chú này. Giữ mô hình, ảnh và bảng đo ngoài kho. PASS `npm run check:docs` và `git diff --check`. Kết quả kiểm tra tích hợp gắn với từng commit trên GitHub Actions.
+
+> 02/01/2027 · Sửa bàn giao mô hình và chuyển động sau PR #57 trên nhánh `fix/scene-animation-and-model-handoff`. Giữ key nhóm nhập, lịch sử Mocap, tư thế nghỉ, hình dạng mặc định và clip riêng. FBX giữ bộ xương dùng chung, liên thông điểm và nhịp key. Sửa biến đổi STEP, bo cạnh, lưu hình học liên kết, camera và UV. PASS `npm run build`, `npm run check:ui`, `node --import ./tests/three-resolve-hooks.mjs tests/test_animation_handoff.mjs` (17/17), `node tests/test_dist_production.mjs` (11/11), `node tests/test_asset_integrity_browser.mjs dist --case glb` và `node tests/test_asset_integrity_browser.mjs dist --case uv` với Chromium SwiftShader. Kiểm thêm 20 phép cài lỗi, Blender 4.5.16, Godot 4.8, ufbx, Firefox và OCCT native. Godot lấy mẫu GLB có thể lệch ở key lẻ ngay trên nguồn. Xem `docs/MODEL_FIDELITY.md`. Hồ sơ đo ở ngoài kho, chưa merge.
+
+> 02/01/2027 · Nghiệm thu sau PR #57 tại `36448d2` với hồ sơ Dot, Chrome 159, Blender 4.5.16 và Godot 4.8. UV, Local Size, vai trò ảnh và RGB normal đạt trên mẫu cũ. FBX đã đọc được và giữ 4.651 điểm trên Quaternius, nhưng C1/C2 tách thành 12 phần khi nhập và xuất lại, cả trên mẫu #56. Còn lỗi mất track WBS, thay thư viện khi áp Mocap, Reset All sai tư thế, mặc định morph, thiếu clip FBX, xương dùng chung và chuyển morph FBX sang GLB. Cần giữ bản lưu cũ. Chưa sửa mã sản phẩm.
+
 > 02/01/2027 · PR #57, lần CI trên `982b6e0` dừng ở ca Linked Duplicate do bộ kiểm ZIP còn đòi WBS v6. Kiểm JSON và WBS cùng yêu cầu v7. Tệp vừa ghi phải mở lại với phiên bản nguồn khớp manifest, không qua di trú, giữ liên kết hình học đến khi tách bằng Make Single-User. PASS `node tests/run_browser_suites.mjs browser` với SwiftShader (48/48), `node --import ./tests/three-resolve-hooks.mjs tests/test_wave0_storage.mjs` (11/11) và `node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs` (18/18), gồm kiểm tương thích v6.
 
 > 01/01/2027 · Bản sửa cục bộ sau PR #56 từ `6f439b0`. Unwrap hủy khi lưới hoặc cảnh thay đổi trong lúc chờ. Ghim UV phân biệt hai góc sát nhau. Local Size đo đỉnh thực. Tách vai trò màu và normal qua nhập, Share và Embed. FBX giữ mô tả đường cong, mốc khóa gốc, pivot, ảnh và điểm điều khiển khi nhập lại. Chia lưới in từ B-Rep theo mm, giữ tên glTF và kiểm màu đèn từ WBS v7. Vẫn đọc v6 với cảnh báo khi thiếu màu tuyến tính. PASS `npm run build`, `node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_exchange.mjs` (12/12), `node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_surface.mjs` (12/12), `node tests/test_asset_integrity_browser.mjs dist --case glb` và `node tests/test_asset_integrity_browser.mjs dist --case uv`. Đã kiểm cả hai ca trên dev.
@@ -398,6 +404,12 @@
 
 > 01/01/2027 · Giữ nguyên các mục AUD khi đưa bản sửa dữ liệu mô hình lên PR. Không thay đổi cấu hình triển khai, thu phí hoặc tiêu chí kiểm tra.
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 02/01/2027 · Bàn giao sau PR #57 giữ nguyên bộ đếm AUD. Phân biệt 28 ca có số liệu kiểm lại với 32 ca kế thừa từ hồ sơ ban đầu.
+
+> 02/01/2027 · Các ca sửa sau PR #57 thuộc nghiệm thu mô hình. Giữ nguyên bộ đếm AUD và trạng thái các mục hiện có. Tách số ca kiểm lại khỏi kết quả kế thừa, không dùng số phép cài lỗi để đóng mục khác.
+
+> 02/01/2027 · Đối chiếu 59 ca của Dot và bổ sung phép thử chỉnh đỉnh C1/C2. Giữ nguyên bộ đếm AUD và trạng thái các mục hiện có. Chưa đóng lỗi dựa trên kết quả đọc tệp hoặc CI.
 
 > 02/01/2027 · PR #57 đồng bộ kiểm tra WBS với phiên bản tệp hiện hành. Không đổi mã sản phẩm, bộ đếm AUD hoặc điều kiện chạy CI trong lần sửa kiểm thử này.
 

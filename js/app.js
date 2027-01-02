@@ -1621,7 +1621,10 @@ class BlenderApp {
     };
     bindExport('glb', () => this.exporter.exportGLTF(null, { binary:true, quiet:true }));
     bindExport('gltf', () => this.exporter.exportGLTF(null, { binary:false, quiet:true }));
-    bindExport('fbx', () => this.exporter.exportFBX());
+    bindExport('fbx', async () => {
+      const { offerFbxExport } = await import('./ui/fbx-dialog.js');
+      await offerFbxExport(this.exporter);
+    });
     bindExport('usdz', () => this.exporter.exportUSDZ());
     bindExport('step', () => {
       const selected = this.sceneManager.getSelectedObjects();

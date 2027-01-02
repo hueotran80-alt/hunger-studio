@@ -5,6 +5,7 @@
  * File: js/workers/cad-occt-worker.js
  */
 import { makeSolid, readAssembly, writeAssembly } from './cad-step-assembly.js';
+import { normalizeCadMesh } from './cad-tessellation.js';
 
 let _kernelPromise = null;
 
@@ -33,18 +34,24 @@ async function _getKernel() {
 function _tessellateShape(kernel, shape, opts = {}) {
   const linearDeflection = Number.isFinite(opts.linearDeflection) ? opts.linearDeflection : 0.08;
   const angularDeflection = Number.isFinite(opts.angularDeflection) ? opts.angularDeflection : 0.4;
-  const mesh = kernel.tessellate(shape, { linearDeflection, angularDeflection });
+  const params = { linearDeflection, angularDeflection };
+  const mesh = opts.checkSurface ? kernel.meshShape(shape, params) : kernel.tessellate(shape, params);
   const bounds = typeof kernel.getBoundingBox === 'function'
     ? kernel.getBoundingBox(shape, true)
     : null;
   const brep = opts.includeBrep ? kernel.toBREP(shape) : null;
   const valid = typeof kernel.isValid === 'function' ? Boolean(kernel.isValid(shape)) : true;
+  if (valid && mesh.triangleCount && mesh.triangleCount <= (opts.maxTriangles ?? Infinity)) {
+    normalizeCadMesh(kernel, shape, mesh, opts.checkSurface);
+  }
   return {
     positions: mesh.positions,
     normals: mesh.normals,
     indices: mesh.indices,
     vertexCount: mesh.vertexCount,
     triangleCount: mesh.triangleCount,
+    removedPoles: mesh.removedPoles,
+    surfaceSamples: mesh.surfaceSamples,
     linearDeflection,
     bounds,
     brep,

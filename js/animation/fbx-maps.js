@@ -37,7 +37,7 @@ function transform(texture) {
 
 // The portable FBX material path uses one UV set. Bake its affine mapping
 // per face, so materials can disagree on the channel, V origin or transform.
-export function fbxMaps() {
+export function fbxMaps({inspect = false, vi = false} = {}) {
   const byMaterial = new Map(), sources = new Map(), warnings = new Set();
   function bindings(mat) {
     if (byMaterial.has(mat)) return byMaterial.get(mat);
@@ -47,28 +47,41 @@ export function fbxMaps() {
       if (!tex) continue;
       const matrix = transform(tex), first = maps[0];
       if (first && (first.tex.channel !== tex.channel || first.tex.flipY !== tex.flipY || !first.matrix.equals(matrix))) {
-        warnings.add('Independent UV mappings require GLB. Omitted '+slot+'.');
+        const mapping = slot+' (UV'+(tex.channel || 0)+')';
+        warnings.add(vi ? 'Bỏ '+mapping+' vì dùng ánh xạ UV khác.' :
+          'Omitted '+mapping+' because it uses a different UV mapping.');
         continue;
       }
-      if ([tex.wrapS,tex.wrapT].includes(MirroredRepeatWrapping)) warnings.add('Mirrored wrapping exported as repeat.');
-      if (!sources.has(tex.image)) sources.set(tex.image,encoded(tex));
+      if ([tex.wrapS,tex.wrapT].includes(MirroredRepeatWrapping)) {
+        warnings.add(vi ? slot+' sẽ lặp ảnh thay vì lặp đối xứng.' : 'Mirrored wrapping exported as repeat on '+slot+'.');
+      }
+      if (!inspect && !sources.has(tex.image)) sources.set(tex.image,encoded(tex));
       maps.push({ tex, property, matrix, source:sources.get(tex.image) });
     }
-    if (mat && Object.keys(mat).some(k=>mat[k]?.isTexture && !Object.hasOwn(channels,k))) {
-      warnings.add('Use GLB to keep additional PBR maps.');
+    const omitted = Object.keys(mat || {}).filter(k=>mat[k]?.isTexture && !Object.hasOwn(channels,k));
+    if (omitted.length) {
+      warnings.add((vi ? 'Bỏ các kênh vật liệu ' : 'Omitted material maps ') + omitted.sort().join(', ')+'.');
     }
     byMaterial.set(mat,maps);
     return maps;
   }
 
-  function uvLayer(mesh, indices, materialIndices) {
+  function layersFor(mesh) {
     const geometry = mesh.geometry;
-    const layers = [mesh.material].flat().map(mat=>{
+    const sets = Object.keys(geometry.attributes).filter(k=>/^uv\d*$/.test(k));
+    if (sets.length > 1) warnings.add(vi
+      ? 'Chỉ xuất một bộ UV cho mỗi mặt. Các bộ UV bổ sung sẽ bị bỏ.'
+      : 'Only one UV mapping per face. Additional UV sets will be omitted.');
+    return [mesh.material].flat().map(mat=>{
       const info = bindings(mat)[0], channel = info?.tex.channel;
       const attr = geometry.getAttribute(channel ? 'uv'+channel : 'uv');
       if (info && !attr) throw new Error('Missing UV channel for FBX texture on '+mesh.name);
       return { attr, info };
     });
+  }
+  function uvLayer(mesh, indices, materialIndices) {
+    const geometry = mesh.geometry;
+    const layers = layersFor(mesh);
     if (!layers.some(l=>l.attr)) return {};
     const direct = layers.length === 1;
     const count = direct ? geometry.attributes.position.count : indices.length;
@@ -89,5 +102,5 @@ export function fbxMaps() {
     }
     return { uvIndex,uvs };
   }
-  return { bindings, uvLayer, warnings };
+  return { bindings, layersFor, uvLayer, warnings };
 }

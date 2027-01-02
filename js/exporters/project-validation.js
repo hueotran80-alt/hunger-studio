@@ -1,6 +1,7 @@
 import { forEachMaterialTexture } from '../core/data-blocks.js';
 import { variantMaterials } from '../core/material-variants.js';
 import { originalLabel } from '../core/gltf-extras.js';
+import { copyCameraFrame } from '../core/camera-frame.js';
 import { CylinderGeometry } from 'three';
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -98,6 +99,21 @@ export function projectSceneState(root, graph, sourceVersion) {
         node.userData._gltfLabel = { name:def.studioNodeLabel, binding:node.name };
       }
     } else if (def && originalLabel(node) !== undefined) def.studioNodeLabel = originalLabel(node);
+    if (node.isCamera && def) {
+      if (reading) {
+        delete node.userData._gltfCameraName;
+        delete node.userData._gltfAutoAspect;
+        if (node.isPerspectiveCamera && def.studioAutoAspect === true) node.userData._gltfAutoAspect = true;
+        if (def.studioCameraName !== undefined) {
+          if (typeof def.studioCameraName !== 'string') throw new Error('Invalid camera definition name.');
+          node.userData._gltfCameraName = def.studioCameraName;
+        }
+      } else {
+        copyCameraFrame(node,def);
+        if (node.userData._gltfAutoAspect === true) def.studioAutoAspect = true;
+        if (typeof node.userData._gltfCameraName === 'string') def.studioCameraName = node.userData._gltfCameraName;
+      }
+    }
     if (node.isLight && def) {
       if (reading) {
         delete node.userData._gltfLightName;

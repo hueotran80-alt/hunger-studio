@@ -13,6 +13,7 @@
  */
 
 import * as THREE from 'three';
+import { prepareBoneRest } from './bone-rest.js';
 import { computeLaplacianBoneHeatWeights, validateSkinWeights } from './bone-heat.js';
 import { syncVertexGroupsFromSkinAttributes } from './vertex-groups.js';
 import {
@@ -5124,25 +5125,7 @@ export class RigSystem {
 
     const root = this._findCharacterRoot(target, bones);
 
-    // 1. Cache bind pose local quaternion
-    bones.forEach((b) => {
-      const rq = b.userData.restQuat;
-      const validQuat = rq && typeof rq.copy === 'function' && Number.isFinite(rq.x) && Number.isFinite(rq.y) && Number.isFinite(rq.z) && Number.isFinite(rq.w);
-      if (!validQuat) {
-        if (rq && Number.isFinite(rq.x) && Number.isFinite(rq.y) && Number.isFinite(rq.z) && Number.isFinite(rq.w)) {
-          b.userData.restQuat = new THREE.Quaternion(rq.x, rq.y, rq.z, rq.w);
-        } else {
-          const re = b.userData.restEuler;
-          const validEuler = re && Number.isFinite(re.x) && Number.isFinite(re.y) && Number.isFinite(re.z);
-          b.userData.restQuat = validEuler
-            ? new THREE.Quaternion().setFromEuler(re.isEuler ? re : new THREE.Euler(re.x, re.y, re.z, re.order || 'XYZ'))
-            : b.quaternion.clone();
-        }
-      }
-      if (!b.userData.restEuler?.isEuler) {
-        b.userData.restEuler = new THREE.Euler().setFromQuaternion(b.userData.restQuat);
-      }
-    });
+    if (!bones.every(prepareBoneRest)) return null;
 
     // 2. Cache character-space rest orientation (Wr) with all bones at bind pose
     if (bones.some((b) => !b.userData.restCharQuat || typeof b.userData.restCharQuat.invert !== 'function' || !Number.isFinite(b.userData.restCharQuat.x))) {
@@ -5268,28 +5251,47 @@ export class RigSystem {
     return true;
   }
 
-  resetPose(characterOrSkeleton, boneName = null) {
+  resetPose(characterOrSkeleton, boneName = null, { recordUndo = false } = {}) {
     const rig = this._prepareRig(characterOrSkeleton);
     if (!rig) return false;
-
-    const wanted = boneName ? RigSystem.cleanBoneName(boneName) : null;
-    rig.bones.forEach((b) => {
-      if (!wanted || RigSystem.cleanBoneName(b.name) === wanted) {
-        if (b.userData?.restQuat) b.quaternion.copy(b.userData.restQuat);
-      }
-    });
-
-    rig.root.updateMatrixWorld(true);
-    this.updateSkeletonHelper();
-
-    if (this.isIKEnabled) {
-      this.updateIKHandlesPositions();
+    const sm = this._getSceneManager();
+    const bones = boneName ? rig.bones.filter(b => b.name === boneName) : rig.bones;
+    if (boneName && !bones.length) {
+      const key = RigSystem.cleanBoneName(boneName);
+      bones.push(...rig.bones.filter(b => RigSystem.cleanBoneName(b.name) === key));
     }
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('blender:pose-changed', {
-        detail: { poseKey: 'rest', poseName: 'Rest Pose' }
-      }));
+    if (boneName && bones.length !== 1) return false;
+    const publish = () => {
+      rig.root.updateMatrixWorld(true);
+      this.updateSkeletonHelper();
+      if (this.isIKEnabled) this.updateIKHandlesPositions();
+      this._getEngine()?.requestRender?.();
+      sm?.requestRender?.();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('blender:pose-changed', {
+          detail: { poseKey: 'rest', poseName: 'Rest Pose' }
+        }));
+      }
+    };
+    const changed = bones.filter(b => {
+      const q = b.quaternion, rest = b.userData.restQuat;
+      // q and -q are the same orientation. A unit-length Float32 import
+      // may otherwise produce a spurious undo step from acos(dot(q,r)).
+      const sign = q.dot(rest) < 0 ? -1 : 1;
+      return Math.hypot(q.x-sign*rest.x,q.y-sign*rest.y,q.z-sign*rest.z,q.w-sign*rest.w) > 1e-7;
+    });
+    if (recordUndo && sm?.executeCommand && changed.length) {
+      const positions = changed.map(b => b.position);
+      const command = new PoseChangeCommand(
+        { bones: changed }, changed.map(b => b.quaternion), changed.map(b => b.userData.restQuat),
+        positions, positions, publish, boneName ? 'Reset bone pose' : 'Reset all bone poses'
+      );
+      command.execute();
+      try { sm.executeCommand(command); }
+      catch (error) { command.undo(); throw error; }
+    } else {
+      for (const b of changed) b.quaternion.copy(b.userData.restQuat);
+      publish();
     }
     return true;
   }

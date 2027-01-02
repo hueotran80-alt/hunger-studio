@@ -250,7 +250,8 @@ export class Outliner {
     const cm = this.sceneManager.collectionManager;
     const processObject = (obj) => {
       if (obj.isTransformGizmo || obj.userData?.isInternal || obj.userData?.isSystemObject ||
-          obj.userData?.isHelper || obj.userData?.isCameraPart || obj.userData?.hideInOutliner || obj.isCamera ||
+          obj.userData?.isHelper || obj.userData?.isCameraPart || obj.userData?.hideInOutliner ||
+          (obj.isCamera && obj.parent?.userData?.isCameraObject) ||
           obj.name === 'GridHelper' || obj.name === 'TransformControls') {
         return null;
       }

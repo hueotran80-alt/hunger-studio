@@ -24,6 +24,7 @@
  *   continuity (prevents 360° interpolation flips).
  */
 
+import { uniqueClipName } from './clip-targets.js';
 import * as THREE from 'three';
 import { median as medianOf } from './mocap-math.js';
 import {
@@ -184,7 +185,7 @@ export class MocapRetargeter {
     const sortedBones = [...allBones].sort((a, b) => deformPriority(a.name) - deformPriority(b.name));
 
     const stripName = (raw) => {
-      let s = String(raw || '').toLowerCase();
+      let s = String(raw || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
       s = s.replace(/^(mixamorig[_:-]?|armature[_:-]?|valvebiped[_:-]?bip01[_:-]?|bip01[_:-]?|def[_:-]?|org[_:-]?|mch[_:-]?|chr[_:-]?|cc(base|game)[_:-]?|rl[_:-]?)/i, '');
       s = s.replace(/[^a-z0-9]/g, '');
       // Rigify spine.001 / spine.002 / spine.003 normalization -> spine1 / spine2
@@ -194,6 +195,14 @@ export class MocapRetargeter {
       // ("upperarml", "handl", "footl" …) instead of losing the left/right side.
       s = s.replace(/^j(bip|sec|adj)([cslr])([a-z].*)$/, (m, kind, side, rest) =>
         (side === 'c' ? rest : `${rest}${side}`));
+      // Portuguese anatomy names may carry an abbreviated or full
+      // left/right suffix. Normalize only whole names, never rename joints.
+      const part = s.match(/^(ombro|braco|antebraco|mao|coxa|canela|perna|pe)(e|d|esquerd[ao]|direit[ao])$/);
+      if (part) {
+        const base = {ombro:'shoulder',braco:'arm',antebraco:'forearm',mao:'hand',
+          coxa:'thigh',canela:'shin',perna:'leg',pe:'foot'}[part[1]];
+        return (part[2].startsWith('e') ? 'left' : 'right') + base;
+      }
       return s;
     };
 
@@ -201,12 +210,12 @@ export class MocapRetargeter {
       /thumb|index|middle|ring|pinky|little|toeend|headtopend|eye|jaw|roll|twist|pectoral|breast|carpal|metacarpal/i.test(clean);
 
     const aliases = {
-      hips: ['hips', 'pelvis', 'hip', 'rootpelvis'],
-      spine: ['spine', 'waist', 'abdomen', 'abdomenlower', 'torso'],
+      hips: ['hips', 'pelvis', 'hip', 'rootpelvis', 'quadril'],
+      spine: ['spine', 'waist', 'abdomen', 'abdomenlower', 'torso', 'coluna'],
       spine1: ['spine1', 'spine01', 'chest1', 'abdomenupper', 'chestlower'],
-      spine2: ['spine2', 'spine02', 'spine03', 'spine3', 'chest', 'upperchest', 'chestupper'],
-      neck: ['neck', 'neck01', 'neck1', 'necklower'],
-      head: ['head'],
+      spine2: ['spine2', 'spine02', 'spine03', 'spine3', 'chest', 'upperchest', 'chestupper', 'peito'],
+      neck: ['neck', 'neck01', 'neck1', 'necklower', 'pescoco'],
+      head: ['head', 'cabeca'],
       leftShoulder: ['leftshoulder', 'claviclel', 'shoulderl', 'lshoulder', 'lclavicle', 'lcollar', 'leftcollar'],
       leftArm: ['leftarm', 'leftupperarm', 'upperarml', 'arml', 'lupperarm', 'larm', 'lshldrbend', 'lshldr', 'leftshldr'],
       leftForearm: ['leftforearm', 'leftlowerarm', 'lowerarml', 'forearml', 'llowerarm', 'lforearm', 'lforearmbend'],
@@ -709,7 +718,7 @@ export class MocapRetargeter {
     const scales = new Map();
     character.traverse((o) => {
       if (isRigBoneNode(o)) {
-        quats.set(o.name, o.quaternion.clone());
+        quats.set(o.name, (o.userData.restQuat?.isQuaternion ? o.userData.restQuat : o.quaternion).clone());
         positions.set(o.name, o.position.clone());
         scales.set(o.name, o.scale.clone());
       }
@@ -851,8 +860,13 @@ export class MocapRetargeter {
   }
 
   _bindClipToMixer(character, clip) {
+    this.character = character;
     this.currentClip = clip;
-    character.animations = [clip];
+    const library = character.animations || [];
+    if (!library.includes(clip)) {
+      clip.name = uniqueClipName(clip.name, new Set(library.map(c => c.name)));
+      character.animations = [...library,clip];
+    }
     this.mixer = new THREE.AnimationMixer(character);
     this.action = this.mixer.clipAction(clip);
     if (clip.duration <= 1e-6) {
@@ -932,9 +946,6 @@ export class MocapRetargeter {
       }
     }
 
-    this.character = character;
-    this.mocapData = mocapResult;
-
     const autoAlign = options.autoAlign !== false;
     const yawOffsetDeg = Number(options.yawOffsetDeg) || 0;
     const groundFeet = options.groundFeet !== false;
@@ -969,6 +980,8 @@ export class MocapRetargeter {
     // 2. Detach any conflicting timeline clip & stop/uncache old mixer before editing bones
     this._detachAndCleanupMixer(character);
 
+    this.character = character;
+    this.mocapData = mocapResult;
     // 3. Restore original canonical bind pose and read rest world transforms
     this._ensureBindPose(character);
     const restQuats = this._bindQuats;

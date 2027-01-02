@@ -58,6 +58,12 @@ function splitPlacement(matrix) {
   const placement = new THREE.Matrix4().makeRotationFromQuaternion(q.normalize()).setPosition(position);
   const local = placement.clone().invert().multiply(matrix);
   local.setPosition(0,0,0);
+  // Cancel roundoff in R^-1 R, so repeated placements of a prototype
+  // do not turn into independent B-Reps just because they are rotated.
+  for (const i of [0,1,2,4,5,6,8,9,10]) {
+    const unit = i%5 === 0 ? 1 : 0;
+    if (Math.abs(local.elements[i]-unit) < 16*Number.EPSILON) local.elements[i]=unit;
+  }
   const row = placement.transpose().toArray().slice(0,12);
   for (const i of [3,7,11]) row[i] *= 1000;
   return { matrix:row, local };
@@ -82,23 +88,26 @@ export function stepPayload(root, {unit, schema, applyWorldTransform = true} = {
   function visit(node, parent) {
     if (isEditorNode(node)) return null;
     const world = node === root ? (applyWorldTransform ? node.matrixWorld : identity) : parent.clone().multiply(node.matrix);
+    // Every subassembly has a local frame of its own. Only the non-rigid
+    // remainder needs to travel down the tree to the part geometry.
+    const { matrix, local } = splitPlacement(world);
     const children = [];
+    for (const child of node.children) {
+      const entry = visit(child, local);
+      if (entry) children.push(entry);
+    }
     if (node.isInstancedMesh) {
       const instance = new THREE.Matrix4();
       for (let i = 0; i < node.count; ++i) {
         node.getMatrixAt(i,instance);
-        children.push(part(node, world.clone().multiply(instance), label(node)+'_'+(i+1)));
+        children.push(part(node, local.clone().multiply(instance), label(node)+'_'+(i+1)));
       }
     } else if (node.isMesh) {
-      children.push(part(node, world, label(node)));
-    }
-    for (const child of node.children) {
-      const entry = visit(child, world);
-      if (entry) children.push(entry);
+      if (!children.length) return part(node,world,label(node));
+      children.unshift(part(node,local,label(node)));
     }
     if (!children.length) return null;
-    if (node.isMesh && !node.isInstancedMesh && children.length === 1) return children[0];
-    return { name:label(node), children };
+    return { name:label(node), matrix, children };
   }
   const tree = visit(root,identity);
   if (!tree) throw new Error('No CAD solids in the selected assembly.');

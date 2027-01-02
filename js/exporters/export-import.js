@@ -1,9 +1,12 @@
+import { bakeTimeline } from './timeline-bake.js';
+import { playbackRest } from '../animation/animation-rest.js';
+import { prepareBoneRest } from '../animation/bone-rest.js';
 import {toast} from '../ui/notices.js';
-import { writeClipSelections, prepareProjectClips } from './project-clips.js';
+import { writeClipSelections, prepareProjectClips, projectTrackResolver } from './project-clips.js';
 import { exportVariants, serializeVariants, restoreVariants } from '../core/gltf-variants.js';
 import { variantMaterials, copyVariants } from '../core/material-variants.js';
 import { firstPlayableClip } from '../animation/clip-selection.js';
-import { bindClipTargets, collectBoundClips } from '../animation/clip-targets.js';
+import { bindClipTargets, collectBoundClips, uniqueClipName } from '../animation/clip-targets.js';
 /**
  * Web Blender Studio - Exporters & Importers Module
  * File: js/exporters/export-import.js
@@ -21,7 +24,7 @@ import { withLocalAssets } from './local-assets.js';
 import { cadSourceOf } from '../core/cad-source.js';
 import * as THREE from 'three';
 import { assertExportActive, runExportStage, validateExportOptions } from './export-lifecycle.js';
-import { inEditorBranch, isEditorNode } from './export-scope.js';
+import { inEditorBranch, isEditorNode, rigExportScope } from './export-scope.js';
 import { asGltfDocument, captureGltfExport, exportHierarchy, exchangeNames, placeSelection } from './gltf-export-snapshot.js';
 import { isUnassignedClay } from '../core/editable-material.js';
 import { sunSettings } from '../render/studio-lighting.js';
@@ -39,12 +42,13 @@ import { computeBlobRef, verifyPackagedBlob, blobStore } from '../core/blob-stor
 import { validateProject, validateSceneInventory, disposePrepared, repairProjectNormals, projectSceneState } from './project-validation.js';
 import { prepareExchangeUVs, samplerHints } from './texture-coordinates.js';
 import { dataBlockRegistry, forEachMaterialTexture } from '../core/data-blocks.js';
-import { glbImage, projectImageSource } from '../core/gltf-images.js';
+import { glbImage, projectImageSource, restoreProjectLabels } from '../core/gltf-images.js';
 import { copySampling, requireSharedSampling } from '../core/texture-sampling.js';
 import { serializeScenePaintStacksSync, restoreScenePaintStacksSync } from '../core/paint-layers.js';
 import { hydrateMaterialShaderGraphs } from '../core/shader-compiler-three.js';
 import { getShaderGraphForMaterial, evaluateShaderBytecodeCPU } from '../core/shader-graph.js';
-import { exportSceneToFBX } from '../animation/fbx-exporter.js';
+import { exportSceneToFBX, fbxClipNames } from '../animation/fbx-exporter.js';
+import { fbxMaps } from '../animation/fbx-maps.js';
 import {
   collectVRMRoots,
   prepareVRMExportMaterials,
@@ -288,41 +292,10 @@ export class StudioExporter {
     };
     root.traverse((node) => {
       if (node.userData && typeof node.userData === 'object') {
-        rehydrate(node.userData);
-        if (node.isBone) {
-          const rq = node.userData.restQuat;
-          if (rq && !rq.isQuaternion) {
-            if (Number.isFinite(rq.x) && Number.isFinite(rq.y) && Number.isFinite(rq.z) && Number.isFinite(rq.w)) {
-              node.userData.restQuat = new THREE.Quaternion(rq.x, rq.y, rq.z, rq.w);
-            } else {
-              delete node.userData.restQuat;
-            }
-          }
-          const re = node.userData.restEuler;
-          if (re && !re.isEuler) {
-            if (Number.isFinite(re.x) && Number.isFinite(re.y) && Number.isFinite(re.z)) {
-              node.userData.restEuler = new THREE.Euler(re.x, re.y, re.z, re.order || 'XYZ');
-            } else {
-              delete node.userData.restEuler;
-            }
-          }
-          if (!node.userData.restQuat) {
-            node.userData.restQuat = node.userData.restEuler
-              ? new THREE.Quaternion().setFromEuler(node.userData.restEuler)
-              : node.quaternion.clone();
-          }
-          if (!node.userData.restEuler) {
-            node.userData.restEuler = new THREE.Euler().setFromQuaternion(node.userData.restQuat);
-          }
-          const rcq = node.userData.restCharQuat;
-          if (rcq && !rcq.isQuaternion) {
-            if (Number.isFinite(rcq.x) && Number.isFinite(rcq.y) && Number.isFinite(rcq.z) && Number.isFinite(rcq.w)) {
-              node.userData.restCharQuat = new THREE.Quaternion(rcq.x, rcq.y, rcq.z, rcq.w);
-            } else {
-              delete node.userData.restCharQuat;
-            }
-          }
+        if (node.isBone && !prepareBoneRest(node)) {
+          throw new Error('Invalid bone rest rotation: ' + node.name);
         }
+        rehydrate(node.userData);
       }
     });
   }
@@ -1088,6 +1061,7 @@ export class StudioExporter {
         if (obj.isMesh && Array.isArray(obj.userData?.modifierStack) && obj.userData.modifierStack.length && obj.userData.baseGeometry) {
           const base = obj.userData.baseGeometry;
           const encoded = encodeGeometry(base);
+          encoded.sourceUuid = base.uuid;
           if (base.userData?.occtBrep && cadSourceOf(base)) {
             encoded.occtBrep = base.userData.occtBrep;
             encoded.cadSource = base.userData.cadSource;
@@ -1134,6 +1108,7 @@ export class StudioExporter {
       };
     }
 
+    if (projectData.sceneGraph) projectTrackResolver(projectData.sceneGraph.object, projectData);
     return projectData;
   }
 
@@ -1437,6 +1412,11 @@ export class StudioExporter {
     if (data.sceneGraph) {
       try {
         const loader = new class extends THREE.ObjectLoader {
+          async parseImagesAsync(defs) {
+            const sources = await super.parseImagesAsync(defs);
+            restoreProjectLabels(defs,sources);
+            return sources;
+          }
           parseMaterials(json, textures) {
             return this.materials = super.parseMaterials(json, textures);
           }
@@ -1453,9 +1433,35 @@ export class StudioExporter {
           throw new Error('Invalid scene root.');
         }
         preloadedGraph = await loader.parseAsync(graph);
+        this._rehydrateUserDataTypes(preloadedGraph);
         restoreVariants(preloadedGraph, graph.studioVariants, loader.materials);
         ({ packedPhysical, packedLight } = projectSceneState(preloadedGraph, graph, migration.sourceVersion));
         repairProjectNormals(preloadedGraph, data.objects);
+        // Restore sources before registry construction. A shared source may
+        // still be visible on an unmodified sibling, in either tree order.
+        if (data.modifierSources) {
+          const sources = new Map();
+          preloadedGraph.traverse(node => {
+            if (node.isMesh && node.geometry) sources.set(node.geometry.uuid, node.geometry);
+          });
+          preloadedGraph.traverse(node => {
+            const encoded = data.modifierSources[node.uuid];
+            if (!node.isMesh || !encoded || !node.userData.modifierStack?.length) return;
+            const id = encoded.sourceUuid;
+            let base = sources.get(id);
+            if (!base) {
+              base = decodeGeometry(encoded);
+              if (typeof encoded.occtBrep === 'string' && encoded.occtBrep) {
+                base.userData.sourceFormat = 'occt-brep';
+                base.userData.occtBrep = encoded.occtBrep;
+                base.userData.cadSource = encoded.cadSource;
+              }
+              if (id) sources.set(id, base);
+            }
+            node.userData.baseGeometry = base;
+            node.userData.stackRevision = 0;
+          });
+        }
         importedClips = prepareProjectClips(preloadedGraph, graph, migration.sourceVersion);
       } catch (err) {
         if (preloadedGraph) disposePrepared([preloadedGraph]);
@@ -1468,7 +1474,6 @@ export class StudioExporter {
 
     const loaded = preloadedGraph;
     if (loaded) {
-      this._rehydrateUserDataTypes(loaded);
       // Older files may contain viewport light gizmos; the live scene
       // regenerates them on selection.
       const stray = [];
@@ -1520,8 +1525,9 @@ export class StudioExporter {
     const instSys = this._engine?.instancingSystem || globalThis.window?.instancingSystem;
     const envStudioRestore = this._engine?.environmentStudio || globalThis.window?.environmentStudio;
     const hdr = data.environment?.studio?.hdr;
-    let staged, groups, stagedHdr, hdrFile;
+    let staged, groups, stagedHdr, hdrFile, resolveTrack;
     try {
+      if (loaded) resolveTrack = projectTrackResolver(loaded, data);
       if (hdr) {
         if (!['hdr', 'exr'].includes(hdr.format) || typeof hdr.b64 !== 'string' || !hdr.b64) {
           throw new Error('Missing or invalid project environment.');
@@ -1658,29 +1664,6 @@ export class StudioExporter {
         window.matcapStudio.toggleMatCapMode(false);
       }
 
-      // v4: khôi phục source geometry của modifier stack để stack còn editable.
-      if (data.modifierSources && loaded) {
-        const restoreRoot = (sm && sm.rootContainer) || scene;
-        restoreRoot.traverse((node) => {
-          const encoded = data.modifierSources[node.uuid];
-          if (node.isMesh && encoded) {
-            // A single unreadable source must not abort the whole import.
-            try {
-              const base = decodeGeometry(encoded);
-              if (typeof encoded.occtBrep === 'string' && encoded.occtBrep) {
-                base.userData.sourceFormat = 'occt-brep';
-                base.userData.occtBrep = encoded.occtBrep;
-                base.userData.cadSource = encoded.cadSource;
-              }
-              node.userData.baseGeometry = base;
-              node.userData.stackRevision = 0;
-            } catch (err) {
-              console.warn('[StudioExporter] Skipped corrupted modifier source:', err.message);
-            }
-          }
-        });
-      }
-
       if (loaded) this._restoreViewportCamera(data.camera);
       const cmRestore = this._engine?.cameraManager || (typeof window !== 'undefined' ? window.cameraManager : null);
       if (loaded && cmRestore && (data.camera?.activeCameraUuid || data.camera?.activeCameraName)) {
@@ -1710,32 +1693,10 @@ export class StudioExporter {
             timeline.emit?.('fpsChanged', { fps: timeline.fps });
             timeline.emit?.('frameChanged', { frame: Math.round(timeline.currentFrame), subframe: timeline.currentFrame, isPlaying: false });
           }
-          // Children were re-parented into rootContainer, so `loaded` is empty
-          // by now. Resolve ids against the live scene instead.
-          const restoreRoot = (sm && sm.rootContainer) || scene;
-          const byUserId = new Map();
-          restoreRoot.traverse((node) => {
-            const id = node.userData?.id;
-            if (id) byUserId.set(id, node);
-          });
-          if (Array.isArray(data.timeline) && typeof timeline.restoreTracks === 'function') {
-            // Corrupt timeline data degrades to "no animation", not a failed import.
-            try {
-              timeline.restoreTracks(data.timeline, (id) => byUserId.get(id) || null);
-            } catch (err) {
-              console.warn('[StudioExporter] Skipped corrupted timeline:', err.message);
-            }
-          }
+          if (data.timeline?.length) timeline.restoreTracks(data.timeline, resolveTrack);
           if (data.animationData && typeof timeline.restoreAnimationData === 'function') {
             try {
-              timeline.restoreAnimationData(data.animationData, (id, fallbackName) => {
-                if (byUserId.has(id)) return byUserId.get(id);
-                let byName = null;
-                if (fallbackName) {
-                  restoreRoot.traverse((n) => { if (!byName && n.name === fallbackName) byName = n; });
-                }
-                return byName;
-              });
+              timeline.restoreAnimationData(data.animationData, resolveTrack);
             } catch (err) {
               console.warn('[StudioExporter] Skipped corrupted animationData:', err.message);
             }
@@ -1746,8 +1707,8 @@ export class StudioExporter {
             }
             // Evaluate the saved frame only after all layers are restored.
             // Appending a project must leave existing mixers untouched.
-            if (clearExisting) timeline.seek?.(timeline.currentFrame, true);
           }
+          if (clearExisting && (importedClips.length || data.timeline?.length)) timeline.seek?.(timeline.currentFrame, true);
         }
 
       const restoreRoot = (sm && sm.rootContainer) || scene;
@@ -1964,7 +1925,8 @@ export class StudioExporter {
       exporter.register?.(samplerHints);
       exporter.register?.(exchangeNames);
       exporter.register?.(exportVariants);
-      const result = await runExportStage(options, () => this._parseGLTF(exporter, target, options));
+      const images = {sourceBytes:0,publicBytes:0,webpToPng:0};
+      const result = await runExportStage(options, () => this._parseGLTF(exporter, target, options, images));
       assertExportActive(options);
       let buffer = result;
       let compressionStats;
@@ -1998,7 +1960,8 @@ export class StudioExporter {
         this.showToast(`Exported ${filename} (${(blob.size / 1024).toFixed(1)} KB${pctStr})`, 'success');
       }
       assertExportActive(options);
-      return { blob, filename, ...(binary ? { buffer } : { json }), ...(compressionStats ? { compressionStats } : {}) };
+      return { blob, filename, ...(binary ? { buffer } : { json }), ...(compressionStats ? { compressionStats } : {}),
+        ...(images.sourceBytes && ['none','auto'].includes(compression) ? {shareImages:images} : {}) };
     } catch (err) {
       assertExportActive(options);
       if (!quiet && err?.name !== 'AbortError' && err?.code !== 'E_BUSY') {
@@ -2010,7 +1973,7 @@ export class StudioExporter {
 
   // The parser owns its detached inputs until the actual callback. Cancellation
   // settles the caller promptly without rolling back or disposing live edits.
-  async _parseGLTF(exporter, target, options) {
+  async _parseGLTF(exporter, target, options, images) {
     if (this._exportInProgress) {
       throw Object.assign(new Error('Another glTF/GLB export is already in progress.'), { code: 'E_BUSY' });
     }
@@ -2036,8 +1999,9 @@ export class StudioExporter {
       const restore = this._prepareExportState(exportTarget, 'gltf', { hideHelpers: true });
       try {
         assertExportActive(options);
-        exportableClips = this._collectGltfExportClips(exportTarget, options);
-        stage = captureGltfExport(exportTarget, options);
+        const defaults = playbackRest(this._resolveTimelineEngine());
+        exportableClips = this._collectExportClips(exportTarget, options, defaults);
+        stage = captureGltfExport(exportTarget, options, defaults);
         const snapshot = stage.target;
         if (target) stage.target = placeSelection(target, snapshot, options.selectionSpace);
         const documentRoot = target ? target.userData._gltfDocument
@@ -2060,7 +2024,7 @@ export class StudioExporter {
       prepareExchangeUVs(stage.target, { onlyVisible: options.onlyVisible !== false });
       if (options.displayOnly) {
         const { prepareShareImages } = await import('./share-images.js');
-        originalImage = await prepareShareImages(stage.target, options);
+        originalImage = await prepareShareImages(stage.target, options, images);
       } else if (!options.textureFormat || options.textureFormat === 'source') originalImage = glbImage;
     } catch (err) {
       restoreAll();
@@ -2088,20 +2052,12 @@ export class StudioExporter {
     });
   }
 
-  _collectGltfExportClips(exportTarget, options) {
-    // Gather animation clips
-    let clips = [];
-    if (options.animations && Array.isArray(options.animations)) {
-      clips = [...options.animations];
-    } else if (exportTarget.animations && exportTarget.animations.length > 0) {
-      clips = [...exportTarget.animations];
-    } else {
-      const timeline = this._resolveTimelineEngine();
-      if (timeline) {
-        const extractedClip = this._extractTimelineClip(timeline, exportTarget);
-        if (extractedClip) clips.push(extractedClip);
-      }
-    }
+  _collectExportClips(exportTarget, options, defaults) {
+    let clips = Array.isArray(options.animations) ? [...options.animations] : [];
+    const manual = this._extractTimelineClip(this._resolveTimelineEngine(),exportTarget,{
+      defaults, defaultsOnly:clips.length > 0,
+    });
+    if (manual) clips.push(manual);
 
     const library = new Map();
     const exportNodeNames = new Set();
@@ -2134,6 +2090,7 @@ export class StudioExporter {
       clips = clips.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
     }
 
+    const used = new Set();
     return clips
       .map((clip) => {
         const tracks = (clip.tracks || []).filter((track) => {
@@ -2165,7 +2122,11 @@ export class StudioExporter {
         return clip;
       })
       .filter(Boolean)
-      .map(clip => clip.clone());
+      .map(clip => {
+        const copy = clip.clone();
+        copy.name = uniqueClipName(copy.name,used);
+        return copy;
+      });
   }
 
   /**
@@ -2818,6 +2779,18 @@ export class StudioExporter {
   // 6B. FULL FBX 7.4, APPLE AR USDZ, 3MF & GAME/MARKETPLACE PACK EXPORTERS
   // =========================================================================
 
+  inspectFBX({vi=false}={}) {
+    const root = this.sceneManager?.rootContainer || this.scene;
+    return this._withExportableScene(root, 'fbx', () => {
+      const maps = fbxMaps({inspect:true,vi});
+      for (const node of rigExportScope(root).content) {
+        if (node.isMesh) maps.layersFor(node);
+      }
+      const animations = this._collectExportClips(root,{});
+      return {animations, names:fbxClipNames(animations), warnings:[...maps.warnings]};
+    });
+  }
+
   /**
    * Export scene or target object (meshes, materials, skins, blendshapes & clips) as Binary FBX 7.4 (or ASCII with format:'ascii').
    */
@@ -2829,17 +2802,12 @@ export class StudioExporter {
 
     return this._withExportableScene(exportTarget, 'fbx', () => {
       const timeline = this._resolveTimelineEngine();
-      let animations = Array.isArray(options.animations) ? [...options.animations] : [];
-      if (animations.length === 0 && timeline) {
-        const extracted = this._extractTimelineClip(timeline, exportTarget);
-        if (extracted) animations.push(extracted);
-      }
-      const vrmRoots = collectVRMRoots(exportTarget);
-      if (vrmRoots.length > 0 && animations.length > 0) {
-        animations = animations.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));
-      }
-
-      const res = exportSceneToFBX(exportHierarchy(exportTarget,target,options,'fbx'), { ...options, animations });
+      const defaults = playbackRest(timeline);
+      let animations = options.animations;
+      if (options.clip || animations?.length) {
+        this._extractTimelineClip(timeline,exportTarget,{defaults,defaultsOnly:true});
+      } else animations = this._collectExportClips(exportTarget,options,defaults);
+      const res = exportSceneToFBX(exportHierarchy(exportTarget,target,options,'fbx',defaults), { ...options, animations });
       const payload = res.format === 'ascii' && res.fbx != null ? res.fbx : res.bytes;
       const mime = res.format === 'ascii' ? 'text/plain;charset=utf-8' : 'application/octet-stream';
       const blob = new Blob([payload], { type: mime });
@@ -3621,254 +3589,8 @@ export class StudioExporter {
   // HELPER METHODS: Animation extraction, Toast, Object integration
   // =========================================================================
 
-  _extractTimelineClip(timelineEngine, target) {
-    if (!timelineEngine) return null;
-
-    const inScope = (obj) => Boolean(obj) && (!target || target === this.scene || target === obj || this._isDescendantOf(obj, target));
-    const hasTracks = timelineEngine.tracks && timelineEngine.tracks.size > 0;
-    const hasNla = timelineEngine.nlaTracks && timelineEngine.nlaTracks.size > 0;
-    const hasDrivers = timelineEngine.driverManager && Array.isArray(timelineEngine.driverManager.drivers) && timelineEngine.driverManager.drivers.length > 0;
-    if (!hasTracks && !hasNla && !hasDrivers) {
-      return null;
-    }
-
-    const fps = timelineEngine.fps || 30;
-    const startF = Number.isFinite(timelineEngine.startFrame) ? timelineEngine.startFrame : 0;
-    const endF = Number.isFinite(timelineEngine.endFrame) ? timelineEngine.endFrame : 60;
-
-    // Detect if any scoped object uses non-linear Bezier F-Curves, extrapolation, NLA strips, or Drivers
-    let needsSampledBake = false;
-    const scopedEntries = [];
-    const collectBonesForObj = (obj) => {
-      const bones = [];
-      const pushUnique = (b) => { if (b?.isBone && b.name && !bones.includes(b)) bones.push(b); };
-      obj.skeleton?.bones?.forEach(pushUnique);
-      obj.userData?.skeleton?.bones?.forEach(pushUnique);
-      obj.traverse?.((c) => pushUnique(c));
-      return bones;
-    };
-
-    if (hasTracks) {
-      for (const [uuid, trackData] of timelineEngine.tracks.entries()) {
-        const obj = trackData.object;
-        if (!inScope(obj)) continue;
-        if (trackData.fcurveMeta && Object.values(trackData.fcurveMeta).some((m) => m?.extrapolation && m.extrapolation !== 'constant')) {
-          needsSampledBake = true;
-        }
-        if (trackData.keyframes?.some((k) => k.handles && Object.keys(k.handles).length > 0)) {
-          needsSampledBake = true;
-        }
-        if (trackData.boneTracks) {
-          for (const bt of trackData.boneTracks.values()) {
-            if (bt.rotationTrack?.some((k) => k.handles || k.eulerModified) || bt.positionTrack?.some((k) => k.handles)) {
-              needsSampledBake = true;
-            }
-          }
-        }
-        scopedEntries.push(obj);
-      }
-    }
-
-    if (hasNla) {
-      for (const [uuid, nlaList] of timelineEngine.nlaTracks.entries()) {
-        if (!Array.isArray(nlaList) || nlaList.length === 0) continue;
-        let obj = timelineEngine._nlaObjectRefs?.get(uuid) || timelineEngine.tracks?.get(uuid)?.object || null;
-        if (!obj && target?.traverse) {
-          target.traverse((o) => { if (!obj && o.uuid === uuid) obj = o; });
-        }
-        if (inScope(obj)) {
-          needsSampledBake = true;
-          if (!scopedEntries.includes(obj)) scopedEntries.push(obj);
-        }
-      }
-    }
-
-    if (hasDrivers) {
-      for (const drv of timelineEngine.driverManager.drivers) {
-        if (!drv.enabled) continue;
-        const obj = timelineEngine.driverManager._resolveObject?.(drv.targetUuid, drv.targetName) || null;
-        if (inScope(obj)) {
-          needsSampledBake = true;
-          if (!scopedEntries.includes(obj)) scopedEntries.push(obj);
-        }
-      }
-    }
-
-    if (needsSampledBake && scopedEntries.length > 0 && endF >= startF) {
-      const span = Math.max(1, endF - startF);
-      const step = Math.max(1, Math.ceil(span / 240));
-      const origFrame = timelineEngine.currentFrame;
-
-      // Save current object + bone transforms for non-destructive bake
-      const saved = scopedEntries.map((obj) => ({
-        obj,
-        pos: obj.position.clone(),
-        quat: obj.quaternion.clone(),
-        scale: obj.scale.clone(),
-        bones: collectBonesForObj(obj).map((b) => ({ b, pos: b.position.clone(), quat: b.quaternion.clone() })),
-      }));
-
-      const times = [];
-      const buffers = saved.map((entry) => ({
-        obj: entry.obj,
-        targetPath: entry.obj.name || `Object_${entry.obj.uuid.slice(0, 8)}`,
-        pos: [],
-        quat: [],
-        scale: [],
-        bones: entry.bones.map((be) => ({ b: be.b, pos: [], quat: [] })),
-      }));
-
-      for (let f = startF; f <= endF; f += step) {
-        times.push((f - startF) / fps);
-        timelineEngine.evaluate(f);
-        for (const buf of buffers) {
-          buf.pos.push(buf.obj.position.x, buf.obj.position.y, buf.obj.position.z);
-          buf.quat.push(buf.obj.quaternion.x, buf.obj.quaternion.y, buf.obj.quaternion.z, buf.obj.quaternion.w);
-          buf.scale.push(buf.obj.scale.x, buf.obj.scale.y, buf.obj.scale.z);
-          for (const bb of buf.bones) {
-            bb.pos.push(bb.b.position.x, bb.b.position.y, bb.b.position.z);
-            bb.quat.push(bb.b.quaternion.x, bb.b.quaternion.y, bb.b.quaternion.z, bb.b.quaternion.w);
-          }
-        }
-      }
-
-      // Restore non-destructively
-      for (const s of saved) {
-        s.obj.position.copy(s.pos);
-        s.obj.quaternion.copy(s.quat);
-        s.obj.scale.copy(s.scale);
-        for (const be of s.bones) {
-          be.b.position.copy(be.pos);
-          be.b.quaternion.copy(be.quat);
-          be.b.updateMatrixWorld(true);
-        }
-        s.obj.updateMatrixWorld(true);
-      }
-      timelineEngine.currentFrame = origFrame;
-
-      const tracks = [];
-      if (times.length > 0) {
-        for (const buf of buffers) {
-          tracks.push(new THREE.VectorKeyframeTrack(`${buf.targetPath}.position`, times, buf.pos));
-          tracks.push(new THREE.QuaternionKeyframeTrack(`${buf.targetPath}.quaternion`, times, buf.quat));
-          tracks.push(new THREE.VectorKeyframeTrack(`${buf.targetPath}.scale`, times, buf.scale));
-          for (const bb of buf.bones) {
-            tracks.push(new THREE.QuaternionKeyframeTrack(`${bb.b.name}.quaternion`, times, bb.quat));
-            tracks.push(new THREE.VectorKeyframeTrack(`${bb.b.name}.position`, times, bb.pos));
-          }
-        }
-      }
-      if (tracks.length === 0) return null;
-      return new THREE.AnimationClip('WebBlenderAction', Math.max(times[times.length - 1] || 0, 0.033), tracks);
-    }
-
-    if (!hasTracks) return null;
-
-    const tracks = [];
-    let maxTime = 0;
-
-    for (const [uuid, trackData] of timelineEngine.tracks.entries()) {
-      const obj = trackData.object;
-      if (!inScope(obj)) continue;
-
-      const targetPath = obj.name || `Object_${uuid.slice(0, 8)}`;
-
-      if (trackData.keyframes && trackData.keyframes.length > 0) {
-        const sorted = [...trackData.keyframes].sort((a, b) => a.frame - b.frame);
-        const times = [];
-        const posValues = [];
-        const rotValues = [];
-        const scaleValues = [];
-
-        let hasPos = false, hasRot = false, hasScale = false;
-
-        for (const kf of sorted) {
-          const t = kf.frame / fps;
-          times.push(t);
-          if (t > maxTime) maxTime = t;
-
-          if (kf.position) {
-            hasPos = true;
-            posValues.push(kf.position.x || 0, kf.position.y || 0, kf.position.z || 0);
-          }
-          if (kf.quaternion) {
-            hasRot = true;
-            rotValues.push(kf.quaternion.x || 0, kf.quaternion.y || 0, kf.quaternion.z || 0, kf.quaternion.w !== undefined ? kf.quaternion.w : 1);
-          } else if (kf.rotation) {
-            hasRot = true;
-            const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(kf.rotation.x || 0, kf.rotation.y || 0, kf.rotation.z || 0));
-            rotValues.push(q.x, q.y, q.z, q.w);
-          }
-          if (kf.scale) {
-            hasScale = true;
-            scaleValues.push(kf.scale.x !== undefined ? kf.scale.x : 1, kf.scale.y !== undefined ? kf.scale.y : 1, kf.scale.z !== undefined ? kf.scale.z : 1);
-          }
-        }
-
-        if (hasPos && posValues.length === times.length * 3) {
-          tracks.push(new THREE.VectorKeyframeTrack(`${targetPath}.position`, times, posValues));
-        }
-        if (hasRot && rotValues.length === times.length * 4) {
-          tracks.push(new THREE.QuaternionKeyframeTrack(`${targetPath}.quaternion`, times, rotValues));
-        }
-        if (hasScale && scaleValues.length === times.length * 3) {
-          tracks.push(new THREE.VectorKeyframeTrack(`${targetPath}.scale`, times, scaleValues));
-        }
-      }
-
-      if (trackData.boneTracks && trackData.boneTracks.size > 0) {
-        for (const [boneName, bData] of trackData.boneTracks.entries()) {
-          const bPath = `${boneName}.quaternion`;
-          if (bData.rotationTrack && bData.rotationTrack.length > 0) {
-            const sortedB = [...bData.rotationTrack].sort((a, b) => a.frame - b.frame);
-            const bTimes = [];
-            const bQuatVals = [];
-            for (const bkf of sortedB) {
-              const t = bkf.frame / fps;
-              bTimes.push(t);
-              if (t > maxTime) maxTime = t;
-              if (bkf.quaternion) {
-                bQuatVals.push(bkf.quaternion.x, bkf.quaternion.y, bkf.quaternion.z, bkf.quaternion.w);
-              } else if (bkf.rotation) {
-                const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(bkf.rotation.x, bkf.rotation.y, bkf.rotation.z));
-                bQuatVals.push(q.x, q.y, q.z, q.w);
-              }
-            }
-            if (bQuatVals.length === bTimes.length * 4) {
-              tracks.push(new THREE.QuaternionKeyframeTrack(bPath, bTimes, bQuatVals));
-            }
-          }
-          if (bData.positionTrack && bData.positionTrack.length > 0) {
-            const sortedP = [...bData.positionTrack].sort((a, b) => a.frame - b.frame);
-            const pTimes = [];
-            const pVals = [];
-            for (const pkf of sortedP) {
-              const t = pkf.frame / fps;
-              pTimes.push(t);
-              if (t > maxTime) maxTime = t;
-              if (pkf.position) {
-                pVals.push(pkf.position.x || 0, pkf.position.y || 0, pkf.position.z || 0);
-              }
-            }
-            if (pVals.length === pTimes.length * 3) {
-              tracks.push(new THREE.VectorKeyframeTrack(`${boneName}.position`, pTimes, pVals));
-            }
-          }
-        }
-      }
-    }
-
-    if (tracks.length === 0) return null;
-    return new THREE.AnimationClip('WebBlenderAction', Math.max(maxTime, 0.033), tracks);
-  }
-
-  _isDescendantOf(child, parent) {
-    let cur = child.parent;
-    while (cur) {
-      if (cur === parent) return true;
-      cur = cur.parent;
-    }
-    return false;
+  _extractTimelineClip(timelineEngine, target, options) {
+    return bakeTimeline(timelineEngine, target || this.scene, options);
   }
 
   _integrateImportedObject(loadedObject, name = 'Imported_Model', animations = []) {
@@ -3888,6 +3610,7 @@ export class StudioExporter {
 
     let hasImportedTextureOrColor = false;
     loadedObject.traverse((child) => {
+      if (child.isBone && !prepareBoneRest(child)) throw new Error('Invalid bone rest rotation: ' + child.name);
       if (child.isMesh) {
         child.castShadow = true;
         child.receiveShadow = true;

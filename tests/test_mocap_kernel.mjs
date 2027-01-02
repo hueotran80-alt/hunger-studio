@@ -12,6 +12,8 @@ import {
   applyFootLockWasm,
   retargetHumanoidWasm,
 } from '../js/animation/mocap-kernel-bridge.js';
+import { SceneManager } from '../js/core/scene-manager.js';
+import { applyMocapTake } from '../js/animation/mocap-take.js';
 import { MocapRetargeter } from '../js/animation/mocap-retargeter.js';
 import { applyTwistDistribution } from '../js/animation/hand-solver.js';
 import { TimelineEngine } from '../js/animation/timeline-engine.js';
@@ -193,6 +195,65 @@ await test('3. Retargeter handles raw MediaPipe +Y down frames upright exclusive
   const resNoJS = retNoJS.retarget(charNoJS.root, mocapResult, { footLock: true, forceJS: true });
   assert.equal(resNoJS.success, true);
   assert.equal(resNoJS.engine, 'rust-wasm');
+});
+
+await test('Mocap Apply appends, adjustment revises only that take, Undo/Redo restores the prior clip and timebase', () => {
+  const { root } = buildRealisticHumanoid('Workshop');
+  const sm = new SceneManager(new THREE.Scene());
+  sm.addObject(root,null,false,false);
+  const timeline = new TimelineEngine({fps:24,sceneManager:sm,startFrame:4,endFrame:33});
+  const player = new MocapRetargeter(null,sm,timeline);
+  const source = ['Walk','Idle','Mocap_MediaPipe_Action'].map(name => new THREE.AnimationClip(name,2,[
+    new THREE.VectorKeyframeTrack('Hips.position',[0,2],[0,.95,0,.7,.95,0])]));
+  root.animations = source.slice();
+  timeline.attachClip(root,source[1],{syncRange:false,loop:false});
+  timeline.seekToFrame(23);
+  const hip = root.getObjectByName('Hips');
+  const original = hip.position.clone();
+  // The UI's video seek happens in a synchronous frameChanged listener.
+  // If setFPS runs before attachClip the .0 frame becomes the exported rest.
+  timeline.on('frameChanged', ({subframe}) => {
+    if (player.currentClip) player.seek((subframe-timeline.startFrame)/timeline.fps);
+  });
+  const data = buildMocapResult(65,{fps:30});
+  const apply = options => applyMocapTake(player,root,data,options,{syncFps:true});
+  const first = apply({});
+  assert.ok(first.success,first.error);
+  const clip = player.currentClip;
+  const rest = () => timeline.clips.get(root.uuid).rest.get(hip.uuid).fields.position;
+  assert.deepEqual(rest(),[0,.95,0]);
+  assert.deepEqual(root.animations,[...source,clip]);
+  assert.equal(new Set(root.animations.map(c=>c.name)).size,4);
+  assert.equal(timeline.fps,30);
+  const range = [timeline.startFrame,timeline.endFrame];
+  assert.ok(range[1]>=range[0]+Math.ceil(30*first.duration));
+  assert.ok(apply({revise:true,yawOffsetDeg:37}).success);
+  const second = player.currentClip;
+  assert.notEqual(second,clip);
+  assert.deepEqual(root.animations,[...source,second]);
+  assert.equal(clip.name,second.name);
+  sm.undo(); assert.deepEqual(root.animations,[...source,clip]);
+  sm.undo();
+  assert.equal(root.parent,sm.rootContainer);
+  assert.deepEqual(root.animations,source);
+  assert.equal(timeline.getAttachedClip(root),source[1]);
+  assert.equal(timeline.clips.get(root.uuid).action.loop,THREE.LoopOnce);
+  assert.deepEqual([timeline.fps,timeline.startFrame,timeline.endFrame,timeline.currentFrame],[24,4,33,23]);
+  assert.ok(hip.position.distanceTo(original)<1e-6);
+  assert.equal(player.currentClip,null);
+  sm.redo();sm.redo();
+  assert.deepEqual(rest(),[0,.95,0]);
+  assert.equal(player.currentClip,second);
+  assert.equal(timeline.getAttachedClip(root),second);
+  assert.deepEqual(root.animations,[...source,second]);
+  assert.deepEqual([timeline.startFrame,timeline.endFrame],range);
+  assert.ok(apply({}).success);
+  assert.equal(root.animations.length,5);
+  sm.undo();
+  timeline.attachClip(root,source[0]);
+  assert.equal(apply({revise:true}).success,false);
+  assert.deepEqual(root.animations,[...source,second]);
+  assert.equal(timeline.getAttachedClip(root),source[0]);
 });
 
 await test('4. Re-Apply 5x with changing options is deterministic & never corrupts bind pose', async () => {

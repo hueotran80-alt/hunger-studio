@@ -382,6 +382,19 @@ await test('DataBlockRegistry supports Alt+D linked meshes, Edit propagation, si
   assert.notEqual(meshB.geometry, meshA.geometry);
   assert.notEqual(meshB.userData.dataBlockIds.mesh, meshA.userData.dataBlockIds.mesh);
   assert.equal(reg.isGeometryShared(editedGeom, root, meshA), false);
+
+  // A released source can reappear on undo after a different mesh took its ID.
+  const released = meshB.geometry;
+  const oldId = meshB.userData.dataBlockIds.mesh;
+  root.remove(meshB);
+  reg.syncFromScene(root);
+  assert.equal(reg.get('meshes',oldId), null);
+  const other = new THREE.Mesh(new THREE.SphereGeometry(),mat);
+  other.userData.dataBlockIds={mesh:oldId};
+  root.add(other);
+  reg.syncFromScene(root);
+  assert.equal(reg.isGeometryShared(other.geometry),true);
+  assert.equal(reg.isGeometryShared(released),false, 'orphaned UUID cannot own a different live block');
 });
 
 // ---------------------------------------------------------------------------

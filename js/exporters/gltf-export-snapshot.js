@@ -1,3 +1,5 @@
+import { FBX_POINT } from '../core/fbx-points.js';
+import { applyPlaybackRest } from '../animation/animation-rest.js';
 // Three's parser reads its input asynchronously and cannot be interrupted.
 // Capture by value while the existing synchronous export preparation is active;
 // no export-only object, material or geometry is installed in the scene during parse.
@@ -5,13 +7,27 @@ import * as THREE from 'three';
 import { assertExportActive } from './export-lifecycle.js';
 import { originalLabel, portableExtras } from '../core/gltf-extras.js';
 import { imageRole } from '../core/gltf-images.js';
+import { copyCameraFrame } from '../core/camera-frame.js';
 import { copyVariants, variantBinding } from '../core/material-variants.js';
 import { isEditorNode, rigExportScope } from './export-scope.js';
 import { StaticGeometryGenerator } from 'three-mesh-bvh';
 
 export function exchangeNames(writer) {
   return { writeNode(object, def) {
+    // Per-instance weights override shared mesh defaults in glTF.
+    const weights = object.morphTargetInfluences;
+    if (weights?.length && def.mesh != null) {
+      const defaults = writer.json.meshes[def.mesh].weights;
+      if (weights.some((w,i) => w !== (defaults?.[i] ?? 0))) def.weights = weights.slice();
+    }
     if (typeof object._gltfLabel === 'string') def.name = object._gltfLabel;
+    if (def.camera !== undefined && typeof object._gltfCameraName === 'string') {
+      writer.json.cameras[def.camera].name = object._gltfCameraName;
+    }
+    // An omitted aspect lets the receiver frame the shot to its viewport.
+    if (def.camera !== undefined && object._gltfAutoAspect && object.aspect === 1) {
+      delete writer.json.cameras[def.camera].perspective.aspectRatio;
+    }
     const index = def.extensions?.KHR_lights_punctual?.light;
     if (index !== undefined && typeof object._gltfLightName === 'string') {
       writer.json.extensions.KHR_lights_punctual.lights[index].name = object._gltfLightName;
@@ -48,7 +64,7 @@ function copyExportNode(source, fields) {
   return new type().copy(shallowSource(source, fields), false);
 }
 
-export function captureGltfExport(root, options) {
+export function captureGltfExport(root, options, defaults) {
   const { content, transforms } = rigExportScope(root, options);
   if (!content.has(root)) throw new Error('No visible model to export.');
   const nodes = new Map();
@@ -160,6 +176,11 @@ export function captureGltfExport(root, options) {
     if (node.isInstancedMesh) fields.morphTexture = null;
     const copy = copyExportNode(node, fields);
     copy._gltfLabel = originalLabel(node);
+    if (node.isCamera) {
+      copyCameraFrame(node,copy);
+      copy._gltfAutoAspect = node.isPerspectiveCamera && node.userData._gltfAutoAspect === true;
+      if (!options.displayOnly) copy._gltfCameraName = node.userData._gltfCameraName;
+    }
     if (node.isLight && !options.displayOnly) copy._gltfLightName = node.userData._gltfLightName;
     if (node.geometry?.isBufferGeometry) {
       // Three caches meshes by geometry and default material. Two primitives
@@ -172,8 +193,10 @@ export function captureGltfExport(root, options) {
         key = JSON.stringify([node.geometry.id, variantSets.get(binding.set),
           binding.mappings.map(({material, ...m}) => [material.id, m])]);
       }
+      if (node.morphTargetDictionary) key = JSON.stringify([typeof key === 'string' ? key : key.id, node.morphTargetDictionary]);
       if (!geometryCopies.has(key)) {
         const geometry = own(new THREE.BufferGeometry().copy(node.geometry));
+        geometry.deleteAttribute(FBX_POINT);
         geometry.userData = copyExtras(node.geometry.userData);
         geometryCopies.set(key, geometry);
       }
@@ -190,6 +213,7 @@ export function captureGltfExport(root, options) {
   function attach(node,copy) {
     // UUID-keyed animation channels resolve against the detached graph too.
     copy.uuid = node.uuid;
+    applyPlaybackRest(copy,defaults?.get(node.uuid));
     nodes.set(node, copy);
     const generatedAim = node.target?.parent === node && node.target.userData._gltfLightAim;
     if (generatedAim) copy.target = null;
@@ -335,13 +359,13 @@ function currentPose(mesh) {
 
 // Static formats have no EXT_mesh_gpu_instancing. Keep each occurrence
 // without duplicating geometry buffers or mutating editor transforms.
-export function exportHierarchy(root, selection, options, format) {
+export function exportHierarchy(root, selection, options, format, defaults) {
   root.updateWorldMatrix(true,true);
   const expand = format !== '3mf';
   const posed = new Set();
   let needsCopy = !!selection || format === 'usdz';
   root[options.onlyVisible === false ? 'traverse' : 'traverseVisible'](o => {
-    if (expand && o.isInstancedMesh) needsCopy = true;
+    if ((expand && o.isInstancedMesh) || defaults?.has(o.uuid)) needsCopy = true;
     if (format !== 'fbx' && o.isMesh && (o.isSkinnedMesh || o.morphTargetInfluences?.some(Boolean))) posed.add(o);
   });
   // USD conversion rewrites UV sets and prunes helpers. Always detach it.
@@ -359,6 +383,7 @@ export function exportHierarchy(root, selection, options, format) {
     } else copy = copyExportNode(o,fields);
     nodes.set(o,copy);
     copy.uuid = o.uuid;
+    applyPlaybackRest(copy, defaults?.get(o.uuid));
     copy.userData = { ...o.userData };
     if (instance) {
       for (let i=0; i<o.count; ++i) {
@@ -397,10 +422,7 @@ export function exportHierarchy(root, selection, options, format) {
   if (format === 'usdz' && !selection && root.userData.isSystemObject && placed === copy) {
     return asGltfDocument(root,copy,options.animations || []);
   }
-  if (format !== 'fbx') return placed;
-  // The FBX writer treats its argument as a document, so place
-  // the selected root inside it, even for a group with its own transform.
-  const document = new THREE.Group();
-  document.add(placed);
-  return document;
+  // FBX writes a non-system group as a model, including the selected root.
+  // Only non-identity ancestors needed for world placement belong above it.
+  return placed;
 }

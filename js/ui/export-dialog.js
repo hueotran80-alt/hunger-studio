@@ -1,5 +1,6 @@
 import './panel-strings.js';
-import { applyTranslations, t } from '../core/i18n.js';
+import { applyTranslations, getLang, t } from '../core/i18n.js';
+import { shareImageSize } from './share-options.js';
 import { showPanel, hidePanel } from './panel-host.js';
 /**
  * Web Blender Studio - Export Options Dialog (glTF / GLB Commercial Optimizer UI)
@@ -279,6 +280,11 @@ export class ExportOptionsDialog {
         if (stats.meshoptCompressed) details.push(t('panel.needsMeshopt'));
         if (stats.quantizedMeshes > 0) details.push(`${stats.quantizedMeshes} mesh quantized`);
         if (stats.webpImages > 0) details.push(`${stats.webpImages} WebP`);
+        const images = shareImageSize(res.shareImages,getLang()==='vi');
+        if (images) {
+          parts.unshift(getLang()==='vi' ? 'GLB chia sẻ trước và sau nén' : 'Shared GLB before and after compression');
+          details.push(images);
+        }
         if (details.length) parts.push(details.join(' · '));
         summaryEl.textContent = parts.join(' — ');
         summaryEl.style.display = 'block';
@@ -349,6 +355,7 @@ export class ExportOptionsDialog {
             filename: res?.filename || (binary ? 'blender_export.glb' : 'blender_export.gltf'),
             exportedBytes: res?.blob?.size || 0,
             compressionStats: res?.compressionStats || null,
+            shareImages: res?.shareImages,
             exportMs,
             options: { ...opts, signal: undefined },
             budget,

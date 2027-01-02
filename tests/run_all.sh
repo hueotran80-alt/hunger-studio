@@ -127,6 +127,8 @@ if command -v node >/dev/null 2>&1; then
   node --import ./tests/three-resolve-hooks.mjs tests/test_glb_animation.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_asset_roundtrip.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_project_fidelity.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_animation_handoff.mjs || status=1
+  node --import ./tests/three-resolve-hooks.mjs tests/test_camera_exchange.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_delivery_exchange.mjs || status=1
   node --import ./tests/three-resolve-hooks.mjs tests/test_gltf_variants.mjs || status=1
 else

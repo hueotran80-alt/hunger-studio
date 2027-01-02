@@ -1702,10 +1702,17 @@ export class UVEditorUI {
       const mesh = this._getActiveMesh();
       const { texture, width, height } = uvAtlas(mesh, this.texSlotSelect?.value);
       if (texture && mesh.geometry?.attributes?.uv) {
-        const message = getLang() === 'vi'
+        const geometry = mesh.geometry;
+        const rotation = document.getElementById('uv-pack-rotate')?.checked;
+        const warnFrame = geometry.hasAttribute('tangent') && rotation;
+        let message = getLang() === 'vi'
           ? `Xếp lại UV0 trên ảnh ${width} × ${height}? Ảnh gốc giữ nguyên nên nhãn, họa tiết và chi tiết nổi có thể lệch hoặc giãn trên mô hình. Chọn Hủy để giữ bề mặt hiện tại. Bạn có thể hoàn tác sau khi xếp.`
           : `Pack UV0 for ${width} × ${height}? The images stay in place, so labels, patterns and normal map details may shift or stretch. Cancel to keep the current surface. You can undo after packing.`;
-        if (!await requestDecision(message, { danger:true }) || mesh !== this._getActiveMesh()) return;
+        if (warnFrame) message += getLang() === 'vi'
+          ? ' Tắt Rotate nếu cần giữ nguyên hướng tiếp tuyến gốc của bản đồ pháp tuyến.'
+          : ' Turn off Rotate to keep the original normal map tangent directions.';
+        if (!await requestDecision(message, { danger:true }) ||
+            mesh !== this._getActiveMesh() || mesh.geometry !== geometry) return;
       }
       this.packIslands();
     });

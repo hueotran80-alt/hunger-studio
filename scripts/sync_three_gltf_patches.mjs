@@ -399,6 +399,19 @@ function patchGLTFExporter(dstAddons) {
 \t\t\tconst sourceTrackNode = PropertyBinding.findNode( root, sourceTrackBinding.nodeName );`,
   );
 
+  txt = replaceExact(txt, 'morph slot lookup',
+    `const targetIndex = sourceTrackNode.morphTargetDictionary[ sourceTrackBinding.propertyIndex ];
+
+			if ( targetIndex === undefined )`,
+    `const slot = sourceTrackBinding.propertyIndex;
+			const targetIndex = sourceTrackNode.morphTargetDictionary?.[ slot ] ?? ( /^(0|[1-9][0-9]*)$/.test( slot ) ? Number( slot ) : NaN );
+
+			if ( ! Number.isInteger( targetIndex ) || targetIndex < 0 || targetIndex >= targetCount )`);
+  txt = replaceExact(txt, 'morph slots not driven by the clip',
+    'values[ j * targetCount + targetIndex ] = mergedTrack.values[ j ];',
+    `values.set( sourceTrackNode.morphTargetInfluences, j * targetCount );
+					values[ j * targetCount + targetIndex ] = mergedTrack.values[ j ];`);
+
   fs.writeFileSync(file, txt, 'utf8');
 }
 

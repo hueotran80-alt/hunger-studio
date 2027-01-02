@@ -4,6 +4,7 @@
  */
 
 import * as THREE from 'three';
+import { borrowCameraFrame, returnCameraFrame } from './camera-frame.js';
 import { TransformCommand } from './scene-manager.js';
 
 const DEFAULT_SENSOR_WIDTH_MM = 36;
@@ -73,7 +74,7 @@ export class CameraManager {
     this._lockControlsCleanup = null;
 
     if (this.sceneManager) {
-      this.sceneManager.on('objectAdded', ({ object }) => this._adoptCameraObject(object));
+      this.sceneManager.on('objectAdded', ({ object }) => this._adoptTree(object));
       this.sceneManager.on('objectRemoved', ({ object }) => this._onObjectRemoved(object));
       this.sceneManager.on('selectionChanged', (payload) => {
         const candidates = Array.isArray(payload.selected) && payload.selected.length
@@ -85,6 +86,7 @@ export class CameraManager {
       });
       this.sceneManager.on('historyChanged', () => this._refreshHelperGeometry());
       this.sceneManager.on('sceneCleared', () => this._onSceneCleared());
+      this._adoptTree(this.sceneManager.rootContainer);
     }
   }
 
@@ -214,8 +216,9 @@ export class CameraManager {
     if (!object) return null;
     let node = object;
     while (node) {
-      if (node.userData?.isCameraObject) {
-        return this.cameras.find(e => e.group === node) || null;
+      if (node.isCamera || node.userData?.isCameraObject) {
+        const entry = this.cameras.find(e => e.group === node || e.camera === node);
+        if (entry) return entry;
       }
       node = node.parent;
     }
@@ -232,7 +235,7 @@ export class CameraManager {
   }
 
   setActiveCamera(cameraGroup) {
-    if (!cameraGroup || !cameraGroup.userData?.isCameraObject) return false;
+    if (!this.cameras.some(e => e.group === cameraGroup)) return false;
     this.activeCamera = cameraGroup;
     this._syncDof(this.getCameraEntry(this.lookingThrough));
     this._syncHelpers(this.sceneManager?.getActiveObject?.());
@@ -280,8 +283,9 @@ export class CameraManager {
     };
 
     const cam = entry.camera;
-    this.applyProjection(entry);
-    cam.updateMatrixWorld(true);
+    if (entry.group === cam) borrowCameraFrame(cam);
+    this.applyProjection(entry, true);
+    cam.updateWorldMatrix(true,false);
 
     this.engine.camera = cam;
     window.camera = cam;
@@ -420,7 +424,7 @@ export class CameraManager {
    */
   alignActiveCameraToView(targetCamera = null) {
     if (!this.engine?.camera) return null;
-    let camGroup = targetCamera?.userData?.isCameraObject ? targetCamera : this.getActiveCameraObject();
+    let camGroup = this.getCameraEntry(targetCamera)?.group || this.getActiveCameraObject();
     if (!camGroup && this.cameras.length > 0) {
       camGroup = this.cameras[0].group;
       this.setActiveCamera(camGroup);
@@ -451,7 +455,7 @@ export class CameraManager {
       viewCam.getWorldQuaternion(worldQuat);
     }
 
-    if (viewCam.isOrthographicCamera) {
+    if (viewCam.isOrthographicCamera && entry.camera.isPerspectiveCamera) {
       const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(worldQuat).normalize();
       const orbitTarget = (usingSavedView && this._savedView.target)
         ? this._savedView.target
@@ -513,6 +517,7 @@ export class CameraManager {
     if (entry) {
       entry.helper.visible = false;
       this._setCameraPartsVisible(entry, true);
+      returnCameraFrame(entry.camera);
     }
 
     if (this._savedView) {
@@ -554,7 +559,7 @@ export class CameraManager {
   }
 
   _isFrameableRoot(object) {
-    if (!object || object === this.activeCamera || object.userData?.isCameraObject) return false;
+    if (!object || object === this.activeCamera || object.isCamera || object.userData?.isCameraObject) return false;
     if (object.userData?.isSystemObject || object.userData?.isHelper || object.userData?.isGizmo) return false;
     if (object.userData?.isCameraPart || object.userData?.isLightHelper) return false;
     return Boolean(object.isMesh || object.isInstancedMesh || object.isGroup || object.isObject3D);
@@ -608,9 +613,18 @@ export class CameraManager {
     };
   }
 
-  applyProjection(entry) {
+  applyProjection(entry, entering = false) {
     const camera = entry?.camera;
     if (!camera) return false;
+    if (entry.group === camera) {
+      // Preserve the source yfov, including lenses outside the native UI range.
+      if (camera.isPerspectiveCamera) {
+        const aspect = entering || this.engine.camera === camera ? this._aspect() : camera.aspect;
+        return applyCameraProjectionForAspect(camera, aspect);
+      }
+      camera.updateProjectionMatrix();
+      return true;
+    }
     const ud = camera.userData;
     ud.sensorWidthMm = clampNumber(ud.sensorWidthMm, 1, 100, DEFAULT_SENSOR_WIDTH_MM);
     ud.sensorHeightMm = clampNumber(ud.sensorHeightMm, 1, 100, DEFAULT_SENSOR_HEIGHT_MM);
@@ -700,7 +714,7 @@ export class CameraManager {
    */
   frameSelection(entry, targetRoot = null, options = {}) {
     const sm = this.sceneManager;
-    if (!entry || !sm) return false;
+    if (!entry?.camera?.isPerspectiveCamera || !sm) return false;
     const rawList = Array.isArray(targetRoot) ? targetRoot : (targetRoot ? [targetRoot] : []);
     const hasExplicit = rawList.length > 0;
     let roots = [];
@@ -840,7 +854,7 @@ export class CameraManager {
     const aspect = this._aspect();
     for (const entry of this.cameras) {
       const { camera } = entry;
-      if (Math.abs(camera.aspect - aspect) > 0.001) {
+      if (entry.group !== camera && Math.abs(camera.aspect - aspect) > 0.001) {
         camera.aspect = aspect;
         this.applyProjection(entry);
         if (this.lookingThrough && this.lookingThrough === entry.group) {
@@ -908,29 +922,42 @@ export class CameraManager {
   }
 
   _setCameraPartsVisible(entry, visible) {
-    if (!entry?.group) return;
+    if (!entry?.group || entry.group === entry.camera) return;
     entry.group.children.forEach((child) => {
       if (child.isMesh) child.visible = visible;
     });
   }
 
+  _adoptTree(root) {
+    root?.traverse?.(node => {
+      if (node.userData?.isHelper || node.userData?.isSystemObject) return;
+      if (node.userData?.isCameraObject ||
+        ((node.isPerspectiveCamera || node.isOrthographicCamera) && !node.parent?.userData?.isCameraObject)) {
+        this._adoptCameraObject(node);
+      }
+    });
+  }
+
   _adoptCameraObject(object) {
-    if (!object || !object.userData?.isCameraObject) return null;
+    if (!object) return null;
     const existing = this.cameras.find(e => e.group === object);
     if (existing) return existing;
 
-    const camera = object.children.find(c => c.isCamera);
+    const camera = object.isCamera ? object : object.children.find(c => c.isCamera);
     if (!camera) return null;
 
-    // Camera internals are picked through the parent group, never individually
-    camera.userData.selectable = false;
-    object.children.forEach((child) => {
-      if (child !== camera && child.isMesh) {
-        child.userData.selectable = false;
-        child.userData.isCameraPart = true;
-        child.userData.isHelper = true;
+    // Imported cameras are actual editable nodes. Their children may be
+    // authored meshes or other cameras, not disposable viewport helpers.
+    if (object !== camera) {
+      camera.userData.selectable = false;
+      for (const child of object.children) {
+        if (child.isMesh) {
+          child.userData.selectable = false;
+          child.userData.isCameraPart = true;
+          child.userData.isHelper = true;
+        }
       }
-    });
+    }
 
     const helper = new THREE.CameraHelper(camera);
     helper.name = `${object.name || 'Camera'}.Frustum`;
@@ -946,8 +973,10 @@ export class CameraManager {
       camera.userData.shiftX = clampNumber(camera.view.offsetX / camera.view.fullWidth, -1, 1, 0);
       camera.userData.shiftY = clampNumber(-camera.view.offsetY / camera.view.fullHeight, -1, 1, 0);
     }
-    this.applyOptics(entry, {}, false);
-    object.userData.cameraHelper = helper;
+    if (object !== camera) {
+      this.applyOptics(entry, {}, false);
+      object.userData.cameraHelper = helper;
+    }
     if (!this.activeCamera) {
       this.activeCamera = object;
       this._syncDof(entry);
@@ -957,16 +986,20 @@ export class CameraManager {
 
   _onObjectRemoved(object) {
     if (this._lastFrameTarget === object) this._lastFrameTarget = null;
-    const entry = this.getCameraEntry(object);
-    if (!entry) return;
-    if (entry.helper.parent) entry.helper.parent.remove(entry.helper);
-    entry.helper.dispose?.();
-
-    const index = this.cameras.indexOf(entry);
-    if (index !== -1) this.cameras.splice(index, 1);
-
-    if (this.lookingThrough === entry.group) this.exitCameraView();
-    if (this.activeCamera === entry.group) this.activeCamera = this.cameras[0]?.group || null;
+    const removed = this.cameras.filter(({group,camera}) => {
+      for (let node=camera; node; node=node.parent) if (node === object) return true;
+      return object === group;
+    });
+    if (!removed.length) return;
+    if (removed.some(e => e.group === this.lookingThrough)) this.exitCameraView();
+    for (const {helper,group,camera} of removed) {
+      returnCameraFrame(camera);
+      helper.removeFromParent();
+      helper.dispose?.();
+      if (group.userData.cameraHelper === helper) delete group.userData.cameraHelper;
+    }
+    this.cameras = this.cameras.filter(e => !removed.includes(e));
+    if (removed.some(e => e.group === this.activeCamera)) this.activeCamera = this.cameras[0]?.group || null;
     this._syncDof(this.getCameraEntry(this.lookingThrough));
 
     window.dispatchEvent(new CustomEvent('blender:cameraChanged', {
@@ -977,6 +1010,7 @@ export class CameraManager {
   _onSceneCleared() {
     if (this.lookingThrough) this.exitCameraView();
     for (const entry of this.cameras) {
+      returnCameraFrame(entry.camera);
       if (entry.helper.parent) entry.helper.parent.remove(entry.helper);
       entry.helper.dispose?.();
     }

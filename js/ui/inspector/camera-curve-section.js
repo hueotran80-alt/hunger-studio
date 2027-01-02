@@ -35,7 +35,10 @@ export function renderCameraSection(insp, entry) {
     return card;
   };
 
-  const lensCard = section('Camera — Lens / Sensor', `
+  const ortho = cam.isOrthographicCamera;
+  const lensCard = ortho ? section('Camera — Orthographic',
+    `<div class="prop-row">Frame ${(cam.right-cam.left).toPrecision(4)} × ${(cam.top-cam.bottom).toPrecision(4)}</div>`)
+    : section('Camera — Lens / Sensor', `
     <div class="prop-row">
       <span class="prop-label">Lens (mm)</span>
       <div class="prop-slider-wrap">
@@ -61,7 +64,7 @@ export function renderCameraSection(insp, entry) {
     </div>
   `);
 
-  section('Camera — Shift / Composition', `
+  if (!ortho) section('Camera — Shift / Composition', `
     <div class="prop-row">
       <span class="prop-label">Shift X × Y</span>
       <div style="display:flex; gap:6px; flex:1; min-width:0;">
@@ -79,7 +82,7 @@ export function renderCameraSection(insp, entry) {
     <div class="prop-value" style="font-size:10px; opacity:0.75;">Thirds/golden-ratio guides are not implemented; use captured-frame review.</div>
   `);
 
-  section('Camera — Focus / DOF', `
+  if (!ortho) section('Camera — Focus / DOF', `
     <div class="prop-row">
       <span class="prop-label">Focus Distance (m)</span>
       <input type="number" id="cam-focus" min="0.01" max="10000" step="0.1" value="${optics.focusDistance}" style="${fieldStyle}" />
@@ -127,6 +130,7 @@ export function renderCameraSection(insp, entry) {
     </div>
   `);
 
+  if (ortho) viewCard.body.querySelector('#btn-cam-frame')?.remove();
   const refresh = () => insp.render();
   const updateFovLabels = () => {
     const next = studio?.getCameraConfiguration?.(entry.group) || cm?.getOptics?.(entry);
@@ -181,21 +185,23 @@ export function renderCameraSection(insp, entry) {
     refresh();
   });
 
-  bind('#cam-lens', 'Camera Lens', (event) => ({ focalLengthMm: parseFloat(event.target.value) }));
-  bind('#cam-sensor-w', 'Camera Sensor Width', (event) => ({ sensorWidthMm: parseFloat(event.target.value) }));
-  bind('#cam-sensor-h', 'Camera Sensor Height', (event) => ({ sensorHeightMm: parseFloat(event.target.value) }));
-  bind('#cam-sensor-fit', 'Camera Sensor Fit', (event) => ({ sensorFit: event.target.value }));
-  bind('#cam-shift-x', 'Camera Shift X', (event) => ({ shiftX: parseFloat(event.target.value) }));
-  bind('#cam-shift-y', 'Camera Shift Y', (event) => ({ shiftY: parseFloat(event.target.value) }));
-  bind('#cam-focus', 'Camera Focus Distance', (event) => ({ focusDistance: parseFloat(event.target.value) }));
-  bind('#cam-fstop', 'Camera Aperture', (event) => ({ apertureFstop: parseFloat(event.target.value) }));
-  bind('#cam-dof', 'Camera Depth of Field', (event) => ({ dof: event.target.checked }));
-  bind('#cam-frame-fill', 'Camera Frame Fill', (event) => {
-    const value = parseFloat(event.target.value);
-    const label = insp.contentBody.querySelector('#cam-frame-fill-val');
-    if (label) label.textContent = `${Math.round(value * 100)}%`;
-    return { frameFillRatio: value };
-  });
+  if (!ortho) {
+    bind('#cam-lens', 'Camera Lens', (event) => ({ focalLengthMm: parseFloat(event.target.value) }));
+    bind('#cam-sensor-w', 'Camera Sensor Width', (event) => ({ sensorWidthMm: parseFloat(event.target.value) }));
+    bind('#cam-sensor-h', 'Camera Sensor Height', (event) => ({ sensorHeightMm: parseFloat(event.target.value) }));
+    bind('#cam-sensor-fit', 'Camera Sensor Fit', (event) => ({ sensorFit: event.target.value }));
+    bind('#cam-shift-x', 'Camera Shift X', (event) => ({ shiftX: parseFloat(event.target.value) }));
+    bind('#cam-shift-y', 'Camera Shift Y', (event) => ({ shiftY: parseFloat(event.target.value) }));
+    bind('#cam-focus', 'Camera Focus Distance', (event) => ({ focusDistance: parseFloat(event.target.value) }));
+    bind('#cam-fstop', 'Camera Aperture', (event) => ({ apertureFstop: parseFloat(event.target.value) }));
+    bind('#cam-dof', 'Camera Depth of Field', (event) => ({ dof: event.target.checked }));
+    bind('#cam-frame-fill', 'Camera Frame Fill', (event) => {
+      const value = parseFloat(event.target.value);
+      const label = insp.contentBody.querySelector('#cam-frame-fill-val');
+      if (label) label.textContent = `${Math.round(value * 100)}%`;
+      return { frameFillRatio: value };
+    });
+  }
   bind('#cam-clip-near', 'Camera Clip Start', (event) => ({ near: parseFloat(event.target.value) }));
   bind('#cam-clip-far', 'Camera Clip End', (event) => ({ far: parseFloat(event.target.value) }));
 }

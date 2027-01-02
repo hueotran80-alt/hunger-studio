@@ -154,7 +154,7 @@ export async function openPrintDialog(app, format = '3mf') {
           <option value="m">${vi?'m · Trao đổi':'m · Exchange'}</option>
         </select>
       </label>` : ''}
-      <label hidden>${vi?'Sai số dây cung CAD':'CAD chord target'}
+      <label hidden>${vi?'Mục tiêu chia lưới CAD':'CAD chord target'}
         <select id="print-tolerance">
           <option value="0.05">0.05 mm</option>
           <option value="${PRINT_TOLERANCE_MM}" selected>${PRINT_TOLERANCE_MM} mm</option>
@@ -221,11 +221,12 @@ export async function openPrintDialog(app, format = '3mf') {
       }
       if (plan.refinements?.length) {
         const n = plan.refinements.length;
+        const max = plan.refinements.reduce((v,r) => Math.max(v,r.sampleMaxMm),0).toPrecision(3);
         const triangles = plan.parts.reduce((sum,p) => sum+p.indices.length/3,0);
         count.textContent += ' · '+triangles.toLocaleString(vi?'vi':'en')+(vi?' tam giác':' triangles');
         note.textContent += vi
-          ? ` Đã chia lại lưới từ ${n} khối CAD cho bản in. Cảnh gốc giữ nguyên.`
-          : ` Rebuilt the print mesh from ${n} CAD solid${n === 1 ? '' : 's'}. The scene is unchanged.`;
+          ? ` Đã chia lại ${n} khối CAD cho bản in. Sai lệch lớn nhất tại các điểm kiểm tra ≈ ${max} mm. Dung sai gia công phụ thuộc máy in.`
+          : ` Remeshed ${n} CAD solid${n === 1 ? '' : 's'} for printing. Peak sampled deviation ≈ ${max} mm. Manufacturing accuracy depends on the printer.`;
       }
       save.disabled = false;
     } catch (e) { fail(e); }

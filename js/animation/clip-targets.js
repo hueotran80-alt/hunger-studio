@@ -119,3 +119,13 @@ export function retargetDuplicate(clone, originals) {
     });
   }
 }
+
+
+// Works on a detached clip or on a newly authored one, never the live library.
+export function uniqueClipName(name, used) {
+  const base = name || 'Action';
+  let i = 1, chosen = base;
+  while (used.has(chosen)) chosen = base + '.' + String(i++).padStart(3,'0');
+  used.add(chosen);
+  return chosen;
+}

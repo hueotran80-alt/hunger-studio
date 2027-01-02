@@ -19,6 +19,7 @@ import {
 } from '../animation/camera-framing.js';
 import { closestFrameIndexByTime, POSE_BONE_CONNECTIONS } from '../animation/mocap-math.js';
 import { supportsBrowserMocap } from '../animation/mocap-support.js';
+import { applyMocapTake } from '../animation/mocap-take.js';
 import { MocapRetargeter } from '../animation/mocap-retargeter.js';
 import { initMocapKernel } from '../animation/mocap-kernel-bridge.js';
 import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
@@ -917,18 +918,20 @@ export class MocapUI {
 
     // Hook Studio Timeline manual scrubbing (only when timeline is NOT playing)
     if (this.app?.timelineEngine) {
-      this.app.timelineEngine.on('frameChanged', ({ frame, fps, isPlaying }) => {
+      this.app.timelineEngine.on('frameChanged', ({ frame, subframe, fps, isPlaying }) => {
         const video = this.videoElement;
         this._pendingTimelineTime = null;
         if (isPlaying || !this.isSyncWithTimeline || !video?.paused || this._isRendering) return;
         this._timelineDrivesVideo = true;
         this._lastSeekTarget = null;
-        const targetTime = frame / (fps || this.app.timelineEngine.fps || 30);
+        const targetTime = ((subframe ?? frame) - (this.app.timelineEngine.startFrame || 0)) / (fps || this.app.timelineEngine.fps || 30);
         if (!(targetTime >= 0 && targetTime <= video.duration)) return;
         this._pendingTimelineTime = targetTime;
         this._flushTimelineSeek();
         this._updateVideoProgress(targetTime, video.duration || 1);
-        this.retargeter.seek(targetTime);
+        // Timeline already evaluated the selected action (or No clip).
+        // Never let an older video preview overwrite a different take.
+        if (!this.app.timelineEngine.clips) this.retargeter.seek(targetTime);
         if (this.showOverlay && this.mocapData?.landmarks2D?.length) this._drawOverlay(targetTime);
       });
     }
@@ -1020,7 +1023,12 @@ export class MocapUI {
     }
 
     // Lock 3D character pose to exact video timestamp
-    this.retargeter.seek(cur);
+    const tl = this.app?.timelineEngine;
+    const owner = this.retargeter.character;
+    const active = tl?.clips?.get(owner?.uuid);
+    if (!owner || !tl?.clips || (active?.sourceClip || active?.clip) === this.retargeter.currentClip) {
+      this.retargeter.seek(cur);
+    }
 
     // Track root motion softly when Follow Character is active
     this._updateFollowCamera();
@@ -2032,14 +2040,17 @@ export class MocapUI {
       if (mySeq !== this._applySeq) return false;
     }
 
-      if (this._lastAppliedTarget && this._lastAppliedTarget !== target) {
-      try { this.retargeter.restoreBindPose(this._lastAppliedTarget); } catch (_) { /* ignore */ }
-    }
-
-    this._hideUntouchedDefaultCube();
-
+    const timeline = this.app?.timelineEngine || window.timelineEngine;
     const retargetOpts = { ...this._getRetargetOptionsFromUI(), ...options };
-    const result = this.retargeter.retarget(target, this.mocapData, retargetOpts);
+    const result = applyMocapTake(this.retargeter,target,this.mocapData,retargetOpts,{
+      syncFps:document.getElementById('mocap-sync-timeline')?.checked !== false,
+      onReplay:owner => {
+        ++this._applySeq;
+        clearTimeout(this._reapplyTimer);
+        this.videoElement?.pause();
+        this._lastAppliedTarget = owner;
+      },
+    });
 
     if (result.success) {
       this._lastAppliedTarget = target;
@@ -2055,28 +2066,7 @@ export class MocapUI {
         facingEl.textContent = `Video facing: ${result.facingLabel} • Clip: ${result.duration.toFixed(2)}s (${result.numFrames} frames${engineTag})`;
       }
 
-      // Sync Studio Timeline FPS + endFrame with full mocap duration
-      const timeline = this.app?.timelineEngine || window.timelineEngine;
-      const syncEnabled = document.getElementById('mocap-sync-timeline')?.checked !== false;
-      const clipFps = Number(this.mocapData?.fps || result.fps || timeline?.fps || 30);
-      const targetFps = Math.max(10, Math.min(120, Math.round(clipFps)));
-      if (timeline && syncEnabled && targetFps > 0 && targetFps !== timeline.fps) {
-        if (typeof timeline.setFPS === 'function') timeline.setFPS(targetFps);
-        else timeline.fps = targetFps;
-      }
-      const tlFps = timeline?.fps || 30;
-      if (timeline && result.duration > 0) {
-        const neededFrames = Math.max(60, Math.ceil(result.duration * tlFps));
-        if (typeof timeline.setFrameRange === 'function') {
-          timeline.setFrameRange(1, neededFrames);
-        } else if ('endFrame' in timeline) {
-          timeline.endFrame = neededFrames;
-        }
-      }
-
-      // Attach clip to timeline so Studio Play button and scrubber play back the animation.
-      if (timeline && typeof timeline.attachClip === 'function' && this.retargeter.currentClip) {
-        timeline.attachClip(target, this.retargeter.currentClip, { syncRange: false });
+      if (timeline) {
         if (!this._timelinePlayHooked && typeof timeline.on === 'function') {
           this._timelinePlayHooked = true;
           timeline.on('playStateChanged', ({ isPlaying }) => {
@@ -2091,7 +2081,7 @@ export class MocapUI {
       if (!options.silent) {
         const engineDesc = result.engine === 'rust-wasm' ? ' [Rust WASM]' : '';
         this._log(
-          `🎉 APPLIED SUCCESSFULLY${engineDesc}: ${result.tracksCount} tracks • ${result.numFrames} frames (${result.duration.toFixed(2)}s) to "${target.name}" (${result.facingLabel}).`,
+          `🎉 APPLIED SUCCESSFULLY${engineDesc}: ${result.clipName} • ${target.animations.length} clips • ${result.tracksCount} tracks • ${result.numFrames} frames (${result.duration.toFixed(2)}s) to "${target.name}" (${result.facingLabel}).`,
           '#2ecc71'
         );
       }
@@ -2114,7 +2104,7 @@ export class MocapUI {
           this.retargeter.pause();
           this.retargeter.seek(seekTime);
           if (timeline && !timeline.isPlaying && typeof timeline.seekToFrame === 'function') {
-            timeline.seekToFrame(Math.max(1, Math.round(seekTime * tlFps) + 1));
+            timeline.seekToFrame(timeline.startFrame + seekTime * timeline.fps);
           }
         } else {
           this.retargeter.seek(seekTime);
@@ -2163,8 +2153,9 @@ export class MocapUI {
       const rawCur = this.videoElement ? (this.videoElement.currentTime || 0) : 0;
       const curTime = this.videoElement
         ? ((wasPaused && rawCur < 0.02 && Number.isFinite(this._lastSeekTarget)) ? this._lastSeekTarget : rawCur)
-        : ((timeline?.currentFrame ? (timeline.currentFrame - 1) / tlFps : 0));
+        : ((timeline?.currentFrame ? (timeline.currentFrame - timeline.startFrame) / tlFps : 0));
       this.applyRetargeting({
+        revise: true,
         silent: true,
         keepPaused: wasPaused,
         seekTime: curTime,

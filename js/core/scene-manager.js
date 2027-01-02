@@ -1,3 +1,4 @@
+import { applyPlaybackRest, playbackRest } from '../animation/animation-rest.js';
 /**
  * @file scene-manager.js
  * @description Manages 3D scene objects, hierarchy, selection state, and undo/redo history for Web Blender Studio.
@@ -817,6 +818,7 @@ export class SceneManager extends EventEmitter {
     });
     const clone = hasSkin ? cloneSkinned(source) : source.clone(true);
     retargetDuplicate(clone,sourceNodes);
+    const defaults = playbackRest(this._timelineEngine());
     // Preserve links within the copied subtree, never back to its source.
     const copied = new Map();
     const copyMaterial = m => {
@@ -829,6 +831,7 @@ export class SceneManager extends EventEmitter {
     let index = 0;
     clone.traverse(child => {
       const original = sourceNodes[index++];
+      applyPlaybackRest(child, defaults.get(original.uuid));
       if (original.target?.parent === original && child.target) {
         child.target = child.children[original.children.indexOf(original.target)];
       }

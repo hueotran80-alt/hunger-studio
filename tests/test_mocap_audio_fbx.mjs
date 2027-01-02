@@ -327,7 +327,6 @@ await test('exportClipToFBX emits valid Binary FBX 7.4 round-tripped by Three.js
   assert.ok(new TextDecoder().decode(out.bytes.subarray(0, 18)) === 'Kaydara FBX Binary');
   assert.equal(out.boneCount, 6);
   assert.equal(out.frameCount, 31);
-  assert.equal(out.maxKeyCount, 33, 'also samples source keys at 0.25 and 0.75 seconds');
 
   // Verify non-destructive export restored original character pose identically
   assert.ok(hips.position.distanceTo(savedHipsPos) < 1e-6, 'hips position restored');
@@ -347,6 +346,22 @@ await test('exportClipToFBX emits valid Binary FBX 7.4 round-tripped by Three.js
 
   assert.ok(Array.isArray(imported.animations) && imported.animations.length === 1, 'FBXLoader parsed 1 AnimationClip');
   const impClip = imported.animations[0];
+  // The translation uses the 31-frame grid plus two authored subframe keys.
+  // Quaternion -> Euler conversion may need additional intermediate samples.
+  const hipsTrack = impClip.tracks.find(t=>t.name==='mixamorigHips.position');
+  assert.equal(hipsTrack.times.length,33);
+  assert.equal(Math.max(...impClip.tracks.map(t=>t.times.length)),out.maxKeyCount);
+  for (const source of clip.tracks) {
+    const received = impClip.tracks.find(t=>t.name===source.name);
+    for (const t of source.times) assert.ok(received.times.includes(t),source.name+' lost key '+t);
+    if (!source.name.endsWith('.quaternion')) continue;
+    const input = source.createInterpolant(), output = received.createInterpolant();
+    for(let i=0;i<=120;i++){
+      const a=new THREE.Quaternion().fromArray(input.evaluate(i/120)).normalize();
+      const b=new THREE.Quaternion().fromArray(output.evaluate(i/120)).normalize();
+      assert.ok(a.angleTo(b)<.00015,source.name+' motion changed at '+i+'/120');
+    }
+  }
   assert.ok(Math.abs(impClip.duration - 1.0) < 0.05, `clip duration matches ~1.0s (got ${impClip.duration})`);
   assert.ok(impClip.tracks.some((t) => t.name === 'mixamorigSpine.quaternion'), 'spine quaternion track imported');
   assert.ok(impClip.tracks.some((t) => t.name === 'mixamorigLeftArm.quaternion'), 'leftArm quaternion track imported');
