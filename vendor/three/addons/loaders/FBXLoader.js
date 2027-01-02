@@ -41,6 +41,7 @@ import {
 	Vector2,
 	Vector3,
 	Vector4,
+	InterpolateDiscrete,
 	VectorKeyframeTrack
 } from '../../three.module.js';
 
@@ -1119,26 +1120,19 @@ class FBXTreeParser {
 
 					if ( rawBone.ID === parent.ID ) {
 
-						const subBone = bone;
-						bone = new Bone();
+						// A model ID represents one joint. Each skin keeps its own
+						// inverse bind from the corresponding cluster's TransformLink.
+						if ( bone === null ) {
 
-						bone.matrixWorld.copy( rawBone.transformLink );
-
-						// set name and id here - otherwise in cases where "subBone" is created it will not have a name / id
-
-						bone.name = name ? PropertyBinding.sanitizeNodeName( name ) : '';
-						bone.userData.originalName = name;
-						bone.ID = id;
-
-						skeleton.bones[ i ] = bone;
-
-						// In cases where a bone is shared between multiple meshes
-						// duplicate the bone here and add it as a child of the first bone
-						if ( subBone !== null ) {
-
-							bone.add( subBone );
+							bone = new Bone();
+							bone.matrixWorld.copy( rawBone.transformLink );
+							bone.name = name ? PropertyBinding.sanitizeNodeName( name ) : '';
+							bone.userData.originalName = name;
+							bone.ID = id;
 
 						}
+
+						skeleton.bones[ i ] = bone;
 
 					}
 
@@ -1462,6 +1456,8 @@ class FBXTreeParser {
 			model = new Mesh( geometry, material );
 
 		}
+
+		if ( geometry.FBX_MorphDefaults ) model.morphTargetInfluences = geometry.FBX_MorphDefaults.slice();
 
 		return model;
 
@@ -2404,6 +2400,9 @@ class GeometryParser {
 				if ( morphGeoNode !== undefined ) {
 
 					scope.genMorphGeometry( parentGeo, parentGeoNode, morphGeoNode, morphPreTransform, rawTarget.name );
+					const pct = Number( rawTarget.initialWeight?.value ?? rawTarget.initialWeight ?? 0 );
+					if ( ! Number.isFinite( pct ) ) throw new Error( 'Invalid FBX morph default.' );
+					( parentGeo.FBX_MorphDefaults ??= [] ).push( pct / 100 );
 
 				}
 
@@ -2734,7 +2733,9 @@ class AnimationParser {
 
 		for ( const nodeID in rawCurves ) {
 
+			const flags = rawCurves[ nodeID ].KeyAttrFlags?.a;
 			const animationCurve = {
+				hold: !! flags?.length && flags.every( f => ( f & 0x10e ) === 2 ),
 
 				id: rawCurves[ nodeID ].id,
 				times: rawCurves[ nodeID ].KeyTime.a.map( convertFBXTimeToSeconds ),
@@ -3072,12 +3073,19 @@ class AnimationParser {
 
 	}
 
+	holdsPrevious( curves ) {
+
+		const axes = [ curves.x, curves.y, curves.z ].filter( Boolean );
+		return axes.length > 0 && axes.every( c => c.hold );
+
+	}
+
 	generateVectorTrack( modelName, curves, initialValue, type ) {
 
 		const times = this.getTimesForAllAxes( curves );
 		const values = this.getKeyframeTrackValues( times, curves, initialValue );
 
-		return new VectorKeyframeTrack( modelName + '.' + type, times, values );
+		return new VectorKeyframeTrack( modelName + '.' + type, times, values, this.holdsPrevious( curves ) ? InterpolateDiscrete : undefined );
 
 	}
 
@@ -3102,7 +3110,9 @@ class AnimationParser {
 				const syncY = this.synchronizeCurve( curves.y, mergedTimes, initialRot[ 1 ] );
 				const syncZ = this.synchronizeCurve( curves.z, mergedTimes, initialRot[ 2 ] );
 
-				const result = this.interpolateRotations( syncX, syncY, syncZ, eulerOrder );
+				const result = this.holdsPrevious( curves )
+					? [ mergedTimes, this.getKeyframeTrackValues( mergedTimes, curves, initialRot.slice() ).map( MathUtils.degToRad ) ]
+					: this.interpolateRotations( syncX, syncY, syncZ, eulerOrder );
 
 				times = result[ 0 ];
 				values = result[ 1 ];
@@ -3169,7 +3179,7 @@ class AnimationParser {
 
 		}
 
-		return new QuaternionKeyframeTrack( modelName + '.quaternion', times, quaternionValues );
+		return new QuaternionKeyframeTrack( modelName + '.quaternion', times, quaternionValues, this.holdsPrevious( curves ) ? InterpolateDiscrete : undefined );
 
 	}
 
@@ -3182,9 +3192,17 @@ class AnimationParser {
 
 		} );
 
-		const morphNum = sceneGraph.getObjectByName( rawTracks.modelName ).morphTargetDictionary[ rawTracks.morphName ];
+		const owner = sceneGraph.getObjectByName( rawTracks.modelName );
+		const dict = owner.morphTargetDictionary;
+		const index = dict[ rawTracks.morphName ];
+		if ( ! Number.isInteger( index ) || owner.geometry.morphAttributes.position.filter( a => a.name === rawTracks.morphName ).length > 1 ) {
 
-		return new NumberKeyframeTrack( rawTracks.modelName + '.morphTargetInfluences[' + morphNum + ']', curves.times, values );
+			throw new Error( 'Missing or ambiguous FBX morph target: ' + rawTracks.morphName );
+
+		}
+		const morphNum = dict[ index ] !== undefined && dict[ index ] !== index ? rawTracks.morphName : index;
+
+		return new NumberKeyframeTrack( rawTracks.modelName + '.morphTargetInfluences[' + morphNum + ']', curves.times, values, curves.hold ? InterpolateDiscrete : undefined );
 
 	}
 

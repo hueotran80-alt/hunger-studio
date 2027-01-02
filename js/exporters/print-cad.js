@@ -90,11 +90,19 @@ async function refinePrintSolid(source, cad, closedPrintMesh, options) {
     if (linearDeflection < 5e-7) break;
     const angularDeflection = THREE.MathUtils.clamp(0.2 * Math.sqrt(linearDeflection / 0.00002),0.05,0.4);
     assertExportActive(options);
-    const candidate = await cad.importBrepToGeometry(brep, { signal, linearDeflection, angularDeflection });
+    const candidate = await cad.importBrepToGeometry(brep, {
+      signal, linearDeflection, angularDeflection, checkSurface:true, maxTriangles:MAX_TRIANGLES,
+    });
     try {
       assertExportActive(options);
       if ((candidate.index?.count ?? candidate.attributes.position.count) > 3 * MAX_TRIANGLES) break;
       if (candidate.userData.valid === false) break;
+      const samples = candidate.userData.surfaceSamples;
+      const sampleMaxMm = samples?.max * mmPerUnit;
+      if (!Number.isFinite(sampleMaxMm) || samples.count !== candidate.index.count/3*4) {
+        throw new Error('Missing CAD surface samples.');
+      }
+      if (sampleMaxMm > cadToleranceMm) continue;
       let solid;
       try { solid = closedPrintMesh(candidate); }
       catch { continue; } // A finer tessellation is not guaranteed to be manifold.
@@ -104,10 +112,11 @@ async function refinePrintSolid(source, cad, closedPrintMesh, options) {
             box.max.distanceTo(original.max) <= tolerance)) continue;
       solid.slots.fill(slot);
       return { solid, attempts:i + 1, linearDeflection, angularDeflection, volumeError:error,
+        sampleMaxMm, sampleCount:samples.count,
         targetMm:cadToleranceMm, chordMm:linearDeflection * mmPerUnit };
     } finally {
       candidate.dispose();
     }
   }
-  throw new Error('Could not confirm a closed CAD mesh with matching bounds and volume.');
+  throw new Error('Could not confirm a closed CAD mesh with matching bounds and volume within the sampled surface target.');
 }

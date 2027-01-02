@@ -2,6 +2,19 @@
 // replace the image with a canvas or DataTexture, invalidating the lookup
 // automatically even when the old material and texture UUIDs are retained.
 const originals = new WeakMap();
+const projectLabels = new WeakMap();
+
+// ObjectLoader recreates an HTMLImageElement, not the original ImageBitmap.
+// Bind the label to the same source URL so replacing a texture cannot inherit it.
+export function restoreProjectLabels(defs, sources) {
+  for (const def of defs || []) {
+    const image = sources[def.uuid]?.data;
+    if (typeof def.studioImageName === 'string' && typeof def.url === 'string' &&
+        def.url.startsWith('data:image/') && image?.src === def.url) {
+      projectLabels.set(image,{name:def.studioImageName,url:def.url});
+    }
+  }
+}
 
 function hasImageHeader(bytes, mimeType) {
   if (mimeType === 'image/png') return [137,80,78,71,13,10,26,10].every((x,i) => x === bytes[i]);
@@ -45,7 +58,10 @@ export function glbImage(image, limit) {
   // ObjectLoader restores WBS images from self-contained data URLs.
   if (typeof HTMLImageElement === 'undefined' || !(image instanceof HTMLImageElement) ||
       !image.complete || image.srcset || image.currentSrc !== image.src) return;
-  return dataImage(image.src);
+  const encoded = dataImage(image.src);
+  const label = projectLabels.get(image);
+  if (encoded && label?.url === image.src) encoded.name = label.name;
+  return encoded;
 }
 
 // The same source can feed slots that disagree about both RGB and alpha.
@@ -61,13 +77,16 @@ export function imageRole(material, slot) {
 // serialization does not draw large bitmaps or premultiply alpha again.
 export function projectImageSource(source, encode) {
   const original = originals.get(source.data);
-  if (!original) return;
+  const label = projectLabels.get(source.data);
+  if (!original && !(label && source.data.src === label.url && !source.data.srcset)) return;
+  const name = original ? original.name : label.name;
   const { uuid } = source;
   return {
     uuid, data:source.data,
     toJSON(meta) {
       return meta.images[uuid] ??= {
-        uuid, url:'data:'+original.mimeType+';base64,'+encode(original.bytes),
+        uuid, url:original ? 'data:'+original.mimeType+';base64,'+encode(original.bytes) : label.url,
+        ...(typeof name === 'string' ? {studioImageName:name} : {}),
       };
     },
   };

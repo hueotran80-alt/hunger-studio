@@ -1,3 +1,4 @@
+import { keepFbxSeams } from '../core/fbx-points.js';
 import * as THREE from 'three';
 import { faceTriangles } from '../core/geometry/face-triangles.js';
 import { stlSourceScale } from './stl-geometry.js';
@@ -19,10 +20,15 @@ function restoreFbxIndex(geometry) {
   };
   // Reuse the loader's temporary list for the final corner-to-row indices.
   const byPoint = new Map(), rows = new Uint32Array(points.length);
-  let count = 0;
+  let count = 0, labels = null;
   for (let i=0; i<points.length; i++) {
     let key = points[i], row = byPoint.get(key);
+    const primary = row;
     if (row !== undefined && !equal(rows[row],i)) {
+      if (!labels) {
+        labels = new Uint32Array(points.length);
+        for (let j=0; j<count; j++) labels[j] = j;
+      }
       // Only seams need a second key. The common smooth case stays numeric.
       for (const {array,itemSize:n} of attrs) key += ':' + array.subarray(i*n,i*n+n).join(',');
       row = byPoint.get(key);
@@ -31,9 +37,11 @@ function restoreFbxIndex(geometry) {
       row = count++;
       byPoint.set(key,row);
       rows[row] = i;
+      if (labels) labels[row] = primary ?? row;
     }
     points[i] = row;
   }
+  if (labels) keepFbxSeams(geometry,labels,count);
   if (count === points.length) return;
   for (const a of attrs) {
     const n = a.itemSize, data = new a.array.constructor(count*n);

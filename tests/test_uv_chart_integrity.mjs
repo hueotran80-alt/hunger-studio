@@ -463,3 +463,26 @@ test('quantized texture coordinates do not wrap during rotate/average/pack',()=>
   boxCheck(g);
   assert.equal(g.attributes.uv.normalized,false);
 });
+
+test('rotating a chart transports the authored offset without unwelding the common edge', async () => {
+  const {refreshUvTangents}=await import('../js/core/geometry/vertex-data.js');
+  for (const sign of [-1,1]) {
+    const g=mappedQuad(sign),c=Math.cos(.35),s=Math.sin(.35);
+    const authored=g.attributes.tangent;
+    for(let i=0;i<authored.count;i++) authored.setXYZW(i,c,s,0,sign);
+    const rotated=g.clone(),uv=rotated.attributes.uv;
+    for(let i=0;i<uv.count;i++)uv.setXY(i,1-uv.getY(i),uv.getX(i));
+    refreshUvTangents(rotated,'uv',null,g);
+    const result=rotated.attributes.tangent;
+    assert.equal(result.count,4);
+    assert.deepEqual(rotated.index.array,g.index.array);
+    for(let i=0;i<result.count;i++) {
+      assert.ok(Math.abs(result.getX(i)-sign*s)<1e-6);
+      assert.ok(Math.abs(result.getY(i)+sign*c)<1e-6);
+      assert.equal(result.getW(i),sign);
+    }
+    const back=g.clone();
+    refreshUvTangents(back,'uv',null,rotated);
+    assert.ok(back.attributes.tangent.array.every((v,i)=>Math.abs(v-authored.array[i])<1e-6));
+  }
+});

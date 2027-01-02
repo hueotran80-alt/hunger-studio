@@ -361,13 +361,13 @@ export function bindArmatureEvents(insp, card, rigSystem, skeleton, bones) {
   });
   card.body.querySelector('#btn-bone-reset-single')?.addEventListener('click', () => {
     if (insp.selectedBone && rigSystem) {
-      rigSystem.resetPose(insp.targetObject, insp.selectedBone.name);
+      rigSystem.resetPose(insp.targetObject, insp.selectedBone.name, { recordUndo: true });
       insp.render();
     }
   });
   card.body.querySelector('#btn-bone-reset-all')?.addEventListener('click', () => {
     if (rigSystem) {
-      rigSystem.resetPose(insp.targetObject, null);
+      rigSystem.resetPose(insp.targetObject, null, { recordUndo: true });
       insp.render();
     }
   });

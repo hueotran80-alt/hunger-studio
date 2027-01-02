@@ -3866,9 +3866,10 @@ GLTFExporter.Utils = {
 			}
 
 			const targetCount = sourceTrackNode.morphTargetInfluences.length;
-			const targetIndex = sourceTrackNode.morphTargetDictionary[ sourceTrackBinding.propertyIndex ];
+			const slot = sourceTrackBinding.propertyIndex;
+			const targetIndex = sourceTrackNode.morphTargetDictionary?.[ slot ] ?? ( /^(0|[1-9][0-9]*)$/.test( slot ) ? Number( slot ) : NaN );
 
-			if ( targetIndex === undefined ) {
+			if ( ! Number.isInteger( targetIndex ) || targetIndex < 0 || targetIndex >= targetCount ) {
 
 				throw new Error( 'THREE.GLTFExporter: Morph target name not found: ' + sourceTrackBinding.propertyIndex );
 
@@ -3886,6 +3887,7 @@ GLTFExporter.Utils = {
 
 				for ( let j = 0; j < mergedTrack.times.length; j ++ ) {
 
+					values.set( sourceTrackNode.morphTargetInfluences, j * targetCount );
 					values[ j * targetCount + targetIndex ] = mergedTrack.values[ j ];
 
 				}

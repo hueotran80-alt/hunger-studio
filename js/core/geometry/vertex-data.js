@@ -133,6 +133,17 @@ export async function initUvTangents() {
   }
 }
 
+function generateFrame(g, channel) {
+  const {position, normal} = g.attributes, uv = g.attributes[channel], ids = g.index?.array;
+  const corners = tangentSolver.generateTangents(ids ? Uint32Array.from(ids) : null,
+    extractTightFloat32(position, 3), 3, extractTightFloat32(normal, 3), 3,
+    extractTightFloat32(uv, 2), 2, ['Compatible']);
+  if (corners.length !== 4 * (ids?.length ?? position.count) || !corners.every(Number.isFinite)) {
+    throw new Error('Tangent generation returned an invalid frame.');
+  }
+  return corners;
+}
+
 // A pack or affine UV edit keeps face order, even if it splits indices.
 // Recomputing W from scratch would lose the convention of the baked image.
 // Transfer handedness by the change in UV orientation. Keep authored XYZ
@@ -145,6 +156,8 @@ function transferFrame(before, after, channel, corners) {
   const ids = before.index?.array, next = after.index?.array;
   const p = new THREE.Vector3(), e = new THREE.Vector3(), du = new THREE.Vector3();
   const t = new THREE.Vector3(), n = new THREE.Vector3();
+  const ref = new THREE.Vector3(), cross = new THREE.Vector3();
+  let previous;
   for (let i = 0; i < corners.length/4; i += 3) {
     const x = ids?.[i] ?? i, y = ids?.[i+1] ?? i+1, z = ids?.[i+2] ?? i+2;
     const u = next?.[i] ?? i, v = next?.[i+1] ?? i+1, w = next?.[i+2] ?? i+2;
@@ -168,7 +181,22 @@ function transferFrame(before, after, channel, corners) {
       // keep the newly generated frame.
       if (!(Math.abs(sign) === 1 && Math.abs(t.lengthSq()-1) < .01 &&
             Math.abs(t.dot(n)) < .01 && Math.abs(t.dot(du)) > 1e-7)) continue;
-      if (sameAxis && direction) t.multiplyScalar(direction).toArray(corners,4*j);
+      if (sameAxis && direction) {
+        t.multiplyScalar(direction).toArray(corners,4*j);
+      } else {
+        // A user can author a frame different from the UV derivative. Keep
+        // its signed angular offset around N. Compare like-for-like smoothed
+        // tangents on both layouts, not raw per-face derivatives (which
+        // would split shared vertices even inside a continuous chart).
+        previous ??= generateFrame(before, channel);
+        n.normalize();
+        ref.fromArray(previous,4*j);
+        const cos = ref.dot(t), sin = cross.crossVectors(ref,t).dot(n);
+        ref.fromArray(corners,4*j);
+        cross.crossVectors(n,ref);
+        t.copy(ref).multiplyScalar(cos).addScaledVector(cross,sin);
+        if (t.lengthSq() > 0) t.normalize().toArray(corners,4*j);
+      }
       corners[4*j+3] = sign * hand;
     }
   }
@@ -196,12 +224,7 @@ export function refreshUvTangents(g, uvName = 'uv', material, before) {
     throw new Error('Cannot rebuild tangents. Check mesh normals, UVs and WebAssembly support.');
   }
   const ids = g.index?.array;
-  const corners = tangentSolver.generateTangents(ids ? Uint32Array.from(ids) : null,
-    extractTightFloat32(position, 3), 3, extractTightFloat32(normal, 3), 3,
-    extractTightFloat32(uv, 2), 2, ['Compatible']);
-  if (corners.length !== 4 * (ids?.length ?? position.count) || !corners.every(Number.isFinite)) {
-    throw new Error('Tangent generation returned an invalid frame.');
-  }
+  const corners = generateFrame(g, uvName);
   if (before) transferFrame(before, g, uvName, corners);
   if (!ids) {
     g.setAttribute('tangent', new THREE.BufferAttribute(corners, 4));

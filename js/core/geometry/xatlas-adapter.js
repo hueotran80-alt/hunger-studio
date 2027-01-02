@@ -39,7 +39,11 @@ export async function initXatlas() {
     }
     const [atlas] = await Promise.all([
       import('xatlas-wasm').then(({default:createXAtlas}) => createXAtlas(opts)),
-      initUvTangents(),
+      initUvTangents().catch(cause => {
+        const error = new Error('UV tangent generator unavailable.', {cause});
+        error.code = 'E_UV_TANGENTS';
+        throw error;
+      }),
     ]);
     _xatlasMod = atlas;
     return _xatlasMod;

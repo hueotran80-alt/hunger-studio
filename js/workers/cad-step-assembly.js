@@ -1,6 +1,9 @@
 // Worker only. XCAF owns labels. Shape handles received from OCCT remain
 // caller-owned and must be released, including on aborted imports.
 const origin = { x:0, y:0, z:0 };
+// XCAF placements exist on occurrences, not on free assembly labels.
+// Use a named document frame only for a displaced top-level assembly.
+const documentFrame = 'Hunger Studio - STEP placement frame v1';
 
 export function makeSolid(kernel, source, primitive) {
   const shape = source.brep ? kernel.fromBREP(source.brep) : primitive(kernel, source.primitive, source.params);
@@ -44,7 +47,9 @@ export function writeAssembly(kernel, payload, primitive) {
         if (mm != null) kernel.release(mm);
       }
     }
-    write(payload.tree);
+    const tree = payload.tree;
+    const placed = tree.children && tree.matrix?.some((x,i) => x !== (i%5 === 0 ? 1 : 0));
+    write(placed ? {name:documentFrame, children:[tree]} : tree);
     return doc.exportSTEP({ unit:payload.unit || 'MM', schema:payload.schema || 'AP214' });
   } finally {
     doc.close();
@@ -95,7 +100,12 @@ export function readAssembly(kernel, payload, tessellate) {
     return { name, matrix, color, prototype:shapes.get(id) };
   }
   try {
-    const roots = doc.getRoots().map(read);
+    let roots = doc.getRoots().map(read);
+    const frame = roots[0];
+    if (roots.length===1 && frame.name===documentFrame && frame.children?.length===1 &&
+        frame.children[0].children && frame.children[0].matrix && !frame.color && !frame.matrix) {
+      roots = frame.children;
+    }
     if (!parts.length) throw new Error('STEP has no supported solids.');
     return { roots, parts, transfer };
   } finally {

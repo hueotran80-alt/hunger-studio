@@ -182,7 +182,7 @@ export async function shareableImage(bytes, mime, width, height) {
   } catch { return false; }
 }
 
-export async function prepareShareImages(root, options) {
+export async function prepareShareImages(root, options, totals) {
   const images = new Map(), safe = new WeakMap();
   root[options.onlyVisible === false ? 'traverse' : 'traverseVisible'](node => {
     for (const m of [node.material, ...variantMaterials(node)].flat()) if (m) forEachMaterialTexture(m, (texture,slot) => {
@@ -216,11 +216,25 @@ export async function prepareShareImages(root, options) {
         }
         output = { src, bytes:clean, mimeType:'image/png', role };
       }
-      for (const texture of textures) safe.set(texture,output);
+      for (const texture of textures) safe.set(texture,{output,source});
     }
   }
+  // Count only images actually requested by the writer. A single private
+  // source can yield several distinct public images (colour vs normal).
+  const inputs = new WeakSet(), outputs = new WeakSet();
   return (image,limit,texture) => {
-    const stored = safe.get(texture);
-    if (stored && image.src === stored.src && !image.srcset) return stored;
+    const entry = safe.get(texture);
+    if (!entry || image.src !== entry.output.src || image.srcset) return;
+    const {output,source} = entry;
+    if (totals && !outputs.has(output)) {
+      outputs.add(output);
+      totals.publicBytes += output.bytes.byteLength;
+      if (!inputs.has(source)) {
+        inputs.add(source);
+        totals.sourceBytes += source.bytes.byteLength;
+        if (source.mimeType === 'image/webp') totals.webpToPng++;
+      }
+    }
+    return output;
   };
 }

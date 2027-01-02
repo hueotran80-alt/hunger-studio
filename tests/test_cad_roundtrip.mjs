@@ -186,6 +186,8 @@ test('CAD printing also refines a closed display mesh at the largest copy scale,
     assert.equal(plan.refinements.length,1);
     const r=plan.refinements[0];
     assert.ok(r.linearDeflection*3000<=.010001);
+    assert.ok(r.sampleMaxMm > 0 && r.sampleMaxMm <= options.cadToleranceMm);
+    assert.equal(r.sampleCount,4*plan.parts[0].indices.length/3);
     assert.ok(r.volumeError<.005);
     assert.ok(plan.parts[0].indices.length>old.length);
     assert.equal(plan.parts[0].indices,plan.parts[1].indices);
@@ -214,5 +216,95 @@ test('STEP units describe physical dimensions in independent OCCT millimetres', 
       assert.ok(Math.abs(geometry.boundingBox.min.x-.1)<1e-6);
       assert.ok(Math.abs(geometry.boundingBox.max.x-.11)<1e-6);
     } finally { kernel.release(shape); }
+  }
+});
+
+test('STEP preserves placements on nested assembly occurrences, including a moved document root', async () => {
+  const root = new T.Group(), sub = new T.Group();
+  root.name='Bench'; sub.name='Mount';
+  root.position.set(.016,-.01,.007);
+  root.rotation.set(.16,.003,-.19);
+  sub.rotation.z=.37;
+  sub.position.set(.01,.079,.018);
+  const pin=new T.Mesh(new T.BoxGeometry(.02,.015,.022)), twin=pin.clone();
+  pin.name='L'; twin.name='R';
+  pin.position.x=-.014; twin.position.x=.014;
+  root.add(sub); sub.add(pin,twin);
+  root.updateMatrixWorld(true);
+  let model=root;
+  for (let pass=0;pass<3;pass++) {
+    model=await importStepToObject(await step(model));
+    model.updateMatrixWorld(true);
+    for (const node of [root,sub,pin,twin]) {
+      const read=model.getObjectByName(node.name);
+      assert.ok(read,node.name);
+      for (const field of ['matrix','matrixWorld']) assert.ok(read[field].elements.every(
+        (x,i)=>Math.abs(x-node[field].elements[i])<1e-8),node.name+' '+field+' pass '+pass);
+    }
+    assert.equal(model.name,root.name);
+    assert.equal(model.getObjectByName('L').geometry,model.getObjectByName('R').geometry);
+  }
+});
+
+test('exact fillet keeps a closed solid at its round corners, a missing facet still fails', async () => {
+  const {bevelCadSolid}=await import('../js/core/cad-bevel.js');
+  const {solidTopology}=await import('../js/core/geometry/mesh-precision.js');
+  const base=await importStepToGeometry(await step(new T.Mesh(new T.BoxGeometry(.031,.04,.015))),{includeBrep:true});
+  const result=await bevelCadSolid(base,{width:.00125,segments:2});
+  assert.deepEqual(solidTopology(result),{euler:2,orientation:1});
+  assert.equal(result.userData.triangleCount,result.index.count/3);
+  assert.equal((await inspectCadBrep(await localBrep(result))).valid,true);
+  result.setIndex(new T.BufferAttribute(result.index.array.slice(3),1));
+  assert.equal(solidTopology(result),null);
+});
+
+test('one fillet on two instances survives WBS in either order and Apply splits only its source', async () => {
+  const { SceneManager } = await import('../js/core/scene-manager.js');
+  const { addModifier, bakeModifiers, removeModifier } = await import('../js/core/modifier-stack.js');
+  const doc = () => {
+    const scene = new T.Scene(), sceneManager = new SceneManager(scene);
+    const io = new StudioExporter({scene, sceneManager, camera:new T.PerspectiveCamera()});
+    io.showToast = () => {};
+    return {sm:sceneManager,io};
+  };
+  const base = await importStepToGeometry(await step(new T.Mesh(new T.BoxGeometry(.037,.024,.019))),{includeBrep:true});
+  const faces = async m => (await inspectCadBrep(await localBrep(m.geometry))).counts.faces;
+  const original = await faces(new T.Mesh(base));
+  for (const reverse of [false,true]) {
+    const {sm,io} = doc(), group = new T.Group();
+    const a = new T.Mesh(base), b = new T.Mesh(base);
+    a.name='Round'; b.name='Flat'; b.position.x=.1;
+    group.add(...(reverse ? [b,a] : [a,b]));
+    sm.addObject(group,null,false,false);
+    await addModifier(a,'bevel',{width:.001,segments:2,cadSolid:true},{sceneManager:sm});
+    const rounded = await faces(a);
+    assert.ok(rounded > original);
+    const restore = async writer => {
+      const {bytes} = await writer.exportProjectPackage({download:false});
+      const loaded = doc();
+      assert.ok((await loaded.io.importProjectJSON(bytes)).success);
+      const x=loaded.sm.rootContainer.getObjectByName(a.name), y=loaded.sm.rootContainer.getObjectByName(b.name);
+      assert.equal(await faces(x),rounded);
+      assert.equal(await faces(y),original,'unmodified sibling changed');
+      assert.notEqual(x.geometry,y.geometry);
+      return {...loaded,x,y};
+    };
+    const {sm:s,io:out,x,y}=await restore(io);
+    assert.equal(x.userData.baseGeometry,y.geometry,'linked source survives WBS');
+    const id = node => node.userData.dataBlockIds.mesh;
+    await removeModifier(x,0,{sceneManager:s});
+    assert.equal(x.geometry,y.geometry);
+    s.undo();
+    assert.notEqual(x.geometry,y.geometry);
+    assert.equal(id(x),id(y));
+    await bakeModifiers(x,0,{sceneManager:s});
+    assert.notEqual(id(x),id(y));
+    s.undo();
+    assert.equal(x.userData.baseGeometry,y.geometry);
+    assert.equal(id(x),id(y));
+    s.redo();
+    assert.notEqual(id(x),id(y));
+    const baked=await restore(out);
+    assert.notEqual(id(baked.x),id(baked.y));
   }
 });

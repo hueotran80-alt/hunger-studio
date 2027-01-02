@@ -586,7 +586,7 @@ export class PoseShelf {
     this.panel.querySelector('#btn-shelf-reset')?.addEventListener('click', () => {
       if (this.rigSystem) {
         let target = this.rigSystem.activeCharacter || (this.sceneManager ? this.sceneManager.getActiveObject() : null);
-        this.rigSystem.resetPose(target, null);
+        if (!this.rigSystem.resetPose(target, null, { recordUndo: true })) return;
         if (window.codeEditor) {
           window.codeEditor.log('info', 'Reset all bone joints to Rest Pose.');
         }

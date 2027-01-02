@@ -11,7 +11,8 @@ const localFields = [
   'isSystemObject', 'isSystemHelper', 'isHelper', 'isLightHelper', 'selectable', 'dataBlockIds',
   'occtBrep', 'cadMeta', 'cadSource', 'cadSourceFormat', '_uvSeams', '_gltfDocument', '_gltfLightAim', '__proto__',
   'agentId', 'collectionId', 'collectionRenderable', 'collectionHoldout', '_gltfLabel',
-  '_baseEnvMapIntensity', '_lastGlobalEnvIntensity', 'studioExplicitFlipY',
+  '_baseEnvMapIntensity', '_lastGlobalEnvIntensity', 'studioExplicitFlipY', '_gltfCameraName', '_gltfAutoAspect',
+  'isCameraObject', 'isCameraData', 'isCameraPart', 'isCameraBody', 'cameraHelper',
 ];
 
 // The viewport also caches live Object3Ds in light.userData. Dropping the
@@ -69,6 +70,11 @@ export function studioExtrasPlugin(parser) {
           delete node.userData._gltfLabel;
           if (typeof def?.name === 'string' && def.name !== node.name) {
             node.userData._gltfLabel = { name:def.name, binding:node.name };
+          }
+          if (node.isCamera) {
+            const lens = parser.json.cameras?.[def?.camera];
+            if (typeof lens?.name === 'string') node.userData._gltfCameraName = lens.name;
+            if (lens?.perspective && lens.perspective.aspectRatio == null) node.userData._gltfAutoAspect = true;
           }
           if (node.isLight) {
             // The scene node and the emitter definition have independent

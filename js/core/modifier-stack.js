@@ -135,10 +135,13 @@ export async function evaluateStack(mesh, { quality = 'final', signal, onProgres
 }
 
 async function record(mesh, before, after, { sceneManager, description, recordHistory = true } = {}) {
+  const registry = sceneManager?.registry;
+  registry?.ensureMeshBlock?.(mesh);
   if (!sceneManager || recordHistory === false) return;
   sceneManager.executeCommand(new ModifierStackCommand({
     mesh, before, after, description,
     onApply: (m, snap) => {
+      registry?.ensureMeshBlock?.(m);
       bumpRevision(m);
       cache.set(m, { key: keyOf(m, 'final'), geometry: snap.geometry });
       syncBooleanCuttersInScene(sceneManager);
@@ -167,9 +170,11 @@ async function editStack(mesh, fn, { sceneManager, description = 'Modifier stack
   const myRev = bumpRevision(mesh);
   // Keep the last accepted parameters and mesh together during worker
   // evaluation. Save, Apply and Undo must never see a speculative solid.
-  const geometry = await evaluateStack(mesh, { quality, signal, onProgress, sceneManager, descriptors:list });
+  // Removing the final modifier reveals the original linked source.
+  const geometry = list.length ? await evaluateStack(mesh, { quality, signal, onProgress, sceneManager, descriptors:list })
+    : sourceOf(mesh);
   if (revisionOf(mesh) !== myRev || mesh.geometry !== before.geometry) {
-    geometry.dispose();
+    if (list.length) geometry.dispose();
     throw Object.assign(new Error('Modifier edit superseded'), {cancelled:true});
   }
   mesh.userData.modifierStack = list;

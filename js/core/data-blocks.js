@@ -20,6 +20,13 @@ function genBlockId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// A modifier's output belongs to one instance. Only its editable source
+// participates in mesh linking and user counts.
+function sourceGeometry(mesh) {
+  const base = mesh.userData?.baseGeometry;
+  return mesh.userData?.modifierStack?.length && base?.isBufferGeometry ? base : mesh.geometry;
+}
+
 function isUserSceneObject(obj) {
   if (!obj) return false;
   if (obj.userData?.isHelper || obj.userData?.isSystemObject) return false;
@@ -137,11 +144,19 @@ export class DataBlockRegistry {
 
   ensureMeshBlock(mesh) {
     if (!mesh || !mesh.isMesh || !mesh.geometry) return null;
-    const geom = mesh.geometry;
-    let id = mesh.userData?.dataBlockIds?.mesh || this._geomUuidToId.get(geom.uuid);
-    if (!id) {
+    const geom = sourceGeometry(mesh);
+    const old = mesh.userData?.dataBlockIds?.mesh;
+    const live = this._geomUuidToId.get(geom.uuid);
+    let id = live || old;
+    const occupied = this.get('meshes', id);
+    if (!id || (occupied?.geometryUuid && occupied.geometryUuid !== geom.uuid)) {
+      // A normal duplicate or Apply may carry a copied ID. Never make that
+      // metadata a reason to overwrite a different buffer on reload.
       id = `mesh_${geom.uuid}`;
+      const existing = this.get('meshes', id);
+      if (existing && existing.geometryUuid !== geom.uuid) id = genBlockId('mesh');
     }
+    if (old && old !== id) this.get('meshes', old)?.users.delete(mesh.uuid);
     const record = this.register('meshes', id, {
       name: geom.name || `${mesh.name || 'Mesh'}_Data`,
       geometryUuid: geom.uuid,
@@ -200,7 +215,7 @@ export class DataBlockRegistry {
   linkMeshData(targetMesh, sourceMesh, { linkMaterials = true } = {}) {
     if (!targetMesh?.isMesh || !sourceMesh?.isMesh || !sourceMesh.geometry) return null;
     const srcBlock = this.ensureMeshBlock(sourceMesh);
-    targetMesh.geometry = sourceMesh.geometry;
+    targetMesh.geometry = sourceGeometry(sourceMesh);
     const material = linkMaterials && editableMaterial(sourceMesh);
     if (material) {
       setEditableMaterial(targetMesh, material);
@@ -248,9 +263,14 @@ export class DataBlockRegistry {
     const meshDataId = sourceMesh.userData?.dataBlockIds?.mesh;
     if (!meshDataId || !sceneRoot || typeof sceneRoot.traverse !== 'function') return 0;
 
+    const geometry = sourceGeometry(sourceMesh);
+    // Edit Mode explicitly replaces the source of the whole linked set.
+    const existing = this.get('meshes', meshDataId);
+    if (existing && existing.geometryUuid !== geometry.uuid) {
+      this._geomUuidToId.delete(existing.geometryUuid);
+      existing.geometryUuid = geometry.uuid;
+    }
     const block = this.ensureMeshBlock(sourceMesh);
-    block.geometryUuid = sourceMesh.geometry.uuid;
-    this._geomUuidToId.set(sourceMesh.geometry.uuid, block.id);
 
     let updated = 0;
     sceneRoot.traverse((node) => {
@@ -258,9 +278,9 @@ export class DataBlockRegistry {
       if (node.userData?.dataBlockIds?.mesh !== meshDataId) return;
       const hasStack = Array.isArray(node.userData?.modifierStack) && node.userData.modifierStack.length > 0;
       if (hasStack) {
-        node.userData.baseGeometry = sourceMesh.geometry;
+        node.userData.baseGeometry = geometry;
       } else {
-        node.geometry = sourceMesh.geometry;
+        node.geometry = geometry;
       }
       block.users.add(node.uuid);
       updated += 1;
@@ -467,6 +487,9 @@ export class DataBlockRegistry {
       for (const [id, rec] of map.entries()) {
         if (rec.users.size === 0 && !rec.fakeUser) {
           map.delete(id);
+          if (kind === 'meshes' && this._geomUuidToId.get(rec.geometryUuid) === id) this._geomUuidToId.delete(rec.geometryUuid);
+          if (kind === 'materials' && this._matUuidToId.get(rec.materialUuid) === id) this._matUuidToId.delete(rec.materialUuid);
+          if (kind === 'images' && this._imgUuidToId.get(rec.imageUuid) === id) this._imgUuidToId.delete(rec.imageUuid);
         }
       }
     }
@@ -497,10 +520,8 @@ export class DataBlockRegistry {
     return out;
   }
 
-  /**
-   * Restores data-block metadata from serialized JSON and enforces shared geometry
-   * references across live meshes that share the same `meshDataId`.
-   */
+  // ObjectLoader already resolves shared geometry UUIDs. Block IDs are
+  // metadata, never a substitute for the geometry stored on each object.
   fromJSON(snapshot, sceneRoot = null) {
     this.clear();
     if (!snapshot || typeof snapshot !== 'object') {
@@ -520,23 +541,7 @@ export class DataBlockRegistry {
       }
     }
 
-    if (sceneRoot && typeof sceneRoot.traverse === 'function') {
-      const firstGeomByBlockId = new Map();
-      sceneRoot.traverse((node) => {
-        if (!node?.isMesh || !node.geometry) return;
-        const meshDataId = node.userData?.dataBlockIds?.mesh;
-        if (!meshDataId) return;
-        if (!firstGeomByBlockId.has(meshDataId)) {
-          firstGeomByBlockId.set(meshDataId, node.geometry);
-        } else {
-          const sharedGeom = firstGeomByBlockId.get(meshDataId);
-          if (node.geometry !== sharedGeom && !node.userData?.modifierStack?.length) {
-            node.geometry = sharedGeom;
-          }
-        }
-      });
-      this.syncFromScene(sceneRoot);
-    }
+    if (sceneRoot) this.syncFromScene(sceneRoot);
   }
 }
 

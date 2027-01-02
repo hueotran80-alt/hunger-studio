@@ -1344,7 +1344,7 @@ export class TimelineEngine extends EventEmitter {
    * Evaluates all tracks at a given frame and applies transforms to 3D objects
    * @param {number} [frame=this.currentFrame]
    */
-  evaluate(frame = this.currentFrame) {
+  evaluate(frame = this.currentFrame, { localOnly = false } = {}) {
     this._isEvaluating = true;
 
     try {
@@ -1375,7 +1375,7 @@ export class TimelineEngine extends EventEmitter {
         );
         if (!nlaPose) continue;
         const clip = this.clips.get(objUuid);
-        const deferWorld = clip && !clipMuted(clip.action);
+        const deferWorld = localOnly || (clip && !clipMuted(clip.action));
 
         if (nlaPose.position) {
           if (Number.isFinite(nlaPose.position.x)) obj.position.x = nlaPose.position.x;
@@ -1433,7 +1433,7 @@ export class TimelineEngine extends EventEmitter {
         if (!obj || !obj.parent) continue; // Skip detached objects
         // Publish world transforms and skinning once, after this root's clip.
         const clip = this.clips.get(obj.uuid);
-        const deferWorld = clip && !clipMuted(clip.action);
+        const deferWorld = localOnly || (clip && !clipMuted(clip.action));
 
         const meta = track.fcurveMeta || {};
         const makePt = (k, val, chKey) => {

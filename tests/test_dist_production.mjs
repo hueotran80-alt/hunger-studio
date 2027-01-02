@@ -494,6 +494,11 @@ await check('dist/ Copilot scene.add -> SceneManager/Outliner sync, empty digest
     cop.settings.humanConstructionMode = false;
     sm.clearScene();
     const emptyDigest = cop._describeLiveScene();
+    const runtimeRequests = () => performance.getEntriesByType('resource')
+      .filter(r => new URL(r.name).pathname.includes('/copilot-runtime-')).length;
+    const blocked = !await cop.executeGeneratedCode("eval('1+1');", { suppressErrorMessage: true })
+      && cop._lastExecutionError?.blocked;
+    const beforeRun = runtimeRequests();
 
     const okAdd = await cop.executeGeneratedCode('const box = new THREE.Mesh(new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({ color: 0xff2200 })); box.name = "DistSyncBox"; scene.add(box);');
     const countAfterAdd = sm.objects.size;
@@ -504,8 +509,11 @@ await check('dist/ Copilot scene.add -> SceneManager/Outliner sync, empty digest
     const countAfterClear = sm.objects.size;
     const rootStillAttached = Boolean(sm.rootContainer && sm.rootContainer.parent === window.scene);
     const outlinerCleared = !(document.getElementById('outliner-tree-root')?.textContent?.includes('DistSyncBox'));
-    return { okAdd, countAfterAdd, outlinerHasBox, hasBoxInDigest: digestAfterAdd.includes('DistSyncBox'), emptyIsEmpty: emptyDigest.includes('EMPTY'), okClear, countAfterClear, rootStillAttached, outlinerCleared };
+    return { blocked, beforeRun, afterRuns: runtimeRequests(), okAdd, countAfterAdd, outlinerHasBox, hasBoxInDigest: digestAfterAdd.includes('DistSyncBox'), emptyIsEmpty: emptyDigest.includes('EMPTY'), okClear, countAfterClear, rootStillAttached, outlinerCleared };
   })()`);
+  assert.strictEqual(res.blocked, true, 'unsafe code must stop at the guard');
+  assert.strictEqual(res.beforeRun, 0, 'boot and blocked code must not fetch Copilot execution code');
+  assert.strictEqual(res.afterRuns, 1, 'both valid commands must reuse one execution module');
   assert.strictEqual(res.emptyIsEmpty, true, 'Empty scene digest still polluted with system objects');
   assert.strictEqual(res.okAdd, true, 'executeGeneratedCode scene.add failed');
   assert.strictEqual(res.countAfterAdd, 1, `scene.add mesh not registered in SceneManager (size=${res.countAfterAdd})`);

@@ -1052,9 +1052,13 @@ export function createUvDecalTools(ctx) {
             rotateCharts: opts.rotateCharts ?? opts.rotate ?? true,
             bruteForce: Boolean(opts.bruteForce),
           };
-          const atlas = await initXatlas().catch(() => null);
+          try {
+            await initXatlas();
+          } catch (error) {
+            reqCtx.assertActive();
+            throw dependencyError(error?.code === 'E_UV_TANGENTS' ? 'UV tangent generator' : 'xatlas WebAssembly module');
+          }
           reqCtx.assertActive();
-          if (!atlas) throw dependencyError('xatlas WebAssembly module');
           result = unwrapGeometryXatlasSync(src, xatlasOpts);
         } finally {
           if (src !== original) src.dispose?.();

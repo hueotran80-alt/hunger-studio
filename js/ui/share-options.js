@@ -19,3 +19,10 @@ export function formatBytes(bytes) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
+
+export function shareImageSize(images, vi) {
+  if (!images?.sourceBytes || images.publicBytes <= images.sourceBytes) return '';
+  const converted = images.webpToPng ? ' ('+images.webpToPng+' WebP → PNG)' : '';
+  const label = vi ? 'Ảnh nguồn → ảnh chia sẻ' : 'Source → shared images';
+  return label + converted + ' · ' + formatBytes(images.sourceBytes) + ' → ' + formatBytes(images.publicBytes);
+}

@@ -13,6 +13,12 @@ dialog.studio-sheet::backdrop { background: rgb(3 7 14 / 58%); }
   margin: 0; padding: 0; overflow: auto;
 }
 dialog.studio-sheet[open] { display: flex; flex-direction: column; }
+#fbx-review { width:min(460px,calc(100vw - 28px)); }
+#fbx-review section { padding:16px 20px; overflow:auto; }
+#fbx-review select { display:block; width:100%; margin-top:6px; padding:7px; background:var(--surface-input); border:1px solid var(--border-strong); color:inherit; }
+#fbx-review ul { margin:10px 0; padding-inline-start:18px; }
+#fbx-review li + li { margin-top:5px; }
+#fbx-review p { color:var(--text-secondary); margin:12px 0 0; }
 .studio-sheet :is(button,input),.studio-toast button,.hunger-ctx-pin-popup button,#wbs-info-dialog-backdrop button {
   color: inherit; background: transparent; border: 1px solid transparent; border-radius: 5px;
   padding: var(--density-pad-y) 10px; min-height: max(29px,var(--density-row-h)); font: inherit; cursor: pointer;

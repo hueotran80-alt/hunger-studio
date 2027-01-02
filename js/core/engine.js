@@ -14,6 +14,7 @@ import { ViewHelper } from 'three/addons/helpers/ViewHelper.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { TransformCommand, MultiTransformCommand, RemoveObjectsCommand } from './scene-manager.js';
 import { applyCameraProjectionForAspect } from './camera-manager.js';
+import { borrowCameraFrame, returnCameraFrame } from './camera-frame.js';
 import { dataBlockRegistry } from './data-blocks.js';
 import { PoseChangeCommand, EditArmatureCommand } from '../animation/rig-commands.js';
 import { isInteractiveTarget, shouldBlockViewportShortcut } from './interaction-guard.js';
@@ -363,6 +364,7 @@ export class Engine {
     const isSingle = !this.areaManager || this.areaManager.isSingleFullViewport();
     const camera = isSingle ? this.camera : this.getPaneRenderCamera(pane);
     if (camera && rect && rect.width > 0 && rect.height > 0) {
+      if (!isSingle && pane?.sceneCameraObj === camera) borrowCameraFrame(camera);
       this._syncCameraAspect(camera, Math.max(0.1, rect.width / Math.max(1, rect.height)));
       camera.updateMatrixWorld?.(true);
     }
@@ -2783,6 +2785,7 @@ export class Engine {
         if (!renderCam) continue;
 
         try {
+          if (renderCam === camEntry?.group) borrowCameraFrame(renderCam);
           this._syncCameraAspect(renderCam, vw / vh);
           renderCam.updateMatrixWorld(true);
           this.environmentStudio?.updateBackdropVisibility?.(renderCam);
@@ -2846,6 +2849,7 @@ export class Engine {
             wireSnapshots[i][0].wireframe = wireSnapshots[i][1];
           }
           if (camEntry && window.cameraManager) {
+            if (renderCam === camEntry.group && window.cameraManager.lookingThrough !== renderCam) returnCameraFrame(renderCam);
             window.cameraManager._setCameraPartsVisible?.(camEntry, true);
             if (camEntry.helper) camEntry.helper.visible = prevHelperVis;
           }

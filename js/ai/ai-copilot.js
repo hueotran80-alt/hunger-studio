@@ -63,7 +63,6 @@ import {
   scanGeneratedCode,
   describeViolations
 } from './copilot-guard.js';
-import { CopilotRuntime } from './copilot-runtime.js';
 import { createImageObject, loadImageTexture } from '../core/image-objects.js';
 import {
   ATTACHMENT_ROLES,
@@ -3238,7 +3237,7 @@ export class AICopilot {
               explanation: null,
               code: null,
             };
-          } else if (['E_LIMIT', 'E_TX_CONFLICT', 'E_BUSY', 'E_CANCELLED'].includes(this._lastExecutionError?.code)) {
+          } else if (['E_LIMIT', 'E_TX_CONFLICT', 'E_BUSY', 'E_CANCELLED', 'E_LOAD_FAILED'].includes(this._lastExecutionError?.code)) {
             executionStatus = 'failed';
             executionError = this._lastExecutionError.message;
           } else if (this._lastExecutionError) {
@@ -4284,6 +4283,7 @@ export class AICopilot {
   }
 
   stopGeneration() {
+    this._pendingRuntimeLoad = null;
     this._clearComparisonCards('stop');
     this.voiceCoordinator?.stopPtt?.();
     this.liveVoiceCoordinator?.stopTurn?.();
@@ -4681,7 +4681,22 @@ studio.createTree({ name: "Cay_La_2", x: 2.6, y: 0, z: -1.2, style: 'lush' });`
         return false;
       }
 
+      // Load the isolated executor only for accepted code. Manual Run has no
+      // turn, so a stop or a newer request must also invalidate its import.
+      const epoch = sm._sceneEpoch;
+      const request = import('./copilot-runtime.js');
+      this._pendingRuntimeLoad = request;
+      const loaded = await request.catch(error => ({ error }));
+      if (this._pendingRuntimeLoad !== request) return false;
+      this._pendingRuntimeLoad = null;
       if (turn && !turn.isActive()) return false;
+      if (loaded.error) {
+        throw Object.assign(new Error('Could not load the Copilot executor.', { cause: loaded.error }), { code: 'E_LOAD_FAILED' });
+      }
+      if (sm !== win.sceneManager || scene !== win.scene || epoch !== sm._sceneEpoch) {
+        throw Object.assign(new Error('Scene changed while loading Copilot. Run again.'), { code: 'E_TX_CONFLICT' });
+      }
+      const { CopilotRuntime } = loaded;
       this._copilotRuntime?.stop();
       runtime = new CopilotRuntime({
         sceneManager: sm,
