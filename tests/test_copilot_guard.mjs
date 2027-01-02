@@ -114,7 +114,10 @@ await test('ai-copilot quét tĩnh và chuyển thực thi sang Worker cách ly'
   const worker = readFileSync(new URL('../js/ai/copilot-exec-worker.js', import.meta.url), 'utf8');
   assert.ok(src.includes("from './copilot-guard.js'"), 'thiếu import guard');
   assert.ok(src.includes('scanGeneratedCode(cleanCode)'), 'thiếu quét tĩnh');
-  assert.ok(src.includes("from './copilot-runtime.js'"), 'thiếu runtime Worker');
+  assert.ok(!src.includes("from './copilot-runtime.js'"), 'Worker runtime must stay off the startup path');
+  const load = src.indexOf("import('./copilot-runtime.js')");
+  assert.ok(load > src.indexOf('scanGeneratedCode(cleanCode)') && load < src.indexOf('new CopilotRuntime('),
+    'Copilot must load the Worker runtime after checking the code');
   assert.ok(!src.includes('createSandboxScope('), 'vẫn còn scope same-realm');
   assert.ok(!src.includes('compileSandboxed('), 'vẫn còn compiler same-realm');
   assert.ok(!src.includes('AsyncFunction'), 'vẫn còn AsyncFunction cùng realm');

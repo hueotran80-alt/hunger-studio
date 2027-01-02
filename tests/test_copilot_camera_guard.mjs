@@ -59,6 +59,31 @@ await test('Pinned CAD and camera guidance both reach the actual bounded prompt'
   console.log('System prompt characters', prompt.length);
 });
 
+await test('Stop or a scene switch during runtime loading cannot replace the active Worker', async () => {
+  const cp = new AICopilot({ studio: {} });
+  let stops = 0;
+  const prior = cp._copilotRuntime = { stop() { ++stops; throw new Error('stale runtime swap'); } };
+  await withDomStubs(async () => {
+    const sm = { _sceneEpoch: 1 };
+    globalThis.window = { sceneManager: sm, scene: new THREE.Scene(), THREE };
+    const run = (turn = null) => cp.executeGeneratedCode('studio.addCube();', { turn, suppressErrorMessage:true });
+    const pending = run(cp._turnController.beginTurn());
+    cp.stopGeneration();
+    assert.equal(await pending, false);
+    assert.equal(stops, 0, 'cancelled AI turn replaced the active runtime');
+    const manual = run();
+    cp.stopGeneration();
+    assert.equal(await manual, false);
+    assert.equal(stops, 0, 'cancelled manual run replaced the active runtime');
+    const stale = run();
+    sm._sceneEpoch++;
+    assert.equal(await stale, false);
+    assert.equal(cp._lastExecutionError?.code, 'E_TX_CONFLICT');
+    assert.equal(stops, 0, 'scene switch replaced the active runtime');
+    assert.equal(cp._copilotRuntime, prior);
+  });
+});
+
 await test('Scene edits survive camera calls and only the Worker camera moves', async () => {
   const { engine, studio, sm, scene, cleanup } = await createRealSceneHostWithAgent({ withCube: false });
   const cp = new AICopilot({ studio });

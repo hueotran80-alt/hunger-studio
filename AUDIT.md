@@ -11,6 +11,8 @@
 > 01/01/2027 · Bàn giao bản sửa sau PR #56 từ `6f439b0` trên nhánh `fix/model-editing-and-asset-exchange`. Trước khi ghi nhật ký, đã đối chiếu đường dẫn và SHA-256 của cả 47 tệp với bản nghiệm thu. Hình ảnh và mô hình đối chứng được giữ ngoài kho. Kết quả CI theo từng commit trên GitHub Actions.
 ## 0. Trạng thái Phiên gần nhất (Session Checkpoint)
 
+> 03/01/2027 · PR #58, CI tại `288913a` và Layout cục bộ tải 6.394.159 byte JS khi mở mới. Chỉ nạp bộ thực thi Copilot sau khi mã qua kiểm tra. Dừng, đổi cảnh hoặc lệnh mới có thể vô hiệu hóa yêu cầu đang tải. PASS `node tests/test_track53_inspector_agent.mjs dist` (6.341.589 byte, dưới trần 5.2 là 34.636 byte), `node tests/test_dist_production.mjs` (11/11, mã bị chặn không tải bộ thực thi, hai lệnh hợp lệ dùng chung một lượt tải), `node --import ./tests/three-resolve-hooks.mjs tests/test_track431d_turn_epoch.mjs` (18/18) và `node --import ./tests/three-resolve-hooks.mjs tests/test_track431d_mutation_gate.mjs` (32 ca). Đo trên Chrome SwiftShader, giữ nguyên trần, thời điểm đo và cấu hình CI.
+
 > 02/01/2027 · PR #58, CI tại `57847fe` và Chrome cục bộ đều phát hiện GLB từ Mocap chứa hai clip khi chỉ chọn một. Sửa phạm vi xuất theo clip được chọn, bảo toàn các clip có sẵn khi tải nhân vật và lưu tư thế chỉnh tay. PASS `node tests/run_browser_suites.mjs mocap` (15/15, Chrome SwiftShader giới hạn tải cục bộ), `node --import ./tests/three-resolve-hooks.mjs tests/test_animation_handoff.mjs` (18/18), `node --import ./tests/three-resolve-hooks.mjs tests/test_mocap_kernel.mjs` (20/20) và `node --import ./tests/three-resolve-hooks.mjs tests/test_glb_animation.mjs` (10/10). Giữ nguyên tiêu chí CI.
 
 > 02/01/2027 · Chuẩn bị PR từ `36448d2`. Đã đối chiếu SHA-256 của 63 tệp với bản nghiệm thu trước khi thêm ghi chú này. Giữ mô hình, ảnh và bảng đo ngoài kho. PASS `npm run check:docs` và `git diff --check`. Kết quả kiểm tra tích hợp gắn với từng commit trên GitHub Actions.
@@ -406,6 +408,8 @@
 
 > 01/01/2027 · Giữ nguyên các mục AUD khi đưa bản sửa dữ liệu mô hình lên PR. Không thay đổi cấu hình triển khai, thu phí hoặc tiêu chí kiểm tra.
 ## 1. Bộ đếm Tổng hợp (Tự động đối chiếu bởi `scripts/check_audit_sync.mjs`)
+
+> 03/01/2027 · PR #58 xử lý hồi quy dung lượng khởi động phát hiện trong CI. Các kiểm tra bổ sung cho Layout và Copilot không đổi bộ đếm AUD.
 
 > 02/01/2027 · PR #58 bổ sung kiểm tra xuất riêng một clip và lưu tư thế. Các ca hồi quy thuộc cùng đợt bàn giao sau PR #57, giữ nguyên bộ đếm AUD.
 
