@@ -20,6 +20,7 @@ import {
 import { closestFrameIndexByTime, POSE_BONE_CONNECTIONS } from '../animation/mocap-math.js';
 import { supportsBrowserMocap } from '../animation/mocap-support.js';
 import { applyMocapTake } from '../animation/mocap-take.js';
+import { bindClipTargets } from '../animation/clip-targets.js';
 import { MocapRetargeter } from '../animation/mocap-retargeter.js';
 import { initMocapKernel } from '../animation/mocap-kernel-bridge.js';
 import { withGLTFLoader, finalizeLoadedGLTF } from '../core/gltf-lazy-loader.js';
@@ -29,6 +30,16 @@ import { resolveCdnAssetUrl } from '../core/asset-cdn.js';
 import { telemetry } from '../core/telemetry.js';
 import { applyTranslations, onLangChange, t } from '../core/i18n.js';
 import { listSkeletonTemplates } from '../animation/skeleton-templates.js';
+
+// GLTFLoader returns the clips alongside the scene. Bind them before the
+// preset or a scene name collision renames the character.
+function loadMocapRig(url) {
+  return withGLTFLoader(async loader => {
+    const { root, gltf } = finalizeLoadedGLTF(await loader.loadAsync(url));
+    if (root && gltf.animations?.length) root.animations = bindClipTargets(root, gltf.animations);
+    return root;
+  });
+}
 
 export class MocapUI {
   constructor(app, containerId = 'dock-mocap') {
@@ -1236,11 +1247,12 @@ export class MocapUI {
         return;
       }
       const clip = this.poseEditor.bakeToClip();
-      if (!clip) {
+      const target = this.poseEditor.character;
+      if (!clip || !target || !this.retargeter.exitManualEdit(clip, target)) {
         this._log('No character available to bake.', '#e74c3c');
         return;
       }
-      this.retargeter.exitManualEdit(clip);
+      this._lastAppliedTarget = target;
       this.poseEditor.enable(false);
       this.poseEditor.disposeHandles();
       const btn = document.getElementById('btn-pose-edit-toggle');
@@ -3702,11 +3714,7 @@ export class MocapUI {
       } else if (ext === 'glb' || ext === 'gltf' || ext === 'vrm') {
         const blobUrl = URL.createObjectURL(file);
         try {
-          const { root } = await withGLTFLoader(async (loader) => {
-            const gltf = await loader.loadAsync(blobUrl);
-            return finalizeLoadedGLTF(gltf);
-          });
-          imported = root;
+          imported = await loadMocapRig(blobUrl);
           if (imported && sm) sm.addObject(imported);
         } finally {
           URL.revokeObjectURL(blobUrl);
@@ -3867,10 +3875,7 @@ export class MocapUI {
 
     try {
       const resolvedUrl = resolveCdnAssetUrl(url);
-      const { root } = await withGLTFLoader(async (loader) => {
-        const gltf = await loader.loadAsync(resolvedUrl);
-        return finalizeLoadedGLTF(gltf);
-      });
+      const root = await loadMocapRig(resolvedUrl);
       if (!root) {
         throw new Error(`No 3D scene found in ${defaultName}`);
       }

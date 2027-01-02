@@ -158,8 +158,8 @@ test('isolated bake evaluates drivers and final sparse channels, leaving a playi
 });
 
 const settings = { binary:true, download:false, quiet:true, optimize:false, compression:'none', textureFormat:'source' };
-async function gltf(p,root = null) {
-  const result = await withFileReaderStub(()=>p.exporter.exportGLTF(root,settings));
+async function gltf(p,root = null,options = {}) {
+  const result = await withFileReaderStub(()=>p.exporter.exportGLTF(root,{...settings,...options}));
   return new GLTFLoader().parseAsync(await result.blob.arrayBuffer(),'');
 }
 async function fbx(p,root = null) {
@@ -290,6 +290,33 @@ test('manual and library actions with overlapping names are exported together wi
     assert.equal(actions.filter(ts=>ts.some(t=>t.name.endsWith('.scale'))).length,2);
   }
   assert.deepEqual(ob.animations.map(c=>c.name),['WebBlenderAction','Idle']);
+});
+
+test('GLB explicit takes exclude other clips and manual keys without editing the library',async()=>{
+  const p=project(), ob=face(p);
+  const take=x=>new T.AnimationClip('Motion',1,[
+    new T.VectorKeyframeTrack('.scale',[0,1],[1,1,1,x,1,1])]);
+  const prior=take(2), selected=take(3);
+  ob.animations=[prior,selected];
+  p.tl.insertKeyframe(ob,0,['position']);
+  ob.position.y=1;
+  p.tl.insertKeyframe(ob,30,['position']);
+  const one=await gltf(p,null,{animations:[selected]});
+  assert.equal(one.animations.length,1);
+  assert.equal(one.animations[0].name,'Motion');
+  assert.deepEqual(Array.from(one.animations[0].tracks[0].values),[1,1,1,3,1,1]);
+  assert.equal((await gltf(p,ob,{animations:[]})).animations.length,0);
+  assert.equal((await gltf(p)).animations.length,3);
+  assert.deepEqual(ob.animations,[prior,selected]);
+  assert.equal(selected.tracks[0].name,'.scale');
+
+  // An unrelated broken take must not prevent delivery of a valid one.
+  const missing = new T.AnimationClip('Lost',1,[
+    new T.NumberKeyframeTrack('Missing.morphTargetInfluences[0]',[0,1],[0,1])]);
+  ob.animations.push(missing);
+  assert.equal((await gltf(p,null,{animations:[selected,selected]})).animations.length,1);
+  await assert.rejects(gltf(p),/Missing or incompatible morph target/);
+  assert.deepEqual(ob.animations,[prior,selected,missing]);
 });
 
 test('FBX Euler curves follow the authored quaternion through both poles and off-grid keys',async()=>{

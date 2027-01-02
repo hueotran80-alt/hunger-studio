@@ -197,6 +197,29 @@ await test('3. Retargeter handles raw MediaPipe +Y down frames upright exclusive
   assert.equal(resNoJS.engine, 'rust-wasm');
 });
 
+await test('Baking a pose preserves the edited character library and does not write to the previous character', () => {
+  const {root} = buildRealisticHumanoid('Actor');
+  const {root:other} = buildRealisticHumanoid('Other');
+  const player = new MocapRetargeter(null,null,null);
+  const pose=()=>new THREE.AnimationClip('ManualPose',0,[
+    new THREE.QuaternionKeyframeTrack('Hips.quaternion',[0],[0,0,0,1])]);
+  const original=pose(), first=pose(), second=pose();
+  root.animations=[original];
+  player.character=root;
+  player.enterManualEdit();
+  assert.ok(player.exitManualEdit(first));
+  assert.deepEqual(root.animations,[original,first]);
+  assert.notEqual(first.name,original.name);
+  player.enterManualEdit();
+  assert.ok(player.exitManualEdit(second,other));
+  assert.deepEqual(root.animations,[original,first]);
+  assert.deepEqual(other.animations,[second]);
+  assert.equal(player.character,other);
+  player.enterManualEdit();
+  assert.ok(player.exitManualEdit());
+  assert.deepEqual(other.animations,[second]);
+});
+
 await test('Mocap Apply appends, adjustment revises only that take, Undo/Redo restores the prior clip and timebase', () => {
   const { root } = buildRealisticHumanoid('Workshop');
   const sm = new SceneManager(new THREE.Scene());

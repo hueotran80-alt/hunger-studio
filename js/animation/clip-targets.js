@@ -82,8 +82,8 @@ export function bindClipTargets(root, clips, {legacy=false, forExport=false} = {
 
 // One clip may be shared by two instances. Keep one action, but resolve
 // relative targets against each owner before deduplicating its channels.
-export function collectBoundClips(owner, library) {
-  const clips = owner.animations?.filter(c => c?.tracks?.length);
+export function collectBoundClips(owner, library, selected = null) {
+  const clips = owner.animations?.filter(c => c?.tracks?.length && (!selected || selected.has(c)));
   if (!clips?.length) return;
   const resolved = bindClipTargets(owner, clips, { forExport:true });
   clips.forEach((original, i) => {

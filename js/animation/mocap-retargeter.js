@@ -1361,23 +1361,10 @@ export class MocapRetargeter {
   /**
    * Re-bind and restart the current clip after manual editing.
    */
-  exitManualEdit(clip = null) {
-    if (clip) this.currentClip = clip;
-    if (!this.character || !this.currentClip) return false;
-    this.character.animations = [this.currentClip];
-    this.mixer = new THREE.AnimationMixer(this.character);
-    this.action = this.mixer.clipAction(this.currentClip);
-    if (this.currentClip.duration <= 1e-6) {
-      this.action.setLoop(THREE.LoopOnce, 1);
-      this.action.clampWhenFinished = true;
-    } else {
-      this.action.setLoop(THREE.LoopRepeat);
-      this.action.clampWhenFinished = false;
-    }
-    this.action.play();
+  exitManualEdit(clip = this.currentClip, character = this.character) {
+    if (!character || !clip) return false;
+    this._bindClipToMixer(character, clip);
     this.mixer.setTime(0);
-    this.isPlaying = true;
-    this.engine?.requestRender?.();
     return true;
   }
 

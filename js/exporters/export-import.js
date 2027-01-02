@@ -2053,11 +2053,13 @@ export class StudioExporter {
   }
 
   _collectExportClips(exportTarget, options, defaults) {
-    let clips = Array.isArray(options.animations) ? [...options.animations] : [];
+    // An explicit list is the complete selection (including a static export
+    // for []). Resolve relative tracks on their owners by clip identity.
+    const selected = Array.isArray(options.animations) ? new Set(options.animations) : null;
     const manual = this._extractTimelineClip(this._resolveTimelineEngine(),exportTarget,{
-      defaults, defaultsOnly:clips.length > 0,
+      defaults, defaultsOnly:selected !== null,
     });
-    if (manual) clips.push(manual);
+    if (selected?.size === 0) return [];
 
     const library = new Map();
     const exportNodeNames = new Set();
@@ -2076,7 +2078,7 @@ export class StudioExporter {
       if (curSlash) exportNodePaths.add(curSlash);
       if (curDot) exportNodePaths.add(curDot);
       if (curSanSlash) exportNodePaths.add(curSanSlash);
-      collectBoundClips(node, library);
+      collectBoundClips(node, library, selected);
       const children = node.children || [];
       for (let i = 0; i < children.length; i++) {
         collectNodePaths(children[i], curSlash, curDot);
@@ -2084,7 +2086,8 @@ export class StudioExporter {
     };
     collectNodePaths(exportTarget, '', '');
 
-    clips = [...new Set([...clips,...library.keys()])].map(clip => library.get(clip) || clip);
+    let clips = selected ? [...selected].map(clip => library.get(clip) || clip) : [...library.values()];
+    if (manual) clips.unshift(manual);
     const vrmRoots = collectVRMRoots(exportTarget);
     if (vrmRoots.length > 0 && clips.length > 0) {
       clips = clips.map((clip) => vrmRoots.reduce((acc, { vrm }) => bakeVRMNormalizedToRawTrack(vrm, acc), clip));

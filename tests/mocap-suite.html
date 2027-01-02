@@ -336,11 +336,19 @@
           const character = await ui._loadPresetCharacter('models/Mannequin_CC0.glb', 'Michelle');
           const frames = slidingFrames(30);
           const data = { fps: 30, duration: (frames.length - 1) / 30, mocapFrames: frames };
+          const prior = character.animations.slice();
+          if (!['IdleDance', 'Walk'].every(name => prior.some(clip => clip.name === name))) {
+            throw new Error('Missing source actions on preset load');
+          }
           const applied = ui.retargeter.retarget(character, data, { footLock: true, smoothing: 0.1 });
           if (!applied.success) throw new Error(`retarget lỗi: ${applied.error}`);
           ui._lastAppliedTarget = character;
 
           const res = await ui.exportAnimatedGLB({ download: false });
+          const expected = [...prior, ui.retargeter.currentClip];
+          if (character.animations.length !== expected.length || expected.some((c, i) => character.animations[i] !== c)) {
+            throw new Error('Retarget or export changed the character library');
+          }
           win.sceneManager.removeObject(character, false);
           if (!res) throw new Error('không xuất được GLB');
 
@@ -350,8 +358,10 @@
           const gltf = await new Promise((resolve, reject) => {
             new GLTFLoader().parse(res.buffer.slice(0), '', resolve, reject);
           });
-          if (gltf.animations.length !== 1) throw new Error(`import lại thấy ${gltf.animations.length} animation`);
+          if (gltf.animations.length !== 1) throw new Error(
+            `expected only ${applied.clipName}, got [${gltf.animations.map(c => c.name)}], prior [${prior.map(c => c.name)}]`);
           const clip = gltf.animations[0];
+          if (clip.name !== ui.retargeter.currentClip.name) throw new Error(`wrong take: ${clip.name}`);
           if (Math.abs(clip.duration - ui.retargeter.currentClip.duration) > 5e-3) {
             throw new Error(`duration lệch: ${clip.duration} vs ${ui.retargeter.currentClip.duration}`);
           }
