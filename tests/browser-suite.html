@@ -44,6 +44,8 @@
     const summaryEl = document.getElementById('summary');
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const results = [];
+    // Pin the on-disk contract independently of the importer for both JSON and ZIP.
+    const EXPECTED_PROJECT_SCHEMA = 7;
 
     async function waitUntil(check, timeoutMs = 20000, label = 'condition') {
       const started = Date.now();
@@ -1117,7 +1119,7 @@
 
           const json = win.app.exporter.exportProjectJSON({ download: false });
           const data = JSON.parse(json);
-          if (data.meta.schemaVersion !== 7) throw new Error(`schema=${data.meta.schemaVersion}`);
+          if (data.meta.schemaVersion !== EXPECTED_PROJECT_SCHEMA) throw new Error(`schema=${data.meta.schemaVersion}`);
           if (!data.sceneGraph) throw new Error('thiếu sceneGraph');
           if (data.lights.some((light) => /KeyLight|FillLight|RimLight|AmbientLight/.test(light.name))) {
             throw new Error('project JSON chứa đèn studio hệ thống');
@@ -1261,10 +1263,14 @@
 
           const pkg = await exporter.exportProjectPackage({ download: false, minBlobBytes: 64 });
           if (!pkg?.bytes || pkg.blobCount < 1) throw new Error('exportProjectPackage không xuất được blob');
+          const savedSchema = pkg.manifest.meta.schemaVersion;
+          if (savedSchema !== EXPECTED_PROJECT_SCHEMA) throw new Error(`Sai phiên bản manifest .wbs: ${savedSchema}`);
 
           sm.clearScene();
           const res = await exporter.importProjectJSON(pkg.bytes);
-          if (!res?.success || res.schema !== 6) throw new Error(`import .wbs thất bại: ${JSON.stringify(res)}`);
+          if (!res?.success || res.sourceSchema !== savedSchema || res.schema !== savedSchema || res.migratedFrom !== null) {
+            throw new Error(`Mở lại .wbs v${savedSchema} phải giữ nguyên phiên bản: ${JSON.stringify(res)}`);
+          }
 
           const all = sm.getAllObjects().filter((o) => o.isMesh);
           if (all.length !== 2) throw new Error(`cần 2 mesh, nhận ${all.length}`);
